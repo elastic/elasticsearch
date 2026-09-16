@@ -109,6 +109,7 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.VersionType;
 import org.elasticsearch.index.codec.CodecService;
+import org.elasticsearch.index.codec.estimator.PostingsReaderHeapEstimator;
 import org.elasticsearch.index.fieldvisitor.FieldsVisitor;
 import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.DocumentParser;
@@ -129,6 +130,7 @@ import org.elasticsearch.index.seqno.RetentionLeases;
 import org.elasticsearch.index.seqno.SeqNoStats;
 import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.SearcherHelper;
+import org.elasticsearch.index.shard.ShardFieldStats;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.shard.ShardUtils;
 import org.elasticsearch.index.store.Store;
@@ -541,6 +543,31 @@ public class InternalEngineTests extends EngineTestCase {
                 assertThat(stats2.getFiles().get(extension).getCount(), greaterThan((stats1.getFiles().get(extension).getCount())));
                 assertThat(stats2.getFiles().get(extension).getMin(), greaterThan((0L)));
                 assertThat(stats2.getFiles().get(extension).getMax(), greaterThan((0L)));
+            }
+        }
+    }
+
+    public void testShardFieldStatsIncludesPostingsReaderOverhead() throws Exception {
+        try (Store store = createStore(); InternalEngine engine = createEngine(store, createTempDir())) {
+            int numSegments = randomIntBetween(1, 3);
+            for (int segment = 0; segment < numSegments; segment++) {
+                for (int doc = 0; doc < randomIntBetween(1, 5); doc++) {
+                    indexDoc(engine, indexForDoc(testParsedDocument(segment + "_" + doc, null, testDocument(), B_1)));
+                }
+                engine.refresh("test");
+            }
+            try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
+                List<LeafReaderContext> leaves = searcher.getLeafContexts();
+                assertThat(leaves.size(), equalTo(numSegments));
+                long expectedPostingsBytes = 0;
+                for (LeafReaderContext leaf : leaves) {
+                    expectedPostingsBytes += PostingsReaderHeapEstimator.estimateBytes(Lucene.segmentReader(leaf.reader()));
+                }
+                assertThat(expectedPostingsBytes, greaterThan(0L));
+                ShardFieldStats statelessStats = Engine.shardFieldStats(leaves, true);
+                assertThat(statelessStats.postingsInMemoryBytes(), equalTo(expectedPostingsBytes));
+                ShardFieldStats statefulStats = Engine.shardFieldStats(leaves, false);
+                assertThat(statefulStats.postingsInMemoryBytes(), equalTo(0L));
             }
         }
     }

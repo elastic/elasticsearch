@@ -16,7 +16,6 @@ import reactor.core.scheduler.Schedulers;
 
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.repositories.azure.executors.ReactorScheduledExecutorService;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -39,11 +38,15 @@ import java.util.concurrent.TimeUnit;
 import static org.hamcrest.Matchers.empty;
 
 /**
- * Reproduces elastic/elasticsearch#159805 on 8.19: verifies that the {@link Flux} of upload buffers built by
- * {@code AzureBlobStore#convertStreamToByteBuffer} delivers every buffer exactly once and in order when it is consumed the way
- * reactor-netty consumes a request body: {@code MonoSendMany} requests 128 buffers up front and then, from the Netty event loop, 64 more
- * every time 64 buffers have been written. A duplicated or dropped buffer here corresponds to a silently corrupt blob in the object store,
- * because the body length still matches.
+ * Verifies that the {@link Flux} of upload buffers built by {@code AzureBlobStore#convertStreamToByteBuffer} delivers every buffer exactly
+ * once and in order when it is consumed the way reactor-netty consumes a request body: {@code MonoSendMany} requests 128 buffers up front
+ * and then, from the Netty event loop, 64 more every time 64 buffers have been written. A duplicated or dropped buffer here corresponds to
+ * a corrupt blob in the object store, because the body length still matches.
+ * <p>
+ * The flux is exercised on two schedulers. With {@link Schedulers#fromExecutor}, which {@link AzureClientProvider} used to install, a
+ * refill request runs on a different pool thread than the one producing the buffers, so the operators in the chain themselves must tolerate
+ * concurrent demand; this keeps {@code AzureBlobStore#convertStreamToByteBuffer} safe regardless of the scheduler it runs on. The
+ * scheduler {@link AzureClientProvider} installs today serializes each worker's tasks and is covered as the production composition.
  */
 public class AzureBlobStoreToFluxTests extends ESTestCase {
 
@@ -94,27 +97,7 @@ public class AzureBlobStoreToFluxTests extends ESTestCase {
     }
 
     public void testBuffersAreDeliveredOnceAndInOrderWithTheInstalledScheduler() throws Exception {
-        // same installation as AzureClientProvider#doStart
-        final ReactorScheduledExecutorService executorService = new ReactorScheduledExecutorService(
-            threadPool,
-            AzureRepositoryPlugin.REPOSITORY_THREAD_POOL_NAME
-        );
-        Schedulers.setFactory(new Schedulers.Factory() {
-            @Override
-            public Scheduler newParallel(int parallelism, ThreadFactory threadFactory) {
-                return Schedulers.fromExecutor(executorService);
-            }
-
-            @Override
-            public Scheduler newBoundedElastic(int threadCap, int queuedTaskCap, ThreadFactory threadFactory, int ttlSeconds) {
-                return Schedulers.fromExecutor(executorService);
-            }
-
-            @Override
-            public Scheduler newSingle(ThreadFactory threadFactory) {
-                return Schedulers.fromExecutor(executorService);
-            }
-        });
+        AzureClientProvider.installSchedulersFactory(threadPool, AzureRepositoryPlugin.REPOSITORY_THREAD_POOL_NAME);
         assertBuffersAreDeliveredOnceAndInOrderUnderConcurrentDemand();
     }
 

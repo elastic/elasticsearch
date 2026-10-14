@@ -11,6 +11,8 @@ package org.elasticsearch.snapshots;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.cluster.snapshots.restore.RestoreSnapshotRequest;
 import org.elasticsearch.action.support.IndicesOptions;
@@ -222,6 +224,8 @@ public final class RestoreService implements ClusterStateApplier {
 
     private final IndexMetadataRestoreTransformer indexMetadataRestoreTransformer;
 
+    private final SnapshotGlobalStateTransformer snapshotGlobalStateTransformer;
+
     private final FeatureService featureService;
 
     private volatile boolean refreshRepositoryUuidOnRestore;
@@ -245,7 +249,8 @@ public final class RestoreService implements ClusterStateApplier {
         IndexMetadataRestoreTransformer indexMetadataRestoreTransformer,
         FeatureService featureService,
         RestoreProjectCustomUpdater restoreProjectCustomUpdater,
-        RestoreMetrics restoreMetrics
+        RestoreMetrics restoreMetrics,
+        SnapshotGlobalStateTransformer snapshotGlobalStateTransformer
     ) {
         this.clusterService = clusterService;
         this.repositoriesService = repositoriesService;
@@ -270,6 +275,7 @@ public final class RestoreService implements ClusterStateApplier {
         this.indexMetadataRestoreTransformer = indexMetadataRestoreTransformer;
         this.featureService = featureService;
         this.customUpdater = Objects.requireNonNull(restoreProjectCustomUpdater);
+        this.snapshotGlobalStateTransformer = Objects.requireNonNull(snapshotGlobalStateTransformer);
     }
 
     /**
@@ -453,6 +459,65 @@ public final class RestoreService implements ClusterStateApplier {
     }
 
     /**
+     * Decrypts the snapshot's encrypted data with the password from {@code encryptedData} and re-encrypts it under this cluster's
+     * project encryption key, or drops it for type {@value SnapshotEncryptedData#TYPE_NONE}.
+     */
+    static Metadata restoreEncryptedData(
+        SnapshotGlobalStateTransformer transformer,
+        ProjectId projectId,
+        SnapshotInfo snapshotInfo,
+        @Nullable SnapshotEncryptedData encryptedData,
+        Metadata metadata
+    ) {
+        if (SnapshotEncryptedData.FEATURE_FLAG.isEnabled() == false) {
+            return metadata;
+        }
+        if (snapshotInfo.hasEncryptedData() == false) {
+            if (encryptedData != null && SnapshotEncryptedData.TYPE_PASSWORD.equals(encryptedData.type())) {
+                HeaderWarning.addWarning("snapshot [{}] contains no encrypted data, ignoring [encrypted_data]", snapshotInfo.snapshot());
+            }
+            return metadata;
+        }
+        final String passwordIdHint = snapshotInfo.encryptedDataPasswordId() == null
+            ? ""
+            : " under password_id [" + snapshotInfo.encryptedDataPasswordId() + "]";
+        if (encryptedData == null) {
+            throw new IllegalArgumentException(
+                "snapshot ["
+                    + snapshotInfo.snapshot()
+                    + "] contains encrypted data"
+                    + passwordIdHint
+                    + "; provide [encrypted_data.password], or [encrypted_data.type] [none] to skip it"
+            );
+        }
+        if (SnapshotEncryptedData.TYPE_NONE.equals(encryptedData.type())) {
+            return transformer.transformForRestore(projectId, metadata, null);
+        }
+        try {
+            return transformer.transformForRestore(projectId, metadata, encryptedData.password());
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException(
+                "cannot restore the encrypted data in snapshot ["
+                    + snapshotInfo.snapshot()
+                    + "]"
+                    + passwordIdHint
+                    + ": "
+                    + e.getMessage()
+                    + " (use [encrypted_data.type] [none] to skip it)",
+                e
+            );
+        } catch (ElasticsearchException e) {
+            throw new ElasticsearchStatusException(
+                "cannot restore the encrypted data in snapshot [{}] (use [encrypted_data.type] [none] to skip it): {}",
+                e.status(),
+                e,
+                snapshotInfo.snapshot(),
+                e.getMessage()
+            );
+        }
+    }
+
+    /**
      * Start the snapshot restore process. First validate that the snapshot can be restored based on the contents of the repository and
      * the restore request. If it can be restored, compute the metadata to be restored for the current restore request and submit the
      * cluster state update request to start the restore.
@@ -493,7 +558,13 @@ public final class RestoreService implements ClusterStateApplier {
         Metadata globalMetadata = null;
         final Metadata.Builder metadataBuilder;
         if (request.includeGlobalState()) {
-            globalMetadata = repository.getSnapshotGlobalMetadata(snapshotId, deserializeProjectMetadata);
+            globalMetadata = restoreEncryptedData(
+                snapshotGlobalStateTransformer,
+                projectId,
+                snapshotInfo,
+                request.encryptedData(),
+                repository.getSnapshotGlobalMetadata(snapshotId, deserializeProjectMetadata)
+            );
             metadataBuilder = Metadata.builder(globalMetadata);
         } else {
             metadataBuilder = Metadata.builder();

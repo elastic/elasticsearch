@@ -21,8 +21,10 @@ public class SnapshotEncryptedDataFeatures implements FeatureSpecification {
      */
     public static final NodeFeature CREATE_ENCRYPTED_DATA = new NodeFeature("snapshots.create.encrypted_data");
 
+    public static final NodeFeature RESTORE_ENCRYPTED_DATA = new NodeFeature("snapshots.restore.encrypted_data");
+
     @Override
     public Set<NodeFeature> getFeatures() {
-        return SnapshotEncryptedData.FEATURE_FLAG.isEnabled() ? Set.of(CREATE_ENCRYPTED_DATA) : Set.of();
+        return SnapshotEncryptedData.FEATURE_FLAG.isEnabled() ? Set.of(CREATE_ENCRYPTED_DATA, RESTORE_ENCRYPTED_DATA) : Set.of();
     }
 }

@@ -24,8 +24,8 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
- * The {@code encrypted_data} block from a create-snapshot request. Carries a type discriminator
- * ({@value #TYPE_PASSWORD} or {@value #TYPE_SECURE_SETTING}) and type-specific fields.
+ * The {@code encrypted_data} block from a create- or restore-snapshot request. Carries a type discriminator
+ * ({@value #TYPE_PASSWORD}, {@value #TYPE_SECURE_SETTING}, or on restore {@value #TYPE_NONE}) and type-specific fields.
  *
  * <p>Kept in {@link SnapshotsInProgressEncryptedData} so that any master can finalize the snapshot, so the password must never appear
  * in {@link #toString()} or any XContent output.
@@ -35,9 +35,15 @@ public final class SnapshotEncryptedData implements Writeable {
     public static final TransportVersion TRANSPORT_VERSION = TransportVersion.fromName("snapshot_encrypted_data");
     public static final FeatureFlag FEATURE_FLAG = new FeatureFlag("snapshot_encrypted_data");
 
+    /** Name of the request body field that holds this object. */
+    public static final String FIELD = "encrypted_data";
+    static final String PASSWORD_FIELD = "password";
+    /** Path of the password in a request body, which REST handlers filter from audit logs. */
+    public static final String PASSWORD_PATH = FIELD + "." + PASSWORD_FIELD;
+
     public static final String TYPE_PASSWORD = "password";
     public static final String TYPE_SECURE_SETTING = "secure_setting";
-    /** Recorded in {@link SnapshotInfo} for a snapshot that excluded the cluster's encrypted data because no password was supplied. */
+    /** Encrypted data excluded: recorded in {@link SnapshotInfo} on create, requested by the caller on restore. */
     public static final String TYPE_NONE = "none";
 
     /** Sentinel value rejected by {@link #validatePassword}. */
@@ -138,7 +144,7 @@ public final class SnapshotEncryptedData implements Writeable {
         for (Map.Entry<String, Object> entry : map.entrySet()) {
             switch (entry.getKey()) {
                 case "type" -> type = stringValue(entry);
-                case "password" -> password = stringValue(entry);
+                case PASSWORD_FIELD -> password = stringValue(entry);
                 case "password_id" -> passwordId = entry.getValue() != null ? stringValue(entry) : null;
                 default -> throw new IllegalArgumentException("unknown field [encrypted_data." + entry.getKey() + "]");
             }
@@ -148,8 +154,8 @@ public final class SnapshotEncryptedData implements Writeable {
         }
         return switch (type) {
             case TYPE_SECURE_SETTING -> throw new IllegalArgumentException("encrypted_data type [secure_setting] is not supported yet");
-            case TYPE_PASSWORD -> new SnapshotEncryptedData(
-                TYPE_PASSWORD,
+            case TYPE_PASSWORD, TYPE_NONE -> new SnapshotEncryptedData(
+                type,
                 password != null ? new SecureString(password.toCharArray()) : null,
                 passwordId
             );
@@ -178,6 +184,37 @@ public final class SnapshotEncryptedData implements Writeable {
                     throw new IllegalArgumentException("encrypted_data.password is required for type [password]");
                 }
                 validatePassword(password);
+            }
+            case TYPE_NONE -> throw new IllegalArgumentException("encrypted_data type [none] is only supported on restore");
+            case TYPE_SECURE_SETTING -> throw new IllegalArgumentException("encrypted_data type [secure_setting] is not supported yet");
+            default -> throw new IllegalArgumentException("unknown encrypted_data.type [" + type + "]");
+        }
+    }
+
+    /**
+     * Validates this instance for a restore. Unlike {@link #validate()}, the password policy is not applied: a password that fails it
+     * may still have been accepted when an older snapshot was taken, and a wrong password fails decryption anyway.
+     */
+    public void validateForRestore() {
+        switch (type) {
+            case TYPE_PASSWORD -> {
+                if (password == null) {
+                    throw new IllegalArgumentException("encrypted_data.password is required for type [password]");
+                }
+                if (password.length() == 0) {
+                    throw new IllegalArgumentException("encrypted_data.password must not be empty");
+                }
+                if (password.length() > MAX_PASSWORD_LENGTH) {
+                    throw new IllegalArgumentException("encrypted_data.password must be at most " + MAX_PASSWORD_LENGTH + " characters");
+                }
+                if (passwordId != null) {
+                    throw new IllegalArgumentException("encrypted_data.password_id is not supported on restore for type [password]");
+                }
+            }
+            case TYPE_NONE -> {
+                if (password != null || passwordId != null) {
+                    throw new IllegalArgumentException("encrypted_data type [none] does not accept a password or password_id");
+                }
             }
             case TYPE_SECURE_SETTING -> throw new IllegalArgumentException("encrypted_data type [secure_setting] is not supported yet");
             default -> throw new IllegalArgumentException("unknown encrypted_data.type [" + type + "]");

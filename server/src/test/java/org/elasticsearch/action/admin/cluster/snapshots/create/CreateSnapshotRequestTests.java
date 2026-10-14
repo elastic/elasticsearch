@@ -211,6 +211,14 @@ public class CreateSnapshotRequestTests extends ESTestCase {
         );
     }
 
+    public void testEncryptedDataTypeNoneRejected() {
+        final ActionRequestValidationException e = new CreateSnapshotRequest(TEST_REQUEST_TIMEOUT, "repo", "snap").includeGlobalState(true)
+            .encryptedData(new SnapshotEncryptedData(SnapshotEncryptedData.TYPE_NONE, null, null))
+            .validate();
+        assertNotNull(e);
+        assertThat(e.validationErrors(), equalTo(List.of("encrypted_data type [none] is only supported on restore")));
+    }
+
     private CreateSnapshotRequest createSnapshotRequestWithMetadata(Map<String, Object> metadata) {
         return new CreateSnapshotRequest(TEST_REQUEST_TIMEOUT, randomAlphaOfLength(5), randomAlphaOfLength(5)).indices(
             randomAlphaOfLength(5)

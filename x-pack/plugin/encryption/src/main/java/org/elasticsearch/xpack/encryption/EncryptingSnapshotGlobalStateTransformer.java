@@ -8,6 +8,7 @@ package org.elasticsearch.xpack.encryption;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -15,7 +16,6 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.rest.RestStatus;
-import org.elasticsearch.snapshots.SnapshotEncryptedData;
 import org.elasticsearch.snapshots.SnapshotGlobalStateTransformer;
 import org.elasticsearch.xpack.encryption.spi.EncryptedData;
 import org.elasticsearch.xpack.encryption.spi.EncryptedDataHandler;
@@ -38,6 +38,9 @@ import javax.crypto.SecretKey;
  *
  * <p>Without a password every such value is dropped so the snapshot never contains PEK-wrapped data.
  *
+ * <p>On restore, {@link #transformForRestore} reverses this: values wrapped under the snapshot password are decrypted with it and
+ * re-encrypted under this cluster's PEK, or dropped if no password is supplied. Values under any other key fail the restore.
+ *
  * <p>Customs whose context does not include {@link Metadata.XContentContext#SNAPSHOT}, or whose handler does not write its encrypted
  * values into snapshots, are left untouched.
  */
@@ -49,14 +52,14 @@ public final class EncryptingSnapshotGlobalStateTransformer implements SnapshotG
     static final String SNAPSHOT_PASSWORD_KEY_ID = "snapshot_password";
 
     @Override
-    public Metadata transformForSnapshot(ProjectId projectId, Metadata metadata, @Nullable SnapshotEncryptedData encryptedData) {
+    public Metadata transformForSnapshot(ProjectId projectId, Metadata metadata, @Nullable SecureString password) {
         if (containsEncryptedData(projectId, metadata) == false) {
             return metadata;
         }
         final EncryptedDataHandlerRegistry registry = EncryptedDataHandlerRegistry.getInstance();
         final ProjectMetadata project = metadata.getProject(projectId);
 
-        if (encryptedData == null) {
+        if (password == null) {
             logger.warn(
                 "Snapshot will not include encrypted project data for project [{}]: "
                     + "no snapshot password was supplied. Re-configure the data manually after restore.",
@@ -64,11 +67,57 @@ public final class EncryptingSnapshotGlobalStateTransformer implements SnapshotG
             );
             return dropEncryptedData(metadata, project, registry);
         }
+        return rewrapEncryptedData(metadata, project, registry, password);
+    }
 
-        if (SnapshotEncryptedData.TYPE_PASSWORD.equals(encryptedData.type()) == false || encryptedData.password() == null) {
-            throw new IllegalStateException("unsupported encrypted_data type [" + encryptedData.type() + "]");
+    @Override
+    public Metadata transformForRestore(ProjectId projectId, Metadata metadata, @Nullable SecureString password) {
+        if (containsEncryptedData(projectId, metadata) == false) {
+            return metadata;
         }
-        return rewrapEncryptedData(metadata, project, registry, encryptedData.password());
+        final EncryptedDataHandlerRegistry registry = EncryptedDataHandlerRegistry.getInstance();
+        assert registry != null;
+
+        final ProjectMetadata project = metadata.getProject(projectId);
+
+        if (password == null) {
+            return dropEncryptedData(metadata, project, registry);
+        }
+
+        final EncryptionService encryptionService = EncryptionServiceRegistry.getEncryptionService();
+        // create wraps every value in a snapshot under one salt, so PBKDF2 runs once
+        final SecretKey[] kek = new SecretKey[1];
+        return applyToSnapshotCustoms(metadata, project, registry, existing -> {
+            if (SNAPSHOT_PASSWORD_KEY_ID.equals(existing.keyId()) == false) {
+                throw new IllegalArgumentException(
+                    "unexpected key id ["
+                        + existing.keyId()
+                        + "] in the encrypted data in the snapshot, expected ["
+                        + SNAPSHOT_PASSWORD_KEY_ID
+                        + "]"
+                );
+            }
+            final byte[] salt = PasswordBasedEncryption.saltOf(existing);
+            if (kek[0] == null) {
+                try {
+                    kek[0] = PasswordBasedEncryption.deriveKek(password.getChars(), salt);
+                } catch (ElasticsearchException e) {
+                    // BC FIPS rejects passwords shorter than 14 characters
+                    throw new IllegalArgumentException(e.getMessage(), e);
+                }
+            }
+            final byte[] plaintext;
+            try {
+                plaintext = PasswordBasedEncryption.unwrapWithKek(existing, kek[0]);
+            } catch (ElasticsearchException e) {
+                throw new IllegalArgumentException("the encrypted_data password is incorrect", e);
+            }
+            try {
+                return encryptionService.encrypt(plaintext);
+            } finally {
+                Arrays.fill(plaintext, (byte) 0);
+            }
+        });
     }
 
     @Override

@@ -394,11 +394,6 @@ tests:
   - :x-pack:plugin:deprecation:test
   method: testFlushesDeprecationsOnceTemplateAndPolicyExist
   issue: https://github.com/elastic/elasticsearch/issues/170735
-- class: org.elasticsearch.xpack.stateless.recovery.IndexingShardRelocationIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testRelocatingIndexShardFetchesFirstRegionOnly
-  issue: https://github.com/elastic/elasticsearch/issues/170927
 - class: org.elasticsearch.xpack.ml.integration.ClassificationIT
   tasks:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest

@@ -65,7 +65,6 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoTimeout;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
-import static org.elasticsearch.xpack.slm.history.SnapshotHistoryStore.SLM_HISTORY_DATA_STREAM;
 import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -96,11 +95,17 @@ public class SLMSnapshotBlockingIntegTests extends AbstractSnapshotIntegTestCase
         masterNodeNames = internalCluster().startMasterOnlyNodes(2);
         dataNodeNames = internalCluster().startDataOnlyNodes(2);
         ensureGreen();
+        // A history write that is still buffered when the test ends can recreate .slm-history-* after the cluster is wiped
+        setSlmHistoryEnabled(false);
     }
 
     @After
     public void cleanUp() throws Exception {
         awaitNoMoreRunningOperations();
+    }
+
+    private static void setSlmHistoryEnabled(boolean enabled) {
+        updateClusterSettings(Settings.builder().put(LifecycleSettings.SLM_HISTORY_INDEX_ENABLED_SETTING.getKey(), enabled));
     }
 
     @Override
@@ -165,6 +170,7 @@ public class SLMSnapshotBlockingIntegTests extends AbstractSnapshotIntegTestCase
     }
 
     public void testRetentionWhileSnapshotInProgress() throws Exception {
+        setSlmHistoryEnabled(true);
         final String indexName = "test";
         final String policyId = "slm-policy";
         int docCount = 20;
@@ -250,6 +256,10 @@ public class SLMSnapshotBlockingIntegTests extends AbstractSnapshotIntegTestCase
                 ).get().isAcknowledged()
             );
 
+            // Retention picks the snapshots to delete asynchronously. Wait until it has queued the deletion of the
+            // completed snapshot, so it can't also pick the second snapshot once that one is unblocked and completes.
+            awaitNDeletionsInProgress(1);
+
             logger.info("--> unblocking snapshots");
             unblockNode(REPO, internalCluster().getMasterName());
             unblockAllDataNodes(REPO);
@@ -293,6 +303,15 @@ public class SLMSnapshotBlockingIntegTests extends AbstractSnapshotIntegTestCase
                     }
                 );
             });
+
+            // The second snapshot also writes one creation record, as a success or a failure. Wait for it so that
+            // no history write is still buffered when the cluster is wiped.
+            assertBusy(
+                () -> assertResponse(
+                    prepareSearch(".slm-history*").setQuery(QueryBuilders.termQuery("snapshot_name", secondSnapName)),
+                    resp -> assertThat(resp.getHits().getTotalHits().value(), equalTo(1L))
+                )
+            );
         } finally {
             unblockNode(REPO, internalCluster().getMasterName());
             unblockAllDataNodes(REPO);
@@ -327,13 +346,6 @@ public class SLMSnapshotBlockingIntegTests extends AbstractSnapshotIntegTestCase
             ExecuteSnapshotLifecycleAction.INSTANCE,
             new ExecuteSnapshotLifecycleAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, policyId)
         ).get();
-        // make sure the SLM history data stream is green and won't not be green for long because of delayed allocation when data nodes
-        // are stopped
-        ensureGreen(SLM_HISTORY_DATA_STREAM);
-        updateIndexSettings(
-            Settings.builder().put(UnassignedInfo.INDEX_DELAYED_NODE_LEFT_TIMEOUT_SETTING.getKey(), 0),
-            SLM_HISTORY_DATA_STREAM
-        );
         testUnsuccessfulSnapshotRetention(randomBoolean());
     }
 

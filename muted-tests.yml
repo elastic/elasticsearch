@@ -476,11 +476,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testLimitSkipsUnstartedNestedMergeAndQueuedSiblingLeaves
   issue: https://github.com/elastic/elasticsearch/issues/169005
-- class: org.elasticsearch.xpack.stateless.recovery.RecoveryCommitRegistrationIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testRetryRecoveryCommitRegistrationIfPrimaryMoves
-  issue: https://github.com/elastic/elasticsearch/issues/169146
 - class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest

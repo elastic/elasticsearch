@@ -65,6 +65,42 @@ public class SourceFunctionRegistryTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("unknown source function [gamma], expected one of [alpha, beta]"));
     }
 
+    /**
+     * A misspelling is answered with the name that was meant, as an unknown scalar function is. The full listing is
+     * the fallback rather than the answer, because a user who typed a name close to a real one is not browsing.
+     */
+    public void testUnknownNameOffersTheCloseOne() {
+        SourceFunctionRegistry registry = new SourceFunctionRegistry(List.of(new NamedOnly("letters"), new NamedOnly("numbers")));
+        ParsingException e = expectThrows(ParsingException.class, () -> registry.resolve(Source.EMPTY, "letrers"));
+        assertThat(e.getMessage(), containsString("unknown source function [letrers], did you mean [letters]?"));
+    }
+
+    /**
+     * Case is not a misspelling: the comparison lowercases the written name, since the keys are lowercase by
+     * registration and a character-by-character distance would otherwise find nothing close to a shouted name.
+     */
+    public void testACloseNameIsFoundWhateverTheCase() {
+        SourceFunctionRegistry registry = new SourceFunctionRegistry(List.of(new NamedOnly("letters")));
+        ParsingException e = expectThrows(ParsingException.class, () -> registry.resolve(Source.EMPTY, "LETRERS"));
+        assertThat(e.getMessage(), containsString("unknown source function [LETRERS], did you mean [letters]?"));
+    }
+
+    /** Several close names are all offered, nearest first, rather than one being picked for the user. */
+    public void testUnknownNameOffersEveryCloseOne() {
+        SourceFunctionRegistry registry = new SourceFunctionRegistry(List.of(new NamedOnly("letters"), new NamedOnly("letter")));
+        ParsingException e = expectThrows(ParsingException.class, () -> registry.resolve(Source.EMPTY, "letterz"));
+        assertThat(e.getMessage(), containsString("unknown source function [letterz], did you mean any of ["));
+        assertThat(e.getMessage(), containsString("letters"));
+        assertThat(e.getMessage(), containsString("letter"));
+    }
+
+    /** And a name close to nothing registered still gets the listing, so neither arm swallows the other. */
+    public void testAnUnrelatedNameStillGetsTheListing() {
+        SourceFunctionRegistry registry = new SourceFunctionRegistry(List.of(new NamedOnly("letters"), new NamedOnly("numbers")));
+        ParsingException e = expectThrows(ParsingException.class, () -> registry.resolve(Source.EMPTY, "quasar"));
+        assertThat(e.getMessage(), containsString("unknown source function [quasar], expected one of [letters, numbers]"));
+    }
+
     public void testDuplicateNameIsRejected() {
         IllegalStateException e = expectThrows(
             IllegalStateException.class,

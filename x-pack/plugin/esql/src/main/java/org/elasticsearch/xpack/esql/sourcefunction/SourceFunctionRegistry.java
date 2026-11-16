@@ -7,6 +7,7 @@
 package org.elasticsearch.xpack.esql.sourcefunction;
 
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 
 import java.util.List;
@@ -62,6 +63,10 @@ public final class SourceFunctionRegistry {
 
     /**
      * The function the given name resolves to, case-insensitively.
+     * <p>
+     * An unknown name is answered the way an unknown scalar function is — {@code UnresolvedFunction#missing} offers
+     * the close names and nothing else — because a user who misspells one has the same question either way. The
+     * registry here is small enough to list in full when nothing is close, which a registry of hundreds is not.
      *
      * @throws ParsingException if no function has that name
      */
@@ -73,6 +78,18 @@ public final class SourceFunctionRegistry {
             // only message this method can produce.
             if (byName.isEmpty()) {
                 throw new ParsingException(source, "no source functions are registered, so [{}] cannot be used here", name);
+            }
+            // Lowercased for the comparison only: the keys are lowercase by registration and the distance is
+            // measured character by character, so FROM LETRERS(..) would otherwise be close to nothing at all.
+            // The name is still reported as the user typed it.
+            List<String> similar = StringUtils.findSimilar(name.toLowerCase(Locale.ROOT), byName.keySet());
+            if (similar.isEmpty() == false) {
+                throw new ParsingException(
+                    source,
+                    "unknown source function [{}], did you mean {}?",
+                    name,
+                    similar.size() == 1 ? "[" + similar.get(0) + "]" : "any of " + similar
+                );
             }
             throw new ParsingException(
                 source,

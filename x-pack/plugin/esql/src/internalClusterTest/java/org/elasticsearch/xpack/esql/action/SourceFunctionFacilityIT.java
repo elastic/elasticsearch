@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.action;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.Page;
@@ -29,6 +30,7 @@ import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.sourcefunction.SourceFunction;
 import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionInvocation;
 import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionSignature;
+import org.elasticsearch.xpack.esql.view.PutViewAction;
 import org.junit.Before;
 
 import java.util.ArrayList;
@@ -376,4 +378,49 @@ public class SourceFunctionFacilityIT extends AbstractEsqlIntegTestCase {
             assertThat(getValuesList(response).get(0).get(0), equalTo(2L));
         }
     }
+
+    /**
+     * A call inside a view body, which is the one way a call enters a plan that the user did not write there.
+     * <p>
+     * It is what fixes where this resolver runs: view expansion parses the body and splices it in, so a call in a
+     * body exists only after that pass, and resolution has to follow it. Reachable rather than hypothetical --
+     * nothing refuses it -- so it is asserted rather than described, and a query naming only the view gets the
+     * function's rows.
+     */
+    public void testACallInsideAViewBody() {
+        putView("letters_view", "FROM letters(\"abc\")");
+
+        try (EsqlQueryResponse response = run("FROM letters_view | SORT letter")) {
+            assertThat(response.columns().stream().map(c -> c.name()).toList(), contains("letter"));
+            assertThat(getValuesList(response).stream().map(r -> r.get(0)).toList(), contains("a", "b", "c"));
+        }
+    }
+
+    /** And the view composes like any other source: the rows carry on through the rest of the query. */
+    public void testAViewOverACallComposesWithTheLanguage() {
+        putView("letters_view_stats", "FROM letters(\"abcd\")");
+
+        try (EsqlQueryResponse response = run("FROM letters_view_stats | WHERE letter != \"a\" | STATS c = COUNT(*)")) {
+            assertThat(getValuesList(response).get(0).get(0), equalTo(3L));
+        }
+    }
+
+    /** A call beside the view that holds another call, so two calls reach one plan by two different routes. */
+    public void testACallBesideAViewHoldingACall() {
+        putView("letters_view_beside", "FROM letters(\"ab\")");
+
+        try (EsqlQueryResponse response = run("FROM letters_view_beside, letters(\"c\") | STATS c = COUNT(*)")) {
+            assertThat(getValuesList(response).get(0).get(0), equalTo(3L));
+        }
+    }
+
+    private void putView(String name, String query) {
+        assertAcked(
+            client().execute(
+                PutViewAction.INSTANCE,
+                new PutViewAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, new View(name, query))
+            )
+        );
+    }
+
 }

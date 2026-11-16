@@ -10,11 +10,13 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.RefCountingListener;
 import org.elasticsearch.action.support.ThreadedActionListener;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.metadata.ViewMetadata;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.core.capabilities.Unresolvable;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedSourceFunctionRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
@@ -137,7 +139,9 @@ public class SourceFunctionResolver {
         // planning work, so it belongs on the pool planning continues on, which is what the executor names.
         ActionListener<Void> onPlanningPool = new ThreadedActionListener<>(
             executor,
-            PlanningCpuTracker.inheritMeteredCpu(listener.map(ignored -> substitute(parsed, leaves, functions, relations, occurrences)))
+            PlanningCpuTracker.inheritMeteredCpu(
+                listener.map(ignored -> substitute(parsed, leaves, functions, relations, occurrences, projectMetadata))
+            )
         );
         try (var refs = new RefCountingListener(onPlanningPool)) {
             for (int i = 0; i < leaves.size(); i++) {
@@ -162,7 +166,8 @@ public class SourceFunctionResolver {
         List<UnresolvedSourceFunctionRelation> leaves,
         List<SourceFunction> functions,
         LeafPlan[] relations,
-        Map<UnresolvedSourceFunctionRelation, Integer> occurrences
+        Map<UnresolvedSourceFunctionRelation, Integer> occurrences,
+        ProjectMetadata projectMetadata
     ) {
         // Keyed by identity rather than by equality. Two calls written in one query do differ today, because an
         // invocation's first component is its Source and the parser gives each its own - so equality would work.
@@ -172,6 +177,7 @@ public class SourceFunctionResolver {
         // binds: every write to it is on this thread, so it is a plain map.
         for (int i = 0; i < leaves.size(); i++) {
             checkAuthorizationDeclaration(functions.get(i), relations[i]);
+            checkNoViewIsNamed(functions.get(i), relations[i], projectMetadata);
         }
         Map<UnresolvedSourceFunctionRelation, LeafPlan> bound = new IdentityHashMap<>(leaves.size());
         for (int i = 0; i < leaves.size(); i++) {
@@ -207,6 +213,54 @@ public class SourceFunctionResolver {
             return local.readableRepeatedly();
         }
         return relation;
+    }
+
+    /**
+     * Refuses a relation that names a view, which is the one thing this resolver's placement cannot serve.
+     * <p>
+     * A view body is parsed and spliced into the plan before this runs, and that order is deliberate: it is what
+     * lets a view body name a source function at all. The cost is here. By the time a function hands a pattern
+     * back, the pass that expands views has finished, so a view named in that pattern would never be expanded and
+     * the name would be resolved as an index -- leaving the user an unknown-index error about a view they can list.
+     * Joining the expansion traversal instead would make it work and is declined on cost and on governance: a view
+     * body belongs to a named view, and the settings, identity, privileges and telemetry keyed on that name are
+     * things a function's output cannot supply. So this is refused rather than made to work, and it is refused
+     * where a reader can see which function did it.
+     * <p>
+     * This expires. Views are to become plan nodes rather than spliced text, and a node can carry the identity and
+     * the authorization context a spliced body cannot, at which point the case stops being special.
+     * <p>
+     * Only an exact name is refused. A wildcard matches views only when the query asked it to, and a function's
+     * pattern is not where that was asked -- so a pattern that merely could have matched one is left alone rather
+     * than refused on a setting its author never saw.
+     */
+    private static void checkNoViewIsNamed(SourceFunction function, LeafPlan relation, ProjectMetadata projectMetadata) {
+        // Null where a caller has no cluster state to offer, which is every test driving the facility on its own:
+        // with no metadata there are no views, and a check over nothing is not the same as a check that passed.
+        if (projectMetadata == null) {
+            return;
+        }
+        if (relation instanceof UnresolvedRelation unresolved) {
+            ViewMetadata views = projectMetadata.custom(ViewMetadata.TYPE, ViewMetadata.EMPTY);
+            if (views.views().isEmpty()) {
+                return;
+            }
+            // Split because one pattern can be a comma-separated list, which is how a function returning several
+            // names returns them -- a list with a view in it is as unserveable as a view on its own.
+            for (String named : unresolved.indexPattern().indexPattern().split(",")) {
+                String name = named.trim();
+                if (views.getView(name) != null) {
+                    throw new IllegalStateException(
+                        "source function ["
+                            + function.name()
+                            + "] returned a relation naming view ["
+                            + name
+                            + "], which nothing downstream will expand: a function returns the relation it wants"
+                            + " read, not a view standing for one"
+                    );
+                }
+            }
+        }
     }
 
     /**

@@ -1914,40 +1914,49 @@ public class EsqlSession {
         assert planningCpu.isMeteringCurrentThread() : "analyzedPlan reached on an unmetered thread";
         executionInfo.queryProfile().setUnmappedResolution(unmappedResolution);
 
-        TimeSpanMarker datasetResolutionProfile = executionInfo.queryProfile().datasetResolution();
-        datasetResolutionProfile.start();
-        // Rewrite FROM <dataset> targets into UnresolvedExternalRelation, which external resolution binds during
-        // analysis. The resolver first read-authorizes the names through the security filter — they are stripped
-        // from the plan here and would otherwise never reach authorization. Completes synchronously when no FROM
-        // pattern can match a registered dataset.
-        datasetResolver.replaceDatasets(
+        // First the source functions a source list named, each becoming whatever relation its function returns.
+        // Ahead of the dataset rewrite rather than after it, and the rule behind that is: after the last phase
+        // that can produce a call, and before every phase that can complete one. View expansion is the only
+        // producer — it parses a view body, so it is the only thing that can put a call into the plan the user
+        // did not write there — and it has already run by the time this method is entered. Dataset rewriting,
+        // view scoping and field resolution each complete a relation, and all three are downstream of here.
+        //
+        // The ordering is also what makes the engine's authorization of an unresolved return real rather than
+        // nominal: a pattern a function hands back reaches the security filter in the rewrite below, exactly as a
+        // written-out one does. This step authorizes nothing itself — a function that reaches something
+        // access-controlled checks that itself. Completes synchronously when the query names no source function,
+        // which is the ordinary case.
+        sourceFunctionResolver.resolveSourceFunctions(
             parsed,
             projectMetadata,
-            QuerySettings.WILDCARDS_MATCH_DATASETS.get(configuration.resolvedSettings()),
-            viewSettings,
-            indexViewOrigins,
-            configuration.pragmas(),
-            flags,
-            planningCpu.meteredCpu(logicalPlanListener.delegateFailureAndWrap((delegate, rewritten) -> {
-                datasetResolutionProfile.stop();
-                // Then the source functions a source list named, each becoming whatever relation its function
-                // returns. Separate from the rewrite above because this step authorizes nothing: a function that
-                // reaches something access-controlled does that itself. Both must precede pre-analysis, which is
-                // where a source leaf's fields are collected. Completes synchronously when the query names no
-                // source function, which is the ordinary case.
-                sourceFunctionResolver.resolveSourceFunctions(
-                    rewritten,
+            planningCpu.meteredCpu(logicalPlanListener.delegateFailureAndWrap((delegate, withFunctionRelations) -> {
+                // Started after the binds rather than around them, so the span measures dataset resolution and
+                // not a function's I/O as well.
+                TimeSpanMarker datasetResolutionProfile = executionInfo.queryProfile().datasetResolution();
+                datasetResolutionProfile.start();
+                // Then rewrite FROM <dataset> targets into UnresolvedExternalRelation, which external resolution
+                // binds during analysis. The resolver first read-authorizes the names through the security filter
+                // — they are stripped from the plan here and would otherwise never reach authorization.
+                // Completes synchronously when no FROM pattern can match a registered dataset.
+                datasetResolver.replaceDatasets(
+                    withFunctionRelations,
                     projectMetadata,
-                    planningCpu.meteredCpu(delegate.delegateFailureAndWrap((sourceFunctionDelegate, resolved) -> {
+                    QuerySettings.WILDCARDS_MATCH_DATASETS.get(configuration.resolvedSettings()),
+                    viewSettings,
+                    indexViewOrigins,
+                    configuration.pragmas(),
+                    flags,
+                    planningCpu.meteredCpu(delegate.delegateFailureAndWrap((datasetDelegate, rewritten) -> {
+                        datasetResolutionProfile.stop();
                         analyzedPlanAfterDatasetResolution(
-                            scopeIndexPatternsInViews(resolved, unmappedResolution, viewSettings),
+                            scopeIndexPatternsInViews(rewritten, unmappedResolution, viewSettings),
                             unmappedResolution,
                             viewSettings,
                             configuration,
                             executionInfo,
                             requestFilter,
                             indexViewOrigins,
-                            sourceFunctionDelegate
+                            datasetDelegate
                         );
                     }))
                 );

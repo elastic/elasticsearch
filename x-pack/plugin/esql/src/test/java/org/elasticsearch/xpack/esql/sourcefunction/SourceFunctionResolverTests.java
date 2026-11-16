@@ -10,7 +10,10 @@ package org.elasticsearch.xpack.esql.sourcefunction;
 import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.metadata.View;
+import org.elasticsearch.cluster.metadata.ViewMetadata;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
@@ -828,4 +831,112 @@ public class SourceFunctionResolverTests extends ESTestCase {
         resolver.resolveSourceFunctions(plan, null, future);
         return future.actionGet();
     }
+
+    /** The same, against cluster state, which is what the view check reads. */
+    private static LogicalPlan resolve(SourceFunction function, LogicalPlan plan, ProjectMetadata projectMetadata) {
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(function)),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE
+        );
+        PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
+        resolver.resolveSourceFunctions(plan, projectMetadata, future);
+        return future.actionGet();
+    }
+
+    /** A project holding one view called {@code v}, and no index. */
+    private static ProjectMetadata projectWithAView() {
+        return ProjectMetadata.builder(ProjectId.DEFAULT)
+            .putCustom(ViewMetadata.TYPE, new ViewMetadata(Map.of("v", new View("v", "FROM logs"))))
+            .build();
+    }
+
+    /** Hands back an index pattern of the test's choosing, which is the shape a view name would arrive in. */
+    private static class Patterned implements SourceFunction {
+
+        private final String pattern;
+
+        Patterned(String pattern) {
+            this.pattern = pattern;
+        }
+
+        @Override
+        public SourceFunction.Authorization authorization() {
+            return SourceFunction.Authorization.ENGINE;
+        }
+
+        @Override
+        public String name() {
+            return "patterned";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            listener.onResponse(
+                new UnresolvedRelation(
+                    call.source(),
+                    new IndexPattern(call.source(), pattern),
+                    false,
+                    metadataFields,
+                    IndexMode.STANDARD,
+                    null
+                )
+            );
+        }
+    }
+
+    /**
+     * A view a function names would never be expanded -- expansion has already run by the time a function is asked
+     * -- so the name would reach the user as an unknown index for a view they can list. Refused instead, naming
+     * both the function and the view.
+     */
+    public void testAFunctionReturningAViewNameIsRefused() {
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> resolve(new Patterned("v"), named("patterned"), projectWithAView())
+        );
+        assertThat(e.getMessage(), containsString("source function [patterned] returned a relation naming view [v]"));
+    }
+
+    /** And a view inside a comma-separated list is found too, which is how a function returning several names returns them. */
+    public void testAFunctionReturningAListWithAViewInItIsRefused() {
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> resolve(new Patterned("logs, v ,other"), named("patterned"), projectWithAView())
+        );
+        assertThat(e.getMessage(), containsString("naming view [v]"));
+    }
+
+    /** An ordinary index name is not refused for a view existing elsewhere in the project, so the check discriminates. */
+    public void testAFunctionReturningAnIndexNameIsAllowedWhereAViewExists() {
+        LogicalPlan resolved = resolve(new Patterned("logs"), named("patterned"), projectWithAView());
+        assertThat(resolved, instanceOf(UnresolvedRelation.class));
+        assertThat(((UnresolvedRelation) resolved).indexPattern().indexPattern(), equalTo("logs"));
+    }
+
+    /**
+     * And a wildcard that would match the view is allowed. Whether a wildcard matches views at all is the query's
+     * own setting, and a function's pattern is not where that was asked, so refusing it would refuse a pattern on
+     * a setting its author never saw.
+     */
+    public void testAFunctionReturningAWildcardThatCouldMatchAViewIsAllowed() {
+        LogicalPlan resolved = resolve(new Patterned("v*"), named("patterned"), projectWithAView());
+        assertThat(resolved, instanceOf(UnresolvedRelation.class));
+    }
+
+    /** With no view in the project the same return stands, so the refusal is about the view and not about the shape. */
+    public void testTheSameReturnStandsWhereNoViewExists() {
+        LogicalPlan resolved = resolve(new Patterned("v"), named("patterned"), ProjectMetadata.builder(ProjectId.DEFAULT).build());
+        assertThat(resolved, instanceOf(UnresolvedRelation.class));
+    }
+
 }

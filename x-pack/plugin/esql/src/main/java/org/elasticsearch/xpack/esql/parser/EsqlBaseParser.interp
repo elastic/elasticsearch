@@ -328,7 +328,7 @@ FILLNULL_MULTILINE_COMMENT
 FILLNULL_WS
 METADATA
 UNQUOTED_SOURCE
-DEV_TABLE_FUNCTION_NAME
+DEV_SOURCE_FUNCTION_NAME
 FROM_LINE_COMMENT
 FROM_MULTILINE_COMMENT
 FROM_WS
@@ -413,8 +413,8 @@ externalCommand
 eqlCommand
 indexPatternAndMetadataFields
 indexPatternOrSubquery
-tableFunction
-tableFunctionArgument
+sourceFunction
+sourceFunctionArgument
 subquery
 subquerySourceCommand
 indexPattern

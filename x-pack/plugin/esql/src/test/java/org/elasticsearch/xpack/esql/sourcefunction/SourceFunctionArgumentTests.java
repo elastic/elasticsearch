@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.esql.tablefunction;
+package org.elasticsearch.xpack.esql.sourcefunction;
 
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -22,12 +22,12 @@ import static org.hamcrest.Matchers.not;
  * A {@code {...}} argument is where a credential arrives, so its own {@code toString} has to render the keys and
  * nothing else — and the keys sorted, or the same bad input reads differently from one run to the next.
  */
-public class TableFunctionArgumentTests extends ESTestCase {
+public class SourceFunctionArgumentTests extends ESTestCase {
 
     private static final String SECRET = "AKIAIOSFODNN7EXAMPLE";
 
     public void testNamedValuesRendersItsKeysSortedAndNoValues() {
-        TableFunctionArgument.NamedValues values = new TableFunctionArgument.NamedValues(
+        SourceFunctionArgument.NamedValues values = new SourceFunctionArgument.NamedValues(
             Source.EMPTY,
             Map.of("secret_key", SECRET, "access_key", SECRET, "format", "parquet")
         );
@@ -43,7 +43,7 @@ public class TableFunctionArgumentTests extends ESTestCase {
         written.put("format", "parquet");
         written.put("access_key", SECRET);
 
-        TableFunctionArgument.NamedValues values = new TableFunctionArgument.NamedValues(Source.EMPTY, written);
+        SourceFunctionArgument.NamedValues values = new SourceFunctionArgument.NamedValues(Source.EMPTY, written);
 
         assertThat(values.values().keySet(), contains("resource", "format", "access_key"));
     }

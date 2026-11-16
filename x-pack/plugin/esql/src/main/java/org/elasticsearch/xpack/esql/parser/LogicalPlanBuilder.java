@@ -112,7 +112,7 @@ import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedIpLocation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedMetadata;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
-import org.elasticsearch.xpack.esql.plan.logical.UnresolvedTableFunctionRelation;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedSourceFunctionRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UriParts;
 import org.elasticsearch.xpack.esql.plan.logical.UserAgent;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.Fuse;
@@ -124,8 +124,8 @@ import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plan.logical.show.ShowInfo;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunctionArgument;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunctionInvocation;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionArgument;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionInvocation;
 import org.joni.exception.SyntaxException;
 
 import java.time.Duration;
@@ -433,39 +433,39 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         List<EsqlBaseParser.IndexPatternOrSubqueryContext> ctxs = ctx == null ? null : ctx.indexPatternOrSubquery();
         List<EsqlBaseParser.IndexPatternContext> indexPatternsCtx = new ArrayList<>();
         List<EsqlBaseParser.SubqueryContext> subqueriesCtx = new ArrayList<>();
-        List<EsqlBaseParser.TableFunctionContext> tableFunctionsCtx = new ArrayList<>();
+        List<EsqlBaseParser.SourceFunctionContext> sourceFunctionsCtx = new ArrayList<>();
         if (ctxs != null) {
             ctxs.forEach(c -> {
                 if (c.indexPattern() != null) {
                     indexPatternsCtx.add(c.indexPattern());
                 } else if (c.subquery() != null) {
                     subqueriesCtx.add(c.subquery());
-                } else if (c.tableFunction() != null) {
-                    tableFunctionsCtx.add(c.tableFunction());
+                } else if (c.sourceFunction() != null) {
+                    sourceFunctionsCtx.add(c.sourceFunction());
                 } else {
                     // Named rather than trailing: a fourth alternative added to indexPatternOrSubquery would
-                    // otherwise be filed here as a table function with a null context, and fail somewhere further
+                    // otherwise be filed here as a source function with a null context, and fail somewhere further
                     throw new IllegalStateException("unhandled source list entry in indexPatternOrSubquery");
                 }
             });
         }
         // Collected, not resolved: the name is unknown to the parser and stays so. Each call becomes an
-        // UnresolvedTableFunctionRelation below, and TableFunctionResolver binds it during analysis.
-        List<TableFunctionInvocation> tableFunctionInvocations = new ArrayList<>(tableFunctionsCtx.size());
-        for (EsqlBaseParser.TableFunctionContext tableFunctionCtx : tableFunctionsCtx) {
-            tableFunctionInvocations.add(tableFunctionInvocation(tableFunctionCtx));
+        // UnresolvedSourceFunctionRelation below, and SourceFunctionResolver binds it during analysis.
+        List<SourceFunctionInvocation> sourceFunctionInvocations = new ArrayList<>(sourceFunctionsCtx.size());
+        for (EsqlBaseParser.SourceFunctionContext sourceFunctionCtx : sourceFunctionsCtx) {
+            sourceFunctionInvocations.add(sourceFunctionInvocation(sourceFunctionCtx));
         }
         IndexPattern table = new IndexPattern(source, visitIndexPattern(indexPatternsCtx));
         List<Subquery> subqueries = visitSubqueriesInFromCommand(subqueriesCtx);
         List<NamedExpression> metadataFields = visitMetadataFields(ctx.metadata());
-        // Each call becomes its own leaf, carrying the METADATA names so a table function reads them exactly as a
+        // Each call becomes its own leaf, carrying the METADATA names so a source function reads them exactly as a
         // pattern does. Pre-analysis rewrites each into the relation that reads.
-        List<LogicalPlan> tableFunctions = new ArrayList<>(tableFunctionInvocations.size());
-        for (TableFunctionInvocation call : tableFunctionInvocations) {
-            tableFunctions.add(new UnresolvedTableFunctionRelation(call.source(), call, metadataFields));
+        List<LogicalPlan> sourceFunctions = new ArrayList<>(sourceFunctionInvocations.size());
+        for (SourceFunctionInvocation call : sourceFunctionInvocations) {
+            sourceFunctions.add(new UnresolvedSourceFunctionRelation(call.source(), call, metadataFields));
         }
         UnresolvedRelation unresolvedRelation = new UnresolvedRelation(source, table, false, metadataFields, null, command);
-        if (subqueries.isEmpty() && tableFunctions.isEmpty()) {
+        if (subqueries.isEmpty() && sourceFunctions.isEmpty()) {
             if (metadataFields.isEmpty()) {
                 return unresolvedRelation;
             }
@@ -475,22 +475,22 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             if (command == SourceCommand.TS) {
                 throw new ParsingException(
                     source,
-                    subqueries.isEmpty() ? "Table functions are not supported in TS command" : "Subqueries are not supported in TS command"
+                    subqueries.isEmpty() ? "Source functions are not supported in TS command" : "Subqueries are not supported in TS command"
                 );
             }
 
-            List<LogicalPlan> sources = new ArrayList<>(subqueries.size() + tableFunctions.size() + 1);
+            List<LogicalPlan> sources = new ArrayList<>(subqueries.size() + sourceFunctions.size() + 1);
             if (table.indexPattern().isEmpty() == false) {
                 sources.add(unresolvedRelation);
             }
             sources.addAll(subqueries);
-            sources.addAll(tableFunctions);
+            sources.addAll(sourceFunctions);
 
             LogicalPlan inner;
             if (sources.size() == 1) {
                 LogicalPlan only = sources.get(0);
                 // if there is only one child without metadata - return it directly, no need for UnionAll. Only a
-                // Subquery is a wrapper worth unwrapping; a table-function leaf is already the source itself.
+                // Subquery is a wrapper worth unwrapping; a source-function leaf is already the source itself.
                 inner = (only instanceof Subquery subquery && metadataFields.isEmpty()) ? subquery.plan() : only;
             } else {
                 // the output of UnionAll is resolved by analyzer
@@ -505,41 +505,41 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
     }
 
     /**
-     * Reads one {@code NAME(...)} from a source list into a {@link TableFunctionInvocation}.
+     * Reads one {@code NAME(...)} from a source list into a {@link SourceFunctionInvocation}.
      * <p>
      * The name is not looked up here, and nor are the arguments checked against any function's signature: this
      * builds the call and nothing else, as {@code ExpressionBuilder} leaves a scalar function unresolved for the
-     * analyzer to bind. {@code TableFunctionResolver} does all of it later, raising the unknown-name, shape and
+     * analyzer to bind. {@code SourceFunctionResolver} does all of it later, raising the unknown-name, shape and
      * per-function errors against the {@link Source} carried below, so the user still reads about their own
      * syntax at the position they wrote it.
      */
-    private TableFunctionInvocation tableFunctionInvocation(EsqlBaseParser.TableFunctionContext ctx) {
+    private SourceFunctionInvocation sourceFunctionInvocation(EsqlBaseParser.SourceFunctionContext ctx) {
         Source source = source(ctx);
         // The '(' is part of the name token, which is how the lexer tells a call from an index pattern.
         String text = ctx.name.getText();
         String name = text.substring(0, text.length() - 1);
-        List<TableFunctionArgument> arguments = new ArrayList<>(ctx.tableFunctionArgument().size());
-        for (EsqlBaseParser.TableFunctionArgumentContext argumentCtx : ctx.tableFunctionArgument()) {
-            arguments.add(tableFunctionArgument(name, argumentCtx));
+        List<SourceFunctionArgument> arguments = new ArrayList<>(ctx.sourceFunctionArgument().size());
+        for (EsqlBaseParser.SourceFunctionArgumentContext argumentCtx : ctx.sourceFunctionArgument()) {
+            arguments.add(sourceFunctionArgument(name, argumentCtx));
         }
-        return new TableFunctionInvocation(source, name, arguments);
+        return new SourceFunctionInvocation(source, name, arguments);
     }
 
     /** The name one positional argument denotes: a bare or backquoted identifier, or a quoted string. */
-    private TableFunctionArgument tableFunctionArgument(String function, EsqlBaseParser.TableFunctionArgumentContext ctx) {
+    private SourceFunctionArgument sourceFunctionArgument(String function, EsqlBaseParser.SourceFunctionArgumentContext ctx) {
         Source source = source(ctx);
         if (ctx.mapExpression() != null) {
-            return new TableFunctionArgument.NamedValues(source, foldNamedValues(function, visitMapExpression(ctx.mapExpression()), ""));
+            return new SourceFunctionArgument.NamedValues(source, foldNamedValues(function, visitMapExpression(ctx.mapExpression()), ""));
         }
         if (ctx.identifier() != null) {
-            return new TableFunctionArgument.Name(source, visitIdentifier(ctx.identifier()));
+            return new SourceFunctionArgument.Name(source, visitIdentifier(ctx.identifier()));
         }
         if (ctx.string() != null) {
-            return new TableFunctionArgument.Name(source, BytesRefs.toString(visitString(ctx.string()).value()));
+            return new SourceFunctionArgument.Name(source, BytesRefs.toString(visitString(ctx.string()).value()));
         }
-        // Named rather than trailing, as the indexPatternOrSubquery loop above is: a fourth tableFunctionArgument
+        // Named rather than trailing, as the indexPatternOrSubquery loop above is: a fourth sourceFunctionArgument
         // alternative would otherwise reach visitString with a null context and fail as an NPE naming nothing.
-        throw new IllegalStateException("unhandled table function argument");
+        throw new IllegalStateException("unhandled source function argument");
     }
 
     /**
@@ -551,7 +551,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
      * the list is a whitelist so that anything outside it is refused, and so that whatever validates a
      * payload later can rely on the set rather than re-deriving it.
      */
-    private static final Set<DataType> TABLE_FUNCTION_VALUE_TYPES = Set.of(
+    private static final Set<DataType> SOURCE_FUNCTION_VALUE_TYPES = Set.of(
         DataType.KEYWORD,
         DataType.TEXT,
         DataType.INTEGER,
@@ -561,9 +561,9 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
     );
 
     /**
-     * Folds a table function's payload to the plain nested map its function validates.
+     * Folds a source function's payload to the plain nested map its function validates.
      * <p>
-     * A value is a constant of one of {@link #TABLE_FUNCTION_VALUE_TYPES} or a nested map, and
+     * A value is a constant of one of {@link #SOURCE_FUNCTION_VALUE_TYPES} or a nested map, and
      * nothing else: a dataset definition nests, and it is read while the plan is built, so there is
      * nothing an expression in it could be evaluated against. {@link BytesRef} normalizes to
      * {@link String}, inside a list as well as at top level, so the folded map has the shape an XContent
@@ -615,7 +615,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         if (literal.value() == null) {
             throw new ParsingException(keySource, "[{}] sets [{}] to null", functionName, path);
         }
-        if (TABLE_FUNCTION_VALUE_TYPES.contains(literal.dataType()) == false) {
+        if (SOURCE_FUNCTION_VALUE_TYPES.contains(literal.dataType()) == false) {
             throw new ParsingException(
                 keySource,
                 "[{}] cannot set [{}] to a value of type [{}]",

@@ -5630,7 +5630,7 @@ public class StatementParserTests extends AbstractStatementParserTests {
         }
 
         expectError("from test)", "line -1:-1: Invalid query [from test)]");
-        // On a dev build a name followed by '(' opens a table function call, so the error falls on what follows
+        // On a dev build a name followed by '(' opens a source function call, so the error falls on what follows
         // the call; on a release build the predicate stops the token and this is what it has always been.
         if (Build.current().isSnapshot()) {
             expectError("from te()st", "line 1:10: extraneous input 'st' expecting <EOF>");

@@ -49,7 +49,7 @@ public class EsqlBaseParser extends ParserConfig {
     OPENING_BRACKET=115, CLOSING_BRACKET=116, LP=117, RP=118, UNQUOTED_IDENTIFIER=119, 
     QUOTED_IDENTIFIER=120, EXPR_LINE_COMMENT=121, EXPR_MULTILINE_COMMENT=122, 
     EXPR_WS=123, DEFAULT=124, FILLNULL_LINE_COMMENT=125, FILLNULL_MULTILINE_COMMENT=126, 
-    FILLNULL_WS=127, METADATA=128, UNQUOTED_SOURCE=129, DEV_TABLE_FUNCTION_NAME=130, 
+    FILLNULL_WS=127, METADATA=128, UNQUOTED_SOURCE=129, DEV_SOURCE_FUNCTION_NAME=130, 
     FROM_LINE_COMMENT=131, FROM_MULTILINE_COMMENT=132, FROM_WS=133, FORK_WS=134, 
     FORK_LINE_COMMENT=135, FORK_MULTILINE_COMMENT=136, LET_LINE_COMMENT=137, 
     LET_MULTILINE_COMMENT=138, LET_WS=139, GROUP=140, SCORE=141, KEY=142, 
@@ -74,7 +74,7 @@ public class EsqlBaseParser extends ParserConfig {
     RULE_rowCommand = 7, RULE_fields = 8, RULE_field = 9, RULE_fromCommand = 10, 
     RULE_timeSeriesCommand = 11, RULE_externalCommand = 12, RULE_eqlCommand = 13, 
     RULE_indexPatternAndMetadataFields = 14, RULE_indexPatternOrSubquery = 15, 
-    RULE_tableFunction = 16, RULE_tableFunctionArgument = 17, RULE_subquery = 18, 
+    RULE_sourceFunction = 16, RULE_sourceFunctionArgument = 17, RULE_subquery = 18, 
     RULE_subquerySourceCommand = 19, RULE_indexPattern = 20, RULE_clusterString = 21, 
     RULE_selectorString = 22, RULE_unquotedIndexString = 23, RULE_indexString = 24, 
     RULE_metadata = 25, RULE_evalCommand = 26, RULE_statsCommand = 27, RULE_aggFields = 28, 
@@ -118,15 +118,16 @@ public class EsqlBaseParser extends ParserConfig {
       "statements", "singleStatement", "query", "sourceCommand", "processingCommand", 
       "whereCommand", "dataType", "rowCommand", "fields", "field", "fromCommand", 
       "timeSeriesCommand", "externalCommand", "eqlCommand", "indexPatternAndMetadataFields", 
-      "indexPatternOrSubquery", "tableFunction", "tableFunctionArgument", "subquery", 
-      "subquerySourceCommand", "indexPattern", "clusterString", "selectorString", 
-      "unquotedIndexString", "indexString", "metadata", "evalCommand", "statsCommand", 
-      "aggFields", "aggField", "qualifiedName", "fieldName", "qualifiedNamePattern", 
-      "fieldNamePattern", "qualifiedNamePatterns", "identifier", "identifierPattern", 
-      "expressionModeIdentifierPattern", "parameter", "doubleParameter", "identifierOrParameter", 
-      "stringOrParameter", "limitCommand", "limitByGroupKey", "sortCommand", 
-      "orderExpression", "keepCommand", "dropCommand", "renameCommand", "renameClause", 
-      "dissectCommand", "dissectCommandOptions", "dissectCommandOption", "commandNamedParameters", 
+      "indexPatternOrSubquery", "sourceFunction", "sourceFunctionArgument", 
+      "subquery", "subquerySourceCommand", "indexPattern", "clusterString", 
+      "selectorString", "unquotedIndexString", "indexString", "metadata", "evalCommand", 
+      "statsCommand", "aggFields", "aggField", "qualifiedName", "fieldName", 
+      "qualifiedNamePattern", "fieldNamePattern", "qualifiedNamePatterns", 
+      "identifier", "identifierPattern", "expressionModeIdentifierPattern", 
+      "parameter", "doubleParameter", "identifierOrParameter", "stringOrParameter", 
+      "limitCommand", "limitByGroupKey", "sortCommand", "orderExpression", 
+      "keepCommand", "dropCommand", "renameCommand", "renameClause", "dissectCommand", 
+      "dissectCommandOptions", "dissectCommandOption", "commandNamedParameters", 
       "grokCommand", "mvExpandCommand", "explainCommand", "subqueryExpression", 
       "showCommand", "enrichCommand", "enrichPolicyName", "enrichWithClause", 
       "sampleCommand", "changePointCommand", "forkCommand", "forkSubQueries", 
@@ -203,7 +204,7 @@ public class EsqlBaseParser extends ParserConfig {
       "LP", "RP", "UNQUOTED_IDENTIFIER", "QUOTED_IDENTIFIER", "EXPR_LINE_COMMENT", 
       "EXPR_MULTILINE_COMMENT", "EXPR_WS", "DEFAULT", "FILLNULL_LINE_COMMENT", 
       "FILLNULL_MULTILINE_COMMENT", "FILLNULL_WS", "METADATA", "UNQUOTED_SOURCE", 
-      "DEV_TABLE_FUNCTION_NAME", "FROM_LINE_COMMENT", "FROM_MULTILINE_COMMENT", 
+      "DEV_SOURCE_FUNCTION_NAME", "FROM_LINE_COMMENT", "FROM_MULTILINE_COMMENT", 
       "FROM_WS", "FORK_WS", "FORK_LINE_COMMENT", "FORK_MULTILINE_COMMENT", 
       "LET_LINE_COMMENT", "LET_MULTILINE_COMMENT", "LET_WS", "GROUP", "SCORE", 
       "KEY", "FUSE_LINE_COMMENT", "FUSE_MULTILINE_COMMENT", "FUSE_WS", "INLINE_STATS", 
@@ -1698,8 +1699,8 @@ public class EsqlBaseParser extends ParserConfig {
     public SubqueryContext subquery() {
       return getRuleContext(SubqueryContext.class,0);
     }
-    public TableFunctionContext tableFunction() {
-      return getRuleContext(TableFunctionContext.class,0);
+    public SourceFunctionContext sourceFunction() {
+      return getRuleContext(SourceFunctionContext.class,0);
     }
     @SuppressWarnings("this-escape")
     public IndexPatternOrSubqueryContext(ParserRuleContext parent, int invokingState) {
@@ -1746,7 +1747,7 @@ public class EsqlBaseParser extends ParserConfig {
         enterOuterAlt(_localctx, 3);
         {
         setState(410);
-        tableFunction();
+        sourceFunction();
         }
         break;
       }
@@ -1763,43 +1764,43 @@ public class EsqlBaseParser extends ParserConfig {
   }
 
   @SuppressWarnings("CheckReturnValue")
-  public static class TableFunctionContext extends ParserRuleContext {
+  public static class SourceFunctionContext extends ParserRuleContext {
     public Token name;
     public TerminalNode RP() { return getToken(EsqlBaseParser.RP, 0); }
-    public TerminalNode DEV_TABLE_FUNCTION_NAME() { return getToken(EsqlBaseParser.DEV_TABLE_FUNCTION_NAME, 0); }
-    public List<TableFunctionArgumentContext> tableFunctionArgument() {
-      return getRuleContexts(TableFunctionArgumentContext.class);
+    public TerminalNode DEV_SOURCE_FUNCTION_NAME() { return getToken(EsqlBaseParser.DEV_SOURCE_FUNCTION_NAME, 0); }
+    public List<SourceFunctionArgumentContext> sourceFunctionArgument() {
+      return getRuleContexts(SourceFunctionArgumentContext.class);
     }
-    public TableFunctionArgumentContext tableFunctionArgument(int i) {
-      return getRuleContext(TableFunctionArgumentContext.class,i);
+    public SourceFunctionArgumentContext sourceFunctionArgument(int i) {
+      return getRuleContext(SourceFunctionArgumentContext.class,i);
     }
     public List<TerminalNode> COMMA() { return getTokens(EsqlBaseParser.COMMA); }
     public TerminalNode COMMA(int i) {
       return getToken(EsqlBaseParser.COMMA, i);
     }
     @SuppressWarnings("this-escape")
-    public TableFunctionContext(ParserRuleContext parent, int invokingState) {
+    public SourceFunctionContext(ParserRuleContext parent, int invokingState) {
       super(parent, invokingState);
     }
-    @Override public int getRuleIndex() { return RULE_tableFunction; }
+    @Override public int getRuleIndex() { return RULE_sourceFunction; }
     @Override
     public void enterRule(ParseTreeListener listener) {
-      if ( listener instanceof EsqlBaseParserListener ) ((EsqlBaseParserListener)listener).enterTableFunction(this);
+      if ( listener instanceof EsqlBaseParserListener ) ((EsqlBaseParserListener)listener).enterSourceFunction(this);
     }
     @Override
     public void exitRule(ParseTreeListener listener) {
-      if ( listener instanceof EsqlBaseParserListener ) ((EsqlBaseParserListener)listener).exitTableFunction(this);
+      if ( listener instanceof EsqlBaseParserListener ) ((EsqlBaseParserListener)listener).exitSourceFunction(this);
     }
     @Override
     public <T> T accept(ParseTreeVisitor<? extends T> visitor) {
-      if ( visitor instanceof EsqlBaseParserVisitor ) return ((EsqlBaseParserVisitor<? extends T>)visitor).visitTableFunction(this);
+      if ( visitor instanceof EsqlBaseParserVisitor ) return ((EsqlBaseParserVisitor<? extends T>)visitor).visitSourceFunction(this);
       else return visitor.visitChildren(this);
     }
   }
 
-  public final TableFunctionContext tableFunction() throws RecognitionException {
-    TableFunctionContext _localctx = new TableFunctionContext(_ctx, getState());
-    enterRule(_localctx, 32, RULE_tableFunction);
+  public final SourceFunctionContext sourceFunction() throws RecognitionException {
+    SourceFunctionContext _localctx = new SourceFunctionContext(_ctx, getState());
+    enterRule(_localctx, 32, RULE_sourceFunction);
     int _la;
     try {
       enterOuterAlt(_localctx, 1);
@@ -1807,14 +1808,14 @@ public class EsqlBaseParser extends ParserConfig {
       setState(413);
       if (!(this.isDevVersion())) throw new FailedPredicateException(this, "this.isDevVersion()");
       setState(414);
-      ((TableFunctionContext)_localctx).name = match(DEV_TABLE_FUNCTION_NAME);
+      ((SourceFunctionContext)_localctx).name = match(DEV_SOURCE_FUNCTION_NAME);
       setState(423);
       _errHandler.sync(this);
       _la = _input.LA(1);
       if (((((_la - 69)) & ~0x3f) == 0 && ((1L << (_la - 69)) & 3378799232155649L) != 0)) {
         {
         setState(415);
-        tableFunctionArgument();
+        sourceFunctionArgument();
         setState(420);
         _errHandler.sync(this);
         _la = _input.LA(1);
@@ -1824,7 +1825,7 @@ public class EsqlBaseParser extends ParserConfig {
           setState(416);
           match(COMMA);
           setState(417);
-          tableFunctionArgument();
+          sourceFunctionArgument();
           }
           }
           setState(422);
@@ -1850,7 +1851,7 @@ public class EsqlBaseParser extends ParserConfig {
   }
 
   @SuppressWarnings("CheckReturnValue")
-  public static class TableFunctionArgumentContext extends ParserRuleContext {
+  public static class SourceFunctionArgumentContext extends ParserRuleContext {
     public IdentifierContext identifier() {
       return getRuleContext(IdentifierContext.class,0);
     }
@@ -1861,28 +1862,28 @@ public class EsqlBaseParser extends ParserConfig {
       return getRuleContext(MapExpressionContext.class,0);
     }
     @SuppressWarnings("this-escape")
-    public TableFunctionArgumentContext(ParserRuleContext parent, int invokingState) {
+    public SourceFunctionArgumentContext(ParserRuleContext parent, int invokingState) {
       super(parent, invokingState);
     }
-    @Override public int getRuleIndex() { return RULE_tableFunctionArgument; }
+    @Override public int getRuleIndex() { return RULE_sourceFunctionArgument; }
     @Override
     public void enterRule(ParseTreeListener listener) {
-      if ( listener instanceof EsqlBaseParserListener ) ((EsqlBaseParserListener)listener).enterTableFunctionArgument(this);
+      if ( listener instanceof EsqlBaseParserListener ) ((EsqlBaseParserListener)listener).enterSourceFunctionArgument(this);
     }
     @Override
     public void exitRule(ParseTreeListener listener) {
-      if ( listener instanceof EsqlBaseParserListener ) ((EsqlBaseParserListener)listener).exitTableFunctionArgument(this);
+      if ( listener instanceof EsqlBaseParserListener ) ((EsqlBaseParserListener)listener).exitSourceFunctionArgument(this);
     }
     @Override
     public <T> T accept(ParseTreeVisitor<? extends T> visitor) {
-      if ( visitor instanceof EsqlBaseParserVisitor ) return ((EsqlBaseParserVisitor<? extends T>)visitor).visitTableFunctionArgument(this);
+      if ( visitor instanceof EsqlBaseParserVisitor ) return ((EsqlBaseParserVisitor<? extends T>)visitor).visitSourceFunctionArgument(this);
       else return visitor.visitChildren(this);
     }
   }
 
-  public final TableFunctionArgumentContext tableFunctionArgument() throws RecognitionException {
-    TableFunctionArgumentContext _localctx = new TableFunctionArgumentContext(_ctx, getState());
-    enterRule(_localctx, 34, RULE_tableFunctionArgument);
+  public final SourceFunctionArgumentContext sourceFunctionArgument() throws RecognitionException {
+    SourceFunctionArgumentContext _localctx = new SourceFunctionArgumentContext(_ctx, getState());
+    enterRule(_localctx, 34, RULE_sourceFunctionArgument);
     try {
       setState(430);
       _errHandler.sync(this);
@@ -11597,7 +11598,7 @@ public class EsqlBaseParser extends ParserConfig {
     case 4:
       return processingCommand_sempred((ProcessingCommandContext)_localctx, predIndex);
     case 16:
-      return tableFunction_sempred((TableFunctionContext)_localctx, predIndex);
+      return sourceFunction_sempred((SourceFunctionContext)_localctx, predIndex);
     case 19:
       return subquerySourceCommand_sempred((SubquerySourceCommandContext)_localctx, predIndex);
     case 30:
@@ -11650,7 +11651,7 @@ public class EsqlBaseParser extends ParserConfig {
     }
     return true;
   }
-  private boolean tableFunction_sempred(TableFunctionContext _localctx, int predIndex) {
+  private boolean sourceFunction_sempred(SourceFunctionContext _localctx, int predIndex) {
     switch (predIndex) {
     case 8:
       return this.isDevVersion();

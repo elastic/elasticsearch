@@ -26,9 +26,9 @@ import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunction;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunctionInvocation;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunctionSignature;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunction;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionInvocation;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionSignature;
 import org.junit.Before;
 
 import java.util.ArrayList;
@@ -44,7 +44,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 
 /**
- * The table function facility driven by a query, with a function that exists only here.
+ * The source function facility driven by a query, with a function that exists only here.
  * <p>
  * Everything else covering this facility stops at a plan: the parser tests stop at the unresolved call, the
  * resolver tests start from a hand-built one. Neither notices if the resolver stops being called at all —
@@ -55,12 +55,12 @@ import static org.hamcrest.Matchers.hasSize;
  * The function is defined in the test rather than being one that ships, because that is the only way to show the
  * shared path was not shaped by a real function's needs.
  */
-public class TableFunctionFacilityIT extends AbstractEsqlIntegTestCase {
+public class SourceFunctionFacilityIT extends AbstractEsqlIntegTestCase {
 
     /** Registers the test function in place of this node's set, which on this branch is empty anyway. */
-    public static final class EsqlWithTestTableFunction extends EsqlPluginWithEnterpriseOrTrialLicense {
+    public static final class EsqlWithTestSourceFunction extends EsqlPluginWithEnterpriseOrTrialLicense {
         @Override
-        protected List<TableFunction> tableFunctions() {
+        protected List<SourceFunction> sourceFunctions() {
             return List.of(new Letters(), new Indexed());
         }
     }
@@ -70,7 +70,12 @@ public class TableFunctionFacilityIT extends AbstractEsqlIntegTestCase {
      * its rows and its row count, so a test can tell the argument reached it. It builds its leaf by hand, which is
      * all the facility asks for: {@code toRelation} completes with any {@link LeafPlan}.
      */
-    private static final class Letters implements TableFunction {
+    private static final class Letters implements SourceFunction {
+
+        @Override
+        public SourceFunction.Authorization authorization() {
+            return SourceFunction.Authorization.NONE;
+        }
 
         @Override
         public String name() {
@@ -78,13 +83,13 @@ public class TableFunctionFacilityIT extends AbstractEsqlIntegTestCase {
         }
 
         @Override
-        public TableFunctionSignature signature() {
-            return TableFunctionSignature.of(TableFunctionSignature.name("of"));
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.name("of"));
         }
 
         @Override
         public void toRelation(
-            TableFunctionInvocation call,
+            SourceFunctionInvocation call,
             List<NamedExpression> metadataFields,
             ProjectMetadata projectMetadata,
             ActionListener<LeafPlan> listener
@@ -118,7 +123,12 @@ public class TableFunctionFacilityIT extends AbstractEsqlIntegTestCase {
      * this leaf arrives at the analyzer still unresolved, while every function that builds its own relation goes
      * on passing.
      */
-    private static final class Indexed implements TableFunction {
+    private static final class Indexed implements SourceFunction {
+
+        @Override
+        public SourceFunction.Authorization authorization() {
+            return SourceFunction.Authorization.ENGINE;
+        }
 
         @Override
         public String name() {
@@ -126,13 +136,13 @@ public class TableFunctionFacilityIT extends AbstractEsqlIntegTestCase {
         }
 
         @Override
-        public TableFunctionSignature signature() {
-            return TableFunctionSignature.of(TableFunctionSignature.name("pattern"));
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.name("pattern"));
         }
 
         @Override
         public void toRelation(
-            TableFunctionInvocation call,
+            SourceFunctionInvocation call,
             List<NamedExpression> metadataFields,
             ProjectMetadata projectMetadata,
             ActionListener<LeafPlan> listener
@@ -156,12 +166,12 @@ public class TableFunctionFacilityIT extends AbstractEsqlIntegTestCase {
     protected Collection<Class<? extends Plugin>> nodePlugins() {
         List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
         plugins.remove(EsqlPluginWithEnterpriseOrTrialLicense.class);
-        return CollectionUtils.appendToCopy(plugins, EsqlWithTestTableFunction.class);
+        return CollectionUtils.appendToCopy(plugins, EsqlWithTestSourceFunction.class);
     }
 
     @Before
     public void checkCapability() {
-        assumeTrue("table functions are snapshot-only", EsqlCapabilities.Cap.FROM_TABLE_FUNCTION.isEnabled());
+        assumeTrue("source functions are snapshot-only", EsqlCapabilities.Cap.FROM_SOURCE_FUNCTION.isEnabled());
     }
 
     /** The whole path: a parsed query, a registered function, rows out. */
@@ -205,7 +215,7 @@ public class TableFunctionFacilityIT extends AbstractEsqlIntegTestCase {
     /**
      * A leaf that binds no metadata still answers a METADATA clause, because the analyzer fills a name absent
      * from a leaf's output with null. A function that binds no metadata leans on that, and nothing else in the
-     * tree exercises the claim over a table function.
+     * tree exercises the claim over a source function.
      */
     public void testMetadataOverAFunctionIsNullFilled() {
         try (EsqlQueryResponse response = run("FROM letters(\"ab\") METADATA _index | KEEP letter, _index")) {
@@ -238,7 +248,7 @@ public class TableFunctionFacilityIT extends AbstractEsqlIntegTestCase {
     /** An unknown name is answered by the facility, at the call, rather than read as a missing index. */
     public void testAnUnknownFunctionNamesTheOnesThatExist() {
         var e = expectThrows(ParsingException.class, () -> run("FROM nosuchfunction(\"a\")").close());
-        assertThat(e.getMessage(), containsString("unknown table function [nosuchfunction]"));
+        assertThat(e.getMessage(), containsString("unknown source function [nosuchfunction]"));
         assertThat(e.getMessage(), containsString("letters"));
     }
 

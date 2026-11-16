@@ -170,9 +170,9 @@ import org.elasticsearch.xpack.esql.querydsl.query.SingleValueQuery;
 import org.elasticsearch.xpack.esql.querylog.EsqlQueryLog;
 import org.elasticsearch.xpack.esql.session.EsqlLicenseChecker;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunction;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunctionRegistry;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunctionResolver;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunction;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionRegistry;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionResolver;
 import org.elasticsearch.xpack.esql.view.DeleteViewAction;
 import org.elasticsearch.xpack.esql.view.GetViewAction;
 import org.elasticsearch.xpack.esql.view.MlAnomaliesView;
@@ -556,8 +556,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         EsqlFunctionRegistry functionRegistry = new EsqlFunctionRegistry();
         // Already-constructed functions, so one that needs a collaborator is handed it here rather than the
         // registry acquiring one on every function's behalf.
-        TableFunctionResolver tableFunctionResolver = new TableFunctionResolver(
-            new TableFunctionRegistry(tableFunctions()),
+        SourceFunctionResolver sourceFunctionResolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(sourceFunctions()),
             services.threadPool().executor(ThreadPool.Names.SEARCH)
         );
         EsqlParser parser = new EsqlParser(new EsqlConfig(functionRegistry));
@@ -687,7 +687,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 maxDiscoveredFiles::get,
                 maxGlobExpansion::get,
                 maxListedObjects::get,
-                tableFunctionResolver
+                sourceFunctionResolver
             ),
             new ExchangeService(
                 services.clusterService().getSettings(),
@@ -1022,10 +1022,10 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
     }
 
     /**
-     * The table functions this node registers. None by default.
+     * The source functions this node registers. None by default.
      * <p>
      * A seam rather than a constant so that a function can be registered without the facility naming one, and so
-     * that a test can register a set of its own: {@code TableFunctionFacilityIT} overrides this to drive the
+     * that a test can register a set of its own: {@code SourceFunctionFacilityIT} overrides this to drive the
      * facility through real queries with a function that exists only in that test. An override <b>replaces</b>
      * this set rather than adding to it, which is why the method is not named for extras. The precedent for a
      * protected hook on this plugin is {@link #loadMetricsCollectors} and {@code getLicenseState}, both overridden
@@ -1035,7 +1035,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
      * already-constructed functions rather than names: a function that has to ask the cluster something is handed
      * what it needs at registration, and the facility itself never acquires anything.
      */
-    protected List<TableFunction> tableFunctions() {
+    protected List<SourceFunction> sourceFunctions() {
         return List.of();
     }
 

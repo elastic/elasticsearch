@@ -12,9 +12,9 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
-import org.elasticsearch.xpack.esql.plan.logical.UnresolvedTableFunctionRelation;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunctionArgument;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunctionInvocation;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedSourceFunctionRelation;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionArgument;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionInvocation;
 import org.junit.Before;
 
 import java.util.ArrayList;
@@ -33,8 +33,8 @@ import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
- * Table functions in a {@code FROM} source list, as far as the parser takes them: any name followed by {@code (}
- * becomes an {@link UnresolvedTableFunctionRelation} carrying the call verbatim, which analysis later replaces
+ * Source functions in a {@code FROM} source list, as far as the parser takes them: any name followed by {@code (}
+ * becomes an {@link UnresolvedSourceFunctionRelation} carrying the call verbatim, which analysis later replaces
  * with whatever relation the named function returns.
  * <p>
  * So these tests read the folded arguments off the parsed plan rather than inferring them from a refusal. The
@@ -42,28 +42,28 @@ import static org.hamcrest.Matchers.startsWith;
  * tests pass with no function registered at all. What a particular function then makes of a call is that
  * function's own test.
  */
-public class TableFunctionParserTests extends AbstractStatementParserTests {
+public class SourceFunctionParserTests extends AbstractStatementParserTests {
 
     @Before
     public void checkCapability() {
-        assumeTrue("requires table functions in FROM", EsqlCapabilities.Cap.FROM_TABLE_FUNCTION.isEnabled());
+        assumeTrue("requires source functions in FROM", EsqlCapabilities.Cap.FROM_SOURCE_FUNCTION.isEnabled());
     }
 
-    /** Every table-function call in the plan, in plan order. */
-    private List<TableFunctionInvocation> calls(String query) {
-        List<TableFunctionInvocation> found = new ArrayList<>();
+    /** Every source-function call in the plan, in plan order. */
+    private List<SourceFunctionInvocation> calls(String query) {
+        List<SourceFunctionInvocation> found = new ArrayList<>();
         query(query).forEachDown(node -> {
-            if (node instanceof UnresolvedTableFunctionRelation leaf) {
+            if (node instanceof UnresolvedSourceFunctionRelation leaf) {
                 found.add(leaf.call());
             }
         });
         return found;
     }
 
-    private UnresolvedTableFunctionRelation onlyLeaf(String query) {
-        List<UnresolvedTableFunctionRelation> found = new ArrayList<>();
+    private UnresolvedSourceFunctionRelation onlyLeaf(String query) {
+        List<UnresolvedSourceFunctionRelation> found = new ArrayList<>();
         query(query).forEachDown(node -> {
-            if (node instanceof UnresolvedTableFunctionRelation leaf) {
+            if (node instanceof UnresolvedSourceFunctionRelation leaf) {
                 found.add(leaf);
             }
         });
@@ -71,14 +71,14 @@ public class TableFunctionParserTests extends AbstractStatementParserTests {
         return found.get(0);
     }
 
-    private TableFunctionInvocation onlyCall(String query) {
+    private SourceFunctionInvocation onlyCall(String query) {
         return onlyLeaf(query).call();
     }
 
-    private TableFunctionInvocation onlyCall(String query, QueryParams params) {
-        List<TableFunctionInvocation> found = new ArrayList<>();
+    private SourceFunctionInvocation onlyCall(String query, QueryParams params) {
+        List<SourceFunctionInvocation> found = new ArrayList<>();
         query(query, params).forEachDown(node -> {
-            if (node instanceof UnresolvedTableFunctionRelation leaf) {
+            if (node instanceof UnresolvedSourceFunctionRelation leaf) {
                 found.add(leaf.call());
             }
         });
@@ -86,16 +86,16 @@ public class TableFunctionParserTests extends AbstractStatementParserTests {
         return found.get(0);
     }
 
-    private static List<String> argumentValues(TableFunctionInvocation call) {
+    private static List<String> argumentValues(SourceFunctionInvocation call) {
         return call.arguments()
             .stream()
-            .filter(a -> a instanceof TableFunctionArgument.Name)
-            .map(a -> ((TableFunctionArgument.Name) a).value())
+            .filter(a -> a instanceof SourceFunctionArgument.Name)
+            .map(a -> ((SourceFunctionArgument.Name) a).value())
             .toList();
     }
 
     public void testCallWithPayload() {
-        TableFunctionInvocation call = onlyCall("FROM EXAMPLE(my_source, \"res\", {\"resource\": \"s3://bucket/data/*.parquet\"})");
+        SourceFunctionInvocation call = onlyCall("FROM EXAMPLE(my_source, \"res\", {\"resource\": \"s3://bucket/data/*.parquet\"})");
         assertThat(call.name(), equalTo("EXAMPLE"));
         assertThat(argumentValues(call), equalTo(List.of("my_source", "res")));
         assertThat(call.name(1), equalTo("res"));
@@ -107,7 +107,7 @@ public class TableFunctionParserTests extends AbstractStatementParserTests {
      * difference — while a one-child union would reach the optimizer and every rule that matches on one.
      */
     public void testALoneCallStandsAloneRatherThanUnderAUnion() {
-        as(query("FROM EXAMPLE(my_source, \"res\")"), UnresolvedTableFunctionRelation.class);
+        as(query("FROM EXAMPLE(my_source, \"res\")"), UnresolvedSourceFunctionRelation.class);
     }
 
     /** The name is kept as typed, for diagnostics; the registry is what matches without regard to case. */
@@ -226,7 +226,7 @@ public class TableFunctionParserTests extends AbstractStatementParserTests {
      * as the text "null" or drop it, which would change the list a function is handed.
      */
     public void testANullElementInAParameterListSurvivesTheFold() {
-        TableFunctionInvocation call = onlyCall(
+        SourceFunctionInvocation call = onlyCall(
             "FROM EXAMPLE(my_source, \"res\", {\"file_exclusions\": ?p})",
             new QueryParams(List.of(new QueryParam("p", Arrays.asList("a", null), DataType.KEYWORD, ParserUtils.ParamClassification.VALUE)))
         );
@@ -252,14 +252,14 @@ public class TableFunctionParserTests extends AbstractStatementParserTests {
         assertThat(union.children(), hasSize(2));
         assertThat(as(union.children().get(0), UnresolvedRelation.class).indexPattern().indexPattern(), equalTo("foo,bar*"));
         assertThat(
-            argumentValues(as(union.children().get(1), UnresolvedTableFunctionRelation.class).call()),
+            argumentValues(as(union.children().get(1), UnresolvedSourceFunctionRelation.class).call()),
             equalTo(List.of("my_source", "res"))
         );
     }
 
-    /** METADATA names reach the leaf, so a table function carries them exactly as a pattern does. */
+    /** METADATA names reach the leaf, so a source function carries them exactly as a pattern does. */
     public void testFollowedByMetadata() {
-        UnresolvedTableFunctionRelation leaf = onlyLeaf("FROM EXAMPLE(my_source, \"res\", {\"resource\": \"x\"}) METADATA _index");
+        UnresolvedSourceFunctionRelation leaf = onlyLeaf("FROM EXAMPLE(my_source, \"res\", {\"resource\": \"x\"}) METADATA _index");
         assertThat(leaf.metadataFields().stream().map(NamedExpression::name).toList(), equalTo(List.of("_index")));
     }
 
@@ -271,7 +271,7 @@ public class TableFunctionParserTests extends AbstractStatementParserTests {
     }
 
     public void testTwoCallsInOneSourceList() {
-        List<TableFunctionInvocation> found = calls(
+        List<SourceFunctionInvocation> found = calls(
             "FROM EXAMPLE(a, \"res\", {\"resource\": \"x\"}), EXAMPLE(b, \"res\", {\"resource\": \"y\"})"
         );
         assertThat(found, hasSize(2));
@@ -282,12 +282,12 @@ public class TableFunctionParserTests extends AbstractStatementParserTests {
      * One call written once is one leaf, even where a later command reaches it more than once. {@code FORK} hands
      * every branch the one plan above it, so walking down from the {@code Fork} arrives at the same leaf object
      * once per branch. Anything collecting calls out of a plan has to count distinct leaves rather than arrivals,
-     * which is what {@code TableFunctionResolver} does and what this pins.
+     * which is what {@code SourceFunctionResolver} does and what this pins.
      */
     public void testAForkReachesTheOneLeafOncePerBranch() {
-        List<UnresolvedTableFunctionRelation> found = new ArrayList<>();
+        List<UnresolvedSourceFunctionRelation> found = new ArrayList<>();
         query("FROM EXAMPLE(a) | FORK (WHERE x == 1) (WHERE x == 2)").forEachDown(node -> {
-            if (node instanceof UnresolvedTableFunctionRelation leaf) {
+            if (node instanceof UnresolvedSourceFunctionRelation leaf) {
                 found.add(leaf);
             }
         });
@@ -305,14 +305,14 @@ public class TableFunctionParserTests extends AbstractStatementParserTests {
         assertThat(onlyCall("FROM EXAMPLE({\"a\": 1}, name)").arguments(), hasSize(2));
         assertThat(onlyCall("FROM EXAMPLE({\"a\": 1}, {\"b\": 2})").arguments(), hasSize(2));
 
-        TableFunctionInvocation call = onlyCall("FROM EXAMPLE({\"a\": 1}, name)");
-        assertThat(call.arguments().get(0), instanceOf(TableFunctionArgument.NamedValues.class));
-        assertThat(call.arguments().get(1), instanceOf(TableFunctionArgument.Name.class));
+        SourceFunctionInvocation call = onlyCall("FROM EXAMPLE({\"a\": 1}, name)");
+        assertThat(call.arguments().get(0), instanceOf(SourceFunctionArgument.NamedValues.class));
+        assertThat(call.arguments().get(1), instanceOf(SourceFunctionArgument.Name.class));
     }
 
     /** An optional argument is the last one a signature declares, so a call may stop before it. */
     public void testOptionsMayBeOmitted() {
-        TableFunctionInvocation call = onlyCall("FROM EXAMPLE(my_source, \"s3://bucket/a.parquet\")");
+        SourceFunctionInvocation call = onlyCall("FROM EXAMPLE(my_source, \"s3://bucket/a.parquet\")");
         assertThat(call.name(0), equalTo("my_source"));
         assertThat(call.name(1), equalTo("s3://bucket/a.parquet"));
         assertThat(call.namedValues(2), nullValue());
@@ -358,12 +358,12 @@ public class TableFunctionParserTests extends AbstractStatementParserTests {
 
     /**
      * A source pattern character cannot begin a call, so the lookahead that spots one must not fire on a
-     * pattern that happens to be followed by a parenthesis. Such a query was an error before table functions
+     * pattern that happens to be followed by a parenthesis. Such a query was an error before source functions
      * existed and stays one — but as a malformed source list, not as a call to a function nobody registered.
      */
     public void testPatternFollowedByParenthesisIsNotACall() {
         ParsingException e = expectThrows(ParsingException.class, () -> query("FROM foo*(a)"));
-        assertThat(e.getMessage(), not(containsString("unknown table function")));
+        assertThat(e.getMessage(), not(containsString("unknown source function")));
     }
 
     /** A parenthesis opening a subquery still opens one: the new lookahead only fires when a name precedes it. */
@@ -379,11 +379,11 @@ public class TableFunctionParserTests extends AbstractStatementParserTests {
      * TS admits the same source list as FROM, so a call reaches it and is refused there with its own wording
      * rather than the subquery message that shares the branch.
      */
-    public void testTimeSeriesCommandRefusesALoneTableFunction() {
-        expectError("TS numbers(a)", "Table functions are not supported in TS command");
+    public void testTimeSeriesCommandRefusesALoneSourceFunction() {
+        expectError("TS numbers(a)", "Source functions are not supported in TS command");
     }
 
-    public void testTimeSeriesCommandRefusesATableFunctionBesideAPattern() {
-        expectError("TS foo, numbers(a)", "Table functions are not supported in TS command");
+    public void testTimeSeriesCommandRefusesASourceFunctionBesideAPattern() {
+        expectError("TS foo, numbers(a)", "Source functions are not supported in TS command");
     }
 }

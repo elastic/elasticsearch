@@ -4,7 +4,7 @@
  * 2.0; you may not use this file except in compliance with the Elastic License
  * 2.0.
  */
-package org.elasticsearch.xpack.esql.tablefunction;
+package org.elasticsearch.xpack.esql.sourcefunction;
 
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
@@ -16,7 +16,7 @@ import java.util.TreeMap;
 import java.util.regex.Pattern;
 
 /**
- * The table functions a source list may call, by name.
+ * The source functions a source list may call, by name.
  * <p>
  * Built once at startup and identical on every node: nothing here consults cluster state, and a call's name
  * carries no privilege of its own. Built from a list of already-constructed functions, so a function that needs
@@ -25,12 +25,12 @@ import java.util.regex.Pattern;
  * <b>It may legitimately be empty.</b> A node registering no function is a working state, not a half-built one,
  * and {@code resolve} answers for that case in its own words rather than listing an empty set.
  */
-public final class TableFunctionRegistry {
+public final class SourceFunctionRegistry {
 
-    private final Map<String, TableFunction> byName;
+    private final Map<String, SourceFunction> byName;
 
     /**
-     * The shape a call can be written in, which is {@code DEV_TABLE_FUNCTION_NAME} without its trailing {@code (}:
+     * The shape a call can be written in, which is {@code DEV_SOURCE_FUNCTION_NAME} without its trailing {@code (}:
      * {@code LETTER UNQUOTED_ID_BODY*}, where {@code LETTER} is {@code [a-z]} and {@code UNQUOTED_ID_BODY} is a
      * letter, a digit or an underscore. Checked at registration because a name outside it is not refused anywhere
      * else — it simply never lexes as a call, so {@code FROM _x(a)} reads as an index pattern and a stray {@code (},
@@ -38,23 +38,23 @@ public final class TableFunctionRegistry {
      */
     private static final Pattern LEXABLE_NAME = Pattern.compile("[a-z][a-z0-9_]*");
 
-    public TableFunctionRegistry(List<TableFunction> functions) {
+    public SourceFunctionRegistry(List<SourceFunction> functions) {
         // TreeMap with a case-insensitive comparator: a user may write a name in any case, as they may for every
         // other name in the language, and the sorted key order is what an unknown-name error lists.
-        Map<String, TableFunction> map = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-        for (TableFunction function : functions) {
+        Map<String, SourceFunction> map = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (SourceFunction function : functions) {
             String name = function.name();
             if (name.equals(name.toLowerCase(Locale.ROOT)) == false) {
-                throw new IllegalStateException("table function name [" + name + "] must be lowercase");
+                throw new IllegalStateException("source function name [" + name + "] must be lowercase");
             }
             if (LEXABLE_NAME.matcher(name).matches() == false) {
                 throw new IllegalStateException(
-                    "table function name [" + name + "] must start with a letter and hold only letters, digits and underscores"
+                    "source function name [" + name + "] must start with a letter and hold only letters, digits and underscores"
                 );
             }
-            TableFunction previous = map.put(name, function);
+            SourceFunction previous = map.put(name, function);
             if (previous != null) {
-                throw new IllegalStateException("duplicate table function [" + name + "]");
+                throw new IllegalStateException("duplicate source function [" + name + "]");
             }
         }
         this.byName = map;
@@ -65,18 +65,18 @@ public final class TableFunctionRegistry {
      *
      * @throws ParsingException if no function has that name
      */
-    public TableFunction resolve(Source source, String name) {
-        TableFunction function = byName.get(name);
+    public SourceFunction resolve(Source source, String name) {
+        SourceFunction function = byName.get(name);
         if (function == null) {
             // Its own arm when nothing is registered: "expected one of []" reads as a bug in the engine rather
             // than as the answer to what the user asked, and on a build with no function registered it is the
             // only message this method can produce.
             if (byName.isEmpty()) {
-                throw new ParsingException(source, "no table functions are registered, so [{}] cannot be used here", name);
+                throw new ParsingException(source, "no source functions are registered, so [{}] cannot be used here", name);
             }
             throw new ParsingException(
                 source,
-                "unknown table function [{}], expected one of [{}]",
+                "unknown source function [{}], expected one of [{}]",
                 name,
                 String.join(", ", byName.keySet())
             );

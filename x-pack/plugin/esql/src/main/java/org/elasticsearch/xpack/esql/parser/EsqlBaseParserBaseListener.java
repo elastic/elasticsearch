@@ -230,25 +230,25 @@ public class EsqlBaseParserBaseListener implements EsqlBaseParserListener {
    *
    * <p>The default implementation does nothing.</p>
    */
-  @Override public void enterTableFunction(EsqlBaseParser.TableFunctionContext ctx) { }
+  @Override public void enterSourceFunction(EsqlBaseParser.SourceFunctionContext ctx) { }
   /**
    * {@inheritDoc}
    *
    * <p>The default implementation does nothing.</p>
    */
-  @Override public void exitTableFunction(EsqlBaseParser.TableFunctionContext ctx) { }
+  @Override public void exitSourceFunction(EsqlBaseParser.SourceFunctionContext ctx) { }
   /**
    * {@inheritDoc}
    *
    * <p>The default implementation does nothing.</p>
    */
-  @Override public void enterTableFunctionArgument(EsqlBaseParser.TableFunctionArgumentContext ctx) { }
+  @Override public void enterSourceFunctionArgument(EsqlBaseParser.SourceFunctionArgumentContext ctx) { }
   /**
    * {@inheritDoc}
    *
    * <p>The default implementation does nothing.</p>
    */
-  @Override public void exitTableFunctionArgument(EsqlBaseParser.TableFunctionArgumentContext ctx) { }
+  @Override public void exitSourceFunctionArgument(EsqlBaseParser.SourceFunctionArgumentContext ctx) { }
   /**
    * {@inheritDoc}
    *

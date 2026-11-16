@@ -11,8 +11,8 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunctionArgument;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunctionInvocation;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionArgument;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionInvocation;
 
 import java.util.List;
 import java.util.Map;
@@ -27,23 +27,23 @@ import static org.hamcrest.Matchers.not;
  * {@code nodeProperties()} and {@code toString()} reach {@code EXPLAIN} output, so neither may render one.
  * The sibling leaf {@code UnresolvedExternalRelation} pins the same property for the same reason.
  */
-public class UnresolvedTableFunctionRelationTests extends ESTestCase {
+public class UnresolvedSourceFunctionRelationTests extends ESTestCase {
 
     private static final String SECRET = "AKIAIOSFODNN7EXAMPLE";
 
-    private static UnresolvedTableFunctionRelation leafCarryingASecret() {
+    private static UnresolvedSourceFunctionRelation leafCarryingASecret() {
         return leafCarryingASecret(Source.EMPTY, List.of());
     }
 
-    private static UnresolvedTableFunctionRelation leafCarryingASecret(Source source, List<NamedExpression> metadataFields) {
-        return new UnresolvedTableFunctionRelation(
+    private static UnresolvedSourceFunctionRelation leafCarryingASecret(Source source, List<NamedExpression> metadataFields) {
+        return new UnresolvedSourceFunctionRelation(
             source,
-            new TableFunctionInvocation(
+            new SourceFunctionInvocation(
                 Source.EMPTY,
                 "somefunc",
                 List.of(
-                    new TableFunctionArgument.Name(Source.EMPTY, "a_name"),
-                    new TableFunctionArgument.NamedValues(Source.EMPTY, Map.of("access_key", SECRET))
+                    new SourceFunctionArgument.Name(Source.EMPTY, "a_name"),
+                    new SourceFunctionArgument.NamedValues(Source.EMPTY, Map.of("access_key", SECRET))
                 )
             ),
             metadataFields
@@ -51,7 +51,7 @@ public class UnresolvedTableFunctionRelationTests extends ESTestCase {
     }
 
     public void testNodePropertiesCarryTheNameAndNothingElse() {
-        UnresolvedTableFunctionRelation leaf = leafCarryingASecret();
+        UnresolvedSourceFunctionRelation leaf = leafCarryingASecret();
 
         assertThat(leaf.nodeProperties().size(), equalTo(1));
         assertThat(leaf.nodeProperties().get(0), equalTo("somefunc"));
@@ -73,7 +73,7 @@ public class UnresolvedTableFunctionRelationTests extends ESTestCase {
      */
     public void testToStringNamesTheMetadataItCarries() {
         List<NamedExpression> metadataFields = List.of(MetadataAttribute.create(Source.EMPTY, MetadataAttribute.INDEX));
-        UnresolvedTableFunctionRelation leaf = leafCarryingASecret(Source.EMPTY, metadataFields);
+        UnresolvedSourceFunctionRelation leaf = leafCarryingASecret(Source.EMPTY, metadataFields);
 
         assertThat(leaf.toString(), containsString("SOMEFUNC(...) METADATA"));
         assertThat(leaf.toString(), containsString(MetadataAttribute.INDEX));
@@ -85,8 +85,8 @@ public class UnresolvedTableFunctionRelationTests extends ESTestCase {
      * not ignore it would put them in different buckets of a map that is meant to find either from the other.
      */
     public void testEqualLeavesHashEqualEvenAtDifferentPositions() {
-        UnresolvedTableFunctionRelation here = leafCarryingASecret(new Source(1, 5, "SOMEFUNC(...)"), List.of());
-        UnresolvedTableFunctionRelation elsewhere = leafCarryingASecret(new Source(9, 2, "SOMEFUNC(...)"), List.of());
+        UnresolvedSourceFunctionRelation here = leafCarryingASecret(new Source(1, 5, "SOMEFUNC(...)"), List.of());
+        UnresolvedSourceFunctionRelation elsewhere = leafCarryingASecret(new Source(9, 2, "SOMEFUNC(...)"), List.of());
 
         assertThat(here, equalTo(elsewhere));
         assertThat(here.hashCode(), equalTo(elsewhere.hashCode()));
@@ -97,21 +97,21 @@ public class UnresolvedTableFunctionRelationTests extends ESTestCase {
      * rewrite fail the query instead of reading nothing: every stage that walks a plan asks these.
      */
     public void testItReportsItselfUnresolvedAndNamesTheFunction() {
-        UnresolvedTableFunctionRelation leaf = leafCarryingASecret();
+        UnresolvedSourceFunctionRelation leaf = leafCarryingASecret();
 
         assertThat(leaf.resolved(), equalTo(false));
         assertThat(leaf.expressionsResolved(), equalTo(false));
         assertThat(leaf.output(), empty());
-        assertThat(leaf.unresolvedMessage(), equalTo("Unresolved table function [somefunc]"));
+        assertThat(leaf.unresolvedMessage(), equalTo("Unresolved source function [somefunc]"));
     }
 
     /**
      * The leaf refuses to serialize, and that refusal is load-bearing elsewhere: it is the argument
-     * {@code TableFunctionArgument} gives for not being {@code Writeable} at all. The path is unreachable today —
+     * {@code SourceFunctionArgument} gives for not being {@code Writeable} at all. The path is unreachable today —
      * the resolver substitutes the relation during analysis, so no plan carrying one is ever sent.
      */
     public void testItRefusesToSerialize() {
-        UnresolvedTableFunctionRelation relation = leafCarryingASecret();
+        UnresolvedSourceFunctionRelation relation = leafCarryingASecret();
 
         expectThrows(UnsupportedOperationException.class, () -> relation.writeTo(null));
         expectThrows(UnsupportedOperationException.class, relation::getWriteableName);

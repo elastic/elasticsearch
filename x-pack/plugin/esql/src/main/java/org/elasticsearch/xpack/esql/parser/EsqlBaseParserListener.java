@@ -193,25 +193,25 @@ public interface EsqlBaseParserListener extends ParseTreeListener {
    */
   void exitIndexPatternOrSubquery(EsqlBaseParser.IndexPatternOrSubqueryContext ctx);
   /**
-   * Enter a parse tree produced by {@link EsqlBaseParser#tableFunction}.
+   * Enter a parse tree produced by {@link EsqlBaseParser#sourceFunction}.
    * @param ctx the parse tree
    */
-  void enterTableFunction(EsqlBaseParser.TableFunctionContext ctx);
+  void enterSourceFunction(EsqlBaseParser.SourceFunctionContext ctx);
   /**
-   * Exit a parse tree produced by {@link EsqlBaseParser#tableFunction}.
+   * Exit a parse tree produced by {@link EsqlBaseParser#sourceFunction}.
    * @param ctx the parse tree
    */
-  void exitTableFunction(EsqlBaseParser.TableFunctionContext ctx);
+  void exitSourceFunction(EsqlBaseParser.SourceFunctionContext ctx);
   /**
-   * Enter a parse tree produced by {@link EsqlBaseParser#tableFunctionArgument}.
+   * Enter a parse tree produced by {@link EsqlBaseParser#sourceFunctionArgument}.
    * @param ctx the parse tree
    */
-  void enterTableFunctionArgument(EsqlBaseParser.TableFunctionArgumentContext ctx);
+  void enterSourceFunctionArgument(EsqlBaseParser.SourceFunctionArgumentContext ctx);
   /**
-   * Exit a parse tree produced by {@link EsqlBaseParser#tableFunctionArgument}.
+   * Exit a parse tree produced by {@link EsqlBaseParser#sourceFunctionArgument}.
    * @param ctx the parse tree
    */
-  void exitTableFunctionArgument(EsqlBaseParser.TableFunctionArgumentContext ctx);
+  void exitSourceFunctionArgument(EsqlBaseParser.SourceFunctionArgumentContext ctx);
   /**
    * Enter a parse tree produced by {@link EsqlBaseParser#subquery}.
    * @param ctx the parse tree

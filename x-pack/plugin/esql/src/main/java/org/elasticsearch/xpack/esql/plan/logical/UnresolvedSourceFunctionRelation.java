@@ -12,16 +12,16 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunctionInvocation;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionInvocation;
 
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 
 /**
- * A table function standing in a source list: {@code FROM foo, SOMEFUNC(a_name, {"key": "value"})}.
+ * A source function standing in a source list: {@code FROM foo, SOMEFUNC(a_name, {"key": "value"})}.
  * The parser neither resolves the name nor checks the call against any signature — it does not know what functions
- * exist — so the call is parked here, and {@code TableFunctionResolver} replaces this leaf during analysis with
+ * exist — so the call is parked here, and {@code SourceFunctionResolver} replaces this leaf during analysis with
  * whatever relation the named function returns.
  * <p>
  * Deliberately NOT a {@link UnresolvedSourceRelation}: that marker is for traversals wanting any FROM-style leaf, and
@@ -31,18 +31,18 @@ import java.util.Objects;
  * telemetry mapper, which {@code Analyzer} and {@code Verifier.gatherMetrics} both walk, before the verifier's own
  * checks run — so the property to rely on is that it fails, not where.
  */
-public final class UnresolvedTableFunctionRelation extends LeafPlan implements Unresolvable {
+public final class UnresolvedSourceFunctionRelation extends LeafPlan implements Unresolvable {
 
-    private final TableFunctionInvocation call;
+    private final SourceFunctionInvocation call;
     private final List<NamedExpression> metadataFields;
 
     /**
      * @param call the call exactly as written: its name is not yet known to denote anything, and its arguments
      *             have not been checked against a signature
-     * @param metadataFields the source command's {@code METADATA} names, verbatim, so a table function carries
+     * @param metadataFields the source command's {@code METADATA} names, verbatim, so a source function carries
      *                       metadata exactly as a pattern does
      */
-    public UnresolvedTableFunctionRelation(Source source, TableFunctionInvocation call, List<NamedExpression> metadataFields) {
+    public UnresolvedSourceFunctionRelation(Source source, SourceFunctionInvocation call, List<NamedExpression> metadataFields) {
         super(source);
         this.call = Objects.requireNonNull(call, "call");
         this.metadataFields = Objects.requireNonNull(metadataFields, "metadataFields");
@@ -59,11 +59,11 @@ public final class UnresolvedTableFunctionRelation extends LeafPlan implements U
     }
 
     @Override
-    protected NodeInfo<UnresolvedTableFunctionRelation> info() {
-        return NodeInfo.create(this, UnresolvedTableFunctionRelation::new, call, metadataFields);
+    protected NodeInfo<UnresolvedSourceFunctionRelation> info() {
+        return NodeInfo.create(this, UnresolvedSourceFunctionRelation::new, call, metadataFields);
     }
 
-    public TableFunctionInvocation call() {
+    public SourceFunctionInvocation call() {
         return call;
     }
 
@@ -88,7 +88,7 @@ public final class UnresolvedTableFunctionRelation extends LeafPlan implements U
 
     @Override
     public String unresolvedMessage() {
-        return "Unresolved table function [" + call.name() + "]";
+        return "Unresolved source function [" + call.name() + "]";
     }
 
     @Override
@@ -105,7 +105,7 @@ public final class UnresolvedTableFunctionRelation extends LeafPlan implements U
         if (obj == null || getClass() != obj.getClass()) {
             return false;
         }
-        UnresolvedTableFunctionRelation other = (UnresolvedTableFunctionRelation) obj;
+        UnresolvedSourceFunctionRelation other = (UnresolvedSourceFunctionRelation) obj;
         return Objects.equals(call, other.call) && Objects.equals(metadataFields, other.metadataFields);
     }
 

@@ -4,7 +4,7 @@
  * 2.0; you may not use this file except in compliance with the Elastic License
  * 2.0.
  */
-package org.elasticsearch.xpack.esql.tablefunction;
+package org.elasticsearch.xpack.esql.sourcefunction;
 
 import org.elasticsearch.xpack.esql.core.tree.Source;
 
@@ -15,7 +15,7 @@ import java.util.Objects;
 import java.util.TreeSet;
 
 /**
- * One argument of a table-function invocation.
+ * One argument of a source-function invocation.
  * <p>
  * A flat list of these is the whole invocation, which is how a scalar function's arguments already work:
  * {@code ExpressionBuilder#visitFunctionExpression} appends a trailing map to the same list it collected the other
@@ -27,16 +27,16 @@ import java.util.TreeSet;
  * there would be nothing one could mean.
  * <p>
  * <b>Not {@code Writeable}.</b> An invocation never leaves the coordinator — it is rewritten into a leaf before the
- * plan is distributed, and {@code UnresolvedTableFunctionRelation} refuses to serialize for that reason. A function
+ * plan is distributed, and {@code UnresolvedSourceFunctionRelation} refuses to serialize for that reason. A function
  * whose leaf needs something at a data node puts that on the leaf, where a reader can see what travels.
  */
-public sealed interface TableFunctionArgument {
+public sealed interface SourceFunctionArgument {
 
     /** Where the argument was written, for the diagnostic a function raises about it. */
     Source source();
 
     /** A bare identifier, a backquoted one, or a quoted string — with any quoting removed. */
-    record Name(Source source, String value) implements TableFunctionArgument {
+    record Name(Source source, String value) implements SourceFunctionArgument {
         public Name {
             Objects.requireNonNull(source, "source");
             Objects.requireNonNull(value, "value");
@@ -48,7 +48,7 @@ public sealed interface TableFunctionArgument {
      * numbers, booleans, lists, or a nested map. An explicitly written {@code {}} is an empty map here, which a
      * function may well accept.
      */
-    record NamedValues(Source source, Map<String, Object> values) implements TableFunctionArgument {
+    record NamedValues(Source source, Map<String, Object> values) implements SourceFunctionArgument {
 
         public NamedValues {
             Objects.requireNonNull(source, "source");

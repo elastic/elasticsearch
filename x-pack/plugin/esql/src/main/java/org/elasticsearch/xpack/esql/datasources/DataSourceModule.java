@@ -74,7 +74,7 @@ public final class DataSourceModule implements Closeable {
      */
     private final Map<String, StorageProviderFactory> testConnectionStorageProbes;
     private final DataSourceCredentials credentials;
-    // TODO(#142815): backward-compat bridge — remove once table functions land.
+    // TODO(#142815): backward-compat bridge — remove once source functions land.
     private final Map<String, SourceOperatorFactoryProvider> pluginFactories;
     private final List<Closeable> managedCloseables;
     private final DataSourceCapabilities capabilities;
@@ -436,7 +436,7 @@ public final class DataSourceModule implements Closeable {
             }
 
             // TODO(#142815): operatorFactories() is a backward-compat bridge for plugins that haven't
-            // migrated to ExternalSourceFactory.operatorFactory(). Remove once table functions land.
+            // migrated to ExternalSourceFactory.operatorFactory(). Remove once source functions land.
             Map<String, SourceOperatorFactoryProvider> newOperatorFactories = plugin.operatorFactories(settings);
             if (newOperatorFactories.isEmpty() == false) {
                 for (Map.Entry<String, SourceOperatorFactoryProvider> entry : newOperatorFactories.entrySet()) {

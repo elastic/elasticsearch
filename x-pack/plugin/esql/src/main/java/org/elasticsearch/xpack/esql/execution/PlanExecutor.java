@@ -55,8 +55,8 @@ import org.elasticsearch.xpack.esql.session.EsqlSession;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.session.Result;
 import org.elasticsearch.xpack.esql.session.Versioned;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunctionRegistry;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunctionResolver;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionRegistry;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionResolver;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetry;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetryManager;
@@ -93,7 +93,7 @@ public class PlanExecutor {
     private final IntSupplier maxGlobExpansion;
     @Nullable
     private final IntSupplier maxListedObjects;
-    private final TableFunctionResolver tableFunctionResolver;
+    private final SourceFunctionResolver sourceFunctionResolver;
 
     public PlanExecutor(
         IndexResolver indexResolver,
@@ -125,7 +125,7 @@ public class PlanExecutor {
             null,
             null,
             null,
-            new TableFunctionResolver(new TableFunctionRegistry(List.of()), EsExecutors.DIRECT_EXECUTOR_SERVICE)
+            new SourceFunctionResolver(new SourceFunctionRegistry(List.of()), EsExecutors.DIRECT_EXECUTOR_SERVICE)
         );
     }
 
@@ -145,7 +145,7 @@ public class PlanExecutor {
         @Nullable IntSupplier maxDiscoveredFiles,
         @Nullable IntSupplier maxGlobExpansion,
         @Nullable IntSupplier maxListedObjects,
-        TableFunctionResolver tableFunctionResolver
+        SourceFunctionResolver sourceFunctionResolver
     ) {
         this.indexResolver = indexResolver;
         this.parser = parser;
@@ -164,7 +164,7 @@ public class PlanExecutor {
         this.maxDiscoveredFiles = maxDiscoveredFiles;
         this.maxGlobExpansion = maxGlobExpansion;
         this.maxListedObjects = maxListedObjects;
-        this.tableFunctionResolver = tableFunctionResolver;
+        this.sourceFunctionResolver = sourceFunctionResolver;
     }
 
     /**
@@ -296,7 +296,7 @@ public class PlanExecutor {
             enrichPolicyResolver,
             viewResolver,
             datasetResolver,
-            tableFunctionResolver,
+            sourceFunctionResolver,
             externalSourceResolver,
             parser,
             preAnalyzer,

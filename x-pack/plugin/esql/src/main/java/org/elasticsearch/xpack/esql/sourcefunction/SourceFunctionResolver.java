@@ -4,17 +4,18 @@
  * 2.0; you may not use this file except in compliance with the Elastic License
  * 2.0.
  */
-package org.elasticsearch.xpack.esql.tablefunction;
+package org.elasticsearch.xpack.esql.sourcefunction;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.RefCountingListener;
 import org.elasticsearch.action.support.ThreadedActionListener;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
+import org.elasticsearch.xpack.esql.core.capabilities.Unresolvable;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.UnresolvedTableFunctionRelation;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedSourceFunctionRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
@@ -25,9 +26,9 @@ import java.util.Map;
 import java.util.concurrent.Executor;
 
 /**
- * Turns every {@link UnresolvedTableFunctionRelation} the parser left in a plan into the leaf that reads.
+ * Turns every {@link UnresolvedSourceFunctionRelation} the parser left in a plan into the leaf that reads.
  * <p>
- * The whole of what is common to every table function lives here, and it is four things: resolve the name, check
+ * The whole of what is common to every source function lives here, and it is four things: resolve the name, check
  * the shape, run the function's own validation, and bind. Everything else a particular function needs — a
  * privilege, a round-trip, a collaborator — belongs to that function, not here. Nothing here reads a function's
  * arguments, holds a collaborator, or checks a privilege.
@@ -35,7 +36,7 @@ import java.util.concurrent.Executor;
  * Resolution of the <i>name</i> happens before any of it, so a misspelled function is answered by its own
  * diagnostic at its own position rather than by whatever the next stage would have made of it.
  */
-public class TableFunctionResolver {
+public class SourceFunctionResolver {
 
     /**
      * The most calls one query may make, counted over the whole plan once views have been expanded.
@@ -50,7 +51,7 @@ public class TableFunctionResolver {
      */
     static final int MAX_CALLS_PER_QUERY = QueryPragmas.MAX_PARSED_BRANCH_COUNT;
 
-    private final TableFunctionRegistry registry;
+    private final SourceFunctionRegistry registry;
     private final Executor executor;
 
     /**
@@ -61,17 +62,17 @@ public class TableFunctionResolver {
      *                 between a contract and a thing every function has to remember; the sibling
      *                 {@code DatasetResolver} takes the same executor for the same reason.
      */
-    public TableFunctionResolver(TableFunctionRegistry registry, Executor executor) {
+    public SourceFunctionResolver(SourceFunctionRegistry registry, Executor executor) {
         this.registry = registry;
         this.executor = executor;
     }
 
     /**
-     * Completes {@code listener} with the plan whose table functions have become reading leaves, or with the plan
+     * Completes {@code listener} with the plan whose source functions have become reading leaves, or with the plan
      * untouched when it has none — which costs one walk and nothing else, so an ordinary query pays almost nothing.
      */
-    public void resolveTableFunctions(LogicalPlan parsed, ProjectMetadata projectMetadata, ActionListener<LogicalPlan> listener) {
-        List<UnresolvedTableFunctionRelation> leaves = new ArrayList<>();
+    public void resolveSourceFunctions(LogicalPlan parsed, ProjectMetadata projectMetadata, ActionListener<LogicalPlan> listener) {
+        List<UnresolvedSourceFunctionRelation> leaves = new ArrayList<>();
         // Distinct by identity, because a plan may reach one leaf from more than one parent: FORK hands every
         // branch the one plan above it -- LogicalPlanBuilder#visitForkCommand applies each branch's factory to the
         // same input -- so FROM f(x) | FORK (..) (..) walks down to one leaf once per branch. Collected per
@@ -82,9 +83,9 @@ public class TableFunctionResolver {
         // Counted rather than merely de-duplicated. Asking once means the one relation is then installed in every
         // place that leaf occupied, and a relation carrying a page cannot be read from more than one of them --
         // see readableRepeatedly, which the count decides to apply.
-        Map<UnresolvedTableFunctionRelation, Integer> occurrences = new IdentityHashMap<>();
+        Map<UnresolvedSourceFunctionRelation, Integer> occurrences = new IdentityHashMap<>();
         parsed.forEachDown(node -> {
-            if (node instanceof UnresolvedTableFunctionRelation leaf && occurrences.merge(leaf, 1, Integer::sum) == 1) {
+            if (node instanceof UnresolvedSourceFunctionRelation leaf && occurrences.merge(leaf, 1, Integer::sum) == 1) {
                 leaves.add(leaf);
             }
         });
@@ -99,7 +100,7 @@ public class TableFunctionResolver {
             listener.onFailure(
                 new ParsingException(
                     leaves.get(MAX_CALLS_PER_QUERY).call().source(),
-                    "a query may call up to [{}] table functions, found [{}]",
+                    "a query may call up to [{}] source functions, found [{}]",
                     MAX_CALLS_PER_QUERY,
                     leaves.size()
                 )
@@ -109,11 +110,11 @@ public class TableFunctionResolver {
 
         // Every shape question is settled before any function binds, so a malformed call in a source list is
         // reported as what it is rather than as a failure of whatever the first well-formed call was doing.
-        List<TableFunction> functions = new ArrayList<>(leaves.size());
+        List<SourceFunction> functions = new ArrayList<>(leaves.size());
         try {
-            for (UnresolvedTableFunctionRelation leaf : leaves) {
-                TableFunctionInvocation call = leaf.call();
-                TableFunction function = registry.resolve(call.source(), call.name());
+            for (UnresolvedSourceFunctionRelation leaf : leaves) {
+                SourceFunctionInvocation call = leaf.call();
+                SourceFunction function = registry.resolve(call.source(), call.name());
                 function.signature().check(call);
                 function.validate(call);
                 functions.add(function);
@@ -136,12 +137,12 @@ public class TableFunctionResolver {
         // planning work, so it belongs on the pool planning continues on, which is what the executor names.
         ActionListener<Void> onPlanningPool = new ThreadedActionListener<>(
             executor,
-            PlanningCpuTracker.inheritMeteredCpu(listener.map(ignored -> substitute(parsed, leaves, relations, occurrences)))
+            PlanningCpuTracker.inheritMeteredCpu(listener.map(ignored -> substitute(parsed, leaves, functions, relations, occurrences)))
         );
         try (var refs = new RefCountingListener(onPlanningPool)) {
             for (int i = 0; i < leaves.size(); i++) {
-                UnresolvedTableFunctionRelation leaf = leaves.get(i);
-                TableFunction function = functions.get(i);
+                UnresolvedSourceFunctionRelation leaf = leaves.get(i);
+                SourceFunction function = functions.get(i);
                 // Concurrently, not in sequence: a source list naming several functions that each need I/O should
                 // cost one round-trip's latency rather than one per leaf.
                 //
@@ -158,9 +159,10 @@ public class TableFunctionResolver {
 
     private static LogicalPlan substitute(
         LogicalPlan parsed,
-        List<UnresolvedTableFunctionRelation> leaves,
+        List<UnresolvedSourceFunctionRelation> leaves,
+        List<SourceFunction> functions,
         LeafPlan[] relations,
-        Map<UnresolvedTableFunctionRelation, Integer> occurrences
+        Map<UnresolvedSourceFunctionRelation, Integer> occurrences
     ) {
         // Keyed by identity rather than by equality. Two calls written in one query do differ today, because an
         // invocation's first component is its Source and the parser gives each its own - so equality would work.
@@ -168,20 +170,23 @@ public class TableFunctionResolver {
         // including its position, an equality-keyed map would silently collapse two leaves onto one relation
         // instance, installing the same attribute ids twice in one plan. Built here rather than filled by the
         // binds: every write to it is on this thread, so it is a plain map.
-        Map<UnresolvedTableFunctionRelation, LeafPlan> bound = new IdentityHashMap<>(leaves.size());
         for (int i = 0; i < leaves.size(); i++) {
-            UnresolvedTableFunctionRelation leaf = leaves.get(i);
+            checkAuthorizationDeclaration(functions.get(i), relations[i]);
+        }
+        Map<UnresolvedSourceFunctionRelation, LeafPlan> bound = new IdentityHashMap<>(leaves.size());
+        for (int i = 0; i < leaves.size(); i++) {
+            UnresolvedSourceFunctionRelation leaf = leaves.get(i);
             bound.put(leaf, readableRepeatedly(relations[i], occurrences.get(leaf)));
         }
-        return parsed.transformDown(UnresolvedTableFunctionRelation.class, leaf -> {
+        return parsed.transformDown(UnresolvedSourceFunctionRelation.class, leaf -> {
             LeafPlan relation = bound.get(leaf);
             // Thrown rather than asserted: assertions are off in production, where a null would surface later as
             // an NPE naming no function, or as the user's own syntax being reported unresolved.
             if (relation == null) {
                 throw new IllegalStateException("[" + leaf.call().name() + "] bound no relation for a call in this query");
             }
-            if (relation instanceof UnresolvedTableFunctionRelation) {
-                throw new IllegalStateException("[" + leaf.call().name() + "] returned another table function call");
+            if (relation instanceof UnresolvedSourceFunctionRelation) {
+                throw new IllegalStateException("[" + leaf.call().name() + "] returned another source function call");
             }
             return relation;
         });
@@ -202,5 +207,46 @@ public class TableFunctionResolver {
             return local.readableRepeatedly();
         }
         return relation;
+    }
+
+    /**
+     * Holds a function to what it declared. Two of the three {@link SourceFunction.Authorization} values are a
+     * claim about the relation handed back rather than about the function's conduct, so they are checked here
+     * instead of trusted: one whose data the engine authorizes has to hand back something the engine still
+     * completes, and one with nothing to authorize must not leave work for a pass that would then be the only
+     * thing standing between a caller and the data. The remaining value cannot be checked from here at all --
+     * whether a function really did authorize its own read is not visible in what it returned -- so it is a
+     * declaration a reviewer reads, which is the whole reason the method has no default.
+     * <p>
+     * Not a {@code VerificationException}: a mismatch is the function author's mistake and no query can provoke
+     * one, so it fails the way a broken invariant fails rather than as something a user could have written.
+     */
+    private static void checkAuthorizationDeclaration(SourceFunction function, LeafPlan relation) {
+        boolean completedByTheEngine = relation instanceof Unresolvable;
+        switch (function.authorization()) {
+            case ENGINE -> {
+                if (completedByTheEngine == false) {
+                    throw new IllegalStateException(
+                        "source function ["
+                            + function.name()
+                            + "] declares the engine authorizes it, so it must return a relation the engine completes, not ["
+                            + relation.getClass().getSimpleName()
+                            + "]"
+                    );
+                }
+            }
+            case NONE -> {
+                if (completedByTheEngine) {
+                    throw new IllegalStateException(
+                        "source function ["
+                            + function.name()
+                            + "] declares there is nothing to authorize, so it must return a resolved relation, not ["
+                            + relation.getClass().getSimpleName()
+                            + "]"
+                    );
+                }
+            }
+            case FUNCTION -> {}
+        }
     }
 }

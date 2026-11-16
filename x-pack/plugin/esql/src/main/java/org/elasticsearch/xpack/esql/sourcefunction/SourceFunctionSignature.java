@@ -4,31 +4,31 @@
  * 2.0; you may not use this file except in compliance with the Elastic License
  * 2.0.
  */
-package org.elasticsearch.xpack.esql.tablefunction;
+package org.elasticsearch.xpack.esql.sourcefunction;
 
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 
 import java.util.List;
 
 /**
- * The arguments a {@link TableFunction} accepts: how many, what each is called, what kind each is, and which may be
+ * The arguments a {@link SourceFunction} accepts: how many, what each is called, what kind each is, and which may be
  * left out.
  * <p>
  * Declared rather than coded, for the reason the scalar function registry declares arity rather than coding it —
  * {@code FunctionDefinition.Builder#unary} and its siblings install a shared validator, so no scalar function author
  * writes an arity check and none of them can word one differently from the rest. The same risk applies here with more
- * force, because a table function's arguments are part of a query's source list, and a confusing diagnostic there is
+ * force, because a source function's arguments are part of a query's source list, and a confusing diagnostic there is
  * a confusing diagnostic about where the data came from.
  * <p>
  * A function states its arguments once and writes no shape-checking code at all, which leaves
- * {@link TableFunction#validate} for what is genuinely about that function.
+ * {@link SourceFunction#validate} for what is genuinely about that function.
  */
-public record TableFunctionSignature(List<Argument> arguments) {
+public record SourceFunctionSignature(List<Argument> arguments) {
 
     /** What one argument is called, what kind it is, and whether it may be omitted. */
     public record Argument(String name, Kind kind, boolean required) {}
 
-    /** The kinds the grammar admits, matching {@link TableFunctionArgument}'s two shapes. */
+    /** The kinds the grammar admits, matching {@link SourceFunctionArgument}'s two shapes. */
     public enum Kind {
         /** A bare or quoted name. */
         NAME("a name"),
@@ -47,8 +47,8 @@ public record TableFunctionSignature(List<Argument> arguments) {
         }
     }
 
-    public static TableFunctionSignature of(Argument... arguments) {
-        return new TableFunctionSignature(List.of(arguments));
+    public static SourceFunctionSignature of(Argument... arguments) {
+        return new SourceFunctionSignature(List.of(arguments));
     }
 
     /** A required argument written as a bare or quoted name. */
@@ -66,7 +66,7 @@ public record TableFunctionSignature(List<Argument> arguments) {
         return new Argument(argument.name(), argument.kind(), false);
     }
 
-    public TableFunctionSignature {
+    public SourceFunctionSignature {
         arguments = List.copyOf(arguments);
         // Thrown rather than asserted: assertions are off in production, and this is a shape no call could ever
         // satisfy, so a function declaring it is broken on the first query that names it.
@@ -95,10 +95,10 @@ public record TableFunctionSignature(List<Argument> arguments) {
     /**
      * Checks {@code call} against this shape, raising against the source of whatever is wrong — the call for a
      * count, the argument itself for a kind — so the error points at what the user has to change. Runs before
-     * {@link TableFunction#validate}, so a function's own checks can read the arguments it declared without
+     * {@link SourceFunction#validate}, so a function's own checks can read the arguments it declared without
      * re-establishing that they are there or what they are.
      */
-    public void check(TableFunctionInvocation call) {
+    public void check(SourceFunctionInvocation call) {
         long required = arguments.stream().filter(Argument::required).count();
         int found = call.arguments().size();
         if (found < required || found > arguments.size()) {
@@ -109,10 +109,10 @@ public record TableFunctionSignature(List<Argument> arguments) {
         }
         for (int i = 0; i < found; i++) {
             Argument expected = arguments.get(i);
-            TableFunctionArgument actual = call.arguments().get(i);
+            SourceFunctionArgument actual = call.arguments().get(i);
             boolean matches = switch (expected.kind()) {
-                case NAME -> actual instanceof TableFunctionArgument.Name;
-                case NAMED_VALUES -> actual instanceof TableFunctionArgument.NamedValues;
+                case NAME -> actual instanceof SourceFunctionArgument.Name;
+                case NAMED_VALUES -> actual instanceof SourceFunctionArgument.NamedValues;
             };
             if (matches == false) {
                 throw new ParsingException(actual.source(), "[{}] expects {} for [{}]", call.name(), expected.kind(), expected.name());

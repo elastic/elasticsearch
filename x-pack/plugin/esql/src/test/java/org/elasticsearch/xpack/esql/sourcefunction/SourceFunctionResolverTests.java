@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.esql.tablefunction;
+package org.elasticsearch.xpack.esql.sourcefunction;
 
 import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.action.ActionListener;
@@ -29,7 +29,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
-import org.elasticsearch.xpack.esql.plan.logical.UnresolvedTableFunctionRelation;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedSourceFunctionRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.CopyingLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.ImmediateLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
@@ -57,13 +57,18 @@ import static org.hamcrest.Matchers.instanceOf;
  * part of the shared path, so nothing in that path can have been shaped by a particular shipped function's needs.
  * A test that reached for a real function would prove the opposite.
  */
-public class TableFunctionResolverTests extends ESTestCase {
+public class SourceFunctionResolverTests extends ESTestCase {
 
     /**
      * A function whose rows are a literal. Four methods, and none of them about a wire format, a data node or a
      * privilege — a function of this shape has none of those, and the facility gives it no seam to acquire one.
      */
-    private static class Numbers implements TableFunction {
+    private static class Numbers implements SourceFunction {
+
+        @Override
+        public SourceFunction.Authorization authorization() {
+            return SourceFunction.Authorization.NONE;
+        }
 
         private final AtomicInteger bindings = new AtomicInteger();
 
@@ -73,12 +78,12 @@ public class TableFunctionResolverTests extends ESTestCase {
         }
 
         @Override
-        public TableFunctionSignature signature() {
-            return TableFunctionSignature.of(TableFunctionSignature.name("upto"));
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.name("upto"));
         }
 
         @Override
-        public void validate(TableFunctionInvocation call) {
+        public void validate(SourceFunctionInvocation call) {
             if (call.name(0).matches("\\d+") == false) {
                 throw new ParsingException(call.arguments().get(0).source(), "[numbers] takes a number, found [{}]", call.name(0));
             }
@@ -86,7 +91,7 @@ public class TableFunctionResolverTests extends ESTestCase {
 
         @Override
         public void toRelation(
-            TableFunctionInvocation call,
+            SourceFunctionInvocation call,
             List<NamedExpression> metadataFields,
             ProjectMetadata projectMetadata,
             ActionListener<LeafPlan> listener
@@ -96,7 +101,7 @@ public class TableFunctionResolverTests extends ESTestCase {
         }
     }
 
-    public void testPlanWithNoTableFunctionIsHandedBackUntouched() {
+    public void testPlanWithNoSourceFunctionIsHandedBackUntouched() {
         LogicalPlan plan = new UnresolvedRelation(
             Source.EMPTY,
             new IndexPattern(Source.EMPTY, "logs"),
@@ -156,14 +161,14 @@ public class TableFunctionResolverTests extends ESTestCase {
 
     public void testUnknownNameIsAParseErrorAtTheCall() {
         Source source = new Source(1, 5, "nope(1)");
-        LogicalPlan plan = new UnresolvedTableFunctionRelation(
+        LogicalPlan plan = new UnresolvedSourceFunctionRelation(
             source,
-            new TableFunctionInvocation(source, "nope", List.of(new TableFunctionArgument.Name(source, "1"))),
+            new SourceFunctionInvocation(source, "nope", List.of(new SourceFunctionArgument.Name(source, "1"))),
             List.of()
         );
 
         ParsingException e = expectThrows(ParsingException.class, () -> resolve(new Numbers(), plan));
-        assertThat(e.getMessage(), containsString("unknown table function [nope], expected one of [numbers]"));
+        assertThat(e.getMessage(), containsString("unknown source function [nope], expected one of [numbers]"));
     }
 
     /** The shape is checked by the shared signature, so a function writes no arity code of its own. */
@@ -190,12 +195,12 @@ public class TableFunctionResolverTests extends ESTestCase {
     public void testMapArrivesAsAnArgument() {
         MapReading function = new MapReading();
         Source source = Source.EMPTY;
-        UnresolvedTableFunctionRelation leaf = new UnresolvedTableFunctionRelation(
+        UnresolvedSourceFunctionRelation leaf = new UnresolvedSourceFunctionRelation(
             source,
-            new TableFunctionInvocation(
+            new SourceFunctionInvocation(
                 source,
                 "mapreading",
-                List.of(new TableFunctionArgument.Name(source, "1"), new TableFunctionArgument.NamedValues(source, Map.of("k", "v")))
+                List.of(new SourceFunctionArgument.Name(source, "1"), new SourceFunctionArgument.NamedValues(source, Map.of("k", "v")))
             ),
             List.of()
         );
@@ -213,14 +218,14 @@ public class TableFunctionResolverTests extends ESTestCase {
     public void testFunctionsBindConcurrently() throws Exception {
         Deferred left = new Deferred("left");
         Deferred right = new Deferred("right");
-        TableFunctionResolver resolver = new TableFunctionResolver(
-            new TableFunctionRegistry(List.of(left, right)),
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(left, right)),
             EsExecutors.DIRECT_EXECUTOR_SERVICE
         );
         LogicalPlan plan = new UnionAll(Source.EMPTY, List.of(named("left"), named("right")), List.of());
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
 
-        resolver.resolveTableFunctions(plan, null, future);
+        resolver.resolveSourceFunctions(plan, null, future);
 
         // Both were asked before either answered, which an implementation binding in sequence could not manage.
         assertThat(left.asked.await(10, TimeUnit.SECONDS), equalTo(true));
@@ -255,13 +260,13 @@ public class TableFunctionResolverTests extends ESTestCase {
                 functions.add(new Deferred("f" + i));
                 children.add(named("f" + i));
             }
-            TableFunctionResolver resolver = new TableFunctionResolver(
-                new TableFunctionRegistry(new ArrayList<TableFunction>(functions)),
+            SourceFunctionResolver resolver = new SourceFunctionResolver(
+                new SourceFunctionRegistry(new ArrayList<SourceFunction>(functions)),
                 EsExecutors.DIRECT_EXECUTOR_SERVICE
             );
             PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
 
-            resolver.resolveTableFunctions(new UnionAll(Source.EMPTY, children, List.of()), null, future);
+            resolver.resolveSourceFunctions(new UnionAll(Source.EMPTY, children, List.of()), null, future);
 
             for (Deferred function : functions) {
                 assertThat(function.asked.await(10, TimeUnit.SECONDS), equalTo(true));
@@ -298,13 +303,13 @@ public class TableFunctionResolverTests extends ESTestCase {
     /** A function that fails its listener fails the query, rather than the resolver answering with a partial plan. */
     public void testBindFailureFailsTheQuery() {
         Deferred failing = new Deferred("left");
-        TableFunctionResolver resolver = new TableFunctionResolver(
-            new TableFunctionRegistry(List.of(failing)),
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(failing)),
             EsExecutors.DIRECT_EXECUTOR_SERVICE
         );
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
 
-        resolver.resolveTableFunctions(named("left"), null, future);
+        resolver.resolveSourceFunctions(named("left"), null, future);
         failing.fail(new IllegalStateException("listing refused"));
 
         IllegalStateException e = expectThrows(IllegalStateException.class, future::actionGet);
@@ -326,10 +331,10 @@ public class TableFunctionResolverTests extends ESTestCase {
             command.run();
         };
         Deferred function = new Deferred("left");
-        TableFunctionResolver resolver = new TableFunctionResolver(new TableFunctionRegistry(List.of(function)), recording);
+        SourceFunctionResolver resolver = new SourceFunctionResolver(new SourceFunctionRegistry(List.of(function)), recording);
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
 
-        resolver.resolveTableFunctions(named("left"), null, future);
+        resolver.resolveSourceFunctions(named("left"), null, future);
         // Answered from another thread, as a function doing I/O would be.
         Thread elsewhere = new Thread(function::release);
         elsewhere.start();
@@ -346,7 +351,7 @@ public class TableFunctionResolverTests extends ESTestCase {
             forks.incrementAndGet();
             command.run();
         };
-        TableFunctionResolver resolver = new TableFunctionResolver(new TableFunctionRegistry(List.of()), recording);
+        SourceFunctionResolver resolver = new SourceFunctionResolver(new SourceFunctionRegistry(List.of()), recording);
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
 
         LogicalPlan plan = new UnresolvedRelation(
@@ -357,14 +362,19 @@ public class TableFunctionResolverTests extends ESTestCase {
             IndexMode.STANDARD,
             null
         );
-        resolver.resolveTableFunctions(plan, null, future);
+        resolver.resolveSourceFunctions(plan, null, future);
 
         assertThat(future.actionGet(), equalTo(plan));
         assertThat(forks.get(), equalTo(0));
     }
 
     /** Answers its listener only when told to, so a test can hold two binds open at once. */
-    private static class Deferred implements TableFunction {
+    private static class Deferred implements SourceFunction {
+
+        @Override
+        public SourceFunction.Authorization authorization() {
+            return SourceFunction.Authorization.NONE;
+        }
 
         private final String name;
         private final SetOnce<Source> source = new SetOnce<>();
@@ -389,13 +399,13 @@ public class TableFunctionResolverTests extends ESTestCase {
         }
 
         @Override
-        public TableFunctionSignature signature() {
-            return TableFunctionSignature.of(TableFunctionSignature.name("x"));
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.name("x"));
         }
 
         @Override
         public void toRelation(
-            TableFunctionInvocation call,
+            SourceFunctionInvocation call,
             List<NamedExpression> metadataFields,
             ProjectMetadata projectMetadata,
             ActionListener<LeafPlan> listener
@@ -407,7 +417,12 @@ public class TableFunctionResolverTests extends ESTestCase {
     }
 
     /** Completes its listener with nothing, which is the one way a leaf can be left unbound. */
-    private static class Nulling implements TableFunction {
+    private static class Nulling implements SourceFunction {
+
+        @Override
+        public SourceFunction.Authorization authorization() {
+            return SourceFunction.Authorization.NONE;
+        }
 
         @Override
         public String name() {
@@ -415,13 +430,13 @@ public class TableFunctionResolverTests extends ESTestCase {
         }
 
         @Override
-        public TableFunctionSignature signature() {
-            return TableFunctionSignature.of(TableFunctionSignature.name("x"));
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.name("x"));
         }
 
         @Override
         public void toRelation(
-            TableFunctionInvocation call,
+            SourceFunctionInvocation call,
             List<NamedExpression> metadataFields,
             ProjectMetadata projectMetadata,
             ActionListener<LeafPlan> listener
@@ -431,7 +446,12 @@ public class TableFunctionResolverTests extends ESTestCase {
     }
 
     /** Hands back another call rather than a relation, which the rewrite would otherwise leave in the plan. */
-    private static class Recursing implements TableFunction {
+    private static class Recursing implements SourceFunction {
+
+        @Override
+        public SourceFunction.Authorization authorization() {
+            return SourceFunction.Authorization.ENGINE;
+        }
 
         @Override
         public String name() {
@@ -439,18 +459,18 @@ public class TableFunctionResolverTests extends ESTestCase {
         }
 
         @Override
-        public TableFunctionSignature signature() {
-            return TableFunctionSignature.of(TableFunctionSignature.name("x"));
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.name("x"));
         }
 
         @Override
         public void toRelation(
-            TableFunctionInvocation call,
+            SourceFunctionInvocation call,
             List<NamedExpression> metadataFields,
             ProjectMetadata projectMetadata,
             ActionListener<LeafPlan> listener
         ) {
-            listener.onResponse(new UnresolvedTableFunctionRelation(call.source(), call, metadataFields));
+            listener.onResponse(new UnresolvedSourceFunctionRelation(call.source(), call, metadataFields));
         }
     }
 
@@ -469,20 +489,105 @@ public class TableFunctionResolverTests extends ESTestCase {
      */
     public void testAFunctionReturningAnotherCallIsRefusedByName() {
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> resolve(new Recursing(), named("recursing")));
-        assertThat(e.getMessage(), containsString("[recursing] returned another table function call"));
+        assertThat(e.getMessage(), containsString("[recursing] returned another source function call"));
     }
 
-    private static UnresolvedTableFunctionRelation named(String function) {
+    /**
+     * A function whose declaration and whose return disagree is the function author's mistake, and it is caught
+     * rather than described: the two checkable values of {@link SourceFunction.Authorization} are claims about
+     * what came back. Both directions, because a check that only fires one way leaves the other declaration
+     * free to be wrong.
+     */
+    public void testDeclaringNothingToAuthorizeWhileReturningSomethingTheEngineMustCompleteIsRefused() {
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> resolve(new MisdeclaringNone(), named("misdeclaring_none"))
+        );
+        assertThat(e.getMessage(), containsString("[misdeclaring_none] declares there is nothing to authorize"));
+    }
+
+    public void testDeclaringTheEngineAuthorizesItWhileReturningAResolvedRelationIsRefused() {
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> resolve(new MisdeclaringEngine(), named("misdeclaring_engine"))
+        );
+        assertThat(e.getMessage(), containsString("[misdeclaring_engine] declares the engine authorizes it"));
+    }
+
+    /** Declares nothing to authorize and hands back a relation the engine would have had to complete. */
+    private static class MisdeclaringNone implements SourceFunction {
+
+        @Override
+        public SourceFunction.Authorization authorization() {
+            return SourceFunction.Authorization.NONE;
+        }
+
+        @Override
+        public String name() {
+            return "misdeclaring_none";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.name("of"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            listener.onResponse(new UnresolvedSourceFunctionRelation(call.source(), call, metadataFields));
+        }
+    }
+
+    /** Declares the engine authorizes it and hands back rows it built itself. */
+    private static class MisdeclaringEngine implements SourceFunction {
+
+        @Override
+        public SourceFunction.Authorization authorization() {
+            return SourceFunction.Authorization.ENGINE;
+        }
+
+        @Override
+        public String name() {
+            return "misdeclaring_engine";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.name("of"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            listener.onResponse(counting(call.source(), 0));
+        }
+    }
+
+    private static UnresolvedSourceFunctionRelation named(String function) {
         Source source = Source.EMPTY;
-        return new UnresolvedTableFunctionRelation(
+        return new UnresolvedSourceFunctionRelation(
             source,
-            new TableFunctionInvocation(source, function, List.of(new TableFunctionArgument.Name(source, "1"))),
+            new SourceFunctionInvocation(source, function, List.of(new SourceFunctionArgument.Name(source, "1"))),
             List.of()
         );
     }
 
     /** Records the named values it was handed, so a test can assert the function saw them rather than the record. */
-    private static class MapReading implements TableFunction {
+    private static class MapReading implements SourceFunction {
+
+        @Override
+        public SourceFunction.Authorization authorization() {
+            return SourceFunction.Authorization.NONE;
+        }
 
         private Map<String, Object> seen;
 
@@ -492,16 +597,16 @@ public class TableFunctionResolverTests extends ESTestCase {
         }
 
         @Override
-        public TableFunctionSignature signature() {
-            return TableFunctionSignature.of(
-                TableFunctionSignature.name("upto"),
-                TableFunctionSignature.optional(TableFunctionSignature.namedValues("options"))
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(
+                SourceFunctionSignature.name("upto"),
+                SourceFunctionSignature.optional(SourceFunctionSignature.namedValues("options"))
             );
         }
 
         @Override
         public void toRelation(
-            TableFunctionInvocation call,
+            SourceFunctionInvocation call,
             List<NamedExpression> metadataFields,
             ProjectMetadata projectMetadata,
             ActionListener<LeafPlan> listener
@@ -512,7 +617,12 @@ public class TableFunctionResolverTests extends ESTestCase {
     }
 
     /** Throws where a function may well throw: working out its own columns, before the listener goes anywhere. */
-    private static class Throwing implements TableFunction {
+    private static class Throwing implements SourceFunction {
+
+        @Override
+        public SourceFunction.Authorization authorization() {
+            return SourceFunction.Authorization.NONE;
+        }
 
         @Override
         public String name() {
@@ -520,13 +630,13 @@ public class TableFunctionResolverTests extends ESTestCase {
         }
 
         @Override
-        public TableFunctionSignature signature() {
-            return TableFunctionSignature.of(TableFunctionSignature.name("x"));
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.name("x"));
         }
 
         @Override
         public void toRelation(
-            TableFunctionInvocation call,
+            SourceFunctionInvocation call,
             List<NamedExpression> metadataFields,
             ProjectMetadata projectMetadata,
             ActionListener<LeafPlan> listener
@@ -542,31 +652,31 @@ public class TableFunctionResolverTests extends ESTestCase {
      * function ran is never released and the count never reaches zero.
      */
     public void testFunctionThrowingInsteadOfCompletingFailsTheQuery() {
-        TableFunctionResolver resolver = new TableFunctionResolver(
-            new TableFunctionRegistry(List.of(new Throwing())),
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(new Throwing())),
             EsExecutors.DIRECT_EXECUTOR_SERVICE
         );
         Source source = Source.EMPTY;
-        UnresolvedTableFunctionRelation leaf = new UnresolvedTableFunctionRelation(
+        UnresolvedSourceFunctionRelation leaf = new UnresolvedSourceFunctionRelation(
             source,
-            new TableFunctionInvocation(source, "boom", List.of(new TableFunctionArgument.Name(source, "1"))),
+            new SourceFunctionInvocation(source, "boom", List.of(new SourceFunctionArgument.Name(source, "1"))),
             List.of()
         );
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
-        resolver.resolveTableFunctions(leaf, null, future);
+        resolver.resolveSourceFunctions(leaf, null, future);
 
         IllegalStateException e = expectThrows(IllegalStateException.class, future::actionGet);
         assertThat(e.getMessage(), containsString("cannot say what my columns are"));
     }
 
     /**
-     * Two leaves can compare equal - {@link UnresolvedTableFunctionRelation}'s equality excludes its own source -
+     * Two leaves can compare equal - {@link UnresolvedSourceFunctionRelation}'s equality excludes its own source -
      * so each must still bind and receive its own relation. Keyed by equality instead, both would collapse onto
      * one relation instance and the same attribute ids would be installed twice in one plan.
      */
     public void testTwoCallsSharingASourceEachGetTheirOwnRelation() {
-        UnresolvedTableFunctionRelation left = call("2");
-        UnresolvedTableFunctionRelation right = call("2");
+        UnresolvedSourceFunctionRelation left = call("2");
+        UnresolvedSourceFunctionRelation right = call("2");
         assertThat(left, equalTo(right));
 
         Numbers function = new Numbers();
@@ -588,7 +698,7 @@ public class TableFunctionResolverTests extends ESTestCase {
      */
     public void testALeafReachedFromSeveralParentsIsAskedOnce() {
         Numbers function = new Numbers();
-        UnresolvedTableFunctionRelation shared = call("2");
+        UnresolvedSourceFunctionRelation shared = call("2");
         LogicalPlan plan = new UnionAll(
             Source.EMPTY,
             List.of(new Filter(Source.EMPTY, shared, Literal.TRUE), new Filter(Source.EMPTY, shared, Literal.TRUE)),
@@ -611,11 +721,11 @@ public class TableFunctionResolverTests extends ESTestCase {
     /**
      * A relation installed under several parents is read once per parent, so it is given a supplier that copies
      * per read. Without it the first reader releases the page and the second crashes on it — reproduced end to
-     * end as {@code TableFunctionFacilityIT.testOneCallReadByEveryForkBranch}. This pins it at the unit layer,
+     * end as {@code SourceFunctionFacilityIT.testOneCallReadByEveryForkBranch}. This pins it at the unit layer,
      * where no seed decides it.
      */
     public void testARelationReadBySeveralParentsCopiesPerRead() {
-        UnresolvedTableFunctionRelation shared = call("2");
+        UnresolvedSourceFunctionRelation shared = call("2");
         LogicalPlan plan = new UnionAll(
             Source.EMPTY,
             List.of(new Filter(Source.EMPTY, shared, Literal.TRUE), new Filter(Source.EMPTY, shared, Literal.TRUE)),
@@ -648,7 +758,7 @@ public class TableFunctionResolverTests extends ESTestCase {
     public void testAQueryWiderThanTheCeilingIsRefusedBeforeAnythingIsAsked() {
         Numbers function = new Numbers();
         List<LogicalPlan> calls = new ArrayList<>();
-        for (int i = 0; i <= TableFunctionResolver.MAX_CALLS_PER_QUERY; i++) {
+        for (int i = 0; i <= SourceFunctionResolver.MAX_CALLS_PER_QUERY; i++) {
             calls.add(call("1"));
         }
 
@@ -656,7 +766,7 @@ public class TableFunctionResolverTests extends ESTestCase {
 
         assertThat(
             e.getMessage(),
-            containsString("a query may call up to [" + TableFunctionResolver.MAX_CALLS_PER_QUERY + "] table functions, found [")
+            containsString("a query may call up to [" + SourceFunctionResolver.MAX_CALLS_PER_QUERY + "] source functions, found [")
         );
         assertThat("nothing may have been asked", function.bindings.get(), equalTo(0));
     }
@@ -665,26 +775,26 @@ public class TableFunctionResolverTests extends ESTestCase {
     public void testAQueryAtTheCeilingIsAllowed() {
         Numbers function = new Numbers();
         List<LogicalPlan> calls = new ArrayList<>();
-        for (int i = 0; i < TableFunctionResolver.MAX_CALLS_PER_QUERY; i++) {
+        for (int i = 0; i < SourceFunctionResolver.MAX_CALLS_PER_QUERY; i++) {
             calls.add(call("1"));
         }
 
         resolve(function, new UnionAll(Source.EMPTY, calls, List.of()));
 
-        assertThat(function.bindings.get(), equalTo(TableFunctionResolver.MAX_CALLS_PER_QUERY));
+        assertThat(function.bindings.get(), equalTo(SourceFunctionResolver.MAX_CALLS_PER_QUERY));
     }
 
     /** A call of the same function with nothing in the parentheses, which its signature refuses. */
-    private static UnresolvedTableFunctionRelation callWithNoArguments() {
+    private static UnresolvedSourceFunctionRelation callWithNoArguments() {
         Source source = Source.EMPTY;
-        return new UnresolvedTableFunctionRelation(source, new TableFunctionInvocation(source, "numbers", List.of()), List.of());
+        return new UnresolvedSourceFunctionRelation(source, new SourceFunctionInvocation(source, "numbers", List.of()), List.of());
     }
 
-    private static UnresolvedTableFunctionRelation call(String argument) {
+    private static UnresolvedSourceFunctionRelation call(String argument) {
         Source source = Source.EMPTY;
-        return new UnresolvedTableFunctionRelation(
+        return new UnresolvedSourceFunctionRelation(
             source,
-            new TableFunctionInvocation(source, "numbers", List.of(new TableFunctionArgument.Name(source, argument))),
+            new SourceFunctionInvocation(source, "numbers", List.of(new SourceFunctionArgument.Name(source, argument))),
             List.of()
         );
     }
@@ -706,13 +816,13 @@ public class TableFunctionResolverTests extends ESTestCase {
         return new LocalRelation(source, List.of(column), LocalSupplier.of(new Page((int) count, block)));
     }
 
-    private static LogicalPlan resolve(TableFunction function, LogicalPlan plan) {
-        TableFunctionResolver resolver = new TableFunctionResolver(
-            new TableFunctionRegistry(List.of(function)),
+    private static LogicalPlan resolve(SourceFunction function, LogicalPlan plan) {
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(function)),
             EsExecutors.DIRECT_EXECUTOR_SERVICE
         );
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
-        resolver.resolveTableFunctions(plan, null, future);
+        resolver.resolveSourceFunctions(plan, null, future);
         return future.actionGet();
     }
 }

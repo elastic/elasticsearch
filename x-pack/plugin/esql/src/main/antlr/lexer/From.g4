@@ -60,7 +60,7 @@ FROM_QUOTED_SOURCE : QUOTED_STRING -> type(QUOTED_STRING);
 // cannot look at the token it emitted last. Pushes EXPRESSION_MODE twice, as Expression.g4's own LP does, so the
 // matching ')' -- RP in EXPRESSION_MODE, which pops twice -- leaves the lexer back in FROM_MODE and the rest of
 // the source list goes on lexing as source patterns. The predicate sits after the matched text per #160805.
-DEV_TABLE_FUNCTION_NAME
+DEV_SOURCE_FUNCTION_NAME
     : LETTER UNQUOTED_ID_BODY* '(' {this.isDevVersion()}? -> pushMode(EXPRESSION_MODE), pushMode(EXPRESSION_MODE)
     ;
 

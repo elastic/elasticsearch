@@ -50,7 +50,7 @@ public class GrammarInDevelopmentParsingTests extends ESTestCase {
      * predicate and the {@code DEV_} stripping; the parser predicate is defence in depth no test can reach, since
      * {@code UNQUOTED_SOURCE_PART} excludes {@code (} and the rule is never entered in a release build.
      */
-    public void testDevelopmentTableFunction() throws Exception {
+    public void testDevelopmentSourceFunction() throws Exception {
         parse("from dataset(a, {\"resource\": \"x\"})", "(", "line 1:13");
         parse("from te()st", "(", "line 1:8");
     }
@@ -60,7 +60,7 @@ public class GrammarInDevelopmentParsingTests extends ESTestCase {
      * computed from the ATN, which ignores predicates — so the token's name would reach a production user's
      * error message if it were not DEV_-prefixed for the error listener to strip.
      */
-    public void testTableFunctionTokenIsNotNamedInProductionErrors() throws Exception {
+    public void testSourceFunctionTokenIsNotNamedInProductionErrors() throws Exception {
         ParsingException pe = expectThrows(ParsingException.class, () -> parser().parseQuery("from ::::data"));
         assertThat(pe.getMessage(), containsString("expecting {QUOTED_STRING, '(', UNQUOTED_SOURCE}"));
         assertThat(pe.getMessage(), not(containsString("DEV_")));

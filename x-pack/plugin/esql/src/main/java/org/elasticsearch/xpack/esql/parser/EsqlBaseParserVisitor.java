@@ -125,17 +125,17 @@ public interface EsqlBaseParserVisitor<T> extends ParseTreeVisitor<T> {
    */
   T visitIndexPatternOrSubquery(EsqlBaseParser.IndexPatternOrSubqueryContext ctx);
   /**
-   * Visit a parse tree produced by {@link EsqlBaseParser#tableFunction}.
+   * Visit a parse tree produced by {@link EsqlBaseParser#sourceFunction}.
    * @param ctx the parse tree
    * @return the visitor result
    */
-  T visitTableFunction(EsqlBaseParser.TableFunctionContext ctx);
+  T visitSourceFunction(EsqlBaseParser.SourceFunctionContext ctx);
   /**
-   * Visit a parse tree produced by {@link EsqlBaseParser#tableFunctionArgument}.
+   * Visit a parse tree produced by {@link EsqlBaseParser#sourceFunctionArgument}.
    * @param ctx the parse tree
    * @return the visitor result
    */
-  T visitTableFunctionArgument(EsqlBaseParser.TableFunctionArgumentContext ctx);
+  T visitSourceFunctionArgument(EsqlBaseParser.SourceFunctionArgumentContext ctx);
   /**
    * Visit a parse tree produced by {@link EsqlBaseParser#subquery}.
    * @param ctx the parse tree

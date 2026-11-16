@@ -7,6 +7,7 @@
 package org.elasticsearch.xpack.esql.sourcefunction;
 
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -24,7 +25,8 @@ import java.util.TreeSet;
  * <p>
  * Two kinds, because the grammar admits two. <b>Not a general expression</b>, which is where this departs from a
  * scalar function and has to: a source list is read before anything is in scope for an expression to refer to, so
- * there would be nothing one could mean.
+ * there would be nothing one could mean. What is left is a constant, and a constant is already folded by the time
+ * it arrives here, so a value parameter the request bound is indistinguishable from the same value written out.
  * <p>
  * <b>Not {@code Writeable}.</b> An invocation never leaves the coordinator — it is rewritten into a leaf before the
  * plan is distributed, and {@code UnresolvedSourceFunctionRelation} refuses to serialize for that reason. A function
@@ -35,11 +37,18 @@ public sealed interface SourceFunctionArgument {
     /** Where the argument was written, for the diagnostic a function raises about it. */
     Source source();
 
-    /** A bare identifier, a backquoted one, or a quoted string — with any quoting removed. */
-    record Name(Source source, String value) implements SourceFunctionArgument {
-        public Name {
+    /**
+     * One folded constant: its type and its value, with every {@code BytesRef} already rendered as a {@link String},
+     * so that a string argument and a string inside a {@link NamedValues} are the same Java type.
+     * <p>
+     * {@code value} may be {@code null}, for a written {@code NULL}. Refusing it here would report it as a fault of
+     * the call rather than of the argument, while {@link SourceFunctionSignature} refuses it against the argument's
+     * declared kind and so can name the argument the user has to fix.
+     */
+    record Value(Source source, DataType type, Object value) implements SourceFunctionArgument {
+        public Value {
             Objects.requireNonNull(source, "source");
-            Objects.requireNonNull(value, "value");
+            Objects.requireNonNull(type, "type");
         }
     }
 

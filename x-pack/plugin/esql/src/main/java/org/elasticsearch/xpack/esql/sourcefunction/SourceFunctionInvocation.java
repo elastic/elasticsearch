@@ -40,16 +40,16 @@ public record SourceFunctionInvocation(Source source, String name, List<SourceFu
         arguments = List.copyOf(arguments);
     }
 
-    /** The {@code i}th argument as a name. Safe once {@link SourceFunction#signature()} has checked the call. */
-    public String name(int i) {
-        return ((SourceFunctionArgument.Name) arguments.get(i)).value();
+    /** The {@code i}th argument as a string. Safe once {@link SourceFunction#signature()} has checked the call. */
+    public String string(int i) {
+        return (String) ((SourceFunctionArgument.Value) arguments.get(i)).value();
     }
 
     /**
      * The {@code i}th argument as named values, or {@code null} when the call had no argument there.
      * <p>
-     * Deliberately unlike {@link #name(int)}, which throws for a position nobody wrote. A name argument is required
-     * by every signature that reads one, so its absence is a signature bug; a named-values argument is the one a
+     * Deliberately unlike {@link #string(int)}, which throws for a position nobody wrote. A string argument is
+     * required by every signature that reads one, so its absence is a signature bug; a named-values argument is the one a
      * signature may declare optional ({@code SourceFunctionSignature.optional}), so absence there is an answer about
      * the call rather than a fault. Both still throw a {@link ClassCastException} for a position holding the other
      * kind, which the signature has already refused.

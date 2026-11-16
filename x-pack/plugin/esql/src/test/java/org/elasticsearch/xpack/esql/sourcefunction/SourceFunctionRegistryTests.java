@@ -29,6 +29,7 @@ public class SourceFunctionRegistryTests extends ESTestCase {
         public SourceFunction.Authorization authorization() {
             return SourceFunction.Authorization.NONE;
         }
+
         @Override
         public SourceFunctionSignature signature() {
             throw new AssertionError("the registry must not read a call's shape");

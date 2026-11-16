@@ -11,6 +11,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionArgument;
 import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionInvocation;
 
@@ -42,7 +43,7 @@ public class UnresolvedSourceFunctionRelationTests extends ESTestCase {
                 Source.EMPTY,
                 "somefunc",
                 List.of(
-                    new SourceFunctionArgument.Name(Source.EMPTY, "a_name"),
+                    new SourceFunctionArgument.Value(Source.EMPTY, DataType.KEYWORD, "a_name"),
                     new SourceFunctionArgument.NamedValues(Source.EMPTY, Map.of("access_key", SECRET))
                 )
             ),

@@ -79,13 +79,13 @@ public class SourceFunctionResolverTests extends ESTestCase {
 
         @Override
         public SourceFunctionSignature signature() {
-            return SourceFunctionSignature.of(SourceFunctionSignature.name("upto"));
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("upto"));
         }
 
         @Override
         public void validate(SourceFunctionInvocation call) {
-            if (call.name(0).matches("\\d+") == false) {
-                throw new ParsingException(call.arguments().get(0).source(), "[numbers] takes a number, found [{}]", call.name(0));
+            if (call.string(0).matches("\\d+") == false) {
+                throw new ParsingException(call.arguments().get(0).source(), "[numbers] takes a number, found [{}]", call.string(0));
             }
         }
 
@@ -97,7 +97,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
             ActionListener<LeafPlan> listener
         ) {
             bindings.incrementAndGet();
-            listener.onResponse(counting(call.source(), Long.parseLong(call.name(0))));
+            listener.onResponse(counting(call.source(), Long.parseLong(call.string(0))));
         }
     }
 
@@ -163,7 +163,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
         Source source = new Source(1, 5, "nope(1)");
         LogicalPlan plan = new UnresolvedSourceFunctionRelation(
             source,
-            new SourceFunctionInvocation(source, "nope", List.of(new SourceFunctionArgument.Name(source, "1"))),
+            new SourceFunctionInvocation(source, "nope", List.of(new SourceFunctionArgument.Value(source, DataType.KEYWORD, "1"))),
             List.of()
         );
 
@@ -200,7 +200,10 @@ public class SourceFunctionResolverTests extends ESTestCase {
             new SourceFunctionInvocation(
                 source,
                 "mapreading",
-                List.of(new SourceFunctionArgument.Name(source, "1"), new SourceFunctionArgument.NamedValues(source, Map.of("k", "v")))
+                List.of(
+                    new SourceFunctionArgument.Value(source, DataType.KEYWORD, "1"),
+                    new SourceFunctionArgument.NamedValues(source, Map.of("k", "v"))
+                )
             ),
             List.of()
         );
@@ -400,7 +403,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
 
         @Override
         public SourceFunctionSignature signature() {
-            return SourceFunctionSignature.of(SourceFunctionSignature.name("x"));
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
         }
 
         @Override
@@ -431,7 +434,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
 
         @Override
         public SourceFunctionSignature signature() {
-            return SourceFunctionSignature.of(SourceFunctionSignature.name("x"));
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
         }
 
         @Override
@@ -460,7 +463,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
 
         @Override
         public SourceFunctionSignature signature() {
-            return SourceFunctionSignature.of(SourceFunctionSignature.name("x"));
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
         }
 
         @Override
@@ -529,7 +532,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
 
         @Override
         public SourceFunctionSignature signature() {
-            return SourceFunctionSignature.of(SourceFunctionSignature.name("of"));
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("of"));
         }
 
         @Override
@@ -558,7 +561,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
 
         @Override
         public SourceFunctionSignature signature() {
-            return SourceFunctionSignature.of(SourceFunctionSignature.name("of"));
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("of"));
         }
 
         @Override
@@ -576,7 +579,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
         Source source = Source.EMPTY;
         return new UnresolvedSourceFunctionRelation(
             source,
-            new SourceFunctionInvocation(source, function, List.of(new SourceFunctionArgument.Name(source, "1"))),
+            new SourceFunctionInvocation(source, function, List.of(new SourceFunctionArgument.Value(source, DataType.KEYWORD, "1"))),
             List.of()
         );
     }
@@ -599,7 +602,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
         @Override
         public SourceFunctionSignature signature() {
             return SourceFunctionSignature.of(
-                SourceFunctionSignature.name("upto"),
+                SourceFunctionSignature.string("upto"),
                 SourceFunctionSignature.optional(SourceFunctionSignature.namedValues("options"))
             );
         }
@@ -631,7 +634,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
 
         @Override
         public SourceFunctionSignature signature() {
-            return SourceFunctionSignature.of(SourceFunctionSignature.name("x"));
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
         }
 
         @Override
@@ -659,7 +662,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
         Source source = Source.EMPTY;
         UnresolvedSourceFunctionRelation leaf = new UnresolvedSourceFunctionRelation(
             source,
-            new SourceFunctionInvocation(source, "boom", List.of(new SourceFunctionArgument.Name(source, "1"))),
+            new SourceFunctionInvocation(source, "boom", List.of(new SourceFunctionArgument.Value(source, DataType.KEYWORD, "1"))),
             List.of()
         );
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
@@ -794,7 +797,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
         Source source = Source.EMPTY;
         return new UnresolvedSourceFunctionRelation(
             source,
-            new SourceFunctionInvocation(source, "numbers", List.of(new SourceFunctionArgument.Name(source, argument))),
+            new SourceFunctionInvocation(source, "numbers", List.of(new SourceFunctionArgument.Value(source, DataType.KEYWORD, argument))),
             List.of()
         );
     }

@@ -33,7 +33,7 @@ public final class SourceFunctionRegistry {
      * The shape a call can be written in, which is {@code DEV_SOURCE_FUNCTION_NAME} without its trailing {@code (}:
      * {@code LETTER UNQUOTED_ID_BODY*}, where {@code LETTER} is {@code [a-z]} and {@code UNQUOTED_ID_BODY} is a
      * letter, a digit or an underscore. Checked at registration because a name outside it is not refused anywhere
-     * else — it simply never lexes as a call, so {@code FROM _x(a)} reads as an index pattern and a stray {@code (},
+     * else — it simply never lexes as a call, so {@code FROM _x("a")} reads as an index pattern and a stray {@code (},
      * and the function sits in the registry permanently unreachable.
      */
     private static final Pattern LEXABLE_NAME = Pattern.compile("[a-z][a-z0-9_]*");

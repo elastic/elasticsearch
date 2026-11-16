@@ -75,7 +75,7 @@ public class SourceFunctionResolver {
         List<UnresolvedSourceFunctionRelation> leaves = new ArrayList<>();
         // Distinct by identity, because a plan may reach one leaf from more than one parent: FORK hands every
         // branch the one plan above it -- LogicalPlanBuilder#visitForkCommand applies each branch's factory to the
-        // same input -- so FROM f(x) | FORK (..) (..) walks down to one leaf once per branch. Collected per
+        // same input -- so FROM f("x") | FORK (..) (..) walks down to one leaf once per branch. Collected per
         // occurrence, a call the user wrote once is asked once per branch: a function doing I/O pays a round trip
         // per branch, and every relation but the last is built and thrown away. Identity rather than equality for
         // the reason the map below is: two calls written separately must each bind, and they can compare equal.
@@ -246,7 +246,8 @@ public class SourceFunctionResolver {
                     );
                 }
             }
-            case FUNCTION -> {}
+            case FUNCTION -> {
+            }
         }
     }
 }

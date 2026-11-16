@@ -538,7 +538,7 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         } else if (argClass == SourceFunctionArgument.class) {
             // Sealed, so unmockable; and there is nothing to mock — the two shapes are small records.
             return randomBoolean()
-                ? new SourceFunctionArgument.Name(Source.EMPTY, randomAlphaOfLength(8))
+                ? new SourceFunctionArgument.Value(Source.EMPTY, DataType.KEYWORD, randomAlphaOfLength(8))
                 : new SourceFunctionArgument.NamedValues(Source.EMPTY, Map.of(randomAlphaOfLength(4), randomAlphaOfLength(6)));
         } else if (argClass == SourceFunctionInvocation.class) {
             // Record carrying a folded payload, so final and unmockable. Varied per call, because
@@ -547,8 +547,8 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
                 Source.EMPTY,
                 "a_function",
                 List.of(
-                    new SourceFunctionArgument.Name(Source.EMPTY, randomAlphaOfLength(8)),
-                    new SourceFunctionArgument.Name(Source.EMPTY, randomAlphaOfLength(12)),
+                    new SourceFunctionArgument.Value(Source.EMPTY, DataType.KEYWORD, randomAlphaOfLength(8)),
+                    new SourceFunctionArgument.Value(Source.EMPTY, DataType.KEYWORD, randomAlphaOfLength(12)),
                     new SourceFunctionArgument.NamedValues(Source.EMPTY, Map.of("settings", Map.of()))
                 )
             );

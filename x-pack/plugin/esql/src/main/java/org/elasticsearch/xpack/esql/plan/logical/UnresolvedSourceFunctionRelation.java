@@ -19,7 +19,7 @@ import java.util.Locale;
 import java.util.Objects;
 
 /**
- * A source function standing in a source list: {@code FROM foo, SOMEFUNC(a_name, {"key": "value"})}.
+ * A source function standing in a source list: {@code FROM foo, SOMEFUNC("a_name", {"key": "value"})}.
  * The parser neither resolves the name nor checks the call against any signature — it does not know what functions
  * exist — so the call is parked here, and {@code SourceFunctionResolver} replaces this leaf during analysis with
  * whatever relation the named function returns.

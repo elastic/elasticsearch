@@ -84,7 +84,7 @@ public class SourceFunctionFacilityIT extends AbstractEsqlIntegTestCase {
 
         @Override
         public SourceFunctionSignature signature() {
-            return SourceFunctionSignature.of(SourceFunctionSignature.name("of"));
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("of"));
         }
 
         @Override
@@ -94,7 +94,7 @@ public class SourceFunctionFacilityIT extends AbstractEsqlIntegTestCase {
             ProjectMetadata projectMetadata,
             ActionListener<LeafPlan> listener
         ) {
-            char[] letters = call.name(0).toCharArray();
+            char[] letters = call.string(0).toCharArray();
             BytesRefBlock block;
             try (BytesRefBlock.Builder builder = PlannerUtils.NON_BREAKING_BLOCK_FACTORY.newBytesRefBlockBuilder(letters.length)) {
                 for (char c : letters) {
@@ -137,7 +137,7 @@ public class SourceFunctionFacilityIT extends AbstractEsqlIntegTestCase {
 
         @Override
         public SourceFunctionSignature signature() {
-            return SourceFunctionSignature.of(SourceFunctionSignature.name("pattern"));
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("pattern"));
         }
 
         @Override
@@ -152,7 +152,7 @@ public class SourceFunctionFacilityIT extends AbstractEsqlIntegTestCase {
             listener.onResponse(
                 new UnresolvedRelation(
                     call.source(),
-                    new IndexPattern(call.source(), call.name(0)),
+                    new IndexPattern(call.source(), call.string(0)),
                     false,
                     metadataFields,
                     null,

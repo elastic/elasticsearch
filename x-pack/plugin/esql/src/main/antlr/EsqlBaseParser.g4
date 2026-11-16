@@ -135,7 +135,7 @@ indexPatternOrSubquery
     | sourceFunction
     ;
 
-// A source function in a source list: FROM foo, bar*, SOMEFUNC(a_name, {"key": "value"}).
+// A source function in a source list: FROM foo, bar*, SOMEFUNC("a_name", {"key": "value"}).
 // The name is not resolved here and the parser never consults the registry, so any name followed by '('
 // parses. An unknown one is refused during analysis, at the position it was written.
 //
@@ -146,17 +146,17 @@ sourceFunction
     ;
 
 // Narrower than functionExpression's booleanExpression, and only here: a source list is read before anything
-// is in scope for an expression to refer to, so there is nothing one could mean. The tokens are the same ones
-// -- DEV_SOURCE_FUNCTION_NAME's mode hands straight to EXPRESSION_MODE -- so widening this to admit a numeric
-// literal is a change to this rule alone.
+// is in scope for an expression to refer to, so there is nothing one could mean. What is left is a constant,
+// which is the precedent `limitCommand` already sets -- a position that must be a literal is pinned in the
+// grammar rather than checked against a folded expression in code. The tokens are the same ones
+// DEV_SOURCE_FUNCTION_NAME's mode hands to EXPRESSION_MODE, so admitting every constant costs no lexer change.
 //
-// No parameter either, deliberately. A value parameter cannot name anything -- unresolvedAttributeNameInParam
-// refuses a Literal -- and an UNBOUND identifier parameter (??p) is worse than refused: ExpressionBuilder
-// returns an UnresolvedAttribute whose name is the string "null" and records no error, so the call would
-// quietly name a data source "null". Admitting parameters here means fixing that path first.
+// No bare identifier, so a name is written as a string. An expression over constants is refused the way
+// LIMIT 5*3 is: `constant` has no alternative an operator could join, and nothing here reaches
+// `arithmeticBinary`. A value parameter is one of `constant`'s alternatives and so is admitted -- the
+// identifier form (??p) is `doubleParameter` and is not.
 sourceFunctionArgument
-    : identifier
-    | string
+    : constant
     | mapExpression
     ;
 

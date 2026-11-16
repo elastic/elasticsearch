@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.sourcefunction;
 
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.util.List;
 import java.util.Map;
@@ -30,7 +31,7 @@ public class SourceFunctionInvocationTests extends ESTestCase {
             Source.EMPTY,
             "somefunc",
             List.of(
-                new SourceFunctionArgument.Name(Source.EMPTY, "a_name"),
+                new SourceFunctionArgument.Value(Source.EMPTY, DataType.KEYWORD, "a_name"),
                 new SourceFunctionArgument.NamedValues(Source.EMPTY, Map.of("access_key", SECRET))
             )
         );

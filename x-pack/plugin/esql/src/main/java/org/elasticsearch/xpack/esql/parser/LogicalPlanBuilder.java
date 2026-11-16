@@ -525,20 +525,35 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         return new SourceFunctionInvocation(source, name, arguments);
     }
 
-    /** The name one positional argument denotes: a bare or backquoted identifier, or a quoted string. */
+    /**
+     * One positional argument: a {@code {...}} of named values, or a constant folded to its type and its value.
+     * <p>
+     * What kind of constant a particular position accepts is the function's signature's question, so
+     * nothing is refused here for being the wrong type. A value parameter is already bound to a literal by the
+     * time it arrives, which is why a request may pass a data source it does not write into the query.
+     */
     private SourceFunctionArgument sourceFunctionArgument(String function, EsqlBaseParser.SourceFunctionArgumentContext ctx) {
         Source source = source(ctx);
         if (ctx.mapExpression() != null) {
             return new SourceFunctionArgument.NamedValues(source, foldNamedValues(function, visitMapExpression(ctx.mapExpression()), ""));
         }
-        if (ctx.identifier() != null) {
-            return new SourceFunctionArgument.Name(source, visitIdentifier(ctx.identifier()));
+        if (ctx.constant() != null) {
+            Expression value = expression(ctx.constant());
+            // A parameter the request never bound arrives as MISSING_PARAMETER, a null literal, and is carried as
+            // one: visitSingleStatement drains the recorded "Unknown query parameter" error as soon as the plan is
+            // built, and nothing between here and there reads an argument's value, so that cause is what the user
+            // reads. The payload needs its own skip for the same sentinel because foldNamedValues refuses a null
+            // value on the spot, which would preempt the real cause; there is no such check in this position.
+            // Every alternative of the constant rule folds to a Literal, so anything else is a broken invariant
+            // rather than something a query can write.
+            if ((value instanceof Literal) == false) {
+                throw new IllegalStateException("source function argument is not a constant: " + value);
+            }
+            Literal literal = (Literal) value;
+            return new SourceFunctionArgument.Value(source, literal.dataType(), normalizeBytesRefs(literal.value()));
         }
-        if (ctx.string() != null) {
-            return new SourceFunctionArgument.Name(source, BytesRefs.toString(visitString(ctx.string()).value()));
-        }
-        // Named rather than trailing, as the indexPatternOrSubquery loop above is: a fourth sourceFunctionArgument
-        // alternative would otherwise reach visitString with a null context and fail as an NPE naming nothing.
+        // Named rather than trailing, as the indexPatternOrSubquery loop above is: a third sourceFunctionArgument
+        // alternative would otherwise fold as a constant with a null context and fail as an NPE naming nothing.
         throw new IllegalStateException("unhandled source function argument");
     }
 

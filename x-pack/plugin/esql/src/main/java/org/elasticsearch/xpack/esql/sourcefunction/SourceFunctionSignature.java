@@ -28,10 +28,15 @@ public record SourceFunctionSignature(List<Argument> arguments) {
     /** What one argument is called, what kind it is, and whether it may be omitted. */
     public record Argument(String name, Kind kind, boolean required) {}
 
-    /** The kinds the grammar admits, matching {@link SourceFunctionArgument}'s two shapes. */
+    /**
+     * What one argument has to be. The grammar admits a constant or a {@code {...}}, which is two shapes; a kind is
+     * narrower than a shape, because a function that wants a name wants a string and not any constant. So each kind
+     * names both the shape and, for a constant, the types it accepts — which is what lets a function declare its
+     * arguments once and leaves {@link #check} the only place that words the refusal.
+     */
     public enum Kind {
-        /** A bare or quoted name. */
-        NAME("a name"),
+        /** A string constant, quoting removed. A name is written as one. */
+        STRING("a string"),
         /** A {@code {...}} of named values. */
         NAMED_VALUES("a {...}");
 
@@ -51,9 +56,9 @@ public record SourceFunctionSignature(List<Argument> arguments) {
         return new SourceFunctionSignature(List.of(arguments));
     }
 
-    /** A required argument written as a bare or quoted name. */
-    public static Argument name(String name) {
-        return new Argument(name, Kind.NAME, true);
+    /** A required argument written as a string constant. A data source or a resource is one. */
+    public static Argument string(String name) {
+        return new Argument(name, Kind.STRING, true);
     }
 
     /** A required {@code {...}} payload, in any position. */
@@ -111,7 +116,10 @@ public record SourceFunctionSignature(List<Argument> arguments) {
             Argument expected = arguments.get(i);
             SourceFunctionArgument actual = call.arguments().get(i);
             boolean matches = switch (expected.kind()) {
-                case NAME -> actual instanceof SourceFunctionArgument.Name;
+                // The value rather than the type, because the value is what a function reads: an array literal of
+                // strings folds to a KEYWORD constant holding a List, so a type test would admit it, and a written
+                // NULL is a constant too. One single string is the whole of what a name can be.
+                case STRING -> actual instanceof SourceFunctionArgument.Value value && value.value() instanceof String;
                 case NAMED_VALUES -> actual instanceof SourceFunctionArgument.NamedValues;
             };
             if (matches == false) {

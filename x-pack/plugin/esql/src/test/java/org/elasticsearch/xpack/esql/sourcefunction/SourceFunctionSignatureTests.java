@@ -8,14 +8,16 @@ package org.elasticsearch.xpack.esql.sourcefunction;
 
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 
+import java.time.Period;
 import java.util.List;
 import java.util.Map;
 
-import static org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionSignature.name;
 import static org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionSignature.namedValues;
 import static org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionSignature.optional;
+import static org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionSignature.string;
 import static org.hamcrest.Matchers.containsString;
 
 /**
@@ -27,8 +29,8 @@ import static org.hamcrest.Matchers.containsString;
 public class SourceFunctionSignatureTests extends ESTestCase {
 
     private static final SourceFunctionSignature DATASET_LIKE = SourceFunctionSignature.of(
-        name("data source"),
-        name("resource"),
+        string("data source"),
+        string("resource"),
         optional(namedValues("options"))
     );
 
@@ -36,8 +38,12 @@ public class SourceFunctionSignatureTests extends ESTestCase {
         return new SourceFunctionInvocation(Source.EMPTY, "thing", List.of(arguments));
     }
 
-    private static SourceFunctionArgument aName() {
-        return new SourceFunctionArgument.Name(Source.EMPTY, randomAlphaOfLength(6));
+    private static SourceFunctionArgument aString() {
+        return new SourceFunctionArgument.Value(Source.EMPTY, DataType.KEYWORD, randomAlphaOfLength(6));
+    }
+
+    private static SourceFunctionArgument aConstant(DataType type, Object value) {
+        return new SourceFunctionArgument.Value(Source.EMPTY, type, value);
     }
 
     private static SourceFunctionArgument aMap() {
@@ -45,37 +51,67 @@ public class SourceFunctionSignatureTests extends ESTestCase {
     }
 
     public void testRequiredArgumentMissing() {
-        ParsingException e = expectThrows(ParsingException.class, () -> DATASET_LIKE.check(call(aName())));
+        ParsingException e = expectThrows(ParsingException.class, () -> DATASET_LIKE.check(call(aString())));
         assertThat(e.getMessage(), containsString("[thing] takes [data source, resource, [options]], found [1]"));
     }
 
     public void testOptionalArgumentMayBeOmitted() {
-        DATASET_LIKE.check(call(aName(), aName()));
+        DATASET_LIKE.check(call(aString(), aString()));
     }
 
     public void testOptionalArgumentMayBeGiven() {
-        DATASET_LIKE.check(call(aName(), aName(), aMap()));
+        DATASET_LIKE.check(call(aString(), aString(), aMap()));
     }
 
     public void testTooManyArguments() {
-        ParsingException e = expectThrows(ParsingException.class, () -> DATASET_LIKE.check(call(aName(), aName(), aName(), aMap())));
+        ParsingException e = expectThrows(ParsingException.class, () -> DATASET_LIKE.check(call(aString(), aString(), aString(), aMap())));
         assertThat(e.getMessage(), containsString("[thing] takes [data source, resource, [options]], found [4]"));
     }
 
     public void testKindIsCheckedPerPosition() {
-        ParsingException e = expectThrows(ParsingException.class, () -> DATASET_LIKE.check(call(aName(), aName(), aName())));
+        ParsingException e = expectThrows(ParsingException.class, () -> DATASET_LIKE.check(call(aString(), aString(), aString())));
         assertThat(e.getMessage(), containsString("[thing] expects a {...} for [options]"));
     }
 
-    public void testANameWhereAMapIsGiven() {
-        ParsingException e = expectThrows(ParsingException.class, () -> DATASET_LIKE.check(call(aMap(), aName())));
-        assertThat(e.getMessage(), containsString("[thing] expects a name for [data source]"));
+    public void testAMapWhereAStringIsExpected() {
+        ParsingException e = expectThrows(ParsingException.class, () -> DATASET_LIKE.check(call(aMap(), aString())));
+        assertThat(e.getMessage(), containsString("[thing] expects a string for [data source]"));
+    }
+
+    /**
+     * The grammar admits every constant, so a position declared as a string is the only thing refusing a number,
+     * a boolean or an array there — and it refuses them in the one wording every source function shares.
+     */
+    public void testAConstantThatIsNotAStringWhereAStringIsExpected() {
+        for (SourceFunctionArgument argument : List.of(
+            aConstant(DataType.INTEGER, 1),
+            aConstant(DataType.BOOLEAN, true),
+            aConstant(DataType.DOUBLE, 2.5),
+            aConstant(DataType.DATE_PERIOD, Period.ofDays(1)),
+            aConstant(DataType.KEYWORD, List.of("a", "b"))
+        )) {
+            ParsingException e = expectThrows(ParsingException.class, () -> DATASET_LIKE.check(call(argument, aString())));
+            assertThat(e.getMessage(), containsString("[thing] expects a string for [data source]"));
+        }
+    }
+
+    /**
+     * A written {@code NULL} folds to a constant of type {@code NULL} rather than to a string holding nothing, so it
+     * fails the declared kind for the ordinary reason — and it fails it here, against the argument's own name,
+     * rather than reaching a function as a name it cannot use.
+     */
+    public void testAWrittenNullWhereAStringIsExpected() {
+        ParsingException e = expectThrows(
+            ParsingException.class,
+            () -> DATASET_LIKE.check(call(aConstant(DataType.NULL, null), aString()))
+        );
+        assertThat(e.getMessage(), containsString("[thing] expects a string for [data source]"));
     }
 
     public void testNoArgumentsAtAll() {
         SourceFunctionSignature none = SourceFunctionSignature.of();
         none.check(call());
-        ParsingException e = expectThrows(ParsingException.class, () -> none.check(call(aName())));
+        ParsingException e = expectThrows(ParsingException.class, () -> none.check(call(aString())));
         assertThat(e.getMessage(), containsString("[thing] takes no arguments, found [1]"));
     }
 
@@ -87,8 +123,8 @@ public class SourceFunctionSignatureTests extends ESTestCase {
         IllegalStateException e = expectThrows(
             IllegalStateException.class,
             () -> SourceFunctionSignature.of(
-                SourceFunctionSignature.optional(SourceFunctionSignature.name("first")),
-                SourceFunctionSignature.name("second")
+                SourceFunctionSignature.optional(SourceFunctionSignature.string("first")),
+                SourceFunctionSignature.string("second")
             )
         );
         assertThat(e.getMessage(), containsString("required argument [second] follows an optional one"));

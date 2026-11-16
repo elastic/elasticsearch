@@ -45,7 +45,7 @@ public class GrammarInDevelopmentParsingTests extends ESTestCase {
     }
 
     /**
-     * A release build must not merely refuse a call, it must refuse it the way it refused one before table
+     * A release build must not merely refuse a call, it must refuse it the way it refused one before source
      * functions existed — as a stray {@code (} after an index pattern. The exact message is what pins the lexer
      * predicate and the {@code DEV_} stripping; the parser predicate is defence in depth no test can reach, since
      * {@code UNQUOTED_SOURCE_PART} excludes {@code (} and the rule is never entered in a release build.

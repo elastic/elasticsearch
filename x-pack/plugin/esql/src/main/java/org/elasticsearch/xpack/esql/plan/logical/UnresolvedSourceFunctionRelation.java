@@ -7,6 +7,7 @@
 package org.elasticsearch.xpack.esql.plan.logical;
 
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
 import org.elasticsearch.xpack.esql.core.capabilities.Unresolvable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
@@ -31,7 +32,7 @@ import java.util.Objects;
  * telemetry mapper, which {@code Analyzer} and {@code Verifier.gatherMetrics} both walk, before the verifier's own
  * checks run — so the property to rely on is that it fails, not where.
  */
-public final class UnresolvedSourceFunctionRelation extends LeafPlan implements Unresolvable {
+public final class UnresolvedSourceFunctionRelation extends LeafPlan implements Unresolvable, TelemetryAware {
 
     private final SourceFunctionInvocation call;
     private final List<NamedExpression> metadataFields;
@@ -84,6 +85,18 @@ public final class UnresolvedSourceFunctionRelation extends LeafPlan implements 
     @Override
     public List<Attribute> output() {
         return List.of();
+    }
+
+    /**
+     * Named rather than left to the default, which would be this class's own name: what a user wrote is a call in a
+     * source list, and the plan node it parsed to is not a thing they would recognise. One label for every source
+     * function rather than one per name -- the counters are a fixed set, and keying them on what a node happens to
+     * be registered as would need the registry here, which is the same dependency a capability per function needs
+     * and is deferred for the same reason.
+     */
+    @Override
+    public String telemetryLabel() {
+        return "SOURCE FUNCTION";
     }
 
     @Override

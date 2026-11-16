@@ -144,6 +144,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedIpLocation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedSourceFunctionRelation;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
@@ -644,6 +645,7 @@ public class EsqlSession {
         if (explainContext == null && request.analyzeOnly() == false) {
             // stack telemetry
             gatherViewMetrics(viewResolution);
+            gatherSourceFunctionMetrics(viewResolution.plan());
             gatherInSubqueryMetrics(viewResolution);
             gatherLetMetrics(statement);
             gatherSettingsMetrics(request, statement, resolved, viewResolution.viewSettings());
@@ -1811,6 +1813,26 @@ public class EsqlSession {
             }
         }
         return supplied;
+    }
+
+    /**
+     * Counts a query that calls a source function, read off the plan view expansion produced.
+     * <p>
+     * Not a predicate on {@link FeatureMetric}'s own walk, which is the Verifier's and runs on the analyzed plan:
+     * by then every call has become the relation its function returned, so a call would be counted as whatever
+     * came back and a function that builds its own rows would be counted as nothing. Read here instead, where the
+     * calls are still in the plan -- the same place and for the same reason as the view counter below.
+     * <p>
+     * One per query rather than one per call, as every other counter here is: the question it answers is whether
+     * anyone uses the construct, and a query naming two functions is still one query that did.
+     */
+    private void gatherSourceFunctionMetrics(LogicalPlan plan) {
+        if (metrics == null) {
+            return;
+        }
+        if (plan.anyMatch(UnresolvedSourceFunctionRelation.class::isInstance)) {
+            metrics.inc(FeatureMetric.SOURCE_FUNCTION);
+        }
     }
 
     private void gatherViewMetrics(ViewResolver.ViewResolutionResult viewResolution) {

@@ -107,6 +107,14 @@ public class UnresolvedSourceFunctionRelationTests extends ESTestCase {
     }
 
     /**
+     * The label the pre-analysis telemetry walk reads. Spelled out rather than left to the default, which is the
+     * class's own name uppercased -- a string no reader of a usage report would connect to anything they wrote.
+     */
+    public void testItCarriesATelemetryLabel() {
+        assertThat(leafCarryingASecret().telemetryLabel(), equalTo("SOURCE FUNCTION"));
+    }
+
+    /**
      * The leaf refuses to serialize, and that refusal is load-bearing elsewhere: it is the argument
      * {@code SourceFunctionArgument} gives for not being {@code Writeable} at all. The path is unreachable today —
      * the resolver substitutes the relation during analysis, so no plan carrying one is ever sent.

@@ -473,10 +473,17 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         } else {
             // neither alternative source form is supported with time-series indices at the moment
             if (command == SourceCommand.TS) {
-                throw new ParsingException(
-                    source,
-                    subqueries.isEmpty() ? "Source functions are not supported in TS command" : "Subqueries are not supported in TS command"
-                );
+                // Both named where both are written, so a source list holding one of each does not send the user to
+                // remove the subqueries and try again.
+                String refused;
+                if (subqueries.isEmpty()) {
+                    refused = "Source functions";
+                } else if (sourceFunctions.isEmpty()) {
+                    refused = "Subqueries";
+                } else {
+                    refused = "Subqueries and source functions";
+                }
+                throw new ParsingException(source, refused + " are not supported in TS command");
             }
 
             List<LogicalPlan> sources = new ArrayList<>(subqueries.size() + sourceFunctions.size() + 1);

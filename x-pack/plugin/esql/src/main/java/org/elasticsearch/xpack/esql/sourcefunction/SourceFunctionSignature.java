@@ -8,7 +8,9 @@ package org.elasticsearch.xpack.esql.sourcefunction;
 
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * The arguments a {@link SourceFunction} accepts: how many, what each is called, what kind each is, and which may be
@@ -76,10 +78,16 @@ public record SourceFunctionSignature(List<Argument> arguments) {
         // Thrown rather than asserted: assertions are off in production, and this is a shape no call could ever
         // satisfy, so a function declaring it is broken on the first query that names it.
         boolean seenOptional = false;
+        Set<String> names = new HashSet<>(arguments.size());
         for (int i = 0; i < arguments.size(); i++) {
             Argument argument = arguments.get(i);
             if (argument.required() && seenOptional) {
                 throw new IllegalStateException("required argument [" + argument.name() + "] follows an optional one");
+            }
+            // A name is how every diagnostic about this argument identifies it, and a call is read positionally, so
+            // two arguments sharing one name produce a message pointing at a position the reader cannot pick out.
+            if (names.add(argument.name()) == false) {
+                throw new IllegalStateException("argument [" + argument.name() + "] is declared twice");
             }
             seenOptional |= argument.required() == false;
         }

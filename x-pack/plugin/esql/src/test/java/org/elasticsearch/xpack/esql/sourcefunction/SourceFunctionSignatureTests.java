@@ -116,6 +116,28 @@ public class SourceFunctionSignatureTests extends ESTestCase {
     }
 
     /**
+     * The other declaration guard. A call is positional, so two arguments under one name leave every diagnostic
+     * about either of them pointing at a position the reader cannot pick out -- and the names are not otherwise
+     * constrained, so nothing else would notice.
+     */
+    public void testAnArgumentNameCannotBeDeclaredTwice() {
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> SourceFunctionSignature.of(string("resource"), string("resource"))
+        );
+        assertThat(e.getMessage(), containsString("argument [resource] is declared twice"));
+    }
+
+    /** Across the optional boundary too, where the two guards could have shadowed one another. */
+    public void testAnArgumentNameCannotBeDeclaredTwiceAcrossTheOptionalBoundary() {
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> SourceFunctionSignature.of(string("resource"), optional(namedValues("resource")))
+        );
+        assertThat(e.getMessage(), containsString("argument [resource] is declared twice"));
+    }
+
+    /**
      * The one declaration guard, a shape no call could satisfy. Thrown rather than asserted, so it holds in
      * production, which is the only place a mis-declared function would otherwise surface.
      */

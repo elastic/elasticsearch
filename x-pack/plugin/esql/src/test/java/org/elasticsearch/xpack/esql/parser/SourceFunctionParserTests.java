@@ -457,4 +457,12 @@ public class SourceFunctionParserTests extends AbstractStatementParserTests {
     public void testTimeSeriesCommandRefusesASourceFunctionBesideAPattern() {
         expectError("TS foo, numbers(\"a\")", "Source functions are not supported in TS command");
     }
+
+    /**
+     * And a source list holding one of each names both. The two forms share the refusal, so naming only the one
+     * that happens to be tested first sends the user to delete their subquery and meet the same error again.
+     */
+    public void testTimeSeriesCommandRefusesBothFormsByName() {
+        expectError("TS foo, (FROM bar), numbers(\"a\")", "Subqueries and source functions are not supported in TS command");
+    }
 }

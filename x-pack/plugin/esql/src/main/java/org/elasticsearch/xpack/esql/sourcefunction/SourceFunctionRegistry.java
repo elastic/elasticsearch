@@ -31,9 +31,13 @@ public final class SourceFunctionRegistry {
     private final Map<String, SourceFunction> byName;
 
     /**
-     * The shape a call can be written in, which is {@code DEV_SOURCE_FUNCTION_NAME} without its trailing {@code (}:
-     * {@code LETTER UNQUOTED_ID_BODY*}, where {@code LETTER} is {@code [a-z]} and {@code UNQUOTED_ID_BODY} is a
-     * letter, a digit or an underscore. Checked at registration because a name outside it is not refused anywhere
+     * The shape a registered name may take. Narrower than the shape a call can be <i>written</i> in, and
+     * deliberately: the token is {@code DEV_SOURCE_FUNCTION_NAME}, whose body without the trailing {@code (} is
+     * {@code LETTER UNQUOTED_ID_BODY*} -- a letter, then letters, digits and underscores -- and the lexer is
+     * declared {@code caseInsensitive=true}, so each of those letters matches in either case however the grammar's
+     * own fragment is spelled. A written name is therefore matched whatever its case, which is what lets
+     * {@code resolve} answer case-insensitively; what is registered must be lowercase, which is a separate check.
+     * The shape itself is checked at registration because a name outside it is not refused anywhere
      * else — it simply never lexes as a call, so {@code FROM _x("a")} reads as an index pattern and a stray {@code (},
      * and the function sits in the registry permanently unreachable.
      */

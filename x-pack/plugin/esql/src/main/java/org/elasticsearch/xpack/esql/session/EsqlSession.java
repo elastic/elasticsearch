@@ -1952,8 +1952,10 @@ public class EsqlSession {
             parsed,
             projectMetadata,
             planningCpu.meteredCpu(logicalPlanListener.delegateFailureAndWrap((delegate, withFunctionRelations) -> {
-                // Started after the binds rather than around them, so the span measures dataset resolution and
-                // not a function's I/O as well.
+                // Declared here rather than above the binds so the span still opens where the rewrite begins.
+                // It measured the rewrite alone before this pass was moved ahead of it and it measures the
+                // rewrite alone now -- the binds are outside it either way, so no profile a query already
+                // reported changes meaning.
                 TimeSpanMarker datasetResolutionProfile = executionInfo.queryProfile().datasetResolution();
                 datasetResolutionProfile.start();
                 // Then rewrite FROM <dataset> targets into UnresolvedExternalRelation, which external resolution

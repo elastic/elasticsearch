@@ -194,6 +194,18 @@ public class EsqlBaseParserBaseListener implements EsqlBaseParserListener {
    *
    * <p>The default implementation does nothing.</p>
    */
+  @Override public void enterEqlCommand(EsqlBaseParser.EqlCommandContext ctx) { }
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The default implementation does nothing.</p>
+   */
+  @Override public void exitEqlCommand(EsqlBaseParser.EqlCommandContext ctx) { }
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The default implementation does nothing.</p>
+   */
   @Override public void enterIndexPatternAndMetadataFields(EsqlBaseParser.IndexPatternAndMetadataFieldsContext ctx) { }
   /**
    * {@inheritDoc}
@@ -218,25 +230,25 @@ public class EsqlBaseParserBaseListener implements EsqlBaseParserListener {
    *
    * <p>The default implementation does nothing.</p>
    */
-  @Override public void enterTableFunction(EsqlBaseParser.TableFunctionContext ctx) { }
+  @Override public void enterSourceFunction(EsqlBaseParser.SourceFunctionContext ctx) { }
   /**
    * {@inheritDoc}
    *
    * <p>The default implementation does nothing.</p>
    */
-  @Override public void exitTableFunction(EsqlBaseParser.TableFunctionContext ctx) { }
+  @Override public void exitSourceFunction(EsqlBaseParser.SourceFunctionContext ctx) { }
   /**
    * {@inheritDoc}
    *
    * <p>The default implementation does nothing.</p>
    */
-  @Override public void enterTableFunctionArgument(EsqlBaseParser.TableFunctionArgumentContext ctx) { }
+  @Override public void enterSourceFunctionArgument(EsqlBaseParser.SourceFunctionArgumentContext ctx) { }
   /**
    * {@inheritDoc}
    *
    * <p>The default implementation does nothing.</p>
    */
-  @Override public void exitTableFunctionArgument(EsqlBaseParser.TableFunctionArgumentContext ctx) { }
+  @Override public void exitSourceFunctionArgument(EsqlBaseParser.SourceFunctionArgumentContext ctx) { }
   /**
    * {@inheritDoc}
    *
@@ -1034,6 +1046,18 @@ public class EsqlBaseParserBaseListener implements EsqlBaseParserListener {
    *
    * <p>The default implementation does nothing.</p>
    */
+  @Override public void enterIntoCommand(EsqlBaseParser.IntoCommandContext ctx) { }
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The default implementation does nothing.</p>
+   */
+  @Override public void exitIntoCommand(EsqlBaseParser.IntoCommandContext ctx) { }
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The default implementation does nothing.</p>
+   */
   @Override public void enterHighlightCommand(EsqlBaseParser.HighlightCommandContext ctx) { }
   /**
    * {@inheritDoc}
@@ -1826,13 +1850,25 @@ public class EsqlBaseParserBaseListener implements EsqlBaseParserListener {
    *
    * <p>The default implementation does nothing.</p>
    */
-  @Override public void enterJoinTarget(EsqlBaseParser.JoinTargetContext ctx) { }
+  @Override public void enterSubqueryJoinTarget(EsqlBaseParser.SubqueryJoinTargetContext ctx) { }
   /**
    * {@inheritDoc}
    *
    * <p>The default implementation does nothing.</p>
    */
-  @Override public void exitJoinTarget(EsqlBaseParser.JoinTargetContext ctx) { }
+  @Override public void exitSubqueryJoinTarget(EsqlBaseParser.SubqueryJoinTargetContext ctx) { }
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The default implementation does nothing.</p>
+   */
+  @Override public void enterLookupJoinTarget(EsqlBaseParser.LookupJoinTargetContext ctx) { }
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The default implementation does nothing.</p>
+   */
+  @Override public void exitLookupJoinTarget(EsqlBaseParser.LookupJoinTargetContext ctx) { }
   /**
    * {@inheritDoc}
    *

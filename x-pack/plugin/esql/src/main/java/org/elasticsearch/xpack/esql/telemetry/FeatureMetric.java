@@ -16,9 +16,11 @@ import org.elasticsearch.xpack.esql.plan.logical.Describe;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
 import org.elasticsearch.xpack.esql.plan.logical.Drop;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
+import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Explain;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
@@ -47,6 +49,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesCollapse;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedIpLocation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedMetadata;
@@ -110,7 +113,8 @@ public enum FeatureMetric {
     ROW(Row.class::isInstance),
     FROM(x -> x instanceof EsRelation relation && relation.indexMode().isTsdb() == false),
     TS(x -> x instanceof EsRelation relation && relation.indexMode().isTsdb()),
-    EXTERNAL(plan -> plan instanceof org.elasticsearch.xpack.esql.plan.logical.ExternalRelation),
+    EXTERNAL(ExternalRelation.class::isInstance),
+    EQL(EqlRelation.class::isInstance),
     DROP(Drop.class::isInstance),
     KEEP(Keep.class::isInstance),
     RENAME(Rename.class::isInstance),
@@ -148,7 +152,15 @@ public enum FeatureMetric {
     IN_SUBQUERY(plan -> false),
     // LET bindings are consumed by LetResolver before analysis, so they are never visible to the plan walk.
     // The counter is incremented in EsqlSession.gatherLetMetrics, from the parsed statement.
-    LET(plan -> false);
+    LET(plan -> false),
+    // A call is replaced by the relation its function returned during analysis, and the walk that reads these
+    // predicates is the Verifier's, which runs after that -- so there is never an UnresolvedSourceFunctionRelation
+    // here for a predicate to match, and a call would otherwise be counted as whatever came back: FROM for a
+    // returned index, EXTERNAL for a dataset, and nothing at all for rows the function built, since a
+    // LocalRelation is excluded below. Counted in EsqlSession.gatherSourceFunctionMetrics instead, off the plan
+    // view expansion produced, which is where the calls still are. VIEW above does the same thing for the same
+    // reason.
+    SOURCE_FUNCTION(plan -> false);
 
     /**
      * List here plans we want to exclude from telemetry
@@ -156,6 +168,7 @@ public enum FeatureMetric {
     private static final List<Class<? extends LogicalPlan>> excluded = List.of(
         UnresolvedRelation.class,
         UnresolvedExternalRelation.class,
+        UnresolvedEqlRelation.class,
         Project.class,
         Limit.class, // LIMIT is managed in another way, see above
         FuseScoreEval.class,

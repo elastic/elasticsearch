@@ -125,6 +125,13 @@ public class EsqlBaseParserBaseVisitor<T> extends AbstractParseTreeVisitor<T> im
    * <p>The default implementation returns the result of calling
    * {@link #visitChildren} on {@code ctx}.</p>
    */
+  @Override public T visitEqlCommand(EsqlBaseParser.EqlCommandContext ctx) { return visitChildren(ctx); }
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The default implementation returns the result of calling
+   * {@link #visitChildren} on {@code ctx}.</p>
+   */
   @Override public T visitIndexPatternAndMetadataFields(EsqlBaseParser.IndexPatternAndMetadataFieldsContext ctx) { return visitChildren(ctx); }
   /**
    * {@inheritDoc}
@@ -139,14 +146,14 @@ public class EsqlBaseParserBaseVisitor<T> extends AbstractParseTreeVisitor<T> im
    * <p>The default implementation returns the result of calling
    * {@link #visitChildren} on {@code ctx}.</p>
    */
-  @Override public T visitTableFunction(EsqlBaseParser.TableFunctionContext ctx) { return visitChildren(ctx); }
+  @Override public T visitSourceFunction(EsqlBaseParser.SourceFunctionContext ctx) { return visitChildren(ctx); }
   /**
    * {@inheritDoc}
    *
    * <p>The default implementation returns the result of calling
    * {@link #visitChildren} on {@code ctx}.</p>
    */
-  @Override public T visitTableFunctionArgument(EsqlBaseParser.TableFunctionArgumentContext ctx) { return visitChildren(ctx); }
+  @Override public T visitSourceFunctionArgument(EsqlBaseParser.SourceFunctionArgumentContext ctx) { return visitChildren(ctx); }
   /**
    * {@inheritDoc}
    *
@@ -615,6 +622,13 @@ public class EsqlBaseParserBaseVisitor<T> extends AbstractParseTreeVisitor<T> im
    * <p>The default implementation returns the result of calling
    * {@link #visitChildren} on {@code ctx}.</p>
    */
+  @Override public T visitIntoCommand(EsqlBaseParser.IntoCommandContext ctx) { return visitChildren(ctx); }
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The default implementation returns the result of calling
+   * {@link #visitChildren} on {@code ctx}.</p>
+   */
   @Override public T visitHighlightCommand(EsqlBaseParser.HighlightCommandContext ctx) { return visitChildren(ctx); }
   /**
    * {@inheritDoc}
@@ -1077,7 +1091,14 @@ public class EsqlBaseParserBaseVisitor<T> extends AbstractParseTreeVisitor<T> im
    * <p>The default implementation returns the result of calling
    * {@link #visitChildren} on {@code ctx}.</p>
    */
-  @Override public T visitJoinTarget(EsqlBaseParser.JoinTargetContext ctx) { return visitChildren(ctx); }
+  @Override public T visitSubqueryJoinTarget(EsqlBaseParser.SubqueryJoinTargetContext ctx) { return visitChildren(ctx); }
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The default implementation returns the result of calling
+   * {@link #visitChildren} on {@code ctx}.</p>
+   */
+  @Override public T visitLookupJoinTarget(EsqlBaseParser.LookupJoinTargetContext ctx) { return visitChildren(ctx); }
   /**
    * {@inheritDoc}
    *

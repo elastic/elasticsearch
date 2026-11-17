@@ -26,8 +26,17 @@ public class GrammarInDevelopmentParsingTests extends ESTestCase {
         parse("row a = 1 | lookup_\uD83D\uDC14 \"foo\" on j", "lookup_\uD83D\uDC14");
     }
 
+    public void testDevelopmentSubqueryJoin() throws Exception {
+        parse("row a = 1 | left outer join (row b = 2) on b", "left");
+        parse("row a = 1 | inner join (row b = 2) on b", "inner");
+    }
+
     public void testDevelopmentMatch() throws Exception {
         parse("row a = 1 | match foo", "match");
+    }
+
+    public void testDevelopmentInto() throws Exception {
+        parse("row a = 1 | into foo", "into");
     }
 
     public void testDevelopmentLambda() throws Exception {
@@ -36,12 +45,12 @@ public class GrammarInDevelopmentParsingTests extends ESTestCase {
     }
 
     /**
-     * A release build must not merely refuse a call, it must refuse it the way it refused one before table
+     * A release build must not merely refuse a call, it must refuse it the way it refused one before source
      * functions existed — as a stray {@code (} after an index pattern. The exact message is what pins the lexer
      * predicate and the {@code DEV_} stripping; the parser predicate is defence in depth no test can reach, since
      * {@code UNQUOTED_SOURCE_PART} excludes {@code (} and the rule is never entered in a release build.
      */
-    public void testDevelopmentTableFunction() throws Exception {
+    public void testDevelopmentSourceFunction() throws Exception {
         parse("from dataset(a, {\"resource\": \"x\"})", "(", "line 1:13");
         parse("from te()st", "(", "line 1:8");
     }
@@ -51,7 +60,7 @@ public class GrammarInDevelopmentParsingTests extends ESTestCase {
      * computed from the ATN, which ignores predicates — so the token's name would reach a production user's
      * error message if it were not DEV_-prefixed for the error listener to strip.
      */
-    public void testTableFunctionTokenIsNotNamedInProductionErrors() throws Exception {
+    public void testSourceFunctionTokenIsNotNamedInProductionErrors() throws Exception {
         ParsingException pe = expectThrows(ParsingException.class, () -> parser().parseQuery("from ::::data"));
         assertThat(pe.getMessage(), containsString("expecting {QUOTED_STRING, '(', UNQUOTED_SOURCE}"));
         assertThat(pe.getMessage(), not(containsString("DEV_")));

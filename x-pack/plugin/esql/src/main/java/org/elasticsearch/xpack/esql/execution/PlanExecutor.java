@@ -55,8 +55,8 @@ import org.elasticsearch.xpack.esql.session.EsqlSession;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.session.Result;
 import org.elasticsearch.xpack.esql.session.Versioned;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunctionRegistry;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunctionResolver;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionRegistry;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionResolver;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetry;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetryManager;
@@ -93,7 +93,7 @@ public class PlanExecutor {
     private final IntSupplier maxGlobExpansion;
     @Nullable
     private final IntSupplier maxListedObjects;
-    private final TableFunctionResolver tableFunctionResolver;
+    private final SourceFunctionResolver sourceFunctionResolver;
 
     public PlanExecutor(
         IndexResolver indexResolver,
@@ -125,7 +125,7 @@ public class PlanExecutor {
             null,
             null,
             null,
-            new TableFunctionResolver(new TableFunctionRegistry(List.of()), EsExecutors.DIRECT_EXECUTOR_SERVICE)
+            new SourceFunctionResolver(new SourceFunctionRegistry(List.of()), EsExecutors.DIRECT_EXECUTOR_SERVICE)
         );
     }
 
@@ -145,7 +145,7 @@ public class PlanExecutor {
         @Nullable IntSupplier maxDiscoveredFiles,
         @Nullable IntSupplier maxGlobExpansion,
         @Nullable IntSupplier maxListedObjects,
-        TableFunctionResolver tableFunctionResolver
+        SourceFunctionResolver sourceFunctionResolver
     ) {
         this.indexResolver = indexResolver;
         this.parser = parser;
@@ -164,7 +164,7 @@ public class PlanExecutor {
         this.maxDiscoveredFiles = maxDiscoveredFiles;
         this.maxGlobExpansion = maxGlobExpansion;
         this.maxListedObjects = maxListedObjects;
-        this.tableFunctionResolver = tableFunctionResolver;
+        this.sourceFunctionResolver = sourceFunctionResolver;
     }
 
     /**
@@ -296,7 +296,7 @@ public class PlanExecutor {
             enrichPolicyResolver,
             viewResolver,
             datasetResolver,
-            tableFunctionResolver,
+            sourceFunctionResolver,
             externalSourceResolver,
             parser,
             preAnalyzer,
@@ -428,9 +428,9 @@ public class PlanExecutor {
         );
         queryLog.onQueryFailure(request.queryDescription(), settings, request.viewSettings(), ex, System.nanoTime() - begin);
         // Matched by condition, not class: a failure from a remote data node arrives as a wrapper that keeps only the condition.
-        if (cacheService != null && ExternalException.hasCondition(ex, ExternalException.Condition.OBJECT_CHANGED)) {
-            // The object was rewritten after the listing this query used was cached. Drop the entries this query read, so the
-            // client's next attempt lists them again; other queries' entries stay.
+        if (cacheService != null && ExternalException.isStaleCachedObject(ex)) {
+            // The object was rewritten or deleted after the listing this query used was cached. Drop the entries this query
+            // read, so the client's next attempt lists them again; other queries' entries stay.
             externalSourceResolver.invalidateUsedCacheEntries();
         }
         listener.onFailure(ex);

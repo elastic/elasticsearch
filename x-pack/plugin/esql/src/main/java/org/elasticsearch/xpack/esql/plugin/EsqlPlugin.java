@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.plugin;
 import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.cluster.metadata.DatasetMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
+import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata;
 import org.elasticsearch.cluster.metadata.ViewMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
@@ -62,6 +63,7 @@ import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.ExtensiblePlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.SearchPlugin;
+import org.elasticsearch.plugins.ShutdownAwarePlugin;
 import org.elasticsearch.plugins.spi.SPIClassIterator;
 import org.elasticsearch.rest.RestHandler;
 import org.elasticsearch.threadpool.ExecutorBuilder;
@@ -101,6 +103,7 @@ import org.elasticsearch.xpack.esql.action.RestEsqlStopAsyncAction;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.analysis.PlanCheckerProvider;
 import org.elasticsearch.xpack.esql.common.Failures;
+import org.elasticsearch.xpack.esql.core.async.AsyncTaskManagementService;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.DataSourceCapabilities;
 import org.elasticsearch.xpack.esql.datasources.DataSourceCredentials;
@@ -108,7 +111,7 @@ import org.elasticsearch.xpack.esql.datasources.DataSourceInventoryCounters;
 import org.elasticsearch.xpack.esql.datasources.DataSourceInventoryMetrics;
 import org.elasticsearch.xpack.esql.datasources.DataSourceModule;
 import org.elasticsearch.xpack.esql.datasources.DatasetListingService;
-import org.elasticsearch.xpack.esql.datasources.DatasetTableFunction;
+import org.elasticsearch.xpack.esql.datasources.DatasetSourceFunction;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.Federation;
 import org.elasticsearch.xpack.esql.datasources.FederationLicense;
@@ -148,7 +151,9 @@ import org.elasticsearch.xpack.esql.datasources.spi.DataSourceValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatSpec;
 import org.elasticsearch.xpack.esql.enrich.EnrichLookupOperator;
+import org.elasticsearch.xpack.esql.enrich.EnrichLookupService;
 import org.elasticsearch.xpack.esql.enrich.LookupFromIndexOperator;
+import org.elasticsearch.xpack.esql.enrich.LookupFromIndexService;
 import org.elasticsearch.xpack.esql.enrich.StreamingLookupFromIndexOperator;
 import org.elasticsearch.xpack.esql.execution.PlanExecutor;
 import org.elasticsearch.xpack.esql.expression.ExpressionWritables;
@@ -167,9 +172,9 @@ import org.elasticsearch.xpack.esql.querydsl.query.SingleValueQuery;
 import org.elasticsearch.xpack.esql.querylog.EsqlQueryLog;
 import org.elasticsearch.xpack.esql.session.EsqlLicenseChecker;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunction;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunctionRegistry;
-import org.elasticsearch.xpack.esql.tablefunction.TableFunctionResolver;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunction;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionRegistry;
+import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionResolver;
 import org.elasticsearch.xpack.esql.view.DeleteViewAction;
 import org.elasticsearch.xpack.esql.view.GetViewAction;
 import org.elasticsearch.xpack.esql.view.MlAnomaliesView;
@@ -202,7 +207,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
-public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin, SearchPlugin {
+public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin, SearchPlugin, ShutdownAwarePlugin {
 
     private static final Logger logger = LogManager.getLogger(EsqlPlugin.class);
 
@@ -650,8 +655,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         );
         // Here rather than beside the function registry above, because DATASET needs the one definition validator
         // and that is built from the plugins' validators, which are not collected until crudValidators above.
-        TableFunctionResolver tableFunctionResolver = new TableFunctionResolver(
-            new TableFunctionRegistry(tableFunctions(datasetService.definitionValidator())),
+        SourceFunctionResolver sourceFunctionResolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(sourceFunctions(datasetService.definitionValidator())),
             services.threadPool().executor(ThreadPool.Names.SEARCH)
         );
 
@@ -690,7 +695,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 maxDiscoveredFiles::get,
                 maxGlobExpansion::get,
                 maxListedObjects::get,
-                tableFunctionResolver
+                sourceFunctionResolver
             ),
             new ExchangeService(
                 services.clusterService().getSettings(),
@@ -832,6 +837,39 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             new ActionHandler(DeleteDatasetAction.INSTANCE, TransportDeleteDatasetAction.class)
         );
     }
+
+    /**
+     * Graceful shutdown waits for the tasks that keep an ES|QL query's work alive on a node:
+     * <ul>
+     *     <li>on the coordinator, the async query tasks, which outlive the HTTP request that started them and only complete once the
+     *     result is stored;</li>
+     *     <li>on the nodes holding the queried shards, the data node tasks;</li>
+     *     <li>on the node of a remote cluster that a cross-cluster query enters through, the cluster tasks;</li>
+     *     <li>on the nodes holding the lookup or enrich shards, the lookup tasks.</li>
+     * </ul>
+     * The compute and exchange tasks are not listed: they only run while one of the above is still running, since those tasks wait
+     * for their drivers and for their exchange sinks to be fully consumed before completing. The synchronous {@link EsqlQueryAction}
+     * and {@link EsqlStreamQueryAction} tasks are not listed either: they are only started by REST requests on the coordinator and
+     * complete within them, so the HTTP server's shutdown already waits for them.
+     */
+    @Override
+    public Collection<String> getActionsToAwaitOnShutdown() {
+        return List.of(
+            EsqlQueryAction.NAME + AsyncTaskManagementService.ASYNC_ACTION_SUFFIX,
+            ComputeService.DATA_ACTION_NAME,
+            ComputeService.CLUSTER_ACTION_NAME,
+            EnrichLookupService.LOOKUP_ACTION_NAME,
+            LookupFromIndexService.LOOKUP_ACTION_NAME
+        );
+    }
+
+    @Override
+    public boolean safeToShutdown(String nodeId, SingleNodeShutdownMetadata.Type shutdownType) {
+        return true;
+    }
+
+    @Override
+    public void signalShutdown(Collection<String> shutdownNodeIds) {}
 
     @Override
     public List<RestHandler> getRestHandlers(
@@ -992,21 +1030,22 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
     }
 
     /**
-     * The table functions this node registers. {@link DatasetTableFunction} is the only one.
+     * The source functions this node registers. {@link DatasetSourceFunction} is the only one.
      * <p>
-     * A seam rather than a constant so that nothing in the facility names a function, and so that a test can
-     * register a set of its own: {@code TableFunctionFacilityIT} overrides this to drive the facility through real
-     * queries with a function that exists only in that test. An override <b>replaces</b> this set rather than
-     * adding to it, which is why the method is not named for extras. The precedent for a protected hook on this
-     * plugin is {@link #loadMetricsCollectors} and {@code getLicenseState}, both overridden by test subclasses.
+     * A seam rather than a constant so that a function can be registered without the facility naming one, and so
+     * that a test can register a set of its own: {@code SourceFunctionFacilityIT} overrides this to drive the
+     * facility through real queries with a function that exists only in that test. An override <b>replaces</b>
+     * this set rather than adding to it, which is why the method is not named for extras. The precedent for a
+     * protected hook on this plugin is {@link #loadMetricsCollectors} and {@code getLicenseState}, both overridden
+     * by test subclasses.
      * <p>
      * A function needing collaborators is constructed with them here, which is why the registry takes
      * already-constructed functions rather than names: a function is handed what it needs at registration, and the
-     * facility itself never acquires anything. {@link DatasetTableFunction} needs the one definition validator, so
+     * facility itself never acquires anything. {@link DatasetSourceFunction} needs the one definition validator, so
      * that a read written in the query is held to what a registration is held to.
      */
-    protected List<TableFunction> tableFunctions(DatasetDefinitionValidator datasetDefinitionValidator) {
-        return List.of(new DatasetTableFunction(datasetDefinitionValidator));
+    protected List<SourceFunction> sourceFunctions(DatasetDefinitionValidator datasetDefinitionValidator) {
+        return List.of(new DatasetSourceFunction(datasetDefinitionValidator));
     }
 
     @Override

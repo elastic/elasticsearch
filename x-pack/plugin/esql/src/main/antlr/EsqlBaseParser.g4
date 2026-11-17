@@ -47,6 +47,7 @@ sourceCommand
     // in development
     | {this.isDevVersion()}? explainCommand
     | {EsqlCapabilities.Cap.EXTERNAL_COMMAND.isEnabled()}? externalCommand
+    | {EsqlCapabilities.Cap.EQL_COMMAND.isEnabled()}? eqlCommand
     ;
 
 processingCommand
@@ -85,6 +86,7 @@ processingCommand
     | dedupCommand
     | {this.isDevVersion()}? fillNullCommand
     | {this.isDevVersion()}? describeCommand
+    | {this.isDevVersion()}? intoCommand
     ;
 
 whereCommand
@@ -119,6 +121,10 @@ externalCommand
     : DEV_EXTERNAL stringOrParameter commandNamedParameters
     ;
 
+eqlCommand
+    : DEV_EQL indexPattern (COMMA indexPattern)* stringOrParameter metadata? commandNamedParameters
+    ;
+
 indexPatternAndMetadataFields
     : indexPatternOrSubquery (COMMA indexPatternOrSubquery)* metadata?
     ;
@@ -126,31 +132,31 @@ indexPatternAndMetadataFields
 indexPatternOrSubquery
     : indexPattern
     | subquery
-    | tableFunction
+    | sourceFunction
     ;
 
-// A table function in a source list: FROM foo, bar*, SOMEFUNC(a_name, {"key": "value"}).
+// A source function in a source list: FROM foo, bar*, SOMEFUNC("a_name", {"key": "value"}).
 // The name is not resolved here and the parser never consults the registry, so any name followed by '('
 // parses. An unknown one is refused during analysis, at the position it was written.
 //
 // Narrower than functionExpression's arguments, and with no slot of its own for a trailing map: a map is one
-// alternative of tableFunctionArgument, so it may be written in any position; see that rule for why.
-tableFunction
-    : {this.isDevVersion()}? name=DEV_TABLE_FUNCTION_NAME (tableFunctionArgument (COMMA tableFunctionArgument)*)? RP
+// alternative of sourceFunctionArgument, so it may be written in any position; see that rule for why.
+sourceFunction
+    : {this.isDevVersion()}? name=DEV_SOURCE_FUNCTION_NAME (sourceFunctionArgument (COMMA sourceFunctionArgument)*)? RP
     ;
 
 // Narrower than functionExpression's booleanExpression, and only here: a source list is read before anything
-// is in scope for an expression to refer to, so there is nothing one could mean. The tokens are the same ones
-// -- DEV_TABLE_FUNCTION_NAME's mode hands straight to EXPRESSION_MODE -- so widening this to admit a numeric
-// literal is a change to this rule alone.
+// is in scope for an expression to refer to, so there is nothing one could mean. What is left is a constant,
+// which is the precedent `limitCommand` already sets -- a position that must be a literal is pinned in the
+// grammar rather than checked against a folded expression in code. The tokens are the same ones
+// DEV_SOURCE_FUNCTION_NAME's mode hands to EXPRESSION_MODE, so admitting every constant costs no lexer change.
 //
-// No parameter either, deliberately. A value parameter cannot name anything -- unresolvedAttributeNameInParam
-// refuses a Literal -- and an UNBOUND identifier parameter (??p) is worse than refused: ExpressionBuilder
-// returns an UnresolvedAttribute whose name is the string "null" and records no error, so the call would
-// quietly name a data source "null". Admitting parameters here means fixing that path first.
-tableFunctionArgument
-    : identifier
-    | string
+// No bare identifier, so a name is written as a string. An expression over constants is refused the way
+// LIMIT 5*3 is: `constant` has no alternative an operator could join, and nothing here reaches
+// `arithmeticBinary`. A value parameter is one of `constant`'s alternatives and so is admitted -- the
+// identifier form (??p) is `doubleParameter` and is not.
+sourceFunctionArgument
+    : constant
     | mapExpression
     ;
 
@@ -162,6 +168,7 @@ subquerySourceCommand
     : fromCommand
     | rowCommand
     | timeSeriesCommand
+    | {EsqlCapabilities.Cap.EQL_COMMAND.isEnabled()}? eqlCommand
     ;
 
 indexPattern
@@ -433,6 +440,10 @@ lookupCommand
 
 dedupCommand
     : DEDUP
+    ;
+
+intoCommand
+    : DEV_INTO indexPattern
     ;
 
 highlightCommand

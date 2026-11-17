@@ -30,7 +30,7 @@ import java.util.List;
  * a twenty-five segment path took seconds; fifteen did not finish. Segment matching here is a memoised walk over
  * (pattern segment, path segment), so cost is bounded by their product.
  *
- * <p><b>The language.</b> ClickHouse is the reference — a pattern written for its s3 table function means the same
+ * <p><b>The language.</b> ClickHouse is the reference — a pattern written for its s3 source function means the same
  * thing here — with two deliberate departures, both documented:
  * <ul>
  *   <li>character classes ({@code [abc]}, {@code [a-z]}, {@code [!abc]}) are supported; ClickHouse treats brackets

@@ -77,7 +77,7 @@ public class InlineDatasetReadIT extends AbstractExternalDataSourceIT {
         Path dir = csvFixture();
         registerDataSource(DATA_SOURCE, Map.of());
 
-        var request = syncEsqlQueryRequest("FROM DATASET(" + DATA_SOURCE + ", \"" + glob(dir) + "\") | SORT a");
+        var request = syncEsqlQueryRequest("FROM DATASET(\"" + DATA_SOURCE + "\", \"" + glob(dir) + "\") | SORT a");
         request.profile(true);
         try (EsqlQueryResponse response = run(request, TIMEOUT)) {
             assertThat(getValuesList(response), equalTo(List.of(List.of("a1"), List.of("a2"), List.of("b1"), List.of("c1"))));
@@ -93,7 +93,7 @@ public class InlineDatasetReadIT extends AbstractExternalDataSourceIT {
         registerDataSource(DATA_SOURCE, Map.of());
 
         String definition = "{\"resource\": \"" + glob(dir) + "\"}";
-        try (EsqlQueryResponse response = run(syncEsqlQueryRequest("FROM DATASET(" + DATA_SOURCE + ", " + definition + ") | SORT a"))) {
+        try (EsqlQueryResponse response = run(syncEsqlQueryRequest("FROM DATASET(\"" + DATA_SOURCE + "\", " + definition + ") | SORT a"))) {
             assertThat(getValuesList(response), equalTo(List.of(List.of("a1"), List.of("a2"), List.of("b1"), List.of("c1"))));
         }
     }
@@ -105,7 +105,7 @@ public class InlineDatasetReadIT extends AbstractExternalDataSourceIT {
         registerDataSource(DATA_SOURCE, Map.of());
 
         String definition = "{\"resource\": \"" + glob(dir) + "\", \"mappings\": {\"properties\": {\"a\": {\"type\": \"keyword\"}}}}";
-        try (EsqlQueryResponse response = run(syncEsqlQueryRequest("FROM DATASET(" + DATA_SOURCE + ", " + definition + ") | SORT a"))) {
+        try (EsqlQueryResponse response = run(syncEsqlQueryRequest("FROM DATASET(\"" + DATA_SOURCE + "\", " + definition + ") | SORT a"))) {
             assertThat(response.columns().get(0).type().esType(), equalTo("keyword"));
             assertThat(getValuesList(response), equalTo(List.of(List.of("1"), List.of("2"))));
         }
@@ -117,7 +117,7 @@ public class InlineDatasetReadIT extends AbstractExternalDataSourceIT {
 
         Exception e = expectThrows(
             Exception.class,
-            () -> run(syncEsqlQueryRequest("FROM DATASET(nobody_registered_this, \"" + glob(dir) + "\")")).close()
+            () -> run(syncEsqlQueryRequest("FROM DATASET(\"nobody_registered_this\", \"" + glob(dir) + "\")")).close()
         );
         assertThat(e.getMessage(), containsString("data source [nobody_registered_this] not found"));
     }
@@ -134,7 +134,7 @@ public class InlineDatasetReadIT extends AbstractExternalDataSourceIT {
         String definition = "{\"resource\": \"" + glob(dir) + "\", \"description\": 1}";
         Exception e = expectThrows(
             Exception.class,
-            () -> run(syncEsqlQueryRequest("FROM DATASET(" + DATA_SOURCE + ", " + definition + ")")).close()
+            () -> run(syncEsqlQueryRequest("FROM DATASET(\"" + DATA_SOURCE + "\", " + definition + ")")).close()
         );
         assertThat(e.getMessage(), containsString("description"));
     }
@@ -147,7 +147,7 @@ public class InlineDatasetReadIT extends AbstractExternalDataSourceIT {
         client().prepareIndex("inline_idx").setId("1").setSource("a", "idx1").get();
         client().admin().indices().prepareRefresh("inline_idx").get();
 
-        String query = "FROM inline_idx, DATASET(" + DATA_SOURCE + ", \"" + glob(dir) + "\") | STATS c = COUNT(*)";
+        String query = "FROM inline_idx, DATASET(\"" + DATA_SOURCE + "\", \"" + glob(dir) + "\") | STATS c = COUNT(*)";
         try (EsqlQueryResponse response = run(syncEsqlQueryRequest(query))) {
             assertThat(((Number) getValuesList(response).get(0).get(0)).longValue(), equalTo(5L));
         }
@@ -168,7 +168,7 @@ public class InlineDatasetReadIT extends AbstractExternalDataSourceIT {
         }
         client().admin().indices().prepareRefresh("inline_pat_1", "inline_pat_2").get();
 
-        String query = "FROM inline_pat_*, DATASET(" + DATA_SOURCE + ", \"" + glob(dir) + "\") | STATS c = COUNT(*)";
+        String query = "FROM inline_pat_*, DATASET(\"" + DATA_SOURCE + "\", \"" + glob(dir) + "\") | STATS c = COUNT(*)";
         try (EsqlQueryResponse response = run(syncEsqlQueryRequest(query))) {
             assertThat(((Number) getValuesList(response).get(0).get(0)).longValue(), equalTo(6L));
         }
@@ -183,7 +183,7 @@ public class InlineDatasetReadIT extends AbstractExternalDataSourceIT {
         Path dir = csvFixture();
         registerDataSource(DATA_SOURCE, Map.of());
 
-        String query = "FROM DATASET(" + DATA_SOURCE + ", \"" + glob(dir) + "\") METADATA _name | KEEP _name | LIMIT 1";
+        String query = "FROM DATASET(\"" + DATA_SOURCE + "\", \"" + glob(dir) + "\") METADATA _name | KEEP _name | LIMIT 1";
         try (EsqlQueryResponse response = run(syncEsqlQueryRequest(query))) {
             assertThat(getValuesList(response), equalTo(List.of(Collections.singletonList(null))));
         }

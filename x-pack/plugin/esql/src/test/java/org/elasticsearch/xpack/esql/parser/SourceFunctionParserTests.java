@@ -244,6 +244,9 @@ public class SourceFunctionParserTests extends AbstractStatementParserTests {
         assertThat(types(onlyCall("FROM EXAMPLE(1 day)")), equalTo(List.of(DataType.DATE_PERIOD)));
         assertThat(values(onlyCall("FROM EXAMPLE([1, 2])")), equalTo(List.of(List.of(1, 2))));
         assertThat(values(onlyCall("FROM EXAMPLE([\"a\", \"b\"])")), equalTo(List.of(List.of("a", "b"))));
+        // The fourth array alternative, which the other three do not stand in for: each is its own rule in the
+        // grammar, so one of them could be lost without the others noticing.
+        assertThat(values(onlyCall("FROM EXAMPLE([true, false])")), equalTo(List.of(List.of(true, false))));
     }
 
     /** A written NULL is a constant, and reaches the signature as one rather than being refused as a syntax error. */

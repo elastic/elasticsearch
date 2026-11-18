@@ -548,11 +548,21 @@ public class CsvTestsDataLoader {
         new TestDataset("app-events-2026-01", "mapping-app-events.json"),
         new TestDataset("app-events-2026-02", "mapping-app-events.json"),
         new TestDataset("app-events-2026-03", "mapping-app-events.json"),
-        new TestDataset("auth-events-2026-01", "mapping-app-events.json"),
-        new TestDataset("auth-events-2026-02", "mapping-app-events.json"),
-        new TestDataset("nginx-access-2026-01", "mapping-web-access.json"),
-        new TestDataset("apache-access-2026-01", "mapping-web-access.json"),
-        new TestDataset("cdn-events-2026-01", "mapping-app-events.json")
+        new TestDataset("app-events-2026-04", "mapping-app-events.json"),
+        new TestDataset("app-events-2026-05", "mapping-app-events.json"),
+        new TestDataset("app-events-2026-06", "mapping-app-events.json"),
+        new TestDataset("app-events-2026-07", "mapping-app-events.json"),
+        new TestDataset("app-events-2026-08", "mapping-app-events.json"),
+        new TestDataset("app-events-2026-09", "mapping-app-events.json"),
+        new TestDataset("app-events-2026-10", "mapping-app-events.json"),
+        new TestDataset("app-events-2026-11", "mapping-app-events.json"),
+        new TestDataset("auth-events-2026-q1", "mapping-app-events.json"),
+        new TestDataset("auth-events-2026-q2", "mapping-app-events.json"),
+        new TestDataset("auth-events-2026-q3", "mapping-app-events.json"),
+        new TestDataset("auth-events-2026-q4", "mapping-app-events.json"),
+        new TestDataset("nginx-access-2026", "mapping-web-access.json"),
+        new TestDataset("apache-access-2026", "mapping-web-access.json"),
+        new TestDataset("cdn-events-2026", "mapping-app-events.json")
     ).collect(toMap(TestDataset::indexName, Function.identity()));
 
     // Developer flags for faster iteration when debugging specific csv-spec tests:

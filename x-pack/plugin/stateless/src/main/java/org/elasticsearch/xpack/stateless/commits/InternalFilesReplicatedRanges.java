@@ -99,7 +99,16 @@ public record InternalFilesReplicatedRanges(List<InternalFileReplicatedRange> re
         public static final ConstructingObjectParser<InternalFileReplicatedRange, Void> PARSER = new ConstructingObjectParser<>(
             "internal_file_replicated_range",
             true,
-            args -> new InternalFileReplicatedRange((long) args[0], ((Integer) args[1]).shortValue())
+            args -> {
+                final long position = (long) args[0];
+                final int length = (Integer) args[1];
+                if (position < 0 || length <= 0 || length > Short.MAX_VALUE) {
+                    throw new IllegalArgumentException(
+                        "invalid replicated range at position [" + position + "] of length [" + length + ']'
+                    );
+                }
+                return new InternalFileReplicatedRange(position, (short) length);
+            }
         );
 
         static {

@@ -21,8 +21,7 @@ import static org.elasticsearch.rest.RestRequest.Method.DELETE;
 
 /**
  * {@code DELETE /_query/stream/{id}}: cancels the task that writes the results of a stream query to the stream system index if it is still
- * running and deletes what is stored, the counterpart of {@link RestEsqlDeleteAsyncResultAction}. For now nothing is stored, so every id
- * is not found.
+ * running and deletes what is stored, the counterpart of {@link RestEsqlDeleteAsyncResultAction}..
  * <p>
  * The id is required and names exactly one stream. There is no route without it, and no pattern or list of ids.
  */

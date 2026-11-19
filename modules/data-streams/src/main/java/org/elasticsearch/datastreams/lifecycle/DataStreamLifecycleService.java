@@ -802,8 +802,9 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
             );
             IndexMetadata targetDownsampleIndexMeta = project.index(downsampleIndexName);
             boolean targetDownsampleIndexExists = targetDownsampleIndexMeta != null;
-
-            if (targetDownsampleIndexExists) {
+            boolean roundInProgress = targetDownsampleIndexExists
+                && DownsampleConfig.isTargetOfSource(targetDownsampleIndexMeta, backingIndex.getIndex());
+            if (roundInProgress) {
                 Index downsamplingNotComplete = evaluateDownsampleStatus(
                     project.id(),
                     dataStream,
@@ -817,26 +818,47 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
                 if (downsamplingNotComplete != null) {
                     return sourceIndex;
                 }
-            } else {
-                if (round.equals(lastRound)) {
-                    // no maintenance needed for previously started downsampling actions and we are on the last matching round, so it's time
-                    // to kick off downsampling if possible
-                    String sourceIndexName = sourceIndex.getName();
-                    if (canTriggerNewDownsampling) {
-                        ErrorEntry error = errorStore.getError(project.id(), sourceIndexName);
-                        if (ThrottledDownsampledIndexWarning.isThrottledDownsampledIndexWarning(error)) {
-                            errorStore.clearRecordedError(project.id(), sourceIndexName);
-                        }
-                        downsampleIndexOnce(round, downsamplingMethod, project.id(), backingIndex, downsampleIndexName);
-                    } else {
-                        errorStore.recordError(
-                            project.id(),
+            } else if (round.equals(lastRound)) {
+                String sourceIndexName = sourceIndex.getName();
+                if (targetDownsampleIndexExists) {
+                    // target downsampling index exists and is not a downsampling index (name clash?)
+                    // we fail now but perhaps we should just randomise the name?
+                    errorStore.recordAndLogError(
+                        project.id(),
+                        sourceIndexName,
+                        new ResourceAlreadyExistsException(
+                            "Downsampling target {} already exists",
+                            targetDownsampleIndexMeta.getIndex().toString()
+                        ),
+                        String.format(
+                            Locale.ROOT,
+                            "Data stream lifecycle service is unable to downsample backing index [%s] for data "
+                                + "stream [%s] and donwsampling round [%s] because the target downsample index [%s] already exists",
                             sourceIndexName,
-                            new ThrottledDownsampledIndexWarning(sourceIndexName, dataStream.getName(), maxDownsamplingIndicesInProgress)
-                        );
-                    }
-                    return sourceIndex;
+                            dataStream.getName(),
+                            round,
+                            downsampleIndexName
+                        ),
+                        signallingErrorRetryInterval
+                    );
+                    return null;
                 }
+                // no maintenance needed for previously started downsampling actions and we are on the last matching round, so it's time
+                // to kick off downsampling if possible
+                if (canTriggerNewDownsampling) {
+                    ErrorEntry error = errorStore.getError(project.id(), sourceIndexName);
+                    if (ThrottledDownsampledIndexWarning.isThrottledDownsampledIndexWarning(error)) {
+                        errorStore.clearRecordedError(project.id(), sourceIndexName);
+                    }
+                    downsampleIndexOnce(round, downsamplingMethod, project.id(), backingIndex, downsampleIndexName);
+                } else {
+                    errorStore.recordError(
+                        project.id(),
+                        sourceIndexName,
+                        new ThrottledDownsampledIndexWarning(sourceIndexName, dataStream.getName(), maxDownsamplingIndicesInProgress)
+                    );
+                }
+                return sourceIndex;
             }
         }
         return null;

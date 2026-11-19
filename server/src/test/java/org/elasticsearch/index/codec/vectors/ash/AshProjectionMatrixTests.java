@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
@@ -122,6 +123,28 @@ public class AshProjectionMatrixTests extends ESTestCase {
         assertEquals(originalDim, restored.originalDim());
         assertEquals(nDims, restored.nDims());
         assertArrayEquals(wT, restored.wT(), 0f);
+    }
+
+    public void testLearnedFromAtLeast() {
+        int required = randomIntBetween(1, 100_000);
+        UUID id = UUID.randomUUID();
+        AshProjectionMatrix.Kind learned = AshProjectionMatrix.Kind.LEARNED;
+        assertThat(new AshProjectionMatrix.Header(4, 2, learned, id, required).learnedFromAtLeast(required), is(true));
+        assertThat(new AshProjectionMatrix.Header(4, 2, learned, id, required + 1).learnedFromAtLeast(required), is(true));
+        assertThat(new AshProjectionMatrix.Header(4, 2, learned, id, required - 1).learnedFromAtLeast(required), is(false));
+        assertThat(
+            new AshProjectionMatrix.Header(4, 2, AshProjectionMatrix.Kind.SEEDED, id, required).learnedFromAtLeast(required),
+            is(false)
+        );
+    }
+
+    public void testRequireShape() {
+        int originalDim = randomIntBetween(2, 50);
+        int nDims = randomIntBetween(1, originalDim);
+        AshProjectionMatrix pm = matrix(new float[originalDim * nDims], originalDim, nDims);
+        pm.requireShape(originalDim, nDims);
+        expectThrows(IllegalArgumentException.class, () -> pm.requireShape(originalDim + 1, nDims));
+        expectThrows(IllegalArgumentException.class, () -> pm.requireShape(originalDim, nDims + 1));
     }
 
     public void testRejectsNegativeTrainingSampleSize() {

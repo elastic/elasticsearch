@@ -281,14 +281,7 @@ final class AshUtils {
             ESVectorUtil.matrixMultiply(c, b, n, n, k, cb, executor);   // C @ B (n x k)
             multiplies++;
 
-            // tr(B^T C B), as a fraction of tr(C): the dot product of B and C B, a row at a time. Each row is a dot
-            // product on the vectorized primitive, in float; the rows are summed in double. A single float dot product
-            // over all n * k terms is not accurate enough, since the stopping tolerance is finer than its error
-            double energy = 0;
-            for (int i = 0; i < n; i++) {
-                energy += ESVectorUtil.dotProduct(b, i * k, cb, i * k, k);
-            }
-            energy /= trace;
+            double energy = capturedEnergy(b, cb, n, k) / trace;
             if (energy - previousEnergy < ENERGY_GAIN_TOLERANCE) {
                 break; // bT is orthonormal, and the last cycle did not improve it enough to matter
             }
@@ -305,6 +298,32 @@ final class AshUtils {
             orthonormalizeRows(bT, n, k, executor);
         }
         return bT;
+    }
+
+    /**
+     * The energy {@code tr(B^T C B)} of the symmetric matrix {@code c} that the subspace spanned by the orthonormal rows of
+     * {@code bT}, row-major {@code (k x n)}, retains.
+     */
+    static double retainedEnergy(float[] c, float[] bT, int n, int k, TaskExecutor executor) {
+        float[] b = new float[n * k];
+        ESVectorUtil.transposeMatrix(bT, k, n, b);
+        float[] cb = new float[n * k];
+        ESVectorUtil.matrixMultiply(c, b, n, n, k, cb, executor);
+        return capturedEnergy(b, cb, n, k);
+    }
+
+    /**
+     * {@code tr(B^T C B)} given {@code B} (n x k, orthonormal columns) and {@code C B} (n x k), both row-major: the dot
+     * product of the two, a row at a time. Each row is a dot product on the vectorized primitive, in float; the rows are
+     * summed in double. A single float dot product over all n * k terms is not accurate enough, since the tolerances it is
+     * compared with are finer than its error.
+     */
+    private static double capturedEnergy(float[] b, float[] cb, int n, int k) {
+        double energy = 0;
+        for (int i = 0; i < n; i++) {
+            energy += ESVectorUtil.dotProduct(b, i * k, cb, i * k, k);
+        }
+        return energy;
     }
 
     /**

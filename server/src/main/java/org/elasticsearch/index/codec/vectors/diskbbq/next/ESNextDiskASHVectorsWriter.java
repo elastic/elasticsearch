@@ -58,13 +58,17 @@ import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.index.codec.vectors.diskbbq.OverspillAssignments;
 import org.elasticsearch.index.codec.vectors.diskbbq.Preconditioner;
 import org.elasticsearch.index.codec.vectors.diskbbq.TieredMergeStrategy;
+import org.elasticsearch.index.codec.vectors.diskbbq.calibrate.CalibrationUtils;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.simdvec.ES940OSQVectorsScorer;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
 /**
  * ASH-specific implementation of {@link IVFVectorsWriter}. Delegates quantized posting list
@@ -186,8 +190,8 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             overspillAssignments,
             ivfSegmentConfig,
             quantizerExec,
-            null,
-            false // flush: the flush training factor; the vectors are on-heap
+            new AshPostingsListWriter.ProjectionSource.Train(),
+            ivfSegmentConfig.ashConfig().flushTrainingFactor()
         );
     }
 
@@ -203,10 +207,9 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         OverspillAssignments overspillAssignments,
         IvfSegmentConfig ivfSegmentConfig
     ) throws IOException {
-        // Reuse an already-trained projection matrix from one of the segments being merged instead of
-        // re-learning W from scratch. W is a global orthonormal projection of centered/normalized
-        // vectors and is effectively centroid-independent, so it can be carried across a merge.
-        final AshProjectionMatrix inherited = inheritProjectionMatrix(fieldInfo, mergeState);
+        // Start from the projection matrix of one of the segments being merged rather than learning W from scratch:
+        // reused as-is if it fits the merged vectors, or refined, see mergeProjectionSource.
+        final AshPostingsListWriter.ProjectionSource projectionSource = mergeProjectionSource(fieldInfo, mergeState);
         return buildAndWriteAshPostingsLists(
             fieldInfo,
             centroidSupplier,
@@ -217,23 +220,44 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             overspillAssignments,
             ivfSegmentConfig,
             quantizerExec,
-            inherited,
-            true // merge: the merge training factor; the vectors are streamed off-heap by ordinal
+            projectionSource,
+            ivfSegmentConfig.ashConfig().trainingFactor()
         );
     }
 
     /**
-     * Finds a trained ASH projection matrix W among the segments being merged, returning it or {@code null} if none is
-     * available. Prefers the input segment with the most vectors so W is seeded from the best-trained
-     * source. Any reader that is not an {@link ESNextDiskASHVectorsReader} (or has no matrix for the
-     * field) is skipped, and a {@code null} result causes the caller to fall back to training W.
+     * Returns where the merged segment's projection matrix comes from: the matrix of one of the segments being merged,
+     * or else training W from scratch. In order of preference:
+     * <ul>
+     *     <li>a matrix learned from a full sample, reused as-is if it fits the merged vectors about as well as refining it
+     *     would, so that the merged segment shares W with the other segments that still use it, and otherwise replaced by
+     *     a W learned from the merged vectors, see {@link #selectShareableCandidate};</li>
+     *     <li>otherwise a learned matrix to warm-start from, see {@link #selectInheritanceCandidate}.</li>
+     * </ul>
+     * Any reader that is not an {@link ESNextDiskASHVectorsReader} (or has no matrix for the field) is skipped. Only the
+     * selected segment's matrix is read.
      */
-    private AshProjectionMatrix inheritProjectionMatrix(FieldInfo fieldInfo, MergeState mergeState) throws IOException {
+    private AshPostingsListWriter.ProjectionSource mergeProjectionSource(FieldInfo fieldInfo, MergeState mergeState) throws IOException {
         int originalDim = fieldInfo.getVectorDimension();
         IvfSegmentConfig.AshConfig config = ashConfig(fieldInfo);
         if (inheritsProjection(config, originalDim) == false) {
-            return null;
+            return new AshPostingsListWriter.ProjectionSource.Train();
         }
+        int nDims = config.projectedDims(originalDim);
+        List<InheritanceCandidate> candidates = inheritanceCandidates(fieldInfo, mergeState);
+        InheritanceCandidate shareable = selectShareableCandidate(originalDim, nDims, config.trainingFactor() * originalDim, candidates);
+        if (shareable != null) {
+            return new AshPostingsListWriter.ProjectionSource.ReuseIfFits(shareable.read());
+        }
+        InheritanceCandidate warmStart = selectInheritanceCandidate(originalDim, nDims, candidates);
+        if (warmStart != null) {
+            return new AshPostingsListWriter.ProjectionSource.WarmStart(warmStart.read());
+        }
+        return new AshPostingsListWriter.ProjectionSource.Train();
+    }
+
+    /** Returns an {@link InheritanceCandidate} for each segment being merged with an ASH projection matrix for the field. */
+    private static List<InheritanceCandidate> inheritanceCandidates(FieldInfo fieldInfo, MergeState mergeState) throws IOException {
         List<InheritanceCandidate> candidates = new ArrayList<>();
         for (int i = 0; i < mergeState.knnVectorsReaders.length; i++) {
             KnnVectorsReader reader = mergeState.knnVectorsReaders[i];
@@ -250,25 +274,16 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
                 if (header == null) {
                     continue;
                 }
-                int size = 0;
-                try {
-                    FloatVectorValues values = ashReader.getFloatVectorValues(fieldInfo.name);
-                    if (values != null) {
-                        size = values.size();
-                    }
-                } catch (IOException e) {
-                    // Fall back to using the matrix without a size preference if the count is unavailable.
-                    size = 0;
-                }
+                // the input's live vectors, so that a W is preferred by the vectors that still use it, not by deleted ones
+                long size = CalibrationUtils.liveVectorCount(fieldInfo, mergeState, i);
                 candidates.add(new InheritanceCandidate(header, size, ashReader, inputFieldInfo));
             }
         }
-        InheritanceCandidate selected = selectInheritanceCandidate(originalDim, config.projectedDims(originalDim), candidates);
-        return selected == null ? null : selected.reader().getProjectionMatrix(selected.fieldInfo());
+        return candidates;
     }
 
     /**
-     * Returns whether merging a field under {@code config} should seed its projection from an input segment. Without
+     * Returns whether merging a field under {@code config} should reuse or seed its projection from an input segment. Without
      * dimensionality reduction and without Procrustes iterations the projection is a seeded random rotation, the same
      * in every segment, so there is nothing to inherit and the input segments' matrices are not loaded at all.
      */
@@ -277,13 +292,58 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
     }
 
     /**
-     * An input segment whose projection matrix a merge may inherit: the matrix's header, which the selection uses, the
-     * number of vectors in the segment (used to prefer the best-trained source), and the segment's reader and own
+     * An input segment whose projection matrix a merge may reuse or inherit: the matrix's header, which the selection uses,
+     * the number of live vectors in the segment (used to prefer the most-used or best-trained matrix), and the segment's reader and own
      * {@link FieldInfo} for the field, with which the matrix of the selected segment only is read. The reader is one of the
      * {@link MergeState}'s, open for the whole merge; candidates are only used while selecting and reading the matrix to
      * inherit, so they never outlive it.
      */
-    record InheritanceCandidate(AshProjectionMatrix.Header header, int size, ESNextDiskASHVectorsReader reader, FieldInfo fieldInfo) {}
+    record InheritanceCandidate(AshProjectionMatrix.Header header, long size, ESNextDiskASHVectorsReader reader, FieldInfo fieldInfo) {
+        /** Reads the segment's matrix, with the segment's own field number. */
+        AshProjectionMatrix read() throws IOException {
+            return reader.getProjectionMatrix(fieldInfo);
+        }
+    }
+
+    /**
+     * Selects the input segment whose projection matrix a merge reuses as-is, or {@code null} if none qualifies: a matrix
+     * of the expected shape, learned from at least {@code requiredSampleSize} vectors, as many as the merge would sample
+     * to learn W itself (see {@link AshProjectionMatrix.Header#learnedFromAtLeast}). Candidates with the same id hold the
+     * same W, so the matrix used by the most live vectors among the segments being merged, summed over the candidates
+     * sharing its id, is selected; ties go to the matrix that comes first among the candidates. Whether the merge then
+     * keeps it depends on how well it fits the merged vectors, which only the merge can tell, see
+     * {@link AshPostingsListWriter.ProjectionSource.ReuseIfFits}.
+     * <p>
+     * {@code requiredSampleSize} follows from the merge training factor, while a flushed segment's sample follows from the
+     * flush training factor. Both default to the same value; were the merge factor configured above the flush factor,
+     * flushed segments' matrices would never qualify.
+     */
+    static InheritanceCandidate selectShareableCandidate(
+        int expectedDim,
+        int expectedProjectedDims,
+        int requiredSampleSize,
+        List<InheritanceCandidate> candidates
+    ) {
+        record SharedMatrix(InheritanceCandidate first, long vectors) {}
+        Map<UUID, SharedMatrix> byId = new LinkedHashMap<>();
+        for (InheritanceCandidate candidate : candidates) {
+            AshProjectionMatrix.Header header = candidate.header();
+            if (header.hasShape(expectedDim, expectedProjectedDims) && header.learnedFromAtLeast(requiredSampleSize)) {
+                byId.merge(
+                    header.id(),
+                    new SharedMatrix(candidate, candidate.size()),
+                    (shared, other) -> new SharedMatrix(shared.first(), shared.vectors() + other.vectors())
+                );
+            }
+        }
+        SharedMatrix best = null;
+        for (SharedMatrix shared : byId.values()) {
+            if (best == null || shared.vectors() > best.vectors()) {
+                best = shared;
+            }
+        }
+        return best == null ? null : best.first();
+    }
 
     /**
      * Selects the input segment whose projection matrix to inherit at merge from the given candidates, or {@code null}
@@ -325,8 +385,8 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         OverspillAssignments overspillAssignments,
         IvfSegmentConfig segmentConfig,
         TaskExecutor quantizerExec,
-        AshProjectionMatrix inherited,
-        boolean useMergeTrainingFactor
+        AshPostingsListWriter.ProjectionSource projectionSource,
+        int trainingFactor
     ) throws IOException {
         if (vectorValues instanceof FloatVectorValues == false) {
             throw new IllegalStateException("ASH requires float vectors, got: " + vectorValues.getClass().getSimpleName());
@@ -347,8 +407,8 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             quantizerExec,
             fieldInfo.getVectorSimilarityFunction(),
             skipDocIds,
-            inherited,
-            useMergeTrainingFactor
+            projectionSource,
+            trainingFactor
         );
         pendingAshMatrix = ashWriter.getAshProjectionMatrix();
         return new CentroidOffsetAndLength(result.offsets(), result.lengths());

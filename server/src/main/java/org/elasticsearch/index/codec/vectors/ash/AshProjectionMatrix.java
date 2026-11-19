@@ -135,6 +135,26 @@ public final class AshProjectionMatrix {
         return kind;
     }
 
+    /**
+     * Throws an {@link IllegalArgumentException} unless this matrix projects {@code expectedOriginalDim} dimensions to
+     * {@code expectedNDims}. Callers only pass along matrices of the shape they expect, so a mismatch is a bug.
+     */
+    public void requireShape(int expectedOriginalDim, int expectedNDims) {
+        if (originalDim != expectedOriginalDim || nDims != expectedNDims) {
+            throw new IllegalArgumentException(
+                "projection matrix projects ["
+                    + originalDim
+                    + "] to ["
+                    + nDims
+                    + "] dims but expected ["
+                    + expectedOriginalDim
+                    + "] to ["
+                    + expectedNDims
+                    + "]"
+            );
+        }
+    }
+
     /** Returns the identity of W's content. */
     public UUID id() {
         return id;
@@ -241,6 +261,11 @@ public final class AshProjectionMatrix {
         /** Returns whether the matrix projects vectors of {@code expectedOriginalDim} dimensions to {@code expectedNDims}. */
         public boolean hasShape(int expectedOriginalDim, int expectedNDims) {
             return originalDim == expectedOriginalDim && nDims == expectedNDims;
+        }
+
+        /** Returns whether W was learned, rather than seeded, from at least {@code sampleSize} vectors. */
+        public boolean learnedFromAtLeast(int sampleSize) {
+            return kind == Kind.LEARNED && trainingSampleSize >= sampleSize;
         }
     }
 

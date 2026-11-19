@@ -33,6 +33,64 @@ public class VectorTestUtils {
         generateRandomFloatVector(random, vec);
     }
 
+    /**
+     * Returns a random orthonormal basis of a subspace of {@code rank} dimensions in {@code dims}, one basis vector per
+     * row of the returned row-major {@code (rank x dims)} array. With {@link #plantedVectors}, it gives vectors that
+     * concentrate their energy in a few directions, as real embeddings do, which isotropic random vectors do not.
+     */
+    public static float[] plantedSubspace(Random random, int dims, int rank) {
+        assert rank <= dims;
+        float[] rows = new float[rank * dims];
+        for (int r = 0; r < rank; r++) {
+            int row = r * dims;
+            for (int i = 0; i < dims; i++) {
+                rows[row + i] = (float) random.nextGaussian();
+            }
+            // Gram-Schmidt against the rows before it, twice, so that the rows stay orthogonal in float
+            for (int pass = 0; pass < 2; pass++) {
+                for (int previous = 0; previous < r; previous++) {
+                    double dot = 0;
+                    for (int i = 0; i < dims; i++) {
+                        dot += rows[row + i] * rows[previous * dims + i];
+                    }
+                    for (int i = 0; i < dims; i++) {
+                        rows[row + i] -= (float) (dot * rows[previous * dims + i]);
+                    }
+                }
+            }
+            double norm = 0;
+            for (int i = 0; i < dims; i++) {
+                norm += rows[row + i] * rows[row + i];
+            }
+            norm = Math.sqrt(norm);
+            for (int i = 0; i < dims; i++) {
+                rows[row + i] = (float) (rows[row + i] / norm);
+            }
+        }
+        return rows;
+    }
+
+    /**
+     * Returns {@code count} vectors close to the subspace spanned by the {@code rank} rows of {@code planted}, see
+     * {@link #plantedSubspace}: Gaussian combinations of its basis vectors, with a standard deviation of 3, plus a little
+     * isotropic Gaussian noise, with a standard deviation of 0.05.
+     */
+    public static float[][] plantedVectors(Random random, int dims, int rank, int count, float[] planted) {
+        float[][] vectors = new float[count][dims];
+        for (float[] vector : vectors) {
+            for (int r = 0; r < rank; r++) {
+                float coefficient = 3f * (float) random.nextGaussian();
+                for (int i = 0; i < dims; i++) {
+                    vector[i] += coefficient * planted[r * dims + i];
+                }
+            }
+            for (int i = 0; i < dims; i++) {
+                vector[i] += 0.05f * (float) random.nextGaussian();
+            }
+        }
+        return vectors;
+    }
+
     public static float[] randomNormalizedFloatVector(int dims) {
         return randomNormalizedFloatVector(ESTestCase.random(), dims);
     }

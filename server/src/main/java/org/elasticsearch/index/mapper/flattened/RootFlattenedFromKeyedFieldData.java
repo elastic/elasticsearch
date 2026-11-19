@@ -50,9 +50,9 @@ import java.util.TreeSet;
  * root doc values. Derives root values by reading the keyed doc values column and stripping
  * the key prefix from each entry, with deduplication.
  * <p>
- * When the keyed column holds {@link MultiValuedBinaryDocValuesField.KeyedArrayOrderInlineNull} slots, this class holds no keyed delegate. It reads
- * the column directly with {@link KeyFilteredSortingArrayOrderBinaryDocValues#allKeys}, because decoding that layout with the default
- * reader returns truncated values or fails once a document holds more than one slot.
+ * When the keyed column holds {@link MultiValuedBinaryDocValuesField.KeyedArrayOrderInlineNull} slots, this class holds no keyed
+ * delegate. It reads the column directly with {@link KeyFilteredSortingArrayOrderBinaryDocValues#allKeys}, because decoding that layout
+ * with the default reader returns truncated values or fails once a document holds more than one slot.
  */
 public final class RootFlattenedFromKeyedFieldData implements IndexFieldData<LeafFieldData> {
 

@@ -938,11 +938,11 @@ public class SubstituteRoundToTests extends AbstractLocalPhysicalPlanOptimizerTe
             expected.add(new EsQueryExec.QueryBuilderAndTags(qb, List.of(tag)));
         }
         // add null bucket
-        BoolQueryBuilder isNullQueryBuilder = boolQuery().mustNot(existsQuery(fieldName).boost(0));
+        BoolQueryBuilder isNullQueryBuilder = boolQuery().mustNot(existsQuery(fieldName).boost(0)).boost(0);
         List<Object> nullTags = new ArrayList<>(1);
         nullTags.add(null);
         if (mainQueryBuilder != null) {
-            isNullQueryBuilder = boolQuery().filter(mainQueryBuilder).filter(isNullQueryBuilder.boost(0));
+            isNullQueryBuilder = boolQuery().filter(mainQueryBuilder).filter(isNullQueryBuilder);
         }
         expected.add(new EsQueryExec.QueryBuilderAndTags(isNullQueryBuilder, nullTags));
         return expected;

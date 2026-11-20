@@ -4246,3 +4246,63 @@ FROM partial_mapping_sample_data
 2024-10-23T12:27:28.948Z | 26                       | 3
 2024-10-23T12:15:03.360Z | 26                       | 3
 ;
+
+// An OR across different fields, pushed to the shards as a bool of should clauses, must still filter when it is ANDed with a condition
+// on a field that is unmapped (pushed on its own, best effort, as a filter). No row matches both sides.
+loadOrAcrossFieldsAndEqualityOnUnmappedField
+required_capability: optional_fields_v5
+required_capability: fix_disjunction_combined_with_pushed_filter
+
+SET unmapped_fields="load"\;
+FROM partial_mapping_sample_data
+| WHERE (message == "42" OR event_duration == 5033754) AND unmapped_message == "Disconnected from 10.1.0.1"
+| SORT @timestamp
+| KEEP message, unmapped_message
+;
+
+message:keyword | unmapped_message:keyword
+;
+
+loadOrAcrossFieldsAndEqualityOnUnmappedFieldKeepsTheMatchingRow
+required_capability: optional_fields_v5
+required_capability: fix_disjunction_combined_with_pushed_filter
+
+SET unmapped_fields="load"\;
+FROM partial_mapping_sample_data
+| WHERE (message == "Connected to 10.1.0.1!" OR event_duration == 5033754) AND unmapped_message == "Disconnection error"
+| SORT @timestamp
+| KEEP message, unmapped_message
+;
+
+message:keyword | unmapped_message:keyword
+Connection error? | Disconnection error
+;
+
+loadOrAcrossFieldsAndIsNullOnUnmappedField
+required_capability: optional_fields_v5
+required_capability: fix_disjunction_combined_with_pushed_filter
+
+SET unmapped_fields="load"\;
+FROM partial_mapping_sample_data
+| WHERE (message == "42" OR event_duration == 1756466) AND unmapped_message IS NULL
+| SORT @timestamp
+| KEEP message, unmapped_message
+;
+
+message:keyword | unmapped_message:keyword
+;
+
+// The query of #165754: the IS NOT NULL on the unmapped field drops out of the OR when the field is known to be null.
+loadOrWithIsNotNullAndIsNullOnTheSameUnmappedField
+required_capability: optional_fields_v5
+required_capability: fix_disjunction_combined_with_pushed_filter
+
+SET unmapped_fields="load"\;
+FROM partial_mapping_sample_data
+| WHERE (unmapped_message IS NOT NULL OR message == "x" OR event_duration == 0) AND unmapped_message IS NULL
+| SORT @timestamp
+| KEEP message, unmapped_message
+;
+
+message:keyword | unmapped_message:keyword
+;

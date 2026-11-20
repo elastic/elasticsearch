@@ -639,7 +639,19 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                         }
                     }
                     if (binaryOperator instanceof VectorBinarySet setOp) {
-                        verifySetOperator(failures, setOp, topLevelUnions.contains(setOp));
+                        verifySetOperator(failures, setOp, topLevelUnions.contains(setOp), containerFunctions);
+                    }
+                    if (containerFunctions
+                        && binaryOperator.match().filter() == VectorMatch.Filter.ON
+                        && binaryOperator.match().filterLabels().contains(LabelMatcher.NAME)
+                        && (holdsUnionOfMetrics(binaryOperator.left()) || holdsUnionOfMetrics(binaryOperator.right()))) {
+                        failures.add(
+                            fail(
+                                lp,
+                                "matching on __name__ over an or of different metrics is not supported at this time [{}]",
+                                lp.sourceText()
+                            )
+                        );
                     }
                     boolean labelMatched = binaryOperator.match().filter() != VectorMatch.Filter.NONE;
                     if (labelMatched == false
@@ -935,15 +947,20 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      *       implementation limitations, flagged with "at this time".</li>
      * </ul>
      */
-    private static void verifySetOperator(Failures failures, VectorBinarySet setOp, boolean isTopLevelUnion) {
+    private static void verifySetOperator(Failures failures, VectorBinarySet setOp, boolean isTopLevelUnion, boolean containerFunctions) {
         if (PromqlPlan.returnsScalar(setOp.left()) || PromqlPlan.returnsScalar(setOp.right())) {
             failures.add(fail(setOp, "set operator \"{}\" not allowed in binary scalar expression", setOp.op().keyword()));
             return;
         }
         if (setOp.op() != VectorBinarySet.SetOp.UNION) {
-            // TODO: Support and/unless set operators.
-            // https://github.com/elastic/elasticsearch/issues/158179
-            failures.add(fail(setOp, "set operator [{}] is not supported at this time [{}]", setOp.op().keyword(), setOp.sourceText()));
+            // and/unless match on the operands' label containers.
+            if (containerFunctions == false) {
+                failures.add(fail(setOp, "set operator [{}] is not supported at this time [{}]", setOp.op().keyword(), setOp.sourceText()));
+            }
+            return;
+        }
+        if (containerFunctions) {
+            // or keeps the right series no left one matches: a union of the left operand and the right unless the left.
             return;
         }
         if (setOp.match() != VectorMatch.NONE) {
@@ -955,6 +972,31 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
             // https://github.com/elastic/elasticsearch/issues/158182
             failures.add(fail(setOp, "set operator [or] is only supported at the top-level at this time [{}]", setOp.sourceText()));
         }
+    }
+
+    /**
+     * Whether the series of {@code operand} carry the names of an {@code or} of operands with different metric names, where
+     * they carry none that {@link PromqlLabels#metricName} can tell. Where a series stores no name, as where the metric is a
+     * field, also beside remote-write indices in one pattern, a match on {@code __name__} reads the name an operand's series
+     * carry from that one name, while the series of such an {@code or} carry one per branch.
+     * Each such {@code or} stands in as one of its named operands: where that name reaches {@code operand}, the branches' names
+     * do too; a node that drops the name, as an aggregate or {@code abs} does, keeps them from it.
+     */
+    private static boolean holdsUnionOfMetrics(LogicalPlan operand) {
+        return PromqlLabels.metricName(operand) == null
+            && PromqlLabels.metricName(operand.transformUp(VectorBinarySet.class, PromqlCommand::namedOperand)) != null;
+    }
+
+    /** An {@code or} of operands with different metric names as one of its operands with a name, any other set operator as is. */
+    private static LogicalPlan namedOperand(VectorBinarySet set) {
+        if (set.op() != VectorBinarySet.SetOp.UNION) {
+            return set;
+        }
+        String left = PromqlLabels.metricName(set.left());
+        if (Objects.equals(left, PromqlLabels.metricName(set.right()))) {
+            return set;
+        }
+        return left != null ? set.left() : set.right();
     }
 
     /**
@@ -970,7 +1012,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
     }
 
     private static void collectTopLevelUnionChain(LogicalPlan p, Set<VectorBinarySet> chain) {
-        if (p instanceof VectorBinarySet setOp && setOp.op() == VectorBinarySet.SetOp.UNION) {
+        if (p instanceof VectorBinarySet setOp && setOp.op() == VectorBinarySet.SetOp.UNION && setOp.match() == VectorMatch.NONE) {
             chain.add(setOp);
             collectTopLevelUnionChain(setOp.left(), chain);
             collectTopLevelUnionChain(setOp.right(), chain);

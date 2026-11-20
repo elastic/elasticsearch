@@ -27,6 +27,7 @@ import org.junit.After;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
@@ -60,7 +61,8 @@ public class IntoOperatorTests extends ComputeTestCase {
         COLUMNS,
         INDEX,
         IntoOptions.DEFAULT,
-        false
+        false,
+        Set.of()
     );
 
     @After
@@ -110,7 +112,8 @@ public class IntoOperatorTests extends ComputeTestCase {
             COLUMNS,
             INDEX,
             opts,
-            false
+            false,
+            Set.of()
         );
         Operator op = new IntoOperator.Factory(ipwFactory, Function.identity()).get(driverContext);
         op.addInput(page("ok", "bad"));
@@ -164,7 +167,8 @@ public class IntoOperatorTests extends ComputeTestCase {
             COLUMNS,
             DISCARD,
             IntoOptions.DEFAULT,
-            false
+            false,
+            Set.of()
         );
         Operator op = new IntoOperator.Factory(discardSink, Function.identity()).get(driverContext);
         op.addInput(page("discarded"));

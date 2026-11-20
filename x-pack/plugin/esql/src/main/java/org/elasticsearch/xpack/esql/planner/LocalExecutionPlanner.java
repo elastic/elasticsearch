@@ -1087,7 +1087,8 @@ public class LocalExecutionPlanner {
                     into.sourceAttributes(),
                     indexing,
                     into.options(),
-                    discard == false && IntoDestinations.writesToDataStream(projectMetadata, target)
+                    discard == false && IntoDestinations.writesToDataStream(projectMetadata, target),
+                    unsignedLongColumnsMappedExplicitly(into, target, discard)
                 );
                 yield source.with(
                     new IntoOperator.Factory(sink, alignPageToAttributes(into.sourceAttributes(), source.layout)),
@@ -1096,6 +1097,14 @@ public class LocalExecutionPlanner {
             }
             case MERGE_STATS -> source.with(IntoMergeStatsOperator.Factory.create(client, target, into.options(), indexing), outputLayout);
         };
+    }
+
+    /** The {@code unsigned_long} columns of {@code into} that the destination maps explicitly. */
+    private Set<String> unsignedLongColumnsMappedExplicitly(IntoExec into, String target, boolean discard) {
+        if (discard) {
+            return Set.of();
+        }
+        return IntoPageWriter.Factory.unsignedLongColumnsMappedExplicitly(projectMetadata, target, into.sourceAttributes());
     }
 
     private PhysicalOperation planStreamingOutput(StreamingOutputExec exec, LocalExecutionPlannerContext context) {

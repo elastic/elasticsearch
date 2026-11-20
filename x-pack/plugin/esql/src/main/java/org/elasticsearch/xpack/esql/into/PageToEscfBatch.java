@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.into;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.data.Block;
@@ -21,6 +22,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfBatchBuilder;
 import org.elasticsearch.escf.EscfRowBuffer;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.xcontent.XContentParser;
@@ -37,6 +39,7 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Appends an ES|QL {@link Page} into an {@link EscfBatchBuilder}, one row at a time.
@@ -71,6 +74,27 @@ final class PageToEscfBatch {
         int skippedColumn,
         @Nullable int[] rows
     ) {
+        append(batch, page, names, types, Set.of(), skippedColumn, rows);
+    }
+
+    /** As {@link #append(EscfBatchBuilder, Page, List, List)}, for a destination that maps {@code unsignedLongTextColumns} explicitly. */
+    static void append(EscfBatchBuilder batch, Page page, List<String> names, List<DataType> types, Set<String> unsignedLongTextColumns) {
+        append(batch, page, names, types, unsignedLongTextColumns, NO_SKIPPED_COLUMN, null);
+    }
+
+    /**
+     * As {@link #append(EscfBatchBuilder, Page, List, List, int, int[])}, for a destination that maps {@code unsignedLongTextColumns}
+     * explicitly, which is what lets a value above {@link Long#MAX_VALUE} of such a column be written as a string.
+     */
+    static void append(
+        EscfBatchBuilder batch,
+        Page page,
+        List<String> names,
+        List<DataType> types,
+        Set<String> unsignedLongTextColumns,
+        int skippedColumn,
+        @Nullable int[] rows
+    ) {
         boolean[] absent = new boolean[names.size()];
         for (int c = 0; c < names.size(); c++) {
             absent[c] = c == skippedColumn || page.getBlock(c).areAllValuesNull();
@@ -88,31 +112,55 @@ final class PageToEscfBatch {
                 if (block.isNull(row)) {
                     continue;
                 }
-                writeRowValue(buffer, names.get(c), types.get(c), block, row, scratch);
+                writeRowValue(buffer, names.get(c), types.get(c), block, row, scratch, unsignedLongTextColumns);
             }
             buffer.finishRow();
             batch.commit(0);
         }
     }
 
-    private static void writeRowValue(EscfRowBuffer row, String name, DataType type, Block block, int position, BytesRef scratch) {
+    private static void writeRowValue(
+        EscfRowBuffer row,
+        String name,
+        DataType type,
+        Block block,
+        int position,
+        BytesRef scratch,
+        Set<String> unsignedLongTextColumns
+    ) {
         int count = block.getValueCount(position);
         int start = block.getFirstValueIndex(position);
         if (count == 1) {
-            writeScalar(row, name, type, block, start, scratch);
+            writeScalar(row, name, type, block, start, scratch, unsignedLongTextColumns);
         } else {
-            writeArray(row, name, type, block, start, count, scratch);
+            writeArray(row, name, type, block, start, count, scratch, unsignedLongTextColumns);
         }
     }
 
-    private static void writeScalar(EscfRowBuffer row, String name, DataType type, Block block, int index, BytesRef scratch) {
+    private static void writeScalar(
+        EscfRowBuffer row,
+        String name,
+        DataType type,
+        Block block,
+        int index,
+        BytesRef scratch,
+        Set<String> unsignedLongTextColumns
+    ) {
         switch (toKind(type)) {
             case LONG -> row.longField(name, ((LongBlock) block).getLong(index));
             case INT -> row.longField(name, ((IntBlock) block).getInt(index));
             case DOUBLE -> row.doubleField(name, ((DoubleBlock) block).getDouble(index));
             case DENSE_VECTOR -> row.doubleField(name, Double.parseDouble(Float.toString(((FloatBlock) block).getFloat(index))));
             case BOOLEAN -> row.booleanField(name, ((BooleanBlock) block).getBoolean(index));
-            case UNSIGNED_LONG -> row.longField(name, unsignedLong(block, index));
+            case UNSIGNED_LONG -> {
+                long encoded = ((LongBlock) block).getLong(index);
+                if (fitsInLong(encoded)) {
+                    row.longField(name, NumericUtils.unsignedLongAsLongExact(encoded));
+                } else {
+                    requireUnsignedLongText(name, unsignedLongTextColumns);
+                    row.stringField(name, unsignedLongText(encoded));
+                }
+            }
             case KEYWORD -> row.stringField(name, copyUtf8(((BytesRefBlock) block).getBytesRef(index, scratch)));
             case SOURCE -> {
                 byte[] packed = keyValue(((BytesRefBlock) block).getBytesRef(index, scratch));
@@ -129,7 +177,16 @@ final class PageToEscfBatch {
         }
     }
 
-    private static void writeArray(EscfRowBuffer row, String name, DataType type, Block block, int start, int count, BytesRef scratch) {
+    private static void writeArray(
+        EscfRowBuffer row,
+        String name,
+        DataType type,
+        Block block,
+        int start,
+        int count,
+        BytesRef scratch,
+        Set<String> unsignedLongTextColumns
+    ) {
         long[] numeric = new long[count];
         Object[] vars = new Object[count];
         boolean mixed = false;
@@ -168,10 +225,22 @@ final class PageToEscfBatch {
             }
             case UNSIGNED_LONG -> {
                 LongBlock longs = (LongBlock) block;
+                byte[] types = new byte[count];
                 for (int i = 0; i < count; i++) {
-                    numeric[i] = unsignedLong(longs, start + i);
+                    long encoded = longs.getLong(start + i);
+                    if (fitsInLong(encoded)) {
+                        types[i] = SourceValueType.LONG;
+                        numeric[i] = NumericUtils.unsignedLongAsLongExact(encoded);
+                    } else {
+                        requireUnsignedLongText(name, unsignedLongTextColumns);
+                        types[i] = SourceValueType.STRING;
+                        vars[i] = unsignedLongText(encoded);
+                    }
                 }
-                yield SourceValueType.LONG;
+                // a fixed array when every value fits in a long, otherwise a union of longs and strings
+                var packed = SourceBatchEncodeHelper.packAccumulatedElements(types, numeric, vars, count, false);
+                row.arrayField(name, packed.arrayType(), packed.packed());
+                yield null;
             }
             case DENSE_VECTOR -> {
                 FloatBlock floats = (FloatBlock) block;
@@ -237,16 +306,32 @@ final class PageToEscfBatch {
         return new XContentString.UTF8Bytes(copy);
     }
 
-    private static long unsignedLong(Block block, int index) {
-        return unsignedLong((LongBlock) block, index);
+    /**
+     * An {@code unsigned_long} above {@link Long#MAX_VALUE} is written as its decimal string, which an {@code unsigned_long} field
+     * parses exactly. That is only safe when the destination maps the field explicitly: a field that dynamic mapping adds takes its
+     * type from the first value it sees, so a string would make it a text field, and later numbers would be stored as strings
+     * without a failure. So the write fails, rather than depend on the order of the rows.
+     */
+    private static void requireUnsignedLongText(String column, Set<String> unsignedLongTextColumns) {
+        if (unsignedLongTextColumns.contains(column) == false) {
+            throw new ElasticsearchStatusException(
+                "INTO cannot write column [{}]: it holds an unsigned_long above Long.MAX_VALUE, which the destination can only take "
+                    + "when it maps the field explicitly, not through dynamic mapping",
+                RestStatus.BAD_REQUEST,
+                column
+            );
+        }
     }
 
-    private static long unsignedLong(LongBlock block, int index) {
-        long encoded = block.getLong(index);
-        if (encoded >= 0) {
-            throw new EsqlIllegalArgumentException("INTO cannot write unsigned_long values above Long.MAX_VALUE");
-        }
-        return NumericUtils.unsignedLongAsLongExact(encoded);
+    /** Whether an encoded {@code unsigned_long} is at most {@link Long#MAX_VALUE}, so that it can be written as a long. */
+    private static boolean fitsInLong(long encodedUnsignedLong) {
+        return encodedUnsignedLong < 0;
+    }
+
+    /** A JSON long cannot hold an {@code unsigned_long} above {@link Long#MAX_VALUE}, but its decimal text parses as one. */
+    private static XContentString.UTF8Bytes unsignedLongText(long encodedUnsignedLong) {
+        String text = NumericUtils.unsignedLongAsBigInteger(encodedUnsignedLong).toString();
+        return new XContentString.UTF8Bytes(text.getBytes(StandardCharsets.UTF_8));
     }
 
     @Nullable

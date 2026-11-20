@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.into;
 
 import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.index.IndexSource;
 import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.common.settings.Settings;
@@ -28,6 +29,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfBatchBuilder;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -39,6 +41,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.containsString;
@@ -46,6 +49,8 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 
 public class PageToEscfBatchTests extends ComputeTestCase {
+    private static final BigInteger UNSIGNED_LONG_MAX = BigInteger.TWO.pow(64).subtract(BigInteger.ONE);
+
     private final MockBigArrays bigArrays;
 
     public PageToEscfBatchTests() {
@@ -189,29 +194,56 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         }
     }
 
-    public void testUnsignedLongAboveLongMaxIsRejected() {
-        BigInteger big = BigInteger.TWO.pow(63).add(BigInteger.ONE);
-        long encoded = NumericUtils.asLongUnsigned(big);
-        try (LongBlock.Builder b = blockFactory().newLongBlockBuilder(1)) {
-            b.appendLong(encoded);
-            EsqlIllegalArgumentException e = expectThrows(
-                EsqlIllegalArgumentException.class,
-                () -> rows(List.of(DataType.UNSIGNED_LONG), b.build())
+    // A JSON number above Long.MAX_VALUE cannot be stored as a long, so it is written as the decimal string an unsigned_long parses
+    public void testUnsignedLongAboveLongMaxIsWrittenAsADecimalString() throws IOException {
+        try (LongBlock.Builder b = blockFactory().newLongBlockBuilder(2)) {
+            b.appendLong(NumericUtils.asLongUnsigned(oversizedInteger()));
+            b.appendLong(NumericUtils.asLongUnsigned(UNSIGNED_LONG_MAX));
+            assertThat(
+                rows(Set.of("c0"), List.of(DataType.UNSIGNED_LONG), b.build()),
+                equalTo(List.of(Map.of("c0", "9223372036854775809"), Map.of("c0", "18446744073709551615")))
             );
-            assertThat(e.getMessage(), containsString("unsigned_long"));
         }
     }
 
-    public void testUnsignedLongArrayAboveLongMaxIsRejected() {
-        BigInteger big = BigInteger.TWO.pow(63).add(BigInteger.ONE);
-        long encoded = NumericUtils.asLongUnsigned(big);
+    public void testUnsignedLongArrayAboveLongMaxMixesNumbersAndDecimalStrings() throws IOException {
         try (LongBlock.Builder b = blockFactory().newLongBlockBuilder(1)) {
-            b.beginPositionEntry().appendLong(encoded).appendLong(NumericUtils.asLongUnsigned(BigInteger.valueOf(7))).endPositionEntry();
-            EsqlIllegalArgumentException e = expectThrows(
-                EsqlIllegalArgumentException.class,
-                () -> rows(List.of(DataType.UNSIGNED_LONG), b.build())
+            b.beginPositionEntry()
+                .appendLong(NumericUtils.asLongUnsigned(BigInteger.valueOf(7)))
+                .appendLong(NumericUtils.asLongUnsigned(UNSIGNED_LONG_MAX))
+                .endPositionEntry();
+            assertThat(
+                rows(Set.of("c0"), List.of(DataType.UNSIGNED_LONG), b.build()),
+                equalTo(List.of(Map.of("c0", List.of(7, "18446744073709551615"))))
             );
-            assertThat(e.getMessage(), containsString("unsigned_long"));
+        }
+    }
+
+    // A field that dynamic mapping adds would take its type from the first value, so a string would make it a text field
+    public void testUnsignedLongAboveLongMaxFailsWhenTheDestinationDoesNotMapTheColumn() {
+        for (boolean array : new boolean[] { false, true }) {
+            try (LongBlock.Builder b = blockFactory().newLongBlockBuilder(2)) {
+                long max = NumericUtils.asLongUnsigned(UNSIGNED_LONG_MAX);
+                if (array) {
+                    b.beginPositionEntry().appendLong(NumericUtils.asLongUnsigned(BigInteger.ONE)).appendLong(max).endPositionEntry();
+                } else {
+                    b.appendLong(max);
+                }
+                ElasticsearchStatusException e = expectThrows(
+                    ElasticsearchStatusException.class,
+                    () -> rows(Set.of(), List.of(DataType.UNSIGNED_LONG), b.build())
+                );
+                assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+                assertThat(e.getMessage(), containsString("column [c0]"));
+                assertThat(e.getMessage(), containsString("dynamic mapping"));
+            }
+        }
+    }
+
+    public void testUnsignedLongBelowLongMaxNeedsNoMapping() throws IOException {
+        try (LongBlock.Builder b = blockFactory().newLongBlockBuilder(1)) {
+            b.appendLong(NumericUtils.asLongUnsigned(BigInteger.valueOf(42L)));
+            assertThat(rows(Set.of(), List.of(DataType.UNSIGNED_LONG), b.build()), equalTo(List.of(Map.of("c0", 42))));
         }
     }
 
@@ -331,10 +363,14 @@ public class PageToEscfBatchTests extends ComputeTestCase {
     }
 
     private List<Map<String, Object>> rows(List<DataType> types, Block... blocks) throws IOException {
+        return rows(Set.of(), types, blocks);
+    }
+
+    private List<Map<String, Object>> rows(Set<String> unsignedLongTextColumns, List<DataType> types, Block... blocks) throws IOException {
         Page page = new Page(blocks);
         List<String> names = IntStream.range(0, types.size()).mapToObj(i -> "c" + i).toList();
         try (EscfBatchBuilder builder = new EscfBatchBuilder(bigArrays.bytesRefRecycler())) {
-            PageToEscfBatch.append(builder, page, names, types);
+            PageToEscfBatch.append(builder, page, names, types, unsignedLongTextColumns);
             return page.getPositionCount() == 0 ? List.of() : toMaps(builder);
         } finally {
             page.releaseBlocks();

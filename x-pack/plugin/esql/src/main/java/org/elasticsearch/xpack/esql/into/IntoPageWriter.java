@@ -49,11 +49,13 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 /**
  * Streams an {@code INTO} query's pages through one {@link EscfBulkWriter}. Each driver has
@@ -105,6 +107,8 @@ public final class IntoPageWriter {
         private final List<DataType> types;
         private final IntoOptions options;
         private final boolean writesToDataStream;
+        /** The {@code unsigned_long} columns that the destination maps explicitly, see {@link PageToEscfBatch}. */
+        private final Set<String> unsignedLongTextColumns;
         @Nullable
         private final EscfBulkWriter writer;
         /** Position of the {@code _id} column in {@link #columns}, or {@code -1} when the destination assigns every id. */
@@ -131,7 +135,8 @@ public final class IntoPageWriter {
             List<Attribute> output,
             Indexing indexing,
             IntoOptions options,
-            boolean writesToDataStream
+            boolean writesToDataStream,
+            Set<String> unsignedLongTextColumns
         ) {
             return new Factory(
                 bulks,
@@ -142,7 +147,8 @@ public final class IntoPageWriter {
                 output.stream().map(Attribute::dataType).toList(),
                 indexing,
                 options,
-                writesToDataStream
+                writesToDataStream,
+                unsignedLongTextColumns
             );
         }
 
@@ -155,9 +161,11 @@ public final class IntoPageWriter {
             List<DataType> types,
             Indexing indexing,
             IntoOptions options,
-            boolean writesToDataStream
+            boolean writesToDataStream,
+            Set<String> unsignedLongTextColumns
         ) {
             this.destination = destination;
+            this.unsignedLongTextColumns = unsignedLongTextColumns;
             this.columns = columns;
             this.types = types;
             this.options = options;
@@ -342,6 +350,18 @@ public final class IntoPageWriter {
         }
 
         /**
+         * The columns of type {@code unsigned_long} that the write index of {@code target} maps explicitly. Only for those can a
+         * value above {@link Long#MAX_VALUE} be written as a string, see {@link PageToEscfBatch}.
+         */
+        public static Set<String> unsignedLongColumnsMappedExplicitly(ProjectMetadata project, String target, List<Attribute> output) {
+            return output.stream()
+                .filter(column -> column.dataType() == DataType.UNSIGNED_LONG)
+                .map(Attribute::name)
+                .filter(name -> IntoDestinationFields.isMappedExplicitly(project, target, name))
+                .collect(Collectors.toUnmodifiableSet());
+        }
+
+        /**
          * The check a node runs when it plans the write, after the coordinator has authorized the caller and checked the destination, so
          * a failure here means the destination changed since. As with a bulk, which resolves templates once and does not derive them
          * again on a later hop, the node does not say why: the caller was not authorized for what a template would describe. That does
@@ -444,7 +464,16 @@ public final class IntoPageWriter {
                         driverContext.addAsyncAction();
                     }
                     producer.add(
-                        new PageRows(page, sink.columns, sink.types, sink.destination, sink.idColumnPosition, sink.opType, rows),
+                        new PageRows(
+                            page,
+                            sink.columns,
+                            sink.types,
+                            sink.unsignedLongTextColumns,
+                            sink.destination,
+                            sink.idColumnPosition,
+                            sink.opType,
+                            rows
+                        ),
                         false
                     );
                     Exception failed = sink.writer.failure();
@@ -659,6 +688,7 @@ public final class IntoPageWriter {
         Page page,
         List<String> columns,
         List<DataType> types,
+        Set<String> unsignedLongTextColumns,
         String destination,
         int idColumnPosition,
         DocWriteRequest.OpType opType,
@@ -672,7 +702,7 @@ public final class IntoPageWriter {
 
         @Override
         public void append(EscfBatchBuilder batch) {
-            PageToEscfBatch.append(batch, page, columns, types, idColumnPosition, rows);
+            PageToEscfBatch.append(batch, page, columns, types, unsignedLongTextColumns, idColumnPosition, rows);
         }
 
         @Override

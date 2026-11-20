@@ -64,6 +64,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
@@ -337,16 +338,10 @@ public class IntoPageWriterTests extends ComputeTestCase {
     }
 
     public void testCloseAfterFailureReleasesTheAsyncAction() {
-        Attribute column = new ReferenceAttribute(Source.EMPTY, "n", DataType.UNSIGNED_LONG);
-        var exactWriter = newSink(driverContext.breaker(), List.of(column)).create(driverContext);
-        expectThrows(EsqlIllegalArgumentException.class, () -> {
-            try (LongBlock.Builder values = factory.newLongBlockBuilder(1)) {
-                values.appendLong(NumericUtils.asLongUnsigned(BigInteger.TWO.pow(63).add(BigInteger.ONE)));
-                exactWriter.consume(new Page(values.build()));
-            }
-        });
+        IntoPageWriter sourceWriter = sourceColumnSink(IntoOptions.DEFAULT).create(driverContext);
+        expectThrows(EsqlIllegalArgumentException.class, () -> sourceWriter.consume(multiValuedSourcePage()));
         assertTrue(driverContext.hasPendingAsyncActions());
-        exactWriter.close();
+        sourceWriter.close();
         assertFalse(driverContext.hasPendingAsyncActions());
     }
 
@@ -868,7 +863,17 @@ public class IntoPageWriterTests extends ComputeTestCase {
             new ReferenceAttribute(Source.EMPTY, IdFieldMapper.NAME, DataType.KEYWORD),
             new ReferenceAttribute(Source.EMPTY, "host", DataType.KEYWORD)
         );
-        sink = IntoPageWriter.Factory.createFactory(bulks(), client, factory.breaker(), DEST, columns, INDEX, options, writesToDataStream);
+        sink = IntoPageWriter.Factory.createFactory(
+            bulks(),
+            client,
+            factory.breaker(),
+            DEST,
+            columns,
+            INDEX,
+            options,
+            writesToDataStream,
+            Set.of()
+        );
         return sink.create(driverContext);
     }
 
@@ -904,7 +909,26 @@ public class IntoPageWriterTests extends ComputeTestCase {
     }
 
     private IntoPageWriter.Factory newSink(CircuitBreaker breaker, List<Attribute> columns, IntoOptions options) {
-        return IntoPageWriter.Factory.createFactory(bulks(), client, breaker, DEST, columns, INDEX, options, false);
+        return newSink(breaker, columns, options, Set.of());
+    }
+
+    private IntoPageWriter.Factory newSink(
+        CircuitBreaker breaker,
+        List<Attribute> columns,
+        IntoOptions options,
+        Set<String> unsignedLongTextColumns
+    ) {
+        return IntoPageWriter.Factory.createFactory(
+            bulks(),
+            client,
+            breaker,
+            DEST,
+            columns,
+            INDEX,
+            options,
+            false,
+            unsignedLongTextColumns
+        );
     }
 
     /** Replaces the default {@link #sink} and {@link #writer} with ones that run under {@code keep_going}. */
@@ -913,17 +937,32 @@ public class IntoPageWriterTests extends ComputeTestCase {
         writer = sink.create(driverContext);
     }
 
-    public void testUnsignedLongAboveLongMaxIsRejected() {
-        BigInteger big = BigInteger.TWO.pow(63).add(BigInteger.ONE);
+    public void testUnsignedLongAboveLongMaxIsSentAsADecimalString() throws IOException {
         Attribute column = new ReferenceAttribute(Source.EMPTY, "n", DataType.UNSIGNED_LONG);
-        var exactWriter = newSink(driverContext.breaker(), List.of(column)).create(driverContext);
-        EsqlIllegalArgumentException e = expectThrows(EsqlIllegalArgumentException.class, () -> {
-            try (LongBlock.Builder values = factory.newLongBlockBuilder(1)) {
-                values.appendLong(NumericUtils.asLongUnsigned(big));
-                exactWriter.consume(new Page(values.build()));
-            }
-        });
-        assertThat(e.getMessage(), containsString("unsigned_long"));
+        var unsignedWriter = newSink(driverContext.breaker(), List.of(column), IntoOptions.DEFAULT, Set.of("n")).create(driverContext);
+        try (LongBlock.Builder values = factory.newLongBlockBuilder(1)) {
+            values.appendLong(NumericUtils.asLongUnsigned(BigInteger.TWO.pow(64).subtract(BigInteger.ONE)));
+            unsignedWriter.consume(new Page(values.build()));
+        }
+        assertThat(sources(client.bulks.getFirst()), equalTo(List.of(Map.of("n", "18446744073709551615"))));
+        client.answer(CREATED);
+    }
+
+    /** A sink of one {@code SOURCE} column named {@code doc}. */
+    private IntoPageWriter.Factory sourceColumnSink(IntoOptions options) {
+        Attribute column = new ReferenceAttribute(Source.EMPTY, "doc", DataType.SOURCE);
+        return newSink(driverContext.breaker(), List.of(column), options);
+    }
+
+    /** One row holding two SOURCE objects, which cannot be written as one document field. */
+    private Page multiValuedSourcePage() {
+        try (BytesRefBlock.Builder values = factory.newBytesRefBlockBuilder(1)) {
+            values.beginPositionEntry()
+                .appendBytesRef(new BytesRef("{\"n\":1}"))
+                .appendBytesRef(new BytesRef("{\"n\":2}"))
+                .endPositionEntry();
+            return new Page(values.build());
+        }
     }
 
     public void testPipelineDestinationIsRejected() {

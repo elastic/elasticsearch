@@ -11,6 +11,8 @@ import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.DataStreamTestHelper;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.metadata.Template;
+import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
@@ -25,6 +27,8 @@ import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.junit.Before;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
@@ -163,8 +167,8 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
 
     public void testAbortIsAllowedOnDataStreams() {
         TestAnalyzer analyzer = analyzer().projectMetadata(projectWithDataStream());
-        analyzer.query("ROW a = 1 | INTO logs-ds WITH {\"collisions\": \"abort\"}");
-        analyzer.query("ROW a = 1 | INTO auto-ds-new WITH {\"collisions\": \"abort\"}");
+        analyzer.query("ROW @timestamp = NOW(), a = 1 | INTO logs-ds WITH {\"collisions\": \"abort\"}");
+        analyzer.query("ROW @timestamp = NOW(), a = 1 | INTO auto-ds-new WITH {\"collisions\": \"abort\"}");
     }
 
     private static final String BACKING_INDEX = ".ds-logs-ds-2026.01.01-000001";
@@ -192,5 +196,86 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
                 .build()
         );
         return builder.build();
+    }
+
+    public void testIncompatibleColumnIsRejectedAtTheIntoCommand() {
+        TestAnalyzer analyzer = analyzer().projectMetadata(projectWithDestinations()).stripErrorPrefix(true);
+        String error = "INTO cannot write column [amd] of type [integer] to field [amd] of type [aggregate_metric_double] in [strict]";
+        analyzer.error("ROW amd = 1 | INTO strict", equalTo("1:15: " + error));
+        analyzer.error("ROW amd = 1 | INTO strict WITH {\"keep_going\": true}", equalTo("1:15: " + error));
+    }
+
+    public void testLossyColumnIsRejectedWithACastHint() {
+        TestAnalyzer analyzer = analyzer().projectMetadata(projectWithDestinations());
+        analyzer.error(
+            "ROW l = 1.5 | INTO strict",
+            containsString("INTO cannot write column [l] of type [double] to field [l] of type [long] in [strict] without losing")
+        );
+        analyzer.error("ROW l = 1.5 | INTO strict", containsString("use TO_LONG(l)"));
+        Into into = as(analyzer.query("ROW l = TO_LONG(1.5) | INTO strict"), Into.class);
+        assertThat(into.destination(), equalTo("strict"));
+    }
+
+    public void testUnknownColumnIsRejectedUnderStrictDynamic() {
+        TestAnalyzer analyzer = analyzer().projectMetadata(projectWithDestinations());
+        String error = "INTO cannot write column [nope]: [strict] does not map it and its mapping is [dynamic: strict]";
+        analyzer.error("ROW k = \"a\", nope = 1 | INTO strict", containsString(error));
+        analyzer.error("ROW k = \"a\", nope = 1 | INTO strict WITH {\"keep_going\": true}", containsString(error));
+    }
+
+    public void testUnknownColumnIsAWarningUnderFalseDynamic() {
+        analyzer().projectMetadata(projectWithDestinations()).query("ROW k = \"a\", nope = 1 | INTO loose");
+        assertWarnings("INTO column [nope] is not mapped in [loose] and will be stored in _source only");
+    }
+
+    public void testMissingDestinationWithoutTemplateIsNotChecked() {
+        Into into = as(analyzer().projectMetadata(projectWithDestinations()).query("ROW anything = 1.5 | INTO fresh"), Into.class);
+        assertThat(into.destination(), equalTo("fresh"));
+    }
+
+    public void testMissingDestinationIsCheckedAgainstItsTemplate() {
+        analyzer().projectMetadata(projectWithDestinations())
+            .error(
+                "ROW l = \"x\", nope = 1 | INTO templated-new",
+                containsString("INTO cannot write column [nope]: [templated-new] does not map it and its mapping is [dynamic: strict]")
+            );
+    }
+
+    /**
+     * {@code strict} has a {@code dynamic: strict} mapping, {@code loose} a {@code dynamic: false} one, and a template with a
+     * strict mapping matches {@code templated-*}. Nothing matches {@code fresh}.
+     */
+    private static ProjectMetadata projectWithDestinations() {
+        ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
+        builder.put(index("strict", """
+            {"dynamic": "strict", "properties": {
+              "k": {"type": "keyword"}, "l": {"type": "long"},
+              "amd": {"type": "aggregate_metric_double", "metrics": ["max"], "default_metric": "max"}
+            }}"""));
+        builder.put(index("loose", """
+            {"dynamic": false, "properties": {"k": {"type": "keyword"}}}"""));
+        try {
+            builder.put(
+                "templated",
+                ComposableIndexTemplate.builder()
+                    .indexPatterns(List.of("templated-*"))
+                    .template(
+                        Template.builder()
+                            .mappings(new CompressedXContent("{\"dynamic\": \"strict\", \"properties\": {\"l\": {\"type\": \"keyword\"}}}"))
+                    )
+                    .build()
+            );
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return builder.build();
+    }
+
+    private static IndexMetadata.Builder index(String name, String mapping) {
+        return IndexMetadata.builder(name)
+            .settings(settings(IndexVersion.current()))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .putMapping(mapping);
     }
 }

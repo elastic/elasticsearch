@@ -106,7 +106,7 @@ final class PageToEscfBatch {
     }
 
     private static void writeScalar(EscfRowBuffer row, String name, DataType type, Block block, int index, BytesRef scratch) {
-        switch (toKind(type)) {
+        switch (IntoValueKind.of(type)) {
             case LONG -> row.longField(name, ((LongBlock) block).getLong(index));
             case INT -> row.longField(name, ((IntBlock) block).getInt(index));
             case DOUBLE -> row.doubleField(name, ((DoubleBlock) block).getDouble(index));
@@ -140,7 +140,7 @@ final class PageToEscfBatch {
         long[] numeric = new long[count];
         Object[] vars = new Object[count];
         boolean mixed = false;
-        Byte elemType = switch (toKind(type)) {
+        Byte elemType = switch (IntoValueKind.of(type)) {
             case LONG -> {
                 LongBlock longs = (LongBlock) block;
                 for (int i = 0; i < count; i++) {
@@ -218,34 +218,6 @@ final class PageToEscfBatch {
         if (elemType != null) {
             row.arrayField(name, SourceValueType.FIXED_ARRAY, SourceBatchEncodeHelper.packFixedArray(elemType, numeric, vars, count));
         }
-    }
-
-    private enum Kind {
-        LONG,
-        INT,
-        DOUBLE,
-        DENSE_VECTOR,
-        BOOLEAN,
-        UNSIGNED_LONG,
-        KEYWORD,
-        SOURCE,
-        STRINGIFIED
-    }
-
-    private static Kind toKind(DataType type) {
-        return switch (type) {
-            case LONG, COUNTER_LONG -> Kind.LONG;
-            case INTEGER, COUNTER_INTEGER -> Kind.INT;
-            case DOUBLE, COUNTER_DOUBLE -> Kind.DOUBLE;
-            case DENSE_VECTOR -> Kind.DENSE_VECTOR;
-            case BOOLEAN -> Kind.BOOLEAN;
-            case UNSIGNED_LONG -> Kind.UNSIGNED_LONG;
-            case KEYWORD, TEXT, FLATTENED -> Kind.KEYWORD;
-            case SOURCE -> Kind.SOURCE;
-            case IP, VERSION, DATETIME, DATE_NANOS, GEO_POINT, GEO_SHAPE, CARTESIAN_POINT, CARTESIAN_SHAPE, GEOHASH, GEOTILE, GEOHEX,
-                AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, DATE_RANGE, DOUBLE_RANGE, HISTOGRAM, TSID_DATA_TYPE -> Kind.STRINGIFIED;
-            default -> throw EsqlIllegalArgumentException.illegalDataType(type);
-        };
     }
 
     private static XContentString.UTF8Bytes copyUtf8(BytesRef ref) {

@@ -1,0 +1,342 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.into;
+
+import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.common.Failure;
+import org.elasticsearch.xpack.esql.common.Failures;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.into.IntoDestinationMapping.Dynamic;
+import org.elasticsearch.xpack.esql.into.IntoDestinationMapping.MappedField;
+import org.elasticsearch.xpack.esql.into.IntoMappingCheck.Outcome;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
+import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static org.elasticsearch.xpack.esql.core.type.DataType.AGGREGATE_METRIC_DOUBLE;
+import static org.elasticsearch.xpack.esql.core.type.DataType.BOOLEAN;
+import static org.elasticsearch.xpack.esql.core.type.DataType.CARTESIAN_POINT;
+import static org.elasticsearch.xpack.esql.core.type.DataType.CARTESIAN_SHAPE;
+import static org.elasticsearch.xpack.esql.core.type.DataType.DATETIME;
+import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_NANOS;
+import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_RANGE;
+import static org.elasticsearch.xpack.esql.core.type.DataType.DENSE_VECTOR;
+import static org.elasticsearch.xpack.esql.core.type.DataType.DOUBLE;
+import static org.elasticsearch.xpack.esql.core.type.DataType.FLATTENED;
+import static org.elasticsearch.xpack.esql.core.type.DataType.GEOHASH;
+import static org.elasticsearch.xpack.esql.core.type.DataType.GEOHEX;
+import static org.elasticsearch.xpack.esql.core.type.DataType.GEOTILE;
+import static org.elasticsearch.xpack.esql.core.type.DataType.GEO_POINT;
+import static org.elasticsearch.xpack.esql.core.type.DataType.GEO_SHAPE;
+import static org.elasticsearch.xpack.esql.core.type.DataType.INTEGER;
+import static org.elasticsearch.xpack.esql.core.type.DataType.IP;
+import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
+import static org.elasticsearch.xpack.esql.core.type.DataType.LONG;
+import static org.elasticsearch.xpack.esql.core.type.DataType.NULL;
+import static org.elasticsearch.xpack.esql.core.type.DataType.SOURCE;
+import static org.elasticsearch.xpack.esql.core.type.DataType.TEXT;
+import static org.elasticsearch.xpack.esql.core.type.DataType.UNSIGNED_LONG;
+import static org.elasticsearch.xpack.esql.core.type.DataType.VERSION;
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
+
+public class IntoMappingCheckTests extends ESTestCase {
+
+    /** The column types of {@link #TABLE}, in the order of its letters. */
+    private static final List<DataType> COLUMNS = List.of(
+        KEYWORD,
+        TEXT,
+        INTEGER,
+        LONG,
+        UNSIGNED_LONG,
+        DOUBLE,
+        BOOLEAN,
+        DATETIME,
+        DATE_NANOS,
+        IP,
+        VERSION,
+        GEO_POINT,
+        GEO_SHAPE,
+        CARTESIAN_POINT,
+        CARTESIAN_SHAPE,
+        GEOHASH,
+        GEOTILE,
+        GEOHEX,
+        DENSE_VECTOR,
+        AGGREGATE_METRIC_DOUBLE,
+        DATE_RANGE,
+        SOURCE,
+        FLATTENED
+    );
+
+    /**
+     * The compatibility table: {@code O} is always written, {@code R} is allowed at planning but some values may be refused
+     * by the destination, {@code L} is rejected because it loses data an explicit cast keeps, and {@code X} is rejected
+     * because the destination can never take it. Each cell was checked against the real mappers by writing one row per pair.
+     */
+    private static final Map<String, String> TABLE = Map.ofEntries(
+        // One letter per entry of COLUMNS, in the same order.
+        Map.entry("keyword", "O O O O O O O O O O O O O O O O O O O O O X O"),
+        Map.entry("wildcard", "O O O O O O O O O O O O O O O O O O O O O X O"),
+        Map.entry("text", "O O O O O O O O O O O O O O O O O O O O O X O"),
+        Map.entry("match_only_text", "O O O O O O O O O O O O O O O O O O O O O X O"),
+        Map.entry("constant_keyword", "R R R R R R R R R R R R R R R R R R R R R X R"),
+        Map.entry("long", "R R O O R L X X X X X X X X X X X X X X X X R"),
+        Map.entry("integer", "R R O R R L X X X X X X X X X X X X X X X X R"),
+        Map.entry("short", "R R R R R L X X X X X X X X X X X X X X X X R"),
+        Map.entry("byte", "R R R R R L X X X X X X X X X X X X X X X X R"),
+        Map.entry("unsigned_long", "R R R R O L X X X X X X X X X X X X X X X X R"),
+        Map.entry("double", "R R O L L O X X X X X X X X X X X X O X X X R"),
+        Map.entry("float", "R R O O O O X X X X X X X X X X X X O X X X R"),
+        Map.entry("scaled_float", "R R O O O O X X X X X X X X X X X X O X X X R"),
+        Map.entry("half_float", "R R R R R R X X X X X X X X X X X X R X X X R"),
+        Map.entry("boolean", "R R X X X X O X X X X X X X X X X X X X X X R"),
+        Map.entry("date", "R R X X X X X O L X X X X X X X X X X X X X R"),
+        Map.entry("date_nanos", "R R X X X X X R O X X X X X X X X X X X X X R"),
+        Map.entry("ip", "R R X X X X X X X O X X X X X X X X X X X X R"),
+        Map.entry("version", "O O R R R R O O O O O O O O O O O O R O O X O"),
+        Map.entry("geo_point", "R R X X X X X X X X X O X R X O X O R X X X R"),
+        Map.entry("geo_shape", "R R X X X X X X X X X O O R R X X X X X X X R"),
+        Map.entry("point", "R R X X X X X X X X X O X O X X X X R X X X R"),
+        Map.entry("shape", "R R X X X X X X X X X O O O O X X X X X X X R"),
+        Map.entry("dense_vector", "R R X X X X X X X X X X X X X X X X R X X X R"),
+        Map.entry("flattened", "X X X X X X X X X X X X X X X X X X X X X O X"),
+        Map.entry("binary", "R R R R R R R R R R R R R R R R R R R R R X R"),
+        Map.entry("completion", "O O X X X X X O O O O O O O O O O O X O O X O"),
+        Map.entry("ip_range", "R R X X X X X X X X X X X X X X X X X X X X R"),
+        Map.entry("aggregate_metric_double", "X X X X X X X X X X X X X X X X X X X X X X X"),
+        Map.entry("histogram", "X X X X X X X X X X X X X X X X X X X X X X X"),
+        Map.entry("date_range", "X X X X X X X X X X X X X X X X X X X X X X X"),
+        Map.entry("long_range", "X X X X X X X X X X X X X X X X X X X X X X X"),
+        Map.entry("alias", "X X X X X X X X X X X X X X X X X X X X X X X"),
+        Map.entry("some_plugin_type", "X X X X X X X X X X X X X X X X X X X X X X X")
+    );
+
+    public void testCompatibilityTable() {
+        List<String> mismatches = new ArrayList<>();
+        for (Map.Entry<String, String> row : TABLE.entrySet()) {
+            String[] expected = row.getValue().split(" ");
+            assertThat(row.getKey(), expected.length, equalTo(COLUMNS.size()));
+            MappedField field = new MappedField(row.getKey(), Map.of("type", row.getKey()));
+            for (int c = 0; c < COLUMNS.size(); c++) {
+                Outcome actual = IntoMappingCheck.compatibility(COLUMNS.get(c), field).outcome();
+                if (actual != outcome(expected[c])) {
+                    mismatches.add(COLUMNS.get(c) + " -> " + row.getKey() + ": expected " + outcome(expected[c]) + " but was " + actual);
+                }
+            }
+        }
+        assertThat(mismatches, empty());
+    }
+
+    public void testEveryWritableTypeHasAnOutcomeForEveryFamily() {
+        for (DataType type : DataType.values()) {
+            if (IntoValueKind.forType(type) == null) {
+                continue;
+            }
+            for (String mappingType : TABLE.keySet()) {
+                IntoMappingCheck.compatibility(type, new MappedField(mappingType, Map.of("type", mappingType)));
+            }
+        }
+    }
+
+    public void testLossyPairsNameTheirCast() {
+        assertLossy(DOUBLE, "long", "TO_LONG");
+        assertLossy(DOUBLE, "integer", "TO_INTEGER");
+        assertLossy(DOUBLE, "short", "TO_INTEGER");
+        assertLossy(DOUBLE, "unsigned_long", "TO_UNSIGNED_LONG");
+        assertLossy(LONG, "double", "TO_DOUBLE");
+        assertLossy(UNSIGNED_LONG, "double", "TO_DOUBLE");
+        assertLossy(DATE_NANOS, "date", "TO_DATETIME");
+    }
+
+    public void testLossyColumnFailureHasTheHint() {
+        List<String> failures = failures(mapping("{\"properties\": {\"l\": {\"type\": \"long\"}}}"), column("l", DOUBLE));
+        assertThat(
+            failures,
+            contains(
+                "INTO cannot write column [l] of type [double] to field [l] of type [long] in [dest] without losing data;"
+                    + " use TO_LONG(l) to convert it explicitly"
+            )
+        );
+    }
+
+    public void testIncompatibleColumnFailure() {
+        List<String> failures = failures(mapping("{\"properties\": {\"b\": {\"type\": \"boolean\"}}}"), column("b", IP));
+        assertThat(failures, contains("INTO cannot write column [b] of type [ip] to field [b] of type [boolean] in [dest]"));
+    }
+
+    public void testCompatibleAndRuntimeColumnsPass() {
+        IntoDestinationMapping mapping = mapping("""
+            {"dynamic": "strict", "properties": {"k": {"type": "keyword"}, "i": {"type": "integer"}, "n": {"type": "long"}}}""");
+        assertThat(failures(mapping, column("k", IP), column("i", LONG), column("n", KEYWORD)), empty());
+    }
+
+    public void testCustomDateFormat() {
+        IntoDestinationMapping slashes = mapping("{\"properties\": {\"d\": {\"type\": \"date\", \"format\": \"yyyy/MM/dd\"}}}");
+        assertThat(
+            failures(slashes, column("d", DATETIME)),
+            contains(containsString("INTO cannot write column [d] of type [datetime] to field [d] of type [date] in [dest]: its format"))
+        );
+        assertThat(failures(slashes, column("d", KEYWORD)), empty());
+
+        IntoDestinationMapping alternatives = mapping("""
+            {"properties": {"d": {"type": "date", "format": "yyyy/MM/dd||strict_date_optional_time"}}}""");
+        assertThat(failures(alternatives, column("d", DATETIME)), empty());
+
+        IntoDestinationMapping nanos = mapping("{\"properties\": {\"d\": {\"type\": \"date_nanos\", \"format\": \"epoch_millis\"}}}");
+        assertThat(failures(nanos, column("d", DATE_NANOS)), hasSize(1));
+        IntoDestinationMapping isoNanos = mapping("""
+            {"properties": {"d": {"type": "date_nanos", "format": "strict_date_optional_time_nanos"}}}""");
+        assertThat(failures(isoNanos, column("d", DATE_NANOS)), empty());
+    }
+
+    public void testMetadataColumnIsRejected() {
+        assertThat(
+            failures(mapping("{\"properties\": {}}"), column("_index", KEYWORD)),
+            contains("INTO cannot write metadata column [_index]; DROP or RENAME it")
+        );
+    }
+
+    public void testMultiFieldColumnIsRejected() {
+        IntoDestinationMapping mapping = mapping("""
+            {"properties": {"t": {"type": "text", "fields": {"keyword": {"type": "keyword"}}}}}""");
+        assertThat(
+            failures(mapping, column("t", TEXT), column("t.keyword", KEYWORD)),
+            contains("INTO cannot write column [t.keyword]: it is a multi-field of [t] in [dest], which derives it from [t]; DROP it")
+        );
+    }
+
+    public void testColumnUnderALeafFieldIsRejected() {
+        IntoDestinationMapping mapping = mapping("""
+            {"properties": {"l": {"type": "long"}, "f": {"type": "flattened"}}}""");
+        assertThat(
+            failures(mapping, column("l.sub", LONG)),
+            contains("INTO cannot write column [l.sub]: field [l] of type [long] in [dest] cannot hold sub-fields")
+        );
+        assertThat(failures(mapping, column("f.key", KEYWORD)), empty());
+    }
+
+    public void testScalarIntoObjectIsRejected() {
+        IntoDestinationMapping mapping = mapping("""
+            {"properties": {"o": {"properties": {"x": {"type": "keyword"}}}, "n": {"type": "nested"}}}""");
+        assertThat(
+            failures(mapping, column("o", KEYWORD), column("n", LONG)),
+            contains(
+                "INTO cannot write column [o] of type [keyword] to object field [o] in [dest]",
+                "INTO cannot write column [n] of type [long] to object field [n] in [dest]"
+            )
+        );
+        assertThat(failures(mapping, column("o", SOURCE), column("o.x", KEYWORD)), empty());
+    }
+
+    public void testUnknownColumnFollowsDynamic() {
+        IntoDestinationMapping mapping = mapping("""
+            {"dynamic": "strict", "properties": {
+              "loose": {"dynamic": false, "properties": {"strict_again": {"dynamic": "strict", "properties": {}}}},
+              "rt": {"dynamic": "runtime", "properties": {}},
+              "on": {"dynamic": true, "properties": {}}
+            }}""");
+
+        assertThat(
+            failures(mapping, column("top", LONG)),
+            contains("INTO cannot write column [top]: [dest] does not map it and its mapping is [dynamic: strict]")
+        );
+        assertThat(
+            failures(mapping, column("loose.strict_again.x", LONG)),
+            contains("INTO cannot write column [loose.strict_again.x]: [dest] does not map it and its mapping is [dynamic: strict]")
+        );
+
+        List<String> warnings = new ArrayList<>();
+        Failures failures = new Failures();
+        IntoMappingCheck.check(into(column("loose.x", LONG), column("rt.x", LONG), column("on.x", LONG)), mapping, failures, warnings::add);
+        assertThat(failures.hasFailures(), equalTo(false));
+        assertThat(warnings, contains("INTO column [loose.x] is not mapped in [dest] and will be stored in _source only"));
+    }
+
+    public void testDataStreamNeedsATimestampColumn() {
+        IntoDestinationMapping dataStream = new IntoDestinationMapping(
+            Map.of("@timestamp", new MappedField("date", Map.of("type", "date"))),
+            Set.of(),
+            Map.of("", Dynamic.TRUE),
+            true
+        );
+        assertThat(
+            failures(dataStream, column("k", KEYWORD)),
+            contains("INTO destination [dest] is a data stream and needs a [@timestamp] column")
+        );
+        assertThat(failures(dataStream, column("k", KEYWORD), column("@timestamp", DATETIME)), empty());
+    }
+
+    public void testNullColumnIsNeverChecked() {
+        IntoDestinationMapping mapping = mapping("""
+            {"dynamic": "strict", "properties": {"b": {"type": "boolean"}, "o": {"properties": {}}}}""");
+        assertThat(failures(mapping, column("b", NULL), column("o", NULL), column("unknown", NULL)), empty());
+    }
+
+    private static void assertLossy(DataType type, String mappingType, String cast) {
+        IntoMappingCheck.Compatibility compatibility = IntoMappingCheck.compatibility(
+            type,
+            new MappedField(mappingType, Map.of("type", mappingType))
+        );
+        assertThat(type + " -> " + mappingType, compatibility.outcome(), equalTo(Outcome.LOSSY));
+        assertThat(type + " -> " + mappingType, compatibility.cast(), equalTo(cast));
+    }
+
+    private static Outcome outcome(String letter) {
+        return switch (letter) {
+            case "O" -> Outcome.OK;
+            case "R" -> Outcome.RUNTIME;
+            case "L" -> Outcome.LOSSY;
+            case "X" -> Outcome.INCOMPATIBLE;
+            default -> throw new IllegalArgumentException("unknown outcome [" + letter + "]");
+        };
+    }
+
+    private static List<String> failures(IntoDestinationMapping mapping, Attribute... columns) {
+        Failures failures = new Failures();
+        IntoMappingCheck.check(into(columns), mapping, failures, warning -> fail("unexpected warning " + warning));
+        return failures.failures().stream().map(Failure::message).toList();
+    }
+
+    private static Into into(Attribute... columns) {
+        return new Into(
+            Source.EMPTY,
+            new LocalRelation(Source.EMPTY, Arrays.asList(columns), EmptyLocalSupplier.EMPTY),
+            "dest",
+            IntoOptions.DEFAULT
+        );
+    }
+
+    private static Attribute column(String name, DataType type) {
+        return new ReferenceAttribute(Source.EMPTY, name, type);
+    }
+
+    private static IntoDestinationMapping mapping(String json) {
+        IndexMetadata.Builder index = IndexMetadata.builder("dest")
+            .settings(settings(IndexVersion.current()))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .putMapping(json);
+        return IntoDestinationMapping.resolve(ProjectMetadata.builder(randomProjectIdOrDefault()).put(index).build(), "dest");
+    }
+}

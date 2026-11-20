@@ -1611,10 +1611,6 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
                         "binary operations between different metrics require aggregating both operands by the labels to match on"
                     )
                 );
-            } else if (promql.contains(" > bool ")) {
-                // TODO: Compare vectors below the top level and beside a selector once comparisons support it.
-                VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(promql));
-                assertThat(promql, e.getMessage(), containsString("comparison operators with non-literal right-hand side"));
             } else {
                 // The operands join on their labels without __name__, as Prometheus' signatures do. An aggregate without
                 // grouping has no labels, the name included, so its signature leaves nothing out.

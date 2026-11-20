@@ -949,10 +949,14 @@ public record TranslationContext(
      */
     public static final String DUPLICATE_MATCH = "multiple matches for labels: grouping labels must ensure unique matches";
 
+    /** How Prometheus fails a vector holding one label set twice, as a relabel or a dropped metric name may leave it. */
+    public static final String DUPLICATE_LABELSET = "vector cannot contain metrics with the same labelset";
+
     /**
      * {@code plan} failing the query with {@code message} where two of its series share a label set at a step, as Prometheus
-     * fails a result vector holding one label set twice, with Prometheus' own text for the node that checks, as
-     * {@link #DUPLICATE_MATCH} for a match. {@code labels} are the columns the label set reads from.
+     * fails a result vector holding one label set twice, with Prometheus' own text for the node that checks:
+     * {@link #DUPLICATE_MATCH} for a match, {@link #DUPLICATE_LABELSET} for a relabel or a dropped metric name. {@code labels}
+     * are the columns the label set reads from.
      */
     public static LogicalPlan uniqueSeries(Source source, LogicalPlan plan, Attribute step, List<Attribute> labels, String message) {
         // Binary, not keyword: a sort the optimizer pushes below the result's projection carries it along. Named apart from

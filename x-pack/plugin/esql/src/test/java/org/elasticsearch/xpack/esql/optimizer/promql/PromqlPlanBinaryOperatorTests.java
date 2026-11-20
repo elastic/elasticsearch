@@ -466,13 +466,14 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         assertThat(aggregate.aggregates().stream().filter(e -> e.anyMatch(Max.class::isInstance)).count(), equalTo(1L));
     }
 
-    public void testBinaryScalarAndNestedAggregationFailsCleanly() {
-        VerificationException e = assertThrows(
-            VerificationException.class,
-            () -> planPromql(
-                "PROMQL index=k8s step=1m result=(scalar(network.bytes_in) * 100 / count(count by (pod) (network.total_bytes_in)))"
-            )
-        );
+    /** Translates as a join of independent pipelines matched on label containers, which takes the container functions. */
+    public void testBinaryScalarAndNestedAggregation() {
+        String query = "PROMQL index=k8s step=1m result=(scalar(network.bytes_in) * 100 / count(count by (pod) (network.total_bytes_in)))";
+        if (containerFunctions()) {
+            planPromql(query);
+            return;
+        }
+        VerificationException e = assertThrows(VerificationException.class, () -> planPromql(query));
         assertThat(e.getMessage(), containsString("binary expressions with nested aggregations are not supported at this time"));
     }
 
@@ -979,26 +980,17 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         assertThat(e.getMessage(), containsString("vector matching requires operands with concrete label sets"));
     }
 
-    public void testVectorMatchComposedWithOpaqueOperandRejected() {
+    /** Translates as a join of independent pipelines matched on label containers, which takes the container functions. */
+    public void testVectorMatchComposedWithOpaqueOperand() {
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
-        // The unmatched + composes over a vector match and therefore translates as another join: it inherits the
-        // concrete-label requirement, which the bare selector operand does not satisfy, and with the label container
-        // functions pairs an aggregated operand with a raw one.
-        VerificationException e = assertThrows(
-            VerificationException.class,
-            () -> planPromql(
-                "PROMQL index=k8s step=5m result=((sum by (cluster) (network.eth0.tx) "
-                    + "/ on (cluster) sum by (cluster) (network.eth0.rx)) + network.eth0.rx)"
-            )
-        );
-        assertThat(
-            e.getMessage(),
-            containsString(
-                containerFunctions()
-                    ? "binary operations between an aggregated and a raw vector are not supported at this time"
-                    : "vector matching requires operands with concrete label sets"
-            )
-        );
+        String query = "PROMQL index=k8s step=5m result=((sum by (cluster) (network.eth0.tx) "
+            + "/ on (cluster) sum by (cluster) (network.eth0.rx)) + network.eth0.rx)";
+        if (containerFunctions()) {
+            planPromql(query);
+            return;
+        }
+        VerificationException e = assertThrows(VerificationException.class, () -> planPromql(query));
+        assertThat(e.getMessage(), containsString("vector matching requires operands with concrete label sets"));
     }
 
     public void testGroupLabelMissingFromBuildDoesNotLeakFromProbe() {
@@ -1279,17 +1271,17 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
                 // TODO: Compare vectors below the top level and beside a selector once comparisons support it.
                 VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(promql));
                 assertThat(promql, e.getMessage(), containsString("comparison operators with non-literal right-hand side"));
-            } else if (promql.startsWith("sum(")) {
-                // TODO: Join an aggregate with a raw vector once operands are translated as independent pipelines.
-                VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(promql));
-                assertThat(promql, e.getMessage(), containsString("binary operations between an aggregated and a raw vector"));
             } else {
-                // The operands join on their labels without __name__, as Prometheus' signatures do.
+                // The operands join on their labels without __name__, as Prometheus' signatures do. An aggregate without
+                // grouping has no labels, the name included, so its signature leaves nothing out.
                 List<HashJoin> joins = planPrometheusLayout(promql).collect(HashJoin.class);
                 assertThat(promql, joins, hasSize(1));
-                for (LogicalPlan side : List.of(joins.getFirst().left(), joins.getFirst().right())) {
-                    assertThat(promql, labelsLeftOutOfSignature(side), equalTo(List.of(LabelMatcher.NAME)));
-                }
+                List<String> name = List.of(LabelMatcher.NAME);
+                assertThat(
+                    promql,
+                    List.of(labelsLeftOutOfSignature(joins.getFirst().left()), labelsLeftOutOfSignature(joins.getFirst().right())),
+                    containsInAnyOrder(name, promql.startsWith("sum(") ? List.of() : name)
+                );
             }
         }
     }

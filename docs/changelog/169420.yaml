@@ -1,0 +1,5 @@
+area: Ingest Node
+issues: []
+pr: 169420
+summary: Charge attachment processing to request breaker
+type: enhancement

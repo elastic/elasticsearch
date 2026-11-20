@@ -1387,4 +1387,82 @@ public class HierarchyCircuitBreakerServiceTests extends ESTestCase {
             .sum();
         assertEquals(0L, heldUncategorized);
     }
+
+    /**
+     * The trip counter carries the bounded category of the charge that tripped the breaker, both when a child breaker trips and when
+     * the parent breaker trips, so trips can be attributed to the feature that made the charge.
+     */
+    public void testTripCountCarriesCategoryOfTrippingCharge() {
+        final RecordingMeterRegistry meter = new RecordingMeterRegistry();
+        final CircuitBreakerMetrics metrics = new CircuitBreakerMetrics(new TelemetryProvider.NoopTelemetryProvider() {
+            @Override
+            public MeterRegistry getMeterRegistry() {
+                return meter;
+            }
+        });
+
+        final Settings settings = Settings.builder()
+            .put(HierarchyCircuitBreakerService.TOTAL_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), 300, ByteSizeUnit.BYTES)
+            .put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), 200, ByteSizeUnit.BYTES)
+            .put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_OVERHEAD_SETTING.getKey(), 1.0)
+            .put(HierarchyCircuitBreakerService.FIELDDATA_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), 200, ByteSizeUnit.BYTES)
+            .put(HierarchyCircuitBreakerService.FIELDDATA_CIRCUIT_BREAKER_OVERHEAD_SETTING.getKey(), 1.0)
+            .put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false)
+            .build();
+        final HierarchyCircuitBreakerService service = new HierarchyCircuitBreakerService(
+            metrics,
+            settings,
+            Collections.emptyList(),
+            new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        );
+        final CircuitBreaker request = service.getBreaker(CircuitBreaker.REQUEST);
+        final CircuitBreaker fielddata = service.getBreaker(CircuitBreaker.FIELDDATA);
+
+        // the request breaker trips on its own limit
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> request.addEstimateBytesAndMaybeBreak(250L, ChildMemoryCircuitBreaker.CATEGORY_INGEST_ATTACHMENT + "[data]")
+        );
+        // an unknown label is counted as uncategorized
+        expectThrows(CircuitBreakingException.class, () -> request.addEstimateBytesAndMaybeBreak(250L, "field_name_a"));
+        // the request breaker has room, but the parent doesn't
+        fielddata.addEstimateBytesAndMaybeBreak(150L, "field_name_b");
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> request.addEstimateBytesAndMaybeBreak(180L, ChildMemoryCircuitBreaker.CATEGORY_INGEST_ATTACHMENT + "[data]")
+        );
+        assertCircuitBreakerLimitWarning();
+
+        final Map<Map<String, Object>, Long> tripsByAttrs = meter.getRecorder()
+            .getMeasurements(InstrumentType.LONG_COUNTER, CircuitBreakerMetrics.ES_BREAKER_TRIP_COUNT_TOTAL)
+            .stream()
+            .collect(Collectors.groupingBy(Measurement::attributes, Collectors.summingLong(Measurement::getLong)));
+
+        assertEquals(
+            Map.of(
+                Map.of(
+                    ChildMemoryCircuitBreaker.CIRCUIT_BREAKER_TYPE_ATTRIBUTE,
+                    CircuitBreaker.REQUEST,
+                    ChildMemoryCircuitBreaker.CIRCUIT_BREAKER_CATEGORY_ATTRIBUTE,
+                    ChildMemoryCircuitBreaker.CATEGORY_INGEST_ATTACHMENT
+                ),
+                1L,
+                Map.of(
+                    ChildMemoryCircuitBreaker.CIRCUIT_BREAKER_TYPE_ATTRIBUTE,
+                    CircuitBreaker.REQUEST,
+                    ChildMemoryCircuitBreaker.CIRCUIT_BREAKER_CATEGORY_ATTRIBUTE,
+                    ChildMemoryCircuitBreaker.CATEGORY_UNCATEGORIZED
+                ),
+                1L,
+                Map.of(
+                    ChildMemoryCircuitBreaker.CIRCUIT_BREAKER_TYPE_ATTRIBUTE,
+                    CircuitBreaker.PARENT,
+                    ChildMemoryCircuitBreaker.CIRCUIT_BREAKER_CATEGORY_ATTRIBUTE,
+                    ChildMemoryCircuitBreaker.CATEGORY_INGEST_ATTACHMENT
+                ),
+                1L
+            ),
+            tripsByAttrs
+        );
+    }
 }

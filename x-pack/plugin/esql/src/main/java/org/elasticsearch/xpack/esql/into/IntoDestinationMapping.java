@@ -8,9 +8,9 @@
 package org.elasticsearch.xpack.esql.into;
 
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
-import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.IndexTemplateMetadata;
 import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.metadata.MetadataIndexTemplateService;
@@ -35,27 +35,29 @@ import java.util.Set;
  * {@link IntoMappingCheck} can look up each output column by name. It reads only the coordinator's {@link ProjectMetadata},
  * with no transport calls, so it can run inside the analyzer's verifier.
  * <p>
- * An existing index, alias or data stream resolves to the mapping of its write index. A name that does not exist yet
- * resolves to the mappings of the index template that would create it, since that is what the first write applies.
- *
- * @param fields      every mapped leaf field, keyed by its full dotted path
- * @param multiFields the paths of multi-fields ({@code fields} of a leaf), which a document can never set directly
- * @param objects     the effective {@code dynamic} of every object path, with the root under {@code ""}
- * @param dataStream  whether the destination is, or would be created as, a data stream
+ * An existing index, alias or data stream resolves to the mapping of its write index, except for a data stream that is due
+ * to roll over on its next write, whose first write goes to a new backing index created from the current template. A name
+ * that does not exist yet resolves to the mappings of the index template that would create it, since that is what the first
+ * write applies. The template resolution runs ahead of the writer: {@link IntoPageWriter} does not yet accept a destination
+ * that a template would create, and the coordinator rejects a destination that does not exist before the analyzer runs, except
+ * for an {@code EXPLAIN}, which never writes. So today it is only reached for an {@code EXPLAIN}.
+ * <p>
+ * Information disclosure: resolving and checking a destination tells the caller whether it exists, whether it is a data
+ * stream, its field names and types, its {@code dynamic} settings and, for a missing name, the mappings of the matching
+ * template. Callers must therefore run this only after the caller's write access to the destination has been authorized.
+ * {@code EsqlSession#authorizeIntoDestinations} does so before the analyzer runs, and reports nothing about a destination
+ * before it.
  */
-public record IntoDestinationMapping(
-    Map<String, MappedField> fields,
-    Set<String> multiFields,
-    Map<String, Dynamic> objects,
-    boolean dataStream
-) {
+public final class IntoDestinationMapping {
 
     /** The root object's path in {@link #objects}. */
     private static final String ROOT = "";
     private static final String PROPERTIES = "properties";
+    private static final String RUNTIME = "runtime";
     private static final String TYPE = "type";
     private static final String DOC_TYPE = "_doc";
-    private static final Set<String> OBJECT_TYPES = Set.of("object", "nested", "passthrough");
+    private static final String PASSTHROUGH = "passthrough";
+    private static final Set<String> OBJECT_TYPES = Set.of("object", "nested", PASSTHROUGH);
 
     /** A mapped leaf field: its {@code type} and the rest of its definition, for parameters such as {@code format}. */
     public record MappedField(String type, Map<String, Object> params) {}
@@ -78,10 +80,39 @@ public record IntoDestinationMapping(
         }
     }
 
-    public IntoDestinationMapping {
-        fields = Map.copyOf(fields);
-        multiFields = Set.copyOf(multiFields);
-        objects = Map.copyOf(objects);
+    /**
+     * What an object path contributes, each already combined with its enclosing objects: the {@code dynamic} that applies to
+     * a field it does not map, whether it is {@code enabled} (a disabled object keeps what it is given in {@code _source}
+     * without parsing it), and whether it has {@code subobjects} (a passthrough object or {@code subobjects: false} one treats
+     * a dotted name as a plain field name, so a leaf {@code a} and a leaf {@code a.b} can coexist).
+     */
+    private record ObjectInfo(Dynamic dynamic, boolean enabled, boolean subobjects) {}
+
+    /** Every mapped leaf field, keyed by its full dotted path. */
+    private final Map<String, MappedField> fields;
+    /** The paths of multi-fields ({@code fields} of a leaf), which a document can never set directly. */
+    private final Set<String> multiFields;
+    /** Every object path, with the root under {@code ""}. */
+    private final Map<String, ObjectInfo> objects;
+    /** The names of the {@code runtime} section's fields, which a document may carry whatever the {@code dynamic} setting. */
+    private final Set<String> runtimeFields;
+    private final boolean sourceEnabled;
+    private final boolean dataStream;
+
+    private IntoDestinationMapping(
+        Map<String, MappedField> fields,
+        Set<String> multiFields,
+        Map<String, ObjectInfo> objects,
+        Set<String> runtimeFields,
+        boolean sourceEnabled,
+        boolean dataStream
+    ) {
+        this.fields = Map.copyOf(fields);
+        this.multiFields = Set.copyOf(multiFields);
+        this.objects = Map.copyOf(objects);
+        this.runtimeFields = Set.copyOf(runtimeFields);
+        this.sourceEnabled = sourceEnabled;
+        this.dataStream = dataStream;
     }
 
     /**
@@ -90,20 +121,24 @@ public record IntoDestinationMapping(
      */
     @Nullable
     public static IntoDestinationMapping resolve(ProjectMetadata project, String destinationExpression) {
-        String destination = IndexNameExpressionResolver.resolveDateMathExpression(destinationExpression);
-        IndexAbstraction abstraction = project.getIndicesLookup().get(destination);
-        if (abstraction != null) {
-            return fromExistingIndex(project, abstraction);
+        String name = IntoDestination.resolveName(destinationExpression);
+        return switch (IntoDestination.find(project, name)) {
+            case IntoDestination.Existing existing -> fromExisting(project, existing.abstraction());
+            case IntoDestination.ComposableTemplate template -> fromComposableTemplate(project, template.templateName(), name);
+            case IntoDestination.LegacyTemplates legacy -> fromLegacyTemplates(legacy.templates());
+            case IntoDestination.Unmatched unmatched -> null;
+        };
+    }
+
+    /** Builds the mapping of a parsed mapping source, which has no {@code _doc} wrapper. */
+    static IntoDestinationMapping fromMapping(Map<String, Object> root, boolean dataStream) {
+        Walk walk = new Walk();
+        walk.object(ROOT, root, new ObjectInfo(Dynamic.TRUE, true, true), false);
+        if (root.get(RUNTIME) instanceof Map<?, ?> runtime) {
+            runtime.keySet().forEach(name -> walk.runtimeFields.add(name.toString()));
         }
-        String v2Template = MetadataIndexTemplateService.findV2Template(project, destination, false);
-        if (v2Template != null) {
-            return fromComposableTemplate(project, v2Template, destination);
-        }
-        List<IndexTemplateMetadata> v1Templates = MetadataIndexTemplateService.findV1Templates(project, destination, false);
-        if (v1Templates.isEmpty() == false) {
-            return fromLegacyTemplates(v1Templates);
-        }
-        return null;
+        boolean sourceEnabled = (root.get("_source") instanceof Map<?, ?> source && isFalse(source.get("enabled"))) == false;
+        return new IntoDestinationMapping(walk.fields, walk.multiFields, walk.objects, walk.runtimeFields, sourceEnabled, dataStream);
     }
 
     /** The mapped leaf at {@code path}, or {@code null} when there is none. */
@@ -120,15 +155,47 @@ public record IntoDestinationMapping(
         return objects.containsKey(path);
     }
 
+    public boolean isRuntimeField(String path) {
+        return runtimeFields.contains(path);
+    }
+
+    /** Whether the destination is, or would be created as, a data stream. */
+    public boolean dataStream() {
+        return dataStream;
+    }
+
+    /** Whether the destination keeps {@code _source}, which is where a field the mapping does not index is stored. */
+    public boolean sourceEnabled() {
+        return sourceEnabled;
+    }
+
     /**
      * The {@code dynamic} that applies to an unmapped field at {@code path}: that of its nearest mapped parent object.
      * A missing intermediate object would itself be created dynamically under that same setting.
      */
     public Dynamic dynamicFor(String path) {
+        return enclosingObject(path).dynamic();
+    }
+
+    /** Whether {@code path} is a disabled object or lies below one, where the destination keeps values without parsing them. */
+    public boolean isInDisabledObject(String path) {
+        ObjectInfo self = objects.get(path);
+        return (self != null ? self : enclosingObject(path)).enabled() == false;
+    }
+
+    /**
+     * Whether the object that directly holds {@code path} has {@code subobjects}. When it does not, {@code path} may be a leaf
+     * next to another leaf that it is a dotted prefix of.
+     */
+    public boolean hasSubobjects(String path) {
+        return enclosingObject(path).subobjects();
+    }
+
+    private ObjectInfo enclosingObject(String path) {
         for (String parent = parentOf(path); parent != null; parent = parentOf(parent)) {
-            Dynamic dynamic = objects.get(parent);
-            if (dynamic != null) {
-                return dynamic;
+            ObjectInfo info = objects.get(parent);
+            if (info != null) {
+                return info;
             }
         }
         throw new IllegalStateException("the root object is always mapped");
@@ -145,7 +212,14 @@ public record IntoDestinationMapping(
     }
 
     @Nullable
-    private static IntoDestinationMapping fromExistingIndex(ProjectMetadata project, IndexAbstraction abstraction) {
+    private static IntoDestinationMapping fromExisting(ProjectMetadata project, IndexAbstraction abstraction) {
+        if (abstraction instanceof DataStream stream && stream.rolloverOnWrite()) {
+            // The first write rolls the stream over, to a new backing index created from the current template.
+            String template = MetadataIndexTemplateService.findV2Template(project, stream.getName(), false);
+            if (template != null) {
+                return fromComposableTemplate(project, template, stream.getName());
+            }
+        }
         Index writeIndex = abstraction.getWriteIndex();
         if (writeIndex == null) {
             return null;
@@ -154,7 +228,7 @@ public record IntoDestinationMapping(
         MappingMetadata mapping = index == null ? null : index.mapping();
         Map<String, Object> source = mapping == null ? Map.of() : mapping.sourceAsMap();
         boolean dataStream = abstraction.isDataStreamRelated() || abstraction.getParentDataStream() != null;
-        return flatten(source, dataStream);
+        return fromMapping(source, dataStream);
     }
 
     private static IntoDestinationMapping fromComposableTemplate(ProjectMetadata project, String templateName, String destination) {
@@ -168,7 +242,7 @@ public record IntoDestinationMapping(
             // collectMappings only adds the default @timestamp for a backing index name, which a missing destination is not.
             addDefaultTimestamp(merged);
         }
-        return flatten(merged, dataStream);
+        return fromMapping(merged, dataStream);
     }
 
     private static IntoDestinationMapping fromLegacyTemplates(List<IndexTemplateMetadata> templatesByDescendingOrder) {
@@ -179,7 +253,7 @@ public record IntoDestinationMapping(
                 deepMerge(merged, parse(template.mappings()));
             }
         }
-        return flatten(merged, false);
+        return fromMapping(merged, false);
     }
 
     @SuppressWarnings("unchecked")
@@ -188,14 +262,52 @@ public record IntoDestinationMapping(
         properties.putIfAbsent(DataStreamTimestampFieldMapper.DEFAULT_PATH, Map.of(TYPE, "date"));
     }
 
-    /** Parses a template mapping, which is wrapped in its {@code _doc} type. */
+    /**
+     * Parses a template mapping, which is wrapped in its {@code _doc} type. Its dotted field names are expanded into objects,
+     * as the mapper does, so that two templates naming the same field in different ways merge into one.
+     */
     @SuppressWarnings("unchecked")
     private static Map<String, Object> parse(CompressedXContent mapping) {
         Map<String, Object> parsed = XContentHelper.convertToMap(mapping.uncompressed(), true, XContentType.JSON).v2();
         if (parsed.size() == 1 && parsed.get(DOC_TYPE) instanceof Map<?, ?> unwrapped) {
-            return (Map<String, Object>) unwrapped;
+            parsed = (Map<String, Object>) unwrapped;
         }
-        return parsed;
+        return expandDottedNames(parsed, true);
+    }
+
+    /**
+     * Rewrites a {@code properties} entry {@code "a.b": def} of {@code object} into {@code "a": {"properties": {"b": def}}},
+     * recursively. Under {@code subobjects: false} or a passthrough object a dotted name is a plain field name, so it stays.
+     */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> expandDottedNames(Map<String, Object> object, boolean parentSubobjects) {
+        boolean subobjects = parentSubobjects
+            && isFalse(object.get("subobjects")) == false
+            && PASSTHROUGH.equals(object.get(TYPE)) == false;
+        Map<String, Object> result = new HashMap<>(object);
+        if (object.get(PROPERTIES) instanceof Map<?, ?> properties) {
+            Map<String, Object> expanded = new HashMap<>();
+            for (Map.Entry<String, Object> entry : ((Map<String, Object>) properties).entrySet()) {
+                Object definition = entry.getValue();
+                if (definition instanceof Map<?, ?> map && isObjectDefinition(map)) {
+                    definition = expandDottedNames((Map<String, Object>) map, subobjects);
+                }
+                putExpanded(expanded, entry.getKey(), definition, subobjects);
+            }
+            result.put(PROPERTIES, expanded);
+        }
+        return result;
+    }
+
+    private static void putExpanded(Map<String, Object> properties, String name, Object definition, boolean subobjects) {
+        int dot = name.indexOf('.');
+        if (subobjects == false || dot < 0) {
+            properties.merge(name, definition, IntoDestinationMapping::mergeField);
+            return;
+        }
+        Map<String, Object> inner = new HashMap<>();
+        putExpanded(inner, name.substring(dot + 1), definition, true);
+        properties.merge(name.substring(0, dot), Map.of(PROPERTIES, inner), IntoDestinationMapping::mergeField);
     }
 
     /**
@@ -213,9 +325,15 @@ public record IntoDestinationMapping(
                     (name, definition) -> properties.merge(name, definition, IntoDestinationMapping::mergeField)
                 );
                 target.put(PROPERTIES, properties);
-            } else {
-                target.put(entry.getKey(), entry.getValue());
-            }
+            } else if (RUNTIME.equals(entry.getKey())
+                && target.get(RUNTIME) instanceof Map<?, ?> existing
+                && entry.getValue() instanceof Map<?, ?> added) {
+                    Map<String, Object> runtime = new HashMap<>((Map<String, Object>) existing);
+                    runtime.putAll((Map<String, Object>) added);
+                    target.put(RUNTIME, runtime);
+                } else {
+                    target.put(entry.getKey(), entry.getValue());
+                }
         }
     }
 
@@ -233,57 +351,46 @@ public record IntoDestinationMapping(
         return definition instanceof Map<?, ?> map && (map.get(TYPE) == null || OBJECT_TYPES.contains(map.get(TYPE).toString()));
     }
 
-    private static IntoDestinationMapping flatten(Map<String, Object> root, boolean dataStream) {
-        Map<String, MappedField> fields = new LinkedHashMap<>();
-        Set<String> multiFields = new HashSet<>();
-        Map<String, Dynamic> objects = new HashMap<>();
-        walkObject(ROOT, root, Dynamic.TRUE, fields, multiFields, objects);
-        return new IntoDestinationMapping(fields, multiFields, objects, dataStream);
+    private static boolean isFalse(Object setting) {
+        return Boolean.FALSE.equals(setting) || "false".equals(setting);
     }
 
-    @SuppressWarnings("unchecked")
-    private static void walkObject(
-        String path,
-        Map<String, Object> object,
-        Dynamic inherited,
-        Map<String, MappedField> fields,
-        Set<String> multiFields,
-        Map<String, Dynamic> objects
-    ) {
-        Object dynamicSetting = object.get("dynamic");
-        Dynamic dynamic = dynamicSetting == null ? inherited : Dynamic.parse(dynamicSetting);
-        if (Boolean.FALSE.equals(object.get("enabled")) || "false".equals(object.get("enabled"))) {
-            // A disabled object keeps whatever it is given in _source without parsing it, so it accepts any field.
-            dynamic = Dynamic.TRUE;
-        }
-        objects.put(path, dynamic);
-        if (object.get(PROPERTIES) instanceof Map<?, ?> properties) {
-            for (Map.Entry<String, Object> entry : ((Map<String, Object>) properties).entrySet()) {
-                String childPath = path.isEmpty() ? entry.getKey() : path + "." + entry.getKey();
-                Map<String, Object> child = (Map<String, Object>) entry.getValue();
-                walkField(childPath, child, dynamic, fields, multiFields, objects);
+    /** Flattens a mapping into the collections of an {@link IntoDestinationMapping}. */
+    private static final class Walk {
+        final Map<String, MappedField> fields = new LinkedHashMap<>();
+        final Set<String> multiFields = new HashSet<>();
+        final Map<String, ObjectInfo> objects = new HashMap<>();
+        final Set<String> runtimeFields = new HashSet<>();
+
+        @SuppressWarnings("unchecked")
+        void object(String path, Map<String, Object> object, ObjectInfo enclosing, boolean passthrough) {
+            Object dynamicSetting = object.get("dynamic");
+            ObjectInfo info = new ObjectInfo(
+                dynamicSetting == null ? enclosing.dynamic() : Dynamic.parse(dynamicSetting),
+                enclosing.enabled() && isFalse(object.get("enabled")) == false,
+                enclosing.subobjects() && isFalse(object.get("subobjects")) == false && passthrough == false
+            );
+            objects.put(path, info);
+            if (object.get(PROPERTIES) instanceof Map<?, ?> properties) {
+                for (Map.Entry<String, Object> entry : ((Map<String, Object>) properties).entrySet()) {
+                    String childPath = path.isEmpty() ? entry.getKey() : path + "." + entry.getKey();
+                    field(childPath, (Map<String, Object>) entry.getValue(), info);
+                }
             }
         }
-    }
 
-    @SuppressWarnings("unchecked")
-    private static void walkField(
-        String path,
-        Map<String, Object> field,
-        Dynamic inherited,
-        Map<String, MappedField> fields,
-        Set<String> multiFields,
-        Map<String, Dynamic> objects
-    ) {
-        Object type = field.get(TYPE);
-        if (type == null || OBJECT_TYPES.contains(type.toString())) {
-            walkObject(path, field, inherited, fields, multiFields, objects);
-            return;
-        }
-        fields.put(path, new MappedField(type.toString(), field));
-        if (field.get("fields") instanceof Map<?, ?> subFields) {
-            for (String subField : ((Map<String, Object>) subFields).keySet()) {
-                multiFields.add(path + "." + subField);
+        @SuppressWarnings("unchecked")
+        void field(String path, Map<String, Object> field, ObjectInfo enclosing) {
+            Object type = field.get(TYPE);
+            if (type == null || OBJECT_TYPES.contains(type.toString())) {
+                object(path, field, enclosing, PASSTHROUGH.equals(type));
+                return;
+            }
+            fields.put(path, new MappedField(type.toString(), field));
+            if (field.get("fields") instanceof Map<?, ?> subFields) {
+                for (String subField : ((Map<String, Object>) subFields).keySet()) {
+                    multiFields.add(path + "." + subField);
+                }
             }
         }
     }

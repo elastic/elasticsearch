@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.into;
 import org.elasticsearch.cluster.metadata.AliasMetadata;
 import org.elasticsearch.cluster.metadata.ComponentTemplate;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.DataStreamTestHelper;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
@@ -245,6 +246,129 @@ public class IntoDestinationMappingTests extends ESTestCase {
         IntoDestinationMapping mapping = IntoDestinationMapping.resolve(project, "<dated-{now/d}>");
 
         assertThat(mapping.field("k").type(), equalTo("ip"));
+    }
+
+    public void testDottedNamesAcrossComponentTemplatesMergeIntoOneField() {
+        ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
+        builder.put("first", component("{\"properties\": {\"a.b\": {\"type\": \"keyword\"}, \"a.c\": {\"type\": \"keyword\"}}}"));
+        builder.put("second", component("{\"properties\": {\"a\": {\"properties\": {\"b\": {\"type\": \"long\"}}}}}"));
+        builder.put(
+            "tmpl",
+            ComposableIndexTemplate.builder().indexPatterns(List.of("logs-*")).componentTemplates(List.of("first", "second")).build()
+        );
+
+        IntoDestinationMapping mapping = IntoDestinationMapping.resolve(builder.build(), "logs-new");
+
+        assertThat(mapping.field("a.b").type(), equalTo("long"));
+        assertThat(mapping.field("a.c").type(), equalTo("keyword"));
+        assertThat(mapping.isObject("a"), equalTo(true));
+    }
+
+    public void testDottedNamesStayWhenSubobjectsAreDisabled() {
+        ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
+        builder.put("only", component("{\"subobjects\": false, \"properties\": {\"a.b\": {\"type\": \"keyword\"}}}"));
+        builder.put("tmpl", ComposableIndexTemplate.builder().indexPatterns(List.of("logs-*")).componentTemplates(List.of("only")).build());
+
+        IntoDestinationMapping mapping = IntoDestinationMapping.resolve(builder.build(), "logs-new");
+
+        assertThat(mapping.field("a.b").type(), equalTo("keyword"));
+        assertThat(mapping.isObject("a"), equalTo(false));
+    }
+
+    public void testRuntimeSectionNamesAreKnownAndMergedAcrossTemplates() {
+        ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
+        builder.put("first", component("{\"runtime\": {\"r1\": {\"type\": \"keyword\"}}}"));
+        builder.put("second", component("{\"runtime\": {\"r2\": {\"type\": \"long\"}}}"));
+        builder.put(
+            "tmpl",
+            ComposableIndexTemplate.builder().indexPatterns(List.of("logs-*")).componentTemplates(List.of("first", "second")).build()
+        );
+
+        IntoDestinationMapping mapping = IntoDestinationMapping.resolve(builder.build(), "logs-new");
+
+        assertThat(mapping.isRuntimeField("r1"), equalTo(true));
+        assertThat(mapping.isRuntimeField("r2"), equalTo(true));
+        assertThat(mapping.isRuntimeField("other"), equalTo(false));
+        assertThat(mapping.field("r1"), nullValue());
+    }
+
+    public void testRuntimeSectionOfAnExistingIndex() {
+        ProjectMetadata project = project(index("plain", "{\"runtime\": {\"r\": {\"type\": \"keyword\"}}, \"properties\": {}}"));
+
+        assertThat(IntoDestinationMapping.resolve(project, "plain").isRuntimeField("r"), equalTo(true));
+    }
+
+    public void testSubobjectsAreInheritedAndPassthroughHasNone() {
+        ProjectMetadata project = project(index("plain", """
+            {"properties": {
+              "plain_obj": {"properties": {"x": {"type": "keyword"}}},
+              "flat": {"subobjects": false, "properties": {"x": {"type": "keyword"}, "deeper": {"properties": {"y": {"type": "keyword"}}}}},
+              "pt": {"type": "passthrough", "properties": {"x": {"type": "keyword"}}}
+            }}"""));
+
+        IntoDestinationMapping mapping = IntoDestinationMapping.resolve(project, "plain");
+
+        assertThat(mapping.hasSubobjects("plain_obj.x"), equalTo(true));
+        assertThat(mapping.hasSubobjects("flat.x"), equalTo(false));
+        assertThat(mapping.hasSubobjects("flat.deeper.y"), equalTo(false));
+        assertThat(mapping.hasSubobjects("pt.x"), equalTo(false));
+        assertThat(mapping.hasSubobjects("top"), equalTo(true));
+    }
+
+    public void testDisabledObjectsAndTheirDescendants() {
+        ProjectMetadata project = project(index("plain", """
+            {"properties": {
+              "off": {"type": "object", "enabled": false},
+              "on": {"properties": {"x": {"type": "keyword"}}}
+            }}"""));
+
+        IntoDestinationMapping mapping = IntoDestinationMapping.resolve(project, "plain");
+
+        assertThat(mapping.isInDisabledObject("off"), equalTo(true));
+        assertThat(mapping.isInDisabledObject("off.child.deeper"), equalTo(true));
+        assertThat(mapping.isInDisabledObject("on"), equalTo(false));
+        assertThat(mapping.isInDisabledObject("on.x"), equalTo(false));
+        assertThat(mapping.isInDisabledObject("top"), equalTo(false));
+    }
+
+    public void testSourceEnabled() {
+        assertThat(IntoDestinationMapping.resolve(project(index("on", "{\"properties\": {}}")), "on").sourceEnabled(), equalTo(true));
+        assertThat(
+            IntoDestinationMapping.resolve(project(index("off", "{\"_source\": {\"enabled\": false}, \"properties\": {}}")), "off")
+                .sourceEnabled(),
+            equalTo(false)
+        );
+    }
+
+    public void testDataStreamDueToRollOverResolvesThroughItsTemplate() {
+        ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
+        IndexMetadata backing = IndexMetadata.builder(BACKING_INDEX)
+            .settings(settings(IndexVersion.current()).put(IndexMetadata.SETTING_INDEX_HIDDEN, true))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .putMapping("{\"properties\": {\"@timestamp\": {\"type\": \"date\"}, \"old\": {\"type\": \"keyword\"}}}")
+            .build();
+        builder.put(backing, false);
+        builder.put(
+            DataStream.builder(
+                "logs-ds",
+                DataStream.DataStreamIndices.backingIndicesBuilder(List.of(backing.getIndex())).setRolloverOnWrite(true).build()
+            ).build()
+        );
+        builder.put(
+            "ds-tmpl",
+            ComposableIndexTemplate.builder()
+                .indexPatterns(List.of("logs-*"))
+                .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+                .template(Template.builder().mappings(compressed("{\"properties\": {\"fresh\": {\"type\": \"long\"}}}")))
+                .build()
+        );
+
+        IntoDestinationMapping mapping = IntoDestinationMapping.resolve(builder.build(), "logs-ds");
+
+        assertThat(mapping.dataStream(), equalTo(true));
+        assertThat(mapping.field("fresh").type(), equalTo("long"));
+        assertThat(mapping.field("old"), nullValue());
     }
 
     private static ProjectMetadata project(IndexMetadata.Builder index) {

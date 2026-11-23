@@ -10,18 +10,25 @@ package org.elasticsearch.xpack.esql.into;
 import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.DataStreamTimestampFieldMapper;
+import org.elasticsearch.index.mapper.DocCountFieldMapper;
 import org.elasticsearch.index.mapper.IdFieldMapper;
+import org.elasticsearch.indices.IndicesModule;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.into.IntoDestinationMapping.Dynamic;
 import org.elasticsearch.xpack.esql.into.IntoDestinationMapping.MappedField;
+import org.elasticsearch.xpack.esql.parser.ParserUtils;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import static java.util.Map.entry;
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
@@ -36,6 +43,18 @@ import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.nanoTimeTo
  * Pairs whose outcome depends on the value, such as a {@code long} column into an {@code integer} field, are left to the
  * destination at runtime. The outcome of a pair is keyed on the {@link IntoValueKind} the writer sends, since that wire
  * value is all the mapper ever sees, and refined by the column's {@link DataType} only where that changes the answer.
+ * <p>
+ * The compatibility table is a policy more than a transcript of the mapper. A pair is {@link Outcome#INCOMPATIBLE} only when
+ * the mapper refuses every value, and {@link Outcome#LOSSY} only when the mapper accepts the values but loses data that an
+ * explicit cast keeps; the lossy pairs are decided by reasoning about ES|QL's types rather than read off the mapper. Notably a
+ * {@code long} into a {@code double} field is lossy, since above 2^53 it loses its low bits and {@code TO_DOUBLE} makes that
+ * explicit, while a {@code long} into a {@code float} field is accepted, as ES|QL has no narrower floating point type to
+ * cast to. A mapping type the check does not know, such as one a plugin adds, is left to the mapper at runtime.
+ * <p>
+ * Information disclosure: the failures and warnings reveal whether the destination exists, whether it is a data stream, the
+ * names and types of its fields, its {@code dynamic} settings and the mapping of the template that would create it. This
+ * check must therefore run only after write access to the destination has been authorized, which
+ * {@code EsqlSession#authorizeIntoDestinations} does before the analyzer runs.
  */
 public final class IntoMappingCheck {
     private IntoMappingCheck() {}
@@ -95,7 +114,7 @@ public final class IntoMappingCheck {
         BINARY,
         COMPLETION,
         IP_RANGE,
-        /** Types that take only structured values, such as metrics, histograms and ranges, and types nothing can write. */
+        /** Types that take only structured values, such as metrics, histograms and ranges, which nothing {@code INTO} sends fits. */
         UNWRITABLE
     }
 
@@ -130,27 +149,59 @@ public final class IntoMappingCheck {
         entry("flattened", Family.FLATTENED),
         entry("binary", Family.BINARY),
         entry("completion", Family.COMPLETION),
-        entry("ip_range", Family.IP_RANGE)
+        entry("ip_range", Family.IP_RANGE),
+        entry("aggregate_metric_double", Family.UNWRITABLE),
+        entry("histogram", Family.UNWRITABLE),
+        entry("exponential_histogram", Family.UNWRITABLE),
+        entry("tdigest", Family.UNWRITABLE),
+        entry("date_range", Family.UNWRITABLE),
+        entry("long_range", Family.UNWRITABLE),
+        entry("integer_range", Family.UNWRITABLE),
+        entry("float_range", Family.UNWRITABLE),
+        entry("double_range", Family.UNWRITABLE),
+        entry("alias", Family.UNWRITABLE),
+        entry("sparse_vector", Family.UNWRITABLE),
+        entry("rank_features", Family.UNWRITABLE),
+        entry("percolator", Family.UNWRITABLE)
     );
+
+    /**
+     * The names the mapper reserves for its metadata fields, which a document cannot set. The mapper's list is used rather than
+     * ES|QL's metadata attributes, which differ: {@code _score} and {@code _size} are ordinary document fields to the mapper.
+     * {@code _doc_count} is excluded because a document does set it.
+     */
+    private static final Set<String> MAPPER_METADATA_FIELDS = IndicesModule.getBuiltInMetadataFields()
+        .stream()
+        .filter(name -> name.equals(DocCountFieldMapper.NAME) == false)
+        .collect(Collectors.toUnmodifiableSet());
+
+    /** A field name that ES|QL parses without quoting. */
+    private static final Pattern PLAIN_IDENTIFIER = Pattern.compile("[A-Za-z_@][A-Za-z0-9_]*(\\.[A-Za-z_@][A-Za-z0-9_]*)*");
 
     /** A fixed instant to render the way the writer renders dates, to try against a custom {@code format}. */
     private static final long SAMPLE_EPOCH_MILLIS = 1768480496789L;
     private static final long SAMPLE_EPOCH_NANOS = SAMPLE_EPOCH_MILLIS * 1_000_000L + 123_456L;
 
     /**
-     * Adds a failure to {@code failures} for each column of {@code into} that {@code mapping} rejects, and a warning for each
-     * column that {@code mapping} will keep only in {@code _source}.
+     * Adds a failure to {@code failures} for each column of {@code into} that {@code mapping} rejects, and one warning for the
+     * columns that {@code mapping} does not map and leaves out of the fields it indexes.
      */
     public static void check(Into into, IntoDestinationMapping mapping, Failures failures, Consumer<String> warnings) {
         boolean hasTimestamp = false;
+        List<String> unindexed = new ArrayList<>();
         for (Attribute column : into.child().output()) {
             hasTimestamp |= column.name().equals(DataStreamTimestampFieldMapper.DEFAULT_PATH);
-            checkColumn(into, column, mapping, failures, warnings);
+            checkColumn(into, column, mapping, failures, unindexed);
+        }
+        if (unindexed.isEmpty() == false) {
+            warnings.accept(unindexedWarning(into, mapping, unindexed));
         }
         if (mapping.dataStream() && hasTimestamp == false) {
+            // Failures are deduplicated by node, so this one is attached to a node of its own rather than to the command.
+            Attribute timestamp = new ReferenceAttribute(into.source(), DataStreamTimestampFieldMapper.DEFAULT_PATH, DataType.DATETIME);
             failures.add(
                 fail(
-                    into,
+                    timestamp,
                     "INTO destination [{}] is a data stream and needs a [{}] column",
                     into.destination(),
                     DataStreamTimestampFieldMapper.DEFAULT_PATH
@@ -159,14 +210,21 @@ public final class IntoMappingCheck {
         }
     }
 
+    private static String unindexedWarning(Into into, IntoDestinationMapping mapping, List<String> columns) {
+        String subject = columns.size() == 1 ? "column [" + columns.getFirst() + "] is" : "columns " + columns + " are";
+        String fate = mapping.sourceEnabled() ? "will be stored in _source only" : "will be dropped, as _source is disabled";
+        return "INTO " + subject + " not mapped in [" + into.destination() + "] and " + fate;
+    }
+
     private static void checkColumn(
         Into into,
         Attribute column,
         IntoDestinationMapping mapping,
         Failures failures,
-        Consumer<String> warnings
+        List<String> unindexed
     ) {
-        // Failures are deduplicated per node, so each column's failure is attached to the column, located at the INTO command.
+        // Failures are deduplicated by node, so each column's failure is attached to a copy of the column located at the INTO
+        // command: columns have distinct names, so their failures never collapse into one another.
         Attribute at = column.withLocation(into.source());
         String name = column.name();
         DataType type = column.dataType();
@@ -174,7 +232,7 @@ public final class IntoMappingCheck {
             // It names the document and is not a field of it. Into checks its type.
             return;
         }
-        if (MetadataAttribute.isSupported(name)) {
+        if (MAPPER_METADATA_FIELDS.contains(name)) {
             failures.add(fail(at, "INTO cannot write metadata column [{}]; DROP or RENAME it", name));
             return;
         }
@@ -184,6 +242,10 @@ public final class IntoMappingCheck {
         }
         if (IntoValueKind.forType(type) == null) {
             failures.add(fail(at, "INTO cannot write column [{}] of type [{}]", name, type.typeName()));
+            return;
+        }
+        if (mapping.isInDisabledObject(name)) {
+            // A disabled object keeps what it is given in _source without parsing it, so it takes any value.
             return;
         }
         MappedField field = mapping.field(name);
@@ -220,10 +282,15 @@ public final class IntoMappingCheck {
             }
             return;
         }
+        if (mapping.isRuntimeField(name)) {
+            // A runtime field is computed at search time, and a document may carry a value for it whatever the dynamic setting.
+            return;
+        }
         for (String parent = IntoDestinationMapping.parentOf(name); parent != null && parent.isEmpty() == false; parent =
             IntoDestinationMapping.parentOf(parent)) {
             MappedField leaf = mapping.field(parent);
-            if (leaf == null) {
+            if (leaf == null || mapping.hasSubobjects(parent) == false) {
+                // Without subobjects a leaf and a leaf below its dotted name can coexist.
                 continue;
             }
             if (Family.FLATTENED != FAMILIES.get(leaf.type())) {
@@ -241,7 +308,7 @@ public final class IntoMappingCheck {
             // A flattened field takes any key below it.
             return;
         }
-        checkUnmapped(into, at, name, mapping.dynamicFor(name), failures, warnings);
+        checkUnmapped(into, at, name, mapping.dynamicFor(name), failures, unindexed);
     }
 
     private static void checkMappedField(Into into, Attribute at, Attribute column, MappedField field, Failures failures) {
@@ -261,7 +328,7 @@ public final class IntoMappingCheck {
                     field.type(),
                     into.destination(),
                     compatibility.cast(),
-                    name
+                    identifier(name)
                 )
             );
             case INCOMPATIBLE -> failures.add(
@@ -276,6 +343,11 @@ public final class IntoMappingCheck {
                 )
             );
         }
+    }
+
+    /** {@code name} as ES|QL needs it written to refer to the column. */
+    private static String identifier(String name) {
+        return PLAIN_IDENTIFIER.matcher(name).matches() ? name : ParserUtils.quoteIdString(name);
     }
 
     /**
@@ -302,20 +374,35 @@ public final class IntoMappingCheck {
                 fail(
                     at,
                     "INTO cannot write column [{}] of type [{}] to field [{}] of type [{}] in [{}]: its format [{}] cannot parse"
-                        + " dates written as [{}]",
+                        + " dates written as [{}]{}",
                     column.name(),
                     column.dataType().typeName(),
                     column.name(),
                     field.type(),
                     into.destination(),
                     format,
-                    sample
+                    sample,
+                    epochHint(column, format.toString())
                 )
             );
         }
     }
 
-    private static void checkUnmapped(Into into, Attribute at, String name, Dynamic dynamic, Failures failures, Consumer<String> warnings) {
+    /** For a field whose format reads numbers, how to write the column as one: the destination takes a number there. */
+    private static String epochHint(Attribute column, String format) {
+        String name = identifier(column.name());
+        boolean millis = format.contains("epoch_millis");
+        boolean seconds = format.contains("epoch_second");
+        if (millis == false && seconds == false) {
+            return "";
+        }
+        String asMillis = column.dataType() == DataType.DATE_NANOS ? "TO_LONG(TO_DATETIME(" + name + "))" : "TO_LONG(" + name + ")";
+        return millis
+            ? "; use " + asMillis + " to write it as epoch milliseconds"
+            : "; use " + asMillis + " / 1000 to write it as epoch seconds";
+    }
+
+    private static void checkUnmapped(Into into, Attribute at, String name, Dynamic dynamic, Failures failures, List<String> unindexed) {
         switch (dynamic) {
             case STRICT -> failures.add(
                 fail(
@@ -325,9 +412,7 @@ public final class IntoMappingCheck {
                     into.destination()
                 )
             );
-            case FALSE -> warnings.accept(
-                "INTO column [" + name + "] is not mapped in [" + into.destination() + "] and will be stored in _source only"
-            );
+            case FALSE -> unindexed.add(name);
             case TRUE, RUNTIME -> {
                 // The destination adds a mapping for the column on its first write.
             }
@@ -337,7 +422,11 @@ public final class IntoMappingCheck {
     /** The outcome of writing a column of {@code type} into {@code field}. {@code type} must be writable. */
     static Compatibility compatibility(DataType type, MappedField field) {
         IntoValueKind kind = IntoValueKind.of(type);
-        Family family = FAMILIES.getOrDefault(field.type(), Family.UNWRITABLE);
+        Family family = FAMILIES.get(field.type());
+        if (family == null) {
+            // A type this check does not know, such as a plugin's, may take any of the values, so the mapper decides.
+            return Compatibility.RUNTIME;
+        }
         return switch (family) {
             case KEYWORD, TEXT -> kind == IntoValueKind.SOURCE ? Compatibility.INCOMPATIBLE : Compatibility.OK;
             // The field takes only its constant, which any scalar might render to.
@@ -361,8 +450,8 @@ public final class IntoMappingCheck {
             };
             case UNSIGNED_LONG -> switch (kind) {
                 case UNSIGNED_LONG -> Compatibility.OK;
-                case INT, LONG, KEYWORD -> Compatibility.RUNTIME;
-                case DOUBLE -> Compatibility.lossy("TO_UNSIGNED_LONG");
+                // The mapper refuses a fractional double rather than truncating it.
+                case INT, LONG, DOUBLE, KEYWORD -> Compatibility.RUNTIME;
                 case DENSE_VECTOR, BOOLEAN, SOURCE, STRINGIFIED -> Compatibility.INCOMPATIBLE;
             };
             case DOUBLE -> switch (kind) {
@@ -388,19 +477,19 @@ public final class IntoMappingCheck {
                 case KEYWORD -> Compatibility.RUNTIME;
                 case INT, LONG, UNSIGNED_LONG, DOUBLE, DENSE_VECTOR, SOURCE, STRINGIFIED -> Compatibility.INCOMPATIBLE;
             };
-            // A number is read as epoch milliseconds, which is ambiguous for a column that holds something else.
+            // A number is read as epoch milliseconds, or as the field's numeric format, and which numbers are valid is up to it.
             case DATE -> switch (kind) {
-                case KEYWORD -> Compatibility.RUNTIME;
+                case KEYWORD, INT, LONG, UNSIGNED_LONG, DOUBLE, DENSE_VECTOR -> Compatibility.RUNTIME;
                 case STRINGIFIED -> type == DataType.DATE_NANOS
                     ? Compatibility.lossy("TO_DATETIME")
                     : parsedFrom(type, Set.of(DataType.DATETIME), Set.of());
-                case INT, LONG, UNSIGNED_LONG, DOUBLE, DENSE_VECTOR, BOOLEAN, SOURCE -> Compatibility.INCOMPATIBLE;
+                case BOOLEAN, SOURCE -> Compatibility.INCOMPATIBLE;
             };
             case DATE_NANOS -> switch (kind) {
-                case KEYWORD -> Compatibility.RUNTIME;
+                case KEYWORD, INT, LONG, UNSIGNED_LONG, DOUBLE, DENSE_VECTOR -> Compatibility.RUNTIME;
                 // date_nanos covers only 1970 to 2262.
                 case STRINGIFIED -> parsedFrom(type, Set.of(DataType.DATE_NANOS), Set.of(DataType.DATETIME));
-                case INT, LONG, UNSIGNED_LONG, DOUBLE, DENSE_VECTOR, BOOLEAN, SOURCE -> Compatibility.INCOMPATIBLE;
+                case BOOLEAN, SOURCE -> Compatibility.INCOMPATIBLE;
             };
             case IP -> stringTarget(kind, parsedFrom(type, Set.of(DataType.IP), Set.of()));
             // A version field keeps a string that is not a valid version as is, so only very large numbers are refused.

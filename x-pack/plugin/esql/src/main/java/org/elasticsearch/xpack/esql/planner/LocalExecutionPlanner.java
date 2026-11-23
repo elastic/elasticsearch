@@ -17,7 +17,6 @@ import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
-import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.project.ProjectResolver;
@@ -204,6 +203,7 @@ import org.elasticsearch.xpack.esql.inference.completion.CompletionOperator;
 import org.elasticsearch.xpack.esql.inference.embedding.EmbeddingOperator;
 import org.elasticsearch.xpack.esql.inference.rerank.RerankOperator;
 import org.elasticsearch.xpack.esql.inference.textembedding.TextEmbeddingOperator;
+import org.elasticsearch.xpack.esql.into.IntoDestination;
 import org.elasticsearch.xpack.esql.into.IntoDestinations;
 import org.elasticsearch.xpack.esql.into.IntoMergeStatsOperator;
 import org.elasticsearch.xpack.esql.into.IntoOperator;
@@ -1116,7 +1116,7 @@ public class LocalExecutionPlanner {
             ? IntoPageWriter.Factory.Indexing.DISCARD
             : IntoPageWriter.Factory.Indexing.INDEX;
         // Resolved once, so the refresh targets the index that was written to, not one that date math resolves to a moment later
-        String target = IndexNameExpressionResolver.resolveDateMathExpression(into.destination());
+        String target = IntoDestination.resolveName(into.destination());
         return switch (into.mode()) {
             case WRITE -> {
                 boolean discard = configuration.explainOnly();

@@ -1353,7 +1353,9 @@ public class ExternalSourceResolver {
     @Nullable
     private FormatReader declaredFileReader(@Nullable Map<String, Object> config) {
         String format = config == null ? null : FormatNameResolver.explicitFormatName(config);
-        return format == null ? null : dataSourceModule.formatReaderRegistry().findByName(format);
+        FormatReader reader = format == null ? null : dataSourceModule.formatReaderRegistry().findByName(format);
+        // A reader that lists no extensions gives the folder filter nothing to keep, so it cannot read a folder.
+        return reader == null || reader.fileExtensions().isEmpty() ? null : reader;
     }
 
     /**

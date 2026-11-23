@@ -351,7 +351,7 @@ public final class GlobExpander {
         @Nullable FolderRangePredicate folderRange,
         int maxDirectoryListings
     ) throws IOException {
-        String normalizedPath = normalizeFolderResources(path);
+        String normalizedPath = normalizeFolders(path, config);
         FileList expanded = expand(
             normalizedPath,
             provider,
@@ -437,7 +437,7 @@ public final class GlobExpander {
         ActionListener<FileList> listener,
         @Nullable FolderRangePredicate folderRange
     ) {
-        final String normalizedPath = normalizeFolderResources(path);
+        final String normalizedPath = normalizeFolders(path, config);
         final String basePath = patternPrefixOf(normalizedPath, path, storagePath);
         expandAsync(
             normalizedPath,
@@ -678,7 +678,7 @@ public final class GlobExpander {
         @Nullable FolderRangePredicate folderRange,
         int maxDirectoryListings
     ) throws IOException {
-        path = normalizeFolderResources(path);
+        path = normalizeFolders(path, config);
         PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
         ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
         FileOrderConfig fileOrder = FileOrderConfig.forListing(config);
@@ -809,7 +809,7 @@ public final class GlobExpander {
         @Nullable FolderRangePredicate folderRange,
         int maxDirectoryListings
     ) {
-        path = normalizeFolderResources(path);
+        path = normalizeFolders(path, config);
         PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
         ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
         FileOrderConfig fileOrder = FileOrderConfig.forListing(config);
@@ -1346,6 +1346,19 @@ public final class GlobExpander {
      * same pattern. Idempotent: the result ends in {@code **}, not {@code /}.
      */
     public static String normalizeFolderResources(String resource) {
+        return rewriteFolders(resource);
+    }
+
+    /**
+     * {@link #normalizeFolderResources} for a caller that holds the dataset config: a trailing slash is a folder only
+     * once the resolver has stamped the format filter into it, which it does only under a declared file format. Any
+     * other config leaves the resource as written, so a listing never reads a folder unfiltered.
+     */
+    public static String normalizeFolders(String resource, @Nullable Map<String, Object> config) {
+        return config != null && config.containsKey(ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY) ? rewriteFolders(resource) : resource;
+    }
+
+    private static String rewriteFolders(String resource) {
         if (resource == null) {
             return null;
         }
@@ -1720,7 +1733,7 @@ public final class GlobExpander {
         Check.notNull(requestedPattern, "pattern cannot be null");
         Check.notNull(provider, "provider cannot be null");
         // A new local, not a reassignment: the walk diagnostics below capture it in a lambda.
-        final String pattern = normalizeFolderResources(requestedPattern);
+        final String pattern = nameFilter.hasFormatFilter() ? normalizeFolderResources(requestedPattern) : requestedPattern;
 
         String effectivePattern = allowRewrite ? effectivePattern(pattern, hints, partitionConfig) : pattern;
 
@@ -4033,7 +4046,7 @@ public final class GlobExpander {
     ) throws IOException {
         Check.notNull(pathList, "pathList cannot be null");
         Check.notNull(provider, "provider cannot be null");
-        pathList = normalizeFolderResources(pathList);
+        pathList = nameFilter.hasFormatFilter() ? normalizeFolderResources(pathList) : pathList;
 
         DirectoryListingCounter counted = new DirectoryListingCounter(provider, maxDirectoryListings);
         CommaUnion union = new CommaUnion();
@@ -4566,7 +4579,7 @@ public final class GlobExpander {
         @Nullable FolderRangePredicate folderRange
     ) {
         return ListingIdentity.of(
-            normalizeFolderResources(path),
+            normalizeFolders(path, config),
             hints,
             PartitionConfig.fromConfig(config),
             ExclusionConfig.fromConfig(config),

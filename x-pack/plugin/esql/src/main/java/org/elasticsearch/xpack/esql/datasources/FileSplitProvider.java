@@ -825,7 +825,7 @@ public class FileSplitProvider implements SplitProvider {
             );
         }
         // The resolver listed and keyed the normalized pattern; the scan must address the same cache entries.
-        StoragePath storagePath = StoragePath.of(GlobExpander.normalizeFolderResources(pattern));
+        StoragePath storagePath = StoragePath.of(GlobExpander.normalizeFolders(pattern, context.config()));
         try {
             PartitionMetadata partitionInfo = context.partitionInfo();
             Set<String> partitionKeys = partitionInfo == null ? Set.of() : partitionInfo.partitionColumns().keySet();
@@ -1250,7 +1250,7 @@ public class FileSplitProvider implements SplitProvider {
         if (pattern == null || pattern.isEmpty()) {
             return;
         }
-        StoragePath location = StoragePath.of(GlobExpander.normalizeFolderResources(pattern));
+        StoragePath location = StoragePath.of(GlobExpander.normalizeFolders(pattern, context.config()));
         String storageIdentity = "";
         if (storageRegistry != null) {
             Configured<StorageProvider> resolved = storageRegistry.createProviderTrackingConsumedKeys(

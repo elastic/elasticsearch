@@ -104,6 +104,24 @@ public class DatasetFolderResourceIT extends AbstractExternalDataSourceIT {
         assertThat(ExceptionsHelper.unwrapCause(e).getMessage(), containsString("cannot mix a folder"));
     }
 
+    /**
+     * With no declared {@code format} a trailing slash is not a folder: the segment stays an object reference, and the
+     * local store says a directory is not a regular file. The folder is never listed, so its checksum is never read.
+     */
+    public void testTrailingSlashWithoutFormatIsNotAFolder() throws Exception {
+        Path dir = createTempDir();
+        Files.writeString(dir.resolve("a.ndjson"), "{\"n\":1}\n", StandardCharsets.UTF_8);
+        Files.writeString(dir.resolve("a.ndjson.sha256"), "checksum\n", StandardCharsets.UTF_8);
+        Path other = createTempDir();
+        Files.writeString(other.resolve("b.ndjson"), "{\"n\":2}\n", StandardCharsets.UTF_8);
+
+        registerDataSource("plain_ds", Map.of());
+        registerDataset("plain_rows", "plain_ds", dir.toUri() + "," + other.resolve("b.ndjson").toUri(), Map.of());
+
+        Exception e = expectThrows(Exception.class, () -> run(syncEsqlQueryRequest("FROM plain_rows | LIMIT 1"), TIMEOUT).close());
+        assertThat(ExceptionsHelper.unwrapCause(e).getMessage(), containsString("not a regular file"));
+    }
+
     /** Type {@code local} registers through {@code FileDataSourceValidator}, which names {@code format} for a folder. */
     public void testFolderWithoutFormatIsRejectedAtRegistration() throws Exception {
         Path dir = createTempDir();

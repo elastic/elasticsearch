@@ -5155,6 +5155,29 @@ public class GlobExpanderTests extends ESTestCase {
         assertFalse(GlobExpander.isMixedFolderList("s3://bucket/a.csv,s3://bucket/b.csv"));
     }
 
+    /**
+     * A trailing slash is a folder only once the resolver stamped the format filter. Without it, nothing is rewritten and a
+     * list segment ending in a slash is probed as the object it names, so no folder is ever listed unfiltered.
+     */
+    public void testFolderIsNotRewrittenWithoutTheFormatFilter() throws IOException {
+        String folder = "s3://bucket/data/";
+        assertSame(folder, GlobExpander.normalizeFolders(folder, HIVE_OFF));
+        assertSame(folder, GlobExpander.normalizeFolders(folder, null));
+        assertEquals("s3://bucket/data/**", GlobExpander.normalizeFolders(folder, NDJSON_FOLDER));
+
+        StubProvider provider = new StubProvider(List.of(entry("s3://bucket/data/a.ndjson", 1), entry("s3://bucket/data/index.sha256", 1)));
+        provider.existingPaths.add("s3://bucket/one.ndjson");
+
+        FileList result = GlobExpander.expandCommaSeparated("s3://bucket/one.ndjson,s3://bucket/data/", provider, null, HIVE_OFF);
+
+        assertEquals(List.of("s3://bucket/one.ndjson"), paths(result));
+        assertNotEquals(
+            "the key follows the rewrite",
+            GlobExpander.listingCacheDiscriminator(folder, null, HIVE_OFF),
+            GlobExpander.listingCacheDiscriminator(folder, null, NDJSON_FOLDER)
+        );
+    }
+
     public void testNormalizeFolderResources() {
         assertEquals("s3://bucket/data/**", GlobExpander.normalizeFolderResources("s3://bucket/data/"));
         assertEquals(

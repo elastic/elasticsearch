@@ -220,7 +220,7 @@ public record ExclusionConfig(List<String> fileExclusions, List<String> formatSu
          * naming one cause for a count that covers two. A user entry is never returned in that mode, so it cannot be
          * confused with this value.
          */
-        public static final String FOLDER_SKIP = "folder skip";
+        public static final String FOLDER_SKIP = "\0folder skip";
 
         private final List<GlobMatcher> exclusions;
         private final List<String> formatSuffixes;

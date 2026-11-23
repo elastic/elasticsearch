@@ -5200,9 +5200,9 @@ public class EsqlCapabilities {
 
         /**
          * The ES|QL "Any" controls: the {@code param_any_value} query setting, and the query parameters holding its value, which stand
-         * for "no filter on this". Snapshot-only for now: remove the snapshot check when the feature is released.
+         * for "no filter on this".
          */
-        PARAM_ANY_VALUE(Build.current().isSnapshot()),
+        PARAM_ANY_VALUE,
 
         /**
          * The type conflict error reports the right number of indices for each type when {@code unmapped_fields="load"} is set and the

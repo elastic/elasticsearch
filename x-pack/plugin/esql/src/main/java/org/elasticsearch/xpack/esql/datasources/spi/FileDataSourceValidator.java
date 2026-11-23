@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.datasources.PartitionConfig;
 import org.elasticsearch.xpack.esql.datasources.PartitionSpec;
 import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.FileOrderConfig;
+import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceSetting;
 
 import java.util.HashMap;
@@ -560,6 +561,12 @@ public class FileDataSourceValidator implements DataSourceValidator {
 
         boolean schemeCheckFailed = validateResource(resource, errors);
 
+        // The format filter is per listing, so a list that mixes a folder with other resources would either skip the
+        // filter on the folder or drop what the other segments name. Refuse it rather than pick one.
+        if (GlobExpander.isMixedFolderList(resource)) {
+            errors.addValidationError(GlobExpander.MIXED_FOLDER_LIST_MESSAGE + ", but was [" + resource + "]");
+        }
+
         if (datasetSettings == null) {
             datasetSettings = Map.of();
         }
@@ -843,6 +850,18 @@ public class FileDataSourceValidator implements DataSourceValidator {
             }
             rejectUnknownFields(nonFormatSettings, effective, errors);
             return effective;
+        }
+        // A folder names no object, so nothing in the resource implies a format: say so rather than report the
+        // generic inference failure.
+        if (GlobExpander.isFoldersOnly(resource)) {
+            errors.addValidationError(
+                "["
+                    + FormatNameResolver.CONFIG_FORMAT
+                    + "] is required when [resource] names a folder (ends in '/') but was ["
+                    + resource
+                    + "]"
+            );
+            return null;
         }
         try {
             String impliedFormat = impliedDatasetFormat(settings, resource);

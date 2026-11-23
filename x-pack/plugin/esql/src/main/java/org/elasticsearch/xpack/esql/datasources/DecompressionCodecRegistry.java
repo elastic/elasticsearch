@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -42,6 +43,13 @@ public class DecompressionCodecRegistry {
                 }
             }
         }
+    }
+
+    /**
+     * Every registered compression extension, lower-cased with its leading dot (e.g. ".gz").
+     */
+    public Set<String> extensions() {
+        return Set.copyOf(byExtension.keySet());
     }
 
     /**

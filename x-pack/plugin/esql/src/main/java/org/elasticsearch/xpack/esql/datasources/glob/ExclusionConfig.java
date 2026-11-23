@@ -11,6 +11,7 @@ import org.elasticsearch.core.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -50,8 +51,18 @@ import java.util.Set;
  * <p>Exclusion applies to wildcard discovery only. An object named explicitly — a resource with no wildcard, a
  * member of a comma-separated resource, or an enumerable brace pattern — is always read, because naming an object
  * is a request to read it.
+ *
+ * <p>A folder resource (see {@link GlobExpander#normalizeFolderResources}) adds one more rule: only objects whose
+ * names end in one of {@code formatSuffixes} are kept. The resolver stamps them, derived from the dataset's format
+ * and the known compression codecs, under {@link #FOLDER_FORMAT_SUFFIXES_KEY}; it is not a user setting.
  */
-public record ExclusionConfig(List<String> fileExclusions) {
+public record ExclusionConfig(List<String> fileExclusions, List<String> formatSuffixes) {
+
+    /**
+     * Internal, resolver-stamped config key holding the lower-case name suffixes a folder resource keeps. Deliberately
+     * absent from {@link #CONFIG_KEYS}: it is not a dataset setting and registration must not accept it.
+     */
+    public static final String FOLDER_FORMAT_SUFFIXES_KEY = "_folder_format_suffixes";
 
     public static final String CONFIG_FILE_EXCLUSIONS = "file_exclusions";
 
@@ -65,9 +76,15 @@ public record ExclusionConfig(List<String> fileExclusions) {
     /** Pre-compiled matchers for {@link #DEFAULT}, the case on every expansion that configures nothing. */
     private static final NameFilter DEFAULT_FILTER = DEFAULT.compileUnchecked();
 
+    public ExclusionConfig(List<String> fileExclusions) {
+        this(fileExclusions, List.of());
+    }
+
     public ExclusionConfig {
         Objects.requireNonNull(fileExclusions, "fileExclusions cannot be null");
+        Objects.requireNonNull(formatSuffixes, "formatSuffixes cannot be null");
         fileExclusions = List.copyOf(fileExclusions);
+        formatSuffixes = List.copyOf(formatSuffixes);
     }
 
     /**
@@ -82,6 +99,17 @@ public record ExclusionConfig(List<String> fileExclusions) {
         if (config == null || config.isEmpty()) {
             return DEFAULT;
         }
+        List<String> suffixes = folderSuffixes(config);
+        ExclusionConfig base = exclusionsFromConfig(config);
+        return suffixes.isEmpty() ? base : new ExclusionConfig(base.fileExclusions(), suffixes);
+    }
+
+    private static List<String> folderSuffixes(Map<String, Object> config) {
+        List<String> suffixes = asStringList(config.get(FOLDER_FORMAT_SUFFIXES_KEY));
+        return suffixes == null ? List.of() : suffixes;
+    }
+
+    private static ExclusionConfig exclusionsFromConfig(Map<String, Object> config) {
         Object value = config.get(CONFIG_FILE_EXCLUSIONS);
         if (value == null) {
             return DEFAULT;
@@ -180,16 +208,26 @@ public record ExclusionConfig(List<String> fileExclusions) {
         for (String glob : fileExclusions) {
             matchers.add(new GlobMatcher(glob));
         }
-        return new NameFilter(List.copyOf(matchers));
+        return new NameFilter(List.copyOf(matchers), formatSuffixes);
     }
 
     /** The compiled form, evaluated once per candidate object during a listing. */
     public static final class NameFilter {
 
-        private final List<GlobMatcher> exclusions;
+        /**
+         * What {@link #excludedBy} returns for every skipped object when a folder's format filter is active, whether a
+         * {@code file_exclusions} entry or the format dropped it. One marker for both keeps the listing notice from
+         * naming one cause for a count that covers two. A user entry is never returned in that mode, so it cannot be
+         * confused with this value.
+         */
+        public static final String FOLDER_SKIP = "folder skip";
 
-        private NameFilter(List<GlobMatcher> exclusions) {
+        private final List<GlobMatcher> exclusions;
+        private final List<String> formatSuffixes;
+
+        private NameFilter(List<GlobMatcher> exclusions, List<String> formatSuffixes) {
             this.exclusions = exclusions;
+            this.formatSuffixes = formatSuffixes;
         }
 
         /**
@@ -207,13 +245,34 @@ public record ExclusionConfig(List<String> fileExclusions) {
          */
         @Nullable
         public String excludedBy(String relativePath) {
-            for (int i = 0; i < exclusions.size(); i++) {
+            String entry = null;
+            for (int i = 0; i < exclusions.size() && entry == null; i++) {
                 GlobMatcher exclusion = exclusions.get(i);
                 if (exclusion.matches(relativePath)) {
-                    return exclusion.glob();
+                    entry = exclusion.glob();
                 }
             }
+            if (formatSuffixes.isEmpty()) {
+                return entry;
+            }
+            if (entry != null || endsWithAny(relativePath.toLowerCase(Locale.ROOT)) == false) {
+                return FOLDER_SKIP;
+            }
             return null;
+        }
+
+        /** Whether this filter also keeps only names implying a dataset format, so a skip has two possible causes. */
+        public boolean hasFormatFilter() {
+            return formatSuffixes.isEmpty() == false;
+        }
+
+        private boolean endsWithAny(String lowerCaseName) {
+            for (int i = 0; i < formatSuffixes.size(); i++) {
+                if (lowerCaseName.endsWith(formatSuffixes.get(i))) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 }

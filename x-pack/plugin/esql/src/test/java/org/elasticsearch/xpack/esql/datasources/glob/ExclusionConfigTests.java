@@ -27,6 +27,31 @@ public class ExclusionConfigTests extends ESTestCase {
 
     // -- fromConfig: the one defaulting site --
 
+    public void testFormatSuffixesKeepOnlyMatchingNamesAfterTheExclusions() {
+        ExclusionConfig.NameFilter filter = ExclusionConfig.fromConfig(
+            Map.of(ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY, List.of(".csv", ".csv.gz"))
+        ).compile();
+
+        assertNull(filter.excludedBy("a.csv"));
+        assertNull(filter.excludedBy("sub/b.CSV.GZ"));
+        assertTrue(filter.hasFormatFilter());
+        assertEquals("a name no suffix matches", ExclusionConfig.NameFilter.FOLDER_SKIP, filter.excludedBy("a.csv.sha256"));
+        assertEquals("an exclusion reports the same marker", ExclusionConfig.NameFilter.FOLDER_SKIP, filter.excludedBy("sub/_SUCCESS"));
+        assertFalse(ExclusionConfig.DEFAULT.compile().hasFormatFilter());
+        assertEquals("without a format filter the entry is named", "**/_*", ExclusionConfig.DEFAULT.compile().excludedBy("_SUCCESS"));
+    }
+
+    public void testFormatSuffixesAreNotASettingAndDefaultToNone() {
+        assertFalse(ExclusionConfig.CONFIG_KEYS.contains(ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY));
+        assertEquals(ExclusionConfig.DEFAULT, ExclusionConfig.fromConfig(Map.of(ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY, List.of())));
+        assertNull(ExclusionConfig.DEFAULT.compile().excludedBy("anything.bin"));
+        assertNotEquals(
+            "the suffixes are part of the identity",
+            ExclusionConfig.DEFAULT,
+            ExclusionConfig.fromConfig(Map.of(ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY, List.of(".csv")))
+        );
+    }
+
     public void testAbsentKeyResolvesToTheDefault() {
         assertEquals(ExclusionConfig.DEFAULT, ExclusionConfig.fromConfig(null));
         assertEquals(ExclusionConfig.DEFAULT, ExclusionConfig.fromConfig(Map.of()));

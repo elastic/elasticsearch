@@ -42,6 +42,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.SchemaCacheEntry;
 import org.elasticsearch.xpack.esql.datasources.cache.SchemaCacheKey;
 import org.elasticsearch.xpack.esql.datasources.cache.StatisticsKey;
 import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
+import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.FileOrderConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
@@ -89,6 +90,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
@@ -1330,10 +1332,51 @@ public class ExternalSourceResolver {
         LOGGER.debug("Resolving external source: path=[{}]", path);
         try {
             bufferConfigWarnings(path, config);
-            resolveSourceInner(path, config, hints, folderRange, declaredMapping, demand, schemaInterner, listener);
+            // A folder resource means the recursive pattern; from here every classification, listing and cache key
+            // sees that pattern. Only a declared file format makes a trailing slash a folder: without one the path
+            // stays as written, so a table path a catalog claims (Iceberg) or a connector source keeps resolving.
+            FormatReader folderReader = declaredFileReader(config);
+            if (folderReader != null && GlobExpander.isMixedFolderList(path)) {
+                // Registration refuses this too; a direct query or a source that skipped registration must not read
+                // the folder unfiltered, so it fails the same way.
+                throw new IllegalArgumentException(GlobExpander.MIXED_FOLDER_LIST_MESSAGE);
+            }
+            String listedPath = folderReader == null ? path : GlobExpander.normalizeFolderResources(path);
+            Map<String, Object> listedConfig = folderReader == null ? config : withFolderFormatSuffixes(path, config, folderReader);
+            resolveSourceInner(listedPath, listedConfig, hints, folderRange, declaredMapping, demand, schemaInterner, listener);
         } catch (Exception e) {
             listener.onFailure(e);
         }
+    }
+
+    /** The reader of the dataset's explicitly declared {@code format}, or null when none is declared or none is registered. */
+    @Nullable
+    private FormatReader declaredFileReader(@Nullable Map<String, Object> config) {
+        String format = config == null ? null : FormatNameResolver.explicitFormatName(config);
+        return format == null ? null : dataSourceModule.formatReaderRegistry().findByName(format);
+    }
+
+    /**
+     * For a resource made only of folders, stamps the name suffixes the declared format implies (its reader's
+     * extensions, bare and followed by each compression extension) so the listing skips the rest. Returned unchanged
+     * for anything else; a list mixing folders with other resources is refused at registration.
+     */
+    private Map<String, Object> withFolderFormatSuffixes(String path, Map<String, Object> config, FormatReader reader) {
+        if (GlobExpander.isFoldersOnly(path) == false) {
+            return config;
+        }
+        Set<String> suffixes = new TreeSet<>();
+        for (String extension : reader.fileExtensions()) {
+            String bare = extension.toLowerCase(Locale.ROOT);
+            bare = bare.startsWith(".") ? bare : "." + bare;
+            suffixes.add(bare);
+            for (String codecExtension : dataSourceModule.codecRegistry().extensions()) {
+                suffixes.add(bare + codecExtension);
+            }
+        }
+        Map<String, Object> stamped = config == null || config.isEmpty() ? new HashMap<>() : new HashMap<>(config);
+        stamped.put(ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY, List.copyOf(suffixes));
+        return stamped;
     }
 
     private void resolveSourceInner(
@@ -4049,7 +4092,12 @@ public class ExternalSourceResolver {
         @Nullable Map<String, Object> config,
         @Nullable DeclaredReadSpec declaredReadSpec
     ) {
-        if (GlobExpander.isMultiFile(sourcePath) == false) {
+        // A folder is a multi-file source only under a declared format, as in resolveSource.
+        boolean folder = sourcePath != null
+            && config != null
+            && FormatNameResolver.explicitFormatName(config) != null
+            && GlobExpander.normalizeFolderResources(sourcePath).equals(sourcePath) == false;
+        if (GlobExpander.isMultiFile(sourcePath) == false && folder == false) {
             return false;
         }
         if (effectiveSchemaResolution(config) != FormatReader.SchemaResolution.FIRST_FILE_WINS) {

@@ -53,6 +53,7 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
@@ -350,8 +351,9 @@ public final class GlobExpander {
         @Nullable FolderRangePredicate folderRange,
         int maxDirectoryListings
     ) throws IOException {
+        String normalizedPath = normalizeFolderResources(path);
         FileList expanded = expand(
-            path,
+            normalizedPath,
             provider,
             hints,
             config,
@@ -368,7 +370,7 @@ public final class GlobExpander {
             return expanded;
         }
         if (expanded instanceof GenericFileList raw) {
-            String basePath = storagePath.patternPrefix().toString();
+            String basePath = patternPrefixOf(normalizedPath, path, storagePath);
             return FileListCompactor.compact(basePath, raw);
         }
         return expanded;
@@ -435,9 +437,10 @@ public final class GlobExpander {
         ActionListener<FileList> listener,
         @Nullable FolderRangePredicate folderRange
     ) {
-        final String basePath = storagePath.patternPrefix().toString();
+        final String normalizedPath = normalizeFolderResources(path);
+        final String basePath = patternPrefixOf(normalizedPath, path, storagePath);
         expandAsync(
-            path,
+            normalizedPath,
             provider,
             hints,
             config,
@@ -675,6 +678,7 @@ public final class GlobExpander {
         @Nullable FolderRangePredicate folderRange,
         int maxDirectoryListings
     ) throws IOException {
+        path = normalizeFolderResources(path);
         PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
         ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
         FileOrderConfig fileOrder = FileOrderConfig.forListing(config);
@@ -805,6 +809,7 @@ public final class GlobExpander {
         @Nullable FolderRangePredicate folderRange,
         int maxDirectoryListings
     ) {
+        path = normalizeFolderResources(path);
         PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
         ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
         FileOrderConfig fileOrder = FileOrderConfig.forListing(config);
@@ -1308,6 +1313,109 @@ public final class GlobExpander {
         }
     }
 
+    /**
+     * The schemes of storage providers that list objects under a prefix. Folder semantics belong to these only:
+     * {@code flight}/{@code grpc} are connectors whose resource is a source, not a folder, and {@code http}/{@code https}
+     * cannot list.
+     */
+    // Keep in step with the storage providers that list: S3StorageProvider (s3, s3a, s3n), GcsStorageProvider (gs),
+    // AzureStorageProvider (wasb, wasbs), LocalStorageProvider (file). A new listing scheme must be added here, or a
+    // folder resource on it is read as one object.
+    private static final Set<String> FOLDER_SCHEMES = Set.of("s3", "s3a", "s3n", "gs", "wasb", "wasbs", "file");
+
+    /**
+     * Whether {@code resource} names a folder: a single resource with no glob characters that ends in {@code /}, on a
+     * store that lists. A comma list is never itself a folder; see {@link #normalizeFolderResources}.
+     */
+    public static boolean isFolderResource(String resource) {
+        if (resource == null || resource.endsWith("/") == false || hasTopLevelComma(resource)) {
+            return false;
+        }
+        try {
+            StoragePath sp = StoragePath.of(resource);
+            return sp.isPattern() == false && FOLDER_SCHEMES.contains(sp.scheme().toLowerCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Rewrites a folder resource to the recursive pattern it means, {@code <folder>**}, and does the same for every
+     * folder segment of a comma list. Any other resource comes back unchanged (the same instance). The one place a
+     * folder is turned into a pattern, applied before listing, cache keying and classification, so all of them see the
+     * same pattern. Idempotent: the result ends in {@code **}, not {@code /}.
+     */
+    public static String normalizeFolderResources(String resource) {
+        if (resource == null) {
+            return null;
+        }
+        if (hasTopLevelComma(resource) == false || isTopLevelCommaList(resource) == false) {
+            return isFolderResource(resource) ? resource + "**" : resource;
+        }
+        List<String> segments = commaSegments(resource);
+        boolean changed = false;
+        List<String> out = new ArrayList<>(segments.size());
+        for (String segment : segments) {
+            if (isFolderResource(segment)) {
+                out.add(segment + "**");
+                changed = true;
+            } else {
+                out.add(segment);
+            }
+        }
+        return changed ? String.join(",", out) : resource;
+    }
+
+    /**
+     * Whether the resource is a folder, or a comma list whose every segment is one. Only then may a format filter be
+     * applied to the whole listing: in a mixed list it would also drop files that a glob segment asked for.
+     */
+    public static boolean isFoldersOnly(String resource) {
+        if (resource == null) {
+            return false;
+        }
+        if (isTopLevelCommaList(resource) == false) {
+            return isFolderResource(resource);
+        }
+        List<String> segments = commaSegments(resource);
+        for (String segment : segments) {
+            if (isFolderResource(segment) == false) {
+                return false;
+            }
+        }
+        return segments.isEmpty() == false;
+    }
+
+    /**
+     * The error for a list mixing a folder with other resources, shared by registration and the resolver. It leaves the
+     * resource out: a resolver failure's detail is withheld from the user when it carries a storage location.
+     */
+    public static final String MIXED_FOLDER_LIST_MESSAGE = "[resource] cannot mix a folder (ends in '/') with other resources in one list";
+
+    /** Whether the resource is a comma list with at least one folder segment and at least one segment that is not. */
+    public static boolean isMixedFolderList(String resource) {
+        if (resource == null || isTopLevelCommaList(resource) == false) {
+            return false;
+        }
+        boolean folder = false;
+        boolean other = false;
+        for (String segment : commaSegments(resource)) {
+            if (isFolderResource(segment)) {
+                folder = true;
+            } else {
+                other = true;
+            }
+        }
+        return folder && other;
+    }
+
+    /** The compaction base: the pattern prefix of the path actually listed, which a folder rewrite moves with it. */
+    private static String patternPrefixOf(String normalizedPath, String originalPath, StoragePath originalStoragePath) {
+        return normalizedPath.equals(originalPath)
+            ? originalStoragePath.patternPrefix().toString()
+            : StoragePath.of(normalizedPath).patternPrefix().toString();
+    }
+
     public static FileList expandGlob(String pattern, StorageProvider provider) throws IOException {
         return expandGlob(pattern, provider, null, (Map<String, Object>) null);
     }
@@ -1590,7 +1698,7 @@ public final class GlobExpander {
     }
 
     static FileList doExpandGlob(
-        String pattern,
+        String requestedPattern,
         StorageProvider provider,
         @Nullable List<PartitionFilterHint> hints,
         PartitionConfig partitionConfig,
@@ -1609,8 +1717,10 @@ public final class GlobExpander {
         boolean walkComputed,
         @Nullable WalkDiagnostics precomputedWalkDiagnostics
     ) throws IOException {
-        Check.notNull(pattern, "pattern cannot be null");
+        Check.notNull(requestedPattern, "pattern cannot be null");
         Check.notNull(provider, "provider cannot be null");
+        // A new local, not a reassignment: the walk diagnostics below capture it in a lambda.
+        final String pattern = normalizeFolderResources(requestedPattern);
 
         String effectivePattern = allowRewrite ? effectivePattern(pattern, hints, partitionConfig) : pattern;
 
@@ -3234,6 +3344,19 @@ public final class GlobExpander {
         String trimmed = prefix.endsWith("/") ? prefix.substring(0, prefix.length() - 1) : prefix;
         String prefixName = StoragePath.objectName(trimmed);
         String under = prefixName.isEmpty() ? "" : " under [" + prefixName + "]";
+        if (ExclusionConfig.NameFilter.FOLDER_SKIP.equals(excludedExampleEntry)) {
+            return excludedCount
+                + " of "
+                + (matchedCount + excludedCount)
+                + " objects in the folder"
+                + under
+                + (excludedCount == 1 ? " was skipped" : " were skipped")
+                + ", excluded by the ["
+                + ExclusionConfig.CONFIG_FILE_EXCLUSIONS
+                + "] dataset setting or because the name does not imply the dataset format, for example ["
+                + excludedExample.substring(excludedExample.lastIndexOf('/') + 1)
+                + "]";
+        }
         return excludedCount
             + " of "
             + (matchedCount + excludedCount)
@@ -3910,6 +4033,7 @@ public final class GlobExpander {
     ) throws IOException {
         Check.notNull(pathList, "pathList cannot be null");
         Check.notNull(provider, "provider cannot be null");
+        pathList = normalizeFolderResources(pathList);
 
         DirectoryListingCounter counted = new DirectoryListingCounter(provider, maxDirectoryListings);
         CommaUnion union = new CommaUnion();
@@ -4327,6 +4451,12 @@ public final class GlobExpander {
             for (String glob : exclusionConfig.fileExclusions()) {
                 appendLengthPrefixed(sb, glob);
             }
+            // A folder resource keeps only the objects whose names imply the dataset's format, so the suffix set is
+            // part of which files the listing holds. Framed like the exclusions above.
+            sb.append(exclusionConfig.formatSuffixes().size()).append(':');
+            for (String suffix : exclusionConfig.formatSuffixes()) {
+                appendLengthPrefixed(sb, suffix);
+            }
             // Compacted listings bake file order; flipping file_sort_by or file_order must miss the cache even when
             // the discovered set is identical. Fixed vocabulary, still length-prefixed so the framing
             // stays uniform with every other field.
@@ -4436,7 +4566,7 @@ public final class GlobExpander {
         @Nullable FolderRangePredicate folderRange
     ) {
         return ListingIdentity.of(
-            path,
+            normalizeFolderResources(path),
             hints,
             PartitionConfig.fromConfig(config),
             ExclusionConfig.fromConfig(config),

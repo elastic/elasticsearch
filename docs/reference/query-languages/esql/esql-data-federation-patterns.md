@@ -46,7 +46,17 @@ Resource patterns follow these matching rules:
 - **Matching is case-sensitive.** `*.csv` does not match `data.CSV`.
 - **Metacharacters are only special in the path.** A `*` or `{` in the scheme or bucket name is literal text,
   not a pattern.
-- **A resource with no metacharacters names exactly one object**, which is read directly without any listing.
+- **A resource with no metacharacters names exactly one object**, which is read directly without any listing, unless it
+  ends in `/`. A resource that ends in `/` and has no metacharacters names a folder. It means every file beneath
+  the folder, recursively, as if you had written the resource followed by `**`. For example,
+  `s3://b/logs/` reads the same files as `s3://b/logs/**`. A folder resource needs the dataset `format` setting.
+  Only objects whose names imply that format are read, compressed variants included (`.ndjson`, `.jsonl` and `.json`
+  with `.gz`, `.zst` and the other codec suffixes). Other objects, such as a checksum file next to the data, are
+  skipped. The default `file_exclusions` still apply. A folder with no matching file fails with the no-files error.
+  A trailing `/` means a folder only when the dataset declares a `format` that {{esql}} reads as files. Without one,
+  the resource is used as written. A comma list cannot mix a folder with other resources, such as an object or a
+  pattern, because the format filter applies to the whole list: list each folder in its own dataset or use patterns
+  throughout. The `http` and `https` schemes cannot list, so a trailing `/` is part of the URL, not a folder.
 - **A comma separates resources.** `s3://b/a.csv, s3://b/b.csv` is a list of two resources, each resolved
   independently. A comma inside a brace group belongs to the pattern, so `s3://b/x.{csv,tsv}` is a single
   resource. Whitespace around each listed resource is trimmed, and empty entries are ignored.

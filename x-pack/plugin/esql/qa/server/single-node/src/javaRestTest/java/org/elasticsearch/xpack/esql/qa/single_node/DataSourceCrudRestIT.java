@@ -464,6 +464,12 @@ public class DataSourceCrudRestIT extends ESRestTestCase {
         List<Map<String, Object>> closedHits = (List<Map<String, Object>>) got.get("data_sources");
         assertThat(closedHits.get(0).get("state"), equalTo("closed"));
 
+        // A dataset keeps its own state when its data source is closed, and shows that queries cannot read it
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> underClosed = (List<Map<String, Object>>) getDataset(dataset).get("datasets");
+        assertThat(underClosed.get(0).get("state"), equalTo("open"));
+        assertThat(underClosed.get(0).get("effective_state"), equalTo("closed"));
+
         ResponseException createEx = expectThrows(
             ResponseException.class,
             () -> putDataset("new_against_closed", parent, "s3://y/*.parquet", Map.of())
@@ -480,6 +486,7 @@ public class DataSourceCrudRestIT extends ESRestTestCase {
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> dsetHits = (List<Map<String, Object>>) dsetGot.get("datasets");
         assertThat(dsetHits.get(0).get("state"), equalTo("open"));
+        assertThat(dsetHits.get(0).get("effective_state"), equalTo("open"));
 
         assertThat(
             client().performRequest(new Request("POST", "/_query/dataset/" + dataset + "/_close")).getStatusLine().getStatusCode(),
@@ -489,6 +496,7 @@ public class DataSourceCrudRestIT extends ESRestTestCase {
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> closedDset = (List<Map<String, Object>>) dsetGot.get("datasets");
         assertThat(closedDset.get(0).get("state"), equalTo("closed"));
+        assertThat(closedDset.get(0).get("effective_state"), equalTo("closed"));
 
         assertThat(
             client().performRequest(new Request("POST", "/_query/dataset/" + dataset + "/_open")).getStatusLine().getStatusCode(),

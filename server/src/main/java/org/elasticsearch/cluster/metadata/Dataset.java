@@ -236,6 +236,16 @@ public final class Dataset implements Writeable, ToXContentObject, IndexAbstract
     @Override
     public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
         builder.startObject();
+        toXContentFields(builder, params);
+        builder.endObject();
+        return builder;
+    }
+
+    /**
+     * The fields of {@link #toXContent}, without the surrounding object. The API response adds a field of its own that is
+     * computed from the data source and is not part of the dataset, so it must not be written to the cluster state.
+     */
+    public XContentBuilder toXContentFields(XContentBuilder builder, Params params) throws IOException {
         builder.field(NAME.getPreferredName(), name);
         builder.field(DATASOURCE.getPreferredName(), dataSource.getName());
         builder.field(RESOURCE.getPreferredName(), resource);
@@ -249,7 +259,6 @@ public final class Dataset implements Writeable, ToXContentObject, IndexAbstract
             mapping.toXContentFragment(builder);
         }
         builder.field(STATE.getPreferredName(), state());
-        builder.endObject();
         return builder;
     }
 

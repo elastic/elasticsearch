@@ -640,9 +640,10 @@ public final class DatasetRewriter {
 
     /**
      * Whether an admin closed {@code name}, or its data source. A dataset whose data source is not registered is not closed:
-     * {@link #buildDatasetBranch} reports that state.
+     * {@link #buildDatasetBranch} reports that state. This is the one definition of "closed" for queries, for the view warning
+     * and for the {@code effective_state} of the dataset GET, so they cannot disagree.
      */
-    static boolean isClosed(String name, DatasetMetadata datasets, DataSourceMetadata dataSources) {
+    public static boolean isClosed(String name, DatasetMetadata datasets, DataSourceMetadata dataSources) {
         Dataset dataset = datasets.get(name);
         if (dataset == null) {
             return false;

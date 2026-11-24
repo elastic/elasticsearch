@@ -948,10 +948,15 @@ public class DataSourceCrudIT extends ESIntegTestCase {
         assertThat(dsResp.getDataSources().iterator().next().enabled(), equalTo(true));
         GetDatasetAction.Response dsetResp = client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get();
         assertThat(dsetResp.getDatasets().iterator().next().enabled(), equalTo(true));
+        assertThat(dsetResp.getEffectiveState(datasetName), equalTo("open"));
 
         assertAcked(client().execute(CloseDataSourceAction.INSTANCE, closeDataSourceRequest(dsName)));
         dsResp = client().execute(GetDataSourceAction.INSTANCE, getDataSourceRequest(dsName)).get();
         assertThat(dsResp.getDataSources().iterator().next().enabled(), equalTo(false));
+        // Closing the data source does not touch its datasets: their own state stays open, but queries cannot read them
+        dsetResp = client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get();
+        assertThat(dsetResp.getDatasets().iterator().next().enabled(), equalTo(true));
+        assertThat(dsetResp.getEffectiveState(datasetName), equalTo("closed"));
 
         // PUT replace keeps a closed data source closed
         assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest(dsName, Map.of("region", "eu-west-1"))));
@@ -973,9 +978,12 @@ public class DataSourceCrudIT extends ESIntegTestCase {
         assertThat(dsetResp.getDatasets().iterator().next().resource(), equalTo("test://logs2/*.parquet"));
 
         assertAcked(client().execute(OpenDataSourceAction.INSTANCE, openDataSourceRequest(dsName)));
+        dsetResp = client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get();
+        assertThat(dsetResp.getEffectiveState(datasetName), equalTo("open"));
         assertAcked(client().execute(CloseDatasetAction.INSTANCE, closeDatasetRequest(datasetName)));
         dsetResp = client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get();
         assertThat(dsetResp.getDatasets().iterator().next().enabled(), equalTo(false));
+        assertThat(dsetResp.getEffectiveState(datasetName), equalTo("closed"));
 
         // PUT replace keeps a closed dataset closed
         assertAcked(

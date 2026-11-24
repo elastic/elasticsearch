@@ -78,8 +78,8 @@ public final class EsqlDataSourcesCapabilities {
 
     /**
      * Signals that this node exposes open/close endpoints for datasets
-     * ({@code POST /_query/dataset/{name}/_open|_close}), that GET responses for datasets include a {@code state} field,
-     * and that a dataset can be closed on its own, not only through its data source.
+     * ({@code POST /_query/dataset/{name}/_open|_close}), that GET responses for datasets include a {@code state} field and
+     * an {@code effective_state} field, and that a dataset can be closed on its own, not only through its data source.
      */
     public static final String DATASET_OPEN_CLOSE = "dataset_open_close";
 

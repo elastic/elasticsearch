@@ -499,3 +499,81 @@ teardown:
   - do:
       esql.delete_data_source:
         name: toggle_parent
+
+---
+"effective-state-of-a-dataset":
+  - requires:
+      capabilities:
+        - method: POST
+          path: /_query/dataset/{name}/_close
+          capabilities: [dataset_open_close]
+      test_runner_features: capabilities
+      reason: "dataset state and effective state"
+
+  - do:
+      esql.put_data_source:
+        name: effective_parent
+        body:
+          type: s3
+          settings:
+            auth: anonymous
+
+  - do:
+      esql.put_dataset:
+        name: effective_child
+        body:
+          data_source: effective_parent
+          resource: "s3://x/*.csv"
+
+  - do:
+      esql.get_dataset:
+        name: effective_child
+
+  - match: { datasets.0.state: open }
+  - match: { datasets.0.effective_state: open }
+
+  # Closing the data source does not change the dataset, but queries can no longer read it
+  - do:
+      esql.close_data_source:
+        name: effective_parent
+
+  - do:
+      esql.get_dataset:
+        name: effective_child
+
+  - match: { datasets.0.state: open }
+  - match: { datasets.0.effective_state: closed }
+
+  - do:
+      esql.open_data_source:
+        name: effective_parent
+
+  - do:
+      esql.close_dataset:
+        name: effective_child
+
+  - do:
+      esql.get_dataset:
+        name: effective_child
+
+  - match: { datasets.0.state: closed }
+  - match: { datasets.0.effective_state: closed }
+
+  - do:
+      esql.open_dataset:
+        name: effective_child
+
+  - do:
+      esql.get_dataset:
+        name: effective_child
+
+  - match: { datasets.0.state: open }
+  - match: { datasets.0.effective_state: open }
+
+  - do:
+      esql.delete_dataset:
+        name: effective_child
+
+  - do:
+      esql.delete_data_source:
+        name: effective_parent

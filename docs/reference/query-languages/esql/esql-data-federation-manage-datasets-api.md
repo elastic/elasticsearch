@@ -135,11 +135,29 @@ curl -X GET "${ELASTICSEARCH_URL}/_query/dataset" \
 
 ## Close or open a dataset
 
-{applies_to}`stack: preview 9.7+` Close a dataset to stop queries from reading it, for example to control cost, then open it again after investigation. Requires `manage_dataset`, `manage`, or `all` on the dataset name. GET responses include a `state` field, `open` or `closed`. Creating a dataset opens it, and replacing a dataset keeps its current state. Closing a closed dataset, or opening an open one, succeeds and changes nothing.
+{applies_to}`stack: preview 9.7+` Close a dataset to stop queries from reading it, for example to control cost, then open it again after investigation. Requires `manage_dataset`, `manage`, or `all` on the dataset name. GET responses include two fields: `state` is the state of the dataset itself, `open` or `closed`, and `effective_state` tells whether queries can read it. Creating a dataset opens it, and replacing a dataset keeps its current state. Closing a closed dataset, or opening an open one, succeeds and changes nothing.
+
+A dataset is closed for queries when it is closed, or when its data source is closed. Closing a data source does not change its datasets, so a dataset on a closed data source keeps `state: open` and shows `effective_state: closed`:
+
+```console-result
+{
+  "datasets": [
+    {
+      "name": "access_logs",
+      "data_source": "prod_s3_logs",
+      "resource": "s3://logs/access/*.parquet",
+      "state": "open",
+      "effective_state": "closed"
+    }
+  ]
+}
+```
+
+`effective_state` does not name the data source or say which of the two is closed, so it can be read with the same privileges as the dataset itself.
 
 A closed dataset behaves as follows:
 
-* A query that names the dataset in `FROM` fails with a `400` error, the status of the error for a closed index.
+* A query that names the dataset in `FROM` fails with a `400` error that says the dataset is closed. It does not say whether the dataset or its data source was closed.
 * A `FROM` wildcard skips the dataset silently, as it skips a closed index. A wildcard only reaches datasets when the `wildcards_match_datasets` query setting is on.
 * A query that is already running may finish, or fail if the node that reads the dataset starts after you close it.
 * You can still get, list, and replace the dataset.

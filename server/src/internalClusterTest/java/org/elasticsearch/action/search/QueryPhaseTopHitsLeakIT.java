@@ -34,15 +34,15 @@ import static org.hamcrest.Matchers.greaterThan;
 
 /** Verifies cleanup after an ordinary highlighting error aborts fetch following a top_hits reduction. */
 public class QueryPhaseTopHitsLeakIT extends ESSingleNodeTestCase {
-    public void testTopHitsReleasedAfterHighlightFailure() {
+    public void testTopHitsReleasedAfterHighlightFailure() throws Exception {
         assertTopHitsReleasedAfterSearch(true);
     }
 
-    public void testTopHitsReleasedAfterSuccessfulHighlight() {
+    public void testTopHitsReleasedAfterSuccessfulHighlight() throws Exception {
         assertTopHitsReleasedAfterSearch(false);
     }
 
-    private void assertTopHitsReleasedAfterSearch(boolean failHighlight) {
+    private void assertTopHitsReleasedAfterSearch(boolean failHighlight) throws Exception {
         assertAcked(
             client().admin()
                 .indices()
@@ -109,7 +109,12 @@ public class QueryPhaseTopHitsLeakIT extends ESSingleNodeTestCase {
         assertFalse("query reduction must have produced hits", reducedHits.isEmpty());
         for (SearchHits hits : reducedHits) {
             assertTrue(hits.isPooled());
-            assertFalse("top_hits must be released after search completes (failHighlight=" + failHighlight + ")", hits.hasReferences());
         }
+        // The action releases its own response reference only after completing the future, so the release can trail the client's decRef.
+        assertBusy(() -> {
+            for (SearchHits hits : reducedHits) {
+                assertFalse("top_hits must be released after search completes (failHighlight=" + failHighlight + ")", hits.hasReferences());
+            }
+        });
     }
 }

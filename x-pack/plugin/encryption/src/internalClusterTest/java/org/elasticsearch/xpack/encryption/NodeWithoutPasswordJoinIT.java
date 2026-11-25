@@ -14,6 +14,7 @@ import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.InternalTestCluster;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.NodeRoles;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -22,8 +23,8 @@ import java.util.concurrent.TimeUnit;
 import static org.hamcrest.Matchers.notNullValue;
 
 /**
- * Once the cluster has a key, a data node without a password is refused by its own join validator, and joins once it has one. Passwords
- * are added with a secure settings reload rather than at startup, so that a restart drops them.
+ * Once the cluster has a key, a data node without a password is refused, and joins once it has one. Passwords are added with a secure
+ * settings reload rather than at startup, so that a restart drops them.
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0, autoManageMasterNodes = false)
 public class NodeWithoutPasswordJoinIT extends ESIntegTestCase {
@@ -37,10 +38,12 @@ public class NodeWithoutPasswordJoinIT extends ESIntegTestCase {
 
     public void testNodeWithoutPasswordCannotJoinOnceKeyIsInstalled() throws Exception {
         internalCluster().setBootstrapMasterNodeIndex(0);
-        // so that the joining node validates against the current state, not one the master cached before the key was installed
+        // the joining node validates against a state the master cached before the key was installed, so only the master rejects it
         String master = internalCluster().startMasterOnlyNode(
-            Settings.builder().put(JoinValidationService.JOIN_VALIDATION_CACHE_TIMEOUT_SETTING.getKey(), "1ms").build()
+            Settings.builder().put(JoinValidationService.JOIN_VALIDATION_CACHE_TIMEOUT_SETTING.getKey(), "1h").build()
         );
+        // so that the master has recovered its state and caches the one it validates the first join against
+        ensureStableCluster(1);
         String dataNode = internalCluster().startDataOnlyNode();
         ensureStableCluster(2);
         reload(master);
@@ -63,6 +66,11 @@ public class NodeWithoutPasswordJoinIT extends ESIntegTestCase {
             mockLog.awaitAllExpectationsMatched();
         }
         assertEquals(1, internalCluster().clusterService(master).state().nodes().size());
+
+        String coordinating = internalCluster().startNode(NodeRoles.noRoles());
+        ensureStableCluster(2, master);
+        // stopped because the test framework's teardown writes cluster state as if to disk on a random node
+        internalCluster().stopNode(coordinating);
 
         // the node retries joining
         reload(dataNode);

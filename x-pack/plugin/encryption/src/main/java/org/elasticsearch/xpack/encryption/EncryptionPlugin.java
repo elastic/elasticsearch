@@ -10,6 +10,7 @@ import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.action.support.MappedActionFilter;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.NamedDiff;
+import org.elasticsearch.cluster.coordination.JoinAttributeBarrier;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
@@ -39,6 +40,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -57,6 +59,8 @@ public class EncryptionPlugin extends Plugin
         HealthPlugin,
         ClusterCoordinationPlugin {
 
+    static final String CANNOT_PERSIST_KEY_JOIN_ATTRIBUTE = "encryption.cannot_persist_key";
+
     private final List<EncryptedDataHandlerProvider> encryptedDataHandlerProviders = new ArrayList<>();
     private final SetOnce<KeyRotationCoordinator> coordinator = new SetOnce<>();
     private final SetOnce<ProjectEncryptionKeyHealthIndicatorService> healthIndicatorService = new SetOnce<>();
@@ -67,6 +71,8 @@ public class EncryptionPlugin extends Plugin
     private final boolean stateless;
     private final boolean persistsClusterState;
     private volatile Settings pekSettings;
+    // cached so join requests, which can be sent under the coordinator's mutex, never wait for a key derivation
+    private volatile boolean canPersistKey;
 
     private final PasswordPekEncryption pekEncryption = new PasswordPekEncryption(() -> this.pekSettings);
     private final ProjectEncryptionKeyMetadata.DegradedBlobHolder degradedBlobHolder =
@@ -129,6 +135,7 @@ public class EncryptionPlugin extends Plugin
         this.healthIndicatorService.set(healthIndicator);
         this.pekService.set(pekService);
         this.clusterService.set(services.clusterService());
+        canPersistKey = pekEncryption.canWrapForGateway();
 
         List<Object> components = new ArrayList<>();
         components.add(new PluginComponentBinding<>(EncryptionService.class, encryptionService));
@@ -159,6 +166,7 @@ public class EncryptionPlugin extends Plugin
             ProjectEncryptionKeyPasswordSettings.validateReload(pekEncryption.canWrapForGateway(), updated);
         }
         this.pekSettings = updated;
+        canPersistKey = pekEncryption.canWrapForGateway();
         KeyRotationCoordinator localCoordinator = this.coordinator.get();
         if (localCoordinator != null) {
             localCoordinator.reload();
@@ -185,16 +193,43 @@ public class EncryptionPlugin extends Plugin
         }
         String wrapFailure = pekEncryption.wrapForGatewayFailure();
         if (wrapFailure != null) {
-            throw new IllegalStateException(
-                "this node cannot join the cluster: the cluster uses a cluster state encryption key and the node cannot persist it ("
-                    + wrapFailure
-                    + "). Configure ["
-                    + ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY
-                    + "] and the matching ["
-                    + ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX
-                    + "<id>] secure setting in its keystore, then restart it or reload its secure settings"
-            );
+            throw cannotJoin("this node", " (" + wrapFailure + ")");
         }
+    }
+
+    private static IllegalStateException cannotJoin(String node, String reason) {
+        return new IllegalStateException(
+            node
+                + " cannot join the cluster: the cluster uses a cluster state encryption key and the node cannot persist it"
+                + reason
+                + ". Configure ["
+                + ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY
+                + "] and the matching ["
+                + ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX
+                + "<id>] secure setting in its keystore, then restart it or reload its secure settings"
+        );
+    }
+
+    /**
+     * Reports with each join request whether this node can't persist the key, and rejects such a node on the elected master, as the join
+     * validator does on the node itself. The check runs in the update that adds the node, so it also rejects a node whose join was
+     * validated against a state from before the key was installed or restored. A node on an earlier version doesn't report it.
+     */
+    @Override
+    public JoinAttributeBarrier getJoinAttributeBarrier() {
+        return new JoinAttributeBarrier() {
+            @Override
+            public Set<String> joinAttributes() {
+                return persistsClusterState && canPersistKey == false ? Set.of(CANNOT_PERSIST_KEY_JOIN_ATTRIBUTE) : Set.of();
+            }
+
+            @Override
+            public void check(DiscoveryNode node, Set<String> joinAttributes, ClusterState state) {
+                if (joinAttributes.contains(CANNOT_PERSIST_KEY_JOIN_ATTRIBUTE) && requiresNodesToPersistKey(state)) {
+                    throw cannotJoin("node [" + node.getName() + "]", "");
+                }
+            }
+        };
     }
 
     /**

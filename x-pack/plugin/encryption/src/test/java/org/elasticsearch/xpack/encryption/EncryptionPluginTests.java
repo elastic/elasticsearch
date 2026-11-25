@@ -40,10 +40,13 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * The joining node's own join validator, which keeps a node that can't persist the key out of a cluster that has one, and secure settings
- * reloads. The cluster service and plugin services are mocked, since only the cluster state they return matters here.
+ * The join checks that keep a node that can't persist the key out of a cluster that has one: the joining node's own join validator, and
+ * the join attribute barrier on the master. Also secure settings reloads. The cluster service and plugin services are mocked, since only
+ * the cluster state they return matters here.
  */
 public class EncryptionPluginTests extends ESTestCase {
+
+    private static final Set<String> CANNOT_PERSIST = Set.of(EncryptionPlugin.CANNOT_PERSIST_KEY_JOIN_ATTRIBUTE);
 
     private final DiscoveryNode localNode = DiscoveryNodeUtils.create("local");
     private final DiscoveryNode otherNode = DiscoveryNodeUtils.create("other");
@@ -86,6 +89,25 @@ public class EncryptionPluginTests extends ESTestCase {
     /** The master runs the join validators too, for the joining node, which its own settings say nothing about. */
     public void testJoinValidatorIgnoresOtherNodes() {
         plugin.getJoinValidator().accept(otherNode, stateWith(key()));
+    }
+
+    public void testJoinAttributesReportWhetherThisNodeCannotPersistTheKey() {
+        assertEquals(CANNOT_PERSIST, plugin.getJoinAttributeBarrier().joinAttributes());
+        plugin.reload(EncryptionIntegTestUtils.passwordSettings("v1", "test-password-fips"));
+        assertEquals(Set.of(), plugin.getJoinAttributeBarrier().joinAttributes());
+    }
+
+    public void testMasterRejectsNodeThatReportsItCannotPersistTheKey() {
+        ClusterState withKey = stateWith(key());
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> plugin.getJoinAttributeBarrier().check(otherNode, CANNOT_PERSIST, withKey)
+        );
+        assertThat(e.getMessage(), containsString("node [" + otherNode.getName() + "] cannot join the cluster"));
+
+        // also what a node on an earlier version reports, and its own join validator checks it
+        plugin.getJoinAttributeBarrier().check(otherNode, Set.of(), withKey);
+        plugin.getJoinAttributeBarrier().check(otherNode, CANNOT_PERSIST, stateWith(null));
     }
 
     /**

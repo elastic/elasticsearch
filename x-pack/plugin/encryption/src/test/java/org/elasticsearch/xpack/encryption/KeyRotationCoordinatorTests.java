@@ -6,8 +6,11 @@
  */
 package org.elasticsearch.xpack.encryption;
 
+import org.apache.logging.log4j.Level;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.FailedNodeException;
+import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.AbstractNamedDiffable;
 import org.elasticsearch.cluster.ClusterChangedEvent;
 import org.elasticsearch.cluster.ClusterName;
@@ -27,12 +30,15 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.xcontent.ChunkedToXContentHelper;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.encryption.ProjectEncryptionKeyMetadata.KeyEntry;
@@ -42,21 +48,29 @@ import org.elasticsearch.xpack.encryption.spi.EncryptionService;
 import org.mockito.ArgumentCaptor;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isA;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -68,6 +82,8 @@ public class KeyRotationCoordinatorTests extends ESTestCase {
     private static final String PASSWORD_VALUE = "test-password-fips";
 
     private static final ProjectEncryptionKeyMetadata.PekEncryption NO_OP_ENCRYPTION = TestPekEncryption.NO_OP;
+
+    private ProjectEncryptionKeyMetadata.PekEncryption pekEncryption = NO_OP_ENCRYPTION;
 
     private static byte[] randomKey() {
         byte[] keyBytes = new byte[PasswordBasedEncryption.PEK_LENGTH_BYTES];
@@ -87,8 +103,8 @@ public class KeyRotationCoordinatorTests extends ESTestCase {
     }
 
     private static DiscoveryNodes nodes(boolean isLocalMaster) {
-        DiscoveryNode local = DiscoveryNodeUtils.create("local");
-        DiscoveryNode other = DiscoveryNodeUtils.create("other");
+        DiscoveryNode local = DiscoveryNodeUtils.builder("local").name("local").ephemeralId("local-ephemeral").build();
+        DiscoveryNode other = DiscoveryNodeUtils.builder("other").name("other").ephemeralId("other-ephemeral").build();
         DiscoveryNodes.Builder builder = DiscoveryNodes.builder().add(local).add(other).localNodeId("local");
         builder.masterNodeId(isLocalMaster ? "local" : "other");
         return builder.build();
@@ -115,6 +131,47 @@ public class KeyRotationCoordinatorTests extends ESTestCase {
     private KeyRotationCoordinator coordinator;
     private MasterServiceTaskQueue<KeyRotationCoordinator.KeyRotationTask> taskQueue;
     private AtomicReference<Settings> settingsRef;
+    private ThreadPool threadPool;
+    private ClusterService clusterService;
+    private Client client;
+    private Predicate<DiscoveryNode> canPersist = node -> true;
+    private Predicate<DiscoveryNode> answers = node -> true;
+    // while set, readiness checks are answered only when their entry in heldChecks is run
+    private boolean holdChecks;
+    private final List<Runnable> heldChecks = new ArrayList<>();
+    private Settings nodeSettings = Settings.EMPTY;
+
+    /** Answers the readiness check from {@link #canPersist} for the nodes that {@link #answers}, as the nodes would over transport. */
+    @SuppressWarnings("unchecked")
+    private Client stubClient() {
+        Client client = mock(Client.class);
+        doAnswer(invocation -> {
+            ActionListener<Object> listener = invocation.getArgument(2);
+            TransportNodesCanPersistKeyAction.Request request = invocation.getArgument(1);
+            Runnable answer = () -> listener.onResponse(
+                new TransportNodesCanPersistKeyAction.Response(
+                    CLUSTER_NAME,
+                    request.nodes()
+                        .stream()
+                        .filter(answers)
+                        .map(n -> new TransportNodesCanPersistKeyAction.NodeResponse(n, canPersist.test(n)))
+                        .toList(),
+                    request.nodes()
+                        .stream()
+                        .filter(answers.negate())
+                        .map(n -> new FailedNodeException(n.getId(), "timed out", null))
+                        .toList()
+                )
+            );
+            if (holdChecks) {
+                heldChecks.add(answer);
+            } else {
+                answer.run();
+            }
+            return null;
+        }).when(client).execute(any(), any(), any());
+        return client;
+    }
 
     @SuppressWarnings({ "unchecked", "rawtypes" })
     private void setup(
@@ -127,13 +184,15 @@ public class KeyRotationCoordinatorTests extends ESTestCase {
         Settings extraSettings
     ) {
         taskQueue = mock(MasterServiceTaskQueue.class);
-        ClusterService clusterService = mock(ClusterService.class);
+        clusterService = mock(ClusterService.class);
         when(clusterService.state()).thenReturn(state);
+        when(clusterService.getSettings()).thenReturn(nodeSettings);
         MasterServiceTaskQueue rawQueue = taskQueue;
         when(clusterService.createTaskQueue(anyString(), any(), any())).thenReturn(rawQueue);
-        ThreadPool threadPool = mock(ThreadPool.class);
+        threadPool = mock(ThreadPool.class);
         when(threadPool.absoluteTimeInMillis()).thenReturn(now);
         when(threadPool.generic()).thenReturn(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
         EncryptionService encryptionService = mock(EncryptionService.class);
         Settings combined = Settings.builder()
             .put(KeyRotationCoordinator.ROTATION_INTERVAL_SETTING.getKey(), rotationInterval)
@@ -141,6 +200,7 @@ public class KeyRotationCoordinatorTests extends ESTestCase {
             .put(extraSettings)
             .build();
         settingsRef = new AtomicReference<>(combined);
+        client = stubClient();
         coordinator = KeyRotationCoordinator.create(
             clusterService,
             threadPool,
@@ -149,7 +209,8 @@ public class KeyRotationCoordinatorTests extends ESTestCase {
             encryptionService,
             handlers,
             settingsRef::get,
-            NO_OP_ENCRYPTION
+            pekEncryption,
+            client
         );
     }
 
@@ -190,6 +251,332 @@ public class KeyRotationCoordinatorTests extends ESTestCase {
         coordinator.onClusterStateChanged(new ClusterChangedEvent("test", next, prev));
 
         verify(taskQueue).submitTask(eq("install-project-encryption-key"), isA(KeyRotationCoordinator.InstallKeyTask.class), any());
+    }
+
+    /** The master installs the first key only once every node can persist it, and asks again until they can. */
+    public void testInstallWaitsUntilEveryNodeCanPersistTheKey() {
+        installWaitingForOther().run();
+
+        assertEquals(Set.of("local-ephemeral", "other-ephemeral"), submittedInstall().readyNodeIds());
+        assertEquals(Set.of(), coordinator.nodesThatCannotPersist());
+    }
+
+    /** On stateless with passwords from cluster secrets every node has the same password, so the master installs without asking. */
+    public void testInstallWithoutAskingNodesWhenPasswordsComeFromClusterSecretsOnStateless() throws IOException {
+        nodeSettings = Settings.builder().put(DiscoveryNode.STATELESS_ENABLED_SETTING_NAME, true).build();
+        ClusterState state = EncryptionIntegTestUtils.withClusterSecrets(
+            clusterStateWith(null, true),
+            ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY,
+            "v1"
+        );
+        setup(state, 0L, TimeValue.timeValueDays(30), TimeValue.timeValueMinutes(1), featureAvailable());
+        canPersist = node -> false;
+
+        coordinator.onClusterStateChanged(new ClusterChangedEvent("test", state, state));
+
+        assertNull(submittedInstall().readyNodeIds());
+    }
+
+    /** A node that is no longer the elected master reports no nodes, although its last check named some. */
+    public void testNodesWithoutPasswordEmptyOnceNoLongerMaster() {
+        installWaitingForOther();
+
+        when(clusterService.state()).thenReturn(clusterStateWith(null, false));
+        assertEquals(Set.of(), coordinator.nodesThatCannotPersist());
+    }
+
+    /** With passwords from cluster secrets the master still checks that it can use its own, such as one too short for FIPS. */
+    public void testNoInstallWhenMasterCannotUsePasswordFromClusterSecrets() throws IOException {
+        nodeSettings = Settings.builder().put(DiscoveryNode.STATELESS_ENABLED_SETTING_NAME, true).build();
+        pekEncryption = TestPekEncryption.PASSWORD_TOO_SHORT;
+        ClusterState state = EncryptionIntegTestUtils.withClusterSecrets(
+            clusterStateWith(null, true),
+            ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY,
+            "v1"
+        );
+        setup(state, 0L, TimeValue.timeValueDays(30), TimeValue.timeValueMinutes(1), featureAvailable());
+
+        MockLog.assertThatLogger(
+            () -> coordinator.onClusterStateChanged(new ClusterChangedEvent("test", state, state)),
+            KeyRotationCoordinator.class,
+            new MockLog.SeenEventExpectation(
+                "gives the reason",
+                KeyRotationCoordinator.class.getName(),
+                Level.WARN,
+                "project encryption key not installed yet: the elected master cannot persist it (password too short)"
+            )
+        );
+        verify(taskQueue, never()).submitTask(anyString(), any(), any());
+        assertEquals(Set.of("local"), coordinator.nodesThatCannotPersist());
+    }
+
+    /** A node that persists cluster state restarting, here with a password, ends the wait for the retry. */
+    public void testInstallRetriedWhenANodeThatPersistsClusterStateRestarts() {
+        Runnable scheduledRetry = installWaitingForOther();
+
+        ClusterState state = clusterStateWith(null, true);
+        DiscoveryNode otherRestarted = DiscoveryNodeUtils.builder("other").name("other").ephemeralId("other-restarted").build();
+        ClusterState restarted = ClusterState.builder(state)
+            .nodes(DiscoveryNodes.builder(state.nodes()).remove("other").add(otherRestarted))
+            .build();
+        when(clusterService.state()).thenReturn(restarted);
+        coordinator.onClusterStateChanged(new ClusterChangedEvent("test", restarted, state));
+        assertEquals("readiness of the restarted node", Set.of("local-ephemeral", "other-restarted"), submittedInstall().readyNodeIds());
+
+        scheduledRetry.run();
+        verify(taskQueue, times(1)).submitTask(anyString(), any(), any());
+    }
+
+    /** A secure settings reload on the master, as for a cluster-wide reload, ends the wait for the retry. */
+    public void testInstallRetriedOnReload() {
+        Runnable scheduledRetry = installWaitingForOther();
+
+        coordinator.reload();
+        assertEquals("installed by the reload", Set.of("local-ephemeral", "other-ephemeral"), submittedInstall().readyNodeIds());
+
+        scheduledRetry.run();
+        verify(taskQueue, times(1)).submitTask(
+            eq("install-project-encryption-key"),
+            isA(KeyRotationCoordinator.InstallKeyTask.class),
+            any()
+        );
+    }
+
+    /** A node that joins during a check that then succeeds is checked right away, since the install task drops the install for it. */
+    public void testInstallRecheckedWhenANodeJoinsDuringASuccessfulCheck() {
+        ClusterState state = clusterStateWith(null, true);
+        setup(state, 0L, TimeValue.timeValueDays(30), TimeValue.timeValueMinutes(1), featureAvailable());
+        holdChecks = true;
+        coordinator.onClusterStateChanged(new ClusterChangedEvent("test", state, state));
+
+        DiscoveryNode joined = DiscoveryNodeUtils.builder("joined").name("joined").ephemeralId("joined-ephemeral").build();
+        ClusterState withJoined = ClusterState.builder(state).nodes(DiscoveryNodes.builder(state.nodes()).add(joined)).build();
+        when(clusterService.state()).thenReturn(withJoined);
+        coordinator.onClusterStateChanged(new ClusterChangedEvent("test", withJoined, state));
+        assertEquals("one check at a time", 1, heldChecks.size());
+
+        heldChecks.remove(0).run();
+        assertEquals("checked again once the first check completed", 1, heldChecks.size());
+        heldChecks.remove(0).run();
+        ArgumentCaptor<KeyRotationCoordinator.KeyRotationTask> tasks = ArgumentCaptor.forClass(
+            KeyRotationCoordinator.KeyRotationTask.class
+        );
+        verify(taskQueue, times(2)).submitTask(eq("install-project-encryption-key"), tasks.capture(), any());
+        assertEquals(
+            Set.of("local-ephemeral", "other-ephemeral", "joined-ephemeral"),
+            ((KeyRotationCoordinator.InstallKeyTask) tasks.getValue()).readyNodeIds()
+        );
+    }
+
+    /**
+     * Joins, reloads and nodes getting their password, interleaved in random order with the forked work and the readiness checks. However
+     * they interleave, one check runs at a time, and once every node has a password the key is installed for the nodes then in the cluster.
+     */
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    public void testInstallsOnceEveryNodeIsReadyHoweverEventsInterleave() {
+        DeterministicTaskQueue queue = new DeterministicTaskQueue();
+        AtomicReference<ClusterState> current = new AtomicReference<>(clusterStateWith(null, true));
+        Set<String> withPassword = new HashSet<>(Set.of("local"));
+        AtomicInteger checksInFlight = new AtomicInteger();
+
+        taskQueue = mock(MasterServiceTaskQueue.class);
+        clusterService = mock(ClusterService.class);
+        when(clusterService.state()).thenAnswer(invocation -> current.get());
+        when(clusterService.getSettings()).thenReturn(Settings.EMPTY);
+        MasterServiceTaskQueue rawQueue = taskQueue;
+        when(clusterService.createTaskQueue(anyString(), any(), any())).thenReturn(rawQueue);
+        client = mock(Client.class);
+        doAnswer(invocation -> {
+            TransportNodesCanPersistKeyAction.Request request = invocation.getArgument(1);
+            ActionListener<TransportNodesCanPersistKeyAction.Response> listener = invocation.getArgument(2);
+            assertEquals("one check at a time", 1, checksInFlight.incrementAndGet());
+            queue.scheduleNow(() -> {
+                checksInFlight.decrementAndGet();
+                listener.onResponse(
+                    new TransportNodesCanPersistKeyAction.Response(
+                        CLUSTER_NAME,
+                        request.nodes()
+                            .stream()
+                            .map(n -> new TransportNodesCanPersistKeyAction.NodeResponse(n, withPassword.contains(n.getId())))
+                            .toList(),
+                        List.of()
+                    )
+                );
+            });
+            return null;
+        }).when(client).execute(any(), any(), any());
+        coordinator = KeyRotationCoordinator.create(
+            clusterService,
+            queue.getThreadPool(),
+            DefaultProjectResolver.INSTANCE,
+            featureAvailable(),
+            mock(EncryptionService.class),
+            List.of(),
+            KeyRotationCoordinatorTests::settingsWithActivePassword,
+            NO_OP_ENCRYPTION,
+            client
+        );
+
+        List<Runnable> events = new ArrayList<>();
+        events.add(() -> coordinator.onClusterStateChanged(new ClusterChangedEvent("test", current.get(), current.get())));
+        events.add(() -> {
+            ClusterState previous = current.get();
+            DiscoveryNode joined = DiscoveryNodeUtils.builder("joined").name("joined").ephemeralId("joined-ephemeral").build();
+            current.set(ClusterState.builder(previous).nodes(DiscoveryNodes.builder(previous.nodes()).add(joined)).build());
+            coordinator.onClusterStateChanged(new ClusterChangedEvent("test", current.get(), previous));
+        });
+        events.add(() -> withPassword.add("other"));
+        events.add(() -> withPassword.add("joined"));
+        for (int i = between(1, 3); i > 0; i--) {
+            events.add(coordinator::reload);
+        }
+        Collections.shuffle(events, random());
+        for (Runnable event : events) {
+            event.run();
+            while (queue.hasRunnableTasks() && randomBoolean()) {
+                queue.runRandomTask();
+            }
+            if (queue.hasRunnableTasks() == false && queue.hasDeferredTasks() && randomBoolean()) {
+                queue.advanceTime();
+            }
+        }
+        queue.runAllTasksInTimeOrder();
+
+        ArgumentCaptor<KeyRotationCoordinator.KeyRotationTask> tasks = ArgumentCaptor.forClass(
+            KeyRotationCoordinator.KeyRotationTask.class
+        );
+        verify(taskQueue, atLeastOnce()).submitTask(eq("install-project-encryption-key"), tasks.capture(), any());
+        assertEquals(
+            Set.of("local-ephemeral", "other-ephemeral", "joined-ephemeral"),
+            ((KeyRotationCoordinator.InstallKeyTask) tasks.getValue()).readyNodeIds()
+        );
+    }
+
+    /** The nodes that can't persist the key are named again only when they change. */
+    public void testWarnsAboutNodesThatCannotPersistOnlyWhenTheyChange() {
+        ClusterState state = clusterStateWith(null, true);
+        setup(state, 0L, TimeValue.timeValueDays(30), TimeValue.timeValueMinutes(1), featureAvailable());
+        canPersist = node -> node.getId().equals("other") == false;
+        coordinator.onClusterStateChanged(new ClusterChangedEvent("test", state, state));
+
+        MockLog.assertThatLogger(
+            () -> lastScheduledRetry().run(),
+            KeyRotationCoordinator.class,
+            new MockLog.UnseenEventExpectation("not repeated", KeyRotationCoordinator.class.getName(), Level.WARN, "*cannot persist it*")
+        );
+        canPersist = node -> false;
+        MockLog.assertThatLogger(
+            () -> lastScheduledRetry().run(),
+            KeyRotationCoordinator.class,
+            new MockLog.SeenEventExpectation(
+                "names the changed nodes",
+                KeyRotationCoordinator.class.getName(),
+                Level.WARN,
+                "project encryption key not installed yet: nodes [local, other] cannot persist it*"
+            )
+        );
+    }
+
+    /** A node that doesn't answer the readiness check blocks the install, and is named once. */
+    public void testInstallWaitsForEveryNodeToAnswer() {
+        ClusterState state = clusterStateWith(null, true);
+        setup(state, 0L, TimeValue.timeValueDays(30), TimeValue.timeValueMinutes(1), featureAvailable());
+
+        answers = node -> node.getId().equals("other") == false;
+        MockLog.assertThatLogger(
+            () -> coordinator.onClusterStateChanged(new ClusterChangedEvent("test", state, state)),
+            KeyRotationCoordinator.class,
+            new MockLog.SeenEventExpectation(
+                "names the node",
+                KeyRotationCoordinator.class.getName(),
+                Level.WARN,
+                "project encryption key not installed yet: nodes [other] did not report whether they can persist it*"
+            )
+        );
+        assertEquals("only nodes that answered no are reported as without a password", Set.of(), coordinator.nodesThatCannotPersist());
+        MockLog.assertThatLogger(
+            () -> lastScheduledRetry().run(),
+            KeyRotationCoordinator.class,
+            new MockLog.UnseenEventExpectation("not repeated", KeyRotationCoordinator.class.getName(), Level.WARN, "*did not report*")
+        );
+        verify(taskQueue, never()).submitTask(anyString(), any(), any());
+
+        answers = node -> true;
+        lastScheduledRetry().run();
+        verify(taskQueue).submitTask(eq("install-project-encryption-key"), isA(KeyRotationCoordinator.InstallKeyTask.class), any());
+    }
+
+    /**
+     * While a node is on a version without the readiness check, no node is asked, since a node that receives an unknown action fails an
+     * assertion. The master warns once and waits for the upgrade.
+     */
+    public void testInstallWaitsForNodesOnOlderVersionsWithoutAskingThem() {
+        ClusterState state = clusterStateWith(null, true);
+        FeatureService featureService = mock(FeatureService.class);
+        when(featureService.clusterHasFeature(any(), eq(ProjectEncryptionKeyService.PROJECT_ENCRYPTION_KEY_FEATURE))).thenReturn(true);
+        setup(state, 0L, TimeValue.timeValueDays(30), TimeValue.timeValueMinutes(1), featureService);
+
+        MockLog.assertThatLogger(
+            () -> coordinator.onClusterStateChanged(new ClusterChangedEvent("test", state, state)),
+            KeyRotationCoordinator.class,
+            new MockLog.SeenEventExpectation(
+                "warns about the upgrade",
+                KeyRotationCoordinator.class.getName(),
+                Level.WARN,
+                "project encryption key not installed yet: some nodes are on a version that can't report whether they can persist it*"
+            )
+        );
+        MockLog.assertThatLogger(
+            () -> lastScheduledRetry().run(),
+            KeyRotationCoordinator.class,
+            new MockLog.UnseenEventExpectation("not repeated", KeyRotationCoordinator.class.getName(), Level.WARN, "*on a version*")
+        );
+        verify(client, never()).execute(any(), any(), any());
+        verify(taskQueue, never()).submitTask(anyString(), any(), any());
+    }
+
+    private Runnable lastScheduledRetry() {
+        ArgumentCaptor<Runnable> retry = ArgumentCaptor.forClass(Runnable.class);
+        verify(threadPool, atLeastOnce()).schedule(retry.capture(), eq(KeyRotationCoordinator.PERSIST_CHECK_INTERVAL), any());
+        return retry.getValue();
+    }
+
+    /**
+     * Starts an install while node "other" cannot persist the key, so that nothing is submitted, then lets every node persist it.
+     * Returns the retry scheduled after {@link KeyRotationCoordinator#PERSIST_CHECK_INTERVAL}.
+     */
+    private Runnable installWaitingForOther() {
+        ClusterState state = clusterStateWith(null, true);
+        setup(state, 0L, TimeValue.timeValueDays(30), TimeValue.timeValueMinutes(1), featureAvailable());
+        canPersist = node -> node.getId().equals("other") == false;
+        MockLog.assertThatLogger(
+            () -> coordinator.onClusterStateChanged(new ClusterChangedEvent("test", state, state)),
+            KeyRotationCoordinator.class,
+            new MockLog.SeenEventExpectation(
+                "names the node",
+                KeyRotationCoordinator.class.getName(),
+                Level.WARN,
+                "project encryption key not installed yet: nodes [other] cannot persist it*"
+            )
+        );
+        verify(taskQueue, never()).submitTask(anyString(), any(), any());
+        assertEquals("reported by the health indicator", Set.of("other"), coordinator.nodesThatCannotPersist());
+        ArgumentCaptor<Runnable> retry = ArgumentCaptor.forClass(Runnable.class);
+        verify(threadPool).schedule(retry.capture(), eq(KeyRotationCoordinator.PERSIST_CHECK_INTERVAL), any());
+        canPersist = node -> true;
+        return retry.getValue();
+    }
+
+    private KeyRotationCoordinator.InstallKeyTask submittedInstall() {
+        ArgumentCaptor<KeyRotationCoordinator.KeyRotationTask> task = ArgumentCaptor.forClass(KeyRotationCoordinator.KeyRotationTask.class);
+        verify(taskQueue).submitTask(eq("install-project-encryption-key"), task.capture(), any());
+        return (KeyRotationCoordinator.InstallKeyTask) task.getValue();
+    }
+
+    private static FeatureService featureAvailable() {
+        FeatureService featureService = mock(FeatureService.class);
+        when(featureService.clusterHasFeature(any(), any())).thenReturn(true);
+        return featureService;
     }
 
     public void testInstallNotSubmittedWhenActivePasswordMissing() {
@@ -746,7 +1133,7 @@ public class KeyRotationCoordinatorTests extends ESTestCase {
     }
 
     private static SimpleBatchedExecutor<KeyRotationCoordinator.KeyRotationTask, Void> newExecutor(long now) {
-        return new KeyRotationCoordinator.KeyRotationExecutor(DefaultProjectResolver.INSTANCE, NO_OP_ENCRYPTION);
+        return new KeyRotationCoordinator.KeyRotationExecutor(DefaultProjectResolver.INSTANCE, NO_OP_ENCRYPTION, false);
     }
 
     private static ActionListener<Void> listenerCapturingResponses(AtomicInteger counter) {

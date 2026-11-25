@@ -39,6 +39,13 @@ To let a node persist the key to disk, it needs a password configured as a [secu
 
 These settings are node-local. Configure a different password value on each node. Password IDs can be the same across nodes.
 
+Every master-eligible and data node needs a password. These nodes write cluster state to disk, and a node that can't persist the key can't persist cluster state at all. Other nodes, such as dedicated coordinating nodes, don't need one. Starting with {{es}} 9.5.8 and 9.6.1, {{es}} enforces this:
+
+* {{es}} creates the cluster state encryption key only once every master-eligible and data node has a password configured. Until then, the elected master logs a warning that names the nodes without one, reports them in its health report, and checks again periodically. During a rolling upgrade it also waits until every node is upgraded, and logs a separate warning while it does.
+* Once the key exists, a master-eligible or data node without a password can't join the cluster. It logs a message containing `cannot join the cluster: the cluster uses a cluster state encryption key` and keeps retrying. Configure the password in its keystore and restart it, or reload its secure settings. During a rolling upgrade, a node that still runs an earlier version isn't checked when it joins, so configure the password before you restart a node that doesn't have one.
+* {{es}} rejects a secure settings reload that would remove the password from a master-eligible or data node, even before the key exists, since the elected master might already be creating it. To remove the password, update the keystore and restart the node. After a restart, a node without a password can't join the cluster once the key exists, until you configure the password again.
+* A password that's configured but can't be used, such as one shorter than 14 characters in FIPS mode, counts as missing.
+
 :::{warning}
 Add both settings to every node's keystore before you reload secure settings on any node, and before any new node joins. A node without the password can't save cluster state. Refer to [known issues](/release-notes/known-issues.md#elasticsearch-9.6.0-known-issues).
 :::
@@ -116,6 +123,8 @@ Don't reset the cluster state encryption key to recover. Adding the password to 
 
 You don't need to configure an encryption password to upgrade an existing deployment. If no password is configured after the upgrade, the cluster remains healthy and reports that cluster state encryption is not configured. Because encryption is required by default, {{es}} rejects attempts to store feature-managed secrets with an HTTP `503` response until a password is configured.
 
+If the deployment already has a cluster state encryption key, check that every master-eligible and data node has a password before you upgrade to {{es}} 9.5.8, 9.6.1, or later. On earlier versions, a data node without a password logs `cannot wrap PEK for disk` errors but stays in the cluster. After the upgrade, that node can't rejoin the cluster when it restarts, until you configure the password. To find and fix such nodes, follow [Recover a node that's missing the password](#cluster-state-encryption-recover-missing-password).
+
 * **Self-managed deployments:** Automatic security setup doesn't run again during an upgrade. Before a feature first stores a managed secret, [configure the password on every node](#cluster-state-encryption-configure-password). A restart isn't required.
 * **{{eck}} deployments:** ECK doesn't provision the password automatically during an upgrade. Before a feature first stores a managed secret, configure `cluster.state.encryption.password.<id>` and `cluster.state.encryption.active_password_id` through [ECK secure settings](docs-content://deploy-manage/security/k8s-secure-settings.md), then call `POST /_nodes/reload_secure_settings`. A restart isn't required.
 * **{{ech}} and {{ece}} deployments:** When an existing deployment is upgraded to 9.5 or later, the control plane provisions the password and reloads the secure settings automatically.
@@ -167,7 +176,9 @@ You can rotate each node's password independently without restarting {{es}}. The
 The `cluster_state_encryption` health indicator reports on the status of the cluster state encryption:
 
 * **Green**: encryption is either working normally, or hasn't been configured (which is expected on most self-managed clusters that haven't set a password).
-* **Yellow**: a password is missing where one is required, a node can't persist the key to disk, or {{es}} failed to decrypt the key.
+* **Yellow**: a password is missing where one is required, a master-eligible or data node can't persist the key to disk, {{es}} failed to decrypt the key, or the elected master is waiting for nodes without a password before it creates the key.
+
+The health report is calculated by the node that receives the request. Only the elected master knows which nodes it's waiting for: send the request to the elected master to see them in `nodes_without_password`.
 
 ## Reset the cluster state encryption key [cluster-state-encryption-key-reset]
 

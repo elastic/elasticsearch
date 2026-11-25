@@ -171,8 +171,10 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
                         return new CompetitiveDISIBuilder(this) {
                             @Override
                             protected void setScorer(Scorable scorer) throws IOException {
-                                // The queue can be full from an earlier segment, and no document before the tail is competitive
-                                updateCompetitiveIterator();
+                                // The tail holds the smallest values of the segment, so it does not need a full queue. Set it before
+                                // scoring starts: a dense match-all scorer can collect the whole segment in one call, and then an
+                                // update during collection comes too late. The caller must not need the collector to count hits.
+                                doUpdateCompetitiveIterator();
                             }
 
                             @Override

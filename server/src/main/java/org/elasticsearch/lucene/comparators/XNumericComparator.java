@@ -199,7 +199,7 @@ public abstract class XNumericComparator<T extends Number> extends FieldComparat
 
         protected abstract int docCount();
 
-        protected final void updateCompetitiveIterator() throws IOException {
+        final void updateCompetitiveIterator() throws IOException {
             if (hitsThresholdReached == false) {
                 return;
             }

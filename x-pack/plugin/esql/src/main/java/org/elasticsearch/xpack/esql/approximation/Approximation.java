@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.approximation;
 import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
@@ -24,6 +25,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunct
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountApproximate;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
@@ -61,6 +63,10 @@ import java.util.List;
  * small, the probability is increased until a good probability is reached. This
  * final probability is used to compute the probability using for approximating
  * the original query.
+ * <p>
+ * In a time-series query ({@code TS ... | STATS ...}), the rows are counted up to the
+ * time-series aggregate, which aggregates each time series, because whole time series
+ * are sampled before it (see {@link ApproximationPlan}).
  */
 public class Approximation implements ApproximationDriver {
 
@@ -203,6 +209,7 @@ public class Approximation implements ApproximationDriver {
             List.of(),
             List.of(new Alias(Source.EMPTY, Attribute.rawTemporaryName("source_count"), COUNT_ALL_ROWS_EXACT))
         );
+        sourceCountPlan = withStandardIndexMode(sourceCountPlan);
         sourceCountPlan.setOptimized();
         return sourceCountPlan;
     }
@@ -293,6 +300,7 @@ public class Approximation implements ApproximationDriver {
             }
             return plan;
         });
+        countPlan = withStandardIndexMode(countPlan);
         countPlan.setOptimized();
         return countPlan;
     }
@@ -387,5 +395,17 @@ public class Approximation implements ApproximationDriver {
         };
         countResult.pages().getFirst().close();
         return rowCount;
+    }
+
+    /**
+     * For time series approximation, the number of rows arriving at the TimeSeriesAggregate
+     * (the first Aggregate) is relevant for determining the sample probability. That's most
+     * efficiently obtained in standard index mode.
+     */
+    private static LogicalPlan withStandardIndexMode(LogicalPlan plan) {
+        return plan.transformUp(
+            EsRelation.class,
+            relation -> relation.indexMode() == IndexMode.TIME_SERIES ? relation.withIndexMode(IndexMode.STANDARD) : relation
+        );
     }
 }

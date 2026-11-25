@@ -47,16 +47,20 @@ import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
 import org.elasticsearch.xpack.esql.plan.logical.NamedSubquery;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
+import org.elasticsearch.xpack.esql.plan.logical.PackDims;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
 import org.elasticsearch.xpack.esql.plan.logical.RegisteredDomain;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.Sample;
 import org.elasticsearch.xpack.esql.plan.logical.SampledAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.SampledTimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Subquery;
+import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.UnpackDims;
 import org.elasticsearch.xpack.esql.plan.logical.UriParts;
 import org.elasticsearch.xpack.esql.plan.logical.UserAgent;
 import org.elasticsearch.xpack.esql.plan.logical.ViewSubquery;
@@ -85,8 +89,10 @@ import java.util.Set;
  *        {@code STATS}; with {@code FORK}, either {@code FROM | FORK (...) | STATS}
  *        (one {@code STATS} after the fork, none inside branches) or
  *        {@code FROM | STATS | FORK (...)} (exactly one {@code STATS} per branch)
+ *   <li> for a time-series query ({@code TS ... | STATS ...}) a single
+ *        {@link TimeSeriesAggregate} before the {@code STATS} is required
  *   <li> the other processing commands are from the supported set
- *        ({@link ApproximationVerifier#SUPPORTED_COMMANDS})
+ *        ({@link ApproximationVerifier#SUPPORTED_COMMANDS});
  *   <li> the aggregate functions are from the supported set
  *        ({@link ApproximationVerifier#SUPPORTED_SINGLE_VALUED_AGGS} and
  *         {@link ApproximationVerifier#SUPPORTED_MULTIVALUED_AGGS})
@@ -98,6 +104,7 @@ public class ApproximationVerifier {
     public record QueryProperties(Boolean hasGrouping, Boolean preservesRows, List<QueryProperties> forkBranchProperties) {}
 
     private static final TransportVersion TV_LOOKUP_JOIN = TransportVersion.fromName("esql_approximation_lookup_join");
+    private static final TransportVersion TV_TIME_SERIES = TransportVersion.fromName("esql_approximation_time_series");
 
     /**
      * These processing commands are supported for query approximation.
@@ -132,6 +139,7 @@ public class ApproximationVerifier {
         new SimpleImmutableEntry<>(NamedSubquery.class, SupportedVersion.SUPPORTED_ON_ALL_NODES),
         new SimpleImmutableEntry<>(ViewSubquery.class, SupportedVersion.SUPPORTED_ON_ALL_NODES),
         new SimpleImmutableEntry<>(OrderBy.class, SupportedVersion.SUPPORTED_ON_ALL_NODES),
+        new SimpleImmutableEntry<>(PackDims.class, SupportedVersion.underConstruction(TV_TIME_SERIES)),
         new SimpleImmutableEntry<>(Project.class, SupportedVersion.SUPPORTED_ON_ALL_NODES),
         new SimpleImmutableEntry<>(RegexExtract.class, SupportedVersion.SUPPORTED_ON_ALL_NODES),
         new SimpleImmutableEntry<>(RegisteredDomain.class, SupportedVersion.SUPPORTED_ON_ALL_NODES),
@@ -139,14 +147,29 @@ public class ApproximationVerifier {
         new SimpleImmutableEntry<>(Row.class, SupportedVersion.SUPPORTED_ON_ALL_NODES),
         new SimpleImmutableEntry<>(Sample.class, SupportedVersion.SUPPORTED_ON_ALL_NODES),
         new SimpleImmutableEntry<>(SampledAggregate.class, SupportedVersion.SUPPORTED_ON_ALL_NODES),
+        new SimpleImmutableEntry<>(SampledTimeSeriesAggregate.class, SupportedVersion.underConstruction(TV_TIME_SERIES)),
         new SimpleImmutableEntry<>(StubRelation.class, SupportedVersion.SUPPORTED_ON_ALL_NODES),
         new SimpleImmutableEntry<>(Subquery.class, SupportedVersion.SUPPORTED_ON_ALL_NODES),
+        new SimpleImmutableEntry<>(TimeSeriesAggregate.class, SupportedVersion.underConstruction(TV_TIME_SERIES)),
         new SimpleImmutableEntry<>(TopN.class, SupportedVersion.SUPPORTED_ON_ALL_NODES),
         new SimpleImmutableEntry<>(TopNBy.class, SupportedVersion.SUPPORTED_ON_ALL_NODES),
         new SimpleImmutableEntry<>(UriParts.class, SupportedVersion.SUPPORTED_ON_ALL_NODES),
         new SimpleImmutableEntry<>(UnionAll.class, SupportedVersion.SUPPORTED_ON_ALL_NODES),
+        new SimpleImmutableEntry<>(UnpackDims.class, SupportedVersion.underConstruction(TV_TIME_SERIES)),
         new SimpleImmutableEntry<>(UserAgent.class, SupportedVersion.SUPPORTED_ON_ALL_NODES),
         new SimpleImmutableEntry<>(BranchPlan.class, SupportedVersion.SUPPORTED_ON_ALL_NODES)
+    );
+
+    /**
+     * These index modes of EsRelation are supported.
+     * <p>
+     * Note: LOOKUP is added to make query validation output nicer messages
+     * ("query with [LOOKUP JOIN ...] ..." instead of "query with [test_lookup] ...").
+     */
+    private static final Map<IndexMode, SupportedVersion> SUPPORTED_INDEX_MODES = Map.ofEntries(
+        new SimpleImmutableEntry<>(IndexMode.STANDARD, SupportedVersion.SUPPORTED_ON_ALL_NODES),
+        new SimpleImmutableEntry<>(IndexMode.LOOKUP, SupportedVersion.SUPPORTED_ON_ALL_NODES),
+        new SimpleImmutableEntry<>(IndexMode.TIME_SERIES, SupportedVersion.underConstruction(TV_TIME_SERIES))
     );
 
     /**
@@ -166,14 +189,6 @@ public class ApproximationVerifier {
     );
 
     /**
-     * These index modes of EsRelation are supported.
-     * <p>
-     * Note: LOOKUP is added to make query validation output nicer messages
-     * ("query with [LOOKUP JOIN ...] ..." instead of "query with [test_lookup] ...").
-     */
-    private static final Set<IndexMode> SUPPORTED_INDEX_MODES = Set.of(IndexMode.STANDARD, IndexMode.LOOKUP);
-
-    /**
      * These commands preserve all rows (may expand them, never drops any),
      * making it easier to predict the number of output rows.
      */
@@ -188,7 +203,12 @@ public class ApproximationVerifier {
         OrderBy.class,
         Project.class,
         RegexExtract.class,
-        Rerank.class
+        Rerank.class,
+        // In a time-series query, the rows are counted up to the time-series aggregate, so it
+        // and the commands between it and the STATS don't change the number of counted rows.
+        TimeSeriesAggregate.class,
+        SampledTimeSeriesAggregate.class,
+        PackDims.class
     );
 
     /**
@@ -241,6 +261,15 @@ public class ApproximationVerifier {
     }
 
     /**
+     * Whether the plan is a {@code STATS} command that can be approximated. The {@link TimeSeriesAggregate}
+     * of a time-series query is not: it aggregates per time series, and the {@code STATS} after it, which
+     * aggregates over the time series, is approximated.
+     */
+    private static boolean isStats(LogicalPlan plan) {
+        return plan instanceof Aggregate && plan instanceof TimeSeriesAggregate == false;
+    }
+
+    /**
      * Verifies that a plan is suitable for approximation.
      * @return the query properties relevant for approximation if it's suitable, or null otherwise
      * Adds warning headers as a side effect when the plan is not suitable
@@ -256,7 +285,7 @@ public class ApproximationVerifier {
 
     static QueryProperties verifyPlanOrThrow(LogicalPlan logicalPlan, TransportVersion minimumVersion) {
         // The plan must contain a STATS command.
-        if (logicalPlan.anyMatch(plan -> plan instanceof Aggregate) == false) {
+        if (logicalPlan.anyMatch(ApproximationVerifier::isStats) == false) {
             Location location = logicalPlan.collectLeaves().getFirst().source().source();
             throw new VerificationException(
                 "line {}:{}: approximation not supported: query must have [STATS] with aggregation function(s) that can be approximated",
@@ -266,14 +295,19 @@ public class ApproximationVerifier {
         }
         // Verify that all commands are supported.
         logicalPlan.forEachUp(plan -> {
-            boolean unsupportedIndexMode = plan instanceof EsRelation er && SUPPORTED_INDEX_MODES.contains(er.indexMode()) == false;
-            boolean isSupportedOnAllNodes = SUPPORTED_COMMANDS.containsKey(plan.getClass())
-                && SUPPORTED_COMMANDS.get(plan.getClass()).supportedOn(minimumVersion, Build.current().isSnapshot())
-                && unsupportedIndexMode == false;
+            SupportedVersion commandVersion = SUPPORTED_COMMANDS.get(plan.getClass());
+            SupportedVersion indexModeVersion = plan instanceof EsRelation er
+                ? SUPPORTED_INDEX_MODES.get(er.indexMode())
+                : SupportedVersion.SUPPORTED_ON_ALL_NODES;
+            boolean isSupportedOnAllNodes = commandVersion != null
+                && indexModeVersion != null
+                && commandVersion.supportedOn(minimumVersion, Build.current().isSnapshot())
+                && indexModeVersion.supportedOn(minimumVersion, Build.current().isSnapshot());
             if (isSupportedOnAllNodes == false) {
-                boolean isSupportedOnCoordinator = SUPPORTED_COMMANDS.containsKey(plan.getClass())
-                    && SUPPORTED_COMMANDS.get(plan.getClass()).supportedLocally()
-                    && unsupportedIndexMode == false;
+                boolean isSupportedOnCoordinator = commandVersion != null
+                    && indexModeVersion != null
+                    && commandVersion.supportedLocally()
+                    && indexModeVersion.supportedLocally();
                 // TODO: ideally just return the command from the source
                 // this can give bad messages (e.g. for subqueries) or long ones (many irrelevant extras)
                 String message = isSupportedOnCoordinator == false
@@ -308,13 +342,13 @@ public class ApproximationVerifier {
 
             MergePlan mergePlan = mergePlans.getFirst();
 
-            boolean statsInBranches = mergePlan.anyMatch(plan -> plan instanceof Aggregate);
+            boolean statsInBranches = mergePlan.anyMatch(ApproximationVerifier::isStats);
 
             if (statsInBranches == false) {
                 // When the merge is after the STATS, like
                 // - FROM index | FORK (...) (...) | STATS ...
                 // verify there's just one STATS, and verify as if there were no merge.
-                List<Aggregate> aggregates = logicalPlan.collect(Aggregate.class);
+                List<Aggregate> aggregates = logicalPlan.collect(Aggregate.class).stream().filter(ApproximationVerifier::isStats).toList();
                 if (aggregates.size() > 1) {
                     throw new ChainedStatsVerificationException(logicalPlan);
                 }
@@ -367,7 +401,7 @@ public class ApproximationVerifier {
         // this branch cannot be approximated, but other branches possibly can.
         Holder<VerificationException> verificationException = new Holder<>();
 
-        if (logicalPlan.anyMatch(plan -> plan instanceof Aggregate) == false) {
+        if (logicalPlan.anyMatch(ApproximationVerifier::isStats) == false) {
             return null;
         }
 
@@ -383,7 +417,7 @@ public class ApproximationVerifier {
                         )
                     );
                 }
-                if (plan instanceof Aggregate aggregate) {
+                if (plan instanceof Aggregate aggregate && isStats(aggregate)) {
                     // Verify that the aggregate functions are supported.
                     encounteredStats.set(true);
                     hasGrouping.set(aggregate.groupings().isEmpty() == false);
@@ -421,7 +455,7 @@ public class ApproximationVerifier {
                 }
             } else {
                 // Chained STATS commands are not supported.
-                if (plan instanceof Aggregate) {
+                if (isStats(plan)) {
                     throw new ChainedStatsVerificationException(plan);
                 }
             }

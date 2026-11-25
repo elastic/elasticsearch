@@ -7,8 +7,10 @@
 
 package org.elasticsearch.xpack.esql.approximation;
 
+import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.aggregation.QuantileStates;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
@@ -33,10 +35,12 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Percentile;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.ConfidenceInterval;
 import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.Random;
+import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.TsidHash;
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToInteger;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToLong;
+import org.elasticsearch.xpack.esql.expression.function.scalar.math.Floor;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvAppend;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCount;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvDifference;
@@ -60,6 +64,8 @@ import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.SampledAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.SampledTimeSeriesAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -315,6 +321,11 @@ public class ApproximationPlan {
      * During execution the {@code SAMPLED_STATS} is replaced on the data node by either
      * sampling the source rows and a normal {@code STATS} (with sample corrections applied
      * to intermediate state), or pushed down to Lucene without any sampling (if possible).
+     * <p>
+     * In a time-series query, whole time series are sampled instead of rows, so the rows of a
+     * time series must share their buckets. There, the bucket ids are hashes of the {@code _tsid}
+     * instead, with a random seed per trial:
+     * {@code MV_APPEND(FLOOR(TSID_HASH(_tsid, seed_0) * B), ... , FLOOR(TSID_HASH(_tsid, seed_T-1) * B))}.
      */
     public static LogicalPlan get(
         LogicalPlan logicalPlan,
@@ -359,6 +370,9 @@ public class ApproximationPlan {
 
         Holder<Integer> sampleProbabilityId = new Holder<>(0);
 
+        // In a time-series query, the sampled time-series aggregate, for the first STATS after it.
+        Holder<SampledTimeSeriesAggregate> sampledTimeSeriesAggregate = new Holder<>();
+
         LogicalPlan approximationPlan = logicalPlan.transformUp(plan -> {
             boolean inNonApproximableForkBranch = plansInNonApproximableForkBranch.contains(plan);
             if (inNonApproximableForkBranch) {
@@ -366,16 +380,42 @@ public class ApproximationPlan {
             }
             boolean encounteredStats = plan.children().stream().anyMatch(plansThatEncounteredStats::contains);
             if (encounteredStats == false) {
-                if (plan instanceof Aggregate == false) {
-                    // Commands before the first STATS function should be left unchanged.
-                    return plan;
-                } else {
-                    // The first STATS function should be replaced by a STATS with buckets
-                    // (for computing confidence intervals).
+                if (plan instanceof TimeSeriesAggregate timeSeriesAggregate) {
+                    // Replace TimeSeriesAggregate by SampledTimeSeriesAggregate, which samples
+                    // full time series with a probability.
                     Expression sampleProbability = new SampleProbabilityPlaceHolder(Source.EMPTY, sampleProbabilityId.get());
                     sampleProbabilityId.set(sampleProbabilityId.get() + 1);
-                    plan = sampleCorrectedAggregateAndBuckets((Aggregate) plan, sampleProbability, fieldBuckets, notRoundedExpressions);
+                    // The seed is picked here, so that all nodes sample the same time series.
+                    long seed = Randomness.get().nextLong();
+                    assert sampledTimeSeriesAggregate.get() == null;
+                    sampledTimeSeriesAggregate.set(SampledTimeSeriesAggregate.of(timeSeriesAggregate, sampleProbability, seed));
+                    return sampledTimeSeriesAggregate.get();
+                } else if (plan instanceof Aggregate aggregate) {
+                    // The first STATS function should be replaced by a STATS with buckets
+                    // (for computing confidence intervals), whose input rows are sampled with a probability.
+                    Expression sampleProbability;
+                    SampledTimeSeriesAggregate sampledTimeSeries = sampledTimeSeriesAggregate.get();
+                    if (sampledTimeSeries == null) {
+                        // The input rows are sampled with a new probability.
+                        sampleProbability = new SampleProbabilityPlaceHolder(Source.EMPTY, sampleProbabilityId.get());
+                        sampleProbabilityId.set(sampleProbabilityId.get() + 1);
+                    } else {
+                        // The time-series aggregate before it samples whole time series, so its output rows, which
+                        // are the input rows of the aggregate, are sampled with the same probability.
+                        sampleProbability = sampledTimeSeries.sampleProbability();
+                        sampledTimeSeriesAggregate.set(null);
+                    }
+                    plan = sampleCorrectedAggregateAndBuckets(
+                        aggregate,
+                        sampleProbability,
+                        sampledTimeSeries,
+                        fieldBuckets,
+                        notRoundedExpressions
+                    );
                     plansThatEncounteredStats.add(plan);
+                    return plan;
+                } else {
+                    // Commands before the first STATS function should be left unchanged.
                     return plan;
                 }
             } else {
@@ -387,6 +427,7 @@ public class ApproximationPlan {
                 return plan;
             }
         });
+        assert sampledTimeSeriesAggregate.get() == null : "time-series aggregate without STATS after it";
 
         // Add the confidence intervals for all fields with buckets.
         if (confidenceLevel != null) {
@@ -434,13 +475,13 @@ public class ApproximationPlan {
     private static LogicalPlan sampleCorrectedAggregateAndBuckets(
         Aggregate aggregate,
         Expression sampleProbability,
+        @Nullable SampledTimeSeriesAggregate sampledTimeSeriesAggregate,
         Map<NameId, List<Attribute>> fieldBuckets,
         Map<NameId, Attribute> notRoundedExpressions
     ) {
-        Expression randomBucketId = new Random(Source.EMPTY, Literal.integer(Source.EMPTY, BUCKET_COUNT));
-        Expression bucketIds = randomBucketId;
+        Expression bucketIds = bucketId(sampledTimeSeriesAggregate);
         for (int trialId = 1; trialId < TRIAL_COUNT; trialId++) {
-            bucketIds = new MvAppend(Source.EMPTY, bucketIds, randomBucketId);
+            bucketIds = new MvAppend(Source.EMPTY, bucketIds, bucketId(sampledTimeSeriesAggregate));
         }
         Alias bucketIdField = new Alias(Source.EMPTY, BUCKET_ID_COLUMN_NAME, bucketIds, null, true);
 
@@ -626,6 +667,25 @@ public class ApproximationPlan {
 
         plan = new Eval(Source.EMPTY, plan, postEvals);
         return new Project(Source.EMPTY, plan, projections);
+    }
+
+    /**
+     * The bootstrap bucket of an input row of the sampled aggregate in a trial.
+     * <p>
+     * For non-timeseries approximation, it's a random bucket, because the rows are sampled independently.
+     * For timeseries approximation, it's a hash of the {@code _tsid}, because whole series are sampled.
+     */
+    private static Expression bucketId(@Nullable SampledTimeSeriesAggregate sampledTimeSeriesAggregate) {
+        Literal bucketCount = Literal.integer(Source.EMPTY, BUCKET_COUNT);
+        if (sampledTimeSeriesAggregate == null) {
+            return new Random(Source.EMPTY, bucketCount);
+        }
+        Expression hash = new TsidHash(
+            Source.EMPTY,
+            sampledTimeSeriesAggregate.tsid(),
+            Literal.fromLong(Source.EMPTY, Randomness.get().nextLong())
+        );
+        return new ToInteger(Source.EMPTY, new Floor(Source.EMPTY, new Mul(Source.EMPTY, hash, bucketCount)));
     }
 
     /**
@@ -959,8 +1019,8 @@ public class ApproximationPlan {
     /**
      * Substitutes the {@link SampleProbabilityPlaceHolder} in the approximation plan
      * by the actual sample probability. If the sample probability is 1.0, the
-     * SampledAggregate is also replaced by a regular Aggregate, and the confidence
-     * interval is replaced by a trivial one.
+     * SampledAggregate is also replaced by a regular Aggregate, a SampledTimeSeriesAggregate
+     * by a regular TimeSeriesAggregate, and the confidence interval by a trivial one.
      */
     public static LogicalPlan substituteSampleProbability(LogicalPlan logicalPlan, double sampleProbability) {
         logicalPlan = logicalPlan.transformExpressionsDown(
@@ -969,6 +1029,7 @@ public class ApproximationPlan {
         );
         if (sampleProbability == 1.0) {
             logicalPlan = logicalPlan.transformDown(SampledAggregate.class, ApproximationPlan::replaceSampledAggregate);
+            logicalPlan = logicalPlan.transformDown(SampledTimeSeriesAggregate.class, SampledTimeSeriesAggregate::withoutSampling);
 
             // When there's no sampling: replace the confidence intervals by
             // trivial ones (lower bound and upper bound of the actual value,
@@ -1015,6 +1076,7 @@ public class ApproximationPlan {
             );
             if (sampleProbability == 1.0) {
                 child = child.transformDown(SampledAggregate.class, ApproximationPlan::replaceSampledAggregate);
+                child = child.transformDown(SampledTimeSeriesAggregate.class, SampledTimeSeriesAggregate::withoutSampling);
             }
 
             children.set(branchIndex, child);

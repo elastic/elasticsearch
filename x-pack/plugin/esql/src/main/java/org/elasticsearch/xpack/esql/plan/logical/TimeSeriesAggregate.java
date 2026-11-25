@@ -13,7 +13,9 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
@@ -21,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.expression.TypedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.expression.function.TimestampAware;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
@@ -182,6 +185,17 @@ public class TimeSeriesAggregate extends Aggregate implements TimestampAware {
     @Nullable
     public Bucket timeBucket() {
         return timeBucket;
+    }
+
+    /**
+     * The {@code _tsid} grouping: a time-series aggregate groups by the time series first, and optionally by the time bucket.
+     */
+    public Attribute tsid() {
+        return groupings().stream()
+            .map(Expressions::attribute)
+            .filter(attribute -> attribute != null && attribute.dataType() == DataType.TSID_DATA_TYPE)
+            .findFirst()
+            .orElseThrow(() -> new IllegalStateException("time-series aggregate without _tsid grouping: " + groupings()));
     }
 
     @Override

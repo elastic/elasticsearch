@@ -100,6 +100,7 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
     /**
      * Enables the match tail optimization if {@code sort} is ascending on {@code @timestamp} and the index is sorted by
      * descending {@code @timestamp}. The caller must check that the query matches all documents and has no {@code search_after}.
+     * The tail is set before the first hit, so the caller must also check that the collector does not filter or count hits.
      */
     public static void maybeMarkAsMatchTail(IndexSortConfig indexSortConfig, @Nullable Sort sort) {
         if (sort == null || sort.getSort().length == 0 || indexSortConfig.containsDescendingTimestampSort() == false) {

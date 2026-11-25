@@ -21,6 +21,7 @@ import org.apache.lucene.search.FieldComparator;
 import org.apache.lucene.search.LeafFieldComparator;
 import org.apache.lucene.search.LongValues;
 import org.apache.lucene.search.Pruning;
+import org.apache.lucene.search.Scorable;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.util.BitSet;
@@ -168,6 +169,12 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
                         int maxDoc = context.reader().maxDoc();
                         int start = Math.max(0, context.reader().numDocs() - numHits - 1);
                         return new CompetitiveDISIBuilder(this) {
+                            @Override
+                            protected void setScorer(Scorable scorer) throws IOException {
+                                // The queue can be full from an earlier segment, and no document before the tail is competitive
+                                updateCompetitiveIterator();
+                            }
+
                             @Override
                             protected int docCount() {
                                 return maxDoc; // missing values are never competitive

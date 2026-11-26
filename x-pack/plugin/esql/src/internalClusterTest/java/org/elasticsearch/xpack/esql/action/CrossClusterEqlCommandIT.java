@@ -19,7 +19,6 @@ import org.elasticsearch.action.search.TransportSearchAction;
 import org.elasticsearch.action.search.TransportSearchShardsAction;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.client.internal.Client;
-import org.elasticsearch.common.io.stream.NotSerializableExceptionWrapper;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.plugins.Plugin;
@@ -127,7 +126,7 @@ public class CrossClusterEqlCommandIT extends AbstractCrossClusterTestCase {
         Throwable located = ExceptionsHelper.unwrapCause(expectThrows(Exception.class, () -> runQuery(query, false).close()));
         assertThat(located, instanceOf(VerificationException.class));
         assertThat(ExceptionsHelper.status(located), equalTo(RestStatus.BAD_REQUEST));
-        assertThat(located.getSuppressed(), arrayContaining(instanceOf(NotSerializableExceptionWrapper.class)));
+        assertThat(located.getSuppressed(), arrayContaining(instanceOf(org.elasticsearch.xpack.eql.analysis.VerificationException.class)));
         assertThat(located.getMessage(), startsWith("line 1:1: EQL query failed with 2 problems:\n"));
         assertThat(located.getMessage(), containsString("\n    line 1:15 of the EQL query: Unknown column [process.nam]"));
         assertThat(located.getMessage(), containsString("\n    line 1:38 of the EQL query: Unknown column [zzz]"));

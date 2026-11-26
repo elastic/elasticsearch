@@ -79,10 +79,12 @@ public class StatelessEncryptionPasswordIT extends AbstractStatelessPluginIntegT
      * master-eligible node without one is refused at join until it has one.
      */
     public void testOnlyMasterEligibleNodesNeedPasswordFromKeystore() throws Exception {
-        // so that the joining node validates against the current state, not one the master cached before the key was installed
+        // the joining node validates against a state the master cached before the key was installed, so only the master rejects it
         String master = startMasterOnlyNode(
-            Settings.builder().put(JoinValidationService.JOIN_VALIDATION_CACHE_TIMEOUT_SETTING.getKey(), "1ms").build()
+            Settings.builder().put(JoinValidationService.JOIN_VALIDATION_CACHE_TIMEOUT_SETTING.getKey(), "1h").build()
         );
+        // so that the master has recovered its state and caches the one it validates the first join against
+        ensureStableCluster(1);
         String indexNode = startIndexNode();
         ensureStableCluster(2);
         reload(master);

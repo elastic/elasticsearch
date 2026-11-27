@@ -738,6 +738,12 @@ public final class QuerySettings {
             throw new VerificationException("Setting [" + def.name() + "] is only available in snapshot builds");
         }
 
+        // A snapshot-only setting doesn't exist on a release build, and nobody supplied it here: its default is not resolved either,
+        // so it doesn't show up in the query log or in the settings sent to other nodes.
+        if (def.snapshotOnly() && ctx.isSnapshot() == false) {
+            return;
+        }
+
         if (value != null) {
             // Validate only a value the user actually supplied — a registry default must never fail a query, and an
             // environment-gated validator (e.g. project_routing's cross-project check) would otherwise reject every

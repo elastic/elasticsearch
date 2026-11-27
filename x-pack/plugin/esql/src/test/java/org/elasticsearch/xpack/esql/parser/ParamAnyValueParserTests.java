@@ -52,6 +52,10 @@ public class ParamAnyValueParserTests extends ESTestCase {
      * builder on its own because the value is internal to the parsing: nothing reads it yet.
      */
     private static String valueAfterParsing(String query, @Nullable String contextValue) {
+        return valueAfterParsing(query, new QueryParams(), contextValue);
+    }
+
+    private static String valueAfterParsing(String query, QueryParams params, @Nullable String contextValue) {
         EsqlConfig config = new EsqlConfig(TEST_FUNCTION_REGISTRY);
         EsqlBaseLexer lexer = new EsqlBaseLexer(CharStreams.fromString(query));
         lexer.setEsqlConfig(config);
@@ -59,7 +63,7 @@ public class ParamAnyValueParserTests extends ESTestCase {
         parser.setEsqlConfig(config);
         AstBuilder builder = new AstBuilder(
             new ExpressionBuilder.ParsingContext(
-                new QueryParams(),
+                params,
                 new InferenceSettings(Settings.EMPTY),
                 null,
                 QueryPragmas.EMPTY,
@@ -153,13 +157,26 @@ public class ParamAnyValueParserTests extends ESTestCase {
         assertThat(valueAfterParsing("SET param_any_value = \"\"; ROW x = 1", "custom"), equalTo("custom"));
     }
 
-    public void testSetWithAParameterFails() {
-        QueryParams params = new QueryParams(List.of(paramAsConstant("v", "*")));
+    /** The value of the setting can be a parameter: its string value is the reserved one, as a literal would be. */
+    public void testSetWithAParameterOverridesTheValue() {
+        QueryParams named = new QueryParams(List.of(paramAsConstant("v", "custom")));
+        assertThat(valueAfterParsing("SET param_any_value = ?v; ROW x = 1", named, "__ANY__"), equalTo("custom"));
+        // it is read as any other value: the last one wins
+        assertThat(
+            valueAfterParsing("SET param_any_value = ?v; SET param_any_value = \"last\"; ROW x = 1", named, "__ANY__"),
+            equalTo("last")
+        );
+    }
+
+    public void testSetWithAParameterOfAnotherTypeKeepsTheValue() {
+        QueryParams params = new QueryParams(List.of(paramAsConstant("v", 1)));
+        assertThat(valueAfterParsing("SET param_any_value = ?v; ROW x = 1", params, "__ANY__"), equalTo("__ANY__"));
+        // the settings validation rejects it right after the parsing
         ParsingException e = expectThrows(
             ParsingException.class,
-            () -> parse(TEST_PARSER, "SET param_any_value = ?v; ROW x = 1", params, Map.of())
+            () -> TEST_PARSER.createStatement("SET param_any_value = ?v; ROW x = 1", params)
         );
-        assertThat(e.getMessage(), containsString("Setting [param_any_value] can't be set with a parameter"));
+        assertThat(e.getMessage(), containsString("Setting [param_any_value] must be of type KEYWORD"));
     }
 
     public void testSetWithAnotherTypeIsRejected() {

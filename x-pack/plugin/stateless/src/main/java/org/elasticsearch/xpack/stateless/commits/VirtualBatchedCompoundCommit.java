@@ -999,6 +999,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
      * @param output the output to write the bytes to
      * @throws IOException
      */
+    @Override
     public void getBytesByRange(final long offset, final long length, final OutputStream output) throws IOException {
         assert offset >= 0;
         assert length >= 0 : "invalid length " + length;

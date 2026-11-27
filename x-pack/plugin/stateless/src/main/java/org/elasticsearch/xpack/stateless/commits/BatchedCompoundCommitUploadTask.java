@@ -167,6 +167,7 @@ public class BatchedCompoundCommitUploadTask extends RetryableAction<BccUploadRe
             l.onResponse(new BccUploadResult(uploadedBcc, totalUploadTimeMs, attemptTiming.get()));
         }))) {
             if (cacheWarmedAttempted.compareAndSet(false, true)) {
+                assert virtualBcc.isFrozen();
                 cacheWarmingService.warmCacheBeforeUpload(virtualBcc, refCountingListener.acquire().delegateResponse((l, e) -> {
                     logger.warn(format("%s unexpected error warming cache for commit upload", shardId), e);
                     // A warm failure should not fail the upload

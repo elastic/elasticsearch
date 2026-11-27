@@ -58,8 +58,8 @@ import org.elasticsearch.xpack.stateless.cache.reader.SequentialRangeMissingHand
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
+import org.elasticsearch.xpack.stateless.commits.BlobUploadSource;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
-import org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.lucene.BlobCacheIndexInput;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 import org.elasticsearch.xpack.stateless.lucene.FileCacheKey;
@@ -600,11 +600,10 @@ public class SharedBlobCacheWarmingService {
         );
     }
 
-    public void warmCacheBeforeUpload(VirtualBatchedCompoundCommit vbcc, ActionListener<Void> listener) {
-        assert vbcc.isFrozen();
-        long totalSizeInBytes = vbcc.getTotalSizeInBytes();
+    public void warmCacheBeforeUpload(BlobUploadSource source, ActionListener<Void> listener) {
+        long totalSizeInBytes = source.length();
         long warmSize = Math.min(totalSizeInBytes, maxUploadPrewarmSize);
-        var cacheKey = new FileCacheKey(vbcc.getShardId(), vbcc.getPrimaryTermAndGeneration().primaryTerm(), vbcc.getBlobName());
+        var cacheKey = new FileCacheKey(source.shardId(), source.blob().primaryTerm(), source.blob().blobName());
         int endingRegion = cacheService.getEndingRegion(warmSize);
         int regionSize = cacheService.getRegionSize();
 
@@ -671,7 +670,11 @@ public class SharedBlobCacheWarmingService {
                                 }
                             }) {
                                 long absolutePos = regionOffset + relativePos;
-                                vbcc.getBytesByRange(absolutePos, Math.toIntExact(Math.min(len, totalSizeInBytes - regionOffset)), output);
+                                source.getBytesByRange(
+                                    absolutePos,
+                                    Math.toIntExact(Math.min(len, totalSizeInBytes - regionOffset)),
+                                    output
+                                );
                                 return null;
                             }
                         }),

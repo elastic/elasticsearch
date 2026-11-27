@@ -113,20 +113,6 @@ public class GoogleVertexAiChatCompletionTaskSettingsTests extends InferenceSett
     }
 
     @Override
-    protected GoogleVertexAiChatCompletionTaskSettings mutateInstance(GoogleVertexAiChatCompletionTaskSettings instance) throws IOException {
-        ThinkingConfig thinkingConfig = instance.thinkingConfig();
-        Integer maxTokens = instance.maxTokens();
-
-        switch (between(0, 1)) {
-            case 0 -> thinkingConfig = randomValueOtherThan(thinkingConfig, () -> new ThinkingConfig(randomInt()));
-            case 1 -> maxTokens = randomValueOtherThan(maxTokens, () -> randomNonNegativeIntOrNull());
-            default -> throw new AssertionError("Illegal randomisation branch");
-        }
-
-        return new GoogleVertexAiChatCompletionTaskSettings(thinkingConfig, maxTokens);
-    }
-
-    @Override
     protected GoogleVertexAiChatCompletionTaskSettings mutateInstanceForVersion(
         GoogleVertexAiChatCompletionTaskSettings instance,
         TransportVersion version

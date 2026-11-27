@@ -544,14 +544,19 @@ public class WildcardFieldMapper extends FieldMapper {
             }
 
             // Check for simple "match all expressions e.g. .*
-            Automaton a = AutomatonQueries.toRegexpAutomaton(
-                new Term(name(), value),
-                syntaxFlags,
-                matchFlags,
-                maxDeterminizedStates,
-                breakerOf(context)
-            );
-            if (Operations.isTotal(a)) { // Will match all
+            var matchesAllKey = new WildcardAutomatonCache.RegexpMatchesAll(value, syntaxFlags, matchFlags, maxDeterminizedStates);
+            Boolean matchesAll = WildcardAutomatonCache.get(matchesAllKey);
+            if (matchesAll == null) {
+                Automaton a = AutomatonQueries.toRegexpAutomaton(
+                    new Term(name(), value),
+                    syntaxFlags,
+                    matchFlags,
+                    maxDeterminizedStates,
+                    breakerOf(context)
+                );
+                matchesAll = WildcardAutomatonCache.put(matchesAllKey, Operations.isTotal(a));
+            }
+            if (matchesAll) { // Will match all
                 return existsQuery(context);
             }
 

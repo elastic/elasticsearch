@@ -141,6 +141,7 @@ import org.elasticsearch.index.analysis.IndexAnalyzers;
 import org.elasticsearch.index.analysis.TokenFilterFactory;
 import org.elasticsearch.index.analysis.TokenizerFactory;
 import org.elasticsearch.index.codec.CodecService;
+import org.elasticsearch.index.codec.ElasticsearchCodec;
 import org.elasticsearch.indices.IndicesModule;
 import org.elasticsearch.indices.analysis.AnalysisModule;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
@@ -579,10 +580,30 @@ public abstract class ESTestCase extends LuceneTestCase {
     public static final TestRule SUITE_UUID_SOURCE = new TestUUIDSourceRule();
 
     @BeforeClass
-    @SuppressForbidden(reason = "This replaces SuppressCodecs(\"*\")")
+    @SuppressForbidden(reason = "This needs to set the codec directly")
     public static void setDefaultCodec() {
+        ElasticsearchCodec codec = CodecService.createESDefaultCodec(null, BigArrays.NON_RECYCLING_INSTANCE, null);
+        // randomly add asserts to the formats
+        // this is best-effort, as codec loading is complicated and difficult to override
+        // take account of SuppressCodecs annotation on the test class
+        SuppressCodecs codecs = RandomizedContext.current().getTargetClass().getAnnotation(SuppressCodecs.class);
+        List<String> suppressed = codecs != null ? Arrays.asList(codecs.value()) : Collections.emptyList();
+        boolean assertingSuppressed = suppressed.contains("*") || suppressed.contains("Asserting");
+        if (!assertingSuppressed && randomBoolean()) {
+            var wrapper = new AssertingFormatWrapper();
+            codec.setWrapper(wrapper);
+            // also for codecs created by CodecService
+            CodecService.setCodecWrapper(wrapper);
+            // and for the codec instance possibly already loaded by ServiceLoader
+            ((ElasticsearchCodec) Codec.forName(codec.getName())).setWrapper(wrapper);
+        } else {
+            // remove any existing wrapper from previous tests in the same JVM
+            CodecService.setCodecWrapper(null);
+            ((ElasticsearchCodec) Codec.forName(codec.getName())).setWrapper(null);
+        }
+
         // this is not exhaustive - test that need something from MapperService should define the codec/format explicitly
-        Codec.setDefault(CodecService.createESDefaultCodec(null, BigArrays.NON_RECYCLING_INSTANCE, null));
+        Codec.setDefault(codec);
     }
 
     // setup mock filesystems for this test run. we change PathUtils

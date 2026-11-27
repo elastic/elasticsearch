@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.junit.BeforeClass;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
@@ -108,6 +109,58 @@ public class AnyParamGroupingParserTests extends ESTestCase {
     public void testKeysAreKeptWhenTheyAreAllThatIsThere() {
         Aggregate aggregate = aggregate("FROM t | STATS BY ??g, ??h", paramAsConstant("g", ANY), paramAsConstant("h", ANY));
         assertThat(keptMarkers(aggregate).stream().map(AnyParam::parameterText).toList(), contains("??g", "??h"));
+    }
+
+    public void testAnyKeyIsDroppedNextToANamedKeyThatIsKept() {
+        Aggregate aggregate = aggregate("FROM t | STATS BY ??g, k = ??h", paramAsConstant("g", ANY), paramAsConstant("h", ANY));
+        assertThat(groupingNames(aggregate), contains("k"));
+        List<AnyParam> markers = keptMarkers(aggregate);
+        assertThat(markers.stream().map(AnyParam::parameterText).toList(), contains("??h"));
+        assertThat(markers.getFirst().unresolvedMessage(), containsString("in a named BY key, as only an unnamed key can be dropped"));
+    }
+
+    public void testAnyKeyIsDroppedNextToAKeyThatIsAValueAndIsKept() {
+        Aggregate aggregate = aggregate("FROM t | STATS BY ??g, ?h", paramAsConstant("g", ANY), paramAsConstant("h", ANY));
+        assertThat(groupingNames(aggregate), contains("?h"));
+        List<AnyParam> markers = keptMarkers(aggregate);
+        assertThat(markers.stream().map(AnyParam::parameterText).toList(), contains("?h"));
+        assertThat(markers.getFirst().field(), equalTo(false));
+        assertThat(markers.getFirst().unresolvedMessage(), containsString("as a BY key that is a value"));
+    }
+
+    public void testSameParameterTwiceIsDroppedWhenThereIsAnAggregate() {
+        Aggregate aggregate = aggregate("FROM t | STATS c = COUNT(*) BY ??g, ??g", paramAsConstant("g", ANY));
+        assertThat(aggregate.groupings(), empty());
+        assertThat(aggregateNames(aggregate), contains("c"));
+    }
+
+    public void testSameParameterTwiceIsKeptWhenItIsAllThatIsThere() {
+        Aggregate aggregate = aggregate("FROM t | STATS BY ??g, ??g", paramAsConstant("g", ANY));
+        List<AnyParam> markers = keptMarkers(aggregate);
+        assertThat(markers.stream().map(AnyParam::parameterText).toList(), contains("??g", "??g"));
+        for (AnyParam marker : markers) {
+            assertThat(marker.unresolvedMessage(), containsString("would have no aggregate and no other key without it"));
+        }
+    }
+
+    /** The column of a key that was dropped is not there for a later command to use: the error says why. */
+    public void testLaterUseOfADroppedKeyIsReportedWithTheReasonItIsGone() {
+        LogicalPlan plan = TEST_PARSER.parseQuery("FROM t | STATS c = COUNT(*) BY ??g | SORT ??g", params(paramAsConstant("g", ANY)));
+        List<AnyParam> markers = new ArrayList<>();
+        plan.forEachExpressionDown(AnyParam.class, markers::add);
+        assertThat(markers.stream().map(AnyParam::parameterText).toList(), contains("??g"));
+        assertThat(markers.getFirst().unresolvedMessage(), containsString("can't be used as the column of a dropped BY key"));
+    }
+
+    public void testUseOfAKeyThatIsNotDroppedIsReportedWithTheGeneralReason() {
+        LogicalPlan plan = TEST_PARSER.parseQuery(
+            "FROM t | STATS c = COUNT(*) BY ??g | SORT ??h",
+            params(paramAsConstant("g", ANY), paramAsConstant("h", ANY))
+        );
+        List<AnyParam> markers = new ArrayList<>();
+        plan.forEachExpressionDown(AnyParam.class, markers::add);
+        assertThat(markers.stream().map(AnyParam::parameterText).toList(), contains("??h"));
+        assertThat(markers.getFirst().unresolvedMessage(), containsString("can't be used here"));
     }
 
     public void testNamedKeyIsKept() {

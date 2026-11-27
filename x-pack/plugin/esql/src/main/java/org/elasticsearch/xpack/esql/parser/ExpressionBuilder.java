@@ -84,6 +84,7 @@ import java.time.ZoneId;
 import java.time.temporal.TemporalAmount;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -183,9 +184,21 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
     @Nullable
     private String anyParamValue;
 
+    /**
+     * How the parameters that stood for a {@code BY} key that {@link #visitGrouping} dropped are written. The commands are visited
+     * in the order of the query, so a later use of the same parameter, as the column of that key, is reported with that reason
+     * instead of the general one.
+     */
+    private final Set<String> droppedAnyKeys = new HashSet<>();
+
     ExpressionBuilder(ParsingContext context) {
         this.context = context;
         this.anyParamValue = context.anyParamValue();
+    }
+
+    private AnyParam anyParam(Source source, boolean field) {
+        AnyParam any = new AnyParam(source, source.text(), anyParamValue(), field);
+        return droppedAnyKeys.contains(any.parameterText()) ? any.withReason("as the column of a dropped BY key") : any;
     }
 
     /** The value of {@code param_any_value} that applies to the statement being built, or {@code null} if none is recognized. */
@@ -253,7 +266,7 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
                     || ctx.getParent() instanceof EsqlBaseParser.IdentifierOrParameterContext;
                 throw anyParamError(anyParamValue, source, source.text(), name ? "as an identifier or pattern" : "in this position");
             }
-            return new AnyParam(source, source.text(), anyParamValue(), param.classification() == IDENTIFIER);
+            return anyParam(source, param.classification() == IDENTIFIER);
         }
         return visitParam(source, param);
     }
@@ -1429,6 +1442,13 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
      * "any group" is no group at all, as long as something else stays: an aggregate or another key. It would leave a
      * {@code STATS} that does nothing otherwise, so the key stays and is reported. A named key stays too, as it is a column
      * that the rest of the query can use. The {@code ?g} that stands for a value is not dropped either.
+     * <p>
+     * Dropping the key changes the shape of the result when the input has no rows: a {@code STATS} with a key gives no rows, and
+     * without any key it gives the one row of a global aggregation ({@code c = 0} for a {@code COUNT}). That is what "any group"
+     * means, as a {@code STATS} that has no group key at all.
+     * <p>
+     * The column of a dropped key isn't there for the commands after the {@code STATS}, so a later use of the same parameter is
+     * reported as the column of a dropped key, not as the general error.
      *
      * @param aggregateCount the number of aggregates of the command, which also stay as it is
      */
@@ -1475,6 +1495,11 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
                 }
             }
             if (aggregateCount > 0 || droppable.size() < list.size()) {
+                for (NamedExpression key : list) {
+                    if (droppable.contains(key)) {
+                        droppedAnyKeys.add(((AnyParam) ((Alias) key).child()).parameterText());
+                    }
+                }
                 list.removeIf(droppable::contains);
             } else {
                 list.replaceAll(k -> {
@@ -1636,7 +1661,7 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
         if (context.params().isAny(param, anyParamValue)) {
             // Where it is not an expression, the code that reads the name of the identifier rejects it
             Source source = source(ctx);
-            return new AnyParam(source, source.text(), anyParamValue(), true);
+            return anyParam(source, true);
         }
         if (param.classification() == PATTERN) {
             context.params.addParsingError(

@@ -11,6 +11,7 @@ package org.elasticsearch.discovery;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.coordination.Coordinator;
+import org.elasticsearch.cluster.coordination.JoinAttributeBarrier;
 import org.elasticsearch.cluster.coordination.LeaderHeartbeatService;
 import org.elasticsearch.cluster.coordination.PreVoteCollector;
 import org.elasticsearch.cluster.coordination.Reconfigurator;
@@ -221,6 +222,21 @@ public class DiscoveryModuleTests extends ESTestCase {
         Collection<BiConsumer<DiscoveryNode, ClusterState>> onJoinValidators = coordinator.getOnJoinValidators();
         assertEquals(2, onJoinValidators.size());
         assertTrue(onJoinValidators.contains(consumer));
+    }
+
+    public void testJoinAttributeBarrier() {
+        JoinAttributeBarrier barrier = (node, joinAttributes, state) -> {};
+        DiscoveryModule module = newModule(
+            Settings.builder().put(DiscoveryModule.DISCOVERY_TYPE_SETTING.getKey(), DiscoveryModule.MULTI_NODE_DISCOVERY_TYPE).build(),
+            List.of(),
+            List.of(new ClusterCoordinationPlugin() {
+                @Override
+                public JoinAttributeBarrier getJoinAttributeBarrier() {
+                    return barrier;
+                }
+            }, new ClusterCoordinationPlugin() {})
+        );
+        assertEquals(List.of(barrier), List.copyOf(module.getCoordinator().getJoinAttributeBarriers()));
     }
 
     public void testRejectsMultipleReconfigurators() {

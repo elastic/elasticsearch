@@ -1249,6 +1249,73 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
         }
     }
 
+    public void testNodeCannotJoinIfJoinAttributeBarrierRejectsIt() {
+        try (Cluster cluster = new Cluster(randomIntBetween(1, 3))) {
+            cluster.runRandomly();
+            cluster.stabilise();
+
+            final Set<DiscoveryNode> rejectedNodes = new HashSet<>();
+            final JoinAttributeBarrier barrier = (node, attributes, state) -> {
+                if (attributes.contains("test.can_join") == false) {
+                    rejectedNodes.add(node);
+                    throw new IllegalStateException("node cannot join");
+                }
+            };
+            cluster.clusterNodes.forEach(cn -> {
+                cn.joinAttributes.add("test.can_join");
+                cn.extraJoinAttributeBarriers.add(barrier);
+            });
+            List<ClusterNode> addedNodes = cluster.addNodes(randomIntBetween(1, 2));
+            addedNodes.forEach(cn -> cn.extraJoinAttributeBarriers.add(barrier));
+            cluster.runFor(10000, "failing join attribute barrier");
+            assertEquals(addedNodes.stream().map(ClusterNode::getLocalNode).collect(Collectors.toSet()), rejectedNodes);
+            assertTrue(addedNodes.stream().allMatch(ClusterNode::isCandidate));
+            final DiscoveryNodes leaderNodes = cluster.getAnyLeader().getLastAppliedClusterState().nodes();
+            assertTrue(addedNodes.stream().noneMatch(cn -> leaderNodes.nodeExists(cn.getLocalNode())));
+
+            addedNodes.forEach(cn -> cn.joinAttributes.add("test.can_join"));
+            cluster.stabilise();
+        }
+    }
+
+    /**
+     * After a full cluster restart, a voting node that the barrier rejects can still vote in the election, but the other two nodes form
+     * a cluster with or without it. A master doesn't check itself or the nodes already in the state it starts from, so the node without
+     * the attribute is in the cluster if it won an election first.
+     */
+    public void testClusterFormsAfterFullRestartIfJoinAttributeBarrierRejectsVotingNode() {
+        try (Cluster cluster = new Cluster(3)) {
+            cluster.runRandomly();
+            cluster.stabilise();
+
+            for (ClusterNode clusterNode : List.copyOf(cluster.clusterNodes)) {
+                clusterNode.close();
+                cluster.clusterNodes.replaceAll(cn -> cn == clusterNode ? cn.restartedNode() : cn);
+            }
+
+            final JoinAttributeBarrier barrier = (node, attributes, state) -> {
+                if (attributes.contains("test.can_join") == false) {
+                    throw new IllegalStateException("node cannot join");
+                }
+            };
+            final ClusterNode nodeWithoutAttribute = cluster.getAnyNode();
+            final List<ClusterNode> nodesWithAttribute = cluster.clusterNodes.stream().filter(cn -> cn != nodeWithoutAttribute).toList();
+            cluster.clusterNodes.forEach(cn -> cn.extraJoinAttributeBarriers.add(barrier));
+            nodesWithAttribute.forEach(cn -> cn.joinAttributes.add("test.can_join"));
+
+            cluster.runFor(DEFAULT_STABILISATION_TIME, "forming a cluster with a voting node the barrier rejects");
+
+            final DiscoveryNodes leaderNodes = cluster.getAnyLeader().getLastAppliedClusterState().nodes();
+            assertTrue(nodesWithAttribute.stream().allMatch(cn -> leaderNodes.nodeExists(cn.getLocalNode())));
+            if (leaderNodes.nodeExists(nodeWithoutAttribute.getLocalNode()) == false) {
+                assertTrue(nodeWithoutAttribute.isCandidate());
+            }
+
+            nodeWithoutAttribute.joinAttributes.add("test.can_join");
+            cluster.stabilise();
+        }
+    }
+
     @TestLogging(
         reason = "test includes assertions about Coordinator and JoinHelper logging",
         value = "org.elasticsearch.cluster.coordination.Coordinator:WARN,org.elasticsearch.cluster.coordination.JoinHelper:INFO"

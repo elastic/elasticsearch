@@ -175,6 +175,7 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
     private final FollowersChecker followersChecker;
     private final ClusterApplier clusterApplier;
     private final Collection<BiConsumer<DiscoveryNode, ClusterState>> onJoinValidators;
+    private final Collection<JoinAttributeBarrier> joinAttributeBarriers;
     @Nullable
     private volatile Releasable electionScheduler; // volatile so we can check if it's there from other threads
     @Nullable
@@ -221,6 +222,7 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
         SeedHostsProvider seedHostsProvider,
         ClusterApplier clusterApplier,
         Collection<BiConsumer<DiscoveryNode, ClusterState>> onJoinValidators,
+        Collection<JoinAttributeBarrier> joinAttributeBarriers,
         Random random,
         RerouteService rerouteService,
         ElectionStrategy electionStrategy,
@@ -239,6 +241,7 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
         this.masterService = masterService;
         this.allocationService = allocationService;
         this.onJoinValidators = NodeJoinExecutor.addBuiltInJoinValidators(onJoinValidators);
+        this.joinAttributeBarriers = List.copyOf(joinAttributeBarriers);
         this.singleNodeDiscovery = DiscoveryModule.isSingleNodeDiscovery(settings);
         this.electionStrategy = electionStrategy;
         this.joinReasonService = new JoinReasonService(transportService.getThreadPool().relativeTimeInMillisSupplier());
@@ -257,7 +260,8 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
             reconfigurator::maybeReconfigureAfterNewMasterIsElected,
             this::getLatestStoredStateAfterWinningAnElection,
             compatibilityVersions,
-            featureService
+            featureService,
+            joinAttributeBarriers
         );
         this.joinValidationService = new JoinValidationService(
             settings,
@@ -915,6 +919,7 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
                     joinRequest.getSourceNode(),
                     joinRequest.getCompatibilityVersions(),
                     joinRequest.getFeatures(),
+                    joinRequest.getJoinAttributes(),
                     joinListener
                 );
 
@@ -1822,6 +1827,10 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
 
     public Collection<BiConsumer<DiscoveryNode, ClusterState>> getOnJoinValidators() {
         return onJoinValidators;
+    }
+
+    public Collection<JoinAttributeBarrier> getJoinAttributeBarriers() {
+        return joinAttributeBarriers;
     }
 
     // for tests

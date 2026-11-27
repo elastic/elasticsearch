@@ -48,7 +48,7 @@ import static org.hamcrest.Matchers.equalTo;
 
 /**
  * Proves the {@code _update} semantics of ES|QL datafeeds through the real transport and manager path: any update of a started
- * datafeed conflicts, and once stopped only operational settings (or an unchanged {@code esql_query}) are accepted.
+ * datafeed conflicts, and once stopped only operational settings (or shape fields resent with their stored value) are accepted.
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0)
 public class EsqlDatafeedUpdateIT extends BaseMlIntegTestCase {
@@ -107,11 +107,14 @@ public class EsqlDatafeedUpdateIT extends BaseMlIntegTestCase {
         assertThat(response.getResponse().getEsqlQuery(), equalTo(ESQL_QUERY));
     }
 
-    public void testUpdateOfStoppedDatafeedShouldAcceptUnchangedEsqlQueryAndRejectChangedOne() throws Exception {
+    public void testUpdateOfStoppedDatafeedShouldAcceptStoredShapeValuesAndRejectChangedOne() throws Exception {
         putJobAndDatafeed();
 
-        DatafeedUpdate identical = new DatafeedUpdate.Builder(DATAFEED_ID).setEsqlQuery(ESQL_QUERY).build();
-        PutDatafeedAction.Response response = client().execute(UpdateDatafeedAction.INSTANCE, new UpdateDatafeedAction.Request(identical))
+        DatafeedUpdate stored = new DatafeedUpdate.Builder(DATAFEED_ID).setEsqlQuery(ESQL_QUERY)
+            .setIndices(Collections.emptyList())
+            .setScrollSize(DatafeedConfig.DEFAULT_SCROLL_SIZE)
+            .build();
+        PutDatafeedAction.Response response = client().execute(UpdateDatafeedAction.INSTANCE, new UpdateDatafeedAction.Request(stored))
             .actionGet();
         assertThat(response.getResponse().getEsqlQuery(), equalTo(ESQL_QUERY));
 

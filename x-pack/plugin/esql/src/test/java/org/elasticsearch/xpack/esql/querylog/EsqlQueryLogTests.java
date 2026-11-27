@@ -174,6 +174,21 @@ public class EsqlQueryLogTests extends ESTestCase {
         assertThat(msg.get(ELASTICSEARCH_QUERYLOG_SETTINGS_PREFIX + ".unmapped_fields"), is("NULLIFY"));
     }
 
+    /** A snapshot-only setting doesn't exist on a release build, so even its default is not logged there. */
+    public void testSnapshotOnlySettingsAreOnlyLoggedOnSnapshotBuilds() {
+        String field = ELASTICSEARCH_QUERYLOG_SETTINGS_PREFIX + "." + QuerySettings.PARAM_ANY_VALUE.name();
+
+        Map<String, Object> onSnapshot = new HashMap<>();
+        EsqlQueryLog.Message.addSettingsFields(onSnapshot, RESOLVED_SETTINGS, Map.of(), true);
+        assertThat(onSnapshot.get(field), is(QuerySettings.PARAM_ANY_VALUE_DEFAULT));
+
+        Map<String, Object> onRelease = new HashMap<>();
+        EsqlQueryLog.Message.addSettingsFields(onRelease, RESOLVED_SETTINGS, Map.of(), false);
+        assertThat(onRelease, not(hasKey(field)));
+        // the settings that exist on every build are still logged
+        assertThat(onRelease.get(ELASTICSEARCH_QUERYLOG_SETTINGS_PREFIX + ".time_zone"), is("Europe/Paris"));
+    }
+
     public void testPrioritiesOnSuccess() {
         EsqlQueryLog queryLog = new EsqlQueryLog(settings, mockLogFieldProvider());
         assertWarnings(EsqlQueryLog.DEPRECATION_MESSAGE);

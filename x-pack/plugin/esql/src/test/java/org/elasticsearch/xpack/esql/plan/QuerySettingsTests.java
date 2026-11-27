@@ -261,10 +261,10 @@ public class QuerySettingsTests extends ESTestCase {
     }
 
     public void testResolveParamAnyValuePrecedence() {
-        // Nothing supplied it: the default applies on snapshot builds only. On release builds the setting doesn't exist, so its default
-        // is not resolved, and it doesn't appear in the query log or in the settings sent to other nodes.
+        // Nothing supplied it: the default applies, on release builds too.
         ResolvedSettings onRelease = QuerySettings.resolve(Map.of(), null, NON_SNAPSHOT_CTX_WITH_CPS_ENABLED);
-        assertThat(onRelease, equalTo(onRelease.withOverride(QuerySettings.PARAM_ANY_VALUE, null)));
+        assertThat(onRelease, not(equalTo(onRelease.withOverride(QuerySettings.PARAM_ANY_VALUE, null))));
+        assertThat(QuerySettings.PARAM_ANY_VALUE.get(onRelease), equalTo("__ANY__"));
         ResolvedSettings onSnapshot = QuerySettings.resolve(Map.of(), null, SNAPSHOT_CTX_WITH_CPS_ENABLED);
         assertThat(onSnapshot, not(equalTo(onSnapshot.withOverride(QuerySettings.PARAM_ANY_VALUE, null))));
         assertThat(

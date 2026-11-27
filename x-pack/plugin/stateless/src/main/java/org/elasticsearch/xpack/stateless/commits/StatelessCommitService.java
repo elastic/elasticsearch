@@ -965,7 +965,6 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             commitState::pauseUpload,
             commitState::runUploadWhenCommitIsReady,
             virtualBcc,
-            TimeValue.timeValueMillis(50),
             newUploadTaskListener(commitState, virtualBcc, blobReference)
         );
         metrics.recordBccUpload(

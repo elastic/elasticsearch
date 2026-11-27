@@ -4747,6 +4747,16 @@ public class EsqlCapabilities {
          */
         STATS_SHADOWED_GROUPING_RESOLVES_TO_THE_LAST_WITH_UNMAPPED_FIELDS,
 
+        /**
+         * Conversions of a union type (a field mapped to different types across indices) keep and validate their other arguments.
+         * {@code TO_LONG(x, base)} and {@code TO_INTEGER(x, base)} on a field mapped as keyword and text keep the base, instead of
+         * failing. The options of {@code TO_IP(x, {...})} are validated, including when {@code x} is converted first, as in
+         * {@code x::keyword}. An argument that is invalid for one of the types, or a base that isn't a constant, is a verification
+         * error. Older nodes failed with an internal server error, silently dropped these arguments, or reported invalid options
+         * without the position of the call.
+         */
+        UNION_TYPES_CONVERSION_WITH_BASE,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

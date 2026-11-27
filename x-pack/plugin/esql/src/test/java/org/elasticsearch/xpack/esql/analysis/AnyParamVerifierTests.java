@@ -87,6 +87,20 @@ public class AnyParamVerifierTests extends ESTestCase {
         );
     }
 
+    public void testColumnOfADroppedKeyIsReported() {
+        QueryParams params = new QueryParams(List.of(paramAsConstant("g", ANY)));
+        analyzer().error(
+            "FROM test | STATS c = COUNT(*) BY ??g | SORT ??g",
+            containsString(anyMessage("??g", "as the column of a dropped BY key")),
+            params
+        );
+        analyzer().error(
+            "FROM test | STATS c = COUNT(*) BY ??g | WHERE ??g == 1",
+            containsString(anyMessage("??g", "as the column of a dropped BY key")),
+            params
+        );
+    }
+
     public void testMarkerInsideFunctionsIsReported() {
         QueryParams params = new QueryParams(List.of(paramAsConstant("x", ANY)));
         analyzer().error("FROM test | EVAL y = TO_UPPER(?x)", containsString(anyMessage("?x", "here")), params);

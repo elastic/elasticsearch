@@ -37,6 +37,30 @@ c:long | emp_no:integer
 1      | 10002
 ;
 
+// With no group key left, an input without rows gives the one row of a global aggregation, and not the no rows of an empty grouping
+anyGroupKeyIsDroppedOnEmptyInput
+required_capability: param_any_value
+param: g = "__ANY__"
+FROM employees
+| WHERE null
+| STATS c = COUNT(*) BY ??g
+;
+
+c:long
+0
+;
+
+groupKeyWithAnotherValueOnEmptyInputGivesNoRows
+required_capability: param_any_value
+param: g = "emp_no"
+FROM employees
+| WHERE null
+| STATS c = COUNT(*) BY ??g
+;
+
+c:long | emp_no:integer
+;
+
 anyIdentifierGroupKeyIsDropped
 required_capability: param_any_value
 param: g = {"identifier": "__ANY__"}

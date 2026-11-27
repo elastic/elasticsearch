@@ -35,6 +35,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsConstant;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsIdentifier;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -300,6 +301,73 @@ public class ReplaceAnyParamsTests extends ESTestCase {
         );
         // the types that can be compared with each other are fine, even if they are not the same
         assertWhereIsTrue("FROM test | WHERE ?x IN (emp_no, 1, salary, ?f)");
+    }
+
+    /** The error names the position of the value in the list as it is written, as it does for a value that isn't a marker. */
+    public void testInValuesErrorNamesThePositionInTheWrittenList() {
+        for (String[] test : new String[][] {
+            { "(emp_no, first_name)", "2nd argument" },
+            { "(1, emp_no, first_name)", "3rd argument" },
+            { "(?f, emp_no, first_name)", "3rd argument" },
+            { "(null, 1, null, first_name)", "4th argument" } }) {
+            String withAny = analyzer().error("FROM test | WHERE ?x IN " + test[0], containsString(test[1]), anyParams());
+            assertThat(test[0], withAny, not(containsString("stands for \"Any\"")));
+            if (test[0].contains("?f") == false) {
+                analyzer().error("FROM test | WHERE emp_no IN " + test[0], containsString(test[1]), anyParams());
+            }
+        }
+    }
+
+    /** The values that are strings are cast to the type of the others, as they are for a value that isn't a marker. */
+    public void testInStringValuesAreCastToTheTypeOfTheOthers() {
+        assertWhereIsTrue("FROM test | WHERE ?x IN (hire_date, \"2020-01-01\")");
+        assertWhereIsTrue("FROM test | WHERE ?x IN (\"2020-01-01\", hire_date)");
+        assertWhereIsTrue("FROM test | WHERE ?x IN (\"2020-01-01\", hire_date, \"2021-01-01T00:00:00Z\")");
+        assertWhereIsTrue("FROM test | WHERE ?x IN (TO_IP(\"127.0.0.1\"), \"127.0.0.2\")");
+        assertWhereIsTrue("FROM test | WHERE ?x IN (TO_VERSION(\"1.0.0\"), \"2.0.0\")");
+        assertWhereIsTrue("FROM test | WHERE ?x IN (true, \"false\")");
+        // the strings stay strings next to the types they can't be cast to
+        assertWhereIsTrue("FROM test | WHERE ?x IN (first_name, \"a\")");
+        assertWhereIsTrue("FROM test | WHERE ?x IN (\"a\", \"b\")");
+        analyzer().error(
+            "FROM test | WHERE ?x IN (emp_no, \"a\")",
+            containsString("2nd argument of [?x IN (emp_no, \"a\")] must be [integer], found value [\"a\"] type [keyword]"),
+            anyParams()
+        );
+    }
+
+    /** A string that can't be cast is the error that it is for a value of the type, whatever the value is. */
+    public void testInStringValueThatCantBeCastIsAnError() {
+        String withAny = analyzer().error(
+            "FROM test | WHERE ?x IN (hire_date, \"garbage\")",
+            containsString("Cannot convert string [garbage] to [DATETIME]"),
+            anyParams()
+        );
+        assertThat(withAny, not(containsString("stands for \"Any\"")));
+        analyzer().error(
+            "FROM test | WHERE hire_date IN (hire_date, \"garbage\")",
+            containsString("Cannot convert string [garbage] to [DATETIME]"),
+            anyParams()
+        );
+    }
+
+    /** The dates of a list have to be of the same kind, the first one included, as they are for a value that isn't a marker. */
+    public void testInDatesOfDifferentKindsAreAnError() {
+        String millis = "TO_DATETIME(\"2020-01-01T00:00:00Z\")";
+        String nanos = "TO_DATE_NANOS(\"2020-01-01T00:00:00Z\")";
+        String values = "(" + millis + ", " + nanos + ")";
+        String withAny = analyzer().error(
+            "FROM test | WHERE ?x IN " + values,
+            allOf(containsString("must be [datetime]"), containsString("type [date_nanos]")),
+            anyParams()
+        );
+        assertThat(withAny, not(containsString("stands for \"Any\"")));
+        analyzer().error(
+            "FROM test | WHERE " + millis + " IN " + values,
+            allOf(containsString("must be [datetime]"), containsString("type [date_nanos]")),
+            anyParams()
+        );
+        assertWhereIsTrue("FROM test | WHERE ?x IN (" + millis + ", " + millis + ")");
     }
 
     /**

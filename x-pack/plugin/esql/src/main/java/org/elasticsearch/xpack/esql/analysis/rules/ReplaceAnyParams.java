@@ -8,7 +8,9 @@
 package org.elasticsearch.xpack.esql.analysis.rules;
 
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder;
-import org.elasticsearch.xpack.esql.analysis.AnalyzerRules.AnalyzerRule;
+import org.elasticsearch.xpack.esql.analysis.Analyzer;
+import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
+import org.elasticsearch.xpack.esql.analysis.AnalyzerRules.ParameterizedAnalyzerRule;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -22,6 +24,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equ
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -51,7 +54,7 @@ import java.util.List;
  * Checks that the {@code Verifier} makes on the other operands (an aggregate function in a {@code WHERE}, for example) don't
  * see the condition once it is {@code true}: a query can be valid because a parameter is "Any" and not otherwise.
  */
-public class ReplaceAnyParams extends AnalyzerRule<LogicalPlan> {
+public class ReplaceAnyParams extends ParameterizedAnalyzerRule<LogicalPlan, AnalyzerContext> {
 
     static final String UNDER_NOT = "under a NOT or a !=, as it would match nothing instead of everything";
 
@@ -75,9 +78,9 @@ public class ReplaceAnyParams extends AnalyzerRule<LogicalPlan> {
     }
 
     @Override
-    protected LogicalPlan rule(LogicalPlan plan) {
+    protected LogicalPlan rule(LogicalPlan plan, AnalyzerContext context) {
         return plan.transformExpressionsOnly(Not.class, ReplaceAnyParams::reasonUnderNot)
-            .transformExpressionsOnlyUp(Expression.class, this::replace);
+            .transformExpressionsOnlyUp(Expression.class, e -> replace(e, context.configuration()));
     }
 
     /**
@@ -113,7 +116,7 @@ public class ReplaceAnyParams extends AnalyzerRule<LogicalPlan> {
         });
     }
 
-    private Expression replace(Expression e) {
+    private Expression replace(Expression e, Configuration configuration) {
         if (isSupportedCondition(e) == false) {
             return e;
         }
@@ -130,7 +133,7 @@ public class ReplaceAnyParams extends AnalyzerRule<LogicalPlan> {
                 return e;
             }
         }
-        Expression failing = failingTypeCheck(e, e.replaceChildren(children));
+        Expression failing = failingTypeCheck(e, e.replaceChildren(children), configuration);
         if (failing == null) {
             return new Literal(e.source(), Boolean.TRUE, DataType.BOOLEAN);
         }
@@ -153,22 +156,55 @@ public class ReplaceAnyParams extends AnalyzerRule<LogicalPlan> {
      *
      * @param withNull the condition with a {@code null} in place of the markers
      */
-    private static Expression failingTypeCheck(Expression condition, Expression withNull) {
+    private static Expression failingTypeCheck(Expression condition, Expression withNull, Configuration configuration) {
         if (withNull.typeResolved().unresolved()) {
             return withNull;
         }
         if (condition instanceof In in && in.value() instanceof AnyParam) {
-            // A null value is compatible with a list of any types, but a value of any type is not: check the values of the list
-            // with a value of the type of the first one, which doesn't ask the first one more than it would have to be.
-            List<Expression> typed = ((In) withNull).list().stream().filter(v -> v.dataType() != DataType.NULL).toList();
-            if (typed.size() > 1) {
-                Expression value = new Literal(in.source(), null, typed.getFirst().dataType());
-                In listAmongItself = new In(in.source(), value, typed.subList(1, typed.size()));
-                if (listAmongItself.typeResolved().unresolved()) {
-                    return listAmongItself;
+            return failingValues(in, ((In) withNull).list(), configuration);
+        }
+        return null;
+    }
+
+    /**
+     * A null value is compatible with a list of any types, but a value of any type is not: the values of the list are checked, as
+     * the analysis would for a value of the type that the values that are not a string literal ask for, which is the type of the first
+     * of them. The string literals are cast to it first, as the analysis does, as a literal that is a date or an IP is valid for a
+     * value of that type, and one that can't be cast is an error for any value of that type.
+     * <p>
+     * The whole list is checked, as it is written, so that the error names the position of the value in it.
+     *
+     * @return the error that the values would have, or {@code null} if they have none
+     */
+    private static Expression failingValues(In in, List<Expression> values, Configuration configuration) {
+        DataType type = null;
+        for (Expression value : values) {
+            if (value.dataType() != DataType.NULL && isStringLiteral(value) == false) {
+                type = value.dataType();
+                break;
+            }
+        }
+        if (type == null) {
+            // only string literals and nulls: a value of the type of the strings is valid for them, and so it is for any other that
+            // they can be cast to, or else the error is the one of the cast, which only happens when they are used with a value
+            return null;
+        }
+        Expression cast = Analyzer.castInValues(new In(in.source(), new Literal(in.source(), null, type), values), configuration);
+        if (cast instanceof In casted) {
+            for (Expression value : casted.list()) {
+                if (value.resolved() == false) {
+                    return value;
                 }
+            }
+            if (casted.typeResolved().unresolved()) {
+                return casted;
             }
         }
         return null;
+    }
+
+    /** Whether the value is one of those that the implicit casting of the analysis casts to the type of the value of an {@code IN}. */
+    private static boolean isStringLiteral(Expression value) {
+        return value.dataType() == DataType.KEYWORD && value.foldable();
     }
 }

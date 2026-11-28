@@ -73,7 +73,12 @@ class DfsQueryPhase extends SearchPhase {
         this.aggregatedDfs = dfs;
         // TODO we can potentially also consume the actual per shard results from the initial phase here in the aggregateDfs
         // to free up memory early
-        final CountedCollector<SearchPhaseResult> counter = new CountedCollector<>(queryResult, searchResults.size(), this::onFinish, context);
+        final CountedCollector<SearchPhaseResult> counter = new CountedCollector<>(
+            queryResult,
+            searchResults.size(),
+            this::onFinish,
+            context
+        );
 
         context.knnResults = mergeKnnResults(context.getRequest(), searchResults);
         for (final DfsSearchResult dfsResult : searchResults) {

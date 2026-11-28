@@ -369,20 +369,12 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
     );
 
     /**
-     * Moves from {@code currentPhase} to its {@link SearchPhase#getNextPhase() successor} through the transition gate: if all shards
-     * failed, or some did and partial results are not allowed, the search fails under the current phase's name instead of moving on,
-     * and the successor is never built.
+     * The transition gate: moves from {@code currentPhase} to its {@link SearchPhase#getNextPhase() successor}, unless all shards
+     * failed, or some did and partial results are not allowed, in which case the search fails under the current phase's name and the
+     * successor is never built.
      */
     protected void executeNextPhase(SearchPhase currentPhase) {
-        executeNextPhase(currentPhase.getName(), currentPhase::getNextPhase);
-    }
-
-    /**
-     * Processes the phase transition from on phase to another. This method handles all errors that happen during the initial run execution
-     * of the next phase. If there are no successful operations in the context when this method is executed the search is aborted and
-     * a response is returned to the user indicating that all shards have failed.
-     */
-    protected void executeNextPhase(String currentPhase, Supplier<SearchPhase> nextPhaseSupplier) {
+        final String currentPhaseName = currentPhase.getName();
         /* This is the main search phase transition where we move to the next phase. If all shards
          * failed or if there was a failure and partial results are not allowed, then we immediately
          * fail. Otherwise we continue to the next phase.
@@ -393,8 +385,8 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
             Throwable cause = shardSearchFailures.isEmpty()
                 ? null
                 : ElasticsearchException.guessRootCauses(shardSearchFailures.getFirst().getCause())[0];
-            logger.debug(() -> "All shards failed for phase: [" + currentPhase + "]", cause);
-            onPhaseFailure(currentPhase, "all shards failed", cause);
+            logger.debug(() -> "All shards failed for phase: [" + currentPhaseName + "]", cause);
+            onPhaseFailure(currentPhaseName, "all shards failed", cause);
         } else {
             Boolean allowPartialResults = request.allowPartialSearchResults();
             assert allowPartialResults != null : "SearchRequest missing setting for allowPartialSearchResults";
@@ -406,16 +398,16 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
                         int numShardFailures = shardSearchFailures.size();
                         shardSearchFailures = ExceptionsHelper.groupBy(shardSearchFailures);
                         Throwable cause = ElasticsearchException.guessRootCauses(shardSearchFailures.getFirst().getCause())[0];
-                        logger.debug(() -> format("%s shards failed for phase: [%s]", numShardFailures, currentPhase), cause);
+                        logger.debug(() -> format("%s shards failed for phase: [%s]", numShardFailures, currentPhaseName), cause);
                     }
-                    onPhaseFailure(currentPhase, "Partial shards failure", null);
+                    onPhaseFailure(currentPhaseName, "Partial shards failure", null);
                 } else {
                     if (internalCancelledShardCount.get() == results.getNumShards()) {
                         // All shards encountered internal TaskCancelledException, which is not included in shard failures. To prevent a
                         // spurious SERVICE_UNAVAILABLE response due to no shard failures being present, provide a placeholder cause to
                         // onPhaseFailure() which can be filtered out later
                         onPhaseFailure(
-                            currentPhase,
+                            currentPhaseName,
                             ALL_SHARDS_FAILED_DUE_TO_INTERNAL_CANCEL,
                             new ElasticsearchException(ALL_SHARDS_FAILED_DUE_TO_INTERNAL_CANCEL)
                         );
@@ -430,10 +422,10 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
                             successfulOps.get(),
                             skippedCount,
                             getNumShards(),
-                            currentPhase
+                            currentPhaseName
                         );
                     }
-                    onPhaseFailure(currentPhase, "Partial shards failure (" + discrepancy + " shards unavailable)", null);
+                    onPhaseFailure(currentPhaseName, "Partial shards failure (" + discrepancy + " shards unavailable)", null);
                 }
                 return;
             }
@@ -445,21 +437,23 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
             // - for the result side if all shards failed, which is the only case where remote requests track bytes but results don't
             if (resultBytes > 0) {
                 assert requestBytes > 0 : "successful responses from remote nodes must have corresponding request bytes set";
-                searchResponseMetrics.recordSearchPhaseShardResultBytes(currentPhase, resultBytes, searchRequestAttributes);
+                searchResponseMetrics.recordSearchPhaseShardResultBytes(currentPhaseName, resultBytes, searchRequestAttributes);
             }
             if (requestBytes > 0) {
-                searchResponseMetrics.recordSearchPhaseShardRequestBytes(currentPhase, requestBytes, searchRequestAttributes);
+                searchResponseMetrics.recordSearchPhaseShardRequestBytes(currentPhaseName, requestBytes, searchRequestAttributes);
             }
-            assert currentPhase.equals(ExpandSearchPhase.NAME) == false || (requestBytes == 0 && resultBytes == 0)
+            assert currentPhaseName.equals(ExpandSearchPhase.NAME) == false || (requestBytes == 0 && resultBytes == 0)
                 : "bytes should not be tracked for the expand phase, whose sub-searches are tracked individually";
-            var nextPhase = nextPhaseSupplier.get();
+            // the successor is built only now, after the gate has passed: phases defer work to getNextPhase() that must not
+            // happen when the search fails here instead, and an exception it throws is on purpose not caught by the gate
+            var nextPhase = currentPhase.getNextPhase();
             if (logger.isTraceEnabled()) {
                 final String resultsFrom = results.getSuccessfulResults()
                     .map(r -> r.getSearchShardTarget().toString())
                     .collect(Collectors.joining(","));
                 logger.trace(
                     "[{}] Moving to next phase: [{}], based on results from: {} (cluster state version: {})",
-                    currentPhase,
+                    currentPhaseName,
                     nextPhase.getName(),
                     resultsFrom,
                     clusterStateVersion

@@ -102,7 +102,6 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.IntConsumer;
 import java.util.function.LongConsumer;
-import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.containsString;
@@ -259,13 +258,13 @@ public class FetchSearchPhaseTests extends ESTestCase {
     }
 
     public void testCoordinatorChargeIsNotLeakedWhenThePhaseFailsBeforeBuildingAResponse() throws Exception {
-        // The real executeNextPhase can skip the supplier (e.g. allowPartialSearchResults(false) with a shard
-        // failure); MockSearchPhaseContext's always calls it, so this override simulates that outcome directly.
+        // The real executeNextPhase can skip building the successor (e.g. allowPartialSearchResults(false) with a shard
+        // failure); MockSearchPhaseContext's always builds it, so this override simulates that outcome directly.
         CircuitBreaker breaker = requestBreaker("1gb");
         MockSearchPhaseContext mockSearchPhaseContext = new MockSearchPhaseContext(2, breaker) {
             @Override
-            public void executeNextPhase(String currentPhase, Supplier<SearchPhase> nextPhaseSupplier) {
-                onPhaseFailure(currentPhase, "simulated partial failure", new RuntimeException("simulated partial failure"));
+            public void executeNextPhase(SearchPhase currentPhase) {
+                onPhaseFailure(currentPhase.getName(), "simulated partial failure", new RuntimeException("simulated partial failure"));
             }
         };
         SearchPhaseController controller = new SearchPhaseController((t, s) -> InternalAggregationTestCase.emptyReduceContextBuilder());

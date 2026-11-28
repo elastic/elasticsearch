@@ -66,7 +66,6 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongConsumer;
-import java.util.function.Supplier;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
@@ -245,12 +244,21 @@ public class SearchPhaseTransitionTests extends ESTestCase {
                 Map.of()
             ) {
                 @Override
-                protected void executeNextPhase(String currentPhase, Supplier<SearchPhase> nextPhaseSupplier) {
-                    gates.add(currentPhase);
-                    super.executeNextPhase(currentPhase, () -> {
-                        SearchPhase nextPhase = nextPhaseSupplier.get();
-                        transitions.add(currentPhase + "->" + nextPhase.getName());
-                        return nextPhase;
+                protected void executeNextPhase(SearchPhase currentPhase) {
+                    gates.add(currentPhase.getName());
+                    // delegate through a wrapper that records the successor while keeping its construction lazy
+                    super.executeNextPhase(new SearchPhase(currentPhase.getName()) {
+                        @Override
+                        protected void run() {
+                            currentPhase.run();
+                        }
+
+                        @Override
+                        protected SearchPhase getNextPhase() {
+                            SearchPhase nextPhase = currentPhase.getNextPhase();
+                            transitions.add(getName() + "->" + nextPhase.getName());
+                            return nextPhase;
+                        }
                     });
                 }
             };

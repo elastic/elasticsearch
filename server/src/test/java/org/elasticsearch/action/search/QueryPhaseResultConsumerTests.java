@@ -1324,12 +1324,12 @@ public class QueryPhaseResultConsumerTests extends ESTestCase {
             List<SearchHits> ownedHits = List.copyOf(reduce.topHitsToRelease());
             assertFalse(ownedHits.isEmpty());
             assertTrue(ownedHits.stream().allMatch(SearchHits::isPooled));
-            // The production transition skips this supplier on fatal shard failures. MockSearchPhaseContext
-            // normally always invokes it, so explicitly simulate the abort, as FetchSearchPhaseTests does.
+            // The production transition skips building the successor on fatal shard failures. MockSearchPhaseContext
+            // normally always builds it, so explicitly simulate the abort, as FetchSearchPhaseTests does.
             MockSearchPhaseContext context = new MockSearchPhaseContext(numShards) {
                 @Override
-                public void executeNextPhase(String currentPhase, Supplier<SearchPhase> nextPhaseSupplier) {
-                    onPhaseFailure(currentPhase, "simulated fetch failure", new RuntimeException("simulated fetch failure"));
+                public void executeNextPhase(SearchPhase currentPhase) {
+                    onPhaseFailure(currentPhase.getName(), "simulated fetch failure", new RuntimeException("simulated fetch failure"));
                 }
             };
             context.addReleasable(consumer);

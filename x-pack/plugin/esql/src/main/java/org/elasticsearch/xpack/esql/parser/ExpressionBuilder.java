@@ -40,6 +40,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.DateUtils;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
+import org.elasticsearch.xpack.esql.expression.MultivalueLiteralWithNulls;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.UnresolvedNamePattern;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
@@ -287,7 +288,18 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
     @Override
     public Object visitNumericArrayLiteral(EsqlBaseParser.NumericArrayLiteralContext ctx) {
         Source source = source(ctx);
-        List<Literal> numbers = visitList(this, ctx.numericValue(), Literal.class);
+        List<Literal> elements = visitList(this, ctx.numericArrayElement(), Literal.class);
+        List<Literal> numbers = elements.stream().filter(l -> l.value() != null).toList();
+        if (numbers.size() < elements.size()) {
+            return withNullElements(source, elements, visitNumericArray(source, numbers));
+        }
+        return visitNumericArray(source, numbers);
+    }
+
+    private Literal visitNumericArray(Source source, List<Literal> numbers) {
+        if (numbers.isEmpty()) {
+            throw new ParsingException(source, "a multivalue of only null elements has no type");
+        }
         if (numbers.stream().anyMatch(l -> l.dataType() == DataType.DOUBLE)) {
             return new Literal(source, mapNumbers(numbers, (no, dt) -> no.doubleValue()), DataType.DOUBLE);
         }
@@ -313,18 +325,52 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
 
     @Override
     public Object visitBooleanArrayLiteral(EsqlBaseParser.BooleanArrayLiteralContext ctx) {
-        return visitArrayLiteral(ctx, ctx.booleanValue(), DataType.BOOLEAN);
+        return visitArrayLiteral(ctx, ctx.booleanArrayElement(), DataType.BOOLEAN);
     }
 
     @Override
     public Object visitStringArrayLiteral(EsqlBaseParser.StringArrayLiteralContext ctx) {
-        return visitArrayLiteral(ctx, ctx.string(), DataType.KEYWORD);
+        return visitArrayLiteral(ctx, ctx.stringArrayElement(), DataType.KEYWORD);
     }
 
     private Object visitArrayLiteral(ParserRuleContext ctx, List<? extends ParserRuleContext> contexts, DataType dataType) {
         Source source = source(ctx);
-        List<Literal> literals = visitList(this, contexts, Literal.class);
-        return new Literal(source, literals.stream().map(Literal::value).toList(), dataType);
+        List<Literal> elements = visitList(this, contexts, Literal.class);
+        List<Literal> literals = elements.stream().filter(l -> l.value() != null).toList();
+        if (literals.isEmpty()) {
+            throw new ParsingException(source, "a multivalue of only null elements has no type");
+        }
+        Literal typed = new Literal(source, literals.stream().map(Literal::value).toList(), dataType);
+        return literals.size() < elements.size() ? withNullElements(source, elements, typed) : typed;
+    }
+
+    @Override
+    public Literal visitNumericArrayElement(EsqlBaseParser.NumericArrayElementContext ctx) {
+        return ctx.numericValue() == null ? new Literal(source(ctx), null, DataType.NULL) : (Literal) visit(ctx.numericValue());
+    }
+
+    @Override
+    public Literal visitBooleanArrayElement(EsqlBaseParser.BooleanArrayElementContext ctx) {
+        return ctx.booleanValue() == null ? new Literal(source(ctx), null, DataType.NULL) : (Literal) visit(ctx.booleanValue());
+    }
+
+    @Override
+    public Literal visitStringArrayElement(EsqlBaseParser.StringArrayElementContext ctx) {
+        return ctx.string() == null ? new Literal(source(ctx), null, DataType.NULL) : visitString(ctx.string());
+    }
+
+    /**
+     * A multivalue literal with {@code null} elements, typed like {@code typed}, the same literal without them. Its
+     * non-null values come from {@code typed}, already converted to the common type, in order.
+     */
+    private static MultivalueLiteralWithNulls withNullElements(Source source, List<Literal> elements, Literal typed) {
+        List<?> converted = typed.value() instanceof List<?> list ? list : List.of(typed.value());
+        List<Object> values = new ArrayList<>(elements.size());
+        int next = 0;
+        for (Literal element : elements) {
+            values.add(element.value() == null ? null : converted.get(next++));
+        }
+        return new MultivalueLiteralWithNulls(source, values, typed.dataType());
     }
 
     @Override

@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.analysis;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
@@ -38,6 +39,7 @@ import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
+import org.elasticsearch.xpack.esql.expression.MultivalueLiteralWithNulls;
 import org.elasticsearch.xpack.esql.expression.function.TimestampAware;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
 import org.elasticsearch.xpack.esql.expression.function.grouping.GroupingFunction;
@@ -49,6 +51,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Neg
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
+import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
@@ -196,6 +199,7 @@ public class Verifier {
         checkHighlightSupported(plan, failures, context.minimumVersion());
         checkHighlightAnalyzersAgree(plan, failures, context.minimumVersion());
         checkDenseVectorSupported(plan, failures, context.minimumVersion());
+        checkNullElementsSupported(plan, failures, context);
         checkFillNullFieldCount(plan, failures, context.flags().maxFillNullFields());
 
         // collect plan checkers
@@ -355,6 +359,24 @@ public class Verifier {
                 )
             )
         );
+    }
+
+    /**
+     * A multivalue with {@code null} elements may only be written when the query asks for it with the
+     * {@code mv_null_elements} setting, so a query that does not ask behaves as before. It is also refused when an older
+     * node takes part, since such a node cannot read the blocks; the wire refuses them too, as a backstop.
+     */
+    private static void checkNullElementsSupported(LogicalPlan plan, Failures failures, AnalyzerContext context) {
+        boolean enabled = Boolean.TRUE.equals(QuerySettings.MV_NULL_ELEMENTS.get(context.configuration().resolvedSettings()));
+        boolean supported = context.minimumVersion().supports(Block.ESQL_MV_NULL_ELEMENTS);
+        if (enabled && supported) {
+            return;
+        }
+        String message = enabled
+            ? "null elements in multivalues are not supported on every participating node; "
+                + "rolling upgrade in progress, or a remote cluster is on an older version"
+            : "null elements in multivalues require [SET mv_null_elements = true]";
+        plan.forEachExpressionDown(MultivalueLiteralWithNulls.class, literal -> failures.add(fail(literal, message)));
     }
 
     private static void checkTStepIncompatibleWithTRange(LogicalPlan plan, Failures failures) {

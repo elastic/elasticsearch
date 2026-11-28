@@ -932,6 +932,24 @@ public interface EsqlBaseParserVisitor<T> extends ParseTreeVisitor<T> {
    */
   T visitStringArrayLiteral(EsqlBaseParser.StringArrayLiteralContext ctx);
   /**
+   * Visit a parse tree produced by {@link EsqlBaseParser#numericArrayElement}.
+   * @param ctx the parse tree
+   * @return the visitor result
+   */
+  T visitNumericArrayElement(EsqlBaseParser.NumericArrayElementContext ctx);
+  /**
+   * Visit a parse tree produced by {@link EsqlBaseParser#booleanArrayElement}.
+   * @param ctx the parse tree
+   * @return the visitor result
+   */
+  T visitBooleanArrayElement(EsqlBaseParser.BooleanArrayElementContext ctx);
+  /**
+   * Visit a parse tree produced by {@link EsqlBaseParser#stringArrayElement}.
+   * @param ctx the parse tree
+   * @return the visitor result
+   */
+  T visitStringArrayElement(EsqlBaseParser.StringArrayElementContext ctx);
+  /**
    * Visit a parse tree produced by {@link EsqlBaseParser#booleanValue}.
    * @param ctx the parse tree
    * @return the visitor result

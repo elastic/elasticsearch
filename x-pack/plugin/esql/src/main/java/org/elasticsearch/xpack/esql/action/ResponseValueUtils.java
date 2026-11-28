@@ -117,13 +117,13 @@ public final class ResponseValueUtils {
         }
         int count = block.getValueCount(position);
         int start = block.getFirstValueIndex(position);
-        if (count == 1) {
+        if (count == 1 && block.isNullElement(start) == false) {
             return valueExtractor.extract(block, start, scratch);
         }
         List<Object> values = new ArrayList<>(count);
         int end = count + start;
         for (int i = start; i < end; i++) {
-            values.add(valueExtractor.extract(block, i, scratch));
+            values.add(block.isNullElement(i) ? null : valueExtractor.extract(block, i, scratch));
         }
         return values;
     }

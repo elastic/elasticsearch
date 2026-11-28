@@ -61,13 +61,17 @@ public abstract class PositionToXContent {
         }
         int count = block.getValueCount(position);
         int start = block.getFirstValueIndex(position);
-        if (count == 1) {
+        if (count == 1 && block.isNullElement(start) == false) {
             return valueToXContent(builder, params, start);
         }
         builder.startArray();
         int end = start + count;
         for (int i = start; i < end; i++) {
-            valueToXContent(builder, params, i);
+            if (block.isNullElement(i)) {
+                builder.nullValue();
+            } else {
+                valueToXContent(builder, params, i);
+            }
         }
         return builder.endArray();
     }

@@ -27,6 +27,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.List;
 import java.util.Objects;
 
 import static org.elasticsearch.xpack.esql.core.type.DataType.DOUBLE;
@@ -60,6 +61,8 @@ public class Literal extends LeafExpression implements Accountable, EvaluatorMap
 
     public Literal(Source source, Object value, DataType dataType) {
         super(source);
+        // A multivalue with null elements is MultivalueLiteralWithNulls, which never folds: folding code predates them.
+        assert (value instanceof List<?> list && list.stream().anyMatch(Objects::isNull)) == false : "null element in a Literal";
         assert noPlainStrings(value, dataType);
         this.dataType = dataType;
         this.value = value;

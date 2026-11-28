@@ -87,6 +87,12 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
                         "ES|QL type [" + column.esqlType.outputType() + "] is not supported by the Arrow format"
                     );
                 }
+                for (Page page : pages) {
+                    if (page.getBlock(blockIndex).mayHaveNullElements()) {
+                        // Writing a null element's placeholder would be a wrong value; refuse before anything is sent.
+                        throw new IllegalArgumentException("Arrow output does not support null elements in multivalues yet");
+                    }
+                }
                 boolean asList = converter.alwaysList();
                 if (asList == false) {
                     for (Page page : pages) {

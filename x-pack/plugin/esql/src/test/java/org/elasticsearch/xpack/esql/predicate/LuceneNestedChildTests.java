@@ -37,6 +37,7 @@ import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 
 import static org.elasticsearch.xpack.esql.predicate.PredicateTestBlocks.all;
@@ -77,15 +78,16 @@ public class LuceneNestedChildTests extends ComputeTestCase {
 
                 List<SourceRow> loaded = new ArrayList<>();
                 RowSpace children = new RowSpace("children");
-                try (RowPredicate expensive = Predicates.compile(EXPENSIVE, PredicateTestBlocks.scanOnly(), context)) {
+                try (RowPredicate expensive = Predicates.compile(EXPENSIVE, context)) {
                     AnyReduction reduction = new AnyReduction(factory, 3);
                     List<List<Boolean>> unfinished = new ArrayList<>();
-                    CandidateCursor cursor = pages(children, leaf.reader(), matches, parents, loaded, 1);
-                    for (SelectionBatch batch = cursor.nextBatch(); batch != null; batch = cursor.nextBatch()) {
+                    Iterator<ChildBatch> pages = pages(children, leaf.reader(), matches, parents, loaded, 1);
+                    while (pages.hasNext()) {
+                        ChildBatch batch = pages.next();
                         assertThat(batch.positionCount(), equalTo(1));
                         int[] selection = batch.candidates();
                         try (BooleanBlock result = expensive.evaluate(batch, selection)) {
-                            reduction.add((ChildBatch) batch, selection, result);
+                            reduction.add(batch, selection, result);
                         }
                         try (BooleanBlock known = reduction.knownTrues()) {
                             unfinished.add(values(known));
@@ -119,15 +121,17 @@ public class LuceneNestedChildTests extends ComputeTestCase {
         }
     }
 
-    private CandidateCursor pages(RowSpace space, LeafReader reader, int[] docs, int[] parents, List<SourceRow> loaded, int pageSize) {
-        return new CandidateCursor() {
+    private Iterator<ChildBatch> pages(RowSpace space, LeafReader reader, int[] docs, int[] parents, List<SourceRow> loaded, int pageSize) {
+        return new Iterator<>() {
             private int next;
 
             @Override
-            public SelectionBatch nextBatch() {
-                if (next >= docs.length) {
-                    return null;
-                }
+            public boolean hasNext() {
+                return next < docs.length;
+            }
+
+            @Override
+            public ChildBatch next() {
                 int end = Math.min(next + pageSize, docs.length);
                 int[] pageDocs = new int[end - next];
                 int[] pageParents = new int[end - next];

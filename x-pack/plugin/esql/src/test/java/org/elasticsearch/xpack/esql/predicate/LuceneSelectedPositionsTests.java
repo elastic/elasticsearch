@@ -119,7 +119,7 @@ public class LuceneSelectedPositionsTests extends ComputeTestCase {
     }
 
     private RowPredicate expensive() {
-        return Predicates.compile(EXPENSIVE, PredicateTestBlocks.scanOnly(), context);
+        return Predicates.compile(EXPENSIVE, context);
     }
 
     private static Outcome evaluate(RowPredicate predicate, LeafBatch batch, int[] selection) {

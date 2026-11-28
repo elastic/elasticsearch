@@ -37,9 +37,8 @@ import java.util.function.IntPredicate;
 /**
  * Three-valued composition of a {@link PredicateExpr}. {@code AND} and {@code OR} evaluate the left side, then the right
  * side on the remaining positions, in that order. A later pass must not reorder them: an expression can throw or warn,
- * and the row that does so has to stay stable. A source refiner is used only when the source can evaluate that leaf
- * exactly in place. Otherwise the engine loads the selected columns as blocks and evaluates the leaf with the ordinary
- * {@link ExpressionEvaluator}.
+ * and the row that does so has to stay stable. Each leaf loads its selected columns as blocks and is evaluated with the
+ * ordinary {@link ExpressionEvaluator}.
  */
 public final class Predicates {
     private static final int FALSE = 0;
@@ -48,38 +47,17 @@ public final class Predicates {
 
     private Predicates() {}
 
-    public static RowPredicate compile(PredicateExpr predicate, PredicateSource source, DriverContext context) {
+    public static RowPredicate compile(PredicateExpr predicate, DriverContext context) {
         return switch (predicate) {
-            case PredicateExpr.And and -> new And(
-                context.blockFactory(),
-                compile(and.left(), source, context),
-                compile(and.right(), source, context)
-            );
-            case PredicateExpr.Or or -> new Or(
-                context.blockFactory(),
-                compile(or.left(), source, context),
-                compile(or.right(), source, context)
-            );
-            case PredicateExpr.Not not -> new Not(context.blockFactory(), compile(not.inner(), source, context));
-            case PredicateExpr.FieldEquals equals -> fieldEquals(equals, source, context);
+            case PredicateExpr.And and -> new And(context.blockFactory(), compile(and.left(), context), compile(and.right(), context));
+            case PredicateExpr.Or or -> new Or(context.blockFactory(), compile(or.left(), context), compile(or.right(), context));
+            case PredicateExpr.Not not -> new Not(context.blockFactory(), compile(not.inner(), context));
+            case PredicateExpr.FieldEquals equals -> fieldEquals(equals, context);
             case PredicateExpr.ProductGreaterThan product -> productGreaterThan(product, context);
         };
     }
 
-    public static RowPredicate alwaysTrue(DriverContext context) {
-        BlockFactory factory = context.blockFactory();
-        return (batch, selection) -> factory.newConstantBooleanBlockWith(true, selection.length);
-    }
-
-    static RowPredicate and(RowPredicate left, RowPredicate right, DriverContext context) {
-        return new And(context.blockFactory(), left, right);
-    }
-
-    private static RowPredicate fieldEquals(PredicateExpr.FieldEquals equals, PredicateSource source, DriverContext context) {
-        if (source.analyze(equals).evaluatesThreeValued()) {
-            PredicateRefiner refiner = source.refiner(equals).orElseThrow(() -> new IllegalStateException("missing refiner for " + equals));
-            return refiner::evaluate;
-        }
+    private static RowPredicate fieldEquals(PredicateExpr.FieldEquals equals, DriverContext context) {
         FieldAttribute field = attribute(new FieldRef(equals.field(), DataType.KEYWORD));
         Expression expression = new Equals(
             Source.EMPTY,

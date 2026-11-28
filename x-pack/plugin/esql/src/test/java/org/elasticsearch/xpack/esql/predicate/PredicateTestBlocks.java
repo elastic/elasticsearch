@@ -17,7 +17,6 @@ import org.elasticsearch.compute.data.LongBlock;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Optional;
 import java.util.stream.IntStream;
 
 /** Builds the blocks a test source loads and reads the three-valued blocks a predicate returns. */
@@ -70,25 +69,5 @@ final class PredicateTestBlocks {
 
     static int[] all(int positionCount) {
         return IntStream.range(0, positionCount).toArray();
-    }
-
-    /** A source that can neither produce candidates nor refine a predicate, so the engine evaluates every leaf itself. */
-    static PredicateSource scanOnly() {
-        return new PredicateSource() {
-            @Override
-            public PredicateCapability analyze(PredicateExpr predicate) {
-                return PredicateCapability.unsupported();
-            }
-
-            @Override
-            public CandidateCursor open(CandidateConstraint constraint, Projection projection) {
-                throw new UnsupportedOperationException();
-            }
-
-            @Override
-            public Optional<PredicateRefiner> refiner(PredicateExpr predicate) {
-                return Optional.empty();
-            }
-        };
     }
 }

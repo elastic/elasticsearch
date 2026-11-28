@@ -24,9 +24,6 @@ abstract class IntSortKeyExtractor implements NumericSortKeyExtractor {
         if (v != null) {
             return new FromVector(v, ascending);
         }
-        if (block.mayHaveNullElements()) {
-            return new SkippingNullElements(block, ascending);
-        }
         if (ascending) {
             return block.mvSortedAscending() ? new MinFromAscendingBlock(block) : new MinFromUnorderedBlock(block);
         }
@@ -154,42 +151,6 @@ abstract class IntSortKeyExtractor implements NumericSortKeyExtractor {
             // can guard it (end == start, but the initial read at start has no backing value) --
             // silent data corruption or AIOOBE.
             return block.isNull(position);
-        }
-    }
-
-    /**
-     * For a block holding {@code null} elements, which is always unordered: the minimum ascending and maximum
-     * descending of the position's values, skipping its {@code null} elements as {@code MV_MIN} and {@code MV_MAX} do,
-     * and {@code null} when it holds only {@code null} elements. A block without them never comes here.
-     */
-    private static final class SkippingNullElements extends IntSortKeyExtractor {
-        private final IntBlock block;
-        private final boolean ascending;
-
-        SkippingNullElements(IntBlock block, boolean ascending) {
-            this.block = block;
-            this.ascending = ascending;
-        }
-
-        @Override
-        public long encodedAt(int position) {
-            int start = block.getFirstValueIndex(position);
-            int end = start + block.getValueCount(position);
-            boolean seen = false;
-            int best = 0;
-            for (int i = start; i < end; i++) {
-                if (block.isNullElement(i) == false) {
-                    int v = block.getInt(i);
-                    best = seen ? (ascending ? Math.min(best, v) : Math.max(best, v)) : v;
-                    seen = true;
-                }
-            }
-            return NumericSortKeyExtractor.encode(best, ascending);
-        }
-
-        @Override
-        public boolean isNullAt(int position) {
-            return block.getValueCount(position) == block.nullElementCount(position);
         }
     }
 }

@@ -84,27 +84,6 @@ $endif$
         /** Whether {@link #block} may hold {@code null} elements, asked once: a block without them runs unchanged. */
         private final boolean nullElements;
 
-        /**
-         * A position holding {@code null} elements is written as the negated count, then a flag per slot and the value
-         * of each slot that is not a {@code null} element. A position without them is written as before, so its
-         * encoding is unchanged. Never read from the key: the key of such a position has no {@code null} elements.
-         */
-        private void writeValueWithNullElements(BreakingBytesRefBuilder values, int position, int size) {
-            writeCount(values, -size);
-            int start = block.getFirstValueIndex(position);
-            for (int i = start; i < start + size; i++) {
-                boolean nullElement = block.isNullElement(i);
-                TopNEncoder.DEFAULT_UNSORTABLE.encodeBoolean(nullElement, values);
-                if (nullElement == false) {
-$if(BytesRef)$
-                    actualWriteValue(values, block.getBytesRef(i, scratch));
-$else$
-                    actualWriteValue(values, block.get$Type$(i));
-$endif$
-                }
-            }
-        }
-
         ForBlock(TopNEncoder encoder, boolean inKey, $Type$Block block) {
             super(encoder, inKey);
             this.block = block;
@@ -131,6 +110,27 @@ $if(BytesRef)$
 $else$
                 actualWriteValue(values, block.get$Type$(i));
 $endif$
+            }
+        }
+
+        /**
+         * A position holding {@code null} elements is written as the negated count, then a flag per slot and the value
+         * of each slot that is not a {@code null} element. A position without them is written as before, so its
+         * encoding is unchanged. Never read from the key: the key of such a position has no {@code null} elements.
+         */
+        private void writeValueWithNullElements(BreakingBytesRefBuilder values, int position, int size) {
+            writeCount(values, -size);
+            int start = block.getFirstValueIndex(position);
+            for (int i = start; i < start + size; i++) {
+                boolean nullElement = block.isNullElement(i);
+                TopNEncoder.DEFAULT_UNSORTABLE.encodeBoolean(nullElement, values);
+                if (nullElement == false) {
+$if(BytesRef)$
+                    actualWriteValue(values, block.getBytesRef(i, scratch));
+$else$
+                    actualWriteValue(values, block.get$Type$(i));
+$endif$
+                }
             }
         }
     }

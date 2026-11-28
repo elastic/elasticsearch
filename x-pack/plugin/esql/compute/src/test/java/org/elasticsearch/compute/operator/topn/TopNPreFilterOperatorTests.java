@@ -194,6 +194,65 @@ public class TopNPreFilterOperatorTests extends OperatorTestCase {
         }
     }
 
+    /**
+     * The pre-filter runs below a STATS on its grouping key, which puts a position holding a {@code null} element in the
+     * null group beside its values' groups: nulls first, it is kept as a null row is, whatever its values.
+     */
+    public void testNullElementsFirstAreKept() {
+        DriverContext ctx = driverContext();
+        try (TopNPreFilterOperator op = operator(ctx, true, true, 2)) {
+            // distinct values [1, 2, 3, 5]; the 2nd smallest is 2, so 3 is dropped but [5, null] joins the null group
+            op.addInput(new Page(nullElementKeys(ctx, 1L, 2L, Arrays.asList(5L, null), 3L)));
+            try (LongBlock expected = nullElementKeys(ctx, 1L, 2L, Arrays.asList(5L, null))) {
+                assertKeysBlock(op.getOutput(), expected);
+            }
+        }
+    }
+
+    /** Nulls last, a position holding a {@code null} element is kept only when one of its values competes. */
+    public void testNullElementsLastAreKeptByTheirValues() {
+        DriverContext ctx = driverContext();
+        try (TopNPreFilterOperator op = operator(ctx, true, false, 2)) {
+            // distinct values [1, 2, 3, 5]; the 2nd smallest is 2: [1, null] competes, [5, null] and [null] do not
+            op.addInput(
+                new Page(nullElementKeys(ctx, Arrays.asList(1L, null), 2L, Arrays.asList(5L, null), 3L, Arrays.asList((Long) null)))
+            );
+            try (LongBlock expected = nullElementKeys(ctx, Arrays.asList(1L, null), 2L)) {
+                assertKeysBlock(op.getOutput(), expected);
+            }
+        }
+    }
+
+    /** A block of keys, each a {@code Long} or a list holding {@code null} elements among its values. */
+    private static LongBlock nullElementKeys(DriverContext ctx, Object... keys) {
+        try (LongBlock.Builder builder = ctx.blockFactory().newLongBlockBuilder(keys.length)) {
+            for (Object key : keys) {
+                if (key instanceof List<?> list) {
+                    builder.beginPositionEntry();
+                    for (Object v : list) {
+                        if (v == null) {
+                            builder.appendNullElement();
+                        } else {
+                            builder.appendLong((Long) v);
+                        }
+                    }
+                    builder.endPositionEntry();
+                } else {
+                    builder.appendLong((Long) key);
+                }
+            }
+            return builder.build();
+        }
+    }
+
+    private static void assertKeysBlock(Page out, LongBlock expected) {
+        try {
+            assertThat(out.getBlock(0), equalTo(expected));
+        } finally {
+            out.releaseBlocks();
+        }
+    }
+
     public void testFactoryRejectsInvalidArguments() {
         int limit = randomIntBetween(Integer.MIN_VALUE, 0);
         Exception e = expectThrows(

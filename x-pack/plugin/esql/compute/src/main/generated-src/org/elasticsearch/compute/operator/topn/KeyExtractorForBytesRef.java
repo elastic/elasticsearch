@@ -36,6 +36,8 @@ abstract class KeyExtractorForBytesRef implements KeyExtractor {
 
     private final TopNEncoder encoder;
     protected final BytesRef scratch = new BytesRef();
+    /** Holds the best value so far in {@link #writeKeySkippingNullElements}, as the unordered extractors' own scratch does. */
+    private final BytesRef bestScratch = new BytesRef();
     private final byte nul;
     private final byte nonNul;
 
@@ -63,13 +65,11 @@ abstract class KeyExtractorForBytesRef implements KeyExtractor {
         int start = block.getFirstValueIndex(position);
         int end = start + block.getValueCount(position);
         BytesRef best = null;
-        BytesRef bestScratch = new BytesRef();
-        BytesRef valueScratch = new BytesRef();
         for (int i = start; i < end; i++) {
             if (block.isNullElement(i)) {
                 continue;
             }
-            BytesRef v = block.getBytesRef(i, valueScratch);
+            BytesRef v = block.getBytesRef(i, scratch);
             if (best == null || (max ? v.compareTo(best) > 0 : v.compareTo(best) < 0)) {
                 best = bestScratch;
                 best.bytes = v.bytes;

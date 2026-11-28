@@ -63,23 +63,6 @@ abstract class ValueExtractorForLong implements ValueExtractor {
         /** Whether {@link #block} may hold {@code null} elements, asked once: a block without them runs unchanged. */
         private final boolean nullElements;
 
-        /**
-         * A position holding {@code null} elements is written as the negated count, then a flag per slot and the value
-         * of each slot that is not a {@code null} element. A position without them is written as before, so its
-         * encoding is unchanged. Never read from the key: the key of such a position has no {@code null} elements.
-         */
-        private void writeValueWithNullElements(BreakingBytesRefBuilder values, int position, int size) {
-            writeCount(values, -size);
-            int start = block.getFirstValueIndex(position);
-            for (int i = start; i < start + size; i++) {
-                boolean nullElement = block.isNullElement(i);
-                TopNEncoder.DEFAULT_UNSORTABLE.encodeBoolean(nullElement, values);
-                if (nullElement == false) {
-                    actualWriteValue(values, block.getLong(i));
-                }
-            }
-        }
-
         ForBlock(TopNEncoder encoder, boolean inKey, LongBlock block) {
             super(encoder, inKey);
             this.block = block;
@@ -102,6 +85,23 @@ abstract class ValueExtractorForLong implements ValueExtractor {
             int end = start + size;
             for (int i = start; i < end; i++) {
                 actualWriteValue(values, block.getLong(i));
+            }
+        }
+
+        /**
+         * A position holding {@code null} elements is written as the negated count, then a flag per slot and the value
+         * of each slot that is not a {@code null} element. A position without them is written as before, so its
+         * encoding is unchanged. Never read from the key: the key of such a position has no {@code null} elements.
+         */
+        private void writeValueWithNullElements(BreakingBytesRefBuilder values, int position, int size) {
+            writeCount(values, -size);
+            int start = block.getFirstValueIndex(position);
+            for (int i = start; i < start + size; i++) {
+                boolean nullElement = block.isNullElement(i);
+                TopNEncoder.DEFAULT_UNSORTABLE.encodeBoolean(nullElement, values);
+                if (nullElement == false) {
+                    actualWriteValue(values, block.getLong(i));
+                }
             }
         }
     }

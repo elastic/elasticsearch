@@ -135,7 +135,7 @@ public final class TopNPreFilterOperator extends AbstractPageMappingOperator {
                 int count = block.getValueCount(p);
                 int first = block.getFirstValueIndex(p);
                 for (int i = 0; i < count; i++) {
-                    // a null element is no sort value: the key skips it, as MV_MIN and MV_MAX do
+                    // a null element is no value to compete with: its row's null group is handled in filterBlock
                     if (block.isNullElement(first + i) == false) {
                         topValues.collect(block.getLong(first + i));
                     }
@@ -176,11 +176,17 @@ public final class TopNPreFilterOperator extends AbstractPageMappingOperator {
             int selected = 0;
             for (int p = 0; p < positionCount; p++) {
                 int count = block.getValueCount(p);
-                // only null elements sort as null, as a null position does
-                if (count == block.nullElementCount(p)) {
-                    if (nullsFirst) {
-                        positions[selected++] = p;
-                    }
+                /*
+                 * This filters below a STATS on its grouping key, and grouping puts a position holding a null element in
+                 * the null group beside its values' groups. So such a position is kept wherever a null row is, and is
+                 * otherwise kept when one of its values competes; one of only null elements is just the null group.
+                 */
+                int nullElements = block.nullElementCount(p);
+                if (nullsFirst && (count == 0 || nullElements > 0)) {
+                    positions[selected++] = p;
+                    continue;
+                }
+                if (count == nullElements) {
                     continue;
                 }
                 int first = block.getFirstValueIndex(p);

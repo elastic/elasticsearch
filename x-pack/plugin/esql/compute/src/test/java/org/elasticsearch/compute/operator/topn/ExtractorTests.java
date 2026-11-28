@@ -23,6 +23,7 @@ import org.elasticsearch.compute.data.LongRangeBlockBuilder;
 import org.elasticsearch.compute.lucene.AlwaysReferencedIndexedByShardId;
 import org.elasticsearch.compute.operator.BreakingBytesRefBuilder;
 import org.elasticsearch.compute.test.BlockTestUtils;
+import org.elasticsearch.compute.test.NullElementTestUtils;
 import org.elasticsearch.compute.test.RandomBlock;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.test.ESTestCase;
@@ -93,6 +94,16 @@ public class ExtractorTests extends ESTestCase {
                     cases.add(
                         multiValueTestCase("many alpha", e, TopNEncoder.UTF8, true, () -> randomList(2, 10, () -> randomAlphaOfLength(5)))
                     );
+                    cases.add(
+                        nullElementsTestCase(
+                            "alpha with null elements",
+                            e,
+                            TopNEncoder.UTF8,
+                            true,
+                            () -> randomList(1, 10, () -> randomAlphaOfLength(5))
+                        )
+                    );
+                    cases.add(nullElementsTestCase("lone null element alpha", e, TopNEncoder.UTF8, false, List::of));
                     cases.add(singleValueTestCase("single utf8", e, TopNEncoder.UTF8, true, () -> randomRealisticUnicodeOfLength(10)));
                     cases.add(
                         multiValueTestCase(
@@ -223,6 +234,18 @@ public class ExtractorTests extends ESTestCase {
                             () -> randomList(2, 10, () -> BlockTestUtils.randomValue(e))
                         )
                     );
+                    if (NullElementTestUtils.canHoldNullElements(e)) {
+                        cases.add(
+                            nullElementsTestCase(
+                                e + " with null elements",
+                                e,
+                                TopNEncoder.DEFAULT_SORTABLE,
+                                true,
+                                () -> randomList(1, 10, () -> BlockTestUtils.randomValue(e))
+                            )
+                        );
+                        cases.add(nullElementsTestCase("lone null element " + e, e, TopNEncoder.DEFAULT_UNSORTABLE, false, List::of));
+                    }
                 }
             }
             if (supportsNull) {
@@ -254,6 +277,39 @@ public class ExtractorTests extends ESTestCase {
         Supplier<? extends List<?>> values
     ) {
         return new Object[] { new TestCase(name, type, encoder, sortable, () -> blockFromValues(values.get()), b -> b.filter(false, 0)) };
+    }
+
+    /**
+     * One position holding {@code values} with one to three {@code null} elements among them, or with none of
+     * {@code values} a lone {@code [null]}. A key is the min or max skipping the {@code null} elements, so a lone
+     * {@code [null]} has a {@code null} key and is not tested in the key.
+     */
+    static Object[] nullElementsTestCase(
+        String name,
+        ElementType type,
+        TopNEncoder encoder,
+        boolean sortable,
+        Supplier<? extends List<?>> values
+    ) {
+        return new Object[] { new TestCase(name, type, encoder, sortable, () -> {
+            List<Object> slots = new ArrayList<>(values.get());
+            int nulls = slots.isEmpty() ? 1 : between(1, 3);
+            for (int n = 0; n < nulls; n++) {
+                slots.add(between(0, slots.size()), null);
+            }
+            try (Block.Builder builder = type.newBlockBuilder(1, TestBlockFactory.getNonBreakingInstance())) {
+                builder.beginPositionEntry();
+                for (Object slot : slots) {
+                    if (slot == null) {
+                        builder.appendNullElement();
+                    } else {
+                        BlockUtils.appendValue(builder, slot, type);
+                    }
+                }
+                builder.endPositionEntry();
+                return builder.build();
+            }
+        }, b -> b.filter(false, 0)) };
     }
 
     private static Block blockFromValues(List<?> values) {

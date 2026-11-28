@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
@@ -41,15 +42,37 @@ import org.elasticsearch.xpack.esql.datasources.spi.NestedColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
+import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
+import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushNestedExpandToExternalSource;
+import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
+import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.Dissect;
+import org.elasticsearch.xpack.esql.plan.logical.Enrich;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Grok;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
+import org.elasticsearch.xpack.esql.plan.logical.join.Join;
+import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
+import org.elasticsearch.xpack.esql.plan.physical.ExpandingExternalSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
+import org.elasticsearch.xpack.esql.plan.physical.LookupJoinExec;
+import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
+import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.planner.PlannerSettings;
+import org.elasticsearch.xpack.esql.planner.mapper.LocalMapper;
+import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
+import org.elasticsearch.xpack.esql.session.Versioned;
 import org.hamcrest.Matcher;
 
 import java.time.Instant;
@@ -59,10 +82,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.logicalOptimizerContext;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecured;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
@@ -1057,6 +1082,117 @@ public class AnalyzerExternalTests extends ESTestCase {
         );
         // A plan that only reads the dataset runs on those nodes
         analyzeDataset(nestedDataset(null).minimumTransportVersion(beforeDatasets), S3_PATH, "FROM " + DATASET_NAME);
+    }
+
+    /**
+     * Every command {@link DatasetNestedExpand} lets sit under the expansion, before it in a query planned as a query is: analyzed,
+     * optimized and mapped. The {@link Mapper} sees the optimized plan, where a command may have become another node, as
+     * {@code LOOKUP JOIN} becomes a plain {@link Join}; each case first finds its command's node in that plan, so a case
+     * that maps is one whose node was admitted, not one the optimizer removed.
+     */
+    public void testCommandsBeforeNestedExpandOverDatasetMap() {
+        assumeNestedDatasets();
+        record Case(String command, Class<? extends LogicalPlan> node, String by) {}
+        List<Case> cases = List.of(
+            new Case("EVAL x = language_code + 1", Eval.class, "x"),
+            new Case("WHERE language_code > 1", Filter.class, "language_code"),
+            new Case("RENAME name AS n", Project.class, "n"),
+            new Case("DISSECT name \"%{a} %{b}\"", Dissect.class, "a"),
+            new Case("GROK name \"%{WORD:w}\"", Grok.class, "w"),
+            new Case("URI_PARTS p = name", CompoundOutputEval.class, "p.domain"),
+            new Case("REGISTERED_DOMAIN rd = name", CompoundOutputEval.class, "rd.registered_domain"),
+            new Case("ENRICH languages ON language_code", Enrich.class, "language_name"),
+            new Case("MV_EXPAND name", MvExpand.class, "name"),
+            new Case("LOOKUP JOIN languages_lookup ON language_code", Join.class, "language_name")
+        );
+        for (Case c : cases) {
+            String query = "FROM " + DATASET_NAME + " | " + c.command() + " | NESTED_EXPAND items | STATS c = COUNT(*) BY " + c.by();
+            LogicalPlan optimized = optimizeDataset(itemsDataset(), query);
+            NestedExpand expand = optimized.collect(NestedExpand.class).getFirst();
+            assertTrue(query, expand.child().anyMatch(c.node()::isInstance));
+            assertNotNull(query, map(optimized));
+        }
+    }
+
+    /**
+     * {@code LOOKUP JOIN} before NESTED_EXPAND over a dataset, all the way to the data node: the optimizer turns the
+     * {@link LookupJoin} into a plain {@link Join}, which the {@link Mapper} admits and leaves in the fragment, and the data
+     * node maps to a {@link LookupJoinExec} over the dataset scan that {@link PushNestedExpandToExternalSource} turns into an
+     * expanding scan under the join.
+     */
+    public void testLookupJoinBeforeNestedExpandOverDatasetReachesTheExpandingScan() {
+        assumeNestedDatasets();
+        LogicalPlan optimized = optimizeDataset(
+            itemsDataset(),
+            "FROM "
+                + DATASET_NAME
+                + " | LOOKUP JOIN languages_lookup ON language_code | NESTED_EXPAND items | STATS c = COUNT(*) BY language_name"
+        );
+        assertThat(optimized.anyMatch(LookupJoin.class::isInstance), equalTo(false));
+        Join join = optimized.collect(Join.class).getFirst();
+        assertThat(join.getClass(), equalTo(Join.class));
+
+        FragmentExec fragment = map(optimized).collect(FragmentExec.class).getFirst();
+        PhysicalPlan local = LocalMapper.INSTANCE.map(fragment.fragment());
+        NestedExpandExec expandExec = local.collect(NestedExpandExec.class).getFirst();
+        as(expandExec.child(), LookupJoinExec.class);
+
+        LocalPhysicalOptimizerContext context = new LocalPhysicalOptimizerContext(
+            PlannerSettings.DEFAULTS,
+            new EsqlFlags(true),
+            null,
+            FoldContext.small(),
+            null
+        );
+        PhysicalPlan pushed = new PushNestedExpandToExternalSource().apply(local, context);
+        assertThat(pushed.anyMatch(NestedExpandExec.class::isInstance), equalTo(false));
+        LookupJoinExec lookup = pushed.collect(LookupJoinExec.class).getFirst();
+        assertThat(lookup.left().anyMatch(ExpandingExternalSourceExec.class::isInstance), equalTo(true));
+    }
+
+    /**
+     * {@code INLINE STATS} before NESTED_EXPAND over a dataset is refused when the query is analyzed, as over an index: it
+     * replaces each row's value by its group's, which no element row has. The join it plans as never reaches the
+     * {@link Mapper}, whose own refusal of that join is in {@code DatasetNestedExpandTests}.
+     */
+    public void testInlineStatsBeforeNestedExpandOverDatasetIsRefused() {
+        assumeNestedDatasets();
+        datasetError(
+            itemsDataset(),
+            S3_PATH,
+            "FROM " + DATASET_NAME + " | INLINE STATS m = MAX(language_code) BY name | NESTED_EXPAND items",
+            containsString(
+                "NESTED_EXPAND reads each row's nested documents, so it cannot follow [INLINE STATS m = MAX(language_code) BY name]"
+            )
+        );
+    }
+
+    /**
+     * A dataset of {@code language_code}, {@code name} and a list of structures {@code items}, with the {@code languages_lookup}
+     * lookup index and the {@code languages} enrich policy, both keyed on {@code language_code}.
+     */
+    private static TestAnalyzer itemsDataset() {
+        return nestedDatasetWith(
+            List.of(new NestedColumns.NestedColumn("items", Map.of("qty", LONG, "sku", KEYWORD), null)),
+            List.of(
+                referenceAttribute("language_code", INTEGER),
+                referenceAttribute("name", KEYWORD),
+                referenceAttribute("items", DataType.UNSUPPORTED)
+            )
+        ).addLanguagesLookup().addAnalysisTestsEnrichResolution();
+    }
+
+    /** {@code query} over the dataset, analyzed and then optimized by the {@link LogicalPlanOptimizer}, as the session does. */
+    private static LogicalPlan optimizeDataset(TestAnalyzer testAnalyzer, String query) {
+        LogicalPlan analyzed = analyzeDataset(testAnalyzer, S3_PATH, query);
+        return new LogicalPlanOptimizer(logicalOptimizerContext(TEST_CFG, FoldContext.small(), TransportVersion.current())).optimize(
+            analyzed
+        );
+    }
+
+    /** The coordinator's physical plan for the optimized {@code plan}, where {@link DatasetNestedExpand} refuses. */
+    private static PhysicalPlan map(LogicalPlan plan) {
+        return new Mapper().map(new Versioned<>(plan, TransportVersion.current()));
     }
 
     private static void assumeNestedDatasets() {

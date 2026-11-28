@@ -29,6 +29,13 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Mul
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
+import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.Join;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
+import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
+import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
 import org.elasticsearch.xpack.esql.session.Versioned;
 
@@ -51,6 +58,7 @@ public class DatasetNestedExpandTests extends ESTestCase {
     private static final FieldAttribute ID = field("id", DataType.LONG);
     private static final FieldAttribute PRICE = field("price", DataType.LONG);
     private static final FieldAttribute SKU = field("items.sku", DataType.KEYWORD);
+    private static final FieldAttribute LABEL_ID = field("label_id", DataType.LONG);
 
     public void testRefusesSample() {
         assertRefused(expand(new Sample(new Source(1, 1, "SAMPLE 0.5"), literal(0.5), relation())), "cannot follow [SAMPLE 0.5]");
@@ -153,6 +161,39 @@ public class DatasetNestedExpandTests extends ESTestCase {
         e = expectThrows(VerificationException.class, () -> map(expand(union)));
         assertThat(e.getMessage(), containsString("cannot follow [FROM idx, orders]"));
         assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+    }
+
+    /**
+     * A {@code LOOKUP JOIN} below the expansion maps both as the {@link LookupJoin} the analyzer builds and as the plain
+     * {@link Join} the optimizer turns it into, which is the plan the {@link Mapper} sees.
+     */
+    public void testMapsALookupJoinBelow() {
+        LookupJoin lookupJoin = new LookupJoin(new Source(1, 1, "LOOKUP JOIN labels ON id"), relation(), lookupIndex(), joinOnId());
+        for (Join join : List.of(lookupJoin, (Join) lookupJoin.surrogate())) {
+            LogicalPlan plan = expand(join);
+            DatasetNestedExpand.refuseUnsupported(plan);
+            assertNotNull(join.getClass().getSimpleName(), map(plan));
+        }
+    }
+
+    /**
+     * Any other join below the expansion is refused: {@code INLINE STATS} reads its whole group, and a plain left join
+     * of a local relation, as an executed {@code IN} subquery leaves, is planned as a hash join the scan cannot move
+     * through.
+     */
+    public void testRefusesAJoinThatIsNotALookupJoin() {
+        Source source = new Source(1, 1, "JOIN");
+        assertRefused(expand(new InlineJoin(source, relation(), lookupIndex(), joinOnId())), "cannot follow [JOIN]");
+        LocalRelation local = new LocalRelation(Source.EMPTY, List.of(LABEL_ID), EmptyLocalSupplier.EMPTY);
+        assertRefused(expand(new Join(source, relation(), local, joinOnId(), ExecutesOn.ExecuteLocation.ANY)), "cannot follow [JOIN]");
+    }
+
+    private static EsRelation lookupIndex() {
+        return new EsRelation(Source.EMPTY, "labels", IndexMode.LOOKUP, Map.of(), Map.of(), Map.of(), List.of(LABEL_ID));
+    }
+
+    private static JoinConfig joinOnId() {
+        return new JoinConfig(JoinTypes.LEFT, List.of(ID), List.of(LABEL_ID), null);
     }
 
     /** An index's expansion is read through its child documents and is none of this check's business. */

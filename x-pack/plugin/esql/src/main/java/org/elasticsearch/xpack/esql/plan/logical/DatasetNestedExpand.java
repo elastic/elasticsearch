@@ -8,12 +8,15 @@
 package org.elasticsearch.xpack.esql.plan.logical;
 
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NonDeterministic;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
+import org.elasticsearch.xpack.esql.plan.logical.join.Join;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 
 import java.util.ArrayList;
@@ -50,9 +53,9 @@ public final class DatasetNestedExpand {
             if (node instanceof UnaryPlan unary) {
                 chain.add(node);
                 node = unary.child();
-            } else if (node instanceof LookupJoin join) {
+            } else if (isLookupJoin(node)) {
                 chain.add(node);
-                node = join.left();
+                node = ((Join) node).left();
             } else if (node.anyMatch(ExternalRelation.class::isInstance)) {
                 // A branch that reads a dataset, beside an index or another dataset: no one scan can read the elements
                 throw new VerificationException("NESTED_EXPAND over a dataset cannot follow [{}]", node.sourceText());
@@ -128,9 +131,30 @@ public final class DatasetNestedExpand {
             || node instanceof Grok
             || node instanceof CompoundOutputEval<?>
             || node instanceof Enrich
-            || node instanceof LookupJoin
+            || isLookupJoin(node)
             || node instanceof MvExpand
             || node instanceof Limit;
+    }
+
+    /**
+     * Whether {@code node} is a {@code LOOKUP JOIN}: a left join of a lookup index, which the {@code Mapper} plans as a
+     * {@code LookupJoinExec}, the one join {@code PushNestedExpandToExternalSource} moves the expansion through. The plan
+     * checked here is the optimized one, where {@code LookupJoin.surrogate()} has already made it a plain {@link Join}, so
+     * the join is known by its class, its type and its right side, as the {@code Mapper} knows it. Every subclass of
+     * {@link Join} but {@link LookupJoin} is some other command ({@code INLINE STATS}, a subquery, a hash join), and a plain
+     * join of a local relation, as an executed {@code IN} subquery leaves, is planned as a hash join.
+     */
+    private static boolean isLookupJoin(LogicalPlan node) {
+        return node instanceof Join join
+            && (join.getClass() == Join.class || join.getClass() == LookupJoin.class)
+            && join.config().type() == JoinTypes.LEFT
+            && readsLookupIndex(join.right());
+    }
+
+    /** Whether {@code right} reads a lookup index, filtered or not: the right sides the {@code Mapper} plans a lookup on. */
+    private static boolean readsLookupIndex(LogicalPlan right) {
+        LogicalPlan relation = right instanceof Filter filter ? filter.child() : right;
+        return relation instanceof EsRelation esRelation && esRelation.indexMode() == IndexMode.LOOKUP;
     }
 
     /** Whether no expression in {@code expressions} gives a different value each time it is evaluated. */

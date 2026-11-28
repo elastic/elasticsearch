@@ -63,7 +63,7 @@ public final class FloatToLabelValueEvaluator implements ExpressionEvaluator {
   public BytesRefBlock eval(int positionCount, DoubleBlock valueBlock) {
     try(BytesRefBlock.Builder result = driverContext.blockFactory().newBytesRefBlockBuilder(positionCount)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (valueBlock.isNull(p)) {
+        if (valueBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

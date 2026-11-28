@@ -75,7 +75,7 @@ public final class PowEvaluator implements ExpressionEvaluator {
   public DoubleBlock eval(int positionCount, DoubleBlock baseBlock, DoubleBlock exponentBlock) {
     try(DoubleBlock.Builder result = driverContext.blockFactory().newDoubleBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (baseBlock.isNull(p)) {
+        if (baseBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -87,7 +87,7 @@ public final class PowEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (exponentBlock.isNull(p)) {
+        if (exponentBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

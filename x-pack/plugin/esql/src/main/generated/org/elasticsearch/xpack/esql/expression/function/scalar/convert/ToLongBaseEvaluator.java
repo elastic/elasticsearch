@@ -77,7 +77,7 @@ public final class ToLongBaseEvaluator implements ExpressionEvaluator {
     try(LongBlock.Builder result = driverContext.blockFactory().newLongBlockBuilder(positionCount, true)) {
       BytesRef stringScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (stringBlock.isNull(p)) {
+        if (stringBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -89,7 +89,7 @@ public final class ToLongBaseEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (baseBlock.isNull(p)) {
+        if (baseBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

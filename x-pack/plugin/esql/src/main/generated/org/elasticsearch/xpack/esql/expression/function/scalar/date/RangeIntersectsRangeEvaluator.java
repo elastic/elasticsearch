@@ -66,7 +66,7 @@ public final class RangeIntersectsRangeEvaluator implements ExpressionEvaluator 
       LongRangeBlockBuilder.LongRange aScratch = new LongRangeBlockBuilder.LongRange();
       LongRangeBlockBuilder.LongRange bScratch = new LongRangeBlockBuilder.LongRange();
       position: for (int p = 0; p < positionCount; p++) {
-        if (aBlock.isNull(p)) {
+        if (aBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -78,7 +78,7 @@ public final class RangeIntersectsRangeEvaluator implements ExpressionEvaluator 
               result.appendNull();
               continue position;
         }
-        if (bBlock.isNull(p)) {
+        if (bBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

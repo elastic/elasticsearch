@@ -73,7 +73,7 @@ public final class RoundDoubleEvaluator implements ExpressionEvaluator {
   public DoubleBlock eval(int positionCount, DoubleBlock valBlock, LongBlock decimalsBlock) {
     try(DoubleBlock.Builder result = driverContext.blockFactory().newDoubleBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (valBlock.isNull(p)) {
+        if (valBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -85,7 +85,7 @@ public final class RoundDoubleEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (decimalsBlock.isNull(p)) {
+        if (decimalsBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

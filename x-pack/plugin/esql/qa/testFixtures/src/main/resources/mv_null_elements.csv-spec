@@ -135,6 +135,18 @@ x:integer       | y:integer
 [1, null, 3]    | 2
 ;
 
+// [true, null] is a multivalue, which WHERE treats as not true, as for [true, true].
+whereOnBooleanWithNullElement
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW b = [true, null], k = 1
+| WHERE b
+| KEEP k
+;
+
+k:integer
+;
+
 // Positional functions keep null elements where they sit.
 mvFirstLastSeeNullElements
 required_capability: mv_null_elements
@@ -228,4 +240,46 @@ ROW x = [1.0, null, 4.0]
 
 med:double | mn:double | mx:double | sm:double | av:double | md:double
 2.5        | null      | null      | null      | null      | null
+;
+
+// A lone null element, [null], is a null value to a single-value function: null, without a warning.
+singleValueFunctionOnLoneNullElement
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [-5, null]
+| EVAL s = MV_SLICE(x, 1, 1)
+| EVAL a = ABS(s), l = LENGTH(TO_STRING(s))
+| KEEP a, l
+;
+
+a:integer | l:integer
+null      | null
+;
+
+// A conversion maps each element in place, and a null element to a null element.
+conversionsKeepNullElements
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [1, null, 3]
+| EVAL s = TO_STRING(x), d = TO_DOUBLE(x), o = TO_STRING(MV_SLICE(x, 1, 1))
+| KEEP s, d, o
+;
+
+s:keyword       | d:double          | o:keyword
+[1, null, 3]    | [1.0, null, 3.0]  | [null]
+;
+
+// IN, boolean logic and CASE read a lone null element as null, as every single-value reader does. The boolean
+// operand is a column, not true, so the planner does not simplify sb AND true to sb.
+loneNullElementInPredicates
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [5, null], b = [true, null]
+| EVAL s = MV_SLICE(x, 1, 1), sb = MV_SLICE(b, 1, 1), t = MV_SLICE(b, 0, 0)
+| EVAL i = s IN (0, 5), a = sb AND t, o = sb OR t, c = CASE(sb, 1, 2)
+| KEEP i, a, o, c
+;
+
+i:boolean | a:boolean | o:boolean | c:integer
+null      | null      | true      | 2
 ;

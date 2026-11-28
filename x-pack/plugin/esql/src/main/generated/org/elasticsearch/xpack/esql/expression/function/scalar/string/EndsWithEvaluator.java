@@ -76,7 +76,7 @@ public final class EndsWithEvaluator implements ExpressionEvaluator {
       BytesRef strScratch = new BytesRef();
       BytesRef suffixScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (strBlock.isNull(p)) {
+        if (strBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -88,7 +88,7 @@ public final class EndsWithEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (suffixBlock.isNull(p)) {
+        if (suffixBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

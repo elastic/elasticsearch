@@ -4,6 +4,7 @@
 // 2.0.
 package org.elasticsearch.xpack.esql.expression.function.scalar.convert;
 
+import java.lang.IllegalArgumentException;
 import java.lang.Override;
 import java.lang.String;
 import org.apache.lucene.util.RamUsageEstimator;
@@ -63,12 +64,18 @@ public final class ToDenseVectorFromIntEvaluator extends AbstractConvertFunction
     IntBlock block = (IntBlock) b;
     int positionCount = block.getPositionCount();
     try (FloatBlock.Builder builder = driverContext.blockFactory().newFloatBlockBuilder(positionCount)) {
+      boolean nullElements = block.mayHaveNullElements();
       for (int p = 0; p < positionCount; p++) {
         int valueCount = block.getValueCount(p);
         int start = block.getFirstValueIndex(p);
         int end = start + valueCount;
         boolean positionOpened = false;
         boolean valuesAppended = false;
+        if (nullElements && block.nullElementCount(p) > 0) {
+          registerException(new IllegalArgumentException("a null element cannot be part of the result value"));
+          builder.appendNull();
+          continue;
+        }
         for (int i = start; i < end; i++) {
           float value = evalValue(block, i);
           if (positionOpened == false && valueCount > 1) {

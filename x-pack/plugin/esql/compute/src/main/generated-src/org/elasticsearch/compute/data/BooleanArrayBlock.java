@@ -116,7 +116,8 @@ public final class BooleanArrayBlock extends AbstractArrayBlock implements Boole
             boolean hasMv = false;
             for (int p = 0; p < getPositionCount(); p++) {
                 builder.appendBoolean(isNull(p) ? false : switch (getValueCount(p)) {
-                    case 1 -> getBoolean(getFirstValueIndex(p));
+                    // a lone null element, [null], is null, so not true
+                    case 1 -> isNullElement(getFirstValueIndex(p)) == false && getBoolean(getFirstValueIndex(p));
                     default -> {
                         hasMv = true;
                         yield false;

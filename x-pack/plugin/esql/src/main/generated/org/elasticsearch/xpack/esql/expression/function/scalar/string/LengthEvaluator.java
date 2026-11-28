@@ -64,7 +64,7 @@ public final class LengthEvaluator implements ExpressionEvaluator {
     try(IntBlock.Builder result = driverContext.blockFactory().newIntBlockBuilder(positionCount, true)) {
       BytesRef valScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (valBlock.isNull(p)) {
+        if (valBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

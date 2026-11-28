@@ -79,7 +79,7 @@ public final class RoundToLong6UpEvaluator implements ExpressionEvaluator {
   public LongBlock eval(int positionCount, LongBlock fieldBlock) {
     try(LongBlock.Builder result = driverContext.blockFactory().newLongBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (fieldBlock.isNull(p)) {
+        if (fieldBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

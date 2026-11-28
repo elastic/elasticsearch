@@ -74,7 +74,7 @@ public final class JsonExtractEvaluator implements ExpressionEvaluator {
       BytesRef strScratch = new BytesRef();
       BytesRef pathScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (strBlock.isNull(p)) {
+        if (strBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -86,7 +86,7 @@ public final class JsonExtractEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (pathBlock.isNull(p)) {
+        if (pathBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

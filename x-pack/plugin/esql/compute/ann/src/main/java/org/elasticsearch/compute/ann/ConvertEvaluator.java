@@ -30,4 +30,11 @@ public @interface ConvertEvaluator {
      * into a warning and turn into a null value.
      */
     Class<? extends Exception>[] warnExceptions() default {};
+
+    /**
+     * Whether a position holding a {@code null} element converts to {@code null}, with a warning, rather than keeping
+     * the element in place. For a result type whose one value is the whole multivalue, such as a dense vector, whose
+     * every component must be a number.
+     */
+    boolean rejectsNullElements() default false;
 }

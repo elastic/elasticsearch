@@ -106,17 +106,17 @@ public class ToDenseVector extends AbstractConvertFunction {
         return NodeInfo.create(this, ToDenseVector::new, field());
     }
 
-    @ConvertEvaluator(extraName = "FromLong")
+    @ConvertEvaluator(extraName = "FromLong", rejectsNullElements = true)
     static float fromLong(long l) {
         return l;
     }
 
-    @ConvertEvaluator(extraName = "FromInt")
+    @ConvertEvaluator(extraName = "FromInt", rejectsNullElements = true)
     static float fromInt(int i) {
         return i;
     }
 
-    @ConvertEvaluator(extraName = "FromDouble")
+    @ConvertEvaluator(extraName = "FromDouble", rejectsNullElements = true)
     static float fromDouble(double d) {
         return (float) d;
     }

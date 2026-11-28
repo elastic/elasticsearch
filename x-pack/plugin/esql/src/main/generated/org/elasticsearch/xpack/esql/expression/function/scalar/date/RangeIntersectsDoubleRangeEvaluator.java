@@ -66,7 +66,7 @@ public final class RangeIntersectsDoubleRangeEvaluator implements ExpressionEval
       DoubleRangeBlockBuilder.DoubleRange aScratch = new DoubleRangeBlockBuilder.DoubleRange();
       DoubleRangeBlockBuilder.DoubleRange bScratch = new DoubleRangeBlockBuilder.DoubleRange();
       position: for (int p = 0; p < positionCount; p++) {
-        if (aBlock.isNull(p)) {
+        if (aBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -78,7 +78,7 @@ public final class RangeIntersectsDoubleRangeEvaluator implements ExpressionEval
               result.appendNull();
               continue position;
         }
-        if (bBlock.isNull(p)) {
+        if (bBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

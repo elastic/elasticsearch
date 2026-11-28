@@ -125,7 +125,12 @@ $else$
         }
 
 $endif$
+        final boolean nullElements = mayHaveNullElements();
         for (int index = startIndex; index < startIndex + count; index++) {
+            if (nullElements && isNullElement(index)) {
+                // a null element is not equal to any value
+                continue;
+            }
 $if(BytesRef)$
             var ref = getBytesRef(index, scratch);
             if (value.equals(ref)) {

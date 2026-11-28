@@ -67,7 +67,7 @@ public final class SpaceEvaluator implements ExpressionEvaluator {
   public BytesRefBlock eval(int positionCount, IntBlock numberBlock) {
     try(BytesRefBlock.Builder result = driverContext.blockFactory().newBytesRefBlockBuilder(positionCount)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (numberBlock.isNull(p)) {
+        if (numberBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

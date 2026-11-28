@@ -74,7 +74,7 @@ public abstract class ModIntsByConstantEvaluator implements ExpressionEvaluator 
   public IntBlock eval(int positionCount, IntBlock lhsBlock) {
     try(IntBlock.Builder result = driverContext.blockFactory().newIntBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (lhsBlock.isNull(p)) {
+        if (lhsBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

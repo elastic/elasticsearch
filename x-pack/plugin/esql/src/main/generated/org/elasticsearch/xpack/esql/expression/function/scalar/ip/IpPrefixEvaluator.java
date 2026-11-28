@@ -91,7 +91,7 @@ public final class IpPrefixEvaluator implements ExpressionEvaluator {
     try(BytesRefBlock.Builder result = driverContext.blockFactory().newBytesRefBlockBuilder(positionCount)) {
       BytesRef ipScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (ipBlock.isNull(p)) {
+        if (ipBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -103,7 +103,7 @@ public final class IpPrefixEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (prefixLengthV4Block.isNull(p)) {
+        if (prefixLengthV4Block.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -115,7 +115,7 @@ public final class IpPrefixEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (prefixLengthV6Block.isNull(p)) {
+        if (prefixLengthV6Block.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

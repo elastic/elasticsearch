@@ -69,7 +69,7 @@ public final class InsensitiveEqualsConstantEvaluator implements ExpressionEvalu
     try(BooleanBlock.Builder result = driverContext.blockFactory().newBooleanBlockBuilder(positionCount)) {
       BytesRef lhsScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (lhsBlock.isNull(p)) {
+        if (lhsBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

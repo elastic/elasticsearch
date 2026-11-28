@@ -67,7 +67,7 @@ public final class DateFormatNanosConstantEvaluator implements ExpressionEvaluat
   public BytesRefBlock eval(int positionCount, LongBlock valBlock) {
     try(BytesRefBlock.Builder result = driverContext.blockFactory().newBytesRefBlockBuilder(positionCount)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (valBlock.isNull(p)) {
+        if (valBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

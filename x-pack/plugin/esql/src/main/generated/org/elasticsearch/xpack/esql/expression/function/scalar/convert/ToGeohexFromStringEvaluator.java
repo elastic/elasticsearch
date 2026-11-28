@@ -76,6 +76,7 @@ public final class ToGeohexFromStringEvaluator extends AbstractConvertFunction.A
     int positionCount = block.getPositionCount();
     try (LongBlock.Builder builder = driverContext.blockFactory().newLongBlockBuilder(positionCount, true)) {
       BytesRef scratchPad = new BytesRef();
+      boolean nullElements = block.mayHaveNullElements();
       for (int p = 0; p < positionCount; p++) {
         int valueCount = block.getValueCount(p);
         int start = block.getFirstValueIndex(p);
@@ -83,6 +84,15 @@ public final class ToGeohexFromStringEvaluator extends AbstractConvertFunction.A
         boolean positionOpened = false;
         boolean valuesAppended = false;
         for (int i = start; i < end; i++) {
+          if (nullElements && block.isNullElement(i)) {
+            if (positionOpened == false) {
+              builder.beginPositionEntry();
+              positionOpened = true;
+            }
+            builder.appendNullElement();
+            valuesAppended = true;
+            continue;
+          }
           try {
             long value = evalValue(block, i, scratchPad);
             if (positionOpened == false && valueCount > 1) {

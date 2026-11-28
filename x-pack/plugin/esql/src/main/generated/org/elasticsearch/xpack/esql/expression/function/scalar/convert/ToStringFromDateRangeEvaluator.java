@@ -53,6 +53,7 @@ public final class ToStringFromDateRangeEvaluator extends AbstractConvertFunctio
     int positionCount = block.getPositionCount();
     try (BytesRefBlock.Builder builder = driverContext.blockFactory().newBytesRefBlockBuilder(positionCount)) {
       LongRangeBlockBuilder.LongRange scratchPad = new LongRangeBlockBuilder.LongRange();
+      boolean nullElements = block.mayHaveNullElements();
       for (int p = 0; p < positionCount; p++) {
         int valueCount = block.getValueCount(p);
         int start = block.getFirstValueIndex(p);
@@ -60,6 +61,15 @@ public final class ToStringFromDateRangeEvaluator extends AbstractConvertFunctio
         boolean positionOpened = false;
         boolean valuesAppended = false;
         for (int i = start; i < end; i++) {
+          if (nullElements && block.isNullElement(i)) {
+            if (positionOpened == false) {
+              builder.beginPositionEntry();
+              positionOpened = true;
+            }
+            builder.appendNullElement();
+            valuesAppended = true;
+            continue;
+          }
           BytesRef value = evalValue(block, i, scratchPad);
           if (positionOpened == false && valueCount > 1) {
             builder.beginPositionEntry();

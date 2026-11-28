@@ -71,7 +71,7 @@ public final class ClampMaxBooleanEvaluator implements ExpressionEvaluator {
   public BooleanBlock eval(int positionCount, BooleanBlock fieldBlock, BooleanBlock maxBlock) {
     try(BooleanBlock.Builder result = driverContext.blockFactory().newBooleanBlockBuilder(positionCount)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (fieldBlock.isNull(p)) {
+        if (fieldBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -83,7 +83,7 @@ public final class ClampMaxBooleanEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (maxBlock.isNull(p)) {
+        if (maxBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

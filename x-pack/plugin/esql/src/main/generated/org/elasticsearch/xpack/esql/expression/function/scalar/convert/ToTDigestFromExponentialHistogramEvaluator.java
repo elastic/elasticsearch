@@ -4,6 +4,7 @@
 // 2.0.
 package org.elasticsearch.xpack.esql.expression.function.scalar.convert;
 
+import java.lang.IllegalArgumentException;
 import java.lang.Override;
 import java.lang.String;
 import java.util.function.Function;
@@ -55,6 +56,7 @@ public final class ToTDigestFromExponentialHistogramEvaluator extends AbstractCo
     int positionCount = block.getPositionCount();
     try (TDigestBlock.Builder builder = driverContext.blockFactory().newTDigestBlockBuilder(positionCount)) {
       ExponentialHistogramScratch scratchPad = new ExponentialHistogramScratch();
+      boolean nullElements = block.mayHaveNullElements();
       for (int p = 0; p < positionCount; p++) {
         int valueCount = block.getValueCount(p);
         int start = block.getFirstValueIndex(p);
@@ -62,6 +64,10 @@ public final class ToTDigestFromExponentialHistogramEvaluator extends AbstractCo
         boolean positionOpened = false;
         boolean valuesAppended = false;
         for (int i = start; i < end; i++) {
+          if (nullElements && block.isNullElement(i)) {
+            registerException(new IllegalArgumentException("null elements are not supported by the result type"));
+            continue;
+          }
           TDigestHolder value = evalValue(block, i, scratchPad);
           if (positionOpened == false && valueCount > 1) {
             builder.beginPositionEntry();

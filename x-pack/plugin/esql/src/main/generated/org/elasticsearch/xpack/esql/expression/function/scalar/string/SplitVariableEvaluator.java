@@ -78,7 +78,7 @@ public final class SplitVariableEvaluator implements ExpressionEvaluator {
       BytesRef strScratch = new BytesRef();
       BytesRef delimScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (strBlock.isNull(p)) {
+        if (strBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -90,7 +90,7 @@ public final class SplitVariableEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (delimBlock.isNull(p)) {
+        if (delimBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

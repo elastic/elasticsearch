@@ -66,7 +66,7 @@ public final class EqualsLongRangeEvaluator implements ExpressionEvaluator {
       LongRangeBlockBuilder.LongRange lhsScratch = new LongRangeBlockBuilder.LongRange();
       LongRangeBlockBuilder.LongRange rhsScratch = new LongRangeBlockBuilder.LongRange();
       position: for (int p = 0; p < positionCount; p++) {
-        if (lhsBlock.isNull(p)) {
+        if (lhsBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -78,7 +78,7 @@ public final class EqualsLongRangeEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (rhsBlock.isNull(p)) {
+        if (rhsBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

@@ -68,7 +68,7 @@ public final class HistogramPercentileExponentialHistogramEvaluator implements E
     try(DoubleBlock.Builder result = driverContext.blockFactory().newDoubleBlockBuilder(positionCount, true)) {
       ExponentialHistogramScratch valueScratch = new ExponentialHistogramScratch();
       position: for (int p = 0; p < positionCount; p++) {
-        if (valueBlock.isNull(p)) {
+        if (valueBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -80,7 +80,7 @@ public final class HistogramPercentileExponentialHistogramEvaluator implements E
               result.appendNull();
               continue position;
         }
-        if (percentileBlock.isNull(p)) {
+        if (percentileBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

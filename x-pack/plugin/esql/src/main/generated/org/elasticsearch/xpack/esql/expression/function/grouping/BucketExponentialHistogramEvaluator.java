@@ -64,7 +64,7 @@ public final class BucketExponentialHistogramEvaluator implements ExpressionEval
     try(DoubleRangeBlock.Builder result = driverContext.blockFactory().newDoubleRangeBlockBuilder(positionCount)) {
       ExponentialHistogramScratch histogramScratch = new ExponentialHistogramScratch();
       position: for (int p = 0; p < positionCount; p++) {
-        if (histogramBlock.isNull(p)) {
+        if (histogramBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

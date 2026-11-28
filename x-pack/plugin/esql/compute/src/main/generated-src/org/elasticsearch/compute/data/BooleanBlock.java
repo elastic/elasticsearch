@@ -47,7 +47,12 @@ public sealed interface BooleanBlock extends Block permits BooleanArrayBlock, Bo
     default boolean hasValue(int position, boolean value) {
         final var count = getValueCount(position);
         final var startIndex = getFirstValueIndex(position);
+        final boolean nullElements = mayHaveNullElements();
         for (int index = startIndex; index < startIndex + count; index++) {
+            if (nullElements && isNullElement(index)) {
+                // a null element is not equal to any value
+                continue;
+            }
             if (value == getBoolean(index)) {
                 return true;
             }

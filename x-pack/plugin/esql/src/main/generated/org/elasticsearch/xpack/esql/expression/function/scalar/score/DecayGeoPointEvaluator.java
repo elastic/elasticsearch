@@ -68,7 +68,7 @@ public final class DecayGeoPointEvaluator implements ExpressionEvaluator {
     try(DoubleBlock.Builder result = driverContext.blockFactory().newDoubleBlockBuilder(positionCount, true)) {
       BytesRef valueScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (valueBlock.isNull(p)) {
+        if (valueBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

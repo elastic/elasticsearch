@@ -84,7 +84,7 @@ public final class MvZipEvaluator implements ExpressionEvaluator {
         if (!rightFieldBlock.isNull(p)) {
           allBlocksAreNulls = false;
         }
-        if (delimBlock.isNull(p)) {
+        if (delimBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

@@ -62,7 +62,7 @@ public final class RTrimEvaluator implements ExpressionEvaluator {
     try(BytesRefBlock.Builder result = driverContext.blockFactory().newBytesRefBlockBuilder(positionCount)) {
       BytesRef valScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (valBlock.isNull(p)) {
+        if (valBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

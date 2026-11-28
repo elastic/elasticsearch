@@ -74,7 +74,7 @@ public final class ClampMaxBytesRefEvaluator implements ExpressionEvaluator {
       BytesRef fieldScratch = new BytesRef();
       BytesRef maxScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (fieldBlock.isNull(p)) {
+        if (fieldBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -86,7 +86,7 @@ public final class ClampMaxBytesRefEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (maxBlock.isNull(p)) {
+        if (maxBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

@@ -151,6 +151,14 @@ abstract class AbstractArrayBlock extends AbstractBlockRefCounted implements Blo
     }
 
     @Override
+    public final boolean isNullOrLoneNullElement(int position) {
+        if (isNull(position)) {
+            return true;
+        }
+        return elementNulls != null && getValueCount(position) == 1 && elementNulls.get(firstValueIndexes[position]);
+    }
+
+    @Override
     public final int nullElementCount(int position) {
         if (elementNulls == null || isNull(position)) {
             return 0;

@@ -71,7 +71,7 @@ public final class Atan2Evaluator implements ExpressionEvaluator {
   public DoubleBlock eval(int positionCount, DoubleBlock yBlock, DoubleBlock xBlock) {
     try(DoubleBlock.Builder result = driverContext.blockFactory().newDoubleBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (yBlock.isNull(p)) {
+        if (yBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -83,7 +83,7 @@ public final class Atan2Evaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (xBlock.isNull(p)) {
+        if (xBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

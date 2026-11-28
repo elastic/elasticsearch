@@ -75,7 +75,7 @@ public final class FieldExtractEvaluator implements ExpressionEvaluator {
       BytesRef flattenedJsonScratch = new BytesRef();
       BytesRef pathScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (flattenedJsonBlock.isNull(p)) {
+        if (flattenedJsonBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -87,7 +87,7 @@ public final class FieldExtractEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (pathBlock.isNull(p)) {
+        if (pathBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

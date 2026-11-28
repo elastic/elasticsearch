@@ -59,7 +59,7 @@ public final class RangeMaxDoubleEvaluator implements ExpressionEvaluator {
     try(DoubleBlock.Builder result = driverContext.blockFactory().newDoubleBlockBuilder(positionCount, true)) {
       DoubleRangeBlockBuilder.DoubleRange rangeScratch = new DoubleRangeBlockBuilder.DoubleRange();
       position: for (int p = 0; p < positionCount; p++) {
-        if (rangeBlock.isNull(p)) {
+        if (rangeBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

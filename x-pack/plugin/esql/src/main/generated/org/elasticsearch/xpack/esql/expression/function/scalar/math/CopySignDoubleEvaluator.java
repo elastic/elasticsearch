@@ -71,7 +71,7 @@ public final class CopySignDoubleEvaluator implements ExpressionEvaluator {
   public DoubleBlock eval(int positionCount, DoubleBlock magnitudeBlock, DoubleBlock signBlock) {
     try(DoubleBlock.Builder result = driverContext.blockFactory().newDoubleBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (magnitudeBlock.isNull(p)) {
+        if (magnitudeBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -83,7 +83,7 @@ public final class CopySignDoubleEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (signBlock.isNull(p)) {
+        if (signBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

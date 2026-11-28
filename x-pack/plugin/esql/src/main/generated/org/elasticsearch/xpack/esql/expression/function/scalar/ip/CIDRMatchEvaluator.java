@@ -91,7 +91,7 @@ public final class CIDRMatchEvaluator implements ExpressionEvaluator {
         cidrsScratch[i] = new BytesRef();
       }
       position: for (int p = 0; p < positionCount; p++) {
-        if (ipBlock.isNull(p)) {
+        if (ipBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -104,7 +104,7 @@ public final class CIDRMatchEvaluator implements ExpressionEvaluator {
               continue position;
         }
         for (int i = 0; i < cidrsBlocks.length; i++) {
-          if (cidrsBlocks[i].isNull(p)) {
+          if (cidrsBlocks[i].isNullOrLoneNullElement(p)) {
             result.appendNull();
             continue position;
           }

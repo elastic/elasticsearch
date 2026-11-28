@@ -78,6 +78,7 @@ public final class ToGeoShapeFromGeoGridEvaluator extends AbstractConvertFunctio
     LongBlock block = (LongBlock) b;
     int positionCount = block.getPositionCount();
     try (BytesRefBlock.Builder builder = driverContext.blockFactory().newBytesRefBlockBuilder(positionCount)) {
+      boolean nullElements = block.mayHaveNullElements();
       for (int p = 0; p < positionCount; p++) {
         int valueCount = block.getValueCount(p);
         int start = block.getFirstValueIndex(p);
@@ -85,6 +86,15 @@ public final class ToGeoShapeFromGeoGridEvaluator extends AbstractConvertFunctio
         boolean positionOpened = false;
         boolean valuesAppended = false;
         for (int i = start; i < end; i++) {
+          if (nullElements && block.isNullElement(i)) {
+            if (positionOpened == false) {
+              builder.beginPositionEntry();
+              positionOpened = true;
+            }
+            builder.appendNullElement();
+            valuesAppended = true;
+            continue;
+          }
           try {
             BytesRef value = evalValue(block, i);
             if (positionOpened == false && valueCount > 1) {

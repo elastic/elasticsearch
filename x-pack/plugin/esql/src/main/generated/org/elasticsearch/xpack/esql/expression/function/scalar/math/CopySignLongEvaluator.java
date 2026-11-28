@@ -73,7 +73,7 @@ public final class CopySignLongEvaluator implements ExpressionEvaluator {
   public LongBlock eval(int positionCount, LongBlock magnitudeBlock, DoubleBlock signBlock) {
     try(LongBlock.Builder result = driverContext.blockFactory().newLongBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (magnitudeBlock.isNull(p)) {
+        if (magnitudeBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -85,7 +85,7 @@ public final class CopySignLongEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (signBlock.isNull(p)) {
+        if (signBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

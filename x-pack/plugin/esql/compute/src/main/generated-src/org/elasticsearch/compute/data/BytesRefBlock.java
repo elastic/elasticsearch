@@ -89,7 +89,12 @@ public sealed interface BytesRefBlock extends Block permits BytesRefArrayBlock, 
     default boolean hasValue(int position, BytesRef value, BytesRef scratch) {
         final var count = getValueCount(position);
         final var startIndex = getFirstValueIndex(position);
+        final boolean nullElements = mayHaveNullElements();
         for (int index = startIndex; index < startIndex + count; index++) {
+            if (nullElements && isNullElement(index)) {
+                // a null element is not equal to any value
+                continue;
+            }
             var ref = getBytesRef(index, scratch);
             if (value.equals(ref)) {
                 return true;

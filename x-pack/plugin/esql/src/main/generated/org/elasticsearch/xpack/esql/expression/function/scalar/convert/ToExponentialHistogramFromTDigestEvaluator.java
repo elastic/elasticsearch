@@ -59,7 +59,7 @@ public final class ToExponentialHistogramFromTDigestEvaluator implements Express
     try(ExponentialHistogramBlock.Builder result = driverContext.blockFactory().newExponentialHistogramBlockBuilder(positionCount)) {
       TDigestHolder inScratch = new TDigestHolder();
       position: for (int p = 0; p < positionCount; p++) {
-        if (inBlock.isNull(p)) {
+        if (inBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

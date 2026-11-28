@@ -74,7 +74,7 @@ public final class RoundIntEvaluator implements ExpressionEvaluator {
   public IntBlock eval(int positionCount, IntBlock valBlock, LongBlock decimalsBlock) {
     try(IntBlock.Builder result = driverContext.blockFactory().newIntBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (valBlock.isNull(p)) {
+        if (valBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -86,7 +86,7 @@ public final class RoundIntEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (decimalsBlock.isNull(p)) {
+        if (decimalsBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

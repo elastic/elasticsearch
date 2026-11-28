@@ -72,7 +72,7 @@ public final class MvPercentileLongEvaluator implements ExpressionEvaluator {
         if (!valuesBlock.isNull(p)) {
           allBlocksAreNulls = false;
         }
-        if (percentileBlock.isNull(p)) {
+        if (percentileBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

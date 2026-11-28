@@ -318,6 +318,15 @@ public interface Block extends Accountable, BlockLoader.Block, Writeable, RefCou
     }
 
     /**
+     * Does position {@code position} read as {@code null} to a reader of single values? True for a {@code null}
+     * position and for one holding a lone {@code null} element, {@code [null]}: the one place that rule lives, so
+     * every single-value reader (generated evaluators, {@code IN}, boolean logic, {@code CASE}) applies the same one.
+     */
+    default boolean isNullOrLoneNullElement(int position) {
+        return isNull(position);
+    }
+
+    /**
      * The number of the slots of {@code position} that are {@code null} elements. {@link #getValueCount} counts
      * slots, so {@code getValueCount(p) - nullElementCount(p)} is the number of values.
      */

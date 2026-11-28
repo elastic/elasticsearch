@@ -73,7 +73,7 @@ public final class CopySignFloatEvaluator implements ExpressionEvaluator {
   public FloatBlock eval(int positionCount, FloatBlock magnitudeBlock, DoubleBlock signBlock) {
     try(FloatBlock.Builder result = driverContext.blockFactory().newFloatBlockBuilder(positionCount)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (magnitudeBlock.isNull(p)) {
+        if (magnitudeBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -85,7 +85,7 @@ public final class CopySignFloatEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (signBlock.isNull(p)) {
+        if (signBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

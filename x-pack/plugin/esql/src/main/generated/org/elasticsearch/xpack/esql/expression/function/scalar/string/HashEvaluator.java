@@ -81,7 +81,7 @@ public final class HashEvaluator implements ExpressionEvaluator {
       BytesRef algorithmScratch = new BytesRef();
       BytesRef inputScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (algorithmBlock.isNull(p)) {
+        if (algorithmBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -93,7 +93,7 @@ public final class HashEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (inputBlock.isNull(p)) {
+        if (inputBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

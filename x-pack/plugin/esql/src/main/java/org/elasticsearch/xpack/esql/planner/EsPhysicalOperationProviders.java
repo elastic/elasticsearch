@@ -24,11 +24,14 @@ import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.filter.AndDocFilter;
+import org.elasticsearch.compute.lucene.filter.CarryingDocFilter;
+import org.elasticsearch.compute.lucene.filter.DocColumns;
 import org.elasticsearch.compute.lucene.filter.DocFilter;
 import org.elasticsearch.compute.lucene.filter.DocFilterQuery;
 import org.elasticsearch.compute.lucene.filter.ExpressionDocFilter;
 import org.elasticsearch.compute.lucene.filter.NativeDocFilter;
 import org.elasticsearch.compute.lucene.filter.ReaderDocColumns;
+import org.elasticsearch.compute.lucene.filter.SharedDocColumns;
 import org.elasticsearch.compute.lucene.query.LuceneCountOperator;
 import org.elasticsearch.compute.lucene.query.LuceneOperator;
 import org.elasticsearch.compute.lucene.query.LuceneSliceQueue;
@@ -628,6 +631,11 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         }
         QueryBuilder queryBuilder = esQueryExec.query();
         String description = residual.toString();
+        List<String> carriedNames = esQueryExec.carriedColumns().stream().map(attribute -> getFieldName(attribute)).toList();
+        List<ElementType> carriedTypes = esQueryExec.carriedColumns()
+            .stream()
+            .map(attribute -> PlannerUtils.toElementType(attribute.dataType(), MappedFieldType.FieldExtractPreference.NONE))
+            .toList();
         return shardContext -> {
             ShardContext shard = shardContexts.get(shardContext.index());
             Weight nativeWeight;
@@ -637,12 +645,11 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 throw new UncheckedIOException(e);
             }
             DocFilterQuery query = new DocFilterQuery(driverContext -> {
-                DocFilter expression = new ExpressionDocFilter(
-                    evaluatorFactory.get(driverContext),
-                    fieldNames,
-                    new ReaderDocColumns(driverContext, shardContext.index(), readers)
-                );
-                return nativeWeight == null ? expression : new AndDocFilter(NativeDocFilter.of(nativeWeight), expression);
+                DocColumns reader = new ReaderDocColumns(driverContext, shardContext.index(), readers);
+                DocColumns columns = carriedNames.isEmpty() ? reader : new SharedDocColumns(reader);
+                DocFilter expression = new ExpressionDocFilter(evaluatorFactory.get(driverContext), fieldNames, columns);
+                DocFilter root = nativeWeight == null ? expression : new AndDocFilter(NativeDocFilter.of(nativeWeight), expression);
+                return carriedNames.isEmpty() ? root : new CarryingDocFilter(root, columns, carriedNames, carriedTypes);
             }, DOC_FILTER_WINDOW_SIZE, description);
             return List.of(new LuceneSliceQueue.QueryAndTags(query, List.of()));
         };

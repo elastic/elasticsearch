@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.optimizer;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
@@ -26,6 +27,7 @@ import java.util.List;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
@@ -66,11 +68,34 @@ public class LocalPhysicalPlanOptimizerDocFilterTests extends AbstractLocalPhysi
         assertThat(extracted(plan), contains("first_name"));
     }
 
-    public void testFieldsTheQueryKeepsAreStillExtractedAfterTheSource() {
+    public void testAFieldTheFilterReadsAndTheQueryKeepsIsCarriedByTheSource() {
         PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | keep emp_no, salary");
 
         assertThat(source(plan).residualFilter(), notNullValue());
-        assertThat(extracted(plan), containsInAnyOrder("emp_no", "salary"));
+        assertThat(carried(plan), containsInAnyOrder("emp_no", "salary"));
+        assertThat(extracted(plan), is(empty()));
+        assertFalse(plan.anyMatch(FieldExtractExec.class::isInstance));
+    }
+
+    public void testOnlyTheFieldsTheFilterReadsAreCarried() {
+        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | keep emp_no, first_name");
+
+        assertThat(carried(plan), contains("emp_no"));
+        assertThat(extracted(plan), contains("first_name"));
+    }
+
+    public void testNothingIsCarriedWhenTheQueryKeepsNoFieldTheFilterReads() {
+        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | keep first_name");
+
+        assertThat(carried(plan), is(empty()));
+    }
+
+    public void testWithoutAResidualNothingIsCarried() {
+        PhysicalPlan plan = withTree.plan("from test | where emp_no > 10 | keep emp_no");
+
+        assertThat(source(plan).residualFilter(), nullValue());
+        assertThat(carried(plan), is(empty()));
+        assertThat(extracted(plan), contains("emp_no"));
     }
 
     public void testWhatLuceneCanRunStaysInTheQueryAndTheRestMovesToTheResidual() {
@@ -95,6 +120,17 @@ public class LocalPhysicalPlanOptimizerDocFilterTests extends AbstractLocalPhysi
 
         assertTrue(plan.anyMatch(FilterExec.class::isInstance));
         assertThat(source(plan).residualFilter(), nullValue());
+    }
+
+    public void testALimitAboveTheFilterStopsTheSourceAndItsColumnsAreCarried() {
+        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | limit 10 | keep emp_no");
+
+        EsQueryExec source = source(plan);
+        assertThat(source.residualFilter(), notNullValue());
+        assertThat(source.limit(), notNullValue());
+        assertThat(source.limit().fold(FoldContext.small()), is(10));
+        assertThat(carried(plan), contains("emp_no"));
+        assertFalse(plan.anyMatch(FieldExtractExec.class::isInstance));
     }
 
     public void testASortOverTheFilterIsNotPushedIntoTheSource() {
@@ -125,6 +161,10 @@ public class LocalPhysicalPlanOptimizerDocFilterTests extends AbstractLocalPhysi
         plan.forEachDown(EsQueryExec.class, sources::add);
         assertThat(sources, hasSize(1));
         return sources.get(0);
+    }
+
+    private static List<String> carried(PhysicalPlan plan) {
+        return source(plan).carriedColumns().stream().map(Attribute::name).toList();
     }
 
     private static List<String> extracted(PhysicalPlan plan) {

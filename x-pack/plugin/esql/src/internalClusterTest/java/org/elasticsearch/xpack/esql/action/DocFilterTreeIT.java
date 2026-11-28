@@ -118,6 +118,26 @@ public class DocFilterTreeIT extends AbstractEsqlIntegTestCase {
         sameRows("WHERE a > b | STATS c = COUNT(*) BY k | SORT k");
     }
 
+    public void testTheColumnsTheFilterLoadedAreEmittedByTheSource() {
+        sameRows("WHERE a > b | KEEP id, a, b");
+    }
+
+    public void testNothingReadsAFieldAgainWhenTheFilterLoadedEveryOutputField() {
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest("FROM " + INDEX + " | WHERE a > b | KEEP a, b");
+        request.profile(true);
+        request.pragmas(pragmas(true));
+        List<String> operators = new ArrayList<>();
+        try (EsqlQueryResponse response = run(request)) {
+            for (DriverProfile driver : response.profile().drivers()) {
+                for (OperatorStatus operator : driver.operators()) {
+                    operators.add(operator.operator());
+                }
+            }
+        }
+        assertTrue(operators.stream().anyMatch(operator -> operator.startsWith("LuceneSourceOperator")));
+        assertTrue(operators.stream().noneMatch(operator -> operator.startsWith("ValuesSourceReaderOperator")));
+    }
+
     public void testALimitStopsTheSourceEarly() {
         String query = "FROM " + INDEX + " | WHERE a > b | LIMIT 7 | STATS c = COUNT(*)";
         long matching = (long) rows("FROM " + INDEX + " | WHERE a > b | STATS c = COUNT(*)", false).get(0).get(0);

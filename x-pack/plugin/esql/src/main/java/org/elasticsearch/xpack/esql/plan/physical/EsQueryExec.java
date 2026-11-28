@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.expression.Order;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -269,6 +270,7 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
         if (sorts == null || sorts.isEmpty()) {
             // track doc ids
             state.add(false, Integer.BYTES);
+            state.add(false, carriedColumns());
             size = state.consumeAllFields(false);
         } else {
             // track doc ids and segment ids
@@ -357,6 +359,36 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
     @Nullable
     public Expression residualFilter() {
         return residualFilter;
+    }
+
+    /**
+     * The fields the source loads for the docs its residual filter keeps and emits after the doc ids, in the order of its output.
+     * A source emits no other field, so these are the output fields that are fields of the index.
+     */
+    public List<FieldAttribute> carriedColumns() {
+        return attrs.stream().filter(EsQueryExec::isCarried).map(FieldAttribute.class::cast).toList();
+    }
+
+    private static boolean isCarried(Attribute attribute) {
+        return attribute instanceof FieldAttribute && isDocAttribute(attribute) == false;
+    }
+
+    public EsQueryExec withCarriedColumns(List<FieldAttribute> carried) {
+        List<Attribute> withCarried = new ArrayList<>(attrs.stream().filter(a -> isCarried(a) == false).toList());
+        withCarried.addAll(carried);
+        return passIdentityTo(
+            new EsQueryExec(
+                source(),
+                indexPattern,
+                indexMode,
+                withCarried,
+                limit,
+                sorts,
+                estimatedRowSize,
+                queryBuilderAndTags,
+                residualFilter
+            )
+        );
     }
 
     public EsQueryExec withResidualFilter(@Nullable Expression residualFilter) {

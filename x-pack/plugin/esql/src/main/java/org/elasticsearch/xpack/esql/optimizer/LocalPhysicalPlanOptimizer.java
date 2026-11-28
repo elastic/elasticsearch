@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.ReplaceSampledStatsBySampleAndStats;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.CarryLoadedColumnsToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.EnableSpatialDistancePushdown;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.EvaluateNestedPredicateInLucene;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ExtractDimensionFieldsAfterAggregation;
@@ -113,8 +114,14 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
         );
 
         // runs after every pushdown decision has been made, so that moving a filter into the source cannot change which sorts and
-        // limits are pushed
-        var residualFilter = new Batch<>("Push residual filter to source", Limiter.ONCE, new PushResidualFilterToSource());
+        // limits are pushed before it. A limit above the source that now evaluates the filter is pushed into it, so the source
+        // stops once enough docs passed
+        var residualFilter = new Batch<>(
+            "Push residual filter to source",
+            Limiter.ONCE,
+            new PushResidualFilterToSource(),
+            new PushLimitToSource()
+        );
 
         // add the field extraction in just one pass
         // add it at the end after all the other rules have run
@@ -138,7 +145,8 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
             // synthetic _rowPosition column so the producer pipeline has the per-record position to
             // render. Idempotent and independent of deferred extraction (no TopN/ColumnExtractorAware
             // preconditions).
-            new InjectRowPositionForRecordRef()
+            new InjectRowPositionForRecordRef(),
+            new CarryLoadedColumnsToSource()
         );
 
         return List.of(pushdown, substitutionRules, residualFilter, fieldExtraction);

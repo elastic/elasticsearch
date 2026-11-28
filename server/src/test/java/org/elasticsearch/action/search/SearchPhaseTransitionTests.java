@@ -422,6 +422,48 @@ public class SearchPhaseTransitionTests extends ESTestCase {
     }
 
     /**
+     * An exception thrown while BUILDING the successor (getNextPhase: for fetch, that is the reduce merge and the breaker-charge
+     * adoption) escapes the transition gate to its caller, on purpose: it must NOT be converted into onPhaseFailure, which is
+     * reserved for the gate's own checks and for a successor whose run() throws. A well-meaning try/catch around the successor
+     * construction would change failure handling and must fail this test.
+     */
+    public void testExceptionFromSuccessorConstructionEscapesTheGate() {
+        DiscoveryNode primaryNode = DiscoveryNodeUtils.create("node1");
+        List<SearchShardIterator> shardsIter = SearchAsyncActionTests.getShardsIter(
+            "idx",
+            new OriginalIndices(new String[] { "idx" }, SearchRequest.DEFAULT_INDICES_OPTIONS),
+            1,
+            false,
+            primaryNode,
+            null
+        );
+        AtomicReference<Exception> failureRef = new AtomicReference<>();
+        ActionListener<SearchResponse> listener = ActionListener.wrap(response -> fail("should not respond"), failureRef::set);
+        SimpleTestAsyncAction action = new SimpleTestAsyncAction(shardsIter, listener, () -> fail("the successor must never run"));
+        try {
+            SearchPhase throwingSuccessorConstruction = new SearchPhase("supplier_throws") {
+                @Override
+                protected void run() {}
+
+                @Override
+                protected SearchPhase getNextPhase() {
+                    throw new IllegalStateException("boom from successor construction");
+                }
+            };
+            IllegalStateException e = expectThrows(
+                IllegalStateException.class,
+                () -> action.executeNextPhase(throwingSuccessorConstruction)
+            );
+            assertThat(e.getMessage(), equalTo("boom from successor construction"));
+            // the gate did not turn the escape into a phase failure: the search listener was never completed
+            assertNull(failureRef.get());
+        } finally {
+            // completing the search releases what the constructor registered with addReleasable (the result consumer)
+            action.doneFuture.onResponse(null);
+        }
+    }
+
+    /**
      * A minimal action running the REAL transition machinery over stubbed shard requests: every shard responds successfully on the
      * calling thread, and the next phase runs the given runnable. Used where the full query-then-fetch chain is not needed.
      */

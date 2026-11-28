@@ -37,11 +37,24 @@ public final class BooleanArrayBlock extends AbstractArrayBlock implements Boole
         MvOrdering mvOrdering,
         BlockFactory blockFactory
     ) {
+        this(values, positionCount, firstValueIndexes, nulls, null, mvOrdering, blockFactory);
+    }
+
+    BooleanArrayBlock(
+        boolean[] values,
+        int positionCount,
+        int[] firstValueIndexes,
+        BitSet nulls,
+        BitSet elementNulls,
+        MvOrdering mvOrdering,
+        BlockFactory blockFactory
+    ) {
         this(
             new BooleanArrayVector(values, firstValueIndexes == null ? positionCount : firstValueIndexes[positionCount], blockFactory),
             positionCount,
             firstValueIndexes,
             nulls,
+            elementNulls,
             mvOrdering
         );
     }
@@ -51,9 +64,10 @@ public final class BooleanArrayBlock extends AbstractArrayBlock implements Boole
         int positionCount,
         int[] firstValueIndexes,
         BitSet nulls,
+        BitSet elementNulls,
         MvOrdering mvOrdering
     ) {
-        super(positionCount, firstValueIndexes, nulls, mvOrdering);
+        super(positionCount, firstValueIndexes, nulls, elementNulls, mvOrdering);
         this.vector = vector;
         assert firstValueIndexes == null
             ? vector.getPositionCount() == getPositionCount()
@@ -66,7 +80,7 @@ public final class BooleanArrayBlock extends AbstractArrayBlock implements Boole
         boolean success = false;
         try {
             vector = BooleanArrayVector.readArrayVector(sub.vectorPositions(), in, blockFactory);
-            var block = new BooleanArrayBlock(vector, sub.positionCount, sub.firstValueIndexes, sub.nullsMask, sub.mvOrdering);
+            var block = new BooleanArrayBlock(vector, sub.positionCount, sub.firstValueIndexes, sub.nullsMask, null, sub.mvOrdering);
             blockFactory.adjustBreaker(block.ramBytesUsed() - vector.ramBytesUsed() - sub.bytesReserved);
             success = true;
             return block;
@@ -115,11 +129,16 @@ public final class BooleanArrayBlock extends AbstractArrayBlock implements Boole
 
     @Override
     public boolean getBoolean(int valueIndex) {
+        // Code that reads null elements checks isNullElement first; reaching here on one is an untaught reader.
+        assert isNullElement(valueIndex) == false : "read the placeholder of a null element at slot " + valueIndex;
         return vector.getBoolean(valueIndex);
     }
 
     @Override
     public BooleanBlock filter(boolean mayContainDuplicates, int[] positions, int offset, int length) {
+        if (elementNulls != null) {
+            return filterKeepingNullElements(positions, offset, length);
+        }
         try (var builder = blockFactory().newBooleanBlockBuilder(length)) {
             for (int i = offset, end = offset + length; i < end; i++) {
                 int pos = positions[i];
@@ -155,6 +174,9 @@ public final class BooleanArrayBlock extends AbstractArrayBlock implements Boole
                 return this;
             }
             return (BooleanBlock) blockFactory().newConstantNullBlock(getPositionCount());
+        }
+        if (elementNulls != null) {
+            return keepMaskKeepingNullElements(mask);
         }
         try (BooleanBlock.Builder builder = blockFactory().newBooleanBlockBuilder(getPositionCount())) {
             // TODO if X-ArrayBlock used BooleanVector for it's null mask then we could shuffle references here.
@@ -196,14 +218,17 @@ public final class BooleanArrayBlock extends AbstractArrayBlock implements Boole
             incRef();
             return this;
         }
-        if (nullsMask == null) {
+        if (nullsMask == null && elementNulls == null) {
             vector.incRef();
             return vector.asBlock();
         }
 
         // The following line is correct because positions with multi-values are never null.
         int expandedPositionCount = vector.getPositionCount();
-        long bitSetRamUsedEstimate = Math.max(nullsMask.size(), BlockRamUsageEstimator.sizeOfBitSet(expandedPositionCount));
+        long bitSetRamUsedEstimate = Math.max(
+            Math.max(nullsMask == null ? 0 : nullsMask.size(), elementNulls == null ? 0 : elementNulls.size()),
+            BlockRamUsageEstimator.sizeOfBitSet(expandedPositionCount)
+        );
         blockFactory().adjustBreaker(bitSetRamUsedEstimate);
 
         boolean success = false;
@@ -212,7 +237,8 @@ public final class BooleanArrayBlock extends AbstractArrayBlock implements Boole
                 vector,
                 expandedPositionCount,
                 null,
-                shiftNullsToExpandedPositions(),
+                expandedNulls(),
+                null,
                 MvOrdering.DEDUPLICATED_AND_SORTED_ASCENDING
             );
             blockFactory().adjustBreaker(expanded.ramBytesUsedOnlyBlock() - bitSetRamUsedEstimate);
@@ -228,7 +254,39 @@ public final class BooleanArrayBlock extends AbstractArrayBlock implements Boole
     }
 
     private long ramBytesUsedOnlyBlock() {
-        return BASE_RAM_BYTES_USED + BlockRamUsageEstimator.sizeOf(firstValueIndexes) + BlockRamUsageEstimator.sizeOfBitSet(nullsMask);
+        return BASE_RAM_BYTES_USED + BlockRamUsageEstimator.sizeOf(firstValueIndexes) + BlockRamUsageEstimator.sizeOfBitSet(nullsMask)
+            + BlockRamUsageEstimator.sizeOfBitSet(elementNulls);
+    }
+
+    private BooleanBlock filterKeepingNullElements(int[] positions, int offset, int length) {
+        try (var builder = blockFactory().newBooleanBlockBuilder(length)) {
+            for (int i = offset, end = offset + length; i < end; i++) {
+                builder.copyFrom(this, positions[i]);
+            }
+            return builder.build();
+        }
+    }
+
+    private BooleanBlock keepMaskKeepingNullElements(BooleanVector mask) {
+        try (var builder = blockFactory().newBooleanBlockBuilder(getPositionCount())) {
+            for (int p = 0; p < getPositionCount(); p++) {
+                if (mask.getBoolean(p)) {
+                    builder.copyFrom(this, p);
+                } else {
+                    builder.appendNull();
+                }
+            }
+            return builder.build();
+        }
+    }
+
+    @Override
+    public BooleanBlock withoutNullElements() {
+        if (elementNulls == null) {
+            incRef();
+            return this;
+        }
+        return BooleanBlock.withoutNullElements(this);
     }
 
     @Override
@@ -256,6 +314,7 @@ public final class BooleanArrayBlock extends AbstractArrayBlock implements Boole
             + getPositionCount()
             + ", mvOrdering="
             + mvOrdering()
+            + (elementNulls == null ? "" : ", nullElements=" + elementNulls.cardinality())
             + ", vector="
             + vector
             + ']';

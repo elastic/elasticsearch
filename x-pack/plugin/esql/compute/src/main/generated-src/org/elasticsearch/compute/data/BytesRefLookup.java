@@ -29,7 +29,10 @@ public final class BytesRefLookup implements ReleasableIterator<BytesRefBlock> {
     private long usedBytes;
 
     private BytesRef first;
+    private boolean firstIsNullElement;
     private int valuesInPosition;
+    /** Tested once: {@link #values} is fixed for the life of the lookup, and most blocks have no null elements. */
+    private final boolean valuesHaveNullElements;
 
     public BytesRefLookup(BytesRefBlock values, IntBlock positions, ByteSizeValue targetBlockSize) {
         values.incRef();
@@ -37,6 +40,7 @@ public final class BytesRefLookup implements ReleasableIterator<BytesRefBlock> {
         this.values = values;
         this.positions = positions;
         this.targetByteSize = targetBlockSize.getBytes();
+        this.valuesHaveNullElements = values.mayHaveNullElements();
     }
 
     @Override
@@ -67,7 +71,17 @@ public final class BytesRefLookup implements ReleasableIterator<BytesRefBlock> {
                         builder.appendNull();
                         usedBytes += Integer.BYTES;
                     }
-                    case 1 -> builder.appendBytesRef(first);
+                    case 1 -> {
+                        if (firstIsNullElement) {
+                            // A lone null element is [null], not a null position.
+                            builder.beginPositionEntry();
+                            builder.appendNullElement();
+                            builder.endPositionEntry();
+                            multivalued = true;
+                        } else {
+                            builder.appendBytesRef(first);
+                        }
+                    }
                     default -> {
                         builder.endPositionEntry();
                         multivalued = true;
@@ -94,19 +108,35 @@ public final class BytesRefLookup implements ReleasableIterator<BytesRefBlock> {
         int start = values.getFirstValueIndex(valuePosition);
         int end = start + values.getValueCount(valuePosition);
         for (int i = start; i < end; i++) {
+            boolean nullElement = valuesHaveNullElements && values.isNullElement(i);
             if (valuesInPosition == 0) {
-                first = values.getBytesRef(i, firstScratch);
-                usedBytes += first.length + Integer.BYTES;
+                firstIsNullElement = nullElement;
+                if (nullElement) {
+                    usedBytes += Integer.BYTES;
+                } else {
+                    first = values.getBytesRef(i, firstScratch);
+                    usedBytes += first.length + Integer.BYTES;
+                }
                 valuesInPosition++;
                 continue;
             }
             if (valuesInPosition == 1) {
                 builder.beginPositionEntry();
-                builder.appendBytesRef(first);
+                if (firstIsNullElement) {
+                    builder.appendNullElement();
+                } else {
+                    builder.appendBytesRef(first);
+                }
             }
             if (valuesInPosition > Block.MAX_LOOKUP) {
                 // TODO replace this with a warning and break
                 throw new IllegalArgumentException("Found a single entry with " + valuesInPosition + " entries");
+            }
+            if (nullElement) {
+                builder.appendNullElement();
+                usedBytes += Integer.BYTES;
+                valuesInPosition++;
+                continue;
             }
             BytesRef value = values.getBytesRef(i, valueScratch);
             usedBytes += value.length + Integer.BYTES;

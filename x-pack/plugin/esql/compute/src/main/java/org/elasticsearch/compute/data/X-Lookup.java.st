@@ -33,7 +33,10 @@ $endif$
     private long usedBytes;
 
     private $type$ first;
+    private boolean firstIsNullElement;
     private int valuesInPosition;
+    /** Tested once: {@link #values} is fixed for the life of the lookup, and most blocks have no null elements. */
+    private final boolean valuesHaveNullElements;
 
     public $Type$Lookup($Type$Block values, IntBlock positions, ByteSizeValue targetBlockSize) {
         values.incRef();
@@ -41,6 +44,7 @@ $endif$
         this.values = values;
         this.positions = positions;
         this.targetByteSize = targetBlockSize.getBytes();
+        this.valuesHaveNullElements = values.mayHaveNullElements();
     }
 
     @Override
@@ -79,7 +83,17 @@ $else$
                         usedBytes += $BYTES$;
 $endif$
                     }
-                    case 1 -> builder.append$Type$(first);
+                    case 1 -> {
+                        if (firstIsNullElement) {
+                            // A lone null element is [null], not a null position.
+                            builder.beginPositionEntry();
+                            builder.appendNullElement();
+                            builder.endPositionEntry();
+                            multivalued = true;
+                        } else {
+                            builder.append$Type$(first);
+                        }
+                    }
                     default -> {
                         builder.endPositionEntry();
                         multivalued = true;
@@ -106,12 +120,20 @@ $endif$
         int start = values.getFirstValueIndex(valuePosition);
         int end = start + values.getValueCount(valuePosition);
         for (int i = start; i < end; i++) {
+            boolean nullElement = valuesHaveNullElements && values.isNullElement(i);
             if (valuesInPosition == 0) {
+                firstIsNullElement = nullElement;
 $if(BytesRef)$
-                first = values.get$Type$(i, firstScratch);
-                usedBytes += first.length + Integer.BYTES;
+                if (nullElement) {
+                    usedBytes += Integer.BYTES;
+                } else {
+                    first = values.get$Type$(i, firstScratch);
+                    usedBytes += first.length + Integer.BYTES;
+                }
 $else$
-                first = values.get$Type$(i);
+                if (nullElement == false) {
+                    first = values.get$Type$(i);
+                }
                 usedBytes += $BYTES$;
 $endif$
                 valuesInPosition++;
@@ -119,11 +141,25 @@ $endif$
             }
             if (valuesInPosition == 1) {
                 builder.beginPositionEntry();
-                builder.append$Type$(first);
+                if (firstIsNullElement) {
+                    builder.appendNullElement();
+                } else {
+                    builder.append$Type$(first);
+                }
             }
             if (valuesInPosition > Block.MAX_LOOKUP) {
                 // TODO replace this with a warning and break
                 throw new IllegalArgumentException("Found a single entry with " + valuesInPosition + " entries");
+            }
+            if (nullElement) {
+                builder.appendNullElement();
+$if(BytesRef)$
+                usedBytes += Integer.BYTES;
+$else$
+                usedBytes += $BYTES$;
+$endif$
+                valuesInPosition++;
+                continue;
             }
 $if(BytesRef)$
             $type$ value = values.get$Type$(i, valueScratch);

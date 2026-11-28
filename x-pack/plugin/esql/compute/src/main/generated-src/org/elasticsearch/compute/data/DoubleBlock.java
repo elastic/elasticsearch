@@ -130,6 +130,37 @@ public sealed interface DoubleBlock extends Block permits DoubleArrayBlock, Doub
     DoubleBlock expand();
 
     /**
+     * {@code block} rebuilt without its {@code null} elements: a position left with no values becomes {@code null}, one
+     * left with a single value becomes single valued. Shared by the blocks that can hold {@code null} elements, as their
+     * {@link #withoutNullElements()}.
+     */
+    static DoubleBlock withoutNullElements(DoubleBlock block) {
+        try (Builder builder = block.blockFactory().newDoubleBlockBuilder(block.getPositionCount())) {
+            for (int p = 0; p < block.getPositionCount(); p++) {
+                int first = block.getFirstValueIndex(p);
+                int count = block.getValueCount(p);
+                int values = count - block.nullElementCount(p);
+                if (block.isNull(p) || values == 0) {
+                    builder.appendNull();
+                    continue;
+                }
+                if (values > 1) {
+                    builder.beginPositionEntry();
+                }
+                for (int i = first; i < first + count; i++) {
+                    if (block.isNullElement(i) == false) {
+                        builder.appendDouble(block.getDouble(i));
+                    }
+                }
+                if (values > 1) {
+                    builder.endPositionEntry();
+                }
+            }
+            return builder.build();
+        }
+    }
+
+    /**
      * The maximum size in bytes of any single value stored in this block, or {@code 0} if there are no values.
      * Always {@code Double.BYTES} since all double values encode to the same number of bytes.
      */
@@ -139,6 +170,7 @@ public sealed interface DoubleBlock extends Block permits DoubleArrayBlock, Doub
         final byte serializationType = in.readByte();
         return switch (serializationType) {
             case SERIALIZE_BLOCK_VALUES -> DoubleBlock.readValues(in);
+            case SERIALIZE_BLOCK_VALUES_WITH_NULL_ELEMENTS -> DoubleBlock.readValuesWithNullElements(in);
             case SERIALIZE_BLOCK_VECTOR -> DoubleVector.readFrom(in.blockFactory(), in).asBlock();
             case SERIALIZE_BLOCK_ARRAY -> DoubleArrayBlock.readArrayBlock(in.blockFactory(), in);
             case SERIALIZE_BLOCK_BIG_ARRAY -> DoubleBigArrayBlock.readArrayBlock(in.blockFactory(), in);
@@ -168,8 +200,59 @@ public sealed interface DoubleBlock extends Block permits DoubleArrayBlock, Doub
         }
     }
 
+    private static DoubleBlock readValuesWithNullElements(BlockStreamInput in) throws IOException {
+        final int positions = in.readVInt();
+        try (DoubleBlock.Builder builder = in.blockFactory().newDoubleBlockBuilder(positions)) {
+            for (int i = 0; i < positions; i++) {
+                if (in.readBoolean()) {
+                    builder.appendNull();
+                    continue;
+                }
+                final int valueCount = in.readVInt();
+                builder.beginPositionEntry();
+                for (int valueIndex = 0; valueIndex < valueCount; valueIndex++) {
+                    if (in.readBoolean()) {
+                        builder.appendNullElement();
+                    } else {
+                        builder.appendDouble(in.readDouble());
+                    }
+                }
+                builder.endPositionEntry();
+            }
+            return builder.build();
+        }
+    }
+
+    private static void writeValuesWithNullElements(DoubleBlock block, StreamOutput out) throws IOException {
+        final int positions = block.getPositionCount();
+        out.writeVInt(positions);
+        for (int pos = 0; pos < positions; pos++) {
+            if (block.isNull(pos)) {
+                out.writeBoolean(true);
+                continue;
+            }
+            out.writeBoolean(false);
+            final int valueCount = block.getValueCount(pos);
+            final int first = block.getFirstValueIndex(pos);
+            out.writeVInt(valueCount);
+            for (int i = first; i < first + valueCount; i++) {
+                boolean nullElement = block.isNullElement(i);
+                out.writeBoolean(nullElement);
+                if (nullElement == false) {
+                    out.writeDouble(block.getDouble(i));
+                }
+            }
+        }
+    }
+
     @Override
     default void writeTo(StreamOutput out) throws IOException {
+        if (mayHaveNullElements()) {
+            Block.ensureNullElementsSupported(out.getTransportVersion());
+            out.writeByte(SERIALIZE_BLOCK_VALUES_WITH_NULL_ELEMENTS);
+            DoubleBlock.writeValuesWithNullElements(this, out);
+            return;
+        }
         DoubleVector vector = asVector();
         final var version = out.getTransportVersion();
         if (vector != null) {
@@ -229,6 +312,7 @@ public sealed interface DoubleBlock extends Block permits DoubleArrayBlock, Doub
         if (positions != block2.getPositionCount()) {
             return false;
         }
+        final boolean nullElements = block1.mayHaveNullElements() || block2.mayHaveNullElements();
         for (int pos = 0; pos < positions; pos++) {
             if (block1.isNull(pos) || block2.isNull(pos)) {
                 if (block1.isNull(pos) != block2.isNull(pos)) {
@@ -242,6 +326,13 @@ public sealed interface DoubleBlock extends Block permits DoubleArrayBlock, Doub
                 final int b1ValueIdx = block1.getFirstValueIndex(pos);
                 final int b2ValueIdx = block2.getFirstValueIndex(pos);
                 for (int valueIndex = 0; valueIndex < valueCount; valueIndex++) {
+                    boolean nullElement1 = nullElements && block1.isNullElement(b1ValueIdx + valueIndex);
+                    if (nullElements && nullElement1 != block2.isNullElement(b2ValueIdx + valueIndex)) {
+                        return false;
+                    }
+                    if (nullElement1) {
+                        continue;
+                    }
                     if (block1.getDouble(b1ValueIdx + valueIndex) != block2.getDouble(b2ValueIdx + valueIndex)) {
                         return false;
                     }
@@ -259,6 +350,7 @@ public sealed interface DoubleBlock extends Block permits DoubleArrayBlock, Doub
      */
     static int hash(DoubleBlock block) {
         final int positions = block.getPositionCount();
+        final boolean nullElements = block.mayHaveNullElements();
         int result = 1;
         for (int pos = 0; pos < positions; pos++) {
             if (block.isNull(pos)) {
@@ -268,6 +360,10 @@ public sealed interface DoubleBlock extends Block permits DoubleArrayBlock, Doub
                 result = 31 * result + valueCount;
                 final int firstValueIdx = block.getFirstValueIndex(pos);
                 for (int valueIndex = 0; valueIndex < valueCount; valueIndex++) {
+                    if (nullElements && block.isNullElement(firstValueIdx + valueIndex)) {
+                        result = 31 * result - 2;
+                        continue;
+                    }
                     long element = Double.doubleToLongBits(block.getDouble(firstValueIdx + valueIndex));
                     result = 31 * result + (int) (element ^ (element >>> 32));
                 }
@@ -302,6 +398,17 @@ public sealed interface DoubleBlock extends Block permits DoubleArrayBlock, Doub
 
         @Override
         Builder appendNull();
+
+        @Override
+        Builder appendNullElement();
+
+        /**
+         * Appends {@code count} consecutive value slots of {@code block}, from slot {@code first}, as one position,
+         * {@code null} elements in place. One slot that is a value is appended as a single value; anything else is a
+         * multivalued entry, so a single {@code null} element is {@code [null]}, not a {@code null} position.
+         * {@code count} is at least one, and the slots belong to one position that is not {@code null}.
+         */
+        Builder appendSlots(DoubleBlock block, int first, int count);
 
         @Override
         Builder beginPositionEntry();

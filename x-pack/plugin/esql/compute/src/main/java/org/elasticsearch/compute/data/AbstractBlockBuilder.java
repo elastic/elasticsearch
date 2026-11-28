@@ -20,6 +20,12 @@ public abstract class AbstractBlockBuilder implements Block.Builder {
 
     protected BitSet nullsMask; // lazily initialized, if sparse
 
+    /**
+     * The {@code null} elements of multivalued entries, by value slot. Lazily initialized by
+     * {@link #appendNullElementSlot()}; {@code null} for every builder that never appends one.
+     */
+    protected BitSet elementNulls;
+
     protected int valueCount;
 
     protected int positionCount;
@@ -60,6 +66,30 @@ public abstract class AbstractBlockBuilder implements Block.Builder {
     }
 
     protected void writeNullValue() {} // default is a no-op for array backed builders - since they have default value.
+
+    /**
+     * Appends a {@code null} element to the open multivalued entry: a slot holding the same placeholder a {@code null}
+     * position holds, marked in {@link #elementNulls}. Protected rather than public, because subclasses that build
+     * their blocks from inner builders would otherwise inherit a working method whose bitmap they never pass on; the
+     * typed array builders expose it as {@link Block.Builder#appendNullElement()}.
+     */
+    protected final void appendNullElementSlot() {
+        if (positionEntryIsOpen == false) {
+            throw new IllegalStateException("null elements can only be appended inside a position entry");
+        }
+        ensureCapacity();
+        if (elementNulls == null) {
+            elementNulls = new BitSet();
+        }
+        elementNulls.set(valueCount);
+        writeNullValue();
+        valueCount++;
+    }
+
+    /** Whether a {@code null} element was appended and not rolled back. */
+    protected final boolean hasNullElements() {
+        return elementNulls != null && elementNulls.isEmpty() == false;
+    }
 
     /** The length of the internal values array. */
     protected abstract int valuesLength();
@@ -120,6 +150,10 @@ public abstract class AbstractBlockBuilder implements Block.Builder {
         assert positionEntryIsOpen : "cancelPositionEntry called without a matching beginPositionEntry";
         valueCount = firstValueIndexes[positionCount];
         positionEntryIsOpen = false;
+        if (elementNulls != null) {
+            // The rolled-back slots will be reused; a stale bit would make the next real value read as null.
+            elementNulls.clear(valueCount, Math.max(valueCount, elementNulls.length()));
+        }
         // If rolling back brings valueCount to zero there are no previously committed non-null values:
         // reset hasNonNullValue so build() does not take the constant-vector fast path while nullsMask is set.
         if (valueCount == 0) {

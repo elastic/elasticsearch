@@ -279,6 +279,23 @@ public class BlockFactory {
         return b;
     }
 
+    /**
+     * An array block whose multivalued positions hold {@code null} elements, marked by slot in {@code elementNulls}.
+     * Its ordering is always {@link MvOrdering#UNORDERED}.
+     */
+    public BooleanBlock newBooleanArrayBlockWithNullElements(
+        boolean[] values,
+        int pc,
+        int[] fvi,
+        BitSet nulls,
+        BitSet elementNulls,
+        long preAdjustedBytes
+    ) {
+        var b = new BooleanArrayBlock(values, pc, fvi, nulls, elementNulls, MvOrdering.UNORDERED, this);
+        adjustBreaker(b.ramBytesUsed() - preAdjustedBytes);
+        return b;
+    }
+
     public BooleanVector.Builder newBooleanVectorBuilder(int estimatedSize) {
         return new BooleanVectorBuilder(estimatedSize, this);
     }
@@ -329,6 +346,23 @@ public class BlockFactory {
 
     public IntBlock newIntArrayBlock(int[] values, int pc, int[] fvi, BitSet nulls, MvOrdering mvOrdering, long preAdjustedBytes) {
         var b = new IntArrayBlock(values, pc, fvi, nulls, mvOrdering, this);
+        adjustBreaker(b.ramBytesUsed() - preAdjustedBytes);
+        return b;
+    }
+
+    /**
+     * An array block whose multivalued positions hold {@code null} elements, marked by slot in {@code elementNulls}.
+     * Its ordering is always {@link MvOrdering#UNORDERED}.
+     */
+    public IntBlock newIntArrayBlockWithNullElements(
+        int[] values,
+        int pc,
+        int[] fvi,
+        BitSet nulls,
+        BitSet elementNulls,
+        long preAdjustedBytes
+    ) {
+        var b = new IntArrayBlock(values, pc, fvi, nulls, elementNulls, MvOrdering.UNORDERED, this);
         adjustBreaker(b.ramBytesUsed() - preAdjustedBytes);
         return b;
     }
@@ -409,6 +443,23 @@ public class BlockFactory {
         return b;
     }
 
+    /**
+     * An array block whose multivalued positions hold {@code null} elements, marked by slot in {@code elementNulls}.
+     * Its ordering is always {@link MvOrdering#UNORDERED}.
+     */
+    public FloatBlock newFloatArrayBlockWithNullElements(
+        float[] values,
+        int pc,
+        int[] fvi,
+        BitSet nulls,
+        BitSet elementNulls,
+        long preAdjustedBytes
+    ) {
+        var b = new FloatArrayBlock(values, pc, fvi, nulls, elementNulls, MvOrdering.UNORDERED, this);
+        adjustBreaker(b.ramBytesUsed() - preAdjustedBytes);
+        return b;
+    }
+
     public FloatVector.Builder newFloatVectorBuilder(int estimatedSize) {
         return new FloatVectorBuilder(estimatedSize, this);
     }
@@ -466,6 +517,23 @@ public class BlockFactory {
 
     public LongBlock newLongArrayBlock(long[] values, int pc, int[] fvi, BitSet nulls, MvOrdering mvOrdering, long preAdjustedBytes) {
         var b = new LongArrayBlock(values, pc, fvi, nulls, mvOrdering, this);
+        adjustBreaker(b.ramBytesUsed() - preAdjustedBytes);
+        return b;
+    }
+
+    /**
+     * An array block whose multivalued positions hold {@code null} elements, marked by slot in {@code elementNulls}.
+     * Its ordering is always {@link MvOrdering#UNORDERED}.
+     */
+    public LongBlock newLongArrayBlockWithNullElements(
+        long[] values,
+        int pc,
+        int[] fvi,
+        BitSet nulls,
+        BitSet elementNulls,
+        long preAdjustedBytes
+    ) {
+        var b = new LongArrayBlock(values, pc, fvi, nulls, elementNulls, MvOrdering.UNORDERED, this);
         adjustBreaker(b.ramBytesUsed() - preAdjustedBytes);
         return b;
     }
@@ -535,6 +603,23 @@ public class BlockFactory {
 
     public DoubleBlock newDoubleArrayBlock(double[] values, int pc, int[] fvi, BitSet nulls, MvOrdering mvOrdering, long preAdjustedBytes) {
         var b = new DoubleArrayBlock(values, pc, fvi, nulls, mvOrdering, this);
+        adjustBreaker(b.ramBytesUsed() - preAdjustedBytes);
+        return b;
+    }
+
+    /**
+     * An array block whose multivalued positions hold {@code null} elements, marked by slot in {@code elementNulls}.
+     * Its ordering is always {@link MvOrdering#UNORDERED}.
+     */
+    public DoubleBlock newDoubleArrayBlockWithNullElements(
+        double[] values,
+        int pc,
+        int[] fvi,
+        BitSet nulls,
+        BitSet elementNulls,
+        long preAdjustedBytes
+    ) {
+        var b = new DoubleArrayBlock(values, pc, fvi, nulls, elementNulls, MvOrdering.UNORDERED, this);
         adjustBreaker(b.ramBytesUsed() - preAdjustedBytes);
         return b;
     }

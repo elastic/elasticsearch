@@ -249,6 +249,20 @@ public class MockBlockFactory extends BlockFactory {
     }
 
     @Override
+    public BooleanBlock newBooleanArrayBlockWithNullElements(
+        boolean[] values,
+        int pc,
+        int[] fvi,
+        BitSet nulls,
+        BitSet elementNulls,
+        long preAdjustedBytes
+    ) {
+        var b = super.newBooleanArrayBlockWithNullElements(values, pc, fvi, nulls, elementNulls, preAdjustedBytes);
+        track(b, trackDetail());
+        return b;
+    }
+
+    @Override
     public BooleanVector.Builder newBooleanVectorBuilder(int estimatedSize) {
         var b = super.newBooleanVectorBuilder(estimatedSize);
         track(b, trackDetail());
@@ -287,6 +301,20 @@ public class MockBlockFactory extends BlockFactory {
     @Override
     public IntBlock newIntArrayBlock(int[] values, int pc, int[] fvi, BitSet nulls, MvOrdering mvOrdering, long preAdjustedBytes) {
         var b = super.newIntArrayBlock(values, pc, fvi, nulls, mvOrdering, preAdjustedBytes);
+        track(b, trackDetail());
+        return b;
+    }
+
+    @Override
+    public IntBlock newIntArrayBlockWithNullElements(
+        int[] values,
+        int pc,
+        int[] fvi,
+        BitSet nulls,
+        BitSet elementNulls,
+        long preAdjustedBytes
+    ) {
+        var b = super.newIntArrayBlockWithNullElements(values, pc, fvi, nulls, elementNulls, preAdjustedBytes);
         track(b, trackDetail());
         return b;
     }
@@ -348,6 +376,20 @@ public class MockBlockFactory extends BlockFactory {
     }
 
     @Override
+    public FloatBlock newFloatArrayBlockWithNullElements(
+        float[] values,
+        int pc,
+        int[] fvi,
+        BitSet nulls,
+        BitSet elementNulls,
+        long preAdjustedBytes
+    ) {
+        var b = super.newFloatArrayBlockWithNullElements(values, pc, fvi, nulls, elementNulls, preAdjustedBytes);
+        track(b, trackDetail());
+        return b;
+    }
+
+    @Override
     public FloatVector.Builder newFloatVectorBuilder(int estimatedSize) {
         var b = super.newFloatVectorBuilder(estimatedSize);
         track(b, trackDetail());
@@ -397,6 +439,20 @@ public class MockBlockFactory extends BlockFactory {
     }
 
     @Override
+    public LongBlock newLongArrayBlockWithNullElements(
+        long[] values,
+        int pc,
+        int[] fvi,
+        BitSet nulls,
+        BitSet elementNulls,
+        long preAdjustedBytes
+    ) {
+        var b = super.newLongArrayBlockWithNullElements(values, pc, fvi, nulls, elementNulls, preAdjustedBytes);
+        track(b, trackDetail());
+        return b;
+    }
+
+    @Override
     public LongVector.Builder newLongVectorBuilder(int estimatedSize) {
         var b = super.newLongVectorBuilder(estimatedSize);
         track(b, trackDetail());
@@ -441,6 +497,20 @@ public class MockBlockFactory extends BlockFactory {
     @Override
     public DoubleBlock newDoubleArrayBlock(double[] values, int pc, int[] fvi, BitSet nulls, MvOrdering mvOrdering, long preAdjustedBytes) {
         var b = super.newDoubleArrayBlock(values, pc, fvi, nulls, mvOrdering, preAdjustedBytes);
+        track(b, trackDetail());
+        return b;
+    }
+
+    @Override
+    public DoubleBlock newDoubleArrayBlockWithNullElements(
+        double[] values,
+        int pc,
+        int[] fvi,
+        BitSet nulls,
+        BitSet elementNulls,
+        long preAdjustedBytes
+    ) {
+        var b = super.newDoubleArrayBlockWithNullElements(values, pc, fvi, nulls, elementNulls, preAdjustedBytes);
         track(b, trackDetail());
         return b;
     }

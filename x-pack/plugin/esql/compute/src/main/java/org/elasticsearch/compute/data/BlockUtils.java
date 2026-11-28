@@ -324,6 +324,9 @@ public final class BlockUtils {
         }
         int count = block.getValueCount(position);
         int start = block.getFirstValueIndex(position);
+        if (block.mayHaveNullElements()) {
+            return toJavaObjectWithoutNullElements(block, start, count);
+        }
         if (count == 1) {
             return valueAtOffset(block, start);
         }
@@ -333,6 +336,25 @@ public final class BlockUtils {
             result.add(valueAtOffset(block, i));
         }
         return result;
+    }
+
+    /**
+     * The null-free view of a position, so that a Java list never carries a {@code null} element: the code that consumes
+     * these values, constant folding and the literals built from result pages, predates them. No values left is
+     * {@code null}, one is that value, more are a list.
+     */
+    private static Object toJavaObjectWithoutNullElements(Block block, int start, int count) {
+        List<Object> result = new ArrayList<>(count);
+        for (int i = start; i < start + count; i++) {
+            if (block.isNullElement(i) == false) {
+                result.add(valueAtOffset(block, i));
+            }
+        }
+        return switch (result.size()) {
+            case 0 -> null;
+            case 1 -> result.get(0);
+            default -> result;
+        };
     }
 
     private static Object valueAtOffset(Block block, int offset) {

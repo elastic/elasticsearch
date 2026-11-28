@@ -40,11 +40,24 @@ public final class BytesRefArrayBlock extends AbstractArrayBlock implements Byte
         MvOrdering mvOrdering,
         BlockFactory blockFactory
     ) {
+        this(values, positionCount, firstValueIndexes, nulls, null, mvOrdering, blockFactory);
+    }
+
+    BytesRefArrayBlock(
+        BytesRefArray values,
+        int positionCount,
+        int[] firstValueIndexes,
+        BitSet nulls,
+        BitSet elementNulls,
+        MvOrdering mvOrdering,
+        BlockFactory blockFactory
+    ) {
         this(
             new BytesRefArrayVector(values, firstValueIndexes == null ? positionCount : firstValueIndexes[positionCount], blockFactory),
             positionCount,
             firstValueIndexes,
             nulls,
+            elementNulls,
             mvOrdering
         );
     }
@@ -54,9 +67,10 @@ public final class BytesRefArrayBlock extends AbstractArrayBlock implements Byte
         int positionCount,
         int[] firstValueIndexes,
         BitSet nulls,
+        BitSet elementNulls,
         MvOrdering mvOrdering
     ) {
-        super(positionCount, firstValueIndexes, nulls, mvOrdering);
+        super(positionCount, firstValueIndexes, nulls, elementNulls, mvOrdering);
         this.vector = vector;
         assert firstValueIndexes == null
             ? vector.getPositionCount() == getPositionCount()
@@ -69,7 +83,7 @@ public final class BytesRefArrayBlock extends AbstractArrayBlock implements Byte
         boolean success = false;
         try {
             vector = BytesRefArrayVector.readArrayVector(sub.vectorPositions(), in, blockFactory);
-            var block = new BytesRefArrayBlock(vector, sub.positionCount, sub.firstValueIndexes, sub.nullsMask, sub.mvOrdering);
+            var block = new BytesRefArrayBlock(vector, sub.positionCount, sub.firstValueIndexes, sub.nullsMask, null, sub.mvOrdering);
             blockFactory.adjustBreaker(block.ramBytesUsed() - vector.ramBytesUsed() - sub.bytesReserved);
             success = true;
             return block;
@@ -108,16 +122,23 @@ public final class BytesRefArrayBlock extends AbstractArrayBlock implements Byte
 
     @Override
     public BytesRef getBytesRef(int valueIndex, BytesRef dest) {
+        // Code that reads null elements checks isNullElement first; reaching here on one is an untaught reader.
+        assert isNullElement(valueIndex) == false : "read the placeholder of a null element at slot " + valueIndex;
         return vector.getBytesRef(valueIndex, dest);
     }
 
     @Override
     public PagedBytesCursor get(int valueIndex, PagedBytesCursor scratch) {
+        // Code that reads null elements checks isNullElement first; reaching here on one is an untaught reader.
+        assert isNullElement(valueIndex) == false : "read the placeholder of a null element at slot " + valueIndex;
         return vector.get(valueIndex, scratch);
     }
 
     @Override
     public BytesRefBlock filter(boolean mayContainDuplicates, int[] positions, int offset, int length) {
+        if (elementNulls != null) {
+            return filterKeepingNullElements(positions, offset, length);
+        }
         final BytesRef scratch = new BytesRef();
         try (var builder = blockFactory().newBytesRefBlockBuilder(length)) {
             for (int i = offset, end = offset + length; i < end; i++) {
@@ -154,6 +175,9 @@ public final class BytesRefArrayBlock extends AbstractArrayBlock implements Byte
                 return this;
             }
             return (BytesRefBlock) blockFactory().newConstantNullBlock(getPositionCount());
+        }
+        if (elementNulls != null) {
+            return keepMaskKeepingNullElements(mask);
         }
         BytesRef scratch = new BytesRef();
         try (BytesRefBlock.Builder builder = blockFactory().newBytesRefBlockBuilder(getPositionCount())) {
@@ -196,14 +220,17 @@ public final class BytesRefArrayBlock extends AbstractArrayBlock implements Byte
             incRef();
             return this;
         }
-        if (nullsMask == null) {
+        if (nullsMask == null && elementNulls == null) {
             vector.incRef();
             return vector.asBlock();
         }
 
         // The following line is correct because positions with multi-values are never null.
         int expandedPositionCount = vector.getPositionCount();
-        long bitSetRamUsedEstimate = Math.max(nullsMask.size(), BlockRamUsageEstimator.sizeOfBitSet(expandedPositionCount));
+        long bitSetRamUsedEstimate = Math.max(
+            Math.max(nullsMask == null ? 0 : nullsMask.size(), elementNulls == null ? 0 : elementNulls.size()),
+            BlockRamUsageEstimator.sizeOfBitSet(expandedPositionCount)
+        );
         blockFactory().adjustBreaker(bitSetRamUsedEstimate);
 
         boolean success = false;
@@ -212,7 +239,8 @@ public final class BytesRefArrayBlock extends AbstractArrayBlock implements Byte
                 vector,
                 expandedPositionCount,
                 null,
-                shiftNullsToExpandedPositions(),
+                expandedNulls(),
+                null,
                 MvOrdering.DEDUPLICATED_AND_SORTED_ASCENDING
             );
             blockFactory().adjustBreaker(expanded.ramBytesUsedOnlyBlock() - bitSetRamUsedEstimate);
@@ -228,7 +256,41 @@ public final class BytesRefArrayBlock extends AbstractArrayBlock implements Byte
     }
 
     private long ramBytesUsedOnlyBlock() {
-        return BASE_RAM_BYTES_USED + BlockRamUsageEstimator.sizeOf(firstValueIndexes) + BlockRamUsageEstimator.sizeOfBitSet(nullsMask);
+        return BASE_RAM_BYTES_USED + BlockRamUsageEstimator.sizeOf(firstValueIndexes) + BlockRamUsageEstimator.sizeOfBitSet(nullsMask)
+            + BlockRamUsageEstimator.sizeOfBitSet(elementNulls);
+    }
+
+    private BytesRefBlock filterKeepingNullElements(int[] positions, int offset, int length) {
+        BytesRef scratch = new BytesRef();
+        try (var builder = blockFactory().newBytesRefBlockBuilder(length)) {
+            for (int i = offset, end = offset + length; i < end; i++) {
+                builder.copyFrom(this, positions[i], scratch);
+            }
+            return builder.build();
+        }
+    }
+
+    private BytesRefBlock keepMaskKeepingNullElements(BooleanVector mask) {
+        BytesRef scratch = new BytesRef();
+        try (var builder = blockFactory().newBytesRefBlockBuilder(getPositionCount())) {
+            for (int p = 0; p < getPositionCount(); p++) {
+                if (mask.getBoolean(p)) {
+                    builder.copyFrom(this, p, scratch);
+                } else {
+                    builder.appendNull();
+                }
+            }
+            return builder.build();
+        }
+    }
+
+    @Override
+    public BytesRefBlock withoutNullElements() {
+        if (elementNulls == null) {
+            incRef();
+            return this;
+        }
+        return BytesRefBlock.withoutNullElements(this);
     }
 
     @Override
@@ -256,6 +318,7 @@ public final class BytesRefArrayBlock extends AbstractArrayBlock implements Byte
             + getPositionCount()
             + ", mvOrdering="
             + mvOrdering()
+            + (elementNulls == null ? "" : ", nullElements=" + elementNulls.cardinality())
             + ", vector="
             + vector
             + ']';

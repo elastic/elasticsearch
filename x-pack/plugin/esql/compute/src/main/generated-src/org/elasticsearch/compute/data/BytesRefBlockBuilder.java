@@ -95,6 +95,12 @@ final class BytesRefBlockBuilder extends AbstractBlockBuilder implements BytesRe
     }
 
     @Override
+    public BytesRefBlockBuilder appendNullElement() {
+        appendNullElementSlot();
+        return this;
+    }
+
+    @Override
     public BytesRefBlockBuilder endPositionEntry() {
         super.endPositionEntry();
         return this;
@@ -146,8 +152,15 @@ final class BytesRefBlockBuilder extends AbstractBlockBuilder implements BytesRe
 
     private void copyFromBlock(BytesRefBlock block, int beginInclusive, int endExclusive) {
         BytesRef scratch = new BytesRef();
+        // Tested once per call rather than per position: the clean loop is unchanged.
+        if (block.mayHaveNullElements()) {
+            for (int p = beginInclusive; p < endExclusive; p++) {
+                copyKeepingNullElements(block, p, scratch);
+            }
+            return;
+        }
         for (int p = beginInclusive; p < endExclusive; p++) {
-            copyFrom(block, p, scratch);
+            copyValues(block, p, scratch);
         }
     }
 
@@ -173,6 +186,14 @@ final class BytesRefBlockBuilder extends AbstractBlockBuilder implements BytesRe
      */
     @Override
     public BytesRefBlockBuilder copyFrom(BytesRefBlock block, int position, BytesRef scratch) {
+        if (block.mayHaveNullElements()) {
+            return copyKeepingNullElements(block, position, scratch);
+        }
+        return copyValues(block, position, scratch);
+    }
+
+    /** {@link #copyFrom(BytesRefBlock, int, BytesRef)} for a block without {@code null} elements. */
+    private BytesRefBlockBuilder copyValues(BytesRefBlock block, int position, BytesRef scratch) {
         if (block.isNull(position)) {
             appendNull();
             return this;
@@ -191,6 +212,34 @@ final class BytesRefBlockBuilder extends AbstractBlockBuilder implements BytesRe
         return this;
     }
 
+    /**
+     * Copies position {@code position} with its {@code null} elements in place. A single slot that is a {@code null}
+     * element stays {@code [null]}, an entry, rather than becoming a {@code null} position.
+     */
+    private BytesRefBlockBuilder copyKeepingNullElements(BytesRefBlock block, int position, BytesRef scratch) {
+        if (block.isNull(position)) {
+            return appendNull();
+        }
+        return appendSlots(block, block.getFirstValueIndex(position), block.getValueCount(position), scratch);
+    }
+
+    @Override
+    public BytesRefBlockBuilder appendSlots(BytesRefBlock block, int first, int count, BytesRef scratch) {
+        assert count > 0 : "a position needs at least one slot; use appendNull for a null position";
+        if (count == 1 && block.isNullElement(first) == false) {
+            return appendBytesRef(block.getBytesRef(first, scratch));
+        }
+        beginPositionEntry();
+        for (int v = first; v < first + count; v++) {
+            if (block.isNullElement(v)) {
+                appendNullElement();
+            } else {
+                appendBytesRef(block.getBytesRef(v, scratch));
+            }
+        }
+        return endPositionEntry();
+    }
+
     @Override
     public BytesRefBlockBuilder mvOrdering(Block.MvOrdering mvOrdering) {
         this.mvOrdering = mvOrdering;
@@ -205,7 +254,7 @@ final class BytesRefBlockBuilder extends AbstractBlockBuilder implements BytesRe
     private BytesRefBlock buildFromBytesArray() {
         assert estimatedBytes == 0 || firstValueIndexes != null;
         final BytesRefBlock theBlock;
-        if (hasNonNullValue && positionCount == 1 && valueCount == 1) {
+        if (hasNonNullValue && positionCount == 1 && valueCount == 1 && hasNullElements() == false) {
             theBlock = new ConstantBytesRefVector(BytesRef.deepCopyOf(values.get(0, new BytesRef())), 1, blockFactory).asBlock();
             /*
              * Update the breaker with the actual bytes used.
@@ -218,10 +267,18 @@ final class BytesRefBlockBuilder extends AbstractBlockBuilder implements BytesRe
             blockFactory.adjustBreaker(theBlock.ramBytesUsed() - estimatedBytes);
             Releasables.closeExpectNoException(values);
         } else {
-            if (isDense() && singleValued()) {
+            if (isDense() && singleValued() && hasNullElements() == false) {
                 theBlock = new BytesRefArrayVector(values, positionCount, blockFactory).asBlock();
             } else {
-                theBlock = new BytesRefArrayBlock(values, positionCount, firstValueIndexes, nullsMask, mvOrdering, blockFactory);
+                theBlock = new BytesRefArrayBlock(
+                    values, // stylecheck
+                    positionCount,
+                    firstValueIndexes,
+                    nullsMask,
+                    elementNulls,
+                    mvOrdering,
+                    blockFactory
+                );
             }
             /*
              * Update the breaker with the actual bytes used.

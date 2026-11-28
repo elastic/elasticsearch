@@ -37,11 +37,24 @@ public final class LongArrayBlock extends AbstractArrayBlock implements LongBloc
         MvOrdering mvOrdering,
         BlockFactory blockFactory
     ) {
+        this(values, positionCount, firstValueIndexes, nulls, null, mvOrdering, blockFactory);
+    }
+
+    LongArrayBlock(
+        long[] values,
+        int positionCount,
+        int[] firstValueIndexes,
+        BitSet nulls,
+        BitSet elementNulls,
+        MvOrdering mvOrdering,
+        BlockFactory blockFactory
+    ) {
         this(
             new LongArrayVector(values, firstValueIndexes == null ? positionCount : firstValueIndexes[positionCount], blockFactory),
             positionCount,
             firstValueIndexes,
             nulls,
+            elementNulls,
             mvOrdering
         );
     }
@@ -51,9 +64,10 @@ public final class LongArrayBlock extends AbstractArrayBlock implements LongBloc
         int positionCount,
         int[] firstValueIndexes,
         BitSet nulls,
+        BitSet elementNulls,
         MvOrdering mvOrdering
     ) {
-        super(positionCount, firstValueIndexes, nulls, mvOrdering);
+        super(positionCount, firstValueIndexes, nulls, elementNulls, mvOrdering);
         this.vector = vector;
         assert firstValueIndexes == null
             ? vector.getPositionCount() == getPositionCount()
@@ -66,7 +80,7 @@ public final class LongArrayBlock extends AbstractArrayBlock implements LongBloc
         boolean success = false;
         try {
             vector = LongArrayVector.readArrayVector(sub.vectorPositions(), in, blockFactory);
-            var block = new LongArrayBlock(vector, sub.positionCount, sub.firstValueIndexes, sub.nullsMask, sub.mvOrdering);
+            var block = new LongArrayBlock(vector, sub.positionCount, sub.firstValueIndexes, sub.nullsMask, null, sub.mvOrdering);
             blockFactory.adjustBreaker(block.ramBytesUsed() - vector.ramBytesUsed() - sub.bytesReserved);
             success = true;
             return block;
@@ -95,11 +109,16 @@ public final class LongArrayBlock extends AbstractArrayBlock implements LongBloc
 
     @Override
     public long getLong(int valueIndex) {
+        // Code that reads null elements checks isNullElement first; reaching here on one is an untaught reader.
+        assert isNullElement(valueIndex) == false : "read the placeholder of a null element at slot " + valueIndex;
         return vector.getLong(valueIndex);
     }
 
     @Override
     public LongBlock filter(boolean mayContainDuplicates, int[] positions, int offset, int length) {
+        if (elementNulls != null) {
+            return filterKeepingNullElements(positions, offset, length);
+        }
         try (var builder = blockFactory().newLongBlockBuilder(length)) {
             for (int i = offset, end = offset + length; i < end; i++) {
                 int pos = positions[i];
@@ -135,6 +154,9 @@ public final class LongArrayBlock extends AbstractArrayBlock implements LongBloc
                 return this;
             }
             return (LongBlock) blockFactory().newConstantNullBlock(getPositionCount());
+        }
+        if (elementNulls != null) {
+            return keepMaskKeepingNullElements(mask);
         }
         try (LongBlock.Builder builder = blockFactory().newLongBlockBuilder(getPositionCount())) {
             // TODO if X-ArrayBlock used BooleanVector for it's null mask then we could shuffle references here.
@@ -176,14 +198,17 @@ public final class LongArrayBlock extends AbstractArrayBlock implements LongBloc
             incRef();
             return this;
         }
-        if (nullsMask == null) {
+        if (nullsMask == null && elementNulls == null) {
             vector.incRef();
             return vector.asBlock();
         }
 
         // The following line is correct because positions with multi-values are never null.
         int expandedPositionCount = vector.getPositionCount();
-        long bitSetRamUsedEstimate = Math.max(nullsMask.size(), BlockRamUsageEstimator.sizeOfBitSet(expandedPositionCount));
+        long bitSetRamUsedEstimate = Math.max(
+            Math.max(nullsMask == null ? 0 : nullsMask.size(), elementNulls == null ? 0 : elementNulls.size()),
+            BlockRamUsageEstimator.sizeOfBitSet(expandedPositionCount)
+        );
         blockFactory().adjustBreaker(bitSetRamUsedEstimate);
 
         boolean success = false;
@@ -192,7 +217,8 @@ public final class LongArrayBlock extends AbstractArrayBlock implements LongBloc
                 vector,
                 expandedPositionCount,
                 null,
-                shiftNullsToExpandedPositions(),
+                expandedNulls(),
+                null,
                 MvOrdering.DEDUPLICATED_AND_SORTED_ASCENDING
             );
             blockFactory().adjustBreaker(expanded.ramBytesUsedOnlyBlock() - bitSetRamUsedEstimate);
@@ -208,7 +234,39 @@ public final class LongArrayBlock extends AbstractArrayBlock implements LongBloc
     }
 
     private long ramBytesUsedOnlyBlock() {
-        return BASE_RAM_BYTES_USED + BlockRamUsageEstimator.sizeOf(firstValueIndexes) + BlockRamUsageEstimator.sizeOfBitSet(nullsMask);
+        return BASE_RAM_BYTES_USED + BlockRamUsageEstimator.sizeOf(firstValueIndexes) + BlockRamUsageEstimator.sizeOfBitSet(nullsMask)
+            + BlockRamUsageEstimator.sizeOfBitSet(elementNulls);
+    }
+
+    private LongBlock filterKeepingNullElements(int[] positions, int offset, int length) {
+        try (var builder = blockFactory().newLongBlockBuilder(length)) {
+            for (int i = offset, end = offset + length; i < end; i++) {
+                builder.copyFrom(this, positions[i]);
+            }
+            return builder.build();
+        }
+    }
+
+    private LongBlock keepMaskKeepingNullElements(BooleanVector mask) {
+        try (var builder = blockFactory().newLongBlockBuilder(getPositionCount())) {
+            for (int p = 0; p < getPositionCount(); p++) {
+                if (mask.getBoolean(p)) {
+                    builder.copyFrom(this, p);
+                } else {
+                    builder.appendNull();
+                }
+            }
+            return builder.build();
+        }
+    }
+
+    @Override
+    public LongBlock withoutNullElements() {
+        if (elementNulls == null) {
+            incRef();
+            return this;
+        }
+        return LongBlock.withoutNullElements(this);
     }
 
     @Override
@@ -236,6 +294,7 @@ public final class LongArrayBlock extends AbstractArrayBlock implements LongBloc
             + getPositionCount()
             + ", mvOrdering="
             + mvOrdering()
+            + (elementNulls == null ? "" : ", nullElements=" + elementNulls.cardinality())
             + ", vector="
             + vector
             + ']';

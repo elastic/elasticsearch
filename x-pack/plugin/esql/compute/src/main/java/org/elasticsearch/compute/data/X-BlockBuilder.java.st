@@ -146,6 +146,12 @@ $endif$
     }
 
     @Override
+    public $Type$BlockBuilder appendNullElement() {
+        appendNullElementSlot();
+        return this;
+    }
+
+    @Override
     public $Type$BlockBuilder endPositionEntry() {
         super.endPositionEntry();
         return this;
@@ -201,8 +207,15 @@ $endif$
 $if(BytesRef)$
         BytesRef scratch = new BytesRef();
 $endif$
+        // Tested once per call rather than per position: the clean loop is unchanged.
+        if (block.mayHaveNullElements()) {
+            for (int p = beginInclusive; p < endExclusive; p++) {
+                copyKeepingNullElements(block, p$if(BytesRef)$, scratch$endif$);
+            }
+            return;
+        }
         for (int p = beginInclusive; p < endExclusive; p++) {
-            copyFrom(block, p$if(BytesRef)$, scratch$endif$);
+            copyValues(block, p$if(BytesRef)$, scratch$endif$);
         }
     }
 
@@ -242,6 +255,14 @@ $endif$
      */
     @Override
     public $Type$BlockBuilder copyFrom($Type$Block block, int position$if(BytesRef)$, BytesRef scratch$endif$) {
+        if (block.mayHaveNullElements()) {
+            return copyKeepingNullElements(block, position$if(BytesRef)$, scratch$endif$);
+        }
+        return copyValues(block, position$if(BytesRef)$, scratch$endif$);
+    }
+
+    /** {@link #copyFrom($Type$Block, int$if(BytesRef)$, BytesRef$endif$)} for a block without {@code null} elements. */
+    private $Type$BlockBuilder copyValues($Type$Block block, int position$if(BytesRef)$, BytesRef scratch$endif$) {
         if (block.isNull(position)) {
             appendNull();
             return this;
@@ -258,6 +279,34 @@ $endif$
         }
         endPositionEntry();
         return this;
+    }
+
+    /**
+     * Copies position {@code position} with its {@code null} elements in place. A single slot that is a {@code null}
+     * element stays {@code [null]}, an entry, rather than becoming a {@code null} position.
+     */
+    private $Type$BlockBuilder copyKeepingNullElements($Type$Block block, int position$if(BytesRef)$, BytesRef scratch$endif$) {
+        if (block.isNull(position)) {
+            return appendNull();
+        }
+        return appendSlots(block, block.getFirstValueIndex(position), block.getValueCount(position)$if(BytesRef)$, scratch$endif$);
+    }
+
+    @Override
+    public $Type$BlockBuilder appendSlots($Type$Block block, int first, int count$if(BytesRef)$, BytesRef scratch$endif$) {
+        assert count > 0 : "a position needs at least one slot; use appendNull for a null position";
+        if (count == 1 && block.isNullElement(first) == false) {
+            return append$Type$(block.get$Type$(first$if(BytesRef)$, scratch$endif$));
+        }
+        beginPositionEntry();
+        for (int v = first; v < first + count; v++) {
+            if (block.isNullElement(v)) {
+                appendNullElement();
+            } else {
+                append$Type$(block.get$Type$(v$if(BytesRef)$, scratch$endif$));
+            }
+        }
+        return endPositionEntry();
     }
 
     @Override
@@ -282,7 +331,7 @@ $if(BytesRef)$
     private $Type$Block buildFromBytesArray() {
         assert estimatedBytes == 0 || firstValueIndexes != null;
         final $Type$Block theBlock;
-        if (hasNonNullValue && positionCount == 1 && valueCount == 1) {
+        if (hasNonNullValue && positionCount == 1 && valueCount == 1 && hasNullElements() == false) {
             theBlock = new ConstantBytesRefVector(BytesRef.deepCopyOf(values.get(0, new BytesRef())), 1, blockFactory).asBlock();
             /*
              * Update the breaker with the actual bytes used.
@@ -295,10 +344,18 @@ $if(BytesRef)$
             blockFactory.adjustBreaker(theBlock.ramBytesUsed() - estimatedBytes);
             Releasables.closeExpectNoException(values);
         } else {
-            if (isDense() && singleValued()) {
+            if (isDense() && singleValued() && hasNullElements() == false) {
                 theBlock = new $Type$ArrayVector(values, positionCount, blockFactory).asBlock();
             } else {
-                theBlock = new $Type$ArrayBlock(values, positionCount, firstValueIndexes, nullsMask, mvOrdering, blockFactory);
+                theBlock = new $Type$ArrayBlock(
+                    values, // stylecheck
+                    positionCount,
+                    firstValueIndexes,
+                    nullsMask,
+                    elementNulls,
+                    mvOrdering,
+                    blockFactory
+                );
             }
             /*
              * Update the breaker with the actual bytes used.
@@ -338,10 +395,18 @@ $else$
             }
     $endif$
             final $Type$Block theBlock;
-            if (isDense() && singleValued()) {
+            if (isDense() && singleValued() && hasNullElements() == false) {
                 theBlock = new $Type$BigArrayVector(array, positionCount, blockFactory).asBlock();
             } else {
-                theBlock = new $Type$BigArrayBlock(array, positionCount, firstValueIndexes, nullsMask, mvOrdering, blockFactory);
+                theBlock = new $Type$BigArrayBlock(
+                    array, // stylecheck
+                    positionCount,
+                    firstValueIndexes,
+                    nullsMask,
+                    elementNulls,
+                    mvOrdering,
+                    blockFactory
+                );
             }
             /*
              * Update the breaker with the actual bytes used.
@@ -369,12 +434,21 @@ $endif$
             theBlock = buildFromBytesArray();
             values = null;
     $else$
-            if (hasNonNullValue && positionCount == 1 && valueCount == 1) {
+            if (hasNonNullValue && positionCount == 1 && valueCount == 1 && hasNullElements() == false) {
                 theBlock = blockFactory.newConstant$Type$BlockWith(values[0], 1, estimatedBytes);
             } else if (estimatedBytes > blockFactory.maxPrimitiveArrayBytes()) {
                 theBlock = buildBigArraysBlock();
-            } else if (isDense() && singleValued()) {
+            } else if (isDense() && singleValued() && hasNullElements() == false) {
                 theBlock = blockFactory.new$Type$ArrayVector(values, positionCount, estimatedBytes).asBlock();
+            } else if (hasNullElements()) {
+                theBlock = blockFactory.new$Type$ArrayBlockWithNullElements(
+                    values, // stylecheck
+                    positionCount,
+                    firstValueIndexes,
+                    nullsMask,
+                    elementNulls,
+                    estimatedBytes
+                );
             } else {
                 theBlock = blockFactory.new$Type$ArrayBlock(
                     values, // stylecheck

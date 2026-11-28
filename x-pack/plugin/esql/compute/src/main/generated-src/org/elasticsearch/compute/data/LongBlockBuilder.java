@@ -81,6 +81,12 @@ final class LongBlockBuilder extends AbstractBlockBuilder implements LongBlock.B
     }
 
     @Override
+    public LongBlockBuilder appendNullElement() {
+        appendNullElementSlot();
+        return this;
+    }
+
+    @Override
     public LongBlockBuilder endPositionEntry() {
         super.endPositionEntry();
         return this;
@@ -119,8 +125,15 @@ final class LongBlockBuilder extends AbstractBlockBuilder implements LongBlock.B
     }
 
     private void copyFromBlock(LongBlock block, int beginInclusive, int endExclusive) {
+        // Tested once per call rather than per position: the clean loop is unchanged.
+        if (block.mayHaveNullElements()) {
+            for (int p = beginInclusive; p < endExclusive; p++) {
+                copyKeepingNullElements(block, p);
+            }
+            return;
+        }
         for (int p = beginInclusive; p < endExclusive; p++) {
-            copyFrom(block, p);
+            copyValues(block, p);
         }
     }
 
@@ -149,6 +162,14 @@ final class LongBlockBuilder extends AbstractBlockBuilder implements LongBlock.B
      */
     @Override
     public LongBlockBuilder copyFrom(LongBlock block, int position) {
+        if (block.mayHaveNullElements()) {
+            return copyKeepingNullElements(block, position);
+        }
+        return copyValues(block, position);
+    }
+
+    /** {@link #copyFrom(LongBlock, int)} for a block without {@code null} elements. */
+    private LongBlockBuilder copyValues(LongBlock block, int position) {
         if (block.isNull(position)) {
             appendNull();
             return this;
@@ -165,6 +186,34 @@ final class LongBlockBuilder extends AbstractBlockBuilder implements LongBlock.B
         }
         endPositionEntry();
         return this;
+    }
+
+    /**
+     * Copies position {@code position} with its {@code null} elements in place. A single slot that is a {@code null}
+     * element stays {@code [null]}, an entry, rather than becoming a {@code null} position.
+     */
+    private LongBlockBuilder copyKeepingNullElements(LongBlock block, int position) {
+        if (block.isNull(position)) {
+            return appendNull();
+        }
+        return appendSlots(block, block.getFirstValueIndex(position), block.getValueCount(position));
+    }
+
+    @Override
+    public LongBlockBuilder appendSlots(LongBlock block, int first, int count) {
+        assert count > 0 : "a position needs at least one slot; use appendNull for a null position";
+        if (count == 1 && block.isNullElement(first) == false) {
+            return appendLong(block.getLong(first));
+        }
+        beginPositionEntry();
+        for (int v = first; v < first + count; v++) {
+            if (block.isNullElement(v)) {
+                appendNullElement();
+            } else {
+                appendLong(block.getLong(v));
+            }
+        }
+        return endPositionEntry();
     }
 
     @Override
@@ -190,10 +239,18 @@ final class LongBlockBuilder extends AbstractBlockBuilder implements LongBlock.B
                 array.set(i, values[i]);
             }
             final LongBlock theBlock;
-            if (isDense() && singleValued()) {
+            if (isDense() && singleValued() && hasNullElements() == false) {
                 theBlock = new LongBigArrayVector(array, positionCount, blockFactory).asBlock();
             } else {
-                theBlock = new LongBigArrayBlock(array, positionCount, firstValueIndexes, nullsMask, mvOrdering, blockFactory);
+                theBlock = new LongBigArrayBlock(
+                    array, // stylecheck
+                    positionCount,
+                    firstValueIndexes,
+                    nullsMask,
+                    elementNulls,
+                    mvOrdering,
+                    blockFactory
+                );
             }
             /*
              * Update the breaker with the actual bytes used.
@@ -216,12 +273,21 @@ final class LongBlockBuilder extends AbstractBlockBuilder implements LongBlock.B
         try {
             finish();
             LongBlock theBlock;
-            if (hasNonNullValue && positionCount == 1 && valueCount == 1) {
+            if (hasNonNullValue && positionCount == 1 && valueCount == 1 && hasNullElements() == false) {
                 theBlock = blockFactory.newConstantLongBlockWith(values[0], 1, estimatedBytes);
             } else if (estimatedBytes > blockFactory.maxPrimitiveArrayBytes()) {
                 theBlock = buildBigArraysBlock();
-            } else if (isDense() && singleValued()) {
+            } else if (isDense() && singleValued() && hasNullElements() == false) {
                 theBlock = blockFactory.newLongArrayVector(values, positionCount, estimatedBytes).asBlock();
+            } else if (hasNullElements()) {
+                theBlock = blockFactory.newLongArrayBlockWithNullElements(
+                    values, // stylecheck
+                    positionCount,
+                    firstValueIndexes,
+                    nullsMask,
+                    elementNulls,
+                    estimatedBytes
+                );
             } else {
                 theBlock = blockFactory.newLongArrayBlock(
                     values, // stylecheck

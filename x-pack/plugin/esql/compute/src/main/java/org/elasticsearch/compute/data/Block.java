@@ -296,6 +296,47 @@ public interface Block extends Accountable, BlockLoader.Block, Writeable, RefCou
     boolean doesHaveMultivaluedFields();
 
     /**
+     * Can a multivalued position of this block hold a {@code null} element, as in {@code [1, null, 3]}? Blocks that
+     * return {@code false} never return {@code true} from {@link #isNullElement}. A {@code null} element is a slot of
+     * a position, unlike {@link #isNull}, which is about the whole position. Answers with a field check.
+     * <p>
+     *     Code that reads values must check {@link #isNullElement} for such a block: a {@code null} element is a value in
+     *     its position, and its slot holds only a placeholder.
+     * </p>
+     */
+    default boolean mayHaveNullElements() {
+        return false;
+    }
+
+    /**
+     * Is the value slot at {@code valueIndex} a {@code null} element? The slot holds a placeholder, which must not be
+     * read as a value. {@code valueIndex} addresses slots the way {@link #getFirstValueIndex} and
+     * {@link #getValueCount} do.
+     */
+    default boolean isNullElement(int valueIndex) {
+        return false;
+    }
+
+    /**
+     * The number of the slots of {@code position} that are {@code null} elements. {@link #getValueCount} counts
+     * slots, so {@code getValueCount(p) - nullElementCount(p)} is the number of values.
+     */
+    default int nullElementCount(int position) {
+        return 0;
+    }
+
+    /**
+     * This block with every {@code null} element removed: the representation every block had before {@code null}
+     * elements existed. A position whose slots were all {@code null} elements becomes a {@code null} position.
+     * Returns this block with an extra reference when it has no {@code null} elements. The caller must close
+     * the result.
+     */
+    default Block withoutNullElements() {
+        incRef();
+        return this;
+    }
+
+    /**
      * Creates a new block that only exposes the positions provided.
      * @param mayContainDuplicates may the positions array contain duplicate positions?
      * @param positions the positions to retain
@@ -475,6 +516,15 @@ public interface Block extends Accountable, BlockLoader.Block, Writeable, RefCou
         Builder endPositionEntry();
 
         /**
+         * Appends a {@code null} element to the open multivalued entry, as in {@code [1, null, 3]}. Unlike
+         * {@link #appendNull()}, this does not close the entry. Requires an entry opened by
+         * {@link #beginPositionEntry()}. Only the typed array block builders support it; the rest throw.
+         */
+        default Builder appendNullElement() {
+            throw new UnsupportedOperationException(getClass().getSimpleName() + " does not support null elements");
+        }
+
+        /**
          * Copy the values in {@code block} from {@code beginInclusive} to
          * {@code endExclusive} into this builder.
          * <p>
@@ -573,4 +623,21 @@ public interface Block extends Accountable, BlockLoader.Block, Writeable, RefCou
     byte SERIALIZE_BLOCK_ARRAY = 2;
     byte SERIALIZE_BLOCK_BIG_ARRAY = 3;
     byte SERIALIZE_BLOCK_ORDINAL = 3;
+    /**
+     * A block whose multivalued positions hold {@code null} elements, written slot by slot. Only written to streams
+     * that support {@link #ESQL_MV_NULL_ELEMENTS}; the ES|QL verifier refuses a query that could create one otherwise.
+     */
+    byte SERIALIZE_BLOCK_VALUES_WITH_NULL_ELEMENTS = 4;
+
+    TransportVersion ESQL_MV_NULL_ELEMENTS = TransportVersion.fromName("esql_mv_null_elements");
+
+    /**
+     * Refuses to send a block with {@code null} elements to a node that cannot read them: dropping them on the way would
+     * silently change the answer. The ES|QL verifier refuses such a query first; this is the backstop.
+     */
+    static void ensureNullElementsSupported(TransportVersion version) {
+        if (version.supports(ESQL_MV_NULL_ELEMENTS) == false) {
+            throw new IllegalStateException("blocks with null elements can't be sent to a node on transport version [" + version + "]");
+        }
+    }
 }

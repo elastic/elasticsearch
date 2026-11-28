@@ -81,6 +81,12 @@ final class IntBlockBuilder extends AbstractBlockBuilder implements IntBlock.Bui
     }
 
     @Override
+    public IntBlockBuilder appendNullElement() {
+        appendNullElementSlot();
+        return this;
+    }
+
+    @Override
     public IntBlockBuilder endPositionEntry() {
         super.endPositionEntry();
         return this;
@@ -119,8 +125,15 @@ final class IntBlockBuilder extends AbstractBlockBuilder implements IntBlock.Bui
     }
 
     private void copyFromBlock(IntBlock block, int beginInclusive, int endExclusive) {
+        // Tested once per call rather than per position: the clean loop is unchanged.
+        if (block.mayHaveNullElements()) {
+            for (int p = beginInclusive; p < endExclusive; p++) {
+                copyKeepingNullElements(block, p);
+            }
+            return;
+        }
         for (int p = beginInclusive; p < endExclusive; p++) {
-            copyFrom(block, p);
+            copyValues(block, p);
         }
     }
 
@@ -149,6 +162,14 @@ final class IntBlockBuilder extends AbstractBlockBuilder implements IntBlock.Bui
      */
     @Override
     public IntBlockBuilder copyFrom(IntBlock block, int position) {
+        if (block.mayHaveNullElements()) {
+            return copyKeepingNullElements(block, position);
+        }
+        return copyValues(block, position);
+    }
+
+    /** {@link #copyFrom(IntBlock, int)} for a block without {@code null} elements. */
+    private IntBlockBuilder copyValues(IntBlock block, int position) {
         if (block.isNull(position)) {
             appendNull();
             return this;
@@ -165,6 +186,34 @@ final class IntBlockBuilder extends AbstractBlockBuilder implements IntBlock.Bui
         }
         endPositionEntry();
         return this;
+    }
+
+    /**
+     * Copies position {@code position} with its {@code null} elements in place. A single slot that is a {@code null}
+     * element stays {@code [null]}, an entry, rather than becoming a {@code null} position.
+     */
+    private IntBlockBuilder copyKeepingNullElements(IntBlock block, int position) {
+        if (block.isNull(position)) {
+            return appendNull();
+        }
+        return appendSlots(block, block.getFirstValueIndex(position), block.getValueCount(position));
+    }
+
+    @Override
+    public IntBlockBuilder appendSlots(IntBlock block, int first, int count) {
+        assert count > 0 : "a position needs at least one slot; use appendNull for a null position";
+        if (count == 1 && block.isNullElement(first) == false) {
+            return appendInt(block.getInt(first));
+        }
+        beginPositionEntry();
+        for (int v = first; v < first + count; v++) {
+            if (block.isNullElement(v)) {
+                appendNullElement();
+            } else {
+                appendInt(block.getInt(v));
+            }
+        }
+        return endPositionEntry();
     }
 
     @Override
@@ -190,10 +239,18 @@ final class IntBlockBuilder extends AbstractBlockBuilder implements IntBlock.Bui
                 array.set(i, values[i]);
             }
             final IntBlock theBlock;
-            if (isDense() && singleValued()) {
+            if (isDense() && singleValued() && hasNullElements() == false) {
                 theBlock = new IntBigArrayVector(array, positionCount, blockFactory).asBlock();
             } else {
-                theBlock = new IntBigArrayBlock(array, positionCount, firstValueIndexes, nullsMask, mvOrdering, blockFactory);
+                theBlock = new IntBigArrayBlock(
+                    array, // stylecheck
+                    positionCount,
+                    firstValueIndexes,
+                    nullsMask,
+                    elementNulls,
+                    mvOrdering,
+                    blockFactory
+                );
             }
             /*
              * Update the breaker with the actual bytes used.
@@ -216,12 +273,21 @@ final class IntBlockBuilder extends AbstractBlockBuilder implements IntBlock.Bui
         try {
             finish();
             IntBlock theBlock;
-            if (hasNonNullValue && positionCount == 1 && valueCount == 1) {
+            if (hasNonNullValue && positionCount == 1 && valueCount == 1 && hasNullElements() == false) {
                 theBlock = blockFactory.newConstantIntBlockWith(values[0], 1, estimatedBytes);
             } else if (estimatedBytes > blockFactory.maxPrimitiveArrayBytes()) {
                 theBlock = buildBigArraysBlock();
-            } else if (isDense() && singleValued()) {
+            } else if (isDense() && singleValued() && hasNullElements() == false) {
                 theBlock = blockFactory.newIntArrayVector(values, positionCount, estimatedBytes).asBlock();
+            } else if (hasNullElements()) {
+                theBlock = blockFactory.newIntArrayBlockWithNullElements(
+                    values, // stylecheck
+                    positionCount,
+                    firstValueIndexes,
+                    nullsMask,
+                    elementNulls,
+                    estimatedBytes
+                );
             } else {
                 theBlock = blockFactory.newIntArrayBlock(
                     values, // stylecheck

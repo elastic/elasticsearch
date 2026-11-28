@@ -27,6 +27,9 @@ public final class OrdinalBytesRefBlock extends AbstractBlockRefCounted implemen
     private final BytesRefVector bytes;
 
     public OrdinalBytesRefBlock(IntBlock ordinals, BytesRefVector bytes) {
+        // A null element's ordinal slot holds a placeholder that is a real dictionary entry, and filter and lookup
+        // here read ordinals slot by slot without looking at null elements. Nothing builds such a block yet.
+        assert ordinals.mayHaveNullElements() == false : "ordinal blocks do not support null elements";
         this.ordinals = ordinals;
         this.bytes = bytes;
     }

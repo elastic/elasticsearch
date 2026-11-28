@@ -71,6 +71,12 @@ final class FloatBlockBuilder extends AbstractBlockBuilder implements FloatBlock
     }
 
     @Override
+    public FloatBlockBuilder appendNullElement() {
+        appendNullElementSlot();
+        return this;
+    }
+
+    @Override
     public FloatBlockBuilder endPositionEntry() {
         super.endPositionEntry();
         return this;
@@ -109,8 +115,15 @@ final class FloatBlockBuilder extends AbstractBlockBuilder implements FloatBlock
     }
 
     private void copyFromBlock(FloatBlock block, int beginInclusive, int endExclusive) {
+        // Tested once per call rather than per position: the clean loop is unchanged.
+        if (block.mayHaveNullElements()) {
+            for (int p = beginInclusive; p < endExclusive; p++) {
+                copyKeepingNullElements(block, p);
+            }
+            return;
+        }
         for (int p = beginInclusive; p < endExclusive; p++) {
-            copyFrom(block, p);
+            copyValues(block, p);
         }
     }
 
@@ -139,6 +152,14 @@ final class FloatBlockBuilder extends AbstractBlockBuilder implements FloatBlock
      */
     @Override
     public FloatBlockBuilder copyFrom(FloatBlock block, int position) {
+        if (block.mayHaveNullElements()) {
+            return copyKeepingNullElements(block, position);
+        }
+        return copyValues(block, position);
+    }
+
+    /** {@link #copyFrom(FloatBlock, int)} for a block without {@code null} elements. */
+    private FloatBlockBuilder copyValues(FloatBlock block, int position) {
         if (block.isNull(position)) {
             appendNull();
             return this;
@@ -155,6 +176,34 @@ final class FloatBlockBuilder extends AbstractBlockBuilder implements FloatBlock
         }
         endPositionEntry();
         return this;
+    }
+
+    /**
+     * Copies position {@code position} with its {@code null} elements in place. A single slot that is a {@code null}
+     * element stays {@code [null]}, an entry, rather than becoming a {@code null} position.
+     */
+    private FloatBlockBuilder copyKeepingNullElements(FloatBlock block, int position) {
+        if (block.isNull(position)) {
+            return appendNull();
+        }
+        return appendSlots(block, block.getFirstValueIndex(position), block.getValueCount(position));
+    }
+
+    @Override
+    public FloatBlockBuilder appendSlots(FloatBlock block, int first, int count) {
+        assert count > 0 : "a position needs at least one slot; use appendNull for a null position";
+        if (count == 1 && block.isNullElement(first) == false) {
+            return appendFloat(block.getFloat(first));
+        }
+        beginPositionEntry();
+        for (int v = first; v < first + count; v++) {
+            if (block.isNullElement(v)) {
+                appendNullElement();
+            } else {
+                appendFloat(block.getFloat(v));
+            }
+        }
+        return endPositionEntry();
     }
 
     @Override
@@ -175,10 +224,18 @@ final class FloatBlockBuilder extends AbstractBlockBuilder implements FloatBlock
                 array.set(i, values[i]);
             }
             final FloatBlock theBlock;
-            if (isDense() && singleValued()) {
+            if (isDense() && singleValued() && hasNullElements() == false) {
                 theBlock = new FloatBigArrayVector(array, positionCount, blockFactory).asBlock();
             } else {
-                theBlock = new FloatBigArrayBlock(array, positionCount, firstValueIndexes, nullsMask, mvOrdering, blockFactory);
+                theBlock = new FloatBigArrayBlock(
+                    array, // stylecheck
+                    positionCount,
+                    firstValueIndexes,
+                    nullsMask,
+                    elementNulls,
+                    mvOrdering,
+                    blockFactory
+                );
             }
             /*
              * Update the breaker with the actual bytes used.
@@ -201,12 +258,21 @@ final class FloatBlockBuilder extends AbstractBlockBuilder implements FloatBlock
         try {
             finish();
             FloatBlock theBlock;
-            if (hasNonNullValue && positionCount == 1 && valueCount == 1) {
+            if (hasNonNullValue && positionCount == 1 && valueCount == 1 && hasNullElements() == false) {
                 theBlock = blockFactory.newConstantFloatBlockWith(values[0], 1, estimatedBytes);
             } else if (estimatedBytes > blockFactory.maxPrimitiveArrayBytes()) {
                 theBlock = buildBigArraysBlock();
-            } else if (isDense() && singleValued()) {
+            } else if (isDense() && singleValued() && hasNullElements() == false) {
                 theBlock = blockFactory.newFloatArrayVector(values, positionCount, estimatedBytes).asBlock();
+            } else if (hasNullElements()) {
+                theBlock = blockFactory.newFloatArrayBlockWithNullElements(
+                    values, // stylecheck
+                    positionCount,
+                    firstValueIndexes,
+                    nullsMask,
+                    elementNulls,
+                    estimatedBytes
+                );
             } else {
                 theBlock = blockFactory.newFloatArrayBlock(
                     values, // stylecheck

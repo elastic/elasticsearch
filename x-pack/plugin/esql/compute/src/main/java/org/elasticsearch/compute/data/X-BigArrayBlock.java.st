@@ -35,11 +35,24 @@ public final class $Type$BigArrayBlock extends AbstractArrayBlock implements $Ty
         MvOrdering mvOrdering,
         BlockFactory blockFactory
     ) {
+        this(values, positionCount, firstValueIndexes, nulls, null, mvOrdering, blockFactory);
+    }
+
+    public $Type$BigArrayBlock(
+        $Array$ values,
+        int positionCount,
+        int[] firstValueIndexes,
+        BitSet nulls,
+        BitSet elementNulls,
+        MvOrdering mvOrdering,
+        BlockFactory blockFactory
+    ) {
         this(
             new $Type$BigArrayVector(values, firstValueIndexes == null ? positionCount : firstValueIndexes[positionCount], blockFactory),
             positionCount,
             firstValueIndexes,
             nulls,
+            elementNulls,
             mvOrdering
         );
     }
@@ -49,9 +62,10 @@ public final class $Type$BigArrayBlock extends AbstractArrayBlock implements $Ty
         int positionCount,
         int[] firstValueIndexes,
         BitSet nulls,
+        BitSet elementNulls,
         MvOrdering mvOrdering
     ) {
-        super(positionCount, firstValueIndexes, nulls, mvOrdering);
+        super(positionCount, firstValueIndexes, nulls, elementNulls, mvOrdering);
         this.vector = vector;
         assert firstValueIndexes == null
             ? vector.getPositionCount() == getPositionCount()
@@ -64,7 +78,7 @@ public final class $Type$BigArrayBlock extends AbstractArrayBlock implements $Ty
         boolean success = false;
         try {
             vector = $Type$BigArrayVector.readArrayVector(sub.vectorPositions(), in, blockFactory);
-            var block = new $Type$BigArrayBlock(vector, sub.positionCount, sub.firstValueIndexes, sub.nullsMask, sub.mvOrdering);
+            var block = new $Type$BigArrayBlock(vector, sub.positionCount, sub.firstValueIndexes, sub.nullsMask, null, sub.mvOrdering);
             blockFactory.adjustBreaker(block.ramBytesUsed() - vector.ramBytesUsed() - sub.bytesReserved);
             success = true;
             return block;
@@ -115,11 +129,16 @@ $endif$
 
     @Override
     public $type$ get$Type$(int valueIndex) {
+        // Code that reads null elements checks isNullElement first; reaching here on one is an untaught reader.
+        assert isNullElement(valueIndex) == false : "read the placeholder of a null element at slot " + valueIndex;
         return vector.get$Type$(valueIndex);
     }
 
     @Override
     public $Type$Block filter(boolean mayContainDuplicates, int[] positions, int offset, int length) {
+        if (elementNulls != null) {
+            return filterKeepingNullElements(positions, offset, length);
+        }
         try (var builder = blockFactory().new$Type$BlockBuilder(length)) {
             for (int i = offset, end = offset + length; i < end; i++) {
                 int pos = positions[i];
@@ -155,6 +174,9 @@ $endif$
                 return this;
             }
             return ($Type$Block) blockFactory().newConstantNullBlock(getPositionCount());
+        }
+        if (elementNulls != null) {
+            return keepMaskKeepingNullElements(mask);
         }
 $if(BytesRef)$
         BytesRef scratch = new BytesRef();
@@ -199,14 +221,17 @@ $endif$
             incRef();
             return this;
         }
-        if (nullsMask == null) {
+        if (nullsMask == null && elementNulls == null) {
             vector.incRef();
             return vector.asBlock();
         }
 
         // The following line is correct because positions with multi-values are never null.
         int expandedPositionCount = vector.getPositionCount();
-        long bitSetRamUsedEstimate = Math.max(nullsMask.size(), BlockRamUsageEstimator.sizeOfBitSet(expandedPositionCount));
+        long bitSetRamUsedEstimate = Math.max(
+            Math.max(nullsMask == null ? 0 : nullsMask.size(), elementNulls == null ? 0 : elementNulls.size()),
+            BlockRamUsageEstimator.sizeOfBitSet(expandedPositionCount)
+        );
         blockFactory().adjustBreaker(bitSetRamUsedEstimate);
 
         boolean success = false;
@@ -215,7 +240,8 @@ $endif$
                 vector,
                 expandedPositionCount,
                 null,
-                shiftNullsToExpandedPositions(),
+                expandedNulls(),
+                null,
                 MvOrdering.DEDUPLICATED_AND_SORTED_ASCENDING
             );
             blockFactory().adjustBreaker(expanded.ramBytesUsedOnlyBlock() - bitSetRamUsedEstimate);
@@ -231,7 +257,39 @@ $endif$
     }
 
     private long ramBytesUsedOnlyBlock() {
-        return BASE_RAM_BYTES_USED + BlockRamUsageEstimator.sizeOf(firstValueIndexes) + BlockRamUsageEstimator.sizeOfBitSet(nullsMask);
+        return BASE_RAM_BYTES_USED + BlockRamUsageEstimator.sizeOf(firstValueIndexes) + BlockRamUsageEstimator.sizeOfBitSet(nullsMask)
+            + BlockRamUsageEstimator.sizeOfBitSet(elementNulls);
+    }
+
+    private $Type$Block filterKeepingNullElements(int[] positions, int offset, int length) {
+        try (var builder = blockFactory().new$Type$BlockBuilder(length)) {
+            for (int i = offset, end = offset + length; i < end; i++) {
+                builder.copyFrom(this, positions[i]);
+            }
+            return builder.build();
+        }
+    }
+
+    private $Type$Block keepMaskKeepingNullElements(BooleanVector mask) {
+        try (var builder = blockFactory().new$Type$BlockBuilder(getPositionCount())) {
+            for (int p = 0; p < getPositionCount(); p++) {
+                if (mask.getBoolean(p)) {
+                    builder.copyFrom(this, p);
+                } else {
+                    builder.appendNull();
+                }
+            }
+            return builder.build();
+        }
+    }
+
+    @Override
+    public $Type$Block withoutNullElements() {
+        if (elementNulls == null) {
+            incRef();
+            return this;
+        }
+        return $Type$Block.withoutNullElements(this);
     }
 
     @Override
@@ -259,6 +317,7 @@ $endif$
             + getPositionCount()
             + ", mvOrdering="
             + mvOrdering()
+            + (elementNulls == null ? "" : ", nullElements=" + elementNulls.cardinality())
             + ", ramBytesUsed="
             + vector.ramBytesUsed()
             + ']';

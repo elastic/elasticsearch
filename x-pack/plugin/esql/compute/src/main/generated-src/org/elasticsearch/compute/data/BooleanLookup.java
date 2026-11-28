@@ -26,7 +26,10 @@ public final class BooleanLookup implements ReleasableIterator<BooleanBlock> {
     private long usedBytes;
 
     private boolean first;
+    private boolean firstIsNullElement;
     private int valuesInPosition;
+    /** Tested once: {@link #values} is fixed for the life of the lookup, and most blocks have no null elements. */
+    private final boolean valuesHaveNullElements;
 
     public BooleanLookup(BooleanBlock values, IntBlock positions, ByteSizeValue targetBlockSize) {
         values.incRef();
@@ -34,6 +37,7 @@ public final class BooleanLookup implements ReleasableIterator<BooleanBlock> {
         this.values = values;
         this.positions = positions;
         this.targetByteSize = targetBlockSize.getBytes();
+        this.valuesHaveNullElements = values.mayHaveNullElements();
     }
 
     @Override
@@ -64,7 +68,17 @@ public final class BooleanLookup implements ReleasableIterator<BooleanBlock> {
                         builder.appendNull();
                         usedBytes += Byte.BYTES;
                     }
-                    case 1 -> builder.appendBoolean(first);
+                    case 1 -> {
+                        if (firstIsNullElement) {
+                            // A lone null element is [null], not a null position.
+                            builder.beginPositionEntry();
+                            builder.appendNullElement();
+                            builder.endPositionEntry();
+                            multivalued = true;
+                        } else {
+                            builder.appendBoolean(first);
+                        }
+                    }
                     default -> {
                         builder.endPositionEntry();
                         multivalued = true;
@@ -91,19 +105,33 @@ public final class BooleanLookup implements ReleasableIterator<BooleanBlock> {
         int start = values.getFirstValueIndex(valuePosition);
         int end = start + values.getValueCount(valuePosition);
         for (int i = start; i < end; i++) {
+            boolean nullElement = valuesHaveNullElements && values.isNullElement(i);
             if (valuesInPosition == 0) {
-                first = values.getBoolean(i);
+                firstIsNullElement = nullElement;
+                if (nullElement == false) {
+                    first = values.getBoolean(i);
+                }
                 usedBytes += Byte.BYTES;
                 valuesInPosition++;
                 continue;
             }
             if (valuesInPosition == 1) {
                 builder.beginPositionEntry();
-                builder.appendBoolean(first);
+                if (firstIsNullElement) {
+                    builder.appendNullElement();
+                } else {
+                    builder.appendBoolean(first);
+                }
             }
             if (valuesInPosition > Block.MAX_LOOKUP) {
                 // TODO replace this with a warning and break
                 throw new IllegalArgumentException("Found a single entry with " + valuesInPosition + " entries");
+            }
+            if (nullElement) {
+                builder.appendNullElement();
+                usedBytes += Byte.BYTES;
+                valuesInPosition++;
+                continue;
             }
             builder.appendBoolean(values.getBoolean(i));
             usedBytes += Byte.BYTES;

@@ -207,15 +207,16 @@ public final class SumLongAsDoubleGroupingAggregatorFunction implements Grouping
         if (positions == 0) {
             return;
         }
-        // Without nulls every group id gets a value, so grow once for the batch. With nulls, grow for the groups that have a
-        // value only: a null only group id must not make the arrays grow to it.
+        // Without nulls every group id gets a value, so grow once for the batch. With nulls or null elements, grow for the
+        // groups that have a value only: a group id with no value must not make the arrays grow to it.
         boolean growPerGroup = block.mayHaveNulls() || block.mayHaveNullElements();
         if (growPerGroup == false) {
             state.ensureCapacity(groups.max());
         }
         for (int p = 0; p < positions; p++) {
             int valuesPosition = positionOffset + p;
-            if (block.isNull(valuesPosition)) {
+            // a null position, or one of only null elements, holds no value and must not grow the arrays
+            if (block.getValueCount(valuesPosition) == block.nullElementCount(valuesPosition)) {
                 continue;
             }
             int groupId = groups.getInt(p);

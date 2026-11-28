@@ -357,7 +357,7 @@ null   | null      | 0      | 2       | 4       | 1
 statsByLongAndNullElement
 required_capability: mv_null_elements
 SET mv_null_elements=true\;
-ROW l = TO_LONG(5), i = [1, null], k = ["a", null]
+ROW l = TO_LONG(5), i = [1, null]
 | STATS ci = COUNT(*) BY l, i
 | SORT i
 ;

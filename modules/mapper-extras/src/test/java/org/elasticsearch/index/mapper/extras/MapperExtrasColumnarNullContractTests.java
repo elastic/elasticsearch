@@ -31,14 +31,14 @@ public class MapperExtrasColumnarNullContractTests extends AbstractColumnarNullC
         return List.of(new MapperExtrasPlugin());
     }
 
-    private static Scenario matchOnlyText() {
+    static Scenario matchOnlyText() {
         return scenario("match_only_text", () -> randomAlphaOfLengthBetween(1, 8)).withDefaultIndexSetting()
             .requireBatchFor(EnumSet.allOf(Shape.class));
     }
 
     // NOTE: scaled_float does not implement batch indexing today, so the scenario lists no batched shape and the BATCH tests are not
     // required to execute as a batch. They exercise batch indexing as soon as the mapper accepts a column.
-    private static Scenario scaledFloat() {
+    static Scenario scaledFloat() {
         return scenario("scaled_float", () -> randomIntBetween(0, 1000) / 4.0).withParameters(Map.of("scaling_factor", 100));
     }
 

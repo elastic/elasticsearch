@@ -28,7 +28,7 @@ public class WildcardColumnarNullContractTests extends AbstractColumnarNullContr
         return Collections.singleton(new Wildcard());
     }
 
-    private static Scenario wildcard() {
+    static Scenario wildcard() {
         return scenario("wildcard", () -> randomAlphaOfLengthBetween(1, 8)).withDefaultIndexSetting()
             .requireBatchFor(EnumSet.allOf(Shape.class));
     }

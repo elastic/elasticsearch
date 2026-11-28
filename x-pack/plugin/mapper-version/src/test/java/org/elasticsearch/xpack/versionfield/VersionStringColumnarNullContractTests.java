@@ -24,7 +24,7 @@ public class VersionStringColumnarNullContractTests extends AbstractColumnarNull
         return List.of(new VersionFieldPlugin(Settings.EMPTY));
     }
 
-    private static Scenario version() {
+    static Scenario version() {
         return scenario("version", () -> randomIntBetween(0, 9) + "." + randomIntBetween(0, 9) + "." + randomIntBetween(0, 9))
             .withDefaultIndexSetting()
             .requireBatchFor(EnumSet.allOf(Shape.class));

@@ -9,12 +9,8 @@
 
 package org.elasticsearch.index.mapper;
 
-import org.apache.lucene.codecs.lucene104.Lucene104Codec;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
-import org.apache.lucene.index.IndexWriterConfig;
-import org.apache.lucene.index.LeafReaderContext;
-import org.apache.lucene.index.LogDocMergePolicy;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
@@ -22,36 +18,18 @@ import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.store.MockDirectoryWrapper;
-import org.elasticsearch.common.Strings;
-import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.xcontent.XContentHelper;
-import org.elasticsearch.index.IndexMode;
-import org.elasticsearch.index.IndexSettings;
-import org.elasticsearch.index.IndexVersion;
-import org.elasticsearch.index.codec.ElasticsearchStoredFieldsFormat;
-import org.elasticsearch.index.codec.PerFieldMapperCodec;
-import org.elasticsearch.index.shard.IndexShard;
-import org.elasticsearch.search.lookup.SourceProvider;
-import org.elasticsearch.xcontent.XContentBuilder;
-import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
-import java.util.function.BiPredicate;
-import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
 
 /**
  * Shared coverage of the null contract of the strict columnar index modes for one field type at a time: a null array element is
@@ -69,186 +47,7 @@ import java.util.stream.Collectors;
  * remain, and {@link #assertSourceKeepsTheOrderOfTheRemainingValues} only checks that dropping a null does not move or lose a distinct
  * value that remains, so that each of the two fails for its own reason.
  */
-public abstract class AbstractColumnarNullContractTestCase extends MapperServiceTestCase {
-
-    protected static final String FIELD = "field";
-    private static final long TIMESTAMP = 1735689600000L;
-    private static final List<IndexMode> MODES = List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR, IndexMode.VECTORDB_COLUMNAR);
-
-    protected static final Predicate<Configuration> ALL = configuration -> true;
-
-    private static final String SOURCE_MODE = IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey();
-
-    protected static final Predicate<Configuration> SYNTHETIC_SOURCE = configuration -> configuration
-        .sourceMode() == SourceFieldMapper.Mode.SYNTHETIC;
-    protected static final Predicate<Configuration> COLUMNAR_STORED_SOURCE = configuration -> configuration
-        .sourceMode() == SourceFieldMapper.Mode.COLUMNAR_STORED;
-
-    private static final String NUMERIC_CODEC = IndexSettings.BINARY_NUMERIC_DOC_VALUES_ENABLED_SETTING.getKey();
-    protected static final Predicate<Configuration> NUMERIC_CODEC_ENABLED = Configuration::numericCodec;
-
-    protected enum Shape {
-        SCALARS,
-        ARRAYS,
-        BARE_NULL,
-        NULL_ELEMENTS
-    }
-
-    protected record DocumentGroup(Shape shape, List<TestDocument> documents) {}
-
-    private enum Kind {
-        ABSENT,
-        BARE_NULL,
-        SCALAR,
-        ARRAY
-    }
-
-    protected enum IndexSetting {
-        ENABLED,
-        DISABLED,
-        DEFAULT
-    }
-
-    /**
-     * @param index        the value of the {@code index} parameter, or {@code DEFAULT} when the mapping leaves it to the mapper
-     * @param sourceMode   how the {@code _source} is kept
-     * @param numericCodec whether a numeric field writes the numeric codec
-     */
-    protected record Configuration(IndexMode mode, IndexSetting index, SourceFieldMapper.Mode sourceMode, boolean numericCodec) {
-        Settings settings() {
-            // NOTE: index.mapping.ignore_malformed defaults to true in logsdb_columnar and to false in the other modes. It is pinned so
-            // that
-            // the index mode does not change how a malformed value is handled.
-            final Settings.Builder settings = Settings.builder()
-                .put(SOURCE_MODE, sourceMode.toString())
-                .put(FieldMapper.IGNORE_MALFORMED_SETTING.getKey(), false);
-            if (numericCodec) {
-                settings.put(NUMERIC_CODEC, true);
-            }
-            return settings.build();
-        }
-    }
-
-    protected record TestDocument(Kind kind, List<Object> slots) {
-        String json() throws IOException {
-            final XContentBuilder builder = XContentBuilder.builder(XContentType.JSON.xContent());
-            builder.startObject().field("@timestamp", TIMESTAMP);
-            switch (kind) {
-                case ABSENT -> {
-                }
-                case BARE_NULL -> builder.nullField(FIELD);
-                case SCALAR -> builder.field(FIELD, slots.get(0));
-                case ARRAY -> {
-                    builder.startArray(FIELD);
-                    for (final Object slot : slots) {
-                        if (slot == null) {
-                            builder.nullValue();
-                        } else {
-                            builder.value(slot);
-                        }
-                    }
-                    builder.endArray();
-                }
-            }
-            return Strings.toString(builder.endObject());
-        }
-    }
-
-    /**
-     * A field to test.
-     *
-     * @param type          the mapping type
-     * @param parameters    further mapping parameters of the field
-     * @param values        a source of values of the type, in the form the mapper accepts them
-     * @param nullValue     the {@code null_value} of the field, or {@code null} when it has none
-     * @param canonical     the form in which a value is compared, applied to the expected values and to those in the reconstructed source
-     * @param varyIndex     whether the tests run the {@code index} parameter both ways, or leave it to the mapper default
-     * @param batchRequired the configurations and column shapes that are known to execute as a batch today
-     * @param singleValued  whether the type rejects a document with more than one value, which the documents then respect
-     */
-    protected record Scenario(
-        String type,
-        Map<String, Object> parameters,
-        Supplier<Object> values,
-        Object nullValue,
-        Function<Object, String> canonical,
-        boolean varyIndex,
-        BiPredicate<Configuration, Shape> batchRequired,
-        boolean singleValued
-    ) {
-        public Scenario withParameters(Map<String, Object> parameters) {
-            return new Scenario(type, parameters, values, nullValue, canonical, varyIndex, batchRequired, singleValued);
-        }
-
-        public Scenario withNullValue(Object nullValue) {
-            final Map<String, Object> withNullValue = new HashMap<>(parameters);
-            withNullValue.put("null_value", nullValue);
-            return new Scenario(type, withNullValue, values, nullValue, canonical, varyIndex, batchRequired, singleValued);
-        }
-
-        public Scenario withValues(Supplier<Object> values) {
-            return new Scenario(type, parameters, values, nullValue, canonical, varyIndex, batchRequired, singleValued);
-        }
-
-        public Scenario withCanonical(Function<Object, String> canonical) {
-            return new Scenario(type, parameters, values, nullValue, canonical, varyIndex, batchRequired, singleValued);
-        }
-
-        public Scenario withDefaultIndexSetting() {
-            return new Scenario(type, parameters, values, nullValue, canonical, false, batchRequired, singleValued);
-        }
-
-        public Scenario asSingleValued() {
-            return new Scenario(type, parameters, values, nullValue, canonical, varyIndex, batchRequired, true);
-        }
-
-        public Scenario requireBatchFor(Set<Shape> shapes) {
-            return requireBatchFor((configuration, shape) -> shapes.contains(shape));
-        }
-
-        public Scenario requireBatchFor(BiPredicate<Configuration, Shape> batchRequired) {
-            return new Scenario(type, parameters, values, nullValue, canonical, varyIndex, batchRequired, singleValued);
-        }
-
-        boolean hasValue(TestDocument document) {
-            return expected(document).isEmpty() == false;
-        }
-
-        List<Object> expected(TestDocument document) {
-            if (document.kind() == Kind.BARE_NULL) {
-                return nullValue == null ? List.of() : List.of(nullValue);
-            }
-            final List<Object> expected = new ArrayList<>();
-            for (final Object slot : document.slots()) {
-                if (slot != null) {
-                    expected.add(slot);
-                } else if (nullValue != null) {
-                    expected.add(nullValue);
-                }
-            }
-            return expected;
-        }
-    }
-
-    protected static Scenario scenario(String type, Supplier<Object> values) {
-        return new Scenario(type, Map.of(), values, null, String::valueOf, true, (configuration, group) -> false, false);
-    }
-
-    protected static TestDocument absent() {
-        return new TestDocument(Kind.ABSENT, List.of());
-    }
-
-    protected static TestDocument bareNull() {
-        return new TestDocument(Kind.BARE_NULL, List.of());
-    }
-
-    protected static TestDocument scalar(Object value) {
-        return new TestDocument(Kind.SCALAR, Collections.singletonList(value));
-    }
-
-    protected static TestDocument array(Object... slots) {
-        return new TestDocument(Kind.ARRAY, Arrays.asList(slots));
-    }
+public abstract class AbstractColumnarNullContractTestCase extends AbstractColumnarSourceContractTestCase {
 
     // NOTE: each group is one column shape. Batch indexing maps a column of mixed scalars and arrays, or one that holds a null, as a
     // UNION, which most mappers refuse, so a group that mixes shapes would hide whether the others execute as a batch.
@@ -311,191 +110,6 @@ public abstract class AbstractColumnarNullContractTestCase extends MapperService
                 )
             )
         );
-    }
-
-    /**
-     * The configurations that every check runs in: each strict mode, with and without {@code index} where the type has it, with
-     * the {@code _source} reconstructed from doc values and stored by {@code columnar_stored}, and for a {@code long} with the numeric
-     * codec when it is available.
-     */
-    protected List<Configuration> configurations(Scenario scenario) {
-        final List<Configuration> configurations = new ArrayList<>();
-        for (final IndexMode mode : MODES) {
-            for (final SourceFieldMapper.Mode sourceMode : List.of(
-                SourceFieldMapper.Mode.SYNTHETIC,
-                SourceFieldMapper.Mode.COLUMNAR_STORED
-            )) {
-                if (scenario.varyIndex()) {
-                    configurations.add(new Configuration(mode, IndexSetting.ENABLED, sourceMode, false));
-                    configurations.add(new Configuration(mode, IndexSetting.DISABLED, sourceMode, false));
-                } else {
-                    configurations.add(new Configuration(mode, IndexSetting.DEFAULT, sourceMode, false));
-                }
-            }
-        }
-        // NOTE: only a long field writes the numeric codec so far. Its index setting exists while the feature flag is enabled.
-        if (scenario.type().equals("long") && IndexSettings.BINARY_NUMERIC_DOC_VALUES_FEATURE_FLAG.isEnabled()) {
-            for (final Configuration configuration : List.copyOf(configurations)) {
-                configurations.add(new Configuration(configuration.mode(), configuration.index(), configuration.sourceMode(), true));
-            }
-        }
-        return configurations;
-    }
-
-    protected MapperService createMapperService(Scenario scenario, Configuration configuration) throws IOException {
-        return createMapperService(
-            IndexVersion.current(),
-            Settings.builder().put(IndexSettings.MODE.getKey(), configuration.mode().getName()).put(configuration.settings()).build(),
-            mapping(b -> {
-                b.startObject("@timestamp").field("type", "date").endObject();
-                b.startObject(FIELD).field("type", scenario.type());
-                if (configuration.index() != IndexSetting.DEFAULT) {
-                    b.field("index", configuration.index() == IndexSetting.ENABLED);
-                }
-                for (final Map.Entry<String, Object> parameter : scenario.parameters().entrySet()) {
-                    b.field(parameter.getKey(), parameter.getValue());
-                }
-                b.endObject();
-            })
-        );
-    }
-
-    private static IndexWriterConfig indexWriterConfig(MapperService mapperService) {
-        return new IndexWriterConfig(IndexShard.buildIndexAnalyzer(mapperService)).setMergePolicy(new LogDocMergePolicy())
-            .setCodec(
-                new PerFieldMapperCodec(
-                    Lucene104Codec.Mode.BEST_SPEED,
-                    ElasticsearchStoredFieldsFormat.Mode.LUCENE,
-                    ElasticsearchStoredFieldsFormat.Mode.LUCENE,
-                    mapperService,
-                    BigArrays.NON_RECYCLING_INSTANCE,
-                    null
-                )
-            );
-    }
-
-    private static List<String> sources(List<TestDocument> documents) throws IOException {
-        final List<String> sources = new ArrayList<>(documents.size());
-        for (final TestDocument document : documents) {
-            sources.add(document.json());
-        }
-        return sources;
-    }
-
-    private interface IndexedAssertion {
-        void accept(Configuration configuration, MapperService mapperService, IndexWriter indexWriter, List<TestDocument> documents)
-            throws IOException;
-    }
-
-    private static void assertExecutedAs(
-        Scenario scenario,
-        IndexingStrategy strategy,
-        Configuration configuration,
-        Shape shape,
-        IndexingStrategy.Outcome outcome
-    ) {
-        switch (strategy) {
-            case DOCUMENT -> assertDocument(scenario, configuration, shape, outcome);
-            case BATCH -> assertBatch(scenario, configuration, shape, outcome);
-        }
-    }
-
-    private static void assertDocument(Scenario scenario, Configuration configuration, Shape shape, IndexingStrategy.Outcome outcome) {
-        assertFalse(
-            scenario.type() + " " + configuration + " column shape " + shape + " was indexed as a batch by DOCUMENT",
-            outcome.batched()
-        );
-    }
-
-    private static void assertBatch(Scenario scenario, Configuration configuration, Shape shape, IndexingStrategy.Outcome outcome) {
-        if (scenario.batchRequired().test(configuration, shape)) {
-            assertTrue(
-                scenario.type()
-                    + " "
-                    + configuration
-                    + " column shape "
-                    + shape
-                    + " is expected to execute as a batch but fell back to document indexing: "
-                    + outcome.fallbackReason(),
-                outcome.batched()
-            );
-        }
-    }
-
-    private static void indexGroups(
-        Scenario scenario,
-        IndexingStrategy strategy,
-        Configuration configuration,
-        MapperService mapperService,
-        IndexWriter indexWriter,
-        List<DocumentGroup> groups
-    ) throws IOException {
-        int firstSeqNo = 0;
-        for (final DocumentGroup group : groups) {
-            final IndexingStrategy.Outcome outcome = strategy.index(mapperService, indexWriter, sources(group.documents()), firstSeqNo);
-            assertExecutedAs(scenario, strategy, configuration, group.shape(), outcome);
-            indexWriter.commit();
-            firstSeqNo += group.documents().size();
-        }
-        try (DirectoryReader reader = DirectoryReader.open(indexWriter)) {
-            assertEquals("one segment per group", groups.size(), reader.leaves().size());
-        }
-    }
-
-    private void forEachConfiguration(
-        Scenario scenario,
-        IndexingStrategy strategy,
-        Predicate<Configuration> slice,
-        List<DocumentGroup> groups,
-        IndexedAssertion assertion
-    ) {
-        final List<TestDocument> documents = groups.stream().flatMap(group -> group.documents().stream()).toList();
-        final List<AssertionError> failures = new ArrayList<>();
-        final List<Configuration> configurations = configurations(scenario).stream().filter(slice).toList();
-        assertFalse("the slice selects no configuration of " + scenario.type(), configurations.isEmpty());
-        for (final Configuration configuration : configurations) {
-            try {
-                checkConfiguration(scenario, strategy, configuration, groups, documents, assertion);
-            } catch (AssertionError | IOException | RuntimeException e) {
-                failures.add(withContext(scenario.type() + " " + scenario.parameters() + " " + strategy + " " + configuration, e));
-            }
-        }
-        if (failures.isEmpty() == false) {
-            throw aggregate(failures.size() + " of " + configurations.size() + " configurations failed", failures);
-        }
-    }
-
-    private void checkConfiguration(
-        Scenario scenario,
-        IndexingStrategy strategy,
-        Configuration configuration,
-        List<DocumentGroup> groups,
-        List<TestDocument> documents,
-        IndexedAssertion assertion
-    ) throws IOException {
-        final MapperService mapperService = createMapperService(scenario, configuration);
-        // NOTE: newDirectory() keeps every directory and its creation stack referenced until the suite ends. These tests create one
-        // per configuration, which exhausts a small heap under -Dtests.iters. This wrapper still checks the index on close.
-        try (
-            Directory directory = new MockDirectoryWrapper(random(), new ByteBuffersDirectory());
-            IndexWriter indexWriter = new IndexWriter(directory, indexWriterConfig(mapperService))
-        ) {
-            indexGroups(scenario, strategy, configuration, mapperService, indexWriter, groups);
-            assertion.accept(configuration, mapperService, indexWriter, documents);
-        }
-    }
-
-    private static AssertionError withContext(String context, Throwable cause) {
-        return new AssertionError(context + ": " + cause.getMessage(), cause);
-    }
-
-    private static AssertionError aggregate(String summary, List<AssertionError> failures) {
-        final AssertionError error = new AssertionError(
-            summary + ":\n" + failures.stream().map(Throwable::getMessage).collect(Collectors.joining("\n")),
-            failures.get(0)
-        );
-        failures.stream().skip(1).forEach(error::addSuppressed);
-        return error;
     }
 
     protected final void assertExistsMatchesOnlyDocumentsWithValue(Scenario scenario, IndexingStrategy strategy) throws IOException {
@@ -632,27 +246,6 @@ public abstract class AbstractColumnarNullContractTestCase extends MapperService
                 assertSources(scenario, mapperService, indexWriter, docs, AbstractColumnarNullContractTestCase::assertSourceKeepsSequence);
             }
         );
-    }
-
-    /**
-     * Returns the reconstructed {@code _source} of every document in index order, reading each segment with its own document ids.
-     * It does not merge: a caller that passes {@code merged} has force merged the index to one segment first.
-     */
-    protected final List<String> sourcesOfAllSegments(MapperService mapperService, IndexWriter indexWriter, boolean merged)
-        throws IOException {
-        try (DirectoryReader reader = DirectoryReader.open(indexWriter)) {
-            if (merged) {
-                assertEquals("segments after the merge", 1, reader.leaves().size());
-            }
-            final SourceProvider provider = SourceProvider.fromLookup(mapperService.mappingLookup(), null, SourceFieldMetrics.NOOP, null);
-            final List<String> sources = new ArrayList<>();
-            for (final LeafReaderContext leaf : reader.leaves()) {
-                for (int doc = 0; doc < leaf.reader().maxDoc(); doc++) {
-                    sources.add(provider.getSource(leaf, doc).internalSourceRef().utf8ToString());
-                }
-            }
-            return sources;
-        }
     }
 
     private void assertSources(

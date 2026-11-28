@@ -1,0 +1,109 @@
+setup:
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: PUT
+          path: /{index}
+          capabilities: [ columnar_index_modes ]
+      cluster_features: [ "mapper.columnar.maintain_array_order" ]
+      reason: "columnar index modes and array order required"
+
+  - do:
+      indices.create:
+        index: synthetic
+        body:
+          settings:
+            index.mode: columnar
+            index.number_of_shards: 1
+            index.mapping.source.mode: synthetic
+          mappings:
+            properties:
+              kwd: { type: keyword }
+              lng: { type: long }
+
+  - do:
+      indices.create:
+        index: stored
+        body:
+          settings:
+            index.mode: columnar
+            index.number_of_shards: 1
+            index.mapping.source.mode: columnar_stored
+          mappings:
+            properties:
+              kwd: { type: keyword }
+              lng: { type: long }
+
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { index: { _index: synthetic, _id: first } }
+          - { kwd: [ b, a, b ], lng: [ 3, 1, 3 ] }
+          - { index: { _index: synthetic, _id: second } }
+          - { kwd: [ c, b, a, b, c ], lng: [ 5, 4, 3, 4, 5 ] }
+          - { index: { _index: stored, _id: first } }
+          - { kwd: [ b, a, b ], lng: [ 3, 1, 3 ] }
+          - { index: { _index: stored, _id: second } }
+          - { kwd: [ c, b, a, b, c ], lng: [ 5, 4, 3, 4, 5 ] }
+
+---
+"keyword and long keep the order and the duplicates of their values":
+  - do:
+      search:
+        index: synthetic,stored
+        body:
+          query: { ids: { values: [ first ] } }
+          sort: [ { _index: asc } ]
+          _source: [ kwd, lng ]
+
+  - match: { hits.total.value: 2 }
+  - match: { hits.hits.0._source.kwd: [ b, a, b ] }
+  - match: { hits.hits.0._source.lng: [ 3, 1, 3 ] }
+  - match: { hits.hits.1._source.kwd: [ b, a, b ] }
+  - match: { hits.hits.1._source.lng: [ 3, 1, 3 ] }
+
+  - do:
+      search:
+        index: synthetic,stored
+        body:
+          query: { ids: { values: [ second ] } }
+          sort: [ { _index: asc } ]
+          _source: [ kwd, lng ]
+
+  - match: { hits.hits.0._source.kwd: [ c, b, a, b, c ] }
+  - match: { hits.hits.0._source.lng: [ 5, 4, 3, 4, 5 ] }
+  - match: { hits.hits.1._source.kwd: [ c, b, a, b, c ] }
+  - match: { hits.hits.1._source.lng: [ 5, 4, 3, 4, 5 ] }
+
+  - do:
+      get:
+        index: synthetic
+        id: second
+  - match: { _source.kwd: [ c, b, a, b, c ] }
+  - match: { _source.lng: [ 5, 4, 3, 4, 5 ] }
+
+  - do:
+      get:
+        index: stored
+        id: second
+  - match: { _source.kwd: [ c, b, a, b, c ] }
+  - match: { _source.lng: [ 5, 4, 3, 4, 5 ] }
+
+  - do:
+      indices.forcemerge:
+        index: synthetic,stored
+        max_num_segments: 1
+
+  - do:
+      search:
+        index: synthetic,stored
+        body:
+          query: { ids: { values: [ second ] } }
+          sort: [ { _index: asc } ]
+          _source: [ kwd, lng ]
+
+  - match: { hits.hits.0._source.kwd: [ c, b, a, b, c ] }
+  - match: { hits.hits.0._source.lng: [ 5, 4, 3, 4, 5 ] }
+  - match: { hits.hits.1._source.kwd: [ c, b, a, b, c ] }
+  - match: { hits.hits.1._source.lng: [ 5, 4, 3, 4, 5 ] }

@@ -28,7 +28,7 @@ public class UnsignedLongColumnarNullContractTests extends AbstractColumnarNullC
 
     // NOTE: unsigned_long does not implement batch indexing today, so the scenario lists no batched shape and the BATCH tests are not
     // required to execute as a batch. They exercise batch indexing as soon as the mapper accepts a column.
-    private static Scenario unsignedLong() {
+    static Scenario unsignedLong() {
         return scenario("unsigned_long", () -> randomLongBetween(0, Long.MAX_VALUE));
     }
 

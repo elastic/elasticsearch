@@ -359,7 +359,7 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                 bytes.setLength(start + Integer.BYTES);
                 for (int v = 0; v < group.valueCount; v++) {
                     if (group.encoder.read(group.valueOffset + v, bytes) == 0) {
-                        assert group.valueCount == 1 : "null value in non-singleton list";
+                        // null alone, or a null element among the multivalue's values
                         seenNull = true;
                         bytes.bytes()[g / 8] |= (byte) (1 << (g % 8));
                     }
@@ -628,11 +628,13 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
         for (int g = startingGroup; g < groups.length; g++) {
             Group group = groups[g];
             group.bytesStart = bytes.length();
+            int nullByte = g / 8;
+            int nullShift = g % 8;
+            // A null element makes null one of a multivalue's values, so the bit is cleared for each combination
+            // rather than set once: the previous combination may have been the null one.
+            bytes.bytes()[nullByte] &= (byte) ~(1 << nullShift);
             if (group.encoder.read(group.valueOffset + group.writtenValues, bytes) == 0) {
-                assert group.valueCount == 1 : "null value in non-singleton list";
                 anyNull = true;
-                int nullByte = g / 8;
-                int nullShift = g % 8;
                 bytes.bytes()[nullByte] |= (byte) (1 << nullShift);
             }
             ++group.writtenValues;

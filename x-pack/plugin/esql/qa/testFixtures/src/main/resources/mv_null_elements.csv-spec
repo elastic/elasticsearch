@@ -296,3 +296,46 @@ ROW x = [1, null, 3]
 s:long | mn:integer | mx:integer | a:double | c:long | sn:long | cn:long
 4      | 1          | 3          | 2.0      | 2      | null    | 0
 ;
+
+// Grouping by a multivalue puts the row in each of its values' groups; a null element puts it in the null group.
+statsByNullElement
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [1, null, 3], v = 10
+| STATS s = SUM(v) BY x
+| SORT x
+;
+
+s:long | x:integer
+10     | 1
+10     | 3
+10     | null
+;
+
+statsByNullElementTwoKeys
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [1, null], y = "a", b = [true, null]
+| STATS c = COUNT(*) BY x, y, b
+| SORT x, b
+;
+
+c:long | x:integer | y:keyword | b:boolean
+1      | 1         | a         | true
+1      | 1         | a         | null
+1      | null      | a         | true
+1      | null      | a         | null
+;
+
+// MV_DEDUPE keeps one null element, where the first one was; MV_SORT places them as SORT places nulls.
+mvDedupeAndSortWithNullElements
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [3, null, 1, null, 3], b = [true, null, false, null]
+| EVAL d = MV_DEDUPE(x), a = MV_SORT(x), z = MV_SORT(x, "desc"), db = MV_DEDUPE(b), sb = MV_SORT(b)
+| KEEP d, a, z, db, sb
+;
+
+d:integer       | a:integer                | z:integer                | db:boolean           | sb:boolean
+[3, null, 1]    | [1, 3, 3, null, null]    | [null, null, 3, 3, 1]    | [false, true, null]  | [false, true, null, null]
+;

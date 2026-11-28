@@ -135,7 +135,10 @@ public final class TopNPreFilterOperator extends AbstractPageMappingOperator {
                 int count = block.getValueCount(p);
                 int first = block.getFirstValueIndex(p);
                 for (int i = 0; i < count; i++) {
-                    topValues.collect(block.getLong(first + i));
+                    // a null element is no sort value: the key skips it, as MV_MIN and MV_MAX do
+                    if (block.isNullElement(first + i) == false) {
+                        topValues.collect(block.getLong(first + i));
+                    }
                 }
             }
         }
@@ -173,7 +176,8 @@ public final class TopNPreFilterOperator extends AbstractPageMappingOperator {
             int selected = 0;
             for (int p = 0; p < positionCount; p++) {
                 int count = block.getValueCount(p);
-                if (count == 0) {
+                // only null elements sort as null, as a null position does
+                if (count == block.nullElementCount(p)) {
                     if (nullsFirst) {
                         positions[selected++] = p;
                     }
@@ -182,6 +186,9 @@ public final class TopNPreFilterOperator extends AbstractPageMappingOperator {
                 int first = block.getFirstValueIndex(p);
                 int end = first + count;
                 for (int i = first; i < end; i++) {
+                    if (block.isNullElement(i)) {
+                        continue;
+                    }
                     final long value = block.getLong(i);
                     final boolean competitive = asc ? value <= bottom : value >= bottom;
                     if (competitive) {

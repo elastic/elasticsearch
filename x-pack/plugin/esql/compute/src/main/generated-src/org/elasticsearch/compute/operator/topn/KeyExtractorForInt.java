@@ -52,6 +52,31 @@ abstract class KeyExtractorForInt implements KeyExtractor {
         key.append(nul);
     }
 
+    /**
+     * Writes the smallest, or with {@code max} the largest, of the values at {@code position}, skipping its {@code null}
+     * elements as {@code MV_MIN} and {@code MV_MAX} do, or {@code null} when it holds only {@code null} elements. Only
+     * a block holding {@code null} elements comes here, and such a block is always unordered.
+     */
+    protected final void writeKeySkippingNullElements(BreakingBytesRefBuilder key, IntBlock block, int position, boolean max) {
+        int start = block.getFirstValueIndex(position);
+        int end = start + block.getValueCount(position);
+        boolean seen = false;
+        int best = 0;
+        for (int i = start; i < end; i++) {
+            if (block.isNullElement(i)) {
+                continue;
+            }
+            int v = block.getInt(i);
+            best = seen ? (max ? Math.max(best, v) : Math.min(best, v)) : v;
+            seen = true;
+        }
+        if (seen) {
+            nonNul(key, best);
+        } else {
+            nul(key);
+        }
+    }
+
     @Override
     public final String toString() {
         return String.format(Locale.ROOT, "KeyExtractorForInt%s(%s, %s)", getClass().getSimpleName(), nul, nonNul);
@@ -109,10 +134,13 @@ abstract class KeyExtractorForInt implements KeyExtractor {
 
     static class MinFromUnorderedBlock extends KeyExtractorForInt {
         private final IntBlock block;
+        /** Whether {@link #block} may hold {@code null} elements, asked once: a block without them runs unchanged. */
+        private final boolean nullElements;
 
         MinFromUnorderedBlock(TopNEncoder encoder, byte nul, byte nonNul, IntBlock block) {
             super(encoder, nul, nonNul);
             this.block = block;
+            this.nullElements = block.mayHaveNullElements();
         }
 
         @Override
@@ -120,6 +148,10 @@ abstract class KeyExtractorForInt implements KeyExtractor {
             int size = block.getValueCount(position);
             if (size == 0) {
                 nul(key);
+                return;
+            }
+            if (nullElements) {
+                writeKeySkippingNullElements(key, block, position, false);
                 return;
             }
             int start = block.getFirstValueIndex(position);
@@ -134,10 +166,13 @@ abstract class KeyExtractorForInt implements KeyExtractor {
 
     static class MaxFromUnorderedBlock extends KeyExtractorForInt {
         private final IntBlock block;
+        /** Whether {@link #block} may hold {@code null} elements, asked once: a block without them runs unchanged. */
+        private final boolean nullElements;
 
         MaxFromUnorderedBlock(TopNEncoder encoder, byte nul, byte nonNul, IntBlock block) {
             super(encoder, nul, nonNul);
             this.block = block;
+            this.nullElements = block.mayHaveNullElements();
         }
 
         @Override
@@ -145,6 +180,10 @@ abstract class KeyExtractorForInt implements KeyExtractor {
             int size = block.getValueCount(position);
             if (size == 0) {
                 nul(key);
+                return;
+            }
+            if (nullElements) {
+                writeKeySkippingNullElements(key, block, position, true);
                 return;
             }
             int start = block.getFirstValueIndex(position);

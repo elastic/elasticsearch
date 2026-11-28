@@ -120,8 +120,8 @@ null
 3
 ;
 
-// SORT does not yet carry null elements in the columns it sorts along: it reads them as values. Parked until it does.
-sortCarriesNullElements-Ignore
+// SORT carries null elements in the columns it sorts along.
+sortCarriesNullElements
 required_capability: mv_null_elements
 SET mv_null_elements=true\;
 ROW x = [1, null, 3], y = [2, 1]
@@ -378,4 +378,40 @@ ROW l = TO_LONG(5), k = ["a", null]
 ck:long | l:long | k:keyword
 1       | 5      | a
 1       | 5      | null
+;
+
+// A sort key from a multivalue is its minimum ascending and maximum descending, skipping null elements as MV_MIN and
+// MV_MAX do; a key of only null elements sorts as null.
+sortByNullElements
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [5, null, 2, 3], i = [0, 1, 2, 3]
+| MV_EXPAND i
+| EVAL k = CASE(i == 0, MV_SLICE(x, 0, 1), i == 1, MV_SLICE(x, 1, 3), i == 2, MV_SLICE(x, 1, 1), MV_SLICE(x, 2, 3))
+| SORT k, i
+| KEEP i, k
+;
+
+i:integer | k:integer
+1         | [null, 2, 3]
+3         | [2, 3]
+0         | [5, null]
+2         | [null]
+;
+
+sortByNullElementsDescending
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [5, null, 2, 3], i = [0, 1, 2, 3]
+| MV_EXPAND i
+| EVAL k = CASE(i == 0, MV_SLICE(x, 0, 1), i == 1, MV_SLICE(x, 1, 3), i == 2, MV_SLICE(x, 1, 1), MV_SLICE(x, 2, 3))
+| SORT k DESC, i
+| KEEP i, k
+;
+
+i:integer | k:integer
+2         | [null]
+0         | [5, null]
+1         | [null, 2, 3]
+3         | [2, 3]
 ;

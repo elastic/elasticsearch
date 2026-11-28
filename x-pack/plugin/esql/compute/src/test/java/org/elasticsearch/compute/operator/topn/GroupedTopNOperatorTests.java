@@ -54,6 +54,12 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class GroupedTopNOperatorTests extends TopNOperatorTests {
+    /** One encoder per input column, so a column beyond them has none. */
+    @Override
+    protected boolean acceptsExtraColumns() {
+        return false;
+    }
+
     private static final int TOP_COUNT = 4;
 
     @Override

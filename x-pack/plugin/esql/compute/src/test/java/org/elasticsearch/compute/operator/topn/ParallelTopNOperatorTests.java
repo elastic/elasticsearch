@@ -59,6 +59,11 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.sameInstance;
 
 public class ParallelTopNOperatorTests extends TopNOperatorTests {
+    /** One encoder per input column, so a column beyond them has none. */
+    @Override
+    protected boolean acceptsExtraColumns() {
+        return false;
+    }
 
     private static final String ESQL_WORKER = "esql_worker";
 

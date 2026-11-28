@@ -76,6 +76,9 @@ public abstract class OperatorTestCase extends AnyOperatorTestCase {
     public final void testSimpleWithNullElements() {
         assumeTrue("run with -Dtests.esql.null_elements=true", NullElementTestUtils.harnessEnabled());
         for (boolean inValues : new boolean[] { false, true }) {
+            if (inValues == false && acceptsExtraColumns() == false) {
+                continue;
+            }
             // A driver finishes its context, so each run takes a fresh one, as assertSimple does.
             DriverContext context = driverContext();
             List<Page> input = CannedSourceOperator.collectPages(simpleInput(context.blockFactory(), smallInputSize()));
@@ -98,6 +101,15 @@ public abstract class OperatorTestCase extends AnyOperatorTestCase {
             }
             assertThat(context.breaker().getUsed(), equalTo(0L));
         }
+    }
+
+    /**
+     * Whether {@link #simple} accepts a page with a column beyond those it was built for, which
+     * {@link #testSimpleWithNullElements} adds to check that null elements are carried. Operators configured per input
+     * column, such as TopN with one encoder per column, override this to skip that half of the test.
+     */
+    protected boolean acceptsExtraColumns() {
+        return true;
     }
 
     /** {@code page} plus a column whose every row holds a value and a {@code null} element. */

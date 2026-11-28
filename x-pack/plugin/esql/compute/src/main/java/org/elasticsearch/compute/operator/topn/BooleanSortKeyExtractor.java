@@ -28,6 +28,9 @@ abstract class BooleanSortKeyExtractor implements NumericSortKeyExtractor {
         if (v != null) {
             return new FromVector(v, ascending);
         }
+        if (block.mayHaveNullElements()) {
+            return new SkippingNullElements(block, ascending);
+        }
         if (ascending) {
             return block.mvSortedAscending() ? new MinFromAscendingBlock(block) : new MinFromUnorderedBlock(block);
         }
@@ -159,6 +162,45 @@ abstract class BooleanSortKeyExtractor implements NumericSortKeyExtractor {
             // encodedAt() skips the loop body (end == start) and falls through to encode(false,
             // false), silently treating [] as a single-element [false] -- wrong sort key, no crash.
             return block.isNull(position);
+        }
+    }
+
+    /**
+     * For a block holding {@code null} elements, which is always unordered: the minimum ascending and maximum
+     * descending of the position's values, skipping its {@code null} elements as {@code MV_MIN} and {@code MV_MAX} do,
+     * and {@code null} when it holds only {@code null} elements. A block without them never comes here.
+     */
+    private static final class SkippingNullElements extends BooleanSortKeyExtractor {
+        private final BooleanBlock block;
+        private final boolean ascending;
+
+        SkippingNullElements(BooleanBlock block, boolean ascending) {
+            this.block = block;
+            this.ascending = ascending;
+        }
+
+        @Override
+        public long encodedAt(int position) {
+            int start = block.getFirstValueIndex(position);
+            int end = start + block.getValueCount(position);
+            boolean seenTrue = false;
+            boolean seenFalse = false;
+            for (int i = start; i < end; i++) {
+                if (block.isNullElement(i) == false) {
+                    if (block.getBoolean(i)) {
+                        seenTrue = true;
+                    } else {
+                        seenFalse = true;
+                    }
+                }
+            }
+            boolean best = ascending ? seenFalse == false : seenTrue;
+            return encode(best, ascending);
+        }
+
+        @Override
+        public boolean isNullAt(int position) {
+            return block.getValueCount(position) == block.nullElementCount(position);
         }
     }
 }

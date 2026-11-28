@@ -64,6 +64,72 @@ $endif$
         key.append(nul);
     }
 
+    /**
+     * Writes the smallest, or with {@code max} the largest, of the values at {@code position}, skipping its {@code null}
+     * elements as {@code MV_MIN} and {@code MV_MAX} do, or {@code null} when it holds only {@code null} elements. Only
+     * a block holding {@code null} elements comes here, and such a block is always unordered.
+     */
+    protected final void writeKeySkippingNullElements(BreakingBytesRefBuilder key, $Type$Block block, int position, boolean max) {
+        int start = block.getFirstValueIndex(position);
+        int end = start + block.getValueCount(position);
+$if(BytesRef)$
+        BytesRef best = null;
+        BytesRef bestScratch = new BytesRef();
+        BytesRef valueScratch = new BytesRef();
+        for (int i = start; i < end; i++) {
+            if (block.isNullElement(i)) {
+                continue;
+            }
+            BytesRef v = block.getBytesRef(i, valueScratch);
+            if (best == null || (max ? v.compareTo(best) > 0 : v.compareTo(best) < 0)) {
+                best = bestScratch;
+                best.bytes = v.bytes;
+                best.offset = v.offset;
+                best.length = v.length;
+            }
+        }
+        if (best == null) {
+            nul(key);
+        } else {
+            nonNul(key, best);
+        }
+$elseif(boolean)$
+        boolean seenTrue = false;
+        boolean seenFalse = false;
+        for (int i = start; i < end; i++) {
+            if (block.isNullElement(i)) {
+                continue;
+            }
+            if (block.getBoolean(i)) {
+                seenTrue = true;
+            } else {
+                seenFalse = true;
+            }
+        }
+        if (seenTrue == false && seenFalse == false) {
+            nul(key);
+        } else {
+            nonNul(key, max ? seenTrue : seenFalse == false);
+        }
+$else$
+        boolean seen = false;
+        $type$ best = 0;
+        for (int i = start; i < end; i++) {
+            if (block.isNullElement(i)) {
+                continue;
+            }
+            $type$ v = block.get$Type$(i);
+            best = seen ? (max ? Math.max(best, v) : Math.min(best, v)) : v;
+            seen = true;
+        }
+        if (seen) {
+            nonNul(key, best);
+        } else {
+            nul(key);
+        }
+$endif$
+    }
+
     @Override
     public final String toString() {
 $if(BytesRef)$
@@ -137,6 +203,8 @@ $endif$
 
     static class MinFromUnorderedBlock extends KeyExtractorFor$Type$ {
         private final $Type$Block block;
+        /** Whether {@link #block} may hold {@code null} elements, asked once: a block without them runs unchanged. */
+        private final boolean nullElements;
 
 $if(BytesRef)$
         private final BytesRef minScratch = new BytesRef();
@@ -145,6 +213,7 @@ $endif$
         MinFromUnorderedBlock(TopNEncoder encoder, byte nul, byte nonNul, $Type$Block block) {
             super(encoder, nul, nonNul);
             this.block = block;
+            this.nullElements = block.mayHaveNullElements();
         }
 
         @Override
@@ -152,6 +221,10 @@ $endif$
             int size = block.getValueCount(position);
             if (size == 0) {
                 nul(key);
+                return;
+            }
+            if (nullElements) {
+                writeKeySkippingNullElements(key, block, position, false);
                 return;
             }
             int start = block.getFirstValueIndex(position);
@@ -187,6 +260,8 @@ $endif$
 
     static class MaxFromUnorderedBlock extends KeyExtractorFor$Type$ {
         private final $Type$Block block;
+        /** Whether {@link #block} may hold {@code null} elements, asked once: a block without them runs unchanged. */
+        private final boolean nullElements;
 
 $if(BytesRef)$
         private final BytesRef maxScratch = new BytesRef();
@@ -195,6 +270,7 @@ $endif$
         MaxFromUnorderedBlock(TopNEncoder encoder, byte nul, byte nonNul, $Type$Block block) {
             super(encoder, nul, nonNul);
             this.block = block;
+            this.nullElements = block.mayHaveNullElements();
         }
 
         @Override
@@ -202,6 +278,10 @@ $endif$
             int size = block.getValueCount(position);
             if (size == 0) {
                 nul(key);
+                return;
+            }
+            if (nullElements) {
+                writeKeySkippingNullElements(key, block, position, true);
                 return;
             }
             int start = block.getFirstValueIndex(position);

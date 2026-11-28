@@ -971,8 +971,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     }
 
     /**
-     * Drops the private nested schema from the relation once {@code NESTED_EXPAND} has bound its columns. The attributes
-     * are synthetic, so name resolution already ignores them; removing them keeps them from being extracted as parent columns.
+     * Drops the private nested schema from the relations, the projections and the merges once {@code NESTED_EXPAND} has bound its
+     * columns. The attributes are synthetic, so name resolution already ignores them; removing them keeps them from being extracted
+     * as parent columns and from being listed by a plan node whose input no longer has them.
      */
     private static class HideNestedScopeFields extends Rule<LogicalPlan, LogicalPlan> {
         @Override
@@ -996,10 +997,23 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     .toList();
                 return new Project(project.source(), project.child(), projections);
             });
-            return frozen.transformUp(EsRelation.class, relation -> {
+            return frozen.transformUp(p -> hide(p));
+        }
+
+        private static LogicalPlan hide(LogicalPlan plan) {
+            if (plan instanceof EsRelation relation) {
                 List<Attribute> visible = relation.output().stream().filter(a -> isNestedScope(a) == false).toList();
                 return visible.size() == relation.output().size() ? relation : relation.withAttributes(visible);
-            });
+            }
+            if (plan instanceof MergePlan merge) {
+                List<Attribute> visible = merge.output().stream().filter(a -> isNestedScope(a) == false).toList();
+                return visible.size() == merge.output().size() ? merge : merge.replaceSubPlansAndOutput(merge.children(), visible);
+            }
+            if (plan instanceof Project project && project instanceof ResolvingProject == false) {
+                List<? extends NamedExpression> visible = project.projections().stream().filter(p -> isNestedScope(p) == false).toList();
+                return visible.size() == project.projections().size() ? project : project.withProjections(visible);
+            }
+            return plan;
         }
 
         private static boolean isNestedScope(NamedExpression attribute) {

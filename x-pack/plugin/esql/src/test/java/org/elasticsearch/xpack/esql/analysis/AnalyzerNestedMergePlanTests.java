@@ -167,6 +167,25 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
         assertThat(predicates(plan), hasSize(2));
     }
 
+    public void testExpandReachesAMergeInsideASubqueryBehindAFilter() {
+        for (String source : List.of(
+            "(FROM (FROM ne), (FROM ne) | WHERE id != \"x\"), (FROM ne)",
+            "(FROM (FROM ne), (FROM ne) | EVAL z = 1), (FROM ne)",
+            "(FROM (FROM ne), (FROM ne) | WHERE id != \"x\" | EVAL z = 1), (FROM ne)"
+        )) {
+            LogicalPlan plan = nestedAnalyzer().query("FROM " + source + " | NESTED_EXPAND items | KEEP id, items.sku");
+            assertThat(source, expands(plan), hasSize(3));
+            assertThat(source, names(plan.output()), contains("id", "items.sku"));
+        }
+    }
+
+    public void testAnyReachesAMergeInsideASubqueryBehindAFilter() {
+        LogicalPlan plan = nestedAnalyzer().query(
+            "FROM (FROM (FROM ne), (FROM ne) | WHERE id != \"x\"), (FROM ne) | WHERE NESTED_ANY(items, items.qty > 1) | KEEP id"
+        );
+        assertThat(predicates(plan), hasSize(3));
+    }
+
     public void testFilterOnAChildColumnBeforeTheExpandIsRejectedAsWithoutAMerge() {
         nestedAnalyzer().error(
             "FROM (FROM ne), (FROM ne) | WHERE items.qty > 1 | NESTED_EXPAND items | KEEP id",

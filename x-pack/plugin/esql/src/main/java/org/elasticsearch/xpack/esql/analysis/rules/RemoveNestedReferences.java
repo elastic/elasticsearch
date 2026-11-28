@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
@@ -36,9 +37,16 @@ public final class RemoveNestedReferences extends Rule<LogicalPlan, LogicalPlan>
         if (aliases.isEmpty()) {
             return plan;
         }
-        Map<NameId, String> references = withMergeColumns(plan, aliases);
+        Map<NameId, DataType> ordinaryTypes = new HashMap<>();
+        Map<NameId, String> references = withMergeColumns(plan, aliases, ordinaryTypes);
         Predicate<Expression> reference = e -> e instanceof NamedExpression named && references.containsKey(named.id());
-        LogicalPlan cleaned = plan.transformUp(p -> remove(p, reference));
+        LogicalPlan removed = plan.transformUp(p -> remove(p, reference, ordinaryTypes));
+        LogicalPlan cleaned = ordinaryTypes.isEmpty()
+            ? removed
+            : removed.transformExpressionsUp(
+                Attribute.class,
+                a -> ordinaryTypes.containsKey(a.id()) ? a.withDataType(ordinaryTypes.get(a.id())) : a
+            );
         cleaned.forEachDown(p -> {
             p.forEachExpression(Attribute.class, a -> checkNotAReference(a, references));
             if (p.resolved()) {
@@ -50,32 +58,52 @@ public final class RemoveNestedReferences extends Rule<LogicalPlan, LogicalPlan>
 
     /**
      * A merge gives each column of its branches an attribute of its own, so a collection column that a branch made is a different
-     * attribute in the merge's output. This adds those attributes to {@code references}.
+     * attribute in the merge's output. This adds those attributes to {@code references}, unless a branch has an ordinary column of
+     * that name, which the merge's column then holds, with the data type of that branch's column put in {@code ordinaryTypes}.
      */
-    private static Map<NameId, String> withMergeColumns(LogicalPlan plan, Map<NameId, String> references) {
+    private static Map<NameId, String> withMergeColumns(
+        LogicalPlan plan,
+        Map<NameId, String> references,
+        Map<NameId, DataType> ordinaryTypes
+    ) {
         Map<NameId, String> all = new HashMap<>(references);
         plan.forEachUp(MergePlan.class, merge -> {
             if (merge.resolved() == false) {
                 return;
             }
             for (Attribute column : merge.output()) {
+                String path = null;
+                DataType ordinary = null;
                 for (LogicalPlan branch : merge.children()) {
                     for (Attribute branchColumn : branch.output()) {
-                        String path = all.get(branchColumn.id());
-                        if (path != null && branchColumn.name().equals(column.name())) {
-                            all.put(column.id(), path);
+                        if (branchColumn.name().equals(column.name())) {
+                            String branchPath = all.get(branchColumn.id());
+                            if (branchPath == null) {
+                                ordinary = ordinary == null ? branchColumn.dataType() : ordinary;
+                            } else {
+                                path = branchPath;
+                            }
                         }
                     }
+                }
+                if (path != null && ordinary == null) {
+                    all.put(column.id(), path);
+                } else if (path != null) {
+                    ordinaryTypes.put(column.id(), ordinary);
                 }
             }
         });
         return all;
     }
 
-    private static LogicalPlan remove(LogicalPlan plan, Predicate<Expression> reference) {
+    private static LogicalPlan remove(LogicalPlan plan, Predicate<Expression> reference, Map<NameId, DataType> ordinaryTypes) {
         if (plan instanceof MergePlan merge) {
-            List<Attribute> columns = merge.output().stream().filter(column -> reference.test(column) == false).toList();
-            return columns.size() == merge.output().size() ? merge : merge.replaceSubPlansAndOutput(merge.children(), columns);
+            List<Attribute> columns = merge.output()
+                .stream()
+                .filter(column -> reference.test(column) == false)
+                .map(column -> ordinaryTypes.containsKey(column.id()) ? column.withDataType(ordinaryTypes.get(column.id())) : column)
+                .toList();
+            return columns.equals(merge.output()) ? merge : merge.replaceSubPlansAndOutput(merge.children(), columns);
         }
         if (plan instanceof Project project) {
             List<? extends NamedExpression> projections = project.projections().stream().filter(p -> reference.test(p) == false).toList();

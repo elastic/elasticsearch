@@ -370,3 +370,130 @@ id:keyword | big:boolean
 1          | true
 3          | true
 ;
+
+expandThroughARenameWhenUnmappedFieldsAreNullified
+required_capability: nested_expand
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM nested_orders
+| RENAME items AS i
+| NESTED_EXPAND i
+| KEEP id, i.sku, i.qty
+| SORT id, i.sku
+;
+
+id:keyword | i.sku:keyword | i.qty:long
+1          | a             | 1
+1          | b             | 2
+2          | null          | null
+3          | c             | 5
+;
+
+expandAfterARenameBeforeAForkWhenUnmappedFieldsAreNullified
+required_capability: nested_expand
+required_capability: optional_fields_nullify_tech_preview
+required_capability: fork_v9
+
+SET unmapped_fields="nullify"\;
+FROM nested_orders
+| RENAME items AS i
+| FORK (WHERE id == "1") (WHERE id == "3")
+| NESTED_EXPAND i
+| KEEP id, _fork, i.sku
+| SORT id, i.sku
+;
+
+id:keyword | _fork:keyword | i.sku:keyword
+1          | fork1         | a
+1          | fork1         | b
+3          | fork2         | c
+;
+
+keptCollectionColumnInsideForkBranches
+required_capability: nested_expand
+required_capability: fn_nested_any
+required_capability: fork_v9
+
+FROM nested_orders
+| EVAL o = items
+| FORK (WHERE id == "1" | KEEP id, o) (WHERE id == "3" | KEEP id, o)
+| EVAL big = NESTED_ANY(o, o.qty > 1)
+| KEEP id, big, _fork
+| SORT id
+;
+
+id:keyword | big:boolean | _fork:keyword
+1          | true        | fork1
+3          | true        | fork2
+;
+
+keptCollectionColumnInsideForkBranchesWhenUnmappedFieldsAreNullified
+required_capability: nested_expand
+required_capability: fn_nested_any
+required_capability: fork_v9
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM nested_orders
+| EVAL o = items
+| FORK (WHERE id == "1" | KEEP id, o) (WHERE id == "3" | KEEP id, o)
+| EVAL big = NESTED_ANY(o, o.qty > 1)
+| KEEP id, big, _fork
+| SORT id
+;
+
+id:keyword | big:boolean | _fork:keyword
+1          | true        | fork1
+3          | true        | fork2
+;
+
+valueColumnOfAForkBranchKeepsTheNameOfACollectionColumnOfAnother
+required_capability: nested_expand
+required_capability: fn_nested_any
+required_capability: fork_v9
+
+FROM nested_orders
+| FORK (WHERE id == "1" | EVAL o = items) (WHERE id == "3" | EVAL o = 1)
+| EVAL big = NESTED_ANY(items.qty > 1)
+| KEEP id, o, big, _fork
+| SORT id
+;
+
+id:keyword | o:integer | big:boolean | _fork:keyword
+1          | null      | true        | fork1
+3          | 1         | true        | fork2
+;
+
+expandAfterSubqueriesNestedInASubqueryBehindAFilter
+required_capability: nested_expand
+required_capability: subquery_in_from_command
+
+FROM (FROM (FROM nested_orders | WHERE id == "1"), (FROM nested_orders | WHERE id == "3") | WHERE id != "x"), (FROM nested_orders | WHERE id == "2")
+| NESTED_EXPAND items
+| KEEP id, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+2          | null
+3          | c
+;
+
+anyAfterSubqueriesNestedInASubqueryBehindAFilter
+required_capability: nested_expand
+required_capability: fn_nested_any
+required_capability: subquery_in_from_command
+
+FROM (FROM (FROM nested_orders | WHERE id == "1"), (FROM nested_orders | WHERE id == "3") | WHERE id != "x"), (FROM nested_orders | WHERE id == "2")
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+3
+;

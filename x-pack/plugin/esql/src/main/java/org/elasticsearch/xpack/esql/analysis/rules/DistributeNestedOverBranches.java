@@ -33,27 +33,30 @@ import java.util.Set;
  * Both act on one row at a time, so applying them to each branch gives the rows they give the merged rows. This moves such a
  * command, when only {@code WHERE} and {@code EVAL} commands that do not read nested documents lie between it and the merge, into
  * every branch. Only the part that reads nested documents moves: the other conjuncts of a {@code WHERE} and the other fields of an
- * {@code EVAL} stay after the merge, where a column that some branches lack is still null for them.
+ * {@code EVAL} stay after the merge, where a column that some branches lack is still null for them. A branch that is itself a merge,
+ * behind such commands, gets the part that moves in turn.
  */
 public final class DistributeNestedOverBranches extends Rule<LogicalPlan, LogicalPlan> {
     @Override
     public LogicalPlan apply(LogicalPlan plan) {
-        return plan.transformUp(UnaryPlan.class, unary -> {
-            if (readsNested(unary) == false) {
+        return plan.transformUp(UnaryPlan.class, DistributeNestedOverBranches::distributeOverBranches);
+    }
+
+    private static LogicalPlan distributeOverBranches(UnaryPlan unary) {
+        if (readsNested(unary) == false) {
+            return unary;
+        }
+        List<UnaryPlan> between = new ArrayList<>();
+        LogicalPlan below = unary.child();
+        while (below instanceof Filter || below instanceof Eval) {
+            UnaryPlan command = (UnaryPlan) below;
+            if (command.expressions().stream().anyMatch(DistributeNestedOverBranches::callsNestedAny)) {
                 return unary;
             }
-            List<UnaryPlan> between = new ArrayList<>();
-            LogicalPlan below = unary.child();
-            while (below instanceof Filter || below instanceof Eval) {
-                UnaryPlan command = (UnaryPlan) below;
-                if (command.expressions().stream().anyMatch(DistributeNestedOverBranches::callsNestedAny)) {
-                    return unary;
-                }
-                between.add(command);
-                below = command.child();
-            }
-            return below instanceof MergePlan merge ? distribute(unary, between, merge) : unary;
-        });
+            between.add(command);
+            below = command.child();
+        }
+        return below instanceof MergePlan merge ? distribute(unary, between, merge) : unary;
     }
 
     /** The part of a command that reads nested documents, and what is left of it for after the merge. */
@@ -154,8 +157,8 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
 
     private static LogicalPlan into(UnaryPlan command, LogicalPlan branch) {
         if (branch instanceof Subquery subquery) {
-            return subquery.replaceChild(command.replaceChild(subquery.child()));
+            return subquery.replaceChild(distributeOverBranches(command.replaceChild(subquery.child())));
         }
-        return command.replaceChild(branch);
+        return distributeOverBranches(command.replaceChild(branch));
     }
 }

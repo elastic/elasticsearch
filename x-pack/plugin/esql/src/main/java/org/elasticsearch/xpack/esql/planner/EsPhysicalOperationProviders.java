@@ -88,11 +88,14 @@ import org.elasticsearch.xpack.esql.core.type.CompactMultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
+import org.elasticsearch.xpack.esql.core.type.NestedContainerField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.BlockLoaderWarnings;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildren;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedContainerPackOperator;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
@@ -114,6 +117,7 @@ import org.elasticsearch.xpack.esql.type.EsqlDataTypeRegistry;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
@@ -265,16 +269,55 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         PhysicalOperation source,
         LocalExecutionPlannerContext context
     ) {
-        Layout.Builder layout = source.layout.builder();
         var sourceAttr = fieldExtractExec.sourceAttribute();
         int docChannel = source.layout.get(sourceAttr.id()).channel();
-        for (Attribute attr : fieldExtractExec.attributesToExtract()) {
-            layout.append(attr);
+        List<Attribute> containers = fieldExtractExec.attributesToExtract()
+            .stream()
+            .filter(EsPhysicalOperationProviders::isContainer)
+            .toList();
+        List<Attribute> ordinary = containers.isEmpty()
+            ? fieldExtractExec.attributesToExtract()
+            : fieldExtractExec.attributesToExtract().stream().filter(attr -> isContainer(attr) == false).toList();
+        PhysicalOperation plan = source;
+        if (ordinary.isEmpty() == false) {
+            Layout.Builder layout = source.layout.builder();
+            for (Attribute attr : ordinary) {
+                layout.append(attr);
+            }
+            var fields = extractFields(fieldExtractExec, ordinary, fieldExtractExec::fieldExtractPreference);
+            int docSequenceThreshold = context.queryPragmas()
+                .docSequenceBytesRefFieldThreshold(plannerSettings.docSequenceBytesRefFieldThreshold());
+            plan = source.with(valuesSourceReader(fields, docChannel, docSequenceThreshold), layout.build());
         }
-        var fields = extractFields(fieldExtractExec);
-        int docSequenceThreshold = context.queryPragmas()
-            .docSequenceBytesRefFieldThreshold(plannerSettings.docSequenceBytesRefFieldThreshold());
-        return source.with(valuesSourceReader(fields, docChannel, docSequenceThreshold), layout.build());
+        for (Attribute container : containers) {
+            plan = packNestedContainer(plan, docChannel, container);
+        }
+        return plan;
+    }
+
+    private static boolean isContainer(Attribute attribute) {
+        return attribute instanceof FieldAttribute field && field.field() instanceof NestedContainerField;
+    }
+
+    /**
+     * Reads the child documents of each row's nested object into the container column, from the same {@code _doc} the row's other
+     * fields are read from.
+     */
+    private PhysicalOperation packNestedContainer(PhysicalOperation source, int docChannel, Attribute container) {
+        NestedContainerField field = (NestedContainerField) ((FieldAttribute) container).field();
+        NestedChildren.Factory children = NestedChildren.factory(
+            shardContexts,
+            field.path(),
+            field.paths(),
+            field.types(),
+            Collections.nCopies(field.paths().size(), (UnionTypeEsField) null),
+            plannerSettings,
+            configuration
+        );
+        return source.with(
+            new NestedContainerPackOperator.Factory(docChannel, children, field.types()),
+            source.layout.builder().append(container).build()
+        );
     }
 
     /**

@@ -239,16 +239,18 @@ public class Mapper {
             return new TsInfoExec(tsInfo.source(), mappedChild, tsInfo.output(), tsInfo.output(), TsInfoExec.Mode.FINAL, tsInfo.limit());
         }
 
-        // Child documents are read from the parent row, so the command has to stay inside the data-node fragment.
-        if (unary instanceof NestedExpand) {
+        // Child documents are read from the parent row unless a container column carries them, so a command that reads them from the
+        // row has to stay inside the data-node fragment.
+        if (unary instanceof NestedExpand expand && expand.container() == null) {
             throw new VerificationException(
                 "NESTED_EXPAND must run on the data nodes, so it cannot follow [{}]",
                 unary.child().sourceText()
             );
         }
 
-        // A nested predicate reads child documents from the parent row, so its WHERE or EVAL has to stay inside the data-node fragment.
-        if ((unary instanceof Filter || unary instanceof Eval) && NestedPredicate.usedBy(unary)) {
+        // A nested predicate reads child documents from the parent row unless a container column carries them, so its WHERE or EVAL has to
+        // stay inside the data-node fragment.
+        if ((unary instanceof Filter || unary instanceof Eval) && NestedPredicate.readsDocs(unary)) {
             throw new VerificationException("NESTED_ANY must run on the data nodes, so it cannot follow [{}]", unary.child().sourceText());
         }
 

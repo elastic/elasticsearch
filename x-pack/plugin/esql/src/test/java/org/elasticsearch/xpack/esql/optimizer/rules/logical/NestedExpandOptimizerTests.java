@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.type.NestedContainerField;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
@@ -174,6 +175,16 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         assertThat(expand.paths(), empty());
     }
 
+    /** A container carries every child the expansion declares, so pruning the columns nothing reads would misalign them. */
+    public void testKeepsEveryChildColumnOfAnExpansionThatReadsAContainer() {
+        LogicalPlan plan = nestedPlan("FROM ne | SORT id | LIMIT 5 | NESTED_EXPAND items | KEEP items.qty");
+        NestedExpand expand = onlyExpand(plan);
+        NestedContainerField container = (NestedContainerField) ((FieldAttribute) expand.container()).field();
+        assertThat(container.paths(), equalTo(expand.paths()));
+        assertThat(expand.expanded().size(), equalTo(container.types().size()));
+        assertThat(names(expand.expanded()), hasItem("items.sku"));
+    }
+
     public void testChildOfAnyTypeIsAColumn() {
         LogicalPlan plan = nestedPlan("FROM ne | NESTED_EXPAND items | KEEP items.qty, items.loc");
         var project = as(plan, Project.class);
@@ -222,6 +233,13 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         return names;
     }
 
+    private static NestedExpand onlyExpand(LogicalPlan plan) {
+        List<NestedExpand> found = new ArrayList<>();
+        plan.forEachDown(NestedExpand.class, found::add);
+        assertThat(found.size(), equalTo(1));
+        return found.getFirst();
+    }
+
     private LogicalPlan nestedPlan(String query) {
         return optimize(analyze(query));
     }
@@ -232,7 +250,9 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
     }
 
     private LogicalPlan analyze(String query) {
-        return nestedAnalyzer(minimumVersion.supports(NestedExpand.VERSION) ? minimumVersion : NestedExpand.VERSION).query(query);
+        return nestedAnalyzer(minimumVersion.supports(NestedContainerField.VERSION) ? minimumVersion : NestedContainerField.VERSION).query(
+            query
+        );
     }
 
     private static List<String> names(List<Attribute> attributes) {

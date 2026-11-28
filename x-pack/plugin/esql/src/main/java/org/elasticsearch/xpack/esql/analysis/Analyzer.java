@@ -35,6 +35,7 @@ import org.elasticsearch.xpack.esql.analysis.AnalyzerRules.ParameterizedAnalyzer
 import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
 import org.elasticsearch.xpack.esql.analysis.rules.DistributeNestedOverBranches;
+import org.elasticsearch.xpack.esql.analysis.rules.LowerNestedAcrossBoundary;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedReference;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
 import org.elasticsearch.xpack.esql.analysis.rules.RemoveNestedReferences;
@@ -380,6 +381,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 "Finish Analysis",
                 Limiter.ONCE,
                 new BindNestedAny(),
+                new LowerNestedAcrossBoundary(),
                 new HideNestedScopeFields(),
                 new RemoveNestedReferences(),
                 new ResolveDescribe(),
@@ -986,7 +988,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return plan.transformUp(EsRelation.class, relation -> {
                 List<Attribute> visible = relation.output().stream().filter(a -> isNestedScope(a) == false).toList();
                 return visible.size() == relation.output().size() ? relation : relation.withAttributes(visible);
-            });
+            })
+                .transformUp(
+                    MergePlan.class,
+                    merge -> merge.output().stream().anyMatch(HideNestedScopeFields::isNestedScope) ? merge.refreshOutput() : merge
+                );
         }
 
         private static boolean isNestedScope(Attribute attribute) {

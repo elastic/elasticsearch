@@ -20,8 +20,9 @@ import java.util.List;
 
 /**
  * An ordinary {@link ExpressionEvaluator} used as a node of the tree. It loads only the columns it reads, and only for
- * the docs still in play, evaluates them as one page, and keeps the docs whose result is true. A false or null result
- * rejects the doc. Closing the node closes the evaluator.
+ * the docs still in play, evaluates them as one page, and keeps the docs whose result is a single true value. A false,
+ * null or multivalued result rejects the doc, as in {@link org.elasticsearch.compute.operator.FilterOperator}. Closing
+ * the node closes the evaluator.
  */
 public final class ExpressionDocFilter implements DocFilter {
     private final ExpressionEvaluator evaluator;
@@ -61,7 +62,7 @@ public final class ExpressionDocFilter implements DocFilter {
         }
         try (Page page = new Page(count, blocks); BooleanBlock result = (BooleanBlock) evaluator.eval(page)) {
             for (int i = 0; i < count; i++) {
-                if (result.isNull(i) || result.getBoolean(result.getFirstValueIndex(i)) == false) {
+                if (result.isNull(i) || result.getValueCount(i) != 1 || result.getBoolean(result.getFirstValueIndex(i)) == false) {
                     inPlay.clear(docs[i] - window.from());
                 }
             }

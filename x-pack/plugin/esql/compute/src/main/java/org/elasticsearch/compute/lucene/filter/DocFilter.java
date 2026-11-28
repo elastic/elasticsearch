@@ -13,7 +13,7 @@ import org.elasticsearch.core.Releasable;
 import java.io.IOException;
 
 /**
- * A node of the one-pass filter on a shard. A node is given a window of doc ids and the docs still in play, and rejects
+ * A node of the filter tree a source runs on each window of a shard. A node is given a window of doc ids and the docs still in play, and rejects
  * some of them. It keeps only the docs for which its predicate is true: a doc whose predicate is false or null is
  * rejected, so a node cannot be negated.
  * <p>

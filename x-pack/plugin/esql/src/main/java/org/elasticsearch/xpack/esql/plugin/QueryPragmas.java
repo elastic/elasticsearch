@@ -268,8 +268,9 @@ public final class QueryPragmas implements Writeable {
     public static final Setting<Boolean> FETCH_PHASE = Setting.boolSetting("fetch_phase", false);
 
     /**
-     * Lets the source of a query run the part of a {@code WHERE} that Lucene cannot run, in the same pass over the shard as the
-     * Lucene query, instead of a separate filter after the source. Off unless the query turns it on.
+     * Lets the source of a query evaluate the part of a {@code WHERE} that Lucene cannot run on each batch of docs the Lucene
+     * query matches, instead of in a separate filter after the source. It does not change how Lucene scans the shard. Off unless
+     * the query turns it on.
      */
     public static final Setting<Boolean> DOC_FILTER_TREE = Setting.boolSetting("doc_filter_tree", false);
 

@@ -15,7 +15,7 @@ import org.apache.lucene.util.FixedBitSet;
 import java.io.IOException;
 
 /**
- * One pass over a shard. Each segment is cut into windows of doc ids. A window starts with every live doc in play, the
+ * Runs a filter tree over a shard in windows. Each segment is cut into windows of doc ids. A window starts with every live doc in play, the
  * root of the filter tree rejects some, and the consumer receives what is left. A segment with deleted docs pays one
  * liveness check per doc in the window, because {@code Bits} has no bulk form.
  */

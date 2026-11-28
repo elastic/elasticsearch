@@ -587,8 +587,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
     }
 
     /**
-     * The query of a source whose {@code WHERE} has a part Lucene cannot run: a {@link DocFilterQuery} that evaluates the part in the
-     * same pass over the shard as the query. Every driver builds its own tree, with its own evaluator and column readers.
+     * The query of a source whose {@code WHERE} has a part Lucene cannot run: a {@link DocFilterQuery} that evaluates the part on each
+     * batch of docs the query matches. Every driver builds its own tree, with its own evaluator and column readers.
      */
     private Function<org.elasticsearch.compute.lucene.ShardContext, List<LuceneSliceQueue.QueryAndTags>> docFilterQuerySupplier(
         EsQueryExec esQueryExec,

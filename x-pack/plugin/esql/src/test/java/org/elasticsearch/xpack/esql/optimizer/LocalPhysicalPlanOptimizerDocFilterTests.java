@@ -34,7 +34,7 @@ import static org.hamcrest.Matchers.nullValue;
 
 /**
  * With the {@code doc_filter_tree} pragma the part of a {@code WHERE} that Lucene cannot run moves out of the plan and
- * into the source, so the shard is read in one pass. Without it, and wherever the source cannot take the filter, the
+ * into the source, which evaluates it on each batch of docs. Without it, and wherever the source cannot take the filter, the
  * plan keeps its {@link FilterExec}.
  */
 public class LocalPhysicalPlanOptimizerDocFilterTests extends AbstractLocalPhysicalPlanOptimizerTests {

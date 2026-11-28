@@ -30,8 +30,8 @@ import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
- * Every {@code WHERE} must return the same rows whether Lucene and the filter run in two steps or, with the
- * {@code doc_filter_tree} pragma, in one pass over the shard. The index has several shards and segments, and fields that are
+ * Every {@code WHERE} must return the same rows whether the filter runs as a separate step after the source or, with the
+ * {@code doc_filter_tree} pragma, the source evaluates it on each batch of docs. The index has several shards and segments, and fields that are
  * missing, multivalued or zero in some docs, so null, multivalue and warning handling is compared too.
  */
 public class DocFilterTreeIT extends AbstractEsqlIntegTestCase {
@@ -134,7 +134,7 @@ public class DocFilterTreeIT extends AbstractEsqlIntegTestCase {
         sameRows("WHERE a >= 0 AND b >= 0 AND a + b >= 0");
     }
 
-    public void testTheSourceRunsTheFilterInOnePass() {
+    public void testTheSourceEvaluatesTheFilter() {
         EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest("FROM " + INDEX + " | WHERE a > b | KEEP id");
         request.profile(true);
         request.pragmas(pragmas(true));
@@ -152,7 +152,7 @@ public class DocFilterTreeIT extends AbstractEsqlIntegTestCase {
         assertThat(queries, hasItem(startsWith("DocFilterQuery[")));
     }
 
-    public void testOrdersFilteredByAKeywordAndAProductCountedInOnePass() {
+    public void testOrdersFilteredByAKeywordAndAProductAreCounted() {
         String orders = "orders";
         client().admin()
             .indices()

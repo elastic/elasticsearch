@@ -29,9 +29,10 @@ import java.util.Set;
 
 /**
  * Moves the filter that {@link PushFiltersToSource} could not hand to Lucene into the source, which then evaluates it on the
- * docs its query matches in the same pass over the shard. Only a filter directly above the source moves, and only where the
- * source could read its docs in one pass: no sort, limit, scores or tags, and a filter whose every field is a plain mapped
- * field the source can load.
+ * docs its query matches one batch at a time: it reads the columns the filter needs for the docs of the batch, evaluates the
+ * expression and passes on only the docs that pass. This says nothing about how Lucene scans the shard. Only a filter
+ * directly above the source moves, and only where the source can do that: no sort, limit, scores or tags, and a filter
+ * whose every field is a plain mapped field the source can load.
  */
 public final class PushResidualFilterToSource extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
     FilterExec,

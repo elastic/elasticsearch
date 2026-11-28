@@ -70,8 +70,8 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
     private final List<QueryBuilderAndTags> queryBuilderAndTags;
 
     /**
-     * The part of a {@code WHERE} that Lucene cannot run, evaluated by the source on the docs the query matches, in the same pass over
-     * the shard. {@code null} when the source runs only its query. Its fields are loaded by the source, not by a field extraction.
+     * The part of a {@code WHERE} that Lucene cannot run, evaluated by the source on the docs the query matches, one batch at a time,
+     * so only the docs that pass leave the source. {@code null} when the source runs only its query. Its fields are loaded by the source, not by a field extraction.
      */
     @Nullable
     private final Expression residualFilter;

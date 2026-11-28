@@ -38,7 +38,7 @@ import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
- * The one-pass filter tree on real Lucene segments. Each test compares the docs that pass with a brute-force answer
+ * The filter tree on real Lucene segments. Each test compares the docs that pass with a brute-force answer
  * computed from the arrays the index was built from, so a tree that reads the wrong window or keeps a deleted doc fails.
  */
 public class DocFilterTests extends ComputeTestCase {

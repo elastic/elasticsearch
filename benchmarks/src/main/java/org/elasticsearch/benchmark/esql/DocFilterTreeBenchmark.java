@@ -87,7 +87,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * One pass over a shard against the two steps a plan has today. Every variant reads the same four-segment index and emits
+ * A filter the source evaluates on each batch of docs, against the separate filter step a plan has today. Every variant reads the same four-segment index and emits
  * the docs that pass; each variant's count is checked against the others before JMH runs, so a faster variant that answers
  * differently fails in {@link #setup()}.
  * <p>
@@ -100,17 +100,17 @@ import java.util.concurrent.atomic.AtomicLong;
  *   <li>{@code treeNativeOnly}: the same query as the only leaf of a doc filter tree. Against {@code luceneOnly} it is the
  *       price of walking in windows instead of the term query's own bulk scorer, so it shows whether the windows lose
  *       skipping.</li>
- *   <li>{@code twoStep}: the term query, then the two columns loaded for every doc it matches, then the same evaluator a tree
+ *   <li>{@code afterSource}: the term query, then the two columns loaded for every doc it matches, then the same evaluator a tree
  *       node uses, as a field extraction followed by a filter does.</li>
- *   <li>{@code onePass}: the term query and the expression in one tree; the columns are loaded for the docs the term query
+ *   <li>{@code inSource}: the term query and the expression in one tree; the columns are loaded for the docs the term query
  *       matches, in windows.</li>
- *   <li>{@code twoStepWithOutput}, {@code onePassWithOutput} (nodes share loaded columns) and {@code onePassWithOutputUnshared}: the expression is {@code price > 10 AND price * qty > 400}
- *       and the query outputs both columns. The two-step plan loads each column once. The tree has a node for each
+ *   <li>{@code afterSourceWithOutput}, {@code inSourceWithOutput} (nodes share loaded columns) and {@code inSourceWithOutputUnshared}: the expression is {@code price > 10 AND price * qty > 400}
+ *       and the query outputs both columns. The separate filter step loads each column once. The tree has a node for each
  *       conjunct, each loading what it reads, and the output loads again for the docs that pass; see the {@code LOADS}
  *       lines printed by {@link #setup()} for how many values each variant loads.</li>
  * </ul>
  * The columns are read from doc values by one loader shared by every variant, so the numbers show the cost of the shape of
- * the plan, not of the block loaders. A result is one pass over the index.
+ * the plan, not of the block loaders. A result is the time to drain the operator over the whole index.
  */
 @Fork(1)
 @Warmup(iterations = 4, time = 2)
@@ -177,29 +177,29 @@ public class DocFilterTreeBenchmark {
 
         long native_ = luceneOnly();
         long nativeTree = treeNativeOnly();
-        long two = twoStep();
-        long one = onePass();
+        long two = afterSource();
+        long one = inSource();
         if (native_ != nativeTree) {
             throw new AssertionError("native only: operator emitted [" + native_ + "], tree emitted [" + nativeTree + "]");
         }
         if (two != one) {
-            throw new AssertionError("expression: two steps emitted [" + two + "], one pass emitted [" + one + "]");
+            throw new AssertionError("expression: separate filter emitted [" + two + "], in-source filter emitted [" + one + "]");
         }
         valuesLoaded.set(0);
-        long twoOut = twoStepWithOutput();
+        long twoOut = afterSourceWithOutput();
         long twoLoads = valuesLoaded.getAndSet(0);
-        long oneOut = onePassWithOutputUnshared();
+        long oneOut = inSourceWithOutputUnshared();
         long oneLoads = valuesLoaded.getAndSet(0);
-        long sharedOut = onePassWithOutput();
+        long sharedOut = inSourceWithOutput();
         long sharedLoads = valuesLoaded.getAndSet(0);
         if (sharedOut != oneOut) {
             throw new AssertionError("with output: shared columns emitted [" + sharedOut + "], unshared [" + oneOut + "]");
         }
         if (twoOut != oneOut) {
-            throw new AssertionError("with output: two steps emitted [" + twoOut + "], one pass emitted [" + oneOut + "]");
+            throw new AssertionError("with output: separate filter emitted [" + twoOut + "], in-source filter emitted [" + oneOut + "]");
         }
         System.out.printf(
-            "LOADS hits=%s matches=%d passing=%d withOutput=%d twoStepValuesLoaded=%d onePassUnsharedValuesLoaded=%d onePassSharedValuesLoaded=%d%n",
+            "LOADS hits=%s matches=%d passing=%d withOutput=%d afterSourceValuesLoaded=%d inSourceUnsharedValuesLoaded=%d inSourceSharedValuesLoaded=%d%n",
             hits,
             native_,
             two,
@@ -231,7 +231,7 @@ public class DocFilterTreeBenchmark {
     }
 
     @Benchmark
-    public long twoStep() throws IOException {
+    public long afterSource() throws IOException {
         DocColumns columns = columns();
         ExpressionEvaluator evaluator = new ProductAbove(PRODUCT_THRESHOLD);
         return drain(operator(term), page -> {
@@ -244,7 +244,7 @@ public class DocFilterTreeBenchmark {
     }
 
     @Benchmark
-    public long onePass() throws IOException {
+    public long inSource() throws IOException {
         DocColumns columns = columns();
         DocFilterQuery query = new DocFilterQuery(
             () -> new AndDocFilter(
@@ -252,13 +252,13 @@ public class DocFilterTreeBenchmark {
                 new ExpressionDocFilter(new ProductAbove(PRODUCT_THRESHOLD), List.of("price", "qty"), columns)
             ),
             windowSize,
-            "one pass"
+            "filter in source"
         );
         return drain(operator(query), null);
     }
 
     @Benchmark
-    public long twoStepWithOutput() throws IOException {
+    public long afterSourceWithOutput() throws IOException {
         DocColumns columns = columns();
         ExpressionEvaluator evaluator = new PriceAndProductAbove(PRICE_THRESHOLD, PRODUCT_THRESHOLD);
         return drain(operator(term), page -> {
@@ -272,16 +272,16 @@ public class DocFilterTreeBenchmark {
 
     /** The two nodes read their fields through {@link SharedDocColumns}, so a field a window already loaded is not loaded again. */
     @Benchmark
-    public long onePassWithOutput() throws IOException {
-        return onePassWithOutput(new SharedDocColumns(columns()));
+    public long inSourceWithOutput() throws IOException {
+        return inSourceWithOutput(new SharedDocColumns(columns()));
     }
 
     @Benchmark
-    public long onePassWithOutputUnshared() throws IOException {
-        return onePassWithOutput(columns());
+    public long inSourceWithOutputUnshared() throws IOException {
+        return inSourceWithOutput(columns());
     }
 
-    private long onePassWithOutput(DocColumns columns) throws IOException {
+    private long inSourceWithOutput(DocColumns columns) throws IOException {
         DocFilterQuery query = new DocFilterQuery(
             () -> new AndDocFilter(
                 NativeDocFilter.of(termWeight),
@@ -289,7 +289,7 @@ public class DocFilterTreeBenchmark {
                 new ExpressionDocFilter(new ProductAbove(PRODUCT_THRESHOLD), List.of("price", "qty"), columns)
             ),
             windowSize,
-            "one pass, two nodes"
+            "filter in source, two nodes"
         );
         return drain(operator(query), page -> {
             try {

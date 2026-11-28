@@ -233,12 +233,22 @@ setup:
           query: 'FROM nested_expand | NESTED_EXPAND id'
 
 ---
-"NESTED_EXPAND cannot follow a coordinator pipeline breaker":
+"NESTED_EXPAND reads the nested objects of the rows a LIMIT keeps":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_expand_across_merge]
+      reason: "NESTED_EXPAND after a coordinator command is snapshot-only"
   - do:
-      catch: /must run on the data nodes/
       esql.query:
         body:
-          query: 'FROM nested_expand | LIMIT 1 | NESTED_EXPAND items'
+          query: 'FROM nested_expand | SORT id | LIMIT 1 | NESTED_EXPAND items | KEEP id, items.sku | SORT items.sku | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: ["1", "a"] }
+  - match: { values.1: ["1", "b"] }
 
 ---
 "NESTED_EXPAND reads the nested objects of the lookup document":

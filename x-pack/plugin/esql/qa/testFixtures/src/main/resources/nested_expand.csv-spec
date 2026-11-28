@@ -253,3 +253,78 @@ id:keyword | i.sku:keyword
 2          | null
 3          | c
 ;
+
+expandAfterSortAndLimit
+required_capability: nested_expand
+required_capability: nested_expand_across_merge
+
+FROM nested_orders
+| SORT id
+| LIMIT 2
+| NESTED_EXPAND items
+| KEEP id, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+2          | null
+;
+
+expandAfterLimitReadsThroughAnAlias
+required_capability: nested_expand
+required_capability: nested_expand_across_merge
+
+FROM nested_orders
+| EVAL o = items
+| SORT id
+| LIMIT 1
+| NESTED_EXPAND o
+| KEEP id, o.sku, o.qty
+| SORT o.sku
+;
+
+id:keyword | o.sku:keyword | o.qty:long
+1          | a             | 1
+1          | b             | 2
+;
+
+expandAfterForkAndLimit
+required_capability: nested_expand
+required_capability: nested_expand_across_merge
+required_capability: fork_v9
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id != "1")
+| SORT id
+| LIMIT 2
+| NESTED_EXPAND items
+| KEEP id, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+2          | null
+;
+
+expandAfterSubqueriesAndLimit
+required_capability: nested_expand
+required_capability: nested_expand_across_merge
+required_capability: subquery_in_from_command
+
+FROM (FROM nested_orders | WHERE id == "1"), (FROM nested_orders | WHERE id == "3")
+| SORT id
+| LIMIT 2
+| NESTED_EXPAND items
+| KEEP id, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+3          | c
+;

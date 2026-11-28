@@ -89,6 +89,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
+import org.elasticsearch.xpack.esql.expression.MultivalueLiteralWithNulls;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCompare;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
@@ -1229,9 +1230,10 @@ public class FileSplitProviderTests extends ESTestCase {
         assertEquals(Boolean.FALSE, FileSplitProvider.evaluateFilter(filter, Map.of("year", 2022)));
     }
 
-    public void testMvIntersectsWithNoNonNullMemberIsUnknown() {
-        Literal allNull = new Literal(SRC, Arrays.asList(null, null), DataType.INTEGER);
-        assertNull(FileSplitProvider.evaluateFilter(new MvIntersects(SRC, fieldAttr("year"), allNull), Map.of("year", 2024)));
+    public void testMvIntersectsWithNullElementsIsUnknown() {
+        // A list holding a null is not a Literal but a MultivalueLiteralWithNulls, which is no constant to prune by.
+        MultivalueLiteralWithNulls withNull = new MultivalueLiteralWithNulls(SRC, Arrays.asList(null, 2024), DataType.INTEGER);
+        assertNull(FileSplitProvider.evaluateFilter(new MvIntersects(SRC, fieldAttr("year"), withNull), Map.of("year", 2024)));
     }
 
     public void testMvInRangePrunesPartitionOutsideTheRange() {

@@ -22,8 +22,13 @@ import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.FixedBitSet;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 
 import java.io.IOException;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
@@ -31,11 +36,16 @@ import java.util.function.Supplier;
  * {@link BulkScorer} path. The bulk scorer cuts the requested range into windows, lets the tree reject docs in each, and
  * hands the survivors to the collector as one {@code DocIdStream}.
  * <p>
- * A tree keeps per-segment state and is not thread safe, so every bulk scorer builds its own from {@code tree}. The
- * scorer does not close it: use trees whose {@link DocFilter#close()} releases nothing. A query never matches through
- * {@link ScorerSupplier#get}; only the bulk path is supported.
+ * A tree keeps per-segment state and is not thread safe, so every bulk scorer builds its own from {@code tree}.
+ * <p>
+ * Lucene gives a {@link BulkScorer} no release hook, and a source operator drops its scorers without telling them. A
+ * scorer therefore closes its tree once its segment is exhausted or a call fails. A scorer that stops earlier, because
+ * the operator reached its limit or was cancelled, leaves its tree open, and so does a scorer that was built and never
+ * used. The owner of this query closes it when it is done, which closes every tree still open. Closing is idempotent.
+ * <p>
+ * A query never matches through {@link ScorerSupplier#get}; only the bulk path is supported.
  */
-public final class DocFilterQuery extends Query {
+public final class DocFilterQuery extends Query implements Releasable {
     private static final Scorable CONSTANT_SCORE = new Scorable() {
         @Override
         public float score() {
@@ -46,6 +56,7 @@ public final class DocFilterQuery extends Query {
     private final Supplier<DocFilter> tree;
     private final int windowSize;
     private final String description;
+    private final Set<OwnedTree> open = ConcurrentHashMap.newKeySet();
 
     public DocFilterQuery(Supplier<DocFilter> tree, int windowSize, String description) {
         if (windowSize <= 0) {
@@ -70,7 +81,9 @@ public final class DocFilterQuery extends Query {
 
                     @Override
                     public BulkScorer bulkScorer() {
-                        return new TreeBulkScorer(tree.get(), context, windowSize);
+                        OwnedTree owned = new OwnedTree(tree.get());
+                        open.add(owned);
+                        return new TreeBulkScorer(owned, context, windowSize);
                     }
 
                     @Override
@@ -85,6 +98,11 @@ public final class DocFilterQuery extends Query {
                 return false;
             }
         };
+    }
+
+    @Override
+    public void close() {
+        Releasables.closeWhileHandlingException(open.toArray(OwnedTree[]::new));
     }
 
     @Override
@@ -107,14 +125,33 @@ public final class DocFilterQuery extends Query {
         return System.identityHashCode(this);
     }
 
-    private static final class TreeBulkScorer extends BulkScorer {
+    /** A tree that is closed once, whether by its scorer or by the query, and forgets itself in the query when it is. */
+    private final class OwnedTree implements Releasable {
         private final DocFilter root;
+        private final AtomicBoolean closed = new AtomicBoolean();
+
+        private OwnedTree(DocFilter root) {
+            this.root = root;
+        }
+
+        @Override
+        public void close() {
+            if (closed.compareAndSet(false, true)) {
+                open.remove(this);
+                root.close();
+            }
+        }
+    }
+
+    private static final class TreeBulkScorer extends BulkScorer {
+        private final OwnedTree owned;
         private final LeafReaderContext leaf;
         private final int windowSize;
         private final FixedBitSet inPlay;
+        private boolean exhausted;
 
-        private TreeBulkScorer(DocFilter root, LeafReaderContext leaf, int windowSize) {
-            this.root = root;
+        private TreeBulkScorer(OwnedTree owned, LeafReaderContext leaf, int windowSize) {
+            this.owned = owned;
             this.leaf = leaf;
             this.windowSize = windowSize;
             this.inPlay = new FixedBitSet(windowSize);
@@ -122,16 +159,36 @@ public final class DocFilterQuery extends Query {
 
         @Override
         public int score(LeafCollector collector, Bits acceptDocs, int min, int max) throws IOException {
-            collector.setScorer(CONSTANT_SCORE);
-            int maxDoc = leaf.reader().maxDoc();
-            int end = Math.min(max, maxDoc);
-            for (int from = min; from < end; from += windowSize) {
-                DocWindow window = new DocWindow(leaf, from, Math.min(end, from + windowSize));
-                DocFilterPass.putLiveDocsInPlay(window, acceptDocs, inPlay);
-                root.filter(window, inPlay);
-                collector.collect(new BitSetDocIdStream(inPlay, from));
+            if (exhausted) {
+                return DocIdSetIterator.NO_MORE_DOCS;
             }
-            return end >= maxDoc ? DocIdSetIterator.NO_MORE_DOCS : end;
+            if (owned.closed.get()) {
+                throw new IllegalStateException("the doc filter tree was released before this scorer finished");
+            }
+            boolean completed = false;
+            try {
+                collector.setScorer(CONSTANT_SCORE);
+                int maxDoc = leaf.reader().maxDoc();
+                int end = Math.min(max, maxDoc);
+                for (int from = min; from < end; from += windowSize) {
+                    DocWindow window = new DocWindow(leaf, from, Math.min(end, from + windowSize));
+                    DocFilterPass.putLiveDocsInPlay(window, acceptDocs, inPlay);
+                    owned.root.filter(window, inPlay);
+                    collector.collect(new BitSetDocIdStream(inPlay, from));
+                }
+                completed = true;
+                if (end >= maxDoc) {
+                    exhausted = true;
+                    return DocIdSetIterator.NO_MORE_DOCS;
+                }
+                return end;
+            } finally {
+                if (completed == false) {
+                    Releasables.closeWhileHandlingException(owned);
+                } else if (exhausted) {
+                    owned.close();
+                }
+            }
         }
 
         @Override

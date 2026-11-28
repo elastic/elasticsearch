@@ -31,15 +31,18 @@ import java.nio.ByteBuffer;
 public final class NestedContainerCodec {
     private NestedContainerCodec() {}
 
-    /** The most bytes a single parent's children may take, which bounds the value of one position of a container column. */
+    /**
+     * The most bytes a single parent's children may take, which bounds the value of one position of a container column. It is
+     * measured on the encoding, and while the children are copied on the memory of the blocks that hold them, which can be more.
+     */
     public static final int MAX_ENCODED_BYTES = 1 << 20;
 
     static final String BREAKER_LABEL = "nested_container";
 
     /**
      * Fails as soon as the blocks being built for one parent take more than {@code maxBytes}, before the parent's remaining
-     * children are copied. The blocks' size estimate never underestimates, so this is a guard in front of the exact check
-     * {@link #append} makes on the encoding.
+     * children are copied. The blocks' size estimate counts memory, which can be more than the encoding takes, so this is a
+     * guard in front of the exact check {@link #append} makes on the encoding.
      *
      * @throws IllegalArgumentException if the builders' estimated size is more than {@code maxBytes}
      */
@@ -49,14 +52,10 @@ public final class NestedContainerCodec {
             estimated += builder.estimatedBytes();
         }
         if (estimated > maxBytes) {
-            throw tooLarge(estimated, maxBytes);
+            throw new IllegalArgumentException(
+                "the child documents of a nested object use about [" + estimated + "] bytes of memory, more than [" + maxBytes + "] bytes"
+            );
         }
-    }
-
-    private static IllegalArgumentException tooLarge(long bytes, int maxBytes) {
-        return new IllegalArgumentException(
-            "the child documents of a nested object take [" + bytes + "] bytes, more than [" + maxBytes + "] bytes"
-        );
     }
 
     /**
@@ -71,7 +70,9 @@ public final class NestedContainerCodec {
             children.writeTo(out);
             int length = out.size();
             if (length > maxBytes) {
-                throw tooLarge(length, maxBytes);
+                throw new IllegalArgumentException(
+                    "the child documents of a nested object take [" + length + "] bytes, more than [" + maxBytes + "] bytes"
+                );
             }
             CircuitBreaker breaker = blockFactory.breaker();
             breaker.addEstimateBytesAndMaybeBreak(length, BREAKER_LABEL);

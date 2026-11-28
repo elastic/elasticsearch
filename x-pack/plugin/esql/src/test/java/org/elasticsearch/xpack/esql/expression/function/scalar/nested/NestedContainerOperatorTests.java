@@ -8,12 +8,14 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
@@ -21,6 +23,7 @@ import org.elasticsearch.compute.lucene.IndexedByShardIdFromSingleton;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.test.TestDriverRunner;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
@@ -139,6 +142,18 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
         assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 
+    public void testPackingStopsBeforeEncodingAParentOverTheLimit() {
+        var context = driverContext();
+        Page input = parents(context.blockFactory(), 3, 1);
+        try (Operator operator = new NestedContainerPackOperator.Factory(0, children(), TYPES, 1).get(context)) {
+            operator.addInput(input);
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, operator::getOutput);
+            assertThat(e.getMessage(), containsString("bytes of memory, more than [1] bytes"));
+            assertThat(ExceptionsHelper.status(e), equalTo(RestStatus.BAD_REQUEST));
+        }
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
     public void testPackingWithACrankyBreakerReleasesEverything() {
         testWithCrankyBlockFactory(factory -> {
             DriverContext context = new DriverContext(factory.bigArrays(), factory, null);
@@ -166,6 +181,30 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
             packed.get(i).releaseBlocks();
         }
         assertThat(small.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testExpandingWithACrankyBreakerReleasesEverything() {
+        var big = driverContext();
+        List<Page> packed = new TestDriverRunner().builder(big).input(List.of(parents(big.blockFactory(), 0, 50))).run(simple().get(big));
+        try {
+            testWithCrankyBlockFactory(factory -> {
+                DriverContext context = new DriverContext(factory.bigArrays(), factory, null);
+                Page page = packed.get(0);
+                for (int b = 0; b < page.getBlockCount(); b++) {
+                    page.getBlock(b).incRef();
+                }
+                try (Operator operator = new NestedExpandFromContainerOperator.Factory(1, TYPES).get(context)) {
+                    operator.addInput(page);
+                    Page output = operator.getOutput();
+                    if (output != null) {
+                        output.releaseBlocks();
+                    }
+                }
+            });
+        } finally {
+            packed.forEach(Page::releaseBlocks);
+        }
+        assertThat(big.breaker().getUsed(), equalTo(0L));
     }
 
     public void testExpandingAConstantNullContainerKeepsEveryParentWithNullChildren() {
@@ -217,7 +256,12 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
         };
         Page input = new Page(context.blockFactory().newConstantNullBlock(3));
         try (
-            NestedContainerPredicateEvaluator evaluator = new NestedContainerPredicateEvaluator(context, container, predicate, 1);
+            ExpressionEvaluator evaluator = new NestedPredicateEvaluator(
+                context,
+                new ContainerChildPages(context, container, List.of(ElementType.LONG), ContainerChildPages.DEFAULT_PAGE_SIZE),
+                predicate,
+                new int[] { 1 }
+            );
             Block matches = evaluator.eval(input)
         ) {
             assertThat(matches.getPositionCount(), equalTo(3));

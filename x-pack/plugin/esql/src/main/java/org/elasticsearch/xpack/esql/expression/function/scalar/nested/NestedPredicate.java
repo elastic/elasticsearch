@@ -35,6 +35,7 @@ import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.Layout;
+import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
@@ -278,11 +279,19 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
         if (container != null) {
             Layout inputLayout = new Layout.Builder().append(inputs).build();
             ExpressionEvaluator.Factory predicate = EvalMapper.toEvaluatorContext(inputLayout, toEvaluator).apply(body);
-            ExpressionEvaluator.Factory carried = toEvaluator.apply(container);
+            ChildPages.Factory carried = ContainerChildPages.ofEvaluator(
+                toEvaluator.apply(container),
+                inputs.stream().map(input -> PlannerUtils.toElementType(input.dataType())).toList()
+            );
             return new ExpressionEvaluator.Factory() {
                 @Override
                 public ExpressionEvaluator get(DriverContext context) {
-                    return new NestedContainerPredicateEvaluator(context, carried.get(context), predicate.get(context), inputs.size());
+                    return new NestedPredicateEvaluator(
+                        context,
+                        carried.get(context),
+                        predicate.get(context),
+                        fieldChannels(inputs.size())
+                    );
                 }
             };
         }
@@ -303,17 +312,22 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
             toEvaluator.plannerSettings(),
             configuration()
         );
-        int[] fieldChannels = new int[inputs.size()];
-        for (int i = 0; i < fieldChannels.length; i++) {
-            fieldChannels[i] = i + 1;
-        }
+        ChildPages.Factory source = new SourceChildPages.Factory(children);
         return new ExpressionEvaluator.Factory() {
             @Override
             public ExpressionEvaluator get(DriverContext context) {
-                NestedChildren read = children.get(context);
+                ChildPages read = source.get(context);
                 ExpressionEvaluator eval = predicate.get(context);
-                return new NestedPredicateEvaluator(context, read, eval, fieldChannels);
+                return new NestedPredicateEvaluator(context, read, eval, fieldChannels(inputs.size()));
             }
         };
+    }
+
+    private static int[] fieldChannels(int count) {
+        int[] channels = new int[count];
+        for (int i = 0; i < count; i++) {
+            channels[i] = i + 1;
+        }
+        return channels;
     }
 }

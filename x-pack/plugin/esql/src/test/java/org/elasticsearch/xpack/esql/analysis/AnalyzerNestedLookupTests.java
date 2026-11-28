@@ -22,8 +22,10 @@ import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.is;
 
 /**
  * A nested collection of the lookup index of a {@code LOOKUP JOIN} is a column of the joined rows, so {@code NESTED_EXPAND} and
@@ -72,6 +74,53 @@ public class AnalyzerNestedLookupTests extends AnalyzerTestCase {
             "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | RENAME items AS i | NESTED_EXPAND i | KEEP id, i.qty"
         );
         assertThat(names(plan.output()), contains("id", "i.qty"));
+    }
+
+    public void testContainerIsNotAnOutputColumnWithoutKeep() {
+        assertNoContainer("FROM ne_orders | LOOKUP JOIN ne_lookup ON id | NESTED_EXPAND items");
+    }
+
+    public void testContainerIsNotAnOutputColumnOfKeepAll() {
+        assertNoContainer("FROM ne_orders | LOOKUP JOIN ne_lookup ON id | NESTED_EXPAND items | KEEP *");
+    }
+
+    public void testContainerIsNotAnOutputColumnAfterDrop() {
+        assertNoContainer("FROM ne_orders | LOOKUP JOIN ne_lookup ON id | NESTED_EXPAND items | DROP items.qty");
+    }
+
+    public void testContainerIsNotAnOutputColumnOfTheFilterOfAnyWithoutKeep() {
+        assertNoContainer("FROM ne_orders | LOOKUP JOIN ne_lookup ON id | WHERE NESTED_ANY(items.qty > 1)");
+    }
+
+    public void testContainerIsNotAnOutputColumnOfTheFilterOfAnyAfterKeepAll() {
+        assertNoContainer("FROM ne_orders | LOOKUP JOIN ne_lookup ON id | WHERE NESTED_ANY(items.qty > 1) | KEEP *");
+    }
+
+    public void testStatsAfterExpandingALookupCollection() {
+        LogicalPlan plan = nestedAnalyzer().query(
+            "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | NESTED_EXPAND items | STATS total = SUM(items.qty) BY id"
+        );
+        assertThat(names(plan.output()), contains("total", "id"));
+    }
+
+    public void testFilteringThenExpandingTheSameLookupCollectionReadEachThroughItsOwnContainer() {
+        LogicalPlan plan = nestedAnalyzer().query(
+            "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | WHERE NESTED_ANY(items.qty > 1) | NESTED_EXPAND items | KEEP id, items.qty"
+        );
+        assertThat(names(plan.output()), contains("id", "items.qty"));
+    }
+
+    public void testAnyReadsTheLookupCollectionWhenTheDrivingIndexHasOneOfTheSameName() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne | LOOKUP JOIN ne_lookup ON id | WHERE NESTED_ANY(items.qty > 1) | KEEP id");
+        List<NestedPredicate> predicates = new ArrayList<>();
+        plan.forEachExpressionDown(NestedPredicate.class, predicates::add);
+        assertThat(predicates, hasSize(1));
+        assertThat(predicates.getFirst().container() != null, is(true));
+    }
+
+    private void assertNoContainer(String query) {
+        LogicalPlan plan = nestedAnalyzer().query(query);
+        assertThat(names(plan.output()).stream().filter(name -> name.startsWith(NestedContainerField.NAME_PREFIX)).toList(), is(empty()));
     }
 
     private TestAnalyzer nestedAnalyzer() {

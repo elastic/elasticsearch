@@ -253,3 +253,56 @@ id:keyword | i.sku:keyword
 2          | null
 3          | c
 ;
+
+statsOverTheExpandedChildrenOfALookupDocument
+required_capability: nested_expand
+required_capability: nested_expand_lookup_join
+
+FROM nested_orders
+| KEEP id
+| LOOKUP JOIN nested_orders_lookup ON id
+| NESTED_EXPAND items
+| STATS total = SUM(items.qty), children = COUNT(items.sku) BY id
+| SORT id
+;
+
+total:long | children:long | id:keyword
+3          | 2             | 1
+null       | 0             | 2
+5          | 1             | 3
+;
+
+expandOneCollectionOfALookupDocumentAndFilterOnTheOther
+required_capability: nested_expand
+required_capability: fn_nested_any
+required_capability: nested_expand_lookup_join
+
+FROM nested_orders
+| KEEP id
+| LOOKUP JOIN nested_orders_lookup ON id
+| WHERE NESTED_ANY(events.start > 20)
+| NESTED_EXPAND items
+| KEEP id, items.sku
+;
+
+id:keyword | items.sku:keyword
+3          | c
+;
+
+expandALookupDocumentWithoutKeepHidesTheContainer
+required_capability: nested_expand
+required_capability: nested_expand_lookup_join
+
+FROM nested_orders
+| KEEP id
+| LOOKUP JOIN nested_orders_lookup ON id
+| NESTED_EXPAND items
+| SORT id, items.sku
+;
+
+id:keyword | items.qty:long | items.sku:keyword
+1          | 1                 | a
+1          | 2                 | b
+2          | null              | null
+3          | 5                 | c
+;

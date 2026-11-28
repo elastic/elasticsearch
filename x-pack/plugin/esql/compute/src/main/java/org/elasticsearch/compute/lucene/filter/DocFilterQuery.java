@@ -73,7 +73,9 @@ public final class DocFilterQuery extends Query implements Releasable {
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) {
         if (scoreMode.needsScores()) {
-            throw new IllegalArgumentException("a doc filter query cannot produce scores, but was asked for score mode [" + scoreMode + "]");
+            throw new IllegalArgumentException(
+                "a doc filter query cannot produce scores, but was asked for score mode [" + scoreMode + "]"
+            );
         }
         return new ConstantScoreWeight(this, boost) {
             @Override

@@ -122,7 +122,10 @@ public class DocFilterQueryTests extends ComputeTestCase {
     }
 
     public void testASourceOperatorThatNeedsScoresCannotRunATree() {
-        Exception failure = expectThrows(Exception.class, () -> run(DataPartitioning.SEGMENT, LuceneOperator.NO_LIMIT, 128, expensiveInCategoryA(), true));
+        Exception failure = expectThrows(
+            Exception.class,
+            () -> run(DataPartitioning.SEGMENT, LuceneOperator.NO_LIMIT, 128, expensiveInCategoryA(), true)
+        );
         assertThat(ExceptionsHelper.unwrap(failure, IllegalArgumentException.class), notNullValue());
     }
 

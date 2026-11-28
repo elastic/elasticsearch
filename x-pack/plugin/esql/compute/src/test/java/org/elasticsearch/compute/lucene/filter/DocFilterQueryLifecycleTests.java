@@ -91,7 +91,10 @@ public class DocFilterQueryLifecycleTests extends ESTestCase {
         }, 64, "broken");
         BulkScorer scorer = bulkScorer(broken, 0);
 
-        expectThrows(IllegalStateException.class, () -> scorer.score(new Collecting(new ArrayList<>(), -1), null, 0, DocIdSetIterator.NO_MORE_DOCS));
+        expectThrows(
+            IllegalStateException.class,
+            () -> scorer.score(new Collecting(new ArrayList<>(), -1), null, 0, DocIdSetIterator.NO_MORE_DOCS)
+        );
 
         assertThat(failing.get(0).closes, equalTo(1));
     }
@@ -151,7 +154,10 @@ public class DocFilterQueryLifecycleTests extends ESTestCase {
         List<Integer> docs = new ArrayList<>();
 
         assertThat(scorer.score(new Collecting(docs, -1), null, 0, DocIdSetIterator.NO_MORE_DOCS), equalTo(DocIdSetIterator.NO_MORE_DOCS));
-        assertThat(scorer.score(new Collecting(docs, -1), null, maxDoc, DocIdSetIterator.NO_MORE_DOCS), equalTo(DocIdSetIterator.NO_MORE_DOCS));
+        assertThat(
+            scorer.score(new Collecting(docs, -1), null, maxDoc, DocIdSetIterator.NO_MORE_DOCS),
+            equalTo(DocIdSetIterator.NO_MORE_DOCS)
+        );
         assertThat(closes(), equalTo(List.of(1)));
     }
 

@@ -83,9 +83,7 @@ public class ExpressionDocFilterTests extends ComputeTestCase {
     }
 
     private static DocColumns noColumns() {
-        return (field, leaf, docs) -> {
-            throw new AssertionError("no column is read for [" + field + "]");
-        };
+        return (field, leaf, docs) -> { throw new AssertionError("no column is read for [" + field + "]"); };
     }
 
     /** Answers one prepared Boolean result per position, a null array being a null position. */

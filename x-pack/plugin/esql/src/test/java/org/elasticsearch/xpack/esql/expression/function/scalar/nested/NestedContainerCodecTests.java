@@ -11,6 +11,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.io.stream.ByteBufferStreamInput;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -95,6 +96,20 @@ public class NestedContainerCodecTests extends ComputeTestCase {
                 () -> NestedContainerCodec.append(target, children, factory, 1)
             );
             assertThat(e.getMessage(), containsString("more than [1] bytes"));
+        }
+        assertThat(factory.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testBuiltBlocksOverTheLimitAreRejectedBeforeEncoding() {
+        BlockFactory factory = blockFactory();
+        try (LongBlock.Builder builder = factory.newLongBlockBuilder(100)) {
+            for (int i = 0; i < 100; i++) {
+                builder.appendLong(i);
+            }
+            Block.Builder[] builders = new Block.Builder[] { builder };
+            NestedContainerCodec.checkBuilt(builders, 1 << 20);
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> NestedContainerCodec.checkBuilt(builders, 100));
+            assertThat(e.getMessage(), containsString("more than [100] bytes"));
         }
         assertThat(factory.breaker().getUsed(), equalTo(0L));
     }

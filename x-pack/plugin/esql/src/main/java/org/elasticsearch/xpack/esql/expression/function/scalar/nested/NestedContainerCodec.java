@@ -12,6 +12,7 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.ByteBufferStreamInput;
 import org.elasticsearch.common.io.stream.ReleasableBytesStreamOutput;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -36,6 +37,29 @@ public final class NestedContainerCodec {
     static final String BREAKER_LABEL = "nested_container";
 
     /**
+     * Fails as soon as the blocks being built for one parent take more than {@code maxBytes}, before the parent's remaining
+     * children are copied. The blocks' size estimate never underestimates, so this is a guard in front of the exact check
+     * {@link #append} makes on the encoding.
+     *
+     * @throws IllegalArgumentException if the builders' estimated size is more than {@code maxBytes}
+     */
+    static void checkBuilt(Block.Builder[] builders, int maxBytes) {
+        long estimated = 0;
+        for (Block.Builder builder : builders) {
+            estimated += builder.estimatedBytes();
+        }
+        if (estimated > maxBytes) {
+            throw tooLarge(estimated, maxBytes);
+        }
+    }
+
+    private static IllegalArgumentException tooLarge(long bytes, int maxBytes) {
+        return new IllegalArgumentException(
+            "the child documents of a nested object take [" + bytes + "] bytes, more than [" + maxBytes + "] bytes"
+        );
+    }
+
+    /**
      * Appends the encoded {@code children} as one value of {@code target}. The encoding is charged to the circuit breaker while it
      * is built, and the copy handed to {@code target} is charged until {@code target} has taken it.
      *
@@ -47,9 +71,7 @@ public final class NestedContainerCodec {
             children.writeTo(out);
             int length = out.size();
             if (length > maxBytes) {
-                throw new IllegalArgumentException(
-                    "the child documents of a nested object take [" + length + "] bytes, more than [" + maxBytes + "] bytes"
-                );
+                throw tooLarge(length, maxBytes);
             }
             CircuitBreaker breaker = blockFactory.breaker();
             breaker.addEstimateBytesAndMaybeBreak(length, BREAKER_LABEL);

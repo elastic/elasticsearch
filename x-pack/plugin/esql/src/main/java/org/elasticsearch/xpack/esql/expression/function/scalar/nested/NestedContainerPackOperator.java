@@ -140,6 +140,7 @@ public final class NestedContainerPackOperator extends AbstractPageMappingOperat
                             current[column].copyFrom(loaded.getBlock(column + 1), c, c + 1);
                         }
                         state.rows++;
+                        NestedContainerCodec.checkBuilt(current, factory.maxBytes());
                     }
                 });
                 state.flush();

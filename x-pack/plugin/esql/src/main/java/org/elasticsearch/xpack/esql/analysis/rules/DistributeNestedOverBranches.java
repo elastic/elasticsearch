@@ -72,11 +72,29 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
         if (reads.stream().anyMatch(defined::contains)) {
             return unary;
         }
+        if (unary instanceof NestedExpand expand
+            && expand.target() != null
+            && between.stream().anyMatch(command -> touches(command, expand.target().name()))) {
+            return unary;
+        }
         LogicalPlan result = intoBranches(split.moved(), merge);
         for (int i = between.size() - 1; i >= 0; i--) {
             result = between.get(i).replaceChild(result);
         }
         return split.rest() == null ? result : split.rest().replaceChild(result);
+    }
+
+    /**
+     * Whether a command reads or defines the collection or a name below it. Such a name is a column of the expansion, which is moved
+     * under the command, so the command would read columns that, as written, it cannot see.
+     */
+    private static boolean touches(UnaryPlan command, String collection) {
+        Set<String> names = new HashSet<>();
+        command.expressions().forEach(e -> e.forEachDown(UnresolvedAttribute.class, a -> names.add(a.name())));
+        if (command instanceof Eval eval) {
+            eval.fields().forEach(f -> names.add(f.name()));
+        }
+        return names.stream().anyMatch(name -> name.equals(collection) || name.startsWith(collection + "."));
     }
 
     private static Split split(UnaryPlan unary) {

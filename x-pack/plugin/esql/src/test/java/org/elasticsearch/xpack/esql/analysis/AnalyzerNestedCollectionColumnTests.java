@@ -294,6 +294,30 @@ public class AnalyzerNestedCollectionColumnTests extends AnalyzerTestCase {
         assertThat(names(plan.output()), everyItem(not(equalTo("o"))));
     }
 
+    public void testAliasIsNotAColumnOfAMergeWithoutAKeep() {
+        for (String query : List.of(
+            "FROM ne | EVAL o = items | FORK (WHERE id == \"a\") (WHERE id == \"b\")",
+            "FROM ne | RENAME items AS o | FORK (WHERE id == \"a\") (WHERE id == \"b\")",
+            "FROM (FROM ne | EVAL o = items), (FROM ne)"
+        )) {
+            LogicalPlan plan = nestedAnalyzer().query(query);
+            assertNoCollectionColumnLeft(query, plan);
+            assertThat(query, names(plan.output()), everyItem(not(equalTo("o"))));
+        }
+    }
+
+    public void testReadingAnAliasAfterAForkIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne | EVAL o = items | FORK (WHERE id == \"a\") (WHERE id == \"b\") | WHERE o IS NOT NULL | KEEP id",
+            containsString(COLUMN_ERROR)
+        );
+    }
+
+    public void testAColumnOfAnotherBranchWithTheNameOfAnAliasStaysAColumn() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM (FROM ne | EVAL o = items), (FROM ne | EVAL o = 1)");
+        assertThat(names(plan.output()), hasItem("o"));
+    }
+
     public void testUndeclaredNameStaysAParentFieldBesideAnAlias() {
         for (String query : List.of(
             "SET unmapped_fields=\"load\"; FROM ne | EVAL u = items.undeclared | EVAL o = items | NESTED_EXPAND o | KEEP id, u",

@@ -338,3 +338,35 @@ id:keyword | z:integer | items.sku:keyword
 1          | 1         | b
 3          | 1         | c
 ;
+
+aliasOfACollectionIsNotAColumnOfAFork
+required_capability: nested_expand
+required_capability: fn_nested_any
+required_capability: fork_v9
+
+FROM nested_orders
+| EVAL o = items
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL big = NESTED_ANY(items.qty > 1)
+| SORT id
+;
+
+id:keyword | _fork:keyword | big:boolean
+1          | fork1         | true
+3          | fork2         | true
+;
+
+aliasOfACollectionIsNotAColumnOfSubqueries
+required_capability: nested_expand
+required_capability: fn_nested_any
+required_capability: subquery_in_from_command
+
+FROM (FROM nested_orders | EVAL o = items | WHERE id == "1"), (FROM nested_orders | WHERE id == "3")
+| EVAL big = NESTED_ANY(items.qty > 1)
+| SORT id
+;
+
+id:keyword | big:boolean
+1          | true
+3          | true
+;

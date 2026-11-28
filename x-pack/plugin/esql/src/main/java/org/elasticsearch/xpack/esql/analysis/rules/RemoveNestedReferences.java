@@ -15,9 +15,11 @@ import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.rule.Rule;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Predicate;
@@ -30,10 +32,11 @@ import java.util.function.Predicate;
 public final class RemoveNestedReferences extends Rule<LogicalPlan, LogicalPlan> {
     @Override
     public LogicalPlan apply(LogicalPlan plan) {
-        Map<NameId, String> references = NestedReference.references(plan);
-        if (references.isEmpty()) {
+        Map<NameId, String> aliases = NestedReference.references(plan);
+        if (aliases.isEmpty()) {
             return plan;
         }
+        Map<NameId, String> references = withMergeColumns(plan, aliases);
         Predicate<Expression> reference = e -> e instanceof NamedExpression named && references.containsKey(named.id());
         LogicalPlan cleaned = plan.transformUp(p -> remove(p, reference));
         cleaned.forEachDown(p -> {
@@ -45,7 +48,35 @@ public final class RemoveNestedReferences extends Rule<LogicalPlan, LogicalPlan>
         return cleaned;
     }
 
+    /**
+     * A merge gives each column of its branches an attribute of its own, so a collection column that a branch made is a different
+     * attribute in the merge's output. This adds those attributes to {@code references}.
+     */
+    private static Map<NameId, String> withMergeColumns(LogicalPlan plan, Map<NameId, String> references) {
+        Map<NameId, String> all = new HashMap<>(references);
+        plan.forEachUp(MergePlan.class, merge -> {
+            if (merge.resolved() == false) {
+                return;
+            }
+            for (Attribute column : merge.output()) {
+                for (LogicalPlan branch : merge.children()) {
+                    for (Attribute branchColumn : branch.output()) {
+                        String path = all.get(branchColumn.id());
+                        if (path != null && branchColumn.name().equals(column.name())) {
+                            all.put(column.id(), path);
+                        }
+                    }
+                }
+            }
+        });
+        return all;
+    }
+
     private static LogicalPlan remove(LogicalPlan plan, Predicate<Expression> reference) {
+        if (plan instanceof MergePlan merge) {
+            List<Attribute> columns = merge.output().stream().filter(column -> reference.test(column) == false).toList();
+            return columns.size() == merge.output().size() ? merge : merge.replaceSubPlansAndOutput(merge.children(), columns);
+        }
         if (plan instanceof Project project) {
             List<? extends NamedExpression> projections = project.projections().stream().filter(p -> reference.test(p) == false).toList();
             return projections.size() == project.projections().size() ? project : project.withProjections(projections);

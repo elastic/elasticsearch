@@ -167,6 +167,20 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
         assertThat(predicates(plan), hasSize(2));
     }
 
+    public void testFilterOnAChildColumnBeforeTheExpandIsRejectedAsWithoutAMerge() {
+        nestedAnalyzer().error(
+            "FROM (FROM ne), (FROM ne) | WHERE items.qty > 1 | NESTED_EXPAND items | KEEP id",
+            containsString("Unknown column [items.qty]")
+        );
+    }
+
+    public void testEvalOfAChildColumnBeforeTheExpandIsRejectedAsWithoutAMerge() {
+        nestedAnalyzer().error(
+            "FROM (FROM ne), (FROM ne) | EVAL z = items.qty | NESTED_EXPAND items | KEEP id",
+            containsString("Unknown column [items.qty]")
+        );
+    }
+
     public void testExpandAfterACommandThatDoesNotMoveIsRejectedWithAHint() {
         for (String command : List.of("SORT id", "LIMIT 5")) {
             nestedAnalyzer().error(

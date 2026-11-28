@@ -340,6 +340,47 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
+     * A row limit asks for that many rows <em>after</em> the filter. The residual runs on the pages the reader emits, so the
+     * limit must not be spent on rows the residual then drops.
+     */
+    public void testARowLimitCountsTheRowsThePushedResidualKept() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("qty")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("price")
+            .named("products");
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> rows = new ArrayList<>();
+            for (long id = 1; id <= 6; id++) {
+                Group row = factory.newGroup();
+                row.add("id", id);
+                row.add("qty", 10L);
+                row.add("price", id <= 4 ? 1L : 20L);
+                rows.add(row);
+            }
+            return rows;
+        });
+        Attribute qty = new ReferenceAttribute(Source.EMPTY, "qty", DataType.LONG);
+        Attribute price = new ReferenceAttribute(Source.EMPTY, "price", DataType.LONG);
+        Expression product = new GreaterThan(
+            Source.EMPTY,
+            new Mul(Source.EMPTY, qty, price),
+            new Literal(Source.EMPTY, 100L, DataType.LONG),
+            null
+        );
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory).withPushedFilter(
+            new ParquetPushedExpressions(List.of(), List.of(product))
+        );
+
+        assertEquals(List.of(5L, 6L), idsWithRowLimit(reader, parquetData, 2));
+        assertEquals(List.of(5L), idsWithRowLimit(reader, parquetData, 1));
+        assertEquals(List.of(5L, 6L), idsWithRowLimit(reader, parquetData, 10));
+    }
+
+    /**
      * A top-level list column must be published under its attribute name (so
      * {@code findColumn} hits) but with an <em>unknown</em> null count, which makes {@code COUNT} /
      * {@code IS NOT NULL} decline the footer fast path and scan. Before the fix the list stats were
@@ -9294,6 +9335,29 @@ public class ParquetFormatReaderTests extends ESTestCase {
             }
         }
         return outputStream.toByteArray();
+    }
+
+    private List<Long> idsWithRowLimit(ParquetFormatReader reader, byte[] parquetData, int rowLimit) throws IOException {
+        List<Long> ids = new ArrayList<>();
+        try (
+            CloseableIterator<Page> pages = reader.read(
+                createStorageObject(parquetData),
+                FormatReadContext.builder().batchSize(10).rowLimit(rowLimit).build()
+            )
+        ) {
+            while (pages.hasNext()) {
+                Page page = pages.next();
+                try {
+                    LongBlock idsBlock = (LongBlock) page.getBlock(0);
+                    for (int i = 0; i < page.getPositionCount(); i++) {
+                        ids.add(idsBlock.getLong(idsBlock.getFirstValueIndex(i)));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        return ids;
     }
 
     private List<Long> ids(ParquetFormatReader reader, byte[] parquetData) throws IOException {

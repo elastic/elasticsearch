@@ -2713,6 +2713,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             String createdBy = fileMetaData.getCreatedBy();
             boolean hasRecordFilter = forceBaselinePath || FilterCompat.isFilteringRequired(recordFilter);
             recordPerColumnMaterialization(projectedAttributes, useOptimized, counters);
+            // A row limit counts rows after the filter, and a source residual drops rows after the reader has read them, so the
+            // residual applies the limit instead of the reader
+            boolean sourceResidual = pushedExpressions != null && pushedExpressions.sourceResidual().isEmpty() == false;
+            int readerLimit = sourceResidual ? NO_LIMIT : rowLimit;
             CloseableIterator<Page> pages;
             if (useOptimized) {
                 pages = createOptimizedIterator(
@@ -2720,7 +2724,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     projectedSchema,
                     projectedAttributes,
                     batchSize,
-                    rowLimit,
+                    readerLimit,
                     createdBy,
                     object,
                     parquetInputFile,
@@ -2740,7 +2744,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     projectedAttributes,
                     batchSize,
                     blockFactory,
-                    rowLimit,
+                    readerLimit,
                     createdBy,
                     // Messages and logs are the only readers of the iterator's location, so it is redacted here.
                     safeObjectName(object.path()),
@@ -2754,7 +2758,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     sharedErrorBudget
                 );
             }
-            return SourceResidualPages.wrap(pages, pushedExpressions, projectedAttributes, blockFactory);
+            return SourceResidualPages.wrap(pages, pushedExpressions, projectedAttributes, blockFactory, rowLimit);
         } catch (Throwable t) {
             reader.close();
             throw t;

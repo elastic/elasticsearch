@@ -17,6 +17,7 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.planner.Layout;
@@ -37,26 +38,30 @@ final class SourceResidualPages implements CloseableIterator<Page> {
         CloseableIterator<Page> pages,
         ParquetPushedExpressions pushed,
         List<Attribute> attributes,
-        BlockFactory blockFactory
+        BlockFactory blockFactory,
+        int rowLimit
     ) {
         if (pushed == null || pushed.sourceResidual().isEmpty()) {
             return pages;
         }
-        return new SourceResidualPages(pages, pushed.sourceResidual(), attributes, blockFactory);
+        return new SourceResidualPages(pages, pushed.sourceResidual(), attributes, blockFactory, rowLimit);
     }
 
     private final CloseableIterator<Page> pages;
     private final FilterOperator filter;
     private Page pending;
     private boolean finished;
+    private int remaining;
 
     private SourceResidualPages(
         CloseableIterator<Page> pages,
         List<Expression> residual,
         List<Attribute> attributes,
-        BlockFactory blockFactory
+        BlockFactory blockFactory,
+        int rowLimit
     ) {
         this.pages = pages;
+        this.remaining = rowLimit;
         Map<String, Attribute> byName = new HashMap<>();
         for (Attribute attribute : attributes) {
             byName.put(attribute.name(), attribute);
@@ -96,7 +101,7 @@ final class SourceResidualPages implements CloseableIterator<Page> {
     }
 
     private Page pull() {
-        while (pages.hasNext()) {
+        while (remaining != 0 && pages.hasNext()) {
             Page page = pages.next();
             if (page.getPositionCount() == 0) {
                 return page;
@@ -104,10 +109,24 @@ final class SourceResidualPages implements CloseableIterator<Page> {
             filter.addInput(page);
             Page kept = filter.getOutput();
             if (kept != null) {
-                return kept;
+                return limited(kept);
             }
         }
         return null;
+    }
+
+    /** Cuts {@code kept} to the rows the limit still allows. A remaining of {@link FormatReader#NO_LIMIT} allows them all. */
+    private Page limited(Page kept) {
+        if (remaining == FormatReader.NO_LIMIT) {
+            return kept;
+        }
+        if (kept.getPositionCount() > remaining) {
+            Page cut = kept.slice(0, remaining);
+            kept.releaseBlocks();
+            kept = cut;
+        }
+        remaining -= kept.getPositionCount();
+        return kept;
     }
 
     @Override

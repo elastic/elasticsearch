@@ -8,7 +8,9 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.io.stream.ByteBufferStreamInput;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -20,6 +22,7 @@ import org.elasticsearch.xpack.esql.core.type.NestedContainerField;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 
@@ -27,7 +30,7 @@ public class NestedContainerCodecTests extends ComputeTestCase {
     public void testRoundTripKeepsTypesValuesAndMultivalues() throws IOException {
         BlockFactory factory = blockFactory();
         try (Page children = children(factory)) {
-            BytesRef bytes = NestedContainerCodec.encode(children);
+            BytesRef bytes = encode(factory, children);
             try (Page decoded = NestedContainerCodec.decode(factory, bytes)) {
                 assertThat(decoded.getPositionCount(), equalTo(3));
                 assertThat(decoded.getBlockCount(), equalTo(2));
@@ -47,7 +50,7 @@ public class NestedContainerCodecTests extends ComputeTestCase {
     public void testBytesDecodeAtTheContainerVersionWhateverTheCurrentVersionIs() throws IOException {
         BlockFactory factory = blockFactory();
         try (Page children = children(factory)) {
-            BytesRef bytes = NestedContainerCodec.encode(children);
+            BytesRef bytes = encode(factory, children);
             try (
                 BlockStreamInput in = new BlockStreamInput(
                     new ByteBufferStreamInput(ByteBuffer.wrap(bytes.bytes, bytes.offset, bytes.length)),
@@ -65,14 +68,15 @@ public class NestedContainerCodecTests extends ComputeTestCase {
     public void testEncodedSizeGrowsWithTheValues() throws IOException {
         BlockFactory factory = blockFactory();
         try (Page children = children(factory)) {
-            assertThat(NestedContainerCodec.encode(children).length, greaterThan(0));
+            assertThat(encode(factory, children).length, greaterThan(0));
         }
     }
 
     public void testDecodeBreaksTheBreakerWithoutLeaking() throws IOException {
         BytesRef bytes;
-        try (Page children = children(blockFactory())) {
-            bytes = NestedContainerCodec.encode(children);
+        BlockFactory encoding = blockFactory();
+        try (Page children = children(encoding)) {
+            bytes = encode(encoding, children);
         }
         testWithCrankyBlockFactory(factory -> {
             try (Page ignored = NestedContainerCodec.decode(factory, bytes)) {
@@ -81,6 +85,51 @@ public class NestedContainerCodecTests extends ComputeTestCase {
                 throw new AssertionError(e);
             }
         });
+    }
+
+    public void testEncodingOverTheLimitIsRejectedAndReleasesEverything() {
+        BlockFactory factory = blockFactory();
+        try (Page children = children(factory); BytesRefBlock.Builder target = factory.newBytesRefBlockBuilder(1)) {
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> NestedContainerCodec.append(target, children, factory, 1)
+            );
+            assertThat(e.getMessage(), containsString("more than [1] bytes"));
+        }
+        assertThat(factory.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testEncodingChargesTheBreakerForItsOutputAndReleasesIt() {
+        BlockFactory factory = blockFactory(ByteSizeValue.ofBytes(700));
+        try (Page children = children(blockFactory()); BytesRefBlock.Builder target = factory.newBytesRefBlockBuilder(1)) {
+            expectThrows(
+                CircuitBreakingException.class,
+                () -> NestedContainerCodec.append(target, children, factory, NestedContainerCodec.MAX_ENCODED_BYTES)
+            );
+        }
+        assertThat(factory.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testEncodingWithACrankyBreakerReleasesEverything() {
+        try (Page children = children(blockFactory())) {
+            testWithCrankyBlockFactory(factory -> {
+                try (BytesRefBlock.Builder target = factory.newBytesRefBlockBuilder(1)) {
+                    NestedContainerCodec.append(target, children, factory, NestedContainerCodec.MAX_ENCODED_BYTES);
+                    try (BytesRefBlock block = target.build()) {
+                        assertThat(block.getPositionCount(), equalTo(1));
+                    }
+                }
+            });
+        }
+    }
+
+    private static BytesRef encode(BlockFactory factory, Page children) {
+        try (BytesRefBlock.Builder target = factory.newBytesRefBlockBuilder(1)) {
+            NestedContainerCodec.append(target, children, factory, NestedContainerCodec.MAX_ENCODED_BYTES);
+            try (BytesRefBlock block = target.build()) {
+                return BytesRef.deepCopyOf(block.getBytesRef(0, new BytesRef()));
+            }
+        }
     }
 
     private static Page children(BlockFactory factory) {

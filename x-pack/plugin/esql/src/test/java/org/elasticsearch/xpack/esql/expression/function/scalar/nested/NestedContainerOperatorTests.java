@@ -32,6 +32,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 
@@ -125,6 +126,31 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
             expectThrows(CircuitBreakingException.class, operator::getOutput);
         }
         assertThat(small.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testPackingAContainerOverTheLimitFailsWithoutLeaking() {
+        var context = driverContext();
+        Page input = parents(context.blockFactory(), 0, 200);
+        try (Operator operator = new NestedContainerPackOperator.Factory(0, children(), TYPES, 1).get(context)) {
+            operator.addInput(input);
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, operator::getOutput);
+            assertThat(e.getMessage(), containsString("more than [1] bytes"));
+        }
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testPackingWithACrankyBreakerReleasesEverything() {
+        testWithCrankyBlockFactory(factory -> {
+            DriverContext context = new DriverContext(factory.bigArrays(), factory, null);
+            Page input = parents(blockFactory(), 0, 50);
+            try (Operator operator = simple().get(context)) {
+                operator.addInput(input);
+                Page output = operator.getOutput();
+                if (output != null) {
+                    output.releaseBlocks();
+                }
+            }
+        });
     }
 
     public void testExpandingTripsTheBreakerWithoutLeaking() {

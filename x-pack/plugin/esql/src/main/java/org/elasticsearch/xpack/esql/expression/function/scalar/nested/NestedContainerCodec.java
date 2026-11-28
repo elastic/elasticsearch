@@ -8,15 +8,18 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.ByteBufferStreamInput;
-import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.io.stream.ReleasableBytesStreamOutput;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
+import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.xpack.esql.core.type.NestedContainerField;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 
 /**
@@ -27,11 +30,36 @@ import java.nio.ByteBuffer;
 public final class NestedContainerCodec {
     private NestedContainerCodec() {}
 
-    public static BytesRef encode(Page children) throws IOException {
-        try (BytesStreamOutput out = new BytesStreamOutput()) {
+    /** The most bytes a single parent's children may take, which bounds the value of one position of a container column. */
+    public static final int MAX_ENCODED_BYTES = 1 << 20;
+
+    static final String BREAKER_LABEL = "nested_container";
+
+    /**
+     * Appends the encoded {@code children} as one value of {@code target}. The encoding is charged to the circuit breaker while it
+     * is built, and the copy handed to {@code target} is charged until {@code target} has taken it.
+     *
+     * @throws IllegalArgumentException if the encoding takes more than {@code maxBytes}
+     */
+    public static void append(BytesRefBlock.Builder target, Page children, BlockFactory blockFactory, int maxBytes) {
+        try (ReleasableBytesStreamOutput out = new ReleasableBytesStreamOutput(1024, blockFactory.bigArrays())) {
             out.setTransportVersion(NestedContainerField.VERSION);
             children.writeTo(out);
-            return new BytesRef(BytesReference.toBytes(out.bytes()));
+            int length = out.size();
+            if (length > maxBytes) {
+                throw new IllegalArgumentException(
+                    "the child documents of a nested object take [" + length + "] bytes, more than [" + maxBytes + "] bytes"
+                );
+            }
+            CircuitBreaker breaker = blockFactory.breaker();
+            breaker.addEstimateBytesAndMaybeBreak(length, BREAKER_LABEL);
+            try {
+                target.appendBytesRef(new BytesRef(BytesReference.toBytes(out.bytes())));
+            } finally {
+                breaker.addWithoutBreaking(-length);
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
     }
 

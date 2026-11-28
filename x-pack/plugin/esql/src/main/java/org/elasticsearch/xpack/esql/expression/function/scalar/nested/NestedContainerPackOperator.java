@@ -22,8 +22,6 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.List;
 
 /**
@@ -33,9 +31,13 @@ import java.util.List;
  * read them through the column.
  */
 public final class NestedContainerPackOperator extends AbstractPageMappingOperator {
-    public record Factory(int docChannel, @Nullable NestedChildren.Factory children, List<DataType> types)
+    public record Factory(int docChannel, @Nullable NestedChildren.Factory children, List<DataType> types, int maxBytes)
         implements
             Operator.OperatorFactory {
+        public Factory(int docChannel, @Nullable NestedChildren.Factory children, List<DataType> types) {
+            this(docChannel, children, types, NestedContainerCodec.MAX_ENCODED_BYTES);
+        }
+
         @Override
         public Operator get(DriverContext context) {
             return new NestedContainerPackOperator(context, this);
@@ -113,10 +115,8 @@ public final class NestedContainerPackOperator extends AbstractPageMappingOperat
                         }
                         try (Page children = new Page(rows, blocks)) {
                             blocks = null;
-                            packed.appendBytesRef(NestedContainerCodec.encode(children));
+                            NestedContainerCodec.append(packed, children, context.blockFactory(), factory.maxBytes());
                         }
-                    } catch (IOException e) {
-                        throw new UncheckedIOException(e);
                     } finally {
                         Releasables.closeExpectNoException(current);
                         if (blocks != null) {

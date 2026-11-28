@@ -102,7 +102,7 @@ public final class DocFilterQuery extends Query implements Releasable {
 
                     @Override
                     public BulkScorer bulkScorer() {
-                        return new TreeBulkScorer(newTree(), context, windowSize);
+                        return newScorer(context);
                     }
 
                     @Override
@@ -119,7 +119,7 @@ public final class DocFilterQuery extends Query implements Releasable {
         };
     }
 
-    private OwnedTree newTree() {
+    private TreeBulkScorer newScorer(LeafReaderContext context) {
         DocFilterScope scope = DocFilterScope.current();
         if (needsDriver && scope == null) {
             throw new IllegalStateException("a doc filter tree needs the driver that builds it, but no scope is bound");
@@ -127,7 +127,11 @@ public final class DocFilterQuery extends Query implements Releasable {
         OpenTrees owner = scope == null ? open : scope.open();
         OwnedTree owned = new OwnedTree(tree.apply(scope == null ? null : scope.driverContext()), owner);
         owner.add(owned);
-        return owned;
+        CarriesColumns carrier = scope != null && owned.root instanceof CarriesColumns carries ? carries : null;
+        if (carrier != null) {
+            scope.carriedTypes(carrier.carriedTypes());
+        }
+        return new TreeBulkScorer(owned, context, windowSize, scope, carrier);
     }
 
     @Override
@@ -180,13 +184,17 @@ public final class DocFilterQuery extends Query implements Releasable {
         private final LeafReaderContext leaf;
         private final int windowSize;
         private final FixedBitSet inPlay;
+        private final DocFilterScope scope;
+        private final CarriesColumns carrier;
         private boolean exhausted;
 
-        private TreeBulkScorer(OwnedTree owned, LeafReaderContext leaf, int windowSize) {
+        private TreeBulkScorer(OwnedTree owned, LeafReaderContext leaf, int windowSize, DocFilterScope scope, CarriesColumns carrier) {
             this.owned = owned;
             this.leaf = leaf;
             this.windowSize = windowSize;
             this.inPlay = new FixedBitSet(windowSize);
+            this.scope = scope;
+            this.carrier = carrier;
         }
 
         @Override
@@ -206,6 +214,9 @@ public final class DocFilterQuery extends Query implements Releasable {
                     DocWindow window = new DocWindow(leaf, from, Math.min(end, from + windowSize));
                     DocFilterPass.putLiveDocsInPlay(window, acceptDocs, inPlay);
                     owned.root.filter(window, inPlay);
+                    if (carrier != null && inPlay.scanIsEmpty() == false) {
+                        scope.carry(carrier.carry(window, DocFilterPass.docsInPlay(inPlay, window.from())));
+                    }
                     collector.collect(new BitSetDocIdStream(inPlay, from));
                 }
                 completed = true;

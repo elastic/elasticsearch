@@ -181,7 +181,7 @@ final class DocFilterFixture implements Closeable {
         public void close() {}
     }
 
-    ExpressionDocFilter expensive(Columns columns, BlockFactory factory) {
+    ExpressionDocFilter expensive(DocColumns columns, BlockFactory factory) {
         return new ExpressionDocFilter(new ProductGreaterThan(factory, THRESHOLD), List.of("price", "quantity"), columns);
     }
 }

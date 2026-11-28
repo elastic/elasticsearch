@@ -9,6 +9,7 @@ package org.elasticsearch.compute.lucene.filter;
 
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.FixedBitSet;
 
@@ -40,6 +41,18 @@ public final class DocFilterPass {
                 consumer.accept(window, inPlay);
             }
         }
+    }
+
+    /** The ascending doc ids of the leaf whose bits are set, where bit {@code i} stands for doc {@code from + i}. */
+    static int[] docsInPlay(FixedBitSet inPlay, int from) {
+        int[] docs = new int[inPlay.cardinality()];
+        int next = 0;
+        for (int bit = inPlay.nextSetBit(0); bit != DocIdSetIterator.NO_MORE_DOCS; bit = bit + 1 < inPlay.length()
+            ? inPlay.nextSetBit(bit + 1)
+            : DocIdSetIterator.NO_MORE_DOCS) {
+            docs[next++] = from + bit;
+        }
+        return docs;
     }
 
     /** Puts every doc of {@code window} that {@code live} accepts in play, and nothing past the window. */

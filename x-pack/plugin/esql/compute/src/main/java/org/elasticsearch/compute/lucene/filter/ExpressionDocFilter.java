@@ -7,7 +7,6 @@
 
 package org.elasticsearch.compute.lucene.filter;
 
-import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
@@ -41,13 +40,7 @@ public final class ExpressionDocFilter implements DocFilter {
         if (count == 0) {
             return;
         }
-        int[] docs = new int[count];
-        int next = 0;
-        for (int bit = inPlay.nextSetBit(0); bit != DocIdSetIterator.NO_MORE_DOCS; bit = bit + 1 < inPlay.length()
-            ? inPlay.nextSetBit(bit + 1)
-            : DocIdSetIterator.NO_MORE_DOCS) {
-            docs[next++] = window.from() + bit;
-        }
+        int[] docs = DocFilterPass.docsInPlay(inPlay, window.from());
         Block[] blocks = new Block[fields.size()];
         boolean loaded = false;
         try {

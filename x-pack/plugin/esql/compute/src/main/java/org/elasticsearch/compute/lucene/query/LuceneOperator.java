@@ -532,8 +532,10 @@ public abstract class LuceneOperator extends SourceOperator {
 
         private void reinitialize() {
             this.executingThread = Thread.currentThread();
-            // the previous bulk scorer, if any, is dropped here
-            releaseExecutionMemory();
+            // the previous bulk scorer, if any, is dropped here. Docs it collected may still wait for a page, so what its tree
+            // carried for them is kept
+            executionScope.release();
+            docFilterScope.closeTrees();
             try (Releasable ignored = docFilterScope.bind()) {
                 this.bulkScorer = executionScope.capture(() -> weight.bulkScorer(leafReaderContext));
             } catch (IOException e) {
@@ -548,6 +550,10 @@ public abstract class LuceneOperator extends SourceOperator {
         void releaseExecutionMemory() {
             executionScope.release();
             docFilterScope.close();
+        }
+
+        DocFilterScope docFilterScope() {
+            return docFilterScope;
         }
 
         void scoreNextRange(LeafCollector collector, Bits acceptDocs, int numDocs) throws IOException {

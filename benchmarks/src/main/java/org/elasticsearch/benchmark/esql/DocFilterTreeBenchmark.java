@@ -37,13 +37,16 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.DocBlock;
 import org.elasticsearch.compute.data.DocVector;
+import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.lucene.IndexedByShardIdFromSingleton;
 import org.elasticsearch.compute.lucene.ShardContext;
 import org.elasticsearch.compute.lucene.filter.AndDocFilter;
+import org.elasticsearch.compute.lucene.filter.CarryingDocFilter;
 import org.elasticsearch.compute.lucene.filter.DocColumns;
+import org.elasticsearch.compute.lucene.filter.DocFilter;
 import org.elasticsearch.compute.lucene.filter.DocFilterQuery;
 import org.elasticsearch.compute.lucene.filter.ExpressionDocFilter;
 import org.elasticsearch.compute.lucene.filter.NativeDocFilter;
@@ -192,6 +195,11 @@ public class DocFilterTreeBenchmark {
         long oneLoads = valuesLoaded.getAndSet(0);
         long sharedOut = inSourceWithOutput();
         long sharedLoads = valuesLoaded.getAndSet(0);
+        long carriedOut = inSourceCarried();
+        long carriedLoads = valuesLoaded.getAndSet(0);
+        if (carriedOut != oneOut) {
+            throw new AssertionError("with output: carried columns emitted [" + carriedOut + "], unshared [" + oneOut + "]");
+        }
         if (sharedOut != oneOut) {
             throw new AssertionError("with output: shared columns emitted [" + sharedOut + "], unshared [" + oneOut + "]");
         }
@@ -199,14 +207,15 @@ public class DocFilterTreeBenchmark {
             throw new AssertionError("with output: separate filter emitted [" + twoOut + "], in-source filter emitted [" + oneOut + "]");
         }
         System.out.printf(
-            "LOADS hits=%s matches=%d passing=%d withOutput=%d afterSourceValuesLoaded=%d inSourceUnsharedValuesLoaded=%d inSourceSharedValuesLoaded=%d%n",
+            "LOADS hits=%s matches=%d passing=%d withOutput=%d afterSourceValuesLoaded=%d inSourceUnsharedValuesLoaded=%d inSourceSharedValuesLoaded=%d inSourceCarriedValuesLoaded=%d%n",
             hits,
             native_,
             two,
             twoOut,
             twoLoads,
             oneLoads,
-            sharedLoads
+            sharedLoads,
+            carriedLoads
         );
     }
 
@@ -274,6 +283,29 @@ public class DocFilterTreeBenchmark {
     @Benchmark
     public long inSourceWithOutput() throws IOException {
         return inSourceWithOutput(new SharedDocColumns(columns()));
+    }
+
+    /**
+     * The same two nodes, but the tree carries {@code price} and {@code qty}: the source page holds the columns the nodes loaded
+     * for the docs that passed, so the output loads nothing.
+     */
+    @Benchmark
+    public long inSourceCarried() throws IOException {
+        DocFilterQuery query = new DocFilterQuery(driver -> {
+            SharedDocColumns shared = new SharedDocColumns(columns());
+            DocFilter root = new AndDocFilter(
+                NativeDocFilter.of(termWeight),
+                new ExpressionDocFilter(new PriceAbove(PRICE_THRESHOLD), List.of("price"), shared),
+                new ExpressionDocFilter(new ProductAbove(PRODUCT_THRESHOLD), List.of("price", "qty"), shared)
+            );
+            return new CarryingDocFilter(root, shared, List.of("price", "qty"), List.of(ElementType.LONG, ElementType.LONG));
+        }, windowSize, "filter in source, carried");
+        return drain(operator(query), page -> {
+            if (page.getBlockCount() != 3 || page.getBlock(1).getPositionCount() != page.getPositionCount()) {
+                throw new AssertionError("a page must carry both columns");
+            }
+            return page.getPositionCount();
+        });
     }
 
     @Benchmark

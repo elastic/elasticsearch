@@ -313,8 +313,8 @@ public class MultivalueDedupeDoubleRange {
             @Override
             protected void readNextBatch() {
                 int position = firstPosition();
-                if (w > 0) {
-                    // The last block didn't fit so we have to *make* it fit
+                if (w > 0 || nullAt >= 0) {
+                    // The last block didn't fit so we have to *make* it fit; a pending [null] has w == 0 and nullAt == 0
                     ensureCapacity(w + (nullAt >= 0 ? 1 : 0));
                     startPosition();
                     encodeUniquedWork(this);
@@ -646,9 +646,6 @@ public class MultivalueDedupeDoubleRange {
     }
 
     /**
-     * Converts {@link #work} from sorted array to a deduplicated array.
-     */
-    /**
      * {@link #copyMissing} for a position holding {@code null} elements: fills {@link #work} with its unique values,
      * skipping the {@code null} elements, and records in {@link #nullAt} where the first one falls. {@code n^2}, as
      * {@link #copyMissing}, whatever the count: positions holding {@code null} elements are not on the fast path.
@@ -762,6 +759,9 @@ public class MultivalueDedupeDoubleRange {
         builder.endPositionEntry();
     }
 
+    /**
+     * Converts {@link #work} from sorted array to a deduplicated array.
+     */
     private void convertSortedWorkToUnique() {
         DoubleRange prev = work[0];
         int end = w;

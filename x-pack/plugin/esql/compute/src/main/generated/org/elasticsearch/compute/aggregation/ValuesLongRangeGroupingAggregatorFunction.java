@@ -254,11 +254,12 @@ public final class ValuesLongRangeGroupingAggregatorFunction implements Grouping
   }
 
   private void maybeEnableGroupIdTracking(SeenGroupIds seenGroupIds, LongRangeBlock vBlock) {
-    if (vBlock.mayHaveNulls()) {
+    if (vBlock.mayHaveNulls() || vBlock.mayHaveNullElements()) {
       /*
-       * Some values in the block are null so some group ids may not
-       * be seen. We need to track which ones so we can initialize
-       * them to null when we read their values.
+       * Some values in the block are null, or null elements, which are
+       * skipped, so some group ids may not be seen. We need to track
+       * which ones so we can initialize them to null when we read their
+       * values.
        */
       state.enableGroupIdTracking(seenGroupIds);
     }

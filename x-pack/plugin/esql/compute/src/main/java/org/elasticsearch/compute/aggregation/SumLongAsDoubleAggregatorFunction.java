@@ -148,13 +148,16 @@ public final class SumLongAsDoubleAggregatorFunction implements AggregatorFuncti
                 continue;
             }
             int count = block.getValueCount(p);
-            if (count == 0) {
+            // a position of only null elements holds no value, as a null position: it is skipped, not seen
+            if (count == block.nullElementCount(p)) {
                 continue;
             }
             seen = true;
             int start = block.getFirstValueIndex(p);
             for (int i = start; i < start + count; i++) {
-                add(block.getLong(i));
+                if (block.isNullElement(i) == false) {
+                    add(block.getLong(i));
+                }
             }
         }
     }

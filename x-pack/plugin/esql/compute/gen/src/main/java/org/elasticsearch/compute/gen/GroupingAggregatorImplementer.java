@@ -486,12 +486,13 @@ public class GroupingAggregatorImplementer {
         }
 
         for (Argument a : aggParams) {
-            builder.beginControlFlow("if ($L.mayHaveNulls())", a.blockName());
+            builder.beginControlFlow("if ($L.mayHaveNulls() || $L.mayHaveNullElements())", a.blockName(), a.blockName());
             builder.addCode("""
                 /*
-                 * Some values in the block are null so some group ids may not
-                 * be seen. We need to track which ones so we can initialize
-                 * them to null when we read their values.
+                 * Some values in the block are null, or null elements, which are
+                 * skipped, so some group ids may not be seen. We need to track
+                 * which ones so we can initialize them to null when we read their
+                 * values.
                  */
                 """);
             builder.addStatement("state.enableGroupIdTracking(seenGroupIds)");

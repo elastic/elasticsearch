@@ -77,7 +77,7 @@ public class PresentGroupingAggregatorFunction implements GroupingAggregatorFunc
     private void addRawInput(int positionOffset, IntVector groups, Block values) {
         int position = positionOffset;
         for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++, position++) {
-            if (values.isNull(position)) {
+            if (hasNoValue(values, position)) {
                 continue;
             }
             state.set(groups.getInt(groupPosition), true);
@@ -87,7 +87,7 @@ public class PresentGroupingAggregatorFunction implements GroupingAggregatorFunc
     private void addRawInput(int positionOffset, IntArrayBlock groups, Block values) {
         int position = positionOffset;
         for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++, position++) {
-            if (groups.isNull(groupPosition) || values.isNull(position)) {
+            if (groups.isNull(groupPosition) || hasNoValue(values, position)) {
                 continue;
             }
             int groupStart = groups.getFirstValueIndex(groupPosition);
@@ -101,7 +101,7 @@ public class PresentGroupingAggregatorFunction implements GroupingAggregatorFunc
     private void addRawInput(int positionOffset, IntBigArrayBlock groups, Block values) {
         int position = positionOffset;
         for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++, position++) {
-            if (groups.isNull(groupPosition) || values.isNull(position)) {
+            if (groups.isNull(groupPosition) || hasNoValue(values, position)) {
                 continue;
             }
             int groupStart = groups.getFirstValueIndex(groupPosition);
@@ -110,6 +110,11 @@ public class PresentGroupingAggregatorFunction implements GroupingAggregatorFunc
                 state.set(groups.getInt(g), true);
             }
         }
+    }
+
+    /** A null position, or one holding only null elements: either holds no value, so is not present. */
+    private static boolean hasNoValue(Block values, int position) {
+        return values.getValueCount(position) == values.nullElementCount(position);
     }
 
     @Override

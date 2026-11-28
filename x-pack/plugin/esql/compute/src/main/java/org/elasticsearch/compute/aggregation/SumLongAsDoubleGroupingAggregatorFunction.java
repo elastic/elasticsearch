@@ -71,11 +71,12 @@ public final class SumLongAsDoubleGroupingAggregatorFunction implements Grouping
         }
         LongVector vector = block.asVector();
         if (vector == null) {
-            if (block.mayHaveNulls()) {
+            if (block.mayHaveNulls() || block.mayHaveNullElements()) {
                 /*
-                 * Some values in the block are null so some group ids may not
-                 * be seen. We need to track which ones so we can initialize
-                 * them to null when we read their values.
+                 * Some values in the block are null, or null elements, which are
+                 * skipped, so some group ids may not be seen. We need to track
+                 * which ones so we can initialize them to null when we read their
+                 * values.
                  */
                 state.enableGroupIdTracking(seenGroupIds);
             }
@@ -208,7 +209,7 @@ public final class SumLongAsDoubleGroupingAggregatorFunction implements Grouping
         }
         // Without nulls every group id gets a value, so grow once for the batch. With nulls, grow for the groups that have a
         // value only: a null only group id must not make the arrays grow to it.
-        boolean growPerGroup = block.mayHaveNulls();
+        boolean growPerGroup = block.mayHaveNulls() || block.mayHaveNullElements();
         if (growPerGroup == false) {
             state.ensureCapacity(groups.max());
         }
@@ -224,7 +225,9 @@ public final class SumLongAsDoubleGroupingAggregatorFunction implements Grouping
             int start = block.getFirstValueIndex(valuesPosition);
             int end = start + block.getValueCount(valuesPosition);
             for (int i = start; i < end; i++) {
-                add(state.values, state.deltas, groupId, block.getLong(i));
+                if (block.isNullElement(i) == false) {
+                    add(state.values, state.deltas, groupId, block.getLong(i));
+                }
             }
         }
     }
@@ -277,7 +280,9 @@ public final class SumLongAsDoubleGroupingAggregatorFunction implements Grouping
             for (int g = groupStart; g < groupEnd; g++) {
                 int groupId = groups.getInt(g);
                 for (int i = start; i < end; i++) {
-                    state.add((double) block.getLong(i), groupId);
+                    if (block.isNullElement(i) == false) {
+                        state.add((double) block.getLong(i), groupId);
+                    }
                 }
             }
         }

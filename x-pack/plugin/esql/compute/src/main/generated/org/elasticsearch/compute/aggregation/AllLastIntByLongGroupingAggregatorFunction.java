@@ -197,19 +197,21 @@ public final class AllLastIntByLongGroupingAggregatorFunction implements Groupin
 
   private void maybeEnableGroupIdTracking(SeenGroupIds seenGroupIds, IntBlock valuesBlock,
       LongBlock timestampsBlock) {
-    if (valuesBlock.mayHaveNulls()) {
+    if (valuesBlock.mayHaveNulls() || valuesBlock.mayHaveNullElements()) {
       /*
-       * Some values in the block are null so some group ids may not
-       * be seen. We need to track which ones so we can initialize
-       * them to null when we read their values.
+       * Some values in the block are null, or null elements, which are
+       * skipped, so some group ids may not be seen. We need to track
+       * which ones so we can initialize them to null when we read their
+       * values.
        */
       state.enableGroupIdTracking(seenGroupIds);
     }
-    if (timestampsBlock.mayHaveNulls()) {
+    if (timestampsBlock.mayHaveNulls() || timestampsBlock.mayHaveNullElements()) {
       /*
-       * Some values in the block are null so some group ids may not
-       * be seen. We need to track which ones so we can initialize
-       * them to null when we read their values.
+       * Some values in the block are null, or null elements, which are
+       * skipped, so some group ids may not be seen. We need to track
+       * which ones so we can initialize them to null when we read their
+       * values.
        */
       state.enableGroupIdTracking(seenGroupIds);
     }

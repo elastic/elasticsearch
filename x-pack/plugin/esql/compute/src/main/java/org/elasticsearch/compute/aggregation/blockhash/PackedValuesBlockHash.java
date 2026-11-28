@@ -357,12 +357,38 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
                 bytes.grow(start + Integer.BYTES);
                 INT_HANDLE.set(bytes.bytes(), start, group.valueCount);
                 bytes.setLength(start + Integer.BYTES);
+                int[] nullSlots = null;
+                int nullElements = 0;
                 for (int v = 0; v < group.valueCount; v++) {
                     if (group.encoder.read(group.valueOffset + v, bytes) == 0) {
-                        // null alone, or a null element among the multivalue's values
-                        seenNull = true;
-                        bytes.bytes()[g / 8] |= (byte) (1 << (g % 8));
+                        if (group.valueCount == 1) {
+                            seenNull = true;
+                            bytes.bytes()[g / 8] |= (byte) (1 << (g % 8));
+                        } else {
+                            if (nullSlots == null) {
+                                nullSlots = new int[group.valueCount];
+                            }
+                            nullSlots[nullElements++] = v;
+                        }
                     }
+                }
+                if (nullElements > 0) {
+                    /*
+                     * Null elements among the values keep their slots, so [1, null] and [null, 1] stay two keys as
+                     * [1, 2] and [2, 1] do. The count is negated and followed by how many null elements there are,
+                     * then the values, then the null elements' slots: the group reads unambiguously front to back.
+                     */
+                    INT_HANDLE.set(bytes.bytes(), start, -group.valueCount);
+                    int valuesStart = start + Integer.BYTES;
+                    int valuesEnd = bytes.length();
+                    int end = valuesEnd + (1 + nullElements) * Integer.BYTES;
+                    bytes.grow(end);
+                    System.arraycopy(bytes.bytes(), valuesStart, bytes.bytes(), valuesStart + Integer.BYTES, valuesEnd - valuesStart);
+                    INT_HANDLE.set(bytes.bytes(), valuesStart, nullElements);
+                    for (int n = 0; n < nullElements; n++) {
+                        INT_HANDLE.set(bytes.bytes(), valuesEnd + (1 + n) * Integer.BYTES, nullSlots[n]);
+                    }
+                    bytes.setLength(end);
                 }
                 group.valueOffset += group.valueCount;
             }

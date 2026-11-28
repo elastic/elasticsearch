@@ -26,6 +26,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.PartialLeafReaderContext;
 import org.elasticsearch.compute.lucene.ShardContext;
+import org.elasticsearch.compute.lucene.filter.DocFilterScope;
 import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.IsBlockedResult;
@@ -332,7 +333,7 @@ public abstract class LuceneOperator extends SourceOperator {
                     scorerPool.releaseScorer(currentScorer);
                     currentScorer = scorerPool.getScorer(currentSlice.shardContext(), weight, partialLeaf);
                     if (currentScorer == null) {
-                        currentScorer = new LuceneScorer(currentSlice.shardContext(), weight, currentSlice.tags(), leaf);
+                        currentScorer = new LuceneScorer(driverContext, currentSlice.shardContext(), weight, currentSlice.tags(), leaf);
                         sliceBlocked = currentSlice.leafBlockedOnCaching(currentScorer.leafReaderContext());
                         if (sliceBlocked == null || sliceBlocked.isDone()) {
                             currentScorer.reinitialize();
@@ -507,13 +508,21 @@ public abstract class LuceneOperator extends SourceOperator {
         private final LeafReaderContext leafReaderContext;
         private final List<Object> tags;
         private final LeafExecutionScope executionScope = new LeafExecutionScope();
+        private final DocFilterScope docFilterScope;
 
         private BulkScorer bulkScorer;
         private int position;
         private int maxPosition;
         private Thread executingThread;
 
-        LuceneScorer(ShardContext shardContext, Weight weight, List<Object> tags, LeafReaderContext leafReaderContext) {
+        LuceneScorer(
+            DriverContext driverContext,
+            ShardContext shardContext,
+            Weight weight,
+            List<Object> tags,
+            LeafReaderContext leafReaderContext
+        ) {
+            this.docFilterScope = new DocFilterScope(driverContext);
             this.shardContext = shardContext;
             this.weight = weight;
             this.tags = tags;
@@ -525,16 +534,20 @@ public abstract class LuceneOperator extends SourceOperator {
             this.executingThread = Thread.currentThread();
             // the previous bulk scorer, if any, is dropped here
             releaseExecutionMemory();
-            try {
+            try (Releasable ignored = docFilterScope.bind()) {
                 this.bulkScorer = executionScope.capture(() -> weight.bulkScorer(leafReaderContext));
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
         }
 
-        /** Releases the execution memory that building the bulk scorer charged to the request circuit breaker. */
+        /**
+         * Releases the execution memory that building the bulk scorer charged to the request circuit breaker, and the doc filter
+         * trees it built, which Lucene gives a bulk scorer no way to release.
+         */
         void releaseExecutionMemory() {
             executionScope.release();
+            docFilterScope.close();
         }
 
         void scoreNextRange(LeafCollector collector, Bits acceptDocs, int numDocs) throws IOException {

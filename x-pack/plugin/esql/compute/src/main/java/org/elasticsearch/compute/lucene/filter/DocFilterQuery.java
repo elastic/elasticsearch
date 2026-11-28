@@ -22,13 +22,13 @@ import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.FixedBitSet;
+import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 
 import java.io.IOException;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -36,12 +36,15 @@ import java.util.function.Supplier;
  * {@link BulkScorer} path. The bulk scorer cuts the requested range into windows, lets the tree reject docs in each, and
  * hands the survivors to the collector as one {@code DocIdStream}.
  * <p>
- * A tree keeps per-segment state and is not thread safe, so every bulk scorer builds its own from {@code tree}.
+ * A tree keeps per-segment state and is not thread safe, so every bulk scorer builds its own from {@code tree}. A query
+ * built from a function of {@link DriverContext} is shared by all drivers of a shard and builds each tree for the driver
+ * whose {@link DocFilterScope} is bound on the calling thread; building one with no scope bound fails.
  * <p>
  * Lucene gives a {@link BulkScorer} no release hook, and a source operator drops its scorers without telling them. A
  * scorer therefore closes its tree once its segment is exhausted or a call fails. A scorer that stops earlier, because
  * the operator reached its limit or was cancelled, leaves its tree open, and so does a scorer that was built and never
- * used. The owner of this query closes it when it is done, which closes every tree still open. Closing is idempotent.
+ * used. The owner of a tree closes it when it is done: the bound {@link DocFilterScope} if there is one, otherwise this
+ * query. Closing is idempotent.
  * <p>
  * The query is a filter, not a scorer: every doc it passes has the constant score {@code 1}, and its native leaves are
  * built without scores (see {@link NativeDocFilter}). It is eligible only where no score is needed, so
@@ -56,16 +59,26 @@ public final class DocFilterQuery extends Query implements Releasable {
         }
     };
 
-    private final Supplier<DocFilter> tree;
+    private final Function<DriverContext, DocFilter> tree;
+    private final boolean needsDriver;
     private final int windowSize;
     private final String description;
-    private final Set<OwnedTree> open = ConcurrentHashMap.newKeySet();
+    private final OpenTrees open = new OpenTrees();
 
     public DocFilterQuery(Supplier<DocFilter> tree, int windowSize, String description) {
+        this(ignored -> tree.get(), false, windowSize, description);
+    }
+
+    public DocFilterQuery(Function<DriverContext, DocFilter> tree, int windowSize, String description) {
+        this(tree, true, windowSize, description);
+    }
+
+    private DocFilterQuery(Function<DriverContext, DocFilter> tree, boolean needsDriver, int windowSize, String description) {
         if (windowSize <= 0) {
             throw new IllegalArgumentException("window size must be positive, got [" + windowSize + "]");
         }
         this.tree = tree;
+        this.needsDriver = needsDriver;
         this.windowSize = windowSize;
         this.description = description;
     }
@@ -89,9 +102,7 @@ public final class DocFilterQuery extends Query implements Releasable {
 
                     @Override
                     public BulkScorer bulkScorer() {
-                        OwnedTree owned = new OwnedTree(tree.get());
-                        open.add(owned);
-                        return new TreeBulkScorer(owned, context, windowSize);
+                        return new TreeBulkScorer(newTree(), context, windowSize);
                     }
 
                     @Override
@@ -108,9 +119,20 @@ public final class DocFilterQuery extends Query implements Releasable {
         };
     }
 
+    private OwnedTree newTree() {
+        DocFilterScope scope = DocFilterScope.current();
+        if (needsDriver && scope == null) {
+            throw new IllegalStateException("a doc filter tree needs the driver that builds it, but no scope is bound");
+        }
+        OpenTrees owner = scope == null ? open : scope.open();
+        OwnedTree owned = new OwnedTree(tree.apply(scope == null ? null : scope.driverContext()), owner);
+        owner.add(owned);
+        return owned;
+    }
+
     @Override
     public void close() {
-        Releasables.closeWhileHandlingException(open.toArray(OwnedTree[]::new));
+        open.closeAll();
     }
 
     @Override
@@ -133,19 +155,21 @@ public final class DocFilterQuery extends Query implements Releasable {
         return System.identityHashCode(this);
     }
 
-    /** A tree that is closed once, whether by its scorer or by the query, and forgets itself in the query when it is. */
-    private final class OwnedTree implements Releasable {
+    /** A tree that is closed once, whether by its scorer or by its owner, and forgets itself in the owner when it is. */
+    private static final class OwnedTree implements Releasable {
         private final DocFilter root;
+        private final OpenTrees owner;
         private final AtomicBoolean closed = new AtomicBoolean();
 
-        private OwnedTree(DocFilter root) {
+        private OwnedTree(DocFilter root, OpenTrees owner) {
             this.root = root;
+            this.owner = owner;
         }
 
         @Override
         public void close() {
             if (closed.compareAndSet(false, true)) {
-                open.remove(this);
+                owner.remove(this);
                 root.close();
             }
         }

@@ -18,9 +18,11 @@ import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.aggregation.blockhash.HashImplFactory;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.PageConsumerOperator;
 import org.elasticsearch.compute.operator.SinkOperator;
@@ -60,6 +62,159 @@ public abstract class OperatorTestCase extends AnyOperatorTestCase {
      */
     public final void testSimpleSmallInput() {
         assertSimple(driverContext(), smallInputSize());
+    }
+
+    /**
+     * Runs {@link #simple} over input holding {@code null} elements, twice: once with an extra column of rows such as
+     * {@code [r, null]} appended to every page, which an operator must carry without reading it as values, and once with
+     * a {@code null} element added to every value of its own input columns, which it must read as values. A
+     * {@code null} element is a value in its position; an operator that reads its placeholder trips the assertion in
+     * the block getters, which is how this test finds the operators not yet taught. Off unless
+     * {@code -Dtests.esql.null_elements=true}, until they are all taught. Results are not asserted here:
+     * each operator states its own in its own tests.
+     */
+    public final void testSimpleWithNullElements() {
+        assumeTrue("run with -Dtests.esql.null_elements=true", NullElementTestUtils.harnessEnabled());
+        for (boolean inValues : new boolean[] { false, true }) {
+            // A driver finishes its context, so each run takes a fresh one, as assertSimple does.
+            DriverContext context = driverContext();
+            List<Page> input = CannedSourceOperator.collectPages(simpleInput(context.blockFactory(), smallInputSize()));
+            List<Page> pages = new ArrayList<>(input.size());
+            boolean driverStarted = false;
+            try {
+                for (Page page : input) {
+                    pages.add(inValues ? withNullElementsInValues(context.blockFactory(), page) : withCarriedNullElements(page));
+                }
+                Operator operator = new SurfacingAssertions(simple().get(context));
+                driverStarted = true;
+                List<Page> results = new TestDriverRunner().builder(context).input(pages).run(operator);
+                Releasables.closeExpectNoException(Releasables.wrap(() -> Iterators.map(results.iterator(), r -> r::releaseBlocks)));
+            } finally {
+                Releasables.closeExpectNoException(Releasables.wrap(() -> Iterators.map(input.iterator(), p -> p::releaseBlocks)));
+                if (driverStarted == false) {
+                    // the driver releases its input; if it never started, these are still ours
+                    Releasables.closeExpectNoException(Releasables.wrap(() -> Iterators.map(pages.iterator(), p -> p::releaseBlocks)));
+                }
+            }
+            assertThat(context.breaker().getUsed(), equalTo(0L));
+        }
+    }
+
+    /** {@code page} plus a column whose every row holds a value and a {@code null} element. */
+    private static Page withCarriedNullElements(Page page) {
+        try (LongBlock.Builder builder = page.getBlock(0).blockFactory().newLongBlockBuilder(page.getPositionCount())) {
+            for (int p = 0; p < page.getPositionCount(); p++) {
+                builder.beginPositionEntry().appendLong(p).appendNullElement().endPositionEntry();
+            }
+            // shallowCopy takes its own reference to every block, so the input page can still be released.
+            return page.shallowCopy().appendBlock(builder.build());
+        }
+    }
+
+    /** {@code page} with a {@code null} element added to every value of every block that can hold one. */
+    private static Page withNullElementsInValues(BlockFactory blockFactory, Page page) {
+        Block[] blocks = new Block[page.getBlockCount()];
+        try {
+            for (int b = 0; b < blocks.length; b++) {
+                Block block = page.getBlock(b);
+                if (NullElementTestUtils.canHoldNullElements(block.elementType()) == false) {
+                    block.incRef();
+                    blocks[b] = block;
+                    continue;
+                }
+                try (Block.Builder builder = block.elementType().newBlockBuilder(block.getPositionCount(), blockFactory)) {
+                    for (int p = 0; p < block.getPositionCount(); p++) {
+                        NullElementTestUtils.appendWithNullElement(builder, block, p);
+                    }
+                    blocks[b] = builder.build();
+                }
+            }
+            Page result = new Page(page.getPositionCount(), blocks);
+            blocks = null;
+            return result;
+        } finally {
+            if (blocks != null) {
+                Releasables.closeExpectNoException(blocks);
+            }
+        }
+    }
+
+    /**
+     * Rethrows an {@link AssertionError} from {@code delegate} as an exception. The driver's failure path handles
+     * exceptions only, so an assertion thrown on a driver thread would otherwise surface as the runner's timeout rather
+     * than as the read that tripped it.
+     */
+    private record SurfacingAssertions(Operator delegate) implements Operator {
+        private static <T> T surface(Supplier<T> call) {
+            try {
+                return call.get();
+            } catch (AssertionError e) {
+                throw new IllegalStateException(e);
+            }
+        }
+
+        @Override
+        public boolean needsInput() {
+            return surface(delegate::needsInput);
+        }
+
+        @Override
+        public void addInput(Page page) {
+            surface(() -> {
+                delegate.addInput(page);
+                return null;
+            });
+        }
+
+        @Override
+        public void finish() {
+            surface(() -> {
+                delegate.finish();
+                return null;
+            });
+        }
+
+        @Override
+        public boolean isFinished() {
+            return surface(delegate::isFinished);
+        }
+
+        @Override
+        public boolean canProduceMoreDataWithoutExtraInput() {
+            return surface(delegate::canProduceMoreDataWithoutExtraInput);
+        }
+
+        @Override
+        public Page getOutput() {
+            return surface(delegate::getOutput);
+        }
+
+        @Override
+        public IsBlockedResult isBlocked() {
+            return delegate.isBlocked();
+        }
+
+        @Override
+        public Status status() {
+            return delegate.status();
+        }
+
+        @Override
+        public Operator tryPromote(DriverContext driverContext) {
+            // a promoted operator is wrapped too, so its reads are surfaced the same way
+            Operator promoted = delegate.tryPromote(driverContext);
+            return promoted == delegate ? this : new SurfacingAssertions(promoted);
+        }
+
+        @Override
+        public boolean finalStatusAfterAsyncActions() {
+            return delegate.finalStatusAfterAsyncActions();
+        }
+
+        @Override
+        public void close() {
+            delegate.close();
+        }
     }
 
     protected int smallInputSize() {

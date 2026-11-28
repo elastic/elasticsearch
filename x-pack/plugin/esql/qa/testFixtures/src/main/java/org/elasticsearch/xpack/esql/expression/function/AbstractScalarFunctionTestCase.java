@@ -18,6 +18,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.Vector;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.compute.test.NullElementTestUtils;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.indices.CrankyCircuitBreakerService;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
@@ -300,6 +301,60 @@ public abstract class AbstractScalarFunctionTestCase extends AbstractFunctionTes
             assertThat(ex.getMessage(), equalTo(MockBigArrays.ERROR_MESSAGE));
             fail("Test data is too large to fit in the memory");
         }
+    }
+
+    /**
+     * Evaluates every test case over column arguments that hold {@code null} elements: for each argument, a row with
+     * the case's value plus a {@code null} element, a row that is {@code [null]}, and a row with the case's value
+     * unchanged. A {@code null} element is a value in its position, so every function must read it as one; a function
+     * that reads its placeholder as a real value trips the assertion in the block getters, which is how this test finds
+     * the functions not yet taught. The unchanged row must still give the case's expected result. Off unless
+     * {@code -Dtests.esql.null_elements=true}, until every function is taught.
+     * <p>
+     *     The results for the rows with {@code null} elements are not asserted here: each function family states its
+     *     own, in its own tests. The warnings they raise are discarded for the same reason.
+     * </p>
+     */
+    public final void testEvaluateBlockWithNullElements() {
+        assumeTrue("run with -Dtests.esql.null_elements=true", NullElementTestUtils.harnessEnabled());
+        assumeTrue("Can't build evaluator", testCase.canBuildEvaluator());
+        assumeTrue("no warning is expected", testCase.getExpectedWarnings() == null);
+        Expression expression = buildFieldExpression(testCase);
+        List<TestCaseSupplier.TypedData> data = testCase.getData();
+        List<TestCaseSupplier.TypedData> columns = data.stream().filter(d -> d.isForceLiteral() == false).toList();
+        assumeTrue("no column argument", columns.isEmpty() == false);
+        for (TestCaseSupplier.TypedData d : columns) {
+            assumeTrue(
+                "element type can't hold null elements",
+                NullElementTestUtils.canHoldNullElements(PlannerUtils.toElementType(d.type()))
+            );
+        }
+        BlockFactory blockFactory = driverContext().blockFactory();
+        Page onePositionPage = row(testCase.getDataValues());
+        Block[] blocks = new Block[columns.size()];
+        try {
+            for (int b = 0; b < columns.size(); b++) {
+                ElementType elementType = PlannerUtils.toElementType(columns.get(b).type());
+                Block source = onePositionPage.getBlock(b);
+                try (Block.Builder builder = elementType.newBlockBuilder(3, blockFactory)) {
+                    NullElementTestUtils.appendWithNullElement(builder, source, 0);
+                    builder.beginPositionEntry();
+                    builder.appendNullElement();
+                    builder.endPositionEntry();
+                    builder.copyFrom(source, 0, 1);
+                    blocks[b] = builder.build();
+                }
+            }
+            Page in = new Page(3, blocks);
+            try (ExpressionEvaluator eval = evaluator(expression).get(driverContext()); Block block = eval.eval(in)) {
+                assertThat("Unexpected number of positions", block.getPositionCount(), is(3));
+                assertThat("the row without null elements", toJavaObjectUnsignedLongAware(block, 2), testCase.getMatcher());
+            }
+        } finally {
+            Releasables.close(onePositionPage::releaseBlocks, Releasables.wrap(blocks));
+        }
+        takeResponseWarnings();
+        consumeDriverWarnings();
     }
 
     /**

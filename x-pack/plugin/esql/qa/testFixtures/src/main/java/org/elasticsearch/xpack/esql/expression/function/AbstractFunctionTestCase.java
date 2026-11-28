@@ -1445,7 +1445,7 @@ public abstract class AbstractFunctionTestCase extends ESTestCase {
         assertThat("per-driver sink produced warnings that were not expected", expected.containsAll(produced), equalTo(true));
     }
 
-    private Set<String> consumeDriverWarnings() {
+    protected final Set<String> consumeDriverWarnings() {
         Set<String> collected = new LinkedHashSet<>();
         for (DriverContext driverContext : driverContexts) {
             if (assertedWarnings.add(driverContext) == false) {

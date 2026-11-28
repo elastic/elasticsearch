@@ -86,6 +86,7 @@ public final class ValuesDoubleRangeGroupingAggregatorFunction implements Groupi
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, DoubleRangeBlock valueBlock) {
     DoubleRangeBlockBuilder.DoubleRange valueScratch = new DoubleRangeBlockBuilder.DoubleRange();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -101,6 +102,9 @@ public final class ValuesDoubleRangeGroupingAggregatorFunction implements Groupi
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           DoubleRangeBlockBuilder.DoubleRange valueValue = valueBlock.getDoubleRange(valueOffset, valueScratch);
           ValuesDoubleRangeAggregator.combine(state, groupId, valueValue);
         }
@@ -144,6 +148,7 @@ public final class ValuesDoubleRangeGroupingAggregatorFunction implements Groupi
   private void addRawInput(int positionOffset, IntBigArrayBlock groups,
       DoubleRangeBlock valueBlock) {
     DoubleRangeBlockBuilder.DoubleRange valueScratch = new DoubleRangeBlockBuilder.DoubleRange();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -159,6 +164,9 @@ public final class ValuesDoubleRangeGroupingAggregatorFunction implements Groupi
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           DoubleRangeBlockBuilder.DoubleRange valueValue = valueBlock.getDoubleRange(valueOffset, valueScratch);
           ValuesDoubleRangeAggregator.combine(state, groupId, valueValue);
         }
@@ -201,6 +209,7 @@ public final class ValuesDoubleRangeGroupingAggregatorFunction implements Groupi
 
   private void addRawInput(int positionOffset, IntVector groups, DoubleRangeBlock valueBlock) {
     DoubleRangeBlockBuilder.DoubleRange valueScratch = new DoubleRangeBlockBuilder.DoubleRange();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (valueBlock.isNull(valuesPosition)) {
@@ -210,6 +219,9 @@ public final class ValuesDoubleRangeGroupingAggregatorFunction implements Groupi
       int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
       int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         DoubleRangeBlockBuilder.DoubleRange valueValue = valueBlock.getDoubleRange(valueOffset, valueScratch);
         ValuesDoubleRangeAggregator.combine(state, groupId, valueValue);
       }

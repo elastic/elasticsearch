@@ -146,22 +146,30 @@ public final class LastBytesRefByTimestampAggregatorFunction implements Aggregat
 
   private void addRawBlock(BytesRefBlock valueBlock, LongBlock timestampBlock) {
     BytesRef valueScratch = new BytesRef();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean timestampNullElements = timestampBlock.mayHaveNullElements();
     for (int p = 0; p < valueBlock.getPositionCount(); p++) {
       int valueValueCount = valueBlock.getValueCount(p);
-      if (valueValueCount == 0) {
+      if (valueValueCount == 0 || (valueNullElements && valueBlock.nullElementCount(p) == valueValueCount)) {
         continue;
       }
       int timestampValueCount = timestampBlock.getValueCount(p);
-      if (timestampValueCount == 0) {
+      if (timestampValueCount == 0 || (timestampNullElements && timestampBlock.nullElementCount(p) == timestampValueCount)) {
         continue;
       }
       int valueStart = valueBlock.getFirstValueIndex(p);
       int valueEnd = valueStart + valueValueCount;
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         BytesRef valueValue = valueBlock.getBytesRef(valueOffset, valueScratch);
         int timestampStart = timestampBlock.getFirstValueIndex(p);
         int timestampEnd = timestampStart + timestampValueCount;
         for (int timestampOffset = timestampStart; timestampOffset < timestampEnd; timestampOffset++) {
+          if (timestampNullElements && timestampBlock.isNullElement(timestampOffset)) {
+            continue;
+          }
           long timestampValue = timestampBlock.getLong(timestampOffset);
           // Check seen in every iteration to save on complexity in the Block path
           if (state.seen()) {
@@ -177,25 +185,33 @@ public final class LastBytesRefByTimestampAggregatorFunction implements Aggregat
 
   private void addRawBlock(BytesRefBlock valueBlock, LongBlock timestampBlock, BooleanVector mask) {
     BytesRef valueScratch = new BytesRef();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean timestampNullElements = timestampBlock.mayHaveNullElements();
     for (int p = 0; p < valueBlock.getPositionCount(); p++) {
       if (mask.getBoolean(p) == false) {
         continue;
       }
       int valueValueCount = valueBlock.getValueCount(p);
-      if (valueValueCount == 0) {
+      if (valueValueCount == 0 || (valueNullElements && valueBlock.nullElementCount(p) == valueValueCount)) {
         continue;
       }
       int timestampValueCount = timestampBlock.getValueCount(p);
-      if (timestampValueCount == 0) {
+      if (timestampValueCount == 0 || (timestampNullElements && timestampBlock.nullElementCount(p) == timestampValueCount)) {
         continue;
       }
       int valueStart = valueBlock.getFirstValueIndex(p);
       int valueEnd = valueStart + valueValueCount;
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         BytesRef valueValue = valueBlock.getBytesRef(valueOffset, valueScratch);
         int timestampStart = timestampBlock.getFirstValueIndex(p);
         int timestampEnd = timestampStart + timestampValueCount;
         for (int timestampOffset = timestampStart; timestampOffset < timestampEnd; timestampOffset++) {
+          if (timestampNullElements && timestampBlock.isNullElement(timestampOffset)) {
+            continue;
+          }
           long timestampValue = timestampBlock.getLong(timestampOffset);
           // Check seen in every iteration to save on complexity in the Block path
           if (state.seen()) {

@@ -171,12 +171,47 @@ public record StandardArgument(TypeName type, String name) implements Argument {
         builder.addStatement("baseRamBytesUsed += $L.baseRamBytesUsed()", name);
     }
 
+    private String nullElementsName() {
+        return name + "NullElements";
+    }
+
+    @Override
+    public void declareNullElements(MethodSpec.Builder builder) {
+        builder.addStatement("boolean $L = $L.mayHaveNullElements()", nullElementsName(), blockName());
+    }
+
+    /**
+     * Skips the position when it holds no value, as an aggregation skips {@code null}: no slots, or only {@code null}
+     * elements, so {@code [null]} is not counted as seen.
+     */
+    @Override
+    public void addContinueIfPositionHasNoValueBlock(MethodSpec.Builder builder) {
+        builder.addStatement("int $LValueCount = $L.getValueCount(p)", name(), blockName());
+        builder.beginControlFlow(
+            "if ($LValueCount == 0 || ($L && $L.nullElementCount(p) == $LValueCount))",
+            name(),
+            nullElementsName(),
+            blockName(),
+            name()
+        );
+        builder.addStatement("continue");
+        builder.endControlFlow();
+    }
+
     @Override
     public void startBlockProcessingLoop(MethodSpec.Builder builder) {
         builder.addStatement("int $L = $L.getFirstValueIndex(p)", startName(), blockName());
         builder.addStatement("int $L = $L + $LValueCount", endName(), startName(), name());
         builder.beginControlFlow("for (int $L = $L; $L < $L; $L++)", offsetName(), startName(), offsetName(), endName(), offsetName());
+        skipNullElement(builder);
         read(builder, blockName(), offsetName());
+    }
+
+    /** Skips the value slot at the loop offset when it is a {@code null} element: an aggregation skips nulls. */
+    public void skipNullElement(MethodSpec.Builder builder) {
+        builder.beginControlFlow("if ($L && $L.isNullElement($L))", nullElementsName(), blockName(), offsetName());
+        builder.addStatement("continue");
+        builder.endControlFlow();
     }
 
     @Override

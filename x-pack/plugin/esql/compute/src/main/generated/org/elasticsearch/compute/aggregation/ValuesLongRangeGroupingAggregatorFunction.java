@@ -86,6 +86,7 @@ public final class ValuesLongRangeGroupingAggregatorFunction implements Grouping
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, LongRangeBlock vBlock) {
     LongRangeBlockBuilder.LongRange vScratch = new LongRangeBlockBuilder.LongRange();
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -101,6 +102,9 @@ public final class ValuesLongRangeGroupingAggregatorFunction implements Grouping
         int vStart = vBlock.getFirstValueIndex(valuesPosition);
         int vEnd = vStart + vBlock.getValueCount(valuesPosition);
         for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+          if (vNullElements && vBlock.isNullElement(vOffset)) {
+            continue;
+          }
           LongRangeBlockBuilder.LongRange vValue = vBlock.getLongRange(vOffset, vScratch);
           ValuesLongRangeAggregator.combine(state, groupId, vValue);
         }
@@ -143,6 +147,7 @@ public final class ValuesLongRangeGroupingAggregatorFunction implements Grouping
 
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, LongRangeBlock vBlock) {
     LongRangeBlockBuilder.LongRange vScratch = new LongRangeBlockBuilder.LongRange();
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -158,6 +163,9 @@ public final class ValuesLongRangeGroupingAggregatorFunction implements Grouping
         int vStart = vBlock.getFirstValueIndex(valuesPosition);
         int vEnd = vStart + vBlock.getValueCount(valuesPosition);
         for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+          if (vNullElements && vBlock.isNullElement(vOffset)) {
+            continue;
+          }
           LongRangeBlockBuilder.LongRange vValue = vBlock.getLongRange(vOffset, vScratch);
           ValuesLongRangeAggregator.combine(state, groupId, vValue);
         }
@@ -200,6 +208,7 @@ public final class ValuesLongRangeGroupingAggregatorFunction implements Grouping
 
   private void addRawInput(int positionOffset, IntVector groups, LongRangeBlock vBlock) {
     LongRangeBlockBuilder.LongRange vScratch = new LongRangeBlockBuilder.LongRange();
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (vBlock.isNull(valuesPosition)) {
@@ -209,6 +218,9 @@ public final class ValuesLongRangeGroupingAggregatorFunction implements Grouping
       int vStart = vBlock.getFirstValueIndex(valuesPosition);
       int vEnd = vStart + vBlock.getValueCount(valuesPosition);
       for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+        if (vNullElements && vBlock.isNullElement(vOffset)) {
+          continue;
+        }
         LongRangeBlockBuilder.LongRange vValue = vBlock.getLongRange(vOffset, vScratch);
         ValuesLongRangeAggregator.combine(state, groupId, vValue);
       }

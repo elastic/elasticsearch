@@ -283,3 +283,16 @@ ROW x = [5, null], b = [true, null]
 i:boolean | a:boolean | o:boolean | c:integer
 null      | null      | true      | 2
 ;
+
+// Aggregations skip null elements as they skip null rows; a column of only null elements aggregates to null.
+statsSkipsNullElements
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [1, null, 3]
+| EVAL n = MV_SLICE(x, 1, 1)
+| STATS s = SUM(x), mn = MIN(x), mx = MAX(x), a = AVG(x), c = COUNT(x), sn = SUM(n), cn = COUNT(n)
+;
+
+s:long | mn:integer | mx:integer | a:double | c:long | sn:long | cn:long
+4      | 1          | 3          | 2.0      | 2      | null    | 0
+;

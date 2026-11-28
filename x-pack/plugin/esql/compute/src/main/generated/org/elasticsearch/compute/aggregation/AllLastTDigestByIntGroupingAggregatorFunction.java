@@ -128,6 +128,8 @@ public final class AllLastTDigestByIntGroupingAggregatorFunction implements Grou
   private void addRawInput(int positionOffset, IntArrayBlock groups, TDigestBlock valueBlock,
       IntBlock sortKeyBlock) {
     TDigestHolder valueScratch = new TDigestHolder();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean sortKeyNullElements = sortKeyBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -146,10 +148,16 @@ public final class AllLastTDigestByIntGroupingAggregatorFunction implements Grou
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           TDigestHolder valueValue = valueBlock.getTDigestHolder(valueOffset, valueScratch);
           int sortKeyStart = sortKeyBlock.getFirstValueIndex(valuesPosition);
           int sortKeyEnd = sortKeyStart + sortKeyBlock.getValueCount(valuesPosition);
           for (int sortKeyOffset = sortKeyStart; sortKeyOffset < sortKeyEnd; sortKeyOffset++) {
+            if (sortKeyNullElements && sortKeyBlock.isNullElement(sortKeyOffset)) {
+              continue;
+            }
             int sortKeyValue = sortKeyBlock.getInt(sortKeyOffset);
             AllLastTDigestByIntAggregator.combine(state, groupId, valueValue, sortKeyValue);
           }
@@ -161,6 +169,7 @@ public final class AllLastTDigestByIntGroupingAggregatorFunction implements Grou
   private void addRawInput(int positionOffset, IntArrayBlock groups, TDigestBlock valueBlock,
       IntVector sortKeyVector) {
     TDigestHolder valueScratch = new TDigestHolder();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -174,6 +183,9 @@ public final class AllLastTDigestByIntGroupingAggregatorFunction implements Grou
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           TDigestHolder valueValue = valueBlock.getTDigestHolder(valueOffset, valueScratch);
           AllLastTDigestByIntAggregator.combine(state, groupId, valueValue, sortKeyValue);
         }
@@ -245,6 +257,8 @@ public final class AllLastTDigestByIntGroupingAggregatorFunction implements Grou
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, TDigestBlock valueBlock,
       IntBlock sortKeyBlock) {
     TDigestHolder valueScratch = new TDigestHolder();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean sortKeyNullElements = sortKeyBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -263,10 +277,16 @@ public final class AllLastTDigestByIntGroupingAggregatorFunction implements Grou
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           TDigestHolder valueValue = valueBlock.getTDigestHolder(valueOffset, valueScratch);
           int sortKeyStart = sortKeyBlock.getFirstValueIndex(valuesPosition);
           int sortKeyEnd = sortKeyStart + sortKeyBlock.getValueCount(valuesPosition);
           for (int sortKeyOffset = sortKeyStart; sortKeyOffset < sortKeyEnd; sortKeyOffset++) {
+            if (sortKeyNullElements && sortKeyBlock.isNullElement(sortKeyOffset)) {
+              continue;
+            }
             int sortKeyValue = sortKeyBlock.getInt(sortKeyOffset);
             AllLastTDigestByIntAggregator.combine(state, groupId, valueValue, sortKeyValue);
           }
@@ -278,6 +298,7 @@ public final class AllLastTDigestByIntGroupingAggregatorFunction implements Grou
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, TDigestBlock valueBlock,
       IntVector sortKeyVector) {
     TDigestHolder valueScratch = new TDigestHolder();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -291,6 +312,9 @@ public final class AllLastTDigestByIntGroupingAggregatorFunction implements Grou
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           TDigestHolder valueValue = valueBlock.getTDigestHolder(valueOffset, valueScratch);
           AllLastTDigestByIntAggregator.combine(state, groupId, valueValue, sortKeyValue);
         }
@@ -362,6 +386,8 @@ public final class AllLastTDigestByIntGroupingAggregatorFunction implements Grou
   private void addRawInput(int positionOffset, IntVector groups, TDigestBlock valueBlock,
       IntBlock sortKeyBlock) {
     TDigestHolder valueScratch = new TDigestHolder();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean sortKeyNullElements = sortKeyBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (valueBlock.isNull(valuesPosition)) {
@@ -374,10 +400,16 @@ public final class AllLastTDigestByIntGroupingAggregatorFunction implements Grou
       int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
       int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         TDigestHolder valueValue = valueBlock.getTDigestHolder(valueOffset, valueScratch);
         int sortKeyStart = sortKeyBlock.getFirstValueIndex(valuesPosition);
         int sortKeyEnd = sortKeyStart + sortKeyBlock.getValueCount(valuesPosition);
         for (int sortKeyOffset = sortKeyStart; sortKeyOffset < sortKeyEnd; sortKeyOffset++) {
+          if (sortKeyNullElements && sortKeyBlock.isNullElement(sortKeyOffset)) {
+            continue;
+          }
           int sortKeyValue = sortKeyBlock.getInt(sortKeyOffset);
           AllLastTDigestByIntAggregator.combine(state, groupId, valueValue, sortKeyValue);
         }
@@ -388,6 +420,7 @@ public final class AllLastTDigestByIntGroupingAggregatorFunction implements Grou
   private void addRawInput(int positionOffset, IntVector groups, TDigestBlock valueBlock,
       IntVector sortKeyVector) {
     TDigestHolder valueScratch = new TDigestHolder();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       int groupId = groups.getInt(groupPosition);
@@ -395,6 +428,9 @@ public final class AllLastTDigestByIntGroupingAggregatorFunction implements Grou
       int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
       int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         TDigestHolder valueValue = valueBlock.getTDigestHolder(valueOffset, valueScratch);
         AllLastTDigestByIntAggregator.combine(state, groupId, valueValue, sortKeyValue);
       }

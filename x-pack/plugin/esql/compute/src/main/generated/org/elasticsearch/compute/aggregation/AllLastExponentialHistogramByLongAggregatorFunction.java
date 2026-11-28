@@ -77,22 +77,30 @@ public final class AllLastExponentialHistogramByLongAggregatorFunction implement
 
   private void addRawBlock(ExponentialHistogramBlock valueBlock, LongBlock sortKeyBlock) {
     ExponentialHistogramScratch valueScratch = new ExponentialHistogramScratch();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean sortKeyNullElements = sortKeyBlock.mayHaveNullElements();
     for (int p = 0; p < valueBlock.getPositionCount(); p++) {
       int valueValueCount = valueBlock.getValueCount(p);
-      if (valueValueCount == 0) {
+      if (valueValueCount == 0 || (valueNullElements && valueBlock.nullElementCount(p) == valueValueCount)) {
         continue;
       }
       int sortKeyValueCount = sortKeyBlock.getValueCount(p);
-      if (sortKeyValueCount == 0) {
+      if (sortKeyValueCount == 0 || (sortKeyNullElements && sortKeyBlock.nullElementCount(p) == sortKeyValueCount)) {
         continue;
       }
       int valueStart = valueBlock.getFirstValueIndex(p);
       int valueEnd = valueStart + valueValueCount;
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         ExponentialHistogram valueValue = valueBlock.getExponentialHistogram(valueOffset, valueScratch);
         int sortKeyStart = sortKeyBlock.getFirstValueIndex(p);
         int sortKeyEnd = sortKeyStart + sortKeyValueCount;
         for (int sortKeyOffset = sortKeyStart; sortKeyOffset < sortKeyEnd; sortKeyOffset++) {
+          if (sortKeyNullElements && sortKeyBlock.isNullElement(sortKeyOffset)) {
+            continue;
+          }
           long sortKeyValue = sortKeyBlock.getLong(sortKeyOffset);
           AllLastExponentialHistogramByLongAggregator.combine(state, valueValue, sortKeyValue);
         }
@@ -103,25 +111,33 @@ public final class AllLastExponentialHistogramByLongAggregatorFunction implement
   private void addRawBlock(ExponentialHistogramBlock valueBlock, LongBlock sortKeyBlock,
       BooleanVector mask) {
     ExponentialHistogramScratch valueScratch = new ExponentialHistogramScratch();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean sortKeyNullElements = sortKeyBlock.mayHaveNullElements();
     for (int p = 0; p < valueBlock.getPositionCount(); p++) {
       if (mask.getBoolean(p) == false) {
         continue;
       }
       int valueValueCount = valueBlock.getValueCount(p);
-      if (valueValueCount == 0) {
+      if (valueValueCount == 0 || (valueNullElements && valueBlock.nullElementCount(p) == valueValueCount)) {
         continue;
       }
       int sortKeyValueCount = sortKeyBlock.getValueCount(p);
-      if (sortKeyValueCount == 0) {
+      if (sortKeyValueCount == 0 || (sortKeyNullElements && sortKeyBlock.nullElementCount(p) == sortKeyValueCount)) {
         continue;
       }
       int valueStart = valueBlock.getFirstValueIndex(p);
       int valueEnd = valueStart + valueValueCount;
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         ExponentialHistogram valueValue = valueBlock.getExponentialHistogram(valueOffset, valueScratch);
         int sortKeyStart = sortKeyBlock.getFirstValueIndex(p);
         int sortKeyEnd = sortKeyStart + sortKeyValueCount;
         for (int sortKeyOffset = sortKeyStart; sortKeyOffset < sortKeyEnd; sortKeyOffset++) {
+          if (sortKeyNullElements && sortKeyBlock.isNullElement(sortKeyOffset)) {
+            continue;
+          }
           long sortKeyValue = sortKeyBlock.getLong(sortKeyOffset);
           AllLastExponentialHistogramByLongAggregator.combine(state, valueValue, sortKeyValue);
         }

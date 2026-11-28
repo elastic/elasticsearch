@@ -114,6 +114,7 @@ public final class MaxBytesRefGroupingAggregatorFunction implements GroupingAggr
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, BytesRefBlock valueBlock) {
     BytesRef valueScratch = new BytesRef();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -129,6 +130,9 @@ public final class MaxBytesRefGroupingAggregatorFunction implements GroupingAggr
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           BytesRef valueValue = valueBlock.getBytesRef(valueOffset, valueScratch);
           MaxBytesRefAggregator.combine(state, groupId, valueValue);
         }
@@ -202,6 +206,7 @@ public final class MaxBytesRefGroupingAggregatorFunction implements GroupingAggr
 
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, BytesRefBlock valueBlock) {
     BytesRef valueScratch = new BytesRef();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -217,6 +222,9 @@ public final class MaxBytesRefGroupingAggregatorFunction implements GroupingAggr
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           BytesRef valueValue = valueBlock.getBytesRef(valueOffset, valueScratch);
           MaxBytesRefAggregator.combine(state, groupId, valueValue);
         }
@@ -291,6 +299,7 @@ public final class MaxBytesRefGroupingAggregatorFunction implements GroupingAggr
 
   private void addRawInput(int positionOffset, IntVector groups, BytesRefBlock valueBlock) {
     BytesRef valueScratch = new BytesRef();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (valueBlock.isNull(valuesPosition)) {
@@ -300,6 +309,9 @@ public final class MaxBytesRefGroupingAggregatorFunction implements GroupingAggr
       int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
       int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         BytesRef valueValue = valueBlock.getBytesRef(valueOffset, valueScratch);
         MaxBytesRefAggregator.combine(state, groupId, valueValue);
       }

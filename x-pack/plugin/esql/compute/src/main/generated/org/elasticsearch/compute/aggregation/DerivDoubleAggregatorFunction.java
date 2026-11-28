@@ -234,22 +234,30 @@ public final class DerivDoubleAggregatorFunction implements AggregatorFunction {
   }
 
   private void addRawBlock(DoubleBlock valueBlock, LongBlock timestampBlock) {
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean timestampNullElements = timestampBlock.mayHaveNullElements();
     for (int p = 0; p < valueBlock.getPositionCount(); p++) {
       int valueValueCount = valueBlock.getValueCount(p);
-      if (valueValueCount == 0) {
+      if (valueValueCount == 0 || (valueNullElements && valueBlock.nullElementCount(p) == valueValueCount)) {
         continue;
       }
       int timestampValueCount = timestampBlock.getValueCount(p);
-      if (timestampValueCount == 0) {
+      if (timestampValueCount == 0 || (timestampNullElements && timestampBlock.nullElementCount(p) == timestampValueCount)) {
         continue;
       }
       int valueStart = valueBlock.getFirstValueIndex(p);
       int valueEnd = valueStart + valueValueCount;
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         double valueValue = valueBlock.getDouble(valueOffset);
         int timestampStart = timestampBlock.getFirstValueIndex(p);
         int timestampEnd = timestampStart + timestampValueCount;
         for (int timestampOffset = timestampStart; timestampOffset < timestampEnd; timestampOffset++) {
+          if (timestampNullElements && timestampBlock.isNullElement(timestampOffset)) {
+            continue;
+          }
           long timestampValue = timestampBlock.getLong(timestampOffset);
           DerivDoubleAggregator.combine(state, valueValue, timestampValue);
         }
@@ -258,25 +266,33 @@ public final class DerivDoubleAggregatorFunction implements AggregatorFunction {
   }
 
   private void addRawBlock(DoubleBlock valueBlock, LongBlock timestampBlock, BooleanVector mask) {
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean timestampNullElements = timestampBlock.mayHaveNullElements();
     for (int p = 0; p < valueBlock.getPositionCount(); p++) {
       if (mask.getBoolean(p) == false) {
         continue;
       }
       int valueValueCount = valueBlock.getValueCount(p);
-      if (valueValueCount == 0) {
+      if (valueValueCount == 0 || (valueNullElements && valueBlock.nullElementCount(p) == valueValueCount)) {
         continue;
       }
       int timestampValueCount = timestampBlock.getValueCount(p);
-      if (timestampValueCount == 0) {
+      if (timestampValueCount == 0 || (timestampNullElements && timestampBlock.nullElementCount(p) == timestampValueCount)) {
         continue;
       }
       int valueStart = valueBlock.getFirstValueIndex(p);
       int valueEnd = valueStart + valueValueCount;
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         double valueValue = valueBlock.getDouble(valueOffset);
         int timestampStart = timestampBlock.getFirstValueIndex(p);
         int timestampEnd = timestampStart + timestampValueCount;
         for (int timestampOffset = timestampStart; timestampOffset < timestampEnd; timestampOffset++) {
+          if (timestampNullElements && timestampBlock.isNullElement(timestampOffset)) {
+            continue;
+          }
           long timestampValue = timestampBlock.getLong(timestampOffset);
           DerivDoubleAggregator.combine(state, valueValue, timestampValue);
         }

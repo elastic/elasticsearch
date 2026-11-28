@@ -183,14 +183,18 @@ public final class MedianAbsoluteDeviationFloatAggregatorFunction implements Agg
   }
 
   private void addRawBlock(FloatBlock vBlock) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int p = 0; p < vBlock.getPositionCount(); p++) {
       int vValueCount = vBlock.getValueCount(p);
-      if (vValueCount == 0) {
+      if (vValueCount == 0 || (vNullElements && vBlock.nullElementCount(p) == vValueCount)) {
         continue;
       }
       int vStart = vBlock.getFirstValueIndex(p);
       int vEnd = vStart + vValueCount;
       for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+        if (vNullElements && vBlock.isNullElement(vOffset)) {
+          continue;
+        }
         float vValue = vBlock.getFloat(vOffset);
         MedianAbsoluteDeviationFloatAggregator.combine(state, vValue);
       }
@@ -198,17 +202,21 @@ public final class MedianAbsoluteDeviationFloatAggregatorFunction implements Agg
   }
 
   private void addRawBlock(FloatBlock vBlock, BooleanVector mask) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int p = 0; p < vBlock.getPositionCount(); p++) {
       if (mask.getBoolean(p) == false) {
         continue;
       }
       int vValueCount = vBlock.getValueCount(p);
-      if (vValueCount == 0) {
+      if (vValueCount == 0 || (vNullElements && vBlock.nullElementCount(p) == vValueCount)) {
         continue;
       }
       int vStart = vBlock.getFirstValueIndex(p);
       int vEnd = vStart + vValueCount;
       for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+        if (vNullElements && vBlock.isNullElement(vOffset)) {
+          continue;
+        }
         float vValue = vBlock.getFloat(vOffset);
         MedianAbsoluteDeviationFloatAggregator.combine(state, vValue);
       }

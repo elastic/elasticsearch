@@ -234,22 +234,30 @@ public final class TopDoubleFloatAggregatorFunction implements AggregatorFunctio
   }
 
   private void addRawBlock(DoubleBlock vBlock, FloatBlock outputValueBlock) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
+    boolean outputValueNullElements = outputValueBlock.mayHaveNullElements();
     for (int p = 0; p < vBlock.getPositionCount(); p++) {
       int vValueCount = vBlock.getValueCount(p);
-      if (vValueCount == 0) {
+      if (vValueCount == 0 || (vNullElements && vBlock.nullElementCount(p) == vValueCount)) {
         continue;
       }
       int outputValueValueCount = outputValueBlock.getValueCount(p);
-      if (outputValueValueCount == 0) {
+      if (outputValueValueCount == 0 || (outputValueNullElements && outputValueBlock.nullElementCount(p) == outputValueValueCount)) {
         continue;
       }
       int vStart = vBlock.getFirstValueIndex(p);
       int vEnd = vStart + vValueCount;
       for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+        if (vNullElements && vBlock.isNullElement(vOffset)) {
+          continue;
+        }
         double vValue = vBlock.getDouble(vOffset);
         int outputValueStart = outputValueBlock.getFirstValueIndex(p);
         int outputValueEnd = outputValueStart + outputValueValueCount;
         for (int outputValueOffset = outputValueStart; outputValueOffset < outputValueEnd; outputValueOffset++) {
+          if (outputValueNullElements && outputValueBlock.isNullElement(outputValueOffset)) {
+            continue;
+          }
           float outputValueValue = outputValueBlock.getFloat(outputValueOffset);
           TopDoubleFloatAggregator.combine(state, vValue, outputValueValue);
         }
@@ -258,25 +266,33 @@ public final class TopDoubleFloatAggregatorFunction implements AggregatorFunctio
   }
 
   private void addRawBlock(DoubleBlock vBlock, FloatBlock outputValueBlock, BooleanVector mask) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
+    boolean outputValueNullElements = outputValueBlock.mayHaveNullElements();
     for (int p = 0; p < vBlock.getPositionCount(); p++) {
       if (mask.getBoolean(p) == false) {
         continue;
       }
       int vValueCount = vBlock.getValueCount(p);
-      if (vValueCount == 0) {
+      if (vValueCount == 0 || (vNullElements && vBlock.nullElementCount(p) == vValueCount)) {
         continue;
       }
       int outputValueValueCount = outputValueBlock.getValueCount(p);
-      if (outputValueValueCount == 0) {
+      if (outputValueValueCount == 0 || (outputValueNullElements && outputValueBlock.nullElementCount(p) == outputValueValueCount)) {
         continue;
       }
       int vStart = vBlock.getFirstValueIndex(p);
       int vEnd = vStart + vValueCount;
       for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+        if (vNullElements && vBlock.isNullElement(vOffset)) {
+          continue;
+        }
         double vValue = vBlock.getDouble(vOffset);
         int outputValueStart = outputValueBlock.getFirstValueIndex(p);
         int outputValueEnd = outputValueStart + outputValueValueCount;
         for (int outputValueOffset = outputValueStart; outputValueOffset < outputValueEnd; outputValueOffset++) {
+          if (outputValueNullElements && outputValueBlock.isNullElement(outputValueOffset)) {
+            continue;
+          }
           float outputValueValue = outputValueBlock.getFloat(outputValueOffset);
           TopDoubleFloatAggregator.combine(state, vValue, outputValueValue);
         }

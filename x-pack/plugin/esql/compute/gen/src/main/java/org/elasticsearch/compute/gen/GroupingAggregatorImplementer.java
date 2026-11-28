@@ -561,6 +561,11 @@ public class GroupingAggregatorImplementer {
             }
         }
 
+        for (Argument a : aggParams) {
+            if (a instanceof StandardArgument && (valuesAreVector == false || a.supportsVectorReadAccess() == false)) {
+                a.declareNullElements(builder);
+            }
+        }
         builder.beginControlFlow("for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++)");
         {
             if (groupsIsBlock) {
@@ -613,6 +618,7 @@ public class GroupingAggregatorImplementer {
                         a.endName(),
                         a.offsetName()
                     );
+                    ((StandardArgument) a).skipNullElement(builder);
                     a.read(builder, a.blockName(), a.offsetName());
                 }
             }

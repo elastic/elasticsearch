@@ -190,14 +190,18 @@ public final class StdDevLongAggregatorFunction implements AggregatorFunction {
   }
 
   private void addRawBlock(LongBlock valueBlock) {
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int p = 0; p < valueBlock.getPositionCount(); p++) {
       int valueValueCount = valueBlock.getValueCount(p);
-      if (valueValueCount == 0) {
+      if (valueValueCount == 0 || (valueNullElements && valueBlock.nullElementCount(p) == valueValueCount)) {
         continue;
       }
       int valueStart = valueBlock.getFirstValueIndex(p);
       int valueEnd = valueStart + valueValueCount;
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         long valueValue = valueBlock.getLong(valueOffset);
         StdDevLongAggregator.combine(state, valueValue);
       }
@@ -205,17 +209,21 @@ public final class StdDevLongAggregatorFunction implements AggregatorFunction {
   }
 
   private void addRawBlock(LongBlock valueBlock, BooleanVector mask) {
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int p = 0; p < valueBlock.getPositionCount(); p++) {
       if (mask.getBoolean(p) == false) {
         continue;
       }
       int valueValueCount = valueBlock.getValueCount(p);
-      if (valueValueCount == 0) {
+      if (valueValueCount == 0 || (valueNullElements && valueBlock.nullElementCount(p) == valueValueCount)) {
         continue;
       }
       int valueStart = valueBlock.getFirstValueIndex(p);
       int valueEnd = valueStart + valueValueCount;
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         long valueValue = valueBlock.getLong(valueOffset);
         StdDevLongAggregator.combine(state, valueValue);
       }

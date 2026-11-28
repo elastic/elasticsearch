@@ -158,6 +158,8 @@ public final class PromqlHistogramFractionGroupingAggregatorFunction implements 
   private void addRawInput(int positionOffset, IntArrayBlock groups, DoubleBlock countBlock,
       BytesRefBlock upperBoundBlock) {
     BytesRef upperBoundScratch = new BytesRef();
+    boolean countNullElements = countBlock.mayHaveNullElements();
+    boolean upperBoundNullElements = upperBoundBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -176,10 +178,16 @@ public final class PromqlHistogramFractionGroupingAggregatorFunction implements 
         int countStart = countBlock.getFirstValueIndex(valuesPosition);
         int countEnd = countStart + countBlock.getValueCount(valuesPosition);
         for (int countOffset = countStart; countOffset < countEnd; countOffset++) {
+          if (countNullElements && countBlock.isNullElement(countOffset)) {
+            continue;
+          }
           double countValue = countBlock.getDouble(countOffset);
           int upperBoundStart = upperBoundBlock.getFirstValueIndex(valuesPosition);
           int upperBoundEnd = upperBoundStart + upperBoundBlock.getValueCount(valuesPosition);
           for (int upperBoundOffset = upperBoundStart; upperBoundOffset < upperBoundEnd; upperBoundOffset++) {
+            if (upperBoundNullElements && upperBoundBlock.isNullElement(upperBoundOffset)) {
+              continue;
+            }
             BytesRef upperBoundValue = upperBoundBlock.getBytesRef(upperBoundOffset, upperBoundScratch);
             PromqlHistogramFractionAggregator.combine(state, groupId, countValue, upperBoundValue);
           }
@@ -219,6 +227,8 @@ public final class PromqlHistogramFractionGroupingAggregatorFunction implements 
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, DoubleBlock countBlock,
       BytesRefBlock upperBoundBlock) {
     BytesRef upperBoundScratch = new BytesRef();
+    boolean countNullElements = countBlock.mayHaveNullElements();
+    boolean upperBoundNullElements = upperBoundBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -237,10 +247,16 @@ public final class PromqlHistogramFractionGroupingAggregatorFunction implements 
         int countStart = countBlock.getFirstValueIndex(valuesPosition);
         int countEnd = countStart + countBlock.getValueCount(valuesPosition);
         for (int countOffset = countStart; countOffset < countEnd; countOffset++) {
+          if (countNullElements && countBlock.isNullElement(countOffset)) {
+            continue;
+          }
           double countValue = countBlock.getDouble(countOffset);
           int upperBoundStart = upperBoundBlock.getFirstValueIndex(valuesPosition);
           int upperBoundEnd = upperBoundStart + upperBoundBlock.getValueCount(valuesPosition);
           for (int upperBoundOffset = upperBoundStart; upperBoundOffset < upperBoundEnd; upperBoundOffset++) {
+            if (upperBoundNullElements && upperBoundBlock.isNullElement(upperBoundOffset)) {
+              continue;
+            }
             BytesRef upperBoundValue = upperBoundBlock.getBytesRef(upperBoundOffset, upperBoundScratch);
             PromqlHistogramFractionAggregator.combine(state, groupId, countValue, upperBoundValue);
           }
@@ -280,6 +296,8 @@ public final class PromqlHistogramFractionGroupingAggregatorFunction implements 
   private void addRawInput(int positionOffset, IntVector groups, DoubleBlock countBlock,
       BytesRefBlock upperBoundBlock) {
     BytesRef upperBoundScratch = new BytesRef();
+    boolean countNullElements = countBlock.mayHaveNullElements();
+    boolean upperBoundNullElements = upperBoundBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (countBlock.isNull(valuesPosition)) {
@@ -292,10 +310,16 @@ public final class PromqlHistogramFractionGroupingAggregatorFunction implements 
       int countStart = countBlock.getFirstValueIndex(valuesPosition);
       int countEnd = countStart + countBlock.getValueCount(valuesPosition);
       for (int countOffset = countStart; countOffset < countEnd; countOffset++) {
+        if (countNullElements && countBlock.isNullElement(countOffset)) {
+          continue;
+        }
         double countValue = countBlock.getDouble(countOffset);
         int upperBoundStart = upperBoundBlock.getFirstValueIndex(valuesPosition);
         int upperBoundEnd = upperBoundStart + upperBoundBlock.getValueCount(valuesPosition);
         for (int upperBoundOffset = upperBoundStart; upperBoundOffset < upperBoundEnd; upperBoundOffset++) {
+          if (upperBoundNullElements && upperBoundBlock.isNullElement(upperBoundOffset)) {
+            continue;
+          }
           BytesRef upperBoundValue = upperBoundBlock.getBytesRef(upperBoundOffset, upperBoundScratch);
           PromqlHistogramFractionAggregator.combine(state, groupId, countValue, upperBoundValue);
         }

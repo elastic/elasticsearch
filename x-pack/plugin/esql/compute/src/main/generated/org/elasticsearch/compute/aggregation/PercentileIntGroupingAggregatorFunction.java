@@ -117,6 +117,7 @@ public final class PercentileIntGroupingAggregatorFunction implements GroupingAg
   }
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, IntBlock vBlock) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -132,6 +133,9 @@ public final class PercentileIntGroupingAggregatorFunction implements GroupingAg
         int vStart = vBlock.getFirstValueIndex(valuesPosition);
         int vEnd = vStart + vBlock.getValueCount(valuesPosition);
         for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+          if (vNullElements && vBlock.isNullElement(vOffset)) {
+            continue;
+          }
           int vValue = vBlock.getInt(vOffset);
           PercentileIntAggregator.combine(state, groupId, vValue);
         }
@@ -189,6 +193,7 @@ public final class PercentileIntGroupingAggregatorFunction implements GroupingAg
   }
 
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, IntBlock vBlock) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -204,6 +209,9 @@ public final class PercentileIntGroupingAggregatorFunction implements GroupingAg
         int vStart = vBlock.getFirstValueIndex(valuesPosition);
         int vEnd = vStart + vBlock.getValueCount(valuesPosition);
         for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+          if (vNullElements && vBlock.isNullElement(vOffset)) {
+            continue;
+          }
           int vValue = vBlock.getInt(vOffset);
           PercentileIntAggregator.combine(state, groupId, vValue);
         }
@@ -261,6 +269,7 @@ public final class PercentileIntGroupingAggregatorFunction implements GroupingAg
   }
 
   private void addRawInput(int positionOffset, IntVector groups, IntBlock vBlock) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (vBlock.isNull(valuesPosition)) {
@@ -270,6 +279,9 @@ public final class PercentileIntGroupingAggregatorFunction implements GroupingAg
       int vStart = vBlock.getFirstValueIndex(valuesPosition);
       int vEnd = vStart + vBlock.getValueCount(valuesPosition);
       for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+        if (vNullElements && vBlock.isNullElement(vOffset)) {
+          continue;
+        }
         int vValue = vBlock.getInt(vOffset);
         PercentileIntAggregator.combine(state, groupId, vValue);
       }

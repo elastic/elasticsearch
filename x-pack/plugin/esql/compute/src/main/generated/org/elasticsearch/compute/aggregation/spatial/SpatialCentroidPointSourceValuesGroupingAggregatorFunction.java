@@ -127,6 +127,7 @@ public final class SpatialCentroidPointSourceValuesGroupingAggregatorFunction im
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, BytesRefBlock wkbBlock) {
     BytesRef wkbScratch = new BytesRef();
+    boolean wkbNullElements = wkbBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -142,6 +143,9 @@ public final class SpatialCentroidPointSourceValuesGroupingAggregatorFunction im
         int wkbStart = wkbBlock.getFirstValueIndex(valuesPosition);
         int wkbEnd = wkbStart + wkbBlock.getValueCount(valuesPosition);
         for (int wkbOffset = wkbStart; wkbOffset < wkbEnd; wkbOffset++) {
+          if (wkbNullElements && wkbBlock.isNullElement(wkbOffset)) {
+            continue;
+          }
           BytesRef wkbValue = wkbBlock.getBytesRef(wkbOffset, wkbScratch);
           SpatialCentroidPointSourceValuesAggregator.combine(state, groupId, wkbValue);
         }
@@ -257,6 +261,7 @@ public final class SpatialCentroidPointSourceValuesGroupingAggregatorFunction im
 
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, BytesRefBlock wkbBlock) {
     BytesRef wkbScratch = new BytesRef();
+    boolean wkbNullElements = wkbBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -272,6 +277,9 @@ public final class SpatialCentroidPointSourceValuesGroupingAggregatorFunction im
         int wkbStart = wkbBlock.getFirstValueIndex(valuesPosition);
         int wkbEnd = wkbStart + wkbBlock.getValueCount(valuesPosition);
         for (int wkbOffset = wkbStart; wkbOffset < wkbEnd; wkbOffset++) {
+          if (wkbNullElements && wkbBlock.isNullElement(wkbOffset)) {
+            continue;
+          }
           BytesRef wkbValue = wkbBlock.getBytesRef(wkbOffset, wkbScratch);
           SpatialCentroidPointSourceValuesAggregator.combine(state, groupId, wkbValue);
         }
@@ -387,6 +395,7 @@ public final class SpatialCentroidPointSourceValuesGroupingAggregatorFunction im
 
   private void addRawInput(int positionOffset, IntVector groups, BytesRefBlock wkbBlock) {
     BytesRef wkbScratch = new BytesRef();
+    boolean wkbNullElements = wkbBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (wkbBlock.isNull(valuesPosition)) {
@@ -396,6 +405,9 @@ public final class SpatialCentroidPointSourceValuesGroupingAggregatorFunction im
       int wkbStart = wkbBlock.getFirstValueIndex(valuesPosition);
       int wkbEnd = wkbStart + wkbBlock.getValueCount(valuesPosition);
       for (int wkbOffset = wkbStart; wkbOffset < wkbEnd; wkbOffset++) {
+        if (wkbNullElements && wkbBlock.isNullElement(wkbOffset)) {
+          continue;
+        }
         BytesRef wkbValue = wkbBlock.getBytesRef(wkbOffset, wkbScratch);
         SpatialCentroidPointSourceValuesAggregator.combine(state, groupId, wkbValue);
       }

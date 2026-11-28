@@ -636,6 +636,9 @@ public class AggregatorImplementer {
     private MethodSpec addRawBlock(boolean masked) {
         MethodSpec.Builder builder = initAddRaw(true, masked);
 
+        for (Argument a : aggParams) {
+            a.declareNullElements(builder);
+        }
         builder.beginControlFlow("for (int p = 0; p < $L.getPositionCount(); p++)", aggParams.getFirst().blockName());
         {
             if (masked) {

@@ -75,22 +75,30 @@ public final class AllLastTDigestByLongAggregatorFunction implements AggregatorF
 
   private void addRawBlock(TDigestBlock tdigestBlock, LongBlock sortKeyBlock) {
     TDigestHolder tdigestScratch = new TDigestHolder();
+    boolean tdigestNullElements = tdigestBlock.mayHaveNullElements();
+    boolean sortKeyNullElements = sortKeyBlock.mayHaveNullElements();
     for (int p = 0; p < tdigestBlock.getPositionCount(); p++) {
       int tdigestValueCount = tdigestBlock.getValueCount(p);
-      if (tdigestValueCount == 0) {
+      if (tdigestValueCount == 0 || (tdigestNullElements && tdigestBlock.nullElementCount(p) == tdigestValueCount)) {
         continue;
       }
       int sortKeyValueCount = sortKeyBlock.getValueCount(p);
-      if (sortKeyValueCount == 0) {
+      if (sortKeyValueCount == 0 || (sortKeyNullElements && sortKeyBlock.nullElementCount(p) == sortKeyValueCount)) {
         continue;
       }
       int tdigestStart = tdigestBlock.getFirstValueIndex(p);
       int tdigestEnd = tdigestStart + tdigestValueCount;
       for (int tdigestOffset = tdigestStart; tdigestOffset < tdigestEnd; tdigestOffset++) {
+        if (tdigestNullElements && tdigestBlock.isNullElement(tdigestOffset)) {
+          continue;
+        }
         TDigestHolder tdigestValue = tdigestBlock.getTDigestHolder(tdigestOffset, tdigestScratch);
         int sortKeyStart = sortKeyBlock.getFirstValueIndex(p);
         int sortKeyEnd = sortKeyStart + sortKeyValueCount;
         for (int sortKeyOffset = sortKeyStart; sortKeyOffset < sortKeyEnd; sortKeyOffset++) {
+          if (sortKeyNullElements && sortKeyBlock.isNullElement(sortKeyOffset)) {
+            continue;
+          }
           long sortKeyValue = sortKeyBlock.getLong(sortKeyOffset);
           AllLastTDigestByLongAggregator.combine(state, tdigestValue, sortKeyValue);
         }
@@ -100,25 +108,33 @@ public final class AllLastTDigestByLongAggregatorFunction implements AggregatorF
 
   private void addRawBlock(TDigestBlock tdigestBlock, LongBlock sortKeyBlock, BooleanVector mask) {
     TDigestHolder tdigestScratch = new TDigestHolder();
+    boolean tdigestNullElements = tdigestBlock.mayHaveNullElements();
+    boolean sortKeyNullElements = sortKeyBlock.mayHaveNullElements();
     for (int p = 0; p < tdigestBlock.getPositionCount(); p++) {
       if (mask.getBoolean(p) == false) {
         continue;
       }
       int tdigestValueCount = tdigestBlock.getValueCount(p);
-      if (tdigestValueCount == 0) {
+      if (tdigestValueCount == 0 || (tdigestNullElements && tdigestBlock.nullElementCount(p) == tdigestValueCount)) {
         continue;
       }
       int sortKeyValueCount = sortKeyBlock.getValueCount(p);
-      if (sortKeyValueCount == 0) {
+      if (sortKeyValueCount == 0 || (sortKeyNullElements && sortKeyBlock.nullElementCount(p) == sortKeyValueCount)) {
         continue;
       }
       int tdigestStart = tdigestBlock.getFirstValueIndex(p);
       int tdigestEnd = tdigestStart + tdigestValueCount;
       for (int tdigestOffset = tdigestStart; tdigestOffset < tdigestEnd; tdigestOffset++) {
+        if (tdigestNullElements && tdigestBlock.isNullElement(tdigestOffset)) {
+          continue;
+        }
         TDigestHolder tdigestValue = tdigestBlock.getTDigestHolder(tdigestOffset, tdigestScratch);
         int sortKeyStart = sortKeyBlock.getFirstValueIndex(p);
         int sortKeyEnd = sortKeyStart + sortKeyValueCount;
         for (int sortKeyOffset = sortKeyStart; sortKeyOffset < sortKeyEnd; sortKeyOffset++) {
+          if (sortKeyNullElements && sortKeyBlock.isNullElement(sortKeyOffset)) {
+            continue;
+          }
           long sortKeyValue = sortKeyBlock.getLong(sortKeyOffset);
           AllLastTDigestByLongAggregator.combine(state, tdigestValue, sortKeyValue);
         }

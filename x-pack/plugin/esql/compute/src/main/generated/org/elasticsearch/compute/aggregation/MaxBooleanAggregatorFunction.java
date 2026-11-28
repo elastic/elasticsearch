@@ -121,15 +121,19 @@ public final class MaxBooleanAggregatorFunction implements AggregatorFunction {
   }
 
   private void addRawBlock(BooleanBlock vBlock) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int p = 0; p < vBlock.getPositionCount(); p++) {
       int vValueCount = vBlock.getValueCount(p);
-      if (vValueCount == 0) {
+      if (vValueCount == 0 || (vNullElements && vBlock.nullElementCount(p) == vValueCount)) {
         continue;
       }
       state.seen(true);
       int vStart = vBlock.getFirstValueIndex(p);
       int vEnd = vStart + vValueCount;
       for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+        if (vNullElements && vBlock.isNullElement(vOffset)) {
+          continue;
+        }
         boolean vValue = vBlock.getBoolean(vOffset);
         state.booleanValue(MaxBooleanAggregator.combine(state.booleanValue(), vValue));
       }
@@ -137,18 +141,22 @@ public final class MaxBooleanAggregatorFunction implements AggregatorFunction {
   }
 
   private void addRawBlock(BooleanBlock vBlock, BooleanVector mask) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int p = 0; p < vBlock.getPositionCount(); p++) {
       if (mask.getBoolean(p) == false) {
         continue;
       }
       int vValueCount = vBlock.getValueCount(p);
-      if (vValueCount == 0) {
+      if (vValueCount == 0 || (vNullElements && vBlock.nullElementCount(p) == vValueCount)) {
         continue;
       }
       state.seen(true);
       int vStart = vBlock.getFirstValueIndex(p);
       int vEnd = vStart + vValueCount;
       for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+        if (vNullElements && vBlock.isNullElement(vOffset)) {
+          continue;
+        }
         boolean vValue = vBlock.getBoolean(vOffset);
         state.booleanValue(MaxBooleanAggregator.combine(state.booleanValue(), vValue));
       }

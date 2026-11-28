@@ -113,6 +113,7 @@ public final class SampleIntGroupingAggregatorFunction implements GroupingAggreg
   }
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, IntBlock valueBlock) {
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -128,6 +129,9 @@ public final class SampleIntGroupingAggregatorFunction implements GroupingAggreg
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           int valueValue = valueBlock.getInt(valueOffset);
           SampleIntAggregator.combine(state, groupId, valueValue);
         }
@@ -185,6 +189,7 @@ public final class SampleIntGroupingAggregatorFunction implements GroupingAggreg
   }
 
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, IntBlock valueBlock) {
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -200,6 +205,9 @@ public final class SampleIntGroupingAggregatorFunction implements GroupingAggreg
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           int valueValue = valueBlock.getInt(valueOffset);
           SampleIntAggregator.combine(state, groupId, valueValue);
         }
@@ -257,6 +265,7 @@ public final class SampleIntGroupingAggregatorFunction implements GroupingAggreg
   }
 
   private void addRawInput(int positionOffset, IntVector groups, IntBlock valueBlock) {
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (valueBlock.isNull(valuesPosition)) {
@@ -266,6 +275,9 @@ public final class SampleIntGroupingAggregatorFunction implements GroupingAggreg
       int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
       int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         int valueValue = valueBlock.getInt(valueOffset);
         SampleIntAggregator.combine(state, groupId, valueValue);
       }

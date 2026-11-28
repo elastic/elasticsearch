@@ -112,6 +112,7 @@ public final class MedianAbsoluteDeviationLongGroupingAggregatorFunction impleme
   }
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, LongBlock vBlock) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -127,6 +128,9 @@ public final class MedianAbsoluteDeviationLongGroupingAggregatorFunction impleme
         int vStart = vBlock.getFirstValueIndex(valuesPosition);
         int vEnd = vStart + vBlock.getValueCount(valuesPosition);
         for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+          if (vNullElements && vBlock.isNullElement(vOffset)) {
+            continue;
+          }
           long vValue = vBlock.getLong(vOffset);
           MedianAbsoluteDeviationLongAggregator.combine(state, groupId, vValue);
         }
@@ -184,6 +188,7 @@ public final class MedianAbsoluteDeviationLongGroupingAggregatorFunction impleme
   }
 
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, LongBlock vBlock) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -199,6 +204,9 @@ public final class MedianAbsoluteDeviationLongGroupingAggregatorFunction impleme
         int vStart = vBlock.getFirstValueIndex(valuesPosition);
         int vEnd = vStart + vBlock.getValueCount(valuesPosition);
         for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+          if (vNullElements && vBlock.isNullElement(vOffset)) {
+            continue;
+          }
           long vValue = vBlock.getLong(vOffset);
           MedianAbsoluteDeviationLongAggregator.combine(state, groupId, vValue);
         }
@@ -256,6 +264,7 @@ public final class MedianAbsoluteDeviationLongGroupingAggregatorFunction impleme
   }
 
   private void addRawInput(int positionOffset, IntVector groups, LongBlock vBlock) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (vBlock.isNull(valuesPosition)) {
@@ -265,6 +274,9 @@ public final class MedianAbsoluteDeviationLongGroupingAggregatorFunction impleme
       int vStart = vBlock.getFirstValueIndex(valuesPosition);
       int vEnd = vStart + vBlock.getValueCount(valuesPosition);
       for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+        if (vNullElements && vBlock.isNullElement(vOffset)) {
+          continue;
+        }
         long vValue = vBlock.getLong(vOffset);
         MedianAbsoluteDeviationLongAggregator.combine(state, groupId, vValue);
       }

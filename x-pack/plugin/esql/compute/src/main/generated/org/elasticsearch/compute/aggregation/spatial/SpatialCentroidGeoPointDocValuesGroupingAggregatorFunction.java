@@ -123,6 +123,7 @@ public final class SpatialCentroidGeoPointDocValuesGroupingAggregatorFunction im
   }
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, LongBlock encodedBlock) {
+    boolean encodedNullElements = encodedBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -138,6 +139,9 @@ public final class SpatialCentroidGeoPointDocValuesGroupingAggregatorFunction im
         int encodedStart = encodedBlock.getFirstValueIndex(valuesPosition);
         int encodedEnd = encodedStart + encodedBlock.getValueCount(valuesPosition);
         for (int encodedOffset = encodedStart; encodedOffset < encodedEnd; encodedOffset++) {
+          if (encodedNullElements && encodedBlock.isNullElement(encodedOffset)) {
+            continue;
+          }
           long encodedValue = encodedBlock.getLong(encodedOffset);
           SpatialCentroidGeoPointDocValuesAggregator.combine(state, groupId, encodedValue);
         }
@@ -251,6 +255,7 @@ public final class SpatialCentroidGeoPointDocValuesGroupingAggregatorFunction im
   }
 
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, LongBlock encodedBlock) {
+    boolean encodedNullElements = encodedBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -266,6 +271,9 @@ public final class SpatialCentroidGeoPointDocValuesGroupingAggregatorFunction im
         int encodedStart = encodedBlock.getFirstValueIndex(valuesPosition);
         int encodedEnd = encodedStart + encodedBlock.getValueCount(valuesPosition);
         for (int encodedOffset = encodedStart; encodedOffset < encodedEnd; encodedOffset++) {
+          if (encodedNullElements && encodedBlock.isNullElement(encodedOffset)) {
+            continue;
+          }
           long encodedValue = encodedBlock.getLong(encodedOffset);
           SpatialCentroidGeoPointDocValuesAggregator.combine(state, groupId, encodedValue);
         }
@@ -379,6 +387,7 @@ public final class SpatialCentroidGeoPointDocValuesGroupingAggregatorFunction im
   }
 
   private void addRawInput(int positionOffset, IntVector groups, LongBlock encodedBlock) {
+    boolean encodedNullElements = encodedBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (encodedBlock.isNull(valuesPosition)) {
@@ -388,6 +397,9 @@ public final class SpatialCentroidGeoPointDocValuesGroupingAggregatorFunction im
       int encodedStart = encodedBlock.getFirstValueIndex(valuesPosition);
       int encodedEnd = encodedStart + encodedBlock.getValueCount(valuesPosition);
       for (int encodedOffset = encodedStart; encodedOffset < encodedEnd; encodedOffset++) {
+        if (encodedNullElements && encodedBlock.isNullElement(encodedOffset)) {
+          continue;
+        }
         long encodedValue = encodedBlock.getLong(encodedOffset);
         SpatialCentroidGeoPointDocValuesAggregator.combine(state, groupId, encodedValue);
       }

@@ -254,6 +254,12 @@ public interface Argument {
     }
 
     /**
+     * Declares, once per raw block, whether this argument's block may hold {@code null} elements, which an aggregation
+     * skips as it skips {@code null} positions. Arguments that read no value slots declare nothing.
+     */
+    default void declareNullElements(MethodSpec.Builder builder) {}
+
+    /**
      * Starts the loop needed to process this argument's values when passed as a block.
      */
     default void startBlockProcessingLoop(MethodSpec.Builder builder) {

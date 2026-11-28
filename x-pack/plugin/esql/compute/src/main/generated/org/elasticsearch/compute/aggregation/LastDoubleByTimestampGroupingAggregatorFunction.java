@@ -147,6 +147,8 @@ public final class LastDoubleByTimestampGroupingAggregatorFunction implements Gr
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, DoubleBlock valueBlock,
       LongBlock timestampBlock) {
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean timestampNullElements = timestampBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -165,10 +167,16 @@ public final class LastDoubleByTimestampGroupingAggregatorFunction implements Gr
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           double valueValue = valueBlock.getDouble(valueOffset);
           int timestampStart = timestampBlock.getFirstValueIndex(valuesPosition);
           int timestampEnd = timestampStart + timestampBlock.getValueCount(valuesPosition);
           for (int timestampOffset = timestampStart; timestampOffset < timestampEnd; timestampOffset++) {
+            if (timestampNullElements && timestampBlock.isNullElement(timestampOffset)) {
+              continue;
+            }
             long timestampValue = timestampBlock.getLong(timestampOffset);
             LastDoubleByTimestampAggregator.combine(state, groupId, valueValue, timestampValue);
           }
@@ -244,6 +252,8 @@ public final class LastDoubleByTimestampGroupingAggregatorFunction implements Gr
 
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, DoubleBlock valueBlock,
       LongBlock timestampBlock) {
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean timestampNullElements = timestampBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -262,10 +272,16 @@ public final class LastDoubleByTimestampGroupingAggregatorFunction implements Gr
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           double valueValue = valueBlock.getDouble(valueOffset);
           int timestampStart = timestampBlock.getFirstValueIndex(valuesPosition);
           int timestampEnd = timestampStart + timestampBlock.getValueCount(valuesPosition);
           for (int timestampOffset = timestampStart; timestampOffset < timestampEnd; timestampOffset++) {
+            if (timestampNullElements && timestampBlock.isNullElement(timestampOffset)) {
+              continue;
+            }
             long timestampValue = timestampBlock.getLong(timestampOffset);
             LastDoubleByTimestampAggregator.combine(state, groupId, valueValue, timestampValue);
           }
@@ -341,6 +357,8 @@ public final class LastDoubleByTimestampGroupingAggregatorFunction implements Gr
 
   private void addRawInput(int positionOffset, IntVector groups, DoubleBlock valueBlock,
       LongBlock timestampBlock) {
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean timestampNullElements = timestampBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (valueBlock.isNull(valuesPosition)) {
@@ -353,10 +371,16 @@ public final class LastDoubleByTimestampGroupingAggregatorFunction implements Gr
       int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
       int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         double valueValue = valueBlock.getDouble(valueOffset);
         int timestampStart = timestampBlock.getFirstValueIndex(valuesPosition);
         int timestampEnd = timestampStart + timestampBlock.getValueCount(valuesPosition);
         for (int timestampOffset = timestampStart; timestampOffset < timestampEnd; timestampOffset++) {
+          if (timestampNullElements && timestampBlock.isNullElement(timestampOffset)) {
+            continue;
+          }
           long timestampValue = timestampBlock.getLong(timestampOffset);
           LastDoubleByTimestampAggregator.combine(state, groupId, valueValue, timestampValue);
         }

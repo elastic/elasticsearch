@@ -97,6 +97,7 @@ public final class DeltaOnlyHistogramMergeOverTimeTDigestGroupingAggregatorFunct
   private void addRawInput(int positionOffset, IntArrayBlock groups, TDigestBlock valueBlock,
       BytesRefBlock temporalityBlock) {
     TDigestHolder valueScratch = new TDigestHolder();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -112,6 +113,9 @@ public final class DeltaOnlyHistogramMergeOverTimeTDigestGroupingAggregatorFunct
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           TDigestHolder valueValue = valueBlock.getTDigestHolder(valueOffset, valueScratch);
           DeltaOnlyHistogramMergeOverTimeTDigestAggregator.combine(state, groupId, valueValue, valuesPosition, temporalityBlock);
         }
@@ -145,6 +149,7 @@ public final class DeltaOnlyHistogramMergeOverTimeTDigestGroupingAggregatorFunct
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, TDigestBlock valueBlock,
       BytesRefBlock temporalityBlock) {
     TDigestHolder valueScratch = new TDigestHolder();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -160,6 +165,9 @@ public final class DeltaOnlyHistogramMergeOverTimeTDigestGroupingAggregatorFunct
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           TDigestHolder valueValue = valueBlock.getTDigestHolder(valueOffset, valueScratch);
           DeltaOnlyHistogramMergeOverTimeTDigestAggregator.combine(state, groupId, valueValue, valuesPosition, temporalityBlock);
         }
@@ -193,6 +201,7 @@ public final class DeltaOnlyHistogramMergeOverTimeTDigestGroupingAggregatorFunct
   private void addRawInput(int positionOffset, IntVector groups, TDigestBlock valueBlock,
       BytesRefBlock temporalityBlock) {
     TDigestHolder valueScratch = new TDigestHolder();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (valueBlock.isNull(valuesPosition)) {
@@ -202,6 +211,9 @@ public final class DeltaOnlyHistogramMergeOverTimeTDigestGroupingAggregatorFunct
       int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
       int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         TDigestHolder valueValue = valueBlock.getTDigestHolder(valueOffset, valueScratch);
         DeltaOnlyHistogramMergeOverTimeTDigestAggregator.combine(state, groupId, valueValue, valuesPosition, temporalityBlock);
       }

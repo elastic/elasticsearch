@@ -76,22 +76,30 @@ public final class AllLastTDigestByIntAggregatorFunction implements AggregatorFu
 
   private void addRawBlock(TDigestBlock valueBlock, IntBlock sortKeyBlock) {
     TDigestHolder valueScratch = new TDigestHolder();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean sortKeyNullElements = sortKeyBlock.mayHaveNullElements();
     for (int p = 0; p < valueBlock.getPositionCount(); p++) {
       int valueValueCount = valueBlock.getValueCount(p);
-      if (valueValueCount == 0) {
+      if (valueValueCount == 0 || (valueNullElements && valueBlock.nullElementCount(p) == valueValueCount)) {
         continue;
       }
       int sortKeyValueCount = sortKeyBlock.getValueCount(p);
-      if (sortKeyValueCount == 0) {
+      if (sortKeyValueCount == 0 || (sortKeyNullElements && sortKeyBlock.nullElementCount(p) == sortKeyValueCount)) {
         continue;
       }
       int valueStart = valueBlock.getFirstValueIndex(p);
       int valueEnd = valueStart + valueValueCount;
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         TDigestHolder valueValue = valueBlock.getTDigestHolder(valueOffset, valueScratch);
         int sortKeyStart = sortKeyBlock.getFirstValueIndex(p);
         int sortKeyEnd = sortKeyStart + sortKeyValueCount;
         for (int sortKeyOffset = sortKeyStart; sortKeyOffset < sortKeyEnd; sortKeyOffset++) {
+          if (sortKeyNullElements && sortKeyBlock.isNullElement(sortKeyOffset)) {
+            continue;
+          }
           int sortKeyValue = sortKeyBlock.getInt(sortKeyOffset);
           AllLastTDigestByIntAggregator.combine(state, valueValue, sortKeyValue);
         }
@@ -101,25 +109,33 @@ public final class AllLastTDigestByIntAggregatorFunction implements AggregatorFu
 
   private void addRawBlock(TDigestBlock valueBlock, IntBlock sortKeyBlock, BooleanVector mask) {
     TDigestHolder valueScratch = new TDigestHolder();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean sortKeyNullElements = sortKeyBlock.mayHaveNullElements();
     for (int p = 0; p < valueBlock.getPositionCount(); p++) {
       if (mask.getBoolean(p) == false) {
         continue;
       }
       int valueValueCount = valueBlock.getValueCount(p);
-      if (valueValueCount == 0) {
+      if (valueValueCount == 0 || (valueNullElements && valueBlock.nullElementCount(p) == valueValueCount)) {
         continue;
       }
       int sortKeyValueCount = sortKeyBlock.getValueCount(p);
-      if (sortKeyValueCount == 0) {
+      if (sortKeyValueCount == 0 || (sortKeyNullElements && sortKeyBlock.nullElementCount(p) == sortKeyValueCount)) {
         continue;
       }
       int valueStart = valueBlock.getFirstValueIndex(p);
       int valueEnd = valueStart + valueValueCount;
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         TDigestHolder valueValue = valueBlock.getTDigestHolder(valueOffset, valueScratch);
         int sortKeyStart = sortKeyBlock.getFirstValueIndex(p);
         int sortKeyEnd = sortKeyStart + sortKeyValueCount;
         for (int sortKeyOffset = sortKeyStart; sortKeyOffset < sortKeyEnd; sortKeyOffset++) {
+          if (sortKeyNullElements && sortKeyBlock.isNullElement(sortKeyOffset)) {
+            continue;
+          }
           int sortKeyValue = sortKeyBlock.getInt(sortKeyOffset);
           AllLastTDigestByIntAggregator.combine(state, valueValue, sortKeyValue);
         }

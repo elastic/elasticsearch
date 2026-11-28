@@ -119,6 +119,7 @@ public final class StdDevLongGroupingAggregatorFunction implements GroupingAggre
   }
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, LongBlock valueBlock) {
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -134,6 +135,9 @@ public final class StdDevLongGroupingAggregatorFunction implements GroupingAggre
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           long valueValue = valueBlock.getLong(valueOffset);
           StdDevLongAggregator.combine(state, groupId, valueValue);
         }
@@ -219,6 +223,7 @@ public final class StdDevLongGroupingAggregatorFunction implements GroupingAggre
   }
 
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, LongBlock valueBlock) {
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -234,6 +239,9 @@ public final class StdDevLongGroupingAggregatorFunction implements GroupingAggre
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           long valueValue = valueBlock.getLong(valueOffset);
           StdDevLongAggregator.combine(state, groupId, valueValue);
         }
@@ -319,6 +327,7 @@ public final class StdDevLongGroupingAggregatorFunction implements GroupingAggre
   }
 
   private void addRawInput(int positionOffset, IntVector groups, LongBlock valueBlock) {
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (valueBlock.isNull(valuesPosition)) {
@@ -328,6 +337,9 @@ public final class StdDevLongGroupingAggregatorFunction implements GroupingAggre
       int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
       int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         long valueValue = valueBlock.getLong(valueOffset);
         StdDevLongAggregator.combine(state, groupId, valueValue);
       }

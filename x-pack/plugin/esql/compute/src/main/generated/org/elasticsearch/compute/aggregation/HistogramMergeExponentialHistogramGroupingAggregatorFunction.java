@@ -92,6 +92,7 @@ public final class HistogramMergeExponentialHistogramGroupingAggregatorFunction 
   private void addRawInput(int positionOffset, IntArrayBlock groups,
       ExponentialHistogramBlock valueBlock) {
     ExponentialHistogramScratch valueScratch = new ExponentialHistogramScratch();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -107,6 +108,9 @@ public final class HistogramMergeExponentialHistogramGroupingAggregatorFunction 
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           ExponentialHistogram valueValue = valueBlock.getExponentialHistogram(valueOffset, valueScratch);
           HistogramMergeExponentialHistogramAggregator.combine(state, groupId, valueValue);
         }
@@ -164,6 +168,7 @@ public final class HistogramMergeExponentialHistogramGroupingAggregatorFunction 
   private void addRawInput(int positionOffset, IntBigArrayBlock groups,
       ExponentialHistogramBlock valueBlock) {
     ExponentialHistogramScratch valueScratch = new ExponentialHistogramScratch();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -179,6 +184,9 @@ public final class HistogramMergeExponentialHistogramGroupingAggregatorFunction 
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           ExponentialHistogram valueValue = valueBlock.getExponentialHistogram(valueOffset, valueScratch);
           HistogramMergeExponentialHistogramAggregator.combine(state, groupId, valueValue);
         }
@@ -236,6 +244,7 @@ public final class HistogramMergeExponentialHistogramGroupingAggregatorFunction 
   private void addRawInput(int positionOffset, IntVector groups,
       ExponentialHistogramBlock valueBlock) {
     ExponentialHistogramScratch valueScratch = new ExponentialHistogramScratch();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (valueBlock.isNull(valuesPosition)) {
@@ -245,6 +254,9 @@ public final class HistogramMergeExponentialHistogramGroupingAggregatorFunction 
       int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
       int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         ExponentialHistogram valueValue = valueBlock.getExponentialHistogram(valueOffset, valueScratch);
         HistogramMergeExponentialHistogramAggregator.combine(state, groupId, valueValue);
       }

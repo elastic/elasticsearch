@@ -189,14 +189,18 @@ public final class SpatialExtentGeoPointDocValuesAggregatorFunction implements A
   }
 
   private void addRawBlock(LongBlock encodedBlock) {
+    boolean encodedNullElements = encodedBlock.mayHaveNullElements();
     for (int p = 0; p < encodedBlock.getPositionCount(); p++) {
       int encodedValueCount = encodedBlock.getValueCount(p);
-      if (encodedValueCount == 0) {
+      if (encodedValueCount == 0 || (encodedNullElements && encodedBlock.nullElementCount(p) == encodedValueCount)) {
         continue;
       }
       int encodedStart = encodedBlock.getFirstValueIndex(p);
       int encodedEnd = encodedStart + encodedValueCount;
       for (int encodedOffset = encodedStart; encodedOffset < encodedEnd; encodedOffset++) {
+        if (encodedNullElements && encodedBlock.isNullElement(encodedOffset)) {
+          continue;
+        }
         long encodedValue = encodedBlock.getLong(encodedOffset);
         SpatialExtentGeoPointDocValuesAggregator.combine(state, encodedValue);
       }
@@ -204,17 +208,21 @@ public final class SpatialExtentGeoPointDocValuesAggregatorFunction implements A
   }
 
   private void addRawBlock(LongBlock encodedBlock, BooleanVector mask) {
+    boolean encodedNullElements = encodedBlock.mayHaveNullElements();
     for (int p = 0; p < encodedBlock.getPositionCount(); p++) {
       if (mask.getBoolean(p) == false) {
         continue;
       }
       int encodedValueCount = encodedBlock.getValueCount(p);
-      if (encodedValueCount == 0) {
+      if (encodedValueCount == 0 || (encodedNullElements && encodedBlock.nullElementCount(p) == encodedValueCount)) {
         continue;
       }
       int encodedStart = encodedBlock.getFirstValueIndex(p);
       int encodedEnd = encodedStart + encodedValueCount;
       for (int encodedOffset = encodedStart; encodedOffset < encodedEnd; encodedOffset++) {
+        if (encodedNullElements && encodedBlock.isNullElement(encodedOffset)) {
+          continue;
+        }
         long encodedValue = encodedBlock.getLong(encodedOffset);
         SpatialExtentGeoPointDocValuesAggregator.combine(state, encodedValue);
       }

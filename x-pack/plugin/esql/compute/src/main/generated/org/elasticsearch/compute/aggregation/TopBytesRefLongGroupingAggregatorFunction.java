@@ -155,6 +155,8 @@ public final class TopBytesRefLongGroupingAggregatorFunction implements Grouping
   private void addRawInput(int positionOffset, IntArrayBlock groups, BytesRefBlock vBlock,
       LongBlock outputValueBlock) {
     BytesRef vScratch = new BytesRef();
+    boolean vNullElements = vBlock.mayHaveNullElements();
+    boolean outputValueNullElements = outputValueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -173,10 +175,16 @@ public final class TopBytesRefLongGroupingAggregatorFunction implements Grouping
         int vStart = vBlock.getFirstValueIndex(valuesPosition);
         int vEnd = vStart + vBlock.getValueCount(valuesPosition);
         for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+          if (vNullElements && vBlock.isNullElement(vOffset)) {
+            continue;
+          }
           BytesRef vValue = vBlock.getBytesRef(vOffset, vScratch);
           int outputValueStart = outputValueBlock.getFirstValueIndex(valuesPosition);
           int outputValueEnd = outputValueStart + outputValueBlock.getValueCount(valuesPosition);
           for (int outputValueOffset = outputValueStart; outputValueOffset < outputValueEnd; outputValueOffset++) {
+            if (outputValueNullElements && outputValueBlock.isNullElement(outputValueOffset)) {
+              continue;
+            }
             long outputValueValue = outputValueBlock.getLong(outputValueOffset);
             TopBytesRefLongAggregator.combine(state, groupId, vValue, outputValueValue);
           }
@@ -255,6 +263,8 @@ public final class TopBytesRefLongGroupingAggregatorFunction implements Grouping
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, BytesRefBlock vBlock,
       LongBlock outputValueBlock) {
     BytesRef vScratch = new BytesRef();
+    boolean vNullElements = vBlock.mayHaveNullElements();
+    boolean outputValueNullElements = outputValueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -273,10 +283,16 @@ public final class TopBytesRefLongGroupingAggregatorFunction implements Grouping
         int vStart = vBlock.getFirstValueIndex(valuesPosition);
         int vEnd = vStart + vBlock.getValueCount(valuesPosition);
         for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+          if (vNullElements && vBlock.isNullElement(vOffset)) {
+            continue;
+          }
           BytesRef vValue = vBlock.getBytesRef(vOffset, vScratch);
           int outputValueStart = outputValueBlock.getFirstValueIndex(valuesPosition);
           int outputValueEnd = outputValueStart + outputValueBlock.getValueCount(valuesPosition);
           for (int outputValueOffset = outputValueStart; outputValueOffset < outputValueEnd; outputValueOffset++) {
+            if (outputValueNullElements && outputValueBlock.isNullElement(outputValueOffset)) {
+              continue;
+            }
             long outputValueValue = outputValueBlock.getLong(outputValueOffset);
             TopBytesRefLongAggregator.combine(state, groupId, vValue, outputValueValue);
           }
@@ -355,6 +371,8 @@ public final class TopBytesRefLongGroupingAggregatorFunction implements Grouping
   private void addRawInput(int positionOffset, IntVector groups, BytesRefBlock vBlock,
       LongBlock outputValueBlock) {
     BytesRef vScratch = new BytesRef();
+    boolean vNullElements = vBlock.mayHaveNullElements();
+    boolean outputValueNullElements = outputValueBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (vBlock.isNull(valuesPosition)) {
@@ -367,10 +385,16 @@ public final class TopBytesRefLongGroupingAggregatorFunction implements Grouping
       int vStart = vBlock.getFirstValueIndex(valuesPosition);
       int vEnd = vStart + vBlock.getValueCount(valuesPosition);
       for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+        if (vNullElements && vBlock.isNullElement(vOffset)) {
+          continue;
+        }
         BytesRef vValue = vBlock.getBytesRef(vOffset, vScratch);
         int outputValueStart = outputValueBlock.getFirstValueIndex(valuesPosition);
         int outputValueEnd = outputValueStart + outputValueBlock.getValueCount(valuesPosition);
         for (int outputValueOffset = outputValueStart; outputValueOffset < outputValueEnd; outputValueOffset++) {
+          if (outputValueNullElements && outputValueBlock.isNullElement(outputValueOffset)) {
+            continue;
+          }
           long outputValueValue = outputValueBlock.getLong(outputValueOffset);
           TopBytesRefLongAggregator.combine(state, groupId, vValue, outputValueValue);
         }

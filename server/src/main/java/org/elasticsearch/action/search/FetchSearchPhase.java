@@ -50,6 +50,13 @@ class FetchSearchPhase extends SearchPhase {
     @Nullable
     private final SearchPhaseResults<SearchPhaseResult> resultConsumer;
     private final SearchPhaseController.ReducedQueryPhase reducedQueryPhase;
+    /**
+     * Inputs of the transition out of this phase, written by {@link #moveToNextPhase} just before it passes the transition gate,
+     * which calls {@link #getNextPhase()} on the same thread.
+     */
+    private AtomicArray<? extends SearchPhaseResult> mergeInputFetchResults;
+    private Supplier<Releasable> mergeInputCoordinatorFetchCharge;
+    private SearchPhaseController.ReducedQueryPhase mergeInputReducedQueryPhase;
 
     FetchSearchPhase(
         SearchPhaseResults<SearchPhaseResult> resultConsumer,
@@ -297,14 +304,20 @@ class FetchSearchPhase extends SearchPhase {
     ) {
         context.getSearchResponseMetrics()
             .recordSearchPhaseDuration(getName(), System.nanoTime() - phaseStartTimeInNanos, context.getSearchRequestAttributes());
-        context.executeNextPhase(NAME, () -> {
-            var resp = SearchPhaseController.merge(context.getRequest().scroll() != null, reducedQueryPhase, fetchResultsArr);
-            // executeNextPhase can fail the phase before this runs, so the charge stays deferred until there is
-            // a response to hand it to.
-            resp.adoptCoordinatorFetchCharge(coordinatorFetchCharge.get());
-            context.addReleasable(resp);
-            return nextPhase(resp, searchPhaseShardResults);
-        });
+        this.mergeInputFetchResults = fetchResultsArr;
+        this.mergeInputCoordinatorFetchCharge = coordinatorFetchCharge;
+        this.mergeInputReducedQueryPhase = reducedQueryPhase;
+        context.executeNextPhase(this);
+    }
+
+    @Override
+    protected SearchPhase getNextPhase() {
+        var resp = SearchPhaseController.merge(context.getRequest().scroll() != null, mergeInputReducedQueryPhase, mergeInputFetchResults);
+        // executeNextPhase can fail the phase before this runs, so the charge stays deferred until there is
+        // a response to hand it to.
+        resp.adoptCoordinatorFetchCharge(mergeInputCoordinatorFetchCharge.get());
+        context.addReleasable(resp);
+        return nextPhase(resp, searchPhaseShardResults);
     }
 
     private boolean shouldExplainRankScores(SearchRequest request) {

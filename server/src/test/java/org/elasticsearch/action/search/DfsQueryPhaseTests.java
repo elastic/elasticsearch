@@ -402,7 +402,7 @@ public class DfsQueryPhaseTests extends ESTestCase {
         }
         return new DfsQueryPhase(consumer, null, mockSearchPhaseContext) {
             @Override
-            protected SearchPhase nextPhase(AggregatedDfs dfs) {
+            protected SearchPhase getNextPhase() {
                 return new SearchPhase("test") {
                     @Override
                     public void run() {

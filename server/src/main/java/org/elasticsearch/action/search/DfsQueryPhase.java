@@ -49,6 +49,8 @@ class DfsQueryPhase extends SearchPhase {
     private final SearchDfsQueryThenFetchAsyncAction context;
     private final SearchProgressListener progressListener;
     private long phaseStartTimeInNanos;
+    /** Written once in {@link #run()} before the fan-out, so it is set when {@link #getNextPhase()} builds the successor. */
+    private AggregatedDfs aggregatedDfs;
 
     DfsQueryPhase(SearchPhaseResults<SearchPhaseResult> queryResult, Client client, SearchDfsQueryThenFetchAsyncAction context) {
         super(NAME);
@@ -58,9 +60,9 @@ class DfsQueryPhase extends SearchPhase {
         this.context = context;
     }
 
-    // protected for testing
-    protected SearchPhase nextPhase(AggregatedDfs dfs) {
-        return SearchQueryThenFetchAsyncAction.nextPhase(client, context, queryResult, dfs);
+    @Override
+    protected SearchPhase getNextPhase() {
+        return SearchQueryThenFetchAsyncAction.nextPhase(client, context, queryResult, aggregatedDfs);
     }
 
     @Override
@@ -68,14 +70,10 @@ class DfsQueryPhase extends SearchPhase {
         phaseStartTimeInNanos = System.nanoTime();
         List<DfsSearchResult> searchResults = context.results.getAtomicArray().asList();
         AggregatedDfs dfs = aggregateDfs(searchResults);
+        this.aggregatedDfs = dfs;
         // TODO we can potentially also consume the actual per shard results from the initial phase here in the aggregateDfs
         // to free up memory early
-        final CountedCollector<SearchPhaseResult> counter = new CountedCollector<>(
-            queryResult,
-            searchResults.size(),
-            () -> onFinish(dfs),
-            context
-        );
+        final CountedCollector<SearchPhaseResult> counter = new CountedCollector<>(queryResult, searchResults.size(), this::onFinish, context);
 
         context.knnResults = mergeKnnResults(context.getRequest(), searchResults);
         for (final DfsSearchResult dfsResult : searchResults) {
@@ -139,10 +137,10 @@ class DfsQueryPhase extends SearchPhase {
         }
     }
 
-    private void onFinish(AggregatedDfs dfs) {
+    private void onFinish() {
         context.getSearchResponseMetrics()
             .recordSearchPhaseDuration(getName(), System.nanoTime() - phaseStartTimeInNanos, context.getSearchRequestAttributes());
-        context.executeNextPhase(NAME, () -> nextPhase(dfs));
+        context.executeNextPhase(this);
     }
 
     private void shardFailure(

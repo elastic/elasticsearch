@@ -60,7 +60,8 @@ class ExpandSearchPhase extends SearchPhase {
     }
 
     // protected for tests
-    protected SearchPhase nextPhase() {
+    @Override
+    protected SearchPhase getNextPhase() {
         return new FetchLookupFieldsPhase(context, searchResponseSections, queryPhaseResults);
     }
 
@@ -233,6 +234,6 @@ class ExpandSearchPhase extends SearchPhase {
     }
 
     private void onPhaseDone() {
-        context.executeNextPhase(NAME, this::nextPhase);
+        context.executeNextPhase(this);
     }
 }

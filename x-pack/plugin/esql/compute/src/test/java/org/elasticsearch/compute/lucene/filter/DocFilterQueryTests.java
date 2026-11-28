@@ -9,8 +9,10 @@ package org.elasticsearch.compute.lucene.filter;
 
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.Weight;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.DocBlock;
 import org.elasticsearch.compute.data.DocVector;
@@ -40,8 +42,10 @@ import java.util.TreeSet;
 import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.notNullValue;
 
 /**
  * {@link LuceneSourceOperator} reading the docs a {@link DocFilter} tree passes through {@link DocFilterQuery}. Every
@@ -98,6 +102,30 @@ public class DocFilterQueryTests extends ComputeTestCase {
         assertThat(docs, hasSize(0));
     }
 
+    public void testAScoringModeIsRejectedWhenTheWeightIsCreated() {
+        DocFilterQuery query = new DocFilterQuery(() -> category("a"), 64, "scores");
+        for (ScoreMode mode : List.of(ScoreMode.COMPLETE, ScoreMode.TOP_SCORES, ScoreMode.TOP_DOCS_WITH_SCORES)) {
+            IllegalArgumentException failure = expectThrows(
+                IllegalArgumentException.class,
+                () -> query.createWeight(shard.searcher(), mode, 1f)
+            );
+            assertThat(failure.getMessage(), containsString("cannot produce scores"));
+            assertThat(failure.getMessage(), containsString(mode.toString()));
+        }
+    }
+
+    public void testAModeThatNeedsNoScoresIsAccepted() throws IOException {
+        DocFilterQuery query = new DocFilterQuery(() -> category("a"), 64, "no scores");
+        for (ScoreMode mode : List.of(ScoreMode.COMPLETE_NO_SCORES, ScoreMode.TOP_DOCS)) {
+            assertThat(query.createWeight(shard.searcher(), mode, 1f), notNullValue());
+        }
+    }
+
+    public void testASourceOperatorThatNeedsScoresCannotRunATree() {
+        Exception failure = expectThrows(Exception.class, () -> run(DataPartitioning.SEGMENT, LuceneOperator.NO_LIMIT, 128, expensiveInCategoryA(), true));
+        assertThat(ExceptionsHelper.unwrap(failure, IllegalArgumentException.class), notNullValue());
+    }
+
     private Supplier<DocFilter> expensiveInCategoryA() {
         return () -> new AndDocFilter(category("a"), index.expensive(new DocFilterFixture.Columns(factory), factory));
     }
@@ -114,6 +142,11 @@ public class DocFilterQueryTests extends ComputeTestCase {
 
     /** The global doc ids the operator emits, in emission order. */
     private List<Integer> run(DataPartitioning partitioning, int limit, int maxPageSize, Supplier<DocFilter> tree) throws IOException {
+        return run(partitioning, limit, maxPageSize, tree, false);
+    }
+
+    private List<Integer> run(DataPartitioning partitioning, int limit, int maxPageSize, Supplier<DocFilter> tree, boolean needsScore)
+        throws IOException {
         DocFilterQuery query = new DocFilterQuery(tree, randomFrom(37, 64, 128, 4096), "test");
         LuceneSourceOperator.Factory operator = new LuceneSourceOperator.Factory(
             new IndexedByShardIdFromSingleton<>(shard),
@@ -124,7 +157,7 @@ public class DocFilterQueryTests extends ComputeTestCase {
             1,
             maxPageSize,
             limit,
-            false,
+            needsScore,
             () -> 0L,
             randomFrom(1, LuceneSliceQueue.MIN_DOCS_PER_SLICE),
             QueryWarnings.EMIT

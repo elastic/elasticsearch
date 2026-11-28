@@ -28,6 +28,10 @@ import java.util.Map;
  * query with a two-phase check cannot be loaded in bulk, because its approximation says only that a doc may match. For
  * that query the check runs on the docs still in play and on no others.
  * <p>
+ * The leaf only decides which docs match. Its weight is built with {@link ScoreMode#COMPLETE_NO_SCORES} and any score it
+ * computes is discarded, so a query whose matching set depends on scores, such as one with a minimum score, is not
+ * eligible as a leaf.
+ * <p>
  * The scorer is kept for each segment and built again only when a window starts behind it. Deleted docs are not applied
  * here; {@link DocFilterPass} keeps them out of play.
  */

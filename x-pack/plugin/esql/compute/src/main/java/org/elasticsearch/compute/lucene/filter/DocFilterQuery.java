@@ -43,7 +43,10 @@ import java.util.function.Supplier;
  * the operator reached its limit or was cancelled, leaves its tree open, and so does a scorer that was built and never
  * used. The owner of this query closes it when it is done, which closes every tree still open. Closing is idempotent.
  * <p>
- * A query never matches through {@link ScorerSupplier#get}; only the bulk path is supported.
+ * The query is a filter, not a scorer: every doc it passes has the constant score {@code 1}, and its native leaves are
+ * built without scores (see {@link NativeDocFilter}). It is eligible only where no score is needed, so
+ * {@link #createWeight} rejects a {@link ScoreMode} that needs them. A query never matches through
+ * {@link ScorerSupplier#get}; only the bulk path is supported.
  */
 public final class DocFilterQuery extends Query implements Releasable {
     private static final Scorable CONSTANT_SCORE = new Scorable() {
@@ -69,6 +72,9 @@ public final class DocFilterQuery extends Query implements Releasable {
 
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) {
+        if (scoreMode.needsScores()) {
+            throw new IllegalArgumentException("a doc filter query cannot produce scores, but was asked for score mode [" + scoreMode + "]");
+        }
         return new ConstantScoreWeight(this, boost) {
             @Override
             public ScorerSupplier scorerSupplier(LeafReaderContext context) {

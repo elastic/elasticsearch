@@ -12,6 +12,7 @@ import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.Weight;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -20,7 +21,14 @@ import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.aggregation.GroupingAggregator;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
 import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
+import org.elasticsearch.compute.lucene.filter.AndDocFilter;
+import org.elasticsearch.compute.lucene.filter.DocFilter;
+import org.elasticsearch.compute.lucene.filter.DocFilterQuery;
+import org.elasticsearch.compute.lucene.filter.ExpressionDocFilter;
+import org.elasticsearch.compute.lucene.filter.NativeDocFilter;
+import org.elasticsearch.compute.lucene.filter.ReaderDocColumns;
 import org.elasticsearch.compute.lucene.query.LuceneCountOperator;
 import org.elasticsearch.compute.lucene.query.LuceneOperator;
 import org.elasticsearch.compute.lucene.query.LuceneSliceQueue;
@@ -89,6 +97,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
+import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.expression.function.BlockLoaderWarnings;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
@@ -113,9 +122,12 @@ import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeRegistry;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -130,6 +142,9 @@ import static org.elasticsearch.index.get.ShardGetService.maybeExcludeVectorFiel
 
 public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProviders {
     private static final Logger logger = LogManager.getLogger(EsPhysicalOperationProviders.class);
+
+    /** How many docs of a segment a residual filter reads and evaluates at once. */
+    private static final int DOC_FILTER_WINDOW_SIZE = 4096;
 
     /**
      * Context of each shard we're operating against. Note these objects are shared across multiple operators as
@@ -292,6 +307,15 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         int docChannel,
         int docSequenceThreshold
     ) {
+        return valuesSourceReader(fields, docChannel, docSequenceThreshold, plannerSettings.valuesLoadingJumboSize());
+    }
+
+    private ValuesSourceReaderOperator.Factory valuesSourceReader(
+        List<ValuesSourceReaderOperator.FieldInfo> fields,
+        int docChannel,
+        int docSequenceThreshold,
+        ByteSizeValue jumboSize
+    ) {
         IndexedByShardId<ValuesSourceReaderOperator.ShardContext> readers = shardContexts.map(
             s -> new ValuesSourceReaderOperator.ShardContext(
                 s.searcher().getIndexReader(),
@@ -300,7 +324,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             )
         );
         return new ValuesSourceReaderOperator.Factory(
-            plannerSettings.valuesLoadingJumboSize(),
+            jumboSize,
             fields,
             readers,
             fields.size() <= plannerSettings.reuseColumnLoadersThreshold(),
@@ -563,6 +587,68 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
     }
 
     /**
+     * The query of a source whose {@code WHERE} has a part Lucene cannot run: a {@link DocFilterQuery} that evaluates the part in the
+     * same pass over the shard as the query. Every driver builds its own tree, with its own evaluator and column readers.
+     */
+    private Function<org.elasticsearch.compute.lucene.ShardContext, List<LuceneSliceQueue.QueryAndTags>> docFilterQuerySupplier(
+        EsQueryExec esQueryExec,
+        LocalExecutionPlannerContext context
+    ) {
+        Expression residual = esQueryExec.residualFilter();
+        List<FieldAttribute> fieldAttributes = new ArrayList<>();
+        Layout.Builder layout = new Layout.Builder();
+        for (Attribute attribute : residual.references()) {
+            FieldAttribute field = (FieldAttribute) attribute;
+            fieldAttributes.add(field);
+            layout.append(field);
+        }
+        ExpressionEvaluator.Factory evaluatorFactory = EvalMapper.toEvaluator(
+            context.foldCtx(),
+            residual,
+            layout.build(),
+            shardContexts,
+            context.analysisRegistry(),
+            context.plannerSettings()
+        );
+        Set<String> nullsFiltered = nullsFilteredFieldsAfterSourceQueries(esQueryExec.queryBuilderAndTags());
+        List<String> fieldNames = new ArrayList<>();
+        Map<String, Operator.OperatorFactory> readers = new HashMap<>();
+        for (FieldAttribute attribute : fieldAttributes) {
+            var fieldInfos = extractFields(List.of(attribute), attr -> MappedFieldType.FieldExtractPreference.NONE, nullsFiltered);
+            fieldNames.add(fieldInfos.get(0).name());
+            readers.put(
+                fieldInfos.get(0).name(),
+                valuesSourceReader(
+                    fieldInfos,
+                    0,
+                    plannerSettings.docSequenceBytesRefFieldThreshold(),
+                    ByteSizeValue.ofBytes(Long.MAX_VALUE)
+                )
+            );
+        }
+        QueryBuilder queryBuilder = esQueryExec.query();
+        String description = residual.toString();
+        return shardContext -> {
+            ShardContext shard = shardContexts.get(shardContext.index());
+            Weight nativeWeight;
+            try {
+                nativeWeight = queryBuilder == null ? null : NativeDocFilter.weight(shard.searcher(), shard.toQuery(queryBuilder));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            DocFilterQuery query = new DocFilterQuery(driverContext -> {
+                DocFilter expression = new ExpressionDocFilter(
+                    evaluatorFactory.get(driverContext),
+                    fieldNames,
+                    new ReaderDocColumns(driverContext, shardContext.index(), readers)
+                );
+                return nativeWeight == null ? expression : new AndDocFilter(NativeDocFilter.of(nativeWeight), expression);
+            }, DOC_FILTER_WINDOW_SIZE, description);
+            return List.of(new LuceneSliceQueue.QueryAndTags(query, List.of()));
+        };
+    }
+
+    /**
      * Like {@link #querySupplier(QueryBuilder)} but skips shards where {@code fieldName} is not
      * extractable. Flattened fields store terms for their sub-keys in Lucene even though those
      * sub-keys are absent from the real mapping; nested subfields are in the mapping but
@@ -594,6 +680,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         logger.trace("Query Exec is {}", esQueryExec);
 
         List<Sort> sorts = esQueryExec.sorts();
+        if (esQueryExec.residualFilter() != null && ((sorts != null && sorts.isEmpty() == false) || esQueryExec.indexMode().isTsdb())) {
+            throw new IllegalStateException("a source with a residual filter cannot sort or read a time series: " + esQueryExec);
+        }
         assert esQueryExec.estimatedRowSize() != null : "estimated row size not initialized";
         int rowEstimatedSize = esQueryExec.estimatedRowSize();
         int limit = esQueryExec.limit() != null ? (Integer) esQueryExec.limit().fold(context.foldCtx()) : NO_LIMIT;
@@ -658,7 +747,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 : LuceneSourceOperator.Factory.autoStrategy(minCostForDoc);
             luceneFactory = new LuceneSourceOperator.Factory(
                 shardContexts,
-                querySupplier(esQueryExec.queryBuilderAndTags()),
+                esQueryExec.residualFilter() == null
+                    ? querySupplier(esQueryExec.queryBuilderAndTags())
+                    : docFilterQuerySupplier(esQueryExec, context),
                 context.queryPragmas().dataPartitioning(plannerSettings.defaultDataPartitioning()),
                 autoStrategy,
                 context.queryPragmas().docsThresholdForAutoPartitioning(plannerSettings.docsThresholdForAutoPartitioning()),

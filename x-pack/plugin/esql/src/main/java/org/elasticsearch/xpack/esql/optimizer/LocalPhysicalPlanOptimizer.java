@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushLimitToEx
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushLimitToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushMinMaxStatsToLocalSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushNestedPredicateToSource;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushResidualFilterToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushSampleToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushStatsToExternalSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushStatsToSource;
@@ -111,6 +112,10 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
             new PushCountQueryAndTagsToSource()
         );
 
+        // runs after every pushdown decision has been made, so that moving a filter into the source cannot change which sorts and
+        // limits are pushed
+        var residualFilter = new Batch<>("Push residual filter to source", Limiter.ONCE, new PushResidualFilterToSource());
+
         // add the field extraction in just one pass
         // add it at the end after all the other rules have run
         var fieldExtraction = new Batch<>(
@@ -136,6 +141,6 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
             new InjectRowPositionForRecordRef()
         );
 
-        return List.of(pushdown, substitutionRules, fieldExtraction);
+        return List.of(pushdown, substitutionRules, residualFilter, fieldExtraction);
     }
 }

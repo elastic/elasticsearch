@@ -1,0 +1,139 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.optimizer;
+
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
+import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
+import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
+import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
+import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.elasticsearch.xpack.esql.session.Configuration;
+import org.junit.Before;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
+
+/**
+ * With the {@code doc_filter_tree} pragma the part of a {@code WHERE} that Lucene cannot run moves out of the plan and
+ * into the source, so the shard is read in one pass. Without it, and wherever the source cannot take the filter, the
+ * plan keeps its {@link FilterExec}.
+ */
+public class LocalPhysicalPlanOptimizerDocFilterTests extends AbstractLocalPhysicalPlanOptimizerTests {
+    private TestPlannerOptimizer withTree;
+
+    public LocalPhysicalPlanOptimizerDocFilterTests(String name, Configuration config) {
+        super(name, config);
+    }
+
+    @Before
+    public void planWithTheTreeOn() {
+        Configuration on = EsqlTestUtils.configuration(new QueryPragmas(Settings.builder().put("doc_filter_tree", true).build()));
+        withTree = new TestPlannerOptimizer(on, makeAnalyzer("mapping-basic.json"));
+    }
+
+    public void testAFilterBetweenTwoFieldsMovesIntoTheSource() {
+        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | keep emp_no, salary");
+
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+        EsQueryExec source = source(plan);
+        assertThat(source.residualFilter(), instanceOf(GreaterThan.class));
+        assertThat(source.residualFilter().toString(), is("emp_no > salary"));
+    }
+
+    public void testFieldsOnlyTheFilterReadsAreNotExtractedAfterTheSource() {
+        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | keep first_name");
+
+        assertThat(source(plan).residualFilter(), notNullValue());
+        assertThat(extracted(plan), contains("first_name"));
+    }
+
+    public void testFieldsTheQueryKeepsAreStillExtractedAfterTheSource() {
+        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | keep emp_no, salary");
+
+        assertThat(source(plan).residualFilter(), notNullValue());
+        assertThat(extracted(plan), containsInAnyOrder("emp_no", "salary"));
+    }
+
+    public void testWhatLuceneCanRunStaysInTheQueryAndTheRestMovesToTheResidual() {
+        PhysicalPlan plan = withTree.plan("from test | where first_name == \"foo\" and emp_no > salary | keep first_name");
+
+        EsQueryExec source = source(plan);
+        assertThat(source.query(), notNullValue());
+        assertThat(source.query().toString(), containsString("first_name"));
+        assertThat(source.residualFilter().toString(), is("emp_no > salary"));
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+    }
+
+    public void testAFilterLuceneRunsEntirelyLeavesNoResidual() {
+        PhysicalPlan plan = withTree.plan("from test | where emp_no > 10 | keep emp_no");
+
+        assertThat(source(plan).residualFilter(), nullValue());
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+    }
+
+    public void testWithoutThePragmaTheFilterStaysInThePlan() {
+        PhysicalPlan plan = plannerOptimizer.plan("from test | where emp_no > salary | keep emp_no, salary");
+
+        assertTrue(plan.anyMatch(FilterExec.class::isInstance));
+        assertThat(source(plan).residualFilter(), nullValue());
+    }
+
+    public void testASortOverTheFilterIsNotPushedIntoTheSource() {
+        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | sort emp_no | limit 10 | keep emp_no");
+
+        EsQueryExec source = source(plan);
+        assertThat(source.residualFilter(), notNullValue());
+        assertTrue(source.sorts() == null || source.sorts().isEmpty());
+        assertTrue(plan.anyMatch(TopNExec.class::isInstance));
+    }
+
+    public void testAFilterAboveAnEvalStaysInThePlan() {
+        PhysicalPlan plan = withTree.plan("from test | eval x = salary + 1 | where emp_no > x | keep emp_no");
+
+        assertTrue(plan.anyMatch(FilterExec.class::isInstance));
+        assertThat(source(plan).residualFilter(), nullValue());
+    }
+
+    public void testAFilterThatReadsScoreStaysInThePlan() {
+        PhysicalPlan plan = withTree.plan("from test metadata _score | where emp_no > salary and _score > 0 | keep emp_no, _score");
+
+        assertTrue(plan.anyMatch(FilterExec.class::isInstance));
+        assertThat(source(plan).residualFilter(), nullValue());
+    }
+
+    private static EsQueryExec source(PhysicalPlan plan) {
+        List<EsQueryExec> sources = new ArrayList<>();
+        plan.forEachDown(EsQueryExec.class, sources::add);
+        assertThat(sources, hasSize(1));
+        return sources.get(0);
+    }
+
+    private static List<String> extracted(PhysicalPlan plan) {
+        List<String> names = new ArrayList<>();
+        plan.forEachDown(FieldExtractExec.class, extract -> {
+            for (Attribute attribute : extract.attributesToExtract()) {
+                names.add(attribute.name());
+            }
+        });
+        return names;
+    }
+}

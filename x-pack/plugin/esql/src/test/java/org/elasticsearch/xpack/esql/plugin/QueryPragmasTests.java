@@ -38,6 +38,15 @@ public class QueryPragmasTests extends ESTestCase {
         assertThat(pragmas.timeSeriesTargetChunkRows(clusterDefault), equalTo(clusterDefault));
     }
 
+    public void testDocFilterTreeIsOffUnlessTheQuerySetsIt() {
+        assertThat(new QueryPragmas(Settings.EMPTY).docFilterTree(), equalTo(false));
+        assertThat(new QueryPragmas(Settings.builder().put("doc_filter_tree", true).build()).docFilterTree(), equalTo(true));
+    }
+
+    public void testDocFilterTreeIsValidPragmaName() {
+        assertThat(QueryPragmas.VALID_PRAGMA_NAMES, hasItem(QueryPragmas.DOC_FILTER_TREE.getKey()));
+    }
+
     public void testMaxBranchCountPerMergeIsValidPragmaName() {
         assertThat(QueryPragmas.VALID_PRAGMA_NAMES, hasItem(QueryPragmas.MAX_BRANCH_COUNT_PER_MERGE.getKey()));
     }

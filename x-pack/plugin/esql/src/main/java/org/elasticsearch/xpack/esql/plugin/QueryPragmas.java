@@ -267,6 +267,12 @@ public final class QueryPragmas implements Writeable {
      */
     public static final Setting<Boolean> FETCH_PHASE = Setting.boolSetting("fetch_phase", false);
 
+    /**
+     * Lets the source of a query run the part of a {@code WHERE} that Lucene cannot run, in the same pass over the shard as the
+     * Lucene query, instead of a separate filter after the source. Off unless the query turns it on.
+     */
+    public static final Setting<Boolean> DOC_FILTER_TREE = Setting.boolSetting("doc_filter_tree", false);
+
     public static final QueryPragmas EMPTY = new QueryPragmas(Settings.EMPTY);
 
     public static final List<String> VALID_PRAGMA_NAMES = Stream.of(
@@ -300,7 +306,8 @@ public final class QueryPragmas implements Writeable {
         SINGLE_NODE_OPTIMIZATIONS,
         TIME_SERIES_SINGLE_PASS,
         TIME_SERIES_REDUCE_PER_INDEX,
-        FETCH_PHASE
+        FETCH_PHASE,
+        DOC_FILTER_TREE
     ).map(Setting::getKey).toList();
 
     private final Settings settings;
@@ -615,6 +622,10 @@ public final class QueryPragmas implements Writeable {
     @Nullable
     public Boolean fetchPhase() {
         return settings.hasValue(FETCH_PHASE.getKey()) ? FETCH_PHASE.get(settings) : null;
+    }
+
+    public boolean docFilterTree() {
+        return DOC_FILTER_TREE.get(settings);
     }
 
     public boolean isEmpty() {

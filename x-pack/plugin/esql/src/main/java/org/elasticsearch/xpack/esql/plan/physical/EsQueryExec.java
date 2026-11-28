@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plan.physical;
 
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.search.sort.FieldSortBuilder;
@@ -67,6 +68,13 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
      * {@code LuceneSliceQueue.QueryAndTags}
      */
     private final List<QueryBuilderAndTags> queryBuilderAndTags;
+
+    /**
+     * The part of a {@code WHERE} that Lucene cannot run, evaluated by the source on the docs the query matches, in the same pass over
+     * the shard. {@code null} when the source runs only its query. Its fields are loaded by the source, not by a field extraction.
+     */
+    @Nullable
+    private final Expression residualFilter;
 
     public interface Sort {
         SortBuilder<?> sortBuilder();
@@ -146,6 +154,20 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
         Integer estimatedRowSize,
         List<QueryBuilderAndTags> queryBuilderAndTags
     ) {
+        this(source, indexPattern, indexMode, attrs, limit, sorts, estimatedRowSize, queryBuilderAndTags, null);
+    }
+
+    public EsQueryExec(
+        Source source,
+        String indexPattern,
+        IndexMode indexMode,
+        List<Attribute> attrs,
+        Expression limit,
+        List<Sort> sorts,
+        Integer estimatedRowSize,
+        List<QueryBuilderAndTags> queryBuilderAndTags,
+        @Nullable Expression residualFilter
+    ) {
         super(source);
         this.indexPattern = indexPattern;
         this.indexMode = indexMode;
@@ -155,6 +177,7 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
         this.estimatedRowSize = estimatedRowSize;
         // cannot keep the ctor with QueryBuilder as it has the same number of arguments as this ctor, EsqlNodeSubclassTests will fail
         this.queryBuilderAndTags = queryBuilderAndTags;
+        this.residualFilter = residualFilter;
     }
 
     @Override
@@ -184,7 +207,18 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
 
     @Override
     protected NodeInfo<EsQueryExec> info() {
-        return NodeInfo.create(this, EsQueryExec::new, indexPattern, indexMode, attrs, limit, sorts, estimatedRowSize, queryBuilderAndTags);
+        return NodeInfo.create(
+            this,
+            EsQueryExec::new,
+            indexPattern,
+            indexMode,
+            attrs,
+            limit,
+            sorts,
+            estimatedRowSize,
+            queryBuilderAndTags,
+            residualFilter
+        );
     }
 
     public String indexPattern() {
@@ -243,14 +277,26 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
         }
         return Objects.equals(this.estimatedRowSize, size)
             ? this
-            : passIdentityTo(new EsQueryExec(source(), indexPattern, indexMode, attrs, limit, sorts, size, queryBuilderAndTags));
+            : passIdentityTo(
+                new EsQueryExec(source(), indexPattern, indexMode, attrs, limit, sorts, size, queryBuilderAndTags, residualFilter)
+            );
     }
 
     public EsQueryExec withLimit(Expression limit) {
         return Objects.equals(this.limit, limit)
             ? this
             : passIdentityTo(
-                new EsQueryExec(source(), indexPattern, indexMode, attrs, limit, sorts, estimatedRowSize, queryBuilderAndTags)
+                new EsQueryExec(
+                    source(),
+                    indexPattern,
+                    indexMode,
+                    attrs,
+                    limit,
+                    sorts,
+                    estimatedRowSize,
+                    queryBuilderAndTags,
+                    residualFilter
+                )
             );
     }
 
@@ -266,7 +312,17 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
         return Objects.equals(this.sorts, sorts)
             ? this
             : passIdentityTo(
-                new EsQueryExec(source(), indexPattern, indexMode, attrs, limit, sorts, estimatedRowSize, queryBuilderAndTags)
+                new EsQueryExec(
+                    source(),
+                    indexPattern,
+                    indexMode,
+                    attrs,
+                    limit,
+                    sorts,
+                    estimatedRowSize,
+                    queryBuilderAndTags,
+                    residualFilter
+                )
             );
     }
 
@@ -288,13 +344,37 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
                     limit,
                     sorts,
                     estimatedRowSize,
-                    List.of(new QueryBuilderAndTags(query, List.of()))
+                    List.of(new QueryBuilderAndTags(query, List.of())),
+                    residualFilter
                 )
             );
     }
 
     public List<QueryBuilderAndTags> queryBuilderAndTags() {
         return queryBuilderAndTags;
+    }
+
+    @Nullable
+    public Expression residualFilter() {
+        return residualFilter;
+    }
+
+    public EsQueryExec withResidualFilter(@Nullable Expression residualFilter) {
+        return Objects.equals(this.residualFilter, residualFilter)
+            ? this
+            : passIdentityTo(
+                new EsQueryExec(
+                    source(),
+                    indexPattern,
+                    indexMode,
+                    attrs,
+                    limit,
+                    sorts,
+                    estimatedRowSize,
+                    queryBuilderAndTags,
+                    residualFilter
+                )
+            );
     }
 
     public boolean canSubstituteRoundToWithQueryBuilderAndTags() {
@@ -331,7 +411,7 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
 
     @Override
     public int hashCode() {
-        return Objects.hash(indexPattern, indexMode, attrs, limit, sorts, queryBuilderAndTags);
+        return Objects.hash(indexPattern, indexMode, attrs, limit, sorts, queryBuilderAndTags, residualFilter);
     }
 
     @Override
@@ -351,7 +431,8 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
             && Objects.equals(limit, other.limit)
             && Objects.equals(sorts, other.sorts)
             && Objects.equals(estimatedRowSize, other.estimatedRowSize)
-            && Objects.equals(queryBuilderAndTags, other.queryBuilderAndTags);
+            && Objects.equals(queryBuilderAndTags, other.queryBuilderAndTags)
+            && Objects.equals(residualFilter, other.residualFilter);
     }
 
     @Override
@@ -369,6 +450,11 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
             .append("] queryBuilderAndTags [")
             .append(mapper.opaque(queryBuilderAndTags != null ? queryBuilderAndTags.toString() : ""))
             .append(']');
+        if (residualFilter != null) {
+            sb.append(" residualFilter[");
+            NodeUtils.toString(sb, residualFilter, format, mapper);
+            sb.append(']');
+        }
     }
 
     public enum Direction {

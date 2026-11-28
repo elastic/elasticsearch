@@ -22,7 +22,7 @@ import java.util.List;
  * An ordinary {@link ExpressionEvaluator} used as a node of the tree. It loads only the columns it reads, and only for
  * the docs still in play, evaluates them as one page, and keeps the docs whose result is a single true value. A false,
  * null or multivalued result rejects the doc, as in {@link org.elasticsearch.compute.operator.FilterOperator}. Closing
- * the node closes the evaluator.
+ * the node closes the evaluator and the columns.
  */
 public final class ExpressionDocFilter implements DocFilter {
     private final ExpressionEvaluator evaluator;
@@ -71,6 +71,6 @@ public final class ExpressionDocFilter implements DocFilter {
 
     @Override
     public void close() {
-        evaluator.close();
+        Releasables.close(evaluator, columns);
     }
 }

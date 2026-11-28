@@ -9,11 +9,15 @@ package org.elasticsearch.compute.lucene.filter;
 
 import org.apache.lucene.index.LeafReaderContext;
 import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.core.Releasable;
 
 import java.io.IOException;
 
 /** Loads columns for the docs an {@link ExpressionDocFilter} still has in play. */
-public interface DocColumns {
+public interface DocColumns extends Releasable {
     /** {@code field} for each of {@code docs}, which are ascending doc ids of {@code leaf}, one block position per doc. The caller closes the block. */
     Block load(String field, LeafReaderContext leaf, int[] docs) throws IOException;
+
+    @Override
+    default void close() {}
 }

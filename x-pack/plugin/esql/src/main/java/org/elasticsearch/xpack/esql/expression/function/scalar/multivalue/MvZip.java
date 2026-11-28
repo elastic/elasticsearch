@@ -189,6 +189,10 @@ public class MvZip extends EsqlScalarFunction implements OptionalArgument, Evalu
         BytesRef delim,
         @Fixed(includeInToString = false, scope = THREAD_LOCAL) BreakingBytesRefBuilder work
     ) {
+        if (leftField.mayHaveNullElements() || rightField.mayHaveNullElements()) {
+            processNullElements(builder, position, leftField, rightField, delim, work);
+            return;
+        }
         int leftFieldValueCount = leftField.getValueCount(position);
         int rightFieldValueCount = rightField.getValueCount(position);
 
@@ -249,6 +253,56 @@ public class MvZip extends EsqlScalarFunction implements OptionalArgument, Evalu
             work.append(rightField.getBytesRef(rightIndex + rightFirst, fieldScratch));
             builder.appendBytesRef(work.bytesRefView());
             rightIndex++;
+        }
+        builder.endPositionEntry();
+    }
+
+    /**
+     * {@link #process} for sides that may hold {@code null} elements. A {@code null} element is zipped like any other
+     * element: a pair holding one is a {@code null} element in that position. As today, an element with nothing
+     * opposite, because the other side is shorter or is a {@code null} row, is emitted alone.
+     */
+    private static void processNullElements(
+        BytesRefBlock.Builder builder,
+        int position,
+        BytesRefBlock leftField,
+        BytesRefBlock rightField,
+        BytesRef delim,
+        BreakingBytesRefBuilder work
+    ) {
+        BytesRef scratch = new BytesRef();
+        if (leftField.isNull(position)) {
+            builder.copyFrom(rightField, position, scratch);
+            return;
+        }
+        if (rightField.isNull(position)) {
+            builder.copyFrom(leftField, position, scratch);
+            return;
+        }
+        int leftCount = leftField.getValueCount(position);
+        int rightCount = rightField.getValueCount(position);
+        int leftFirst = leftField.getFirstValueIndex(position);
+        int rightFirst = rightField.getFirstValueIndex(position);
+        int count = Math.max(leftCount, rightCount);
+        builder.beginPositionEntry();
+        for (int i = 0; i < count; i++) {
+            boolean hasLeft = i < leftCount;
+            boolean hasRight = i < rightCount;
+            if ((hasLeft && leftField.isNullElement(leftFirst + i)) || (hasRight && rightField.isNullElement(rightFirst + i))) {
+                builder.appendNullElement();
+                continue;
+            }
+            work.clear();
+            if (hasLeft) {
+                work.append(leftField.getBytesRef(leftFirst + i, scratch));
+            }
+            if (hasLeft && hasRight) {
+                work.append(delim);
+            }
+            if (hasRight) {
+                work.append(rightField.getBytesRef(rightFirst + i, scratch));
+            }
+            builder.appendBytesRef(work.bytesRefView());
         }
         builder.endPositionEntry();
     }

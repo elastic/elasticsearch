@@ -34,6 +34,40 @@ z:integer
 [1, null, 3]
 ;
 
+reducersSkipNullElements
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [1, null, 3]
+| EVAL mn = MV_MIN(x), mx = MV_MAX(x), s = MV_SUM(x), a = MV_AVG(x)
+| KEEP mn, mx, s, a
+;
+
+mn:integer | mx:integer | s:integer | a:double
+1          | 3          | 4         | 2.0
+;
+
+reducerOverLiteralInRow
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW mn = MV_MIN([1, null, 3])
+;
+
+mn:integer
+1
+;
+
+mvCountCountsValues
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [1, null, 3], y = [null, 5]
+| EVAL cx = MV_COUNT(x), cy = MV_COUNT(y)
+| KEEP cx, cy
+;
+
+cx:integer | cy:integer
+2          | 1
+;
+
 isNullIsFalseForRowWithNullElement
 required_capability: mv_null_elements
 SET mv_null_elements=true\;
@@ -99,4 +133,99 @@ ROW x = [1, null, 3], y = [2, 1]
 x:integer       | y:integer
 [1, null, 3]    | 1
 [1, null, 3]    | 2
+;
+
+// Positional functions keep null elements where they sit.
+mvFirstLastSeeNullElements
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW a = [null, 1], b = [1, null], s = ["a", null]
+| EVAL fa = MV_FIRST(a), la = MV_LAST(a), fb = MV_FIRST(b), lb = MV_LAST(b), ls = MV_LAST(s)
+| KEEP fa, la, fb, lb, ls
+;
+
+fa:integer | la:integer | fb:integer | lb:integer | ls:keyword
+null       | 1          | 1          | null       | null
+;
+
+mvSliceKeepsNullElements
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [1, null, 3]
+| EVAL s12 = MV_SLICE(x, 1, 2), s00 = MV_SLICE(x, 0, 0), sneg = MV_SLICE(x, -2, -1), out = MV_SLICE(x, 5, 6)
+| KEEP s12, s00, sneg, out
+;
+
+s12:integer | s00:integer | sneg:integer | out:integer
+[null, 3]   | 1           | [null, 3]    | null
+;
+
+// MV_SLICE can produce a row of only null elements, which no literal can express.
+allNullElementRow
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [1, null, 3]
+| EVAL s = MV_SLICE(x, 1, 1)
+| EVAL c = MV_COUNT(s), n = s IS NULL, f = MV_FIRST(s), k = COALESCE(s, [9])
+| KEEP s, c, n, f, k
+;
+
+s:integer | c:integer | n:boolean | f:integer | k:integer
+[null]    | 0         | false     | null      | [null]
+;
+
+// A column holding null rows beside rows with null elements: the slot picker must not read a null row's slot as a value.
+mvFirstLastAcrossNullRows
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [1, null, 3], i = [9, 1, 0]
+| MV_EXPAND i
+| EVAL s = MV_SLICE(x, i, 9)
+| EVAL f = MV_FIRST(s), l = MV_LAST(s)
+| KEEP i, s, f, l
+;
+
+i:integer | s:integer      | f:integer | l:integer
+9         | null           | null      | null
+1         | [null, 3]      | null      | 3
+0         | [1, null, 3]   | 1         | 3
+;
+
+mvSliceKeepsNullElementsOtherTypes
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW k = ["a", null, "c"], b = [true, null, false], l = [1000000000000, null, 2], d = [1.5, null, 2.5]
+| EVAL sk = MV_SLICE(k, 0, 1), sb = MV_SLICE(b, 1, 2), sl = MV_SLICE(l, 0, 1), sd = MV_SLICE(d, 1, 1)
+| KEEP sk, sb, sl, sd
+;
+
+sk:keyword | sb:boolean    | sl:long                | sd:double
+[a, null]  | [null, false] | [1000000000000, null]  | [null]
+;
+
+// A null element is zipped in its position, not removed: its pair is a null element and nothing shifts.
+mvZipKeepsPositions
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW a = ["a", "b", "c"], b = [null, "y"], c = ["p", null, "r"], d = ["x", "y", "z"]
+| EVAL ab = MV_ZIP(a, b), cd = MV_ZIP(c, d, "-"), bb = MV_ZIP(b, b)
+| KEEP ab, cd, bb
+;
+
+ab:keyword       | cd:keyword          | bb:keyword
+[null, b\,y, c]  | [p-x, null, r-z]    | [null, y\,y]
+;
+
+// Multivalue aggregate functions skip nulls, as STATS does; a row of only null elements gives null.
+mvAggregatesSkipNulls
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [1.0, null, 4.0]
+| EVAL s = MV_SLICE(x, 1, 1)
+| EVAL med = MV_MEDIAN(x), mn = MV_MIN(s), mx = MV_MAX(s), sm = MV_SUM(s), av = MV_AVG(s), md = MV_MEDIAN(s)
+| KEEP med, mn, mx, sm, av, md
+;
+
+med:double | mn:double | mx:double | sm:double | av:double | md:double
+2.5        | null      | null      | null      | null      | null
 ;

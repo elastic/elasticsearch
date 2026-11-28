@@ -79,7 +79,9 @@ public class MvAvg extends AbstractMultivalueFunction implements AnyNullIsNull {
     }
 
     @Override
-    protected ExpressionEvaluator.Factory evaluator(ExpressionEvaluator.Factory fieldEval) {
+    protected ExpressionEvaluator.Factory evaluator(ExpressionEvaluator.Factory raw) {
+        // Skips null elements, as AVG skips null rows.
+        ExpressionEvaluator.Factory fieldEval = nonNullValues(raw);
         return switch (PlannerUtils.toElementType(field().dataType())) {
             case DOUBLE -> new MvAvgDoubleEvaluator.Factory(fieldEval);
             case INT -> new MvAvgIntEvaluator.Factory(fieldEval);

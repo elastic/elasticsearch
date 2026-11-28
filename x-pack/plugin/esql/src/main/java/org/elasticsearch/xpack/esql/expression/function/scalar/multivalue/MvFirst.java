@@ -147,7 +147,9 @@ public class MvFirst extends AbstractMultivalueFunction implements AnyNullIsNull
     }
 
     @Override
-    protected ExpressionEvaluator.Factory evaluator(ExpressionEvaluator.Factory fieldEval) {
+    protected ExpressionEvaluator.Factory evaluator(ExpressionEvaluator.Factory raw) {
+        // The slot wrapper settles null elements, so the generated evaluator below sees single values for those blocks.
+        ExpressionEvaluator.Factory fieldEval = firstSlot(raw);
         return switch (PlannerUtils.toElementType(field().dataType())) {
             case BOOLEAN -> new MvFirstBooleanEvaluator.Factory(fieldEval);
             case BYTES_REF -> new MvFirstBytesRefEvaluator.Factory(fieldEval);

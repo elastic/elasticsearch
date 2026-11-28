@@ -74,7 +74,9 @@ public class MvSum extends AbstractMultivalueFunction implements AnyNullIsNull {
     }
 
     @Override
-    protected ExpressionEvaluator.Factory evaluator(ExpressionEvaluator.Factory fieldEval) {
+    protected ExpressionEvaluator.Factory evaluator(ExpressionEvaluator.Factory raw) {
+        // Skips null elements, as SUM skips null rows.
+        ExpressionEvaluator.Factory fieldEval = nonNullValues(raw);
         return switch (PlannerUtils.toElementType(field().dataType())) {
             case DOUBLE -> new MvSumDoubleEvaluator.Factory(fieldEval);
             case INT -> new MvSumIntEvaluator.Factory(source(), fieldEval);

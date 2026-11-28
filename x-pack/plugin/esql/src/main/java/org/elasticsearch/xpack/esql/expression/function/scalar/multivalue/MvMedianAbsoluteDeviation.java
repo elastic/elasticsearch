@@ -91,7 +91,9 @@ public class MvMedianAbsoluteDeviation extends AbstractMultivalueFunction implem
     }
 
     @Override
-    protected ExpressionEvaluator.Factory evaluator(ExpressionEvaluator.Factory fieldEval) {
+    protected ExpressionEvaluator.Factory evaluator(ExpressionEvaluator.Factory raw) {
+        // Skips null elements, as MEDIAN_ABSOLUTE_DEVIATION skips null rows.
+        ExpressionEvaluator.Factory fieldEval = nonNullValues(raw);
         return switch (PlannerUtils.toElementType(field().dataType())) {
             case DOUBLE -> new MvMedianAbsoluteDeviationDoubleEvaluator.Factory(fieldEval);
             case INT -> new MvMedianAbsoluteDeviationIntEvaluator.Factory(fieldEval);

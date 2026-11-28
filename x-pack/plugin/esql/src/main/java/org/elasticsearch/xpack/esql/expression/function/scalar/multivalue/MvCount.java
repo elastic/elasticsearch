@@ -158,7 +158,7 @@ public class MvCount extends AbstractMultivalueFunction implements AnyNullIsNull
                         builder.appendNull();
                         continue;
                     }
-                    builder.appendInt(block.getValueCount(p));
+                    builder.appendInt(block.getValueCount(p) - block.nullElementCount(p));
                 }
                 return builder.build();
             }
@@ -168,7 +168,7 @@ public class MvCount extends AbstractMultivalueFunction implements AnyNullIsNull
         protected Block evalNotNullable(Block block) {
             try (var builder = driverContext.blockFactory().newIntVectorFixedBuilder(block.getPositionCount())) {
                 for (int p = 0; p < block.getPositionCount(); p++) {
-                    builder.appendInt(block.getValueCount(p));
+                    builder.appendInt(block.getValueCount(p) - block.nullElementCount(p));
                 }
                 return builder.build().asBlock();
             }

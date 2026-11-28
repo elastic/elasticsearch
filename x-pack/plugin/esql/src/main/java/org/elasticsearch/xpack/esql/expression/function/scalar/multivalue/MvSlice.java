@@ -290,6 +290,11 @@ public class MvSlice extends EsqlScalarFunction implements OptionalArgument, Eva
             builder.appendNull();
             return;
         }
+        if (field.mayHaveNullElements()) {
+            // Offsets count slots, so a slice keeps null elements in place; one null element is [null].
+            builder.appendSlots(field, mvStartIndex, mvEndIndex - mvStartIndex + 1);
+            return;
+        }
         if (mvStartIndex == mvEndIndex) {
             builder.appendBoolean(field.getBoolean(mvStartIndex));
             return;
@@ -312,6 +317,11 @@ public class MvSlice extends EsqlScalarFunction implements OptionalArgument, Eva
         mvEndIndex = Math.min(fieldValueCount + first - 1, mvEndIndex);
         if (mvStartIndex >= fieldValueCount + first || mvEndIndex < first) {
             builder.appendNull();
+            return;
+        }
+        if (field.mayHaveNullElements()) {
+            // Offsets count slots, so a slice keeps null elements in place; one null element is [null].
+            builder.appendSlots(field, mvStartIndex, mvEndIndex - mvStartIndex + 1);
             return;
         }
         if (mvStartIndex == mvEndIndex) {
@@ -338,6 +348,11 @@ public class MvSlice extends EsqlScalarFunction implements OptionalArgument, Eva
             builder.appendNull();
             return;
         }
+        if (field.mayHaveNullElements()) {
+            // Offsets count slots, so a slice keeps null elements in place; one null element is [null].
+            builder.appendSlots(field, mvStartIndex, mvEndIndex - mvStartIndex + 1);
+            return;
+        }
         if (mvStartIndex == mvEndIndex) {
             builder.appendLong(field.getLong(mvStartIndex));
             return;
@@ -360,6 +375,11 @@ public class MvSlice extends EsqlScalarFunction implements OptionalArgument, Eva
         mvEndIndex = Math.min(fieldValueCount + first - 1, mvEndIndex);
         if (mvStartIndex >= fieldValueCount + first || mvEndIndex < first) {
             builder.appendNull();
+            return;
+        }
+        if (field.mayHaveNullElements()) {
+            // Offsets count slots, so a slice keeps null elements in place; one null element is [null].
+            builder.appendSlots(field, mvStartIndex, mvEndIndex - mvStartIndex + 1);
             return;
         }
         if (mvStartIndex == mvEndIndex) {
@@ -387,6 +407,11 @@ public class MvSlice extends EsqlScalarFunction implements OptionalArgument, Eva
             return;
         }
         BytesRef fieldScratch = new BytesRef();
+        if (field.mayHaveNullElements()) {
+            // Offsets count slots, so a slice keeps null elements in place; one null element is [null].
+            builder.appendSlots(field, mvStartIndex, mvEndIndex - mvStartIndex + 1, fieldScratch);
+            return;
+        }
         if (mvStartIndex == mvEndIndex) {
             builder.appendBytesRef(field.getBytesRef(mvStartIndex, fieldScratch));
             return;

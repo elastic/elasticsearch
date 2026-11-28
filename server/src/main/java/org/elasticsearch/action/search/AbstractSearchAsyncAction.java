@@ -369,6 +369,15 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
     );
 
     /**
+     * Moves from {@code currentPhase} to its {@link SearchPhase#getNextPhase() successor} through the transition gate: if all shards
+     * failed, or some did and partial results are not allowed, the search fails under the current phase's name instead of moving on,
+     * and the successor is never built.
+     */
+    protected void executeNextPhase(SearchPhase currentPhase) {
+        executeNextPhase(currentPhase.getName(), currentPhase::getNextPhase);
+    }
+
+    /**
      * Processes the phase transition from on phase to another. This method handles all errors that happen during the initial run execution
      * of the next phase. If there are no successful operations in the context when this method is executed the search is aborted and
      * a response is returned to the user indicating that all shards have failed.
@@ -983,7 +992,7 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
      */
     private void onPhaseDone() {  // as a tribute to @kimchy aka. finishHim()
         searchResponseMetrics.recordSearchPhaseDuration(getName(), System.nanoTime() - phaseStartTimeInNanos, searchRequestAttributes);
-        executeNextPhase(getName(), this::getNextPhase);
+        executeNextPhase(this);
     }
 
     /**
@@ -1051,6 +1060,7 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
     /**
      * Returns the next phase based on the results of the initial search phase
      */
+    @Override
     protected abstract SearchPhase getNextPhase();
 
     private static final class PendingExecutions {

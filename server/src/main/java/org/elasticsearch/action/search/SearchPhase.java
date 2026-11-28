@@ -34,6 +34,16 @@ abstract class SearchPhase {
     protected abstract void run();
 
     /**
+     * Builds this phase's successor. {@link AbstractSearchAsyncAction#executeNextPhase(SearchPhase)} calls it lazily, only once the
+     * transition gate has passed, so a phase may defer work that must not happen when the search fails at the gate (see
+     * {@link FetchSearchPhase}). Terminal phases send the response directly instead of passing the gate, so they are never asked
+     * for a successor.
+     */
+    protected SearchPhase getNextPhase() {
+        throw new AssertionError("phase [" + name + "] has no successor");
+    }
+
+    /**
      * Returns the phases name.
      */
     public String getName() {

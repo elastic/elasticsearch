@@ -972,8 +972,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     }
 
     /**
-     * Drops the private nested schema from the relation once {@code NESTED_EXPAND} has bound its columns. The attributes
-     * are synthetic, so name resolution already ignores them; removing them keeps them from being extracted as parent columns.
+     * Drops the private nested schema from the relations, the projections and the merges once {@code NESTED_EXPAND} has bound its
+     * columns. The attributes are synthetic, so name resolution already ignores them; removing them keeps them from being extracted
+     * as parent columns and from being listed by a plan node whose input no longer has them.
      */
     private static class HideNestedScopeFields extends Rule<LogicalPlan, LogicalPlan> {
         @Override
@@ -983,13 +984,40 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 && NestedReference.references(plan).isEmpty()) {
                 return plan;
             }
-            return plan.transformUp(EsRelation.class, relation -> {
-                List<Attribute> visible = relation.output().stream().filter(a -> isNestedScope(a) == false).toList();
-                return visible.size() == relation.output().size() ? relation : relation.withAttributes(visible);
+            Map<NameId, String> references = NestedReference.references(plan);
+            // A ResolvingProject resolves its command again against any new child, whose output no longer has the private schema a
+            // renamed collection is bound to, so the collection columns it holds are kept as they are.
+            LogicalPlan frozen = references.isEmpty() ? plan : plan.transformUp(ResolvingProject.class, project -> {
+                boolean holdsReference = project.projections().stream().anyMatch(p -> references.containsKey(p.id()));
+                if (holdsReference == false) {
+                    return project;
+                }
+                List<? extends NamedExpression> projections = project.projections()
+                    .stream()
+                    .filter(p -> isNestedScope(p) == false)
+                    .toList();
+                return new Project(project.source(), project.child(), projections);
             });
+            return frozen.transformUp(p -> hide(p));
         }
 
-        private static boolean isNestedScope(Attribute attribute) {
+        private static LogicalPlan hide(LogicalPlan plan) {
+            if (plan instanceof EsRelation relation) {
+                List<Attribute> visible = relation.output().stream().filter(a -> isNestedScope(a) == false).toList();
+                return visible.size() == relation.output().size() ? relation : relation.withAttributes(visible);
+            }
+            if (plan instanceof MergePlan merge) {
+                List<Attribute> visible = merge.output().stream().filter(a -> isNestedScope(a) == false).toList();
+                return visible.size() == merge.output().size() ? merge : merge.replaceSubPlansAndOutput(merge.children(), visible);
+            }
+            if (plan instanceof Project project && project instanceof ResolvingProject == false) {
+                List<? extends NamedExpression> visible = project.projections().stream().filter(p -> isNestedScope(p) == false).toList();
+                return visible.size() == project.projections().size() ? project : project.withProjections(visible);
+            }
+            return plan;
+        }
+
+        private static boolean isNestedScope(NamedExpression attribute) {
             return attribute instanceof FieldAttribute field && field.field() instanceof NestedScopeField;
         }
     }
@@ -1926,7 +1954,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             if (root == null) {
                 if (childrenOutput.stream().anyMatch(a -> inNestedPath(a.name(), name) || inNestedPath(a.name(), rootName))) {
-                    throw nestedExpandError(target, "NESTED_EXPAND requires a mapped nested field, not [" + name + "]");
+                    String hint = expand.child().anyMatch(MergePlan.class::isInstance)
+                        ? "; if it is a nested field of the indices of a FORK or a subquery, NESTED_EXPAND has to follow it directly, "
+                            + "with only WHERE or EVAL commands in between"
+                        : "";
+                    throw nestedExpandError(target, "NESTED_EXPAND requires a mapped nested field, not [" + name + "]" + hint);
                 }
                 return resolveExpressions(expand, childrenOutput);
             }
@@ -3444,11 +3476,19 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     new ResolvingProject.Command(
                         ResolvingProject.Kind.KEEP,
                         keep.projections(),
-                        inputAttributes -> keepResolver(keep.projections(), inputAttributes, unmatchedPatterns)
+                        inputAttributes -> NestedReference.withKeptSchema(
+                            keepResolver(keep.projections(), inputAttributes, unmatchedPatterns),
+                            keep.child(),
+                            inputAttributes
+                        )
                     )
                 );
             }
-            List<NamedExpression> resolved = keepResolver(keep.projections(), keep.child().output(), UnmatchedPatterns.FAIL);
+            List<NamedExpression> resolved = NestedReference.withKeptSchema(
+                keepResolver(keep.projections(), keep.child().output(), UnmatchedPatterns.FAIL),
+                keep.child(),
+                keep.child().output()
+            );
             // Provenance for the external-metadata surfacing rule: when a Keep projection lists an
             // engine-synthesized virtual column (ExternalMetadataAttribute), emit a Keep node, not
             // a bare Project, so planWithoutSyntheticAttributes can tell "the user kept this

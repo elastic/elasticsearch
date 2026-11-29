@@ -258,11 +258,67 @@ public class AnalyzerNestedCollectionColumnTests extends AnalyzerTestCase {
         assertThat(onlyExpand(plan).path(), equalTo("items"));
     }
 
+    public void testRenameOfACollectionWhenUnmappedFieldsAreNullifiedOrLoaded() {
+        for (String mode : List.of("nullify", "load")) {
+            LogicalPlan plan = nestedAnalyzer().statement(
+                "SET unmapped_fields=\"" + mode + "\"; FROM ne | RENAME items AS i | NESTED_EXPAND i | KEEP id, i.sku"
+            );
+            assertThat(mode, onlyExpand(plan).path(), equalTo("items"));
+        }
+    }
+
+    public void testExpandAfterKeepingTheCollectionColumn() {
+        for (String keep : List.of("KEEP id, o", "KEEP o, id", "KEEP o")) {
+            LogicalPlan plan = nestedAnalyzer().query("FROM ne | EVAL o = items | " + keep + " | NESTED_EXPAND o | KEEP o.sku");
+            assertThat(keep, onlyExpand(plan).path(), equalTo("items"));
+        }
+    }
+
+    public void testAnyAfterKeepingTheCollectionColumn() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne | EVAL o = items | KEEP id, o | WHERE NESTED_ANY(o, o.qty > 1) | KEEP id");
+        assertThat(plan.output().stream().map(a -> a.name()).toList(), equalTo(List.of("id")));
+    }
+
+    public void testExpandAfterKeepingTheCollectionColumnWhenUnmappedFieldsAreNullified() {
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "SET unmapped_fields=\"nullify\"; FROM ne | EVAL o = items | KEEP id, o | NESTED_EXPAND o | KEEP o.sku"
+        );
+        assertThat(onlyExpand(plan).path(), equalTo("items"));
+    }
+
+    public void testExpandAfterAKeepThatDropsTheCollectionColumn() {
+        nestedAnalyzer().error("FROM ne | EVAL o = items | KEEP id | NESTED_EXPAND o", containsString("Unknown column [o]"));
+    }
+
     public void testAliasIsNotAColumnOfAFork() {
         LogicalPlan plan = nestedAnalyzer().query(
             "FROM ne | EVAL o = items | FORK (WHERE id == \"a\") (WHERE id == \"b\") | KEEP id, _fork"
         );
         assertThat(names(plan.output()), everyItem(not(equalTo("o"))));
+    }
+
+    public void testAliasIsNotAColumnOfAMergeWithoutAKeep() {
+        for (String query : List.of(
+            "FROM ne | EVAL o = items | FORK (WHERE id == \"a\") (WHERE id == \"b\")",
+            "FROM ne | RENAME items AS o | FORK (WHERE id == \"a\") (WHERE id == \"b\")",
+            "FROM (FROM ne | EVAL o = items), (FROM ne)"
+        )) {
+            LogicalPlan plan = nestedAnalyzer().query(query);
+            assertNoCollectionColumnLeft(query, plan);
+            assertThat(query, names(plan.output()), everyItem(not(equalTo("o"))));
+        }
+    }
+
+    public void testReadingAnAliasAfterAForkIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne | EVAL o = items | FORK (WHERE id == \"a\") (WHERE id == \"b\") | WHERE o IS NOT NULL | KEEP id",
+            containsString(COLUMN_ERROR)
+        );
+    }
+
+    public void testAColumnOfAnotherBranchWithTheNameOfAnAliasStaysAColumn() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM (FROM ne | EVAL o = items), (FROM ne | EVAL o = 1)");
+        assertThat(names(plan.output()), hasItem("o"));
     }
 
     public void testUndeclaredNameStaysAParentFieldBesideAnAlias() {
@@ -296,6 +352,60 @@ public class AnalyzerNestedCollectionColumnTests extends AnalyzerTestCase {
         List<EsRelation> relations = new ArrayList<>();
         withAlias.forEachDown(EsRelation.class, relations::add);
         assertThat(names(relations.getFirst().output()), hasItem("o.undeclared"));
+    }
+
+    public void testPlanStaysConsistentWhenACollectionColumnIsKeptOrRenamedInsideABranch() {
+        for (String query : List.of(
+            "FROM ne | EVAL o = items | FORK (KEEP id, o) (KEEP id) | KEEP id",
+            "FROM ne | EVAL o = items | KEEP id, o | FORK (WHERE id == \"1\") (WHERE id == \"2\") | KEEP id",
+            "FROM ne | FORK (RENAME items AS a) (RENAME items AS b) | KEEP id",
+            "FROM (FROM ne | EVAL o = items | KEEP id, o), (FROM ne | EVAL o = items | KEEP id, o) | KEEP id",
+            "FROM (FROM ne | EVAL o = items | KEEP id, o), (FROM ne | EVAL o = events | KEEP id, o) | KEEP id",
+            "FROM (FROM ne | EVAL o = items | KEEP id, o), (FROM ne | EVAL o = items | KEEP id, o) | NESTED_EXPAND o | KEEP id, o.sku"
+        )) {
+            for (String mode : List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ")) {
+                LogicalPlan plan = nestedAnalyzer().statement(mode + query);
+                assertNoCollectionColumnLeft(mode + query, plan);
+            }
+        }
+    }
+
+    public void testPlanStaysConsistentWhenACollectionColumnIsRenamedWithoutAMerge() {
+        for (String query : List.of(
+            "FROM ne | RENAME items AS i | NESTED_EXPAND i | KEEP id, i.sku",
+            "FROM ne | RENAME items AS i | WHERE NESTED_ANY(i, i.qty > 1) | KEEP id",
+            "FROM ne | EVAL o = items | KEEP id, o | RENAME o AS p | NESTED_EXPAND p | KEEP id, p.sku",
+            "FROM ne | EVAL o = items | NESTED_EXPAND o | RENAME o.qty AS q | KEEP id, q",
+            "FROM ne | EVAL o = items | RENAME o AS items | NESTED_EXPAND items | KEEP id",
+            "FROM ne | EVAL o = items, e = events | RENAME o AS e | NESTED_EXPAND e | KEEP id"
+        )) {
+            for (String mode : List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ")) {
+                LogicalPlan plan = nestedAnalyzer().statement(mode + query);
+                assertNoCollectionColumnLeft(mode + query, plan);
+            }
+        }
+    }
+
+    public void testAColumnOfAnotherBranchWithTheNameOfACollectionColumnIsKeptByAFork() {
+        for (String mode : List.of("", "SET unmapped_fields=\"nullify\"; ")) {
+            LogicalPlan plan = nestedAnalyzer().statement(mode + "FROM ne | FORK (EVAL o = items) (EVAL o = 1) | KEEP id, o");
+            assertThat(mode, names(plan.output()), contains("id", "o"));
+            assertThat(mode, plan.output().get(1).dataType(), is(DataType.INTEGER));
+            LogicalPlan reversed = nestedAnalyzer().statement(mode + "FROM ne | FORK (EVAL o = 1) (EVAL o = items) | KEEP id, o");
+            assertThat(mode, names(reversed.output()), contains("id", "o"));
+            assertThat(mode, reversed.output().get(1).dataType(), is(DataType.INTEGER));
+            assertNoCollectionColumnLeft(mode, plan);
+        }
+    }
+
+    public void testAForkWithACollectionColumnInOneBranchLeaksNoPrivateColumn() {
+        for (String query : List.of(
+            "FROM ne | FORK (EVAL o = items) (EVAL o = 1)",
+            "FROM ne | FORK (EVAL o = items) (WHERE id == \"2\")",
+            "FROM ne | FORK (EVAL o = items) (EVAL p = 1)"
+        )) {
+            assertNoCollectionColumnLeft(query, nestedAnalyzer().statement(query));
+        }
     }
 
     private TestAnalyzer nestedAnalyzer() {

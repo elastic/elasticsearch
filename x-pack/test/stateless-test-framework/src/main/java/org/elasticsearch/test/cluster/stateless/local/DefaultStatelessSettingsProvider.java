@@ -85,7 +85,8 @@ public class DefaultStatelessSettingsProvider extends DefaultSettingsProvider {
     ///
     /// - `MASTER`: master only, with its pre-DNRT default limits, and randomized heap-based primary recovery limits.
     /// - `DNRT`: DNRT with random limits, the master does not throttle.
-    private enum RecoveryThrottlingMode {
+    // Visible for testing
+    enum RecoveryThrottlingMode {
         MASTER,
         DNRT
     }
@@ -97,7 +98,8 @@ public class DefaultStatelessSettingsProvider extends DefaultSettingsProvider {
         return settings;
     }
 
-    private static Map<String, String> dataNodeRecoveryThrottlingSettings(RecoveryThrottlingMode mode, Random random) {
+    // Visible for testing
+    static Map<String, String> dataNodeRecoveryThrottlingSettings(RecoveryThrottlingMode mode, Random random) {
         final Map<String, String> settings = new HashMap<>();
         switch (mode) {
             case MASTER -> {
@@ -148,7 +150,8 @@ public class DefaultStatelessSettingsProvider extends DefaultSettingsProvider {
 
     /// The heap of the test nodes, resolved like the cluster launcher does: `tests.heap.size`, unless an `-Xmx` or
     /// `-XX:MaxHeapSize=` in `tests.jvm.argline` overrides it, in which case the last one wins.
-    private static long testNodeHeapBytes() {
+    // Visible for testing
+    static long testNodeHeapBytes() {
         long heapBytes = parseJvmMemorySize(System.getProperty("tests.heap.size", "512m"));
         for (String jvmArg : System.getProperty("tests.jvm.argline", "").split("\\s+")) {
             if (jvmArg.startsWith("-Xmx")) {

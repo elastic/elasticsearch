@@ -29,8 +29,9 @@ import java.util.function.LongSupplier;
 /**
  * A source that aggregates what it reads. Its query is a source pass that carries or computes columns, and for each batch of docs
  * that passed, the columns of those docs go straight into an aggregation, as the page the source would have emitted without the
- * doc ids. It emits one page, the result of the aggregation, when its slices are exhausted or it is told to finish. The result is
- * the one a source followed by the same aggregation gives; the rows never leave the operator.
+ * doc ids. It emits what the aggregation emits: for an ungrouped aggregation one page, its result, when the slices are exhausted or
+ * it is told to finish, and for a grouping one the pages it emits periodically and then its result. The output is the one a source
+ * followed by the same aggregation gives; the rows never leave the operator.
  */
 public class LuceneAggregatingOperator extends LuceneOperator {
     public static class Factory extends LuceneSourceOperator.Factory {
@@ -95,7 +96,7 @@ public class LuceneAggregatingOperator extends LuceneOperator {
 
     private final Operator aggregation;
     private final DocCounter counter = new DocCounter();
-    private boolean emitted;
+    private boolean aggregationFinished;
 
     private LuceneAggregatingOperator(
         IndexedByShardId<? extends RefCounted> shardRefCounters,
@@ -111,7 +112,7 @@ public class LuceneAggregatingOperator extends LuceneOperator {
 
     @Override
     public boolean isFinished() {
-        return emitted;
+        return aggregationFinished && aggregation.isFinished();
     }
 
     @Override
@@ -121,18 +122,20 @@ public class LuceneAggregatingOperator extends LuceneOperator {
 
     @Override
     protected Page getCheckedOutput() throws IOException {
-        if (emitted) {
-            return null;
-        }
         long start = System.nanoTime();
         try {
+            // A grouping aggregation can emit while it still reads, and the pages it has not emitted must leave before it takes more input.
+            Page output = aggregation.getOutput();
+            if (output != null || aggregationFinished) {
+                return output;
+            }
             LuceneScorer scorer = getCurrentOrLoadNextScorer();
             if (scorer != null) {
                 aggregate(scorer);
                 return null;
             }
             if (doneCollecting) {
-                emitted = true;
+                aggregationFinished = true;
                 aggregation.finish();
                 return aggregation.getOutput();
             }
@@ -148,6 +151,7 @@ public class LuceneAggregatingOperator extends LuceneOperator {
         if (docs == 0) {
             return;
         }
+        assert aggregation.needsInput() : "the aggregation has output to emit";
         Block[] blocks = scorer.sourcePassScope().takeCarried(docs);
         Page page;
         try {

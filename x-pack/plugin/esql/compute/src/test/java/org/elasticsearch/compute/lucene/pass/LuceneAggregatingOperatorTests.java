@@ -16,6 +16,7 @@ import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.aggregation.CountAggregatorFunction;
 import org.elasticsearch.compute.aggregation.MaxLongAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.SumLongAggregatorFunctionSupplier;
+import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
@@ -32,6 +33,7 @@ import org.elasticsearch.compute.lucene.query.LuceneSourceOperatorTests.MockShar
 import org.elasticsearch.compute.operator.AggregationOperator;
 import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.compute.operator.HashAggregationOperator;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
@@ -48,13 +50,17 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.nullValue;
 
 /**
  * A source that aggregates feeds the columns its pass loaded and computed for each batch of passing docs straight into an
@@ -293,6 +299,174 @@ public class LuceneAggregatingOperatorTests extends ComputeTestCase {
         assertThat(values(pages), equalTo(chain));
     }
 
+    public void testGroupedAggregatesMatchTheChainOfASourceAndAHashAggregation() throws IOException {
+        BlockFactory factory = blockFactory();
+        DataPartitioning partitioning = randomFrom(DataPartitioning.values());
+        Map<Object, List<Object>> fused = combinedGroups(
+            factory,
+            runFused(factory, partitioning, 1, groupedAggregation(AggregatorMode.INITIAL, 0, 1), () -> pass(factory))
+        );
+        Map<Object, List<Object>> chain = combinedGroups(
+            factory,
+            runChain(factory, partitioning, groupedAggregation(AggregatorMode.INITIAL, 1, 2), () -> pass(factory))
+        );
+
+        assertThat(fused.size(), greaterThan(1));
+        assertThat(fused, equalTo(chain));
+    }
+
+    public void testAGroupingThatEmitsWhileItReadsGivesTheSameGroupsAsTheChain() throws IOException {
+        BlockFactory factory = blockFactory();
+        DataPartitioning partitioning = randomFrom(DataPartitioning.values());
+        List<Page> emitted = runFused(
+            factory,
+            partitioning,
+            1,
+            groupedAggregation(AggregatorMode.INITIAL, 0, 1, true),
+            () -> pass(factory)
+        );
+        int pages = emitted.size();
+        Map<Object, List<Object>> fused = combinedGroups(factory, emitted);
+        Map<Object, List<Object>> chain = combinedGroups(
+            factory,
+            runChain(factory, partitioning, groupedAggregation(AggregatorMode.INITIAL, 1, 2, true), () -> pass(factory))
+        );
+
+        assertThat(pages, greaterThan(1));
+        assertThat(fused, equalTo(chain));
+    }
+
+    public void testGroupedAggregatesAreTheBruteForceAnswer() throws IOException {
+        BlockFactory factory = blockFactory();
+        Map<Object, List<Object>> fused = combinedGroups(
+            factory,
+            runFused(
+                factory,
+                randomFrom(DataPartitioning.values()),
+                1,
+                groupedAggregation(AggregatorMode.INITIAL, 0, 1),
+                () -> pass(factory)
+            )
+        );
+
+        Map<Object, List<Object>> expected = new TreeMap<>();
+        for (int doc : index.expected(doc -> index.category[doc].equals("a") && index.expensive(doc))) {
+            Long product = index.price[doc] == null ? null : index.price[doc] * index.quantity[doc];
+            List<Object> row = expected.computeIfAbsent(index.quantity[doc], k -> Arrays.asList(null, null, 0L));
+            if (product != null) {
+                row.set(0, row.get(0) == null ? product : (Long) row.get(0) + product);
+                row.set(1, row.get(1) == null ? product : Math.max((Long) row.get(1), product));
+                row.set(2, (Long) row.get(2) + 1);
+            }
+        }
+        assertThat(fused, equalTo(expected));
+    }
+
+    public void testSeveralDriversGroupedPartialsCombineToTheChainsAggregate() throws IOException {
+        BlockFactory factory = blockFactory();
+        int drivers = between(2, 4);
+        Map<Object, List<Object>> fused = combinedGroups(
+            factory,
+            runFusedDrivers(
+                factory,
+                randomFrom(DataPartitioning.SHARD, DataPartitioning.SEGMENT),
+                drivers,
+                groupedAggregation(AggregatorMode.INITIAL, 0, 1)
+            )
+        );
+        Map<Object, List<Object>> chain = combinedGroups(
+            factory,
+            runChain(factory, DataPartitioning.SEGMENT, groupedAggregation(AggregatorMode.INITIAL, 1, 2), () -> pass(factory))
+        );
+
+        assertThat(fused, equalTo(chain));
+    }
+
+    public void testGroupedAggregatesOfNoDocsAreEmpty() throws IOException {
+        BlockFactory factory = blockFactory();
+        Map<Object, List<Object>> fused = combinedGroups(
+            factory,
+            runFused(factory, DataPartitioning.SEGMENT, 1, groupedAggregation(AggregatorMode.INITIAL, 0, 1), () -> pass(factory, "none"))
+        );
+
+        assertThat(fused.isEmpty(), is(true));
+    }
+
+    public void testAnUnfinishedGroupedOperatorReleasesItsHashState() throws IOException {
+        BlockFactory factory = blockFactory();
+        DriverContext driverContext = new DriverContext(nonBreakingBigArrays(), factory, null);
+        SourceOperator operator = fusedFactory(
+            DataPartitioning.SEGMENT,
+            1,
+            groupedAggregation(AggregatorMode.INITIAL, 0, 1),
+            () -> pass(factory)
+        ).get(driverContext);
+        try {
+            for (int i = 0; i < 3; i++) {
+                Page page = operator.getOutput();
+                if (page != null) {
+                    page.releaseBlocks();
+                }
+            }
+        } finally {
+            operator.close();
+        }
+    }
+
+    public void testFinishingAGroupedOperatorEarlyStillEmitsItsGroups() throws IOException {
+        BlockFactory factory = blockFactory();
+        DriverContext driverContext = new DriverContext(nonBreakingBigArrays(), factory, null);
+        SourceOperator operator = fusedFactory(
+            DataPartitioning.SEGMENT,
+            1,
+            groupedAggregation(AggregatorMode.INITIAL, 0, 1),
+            () -> pass(factory)
+        ).get(driverContext);
+        try {
+            Page first = operator.getOutput();
+            if (first != null) {
+                first.releaseBlocks();
+            }
+            operator.finish();
+            while (operator.isFinished() == false) {
+                Page page = operator.getOutput();
+                if (page != null) {
+                    page.releaseBlocks();
+                }
+            }
+        } finally {
+            operator.close();
+        }
+    }
+
+    public void testACrankyBreakerReleasesGroupedAggregation() {
+        for (int attempt = 0; attempt < 40; attempt++) {
+            testWithCrankyBlockFactory(cranky -> {
+                try {
+                    List<Page> pages = runFused(
+                        cranky,
+                        randomFrom(DataPartitioning.values()),
+                        1,
+                        groupedAggregation(AggregatorMode.INITIAL, 0, 1),
+                        () -> pass(cranky)
+                    );
+                    pages.forEach(Page::releaseBlocks);
+                } catch (IOException e) {
+                    throw new AssertionError(e);
+                } catch (RuntimeException e) {
+                    CircuitBreakingException breaker = (CircuitBreakingException) ExceptionsHelper.unwrap(
+                        e,
+                        CircuitBreakingException.class
+                    );
+                    if (breaker == null) {
+                        throw e;
+                    }
+                    throw breaker;
+                }
+            });
+        }
+    }
+
     private SourcePass pass(BlockFactory factory) {
         return pass(factory, "a");
     }
@@ -381,9 +555,19 @@ public class LuceneAggregatingOperatorTests extends ComputeTestCase {
         AggregatorMode mode,
         Supplier<SourcePass> pass
     ) throws IOException {
+        return runFused(factory, partitioning, taskConcurrency, aggregation(mode, 0), pass);
+    }
+
+    private List<Page> runFused(
+        BlockFactory factory,
+        DataPartitioning partitioning,
+        int taskConcurrency,
+        Operator.OperatorFactory aggregation,
+        Supplier<SourcePass> pass
+    ) throws IOException {
         DriverContext driverContext = new DriverContext(nonBreakingBigArrays(), factory, null);
         List<Page> pages = new ArrayList<>();
-        SourceOperator operator = fusedFactory(partitioning, taskConcurrency, mode, pass).get(driverContext);
+        SourceOperator operator = fusedFactory(partitioning, taskConcurrency, aggregation, pass).get(driverContext);
         new TestDriverRunner().run(
             TestDriverFactory.create(driverContext, operator, List.of(), new TestResultPageSinkOperator(pages::add))
         );
@@ -391,12 +575,16 @@ public class LuceneAggregatingOperatorTests extends ComputeTestCase {
     }
 
     private List<Page> runFusedDrivers(BlockFactory factory, DataPartitioning partitioning, int drivers) {
-        LuceneAggregatingOperator.Factory operatorFactory = fusedFactory(
-            partitioning,
-            drivers,
-            AggregatorMode.INITIAL,
-            () -> pass(factory)
-        );
+        return runFusedDrivers(factory, partitioning, drivers, aggregation(AggregatorMode.INITIAL, 0));
+    }
+
+    private List<Page> runFusedDrivers(
+        BlockFactory factory,
+        DataPartitioning partitioning,
+        int drivers,
+        Operator.OperatorFactory aggregation
+    ) {
+        LuceneAggregatingOperator.Factory operatorFactory = fusedFactory(partitioning, drivers, aggregation, () -> pass(factory));
         List<Page> pages = Collections.synchronizedList(new ArrayList<>());
         List<Driver> toRun = new ArrayList<>();
         for (int i = 0; i < drivers; i++) {
@@ -416,6 +604,15 @@ public class LuceneAggregatingOperatorTests extends ComputeTestCase {
 
     private List<Page> runChain(BlockFactory factory, DataPartitioning partitioning, AggregatorMode mode, Supplier<SourcePass> pass)
         throws IOException {
+        return runChain(factory, partitioning, aggregation(mode, 1), pass);
+    }
+
+    private List<Page> runChain(
+        BlockFactory factory,
+        DataPartitioning partitioning,
+        Operator.OperatorFactory aggregation,
+        Supplier<SourcePass> pass
+    ) throws IOException {
         DriverContext driverContext = new DriverContext(nonBreakingBigArrays(), factory, null);
         List<Page> pages = new ArrayList<>();
         SourceOperator source = chainSource(partitioning, pass).get(driverContext);
@@ -423,11 +620,77 @@ public class LuceneAggregatingOperatorTests extends ComputeTestCase {
             TestDriverFactory.create(
                 driverContext,
                 source,
-                List.of(aggregation(mode, 1).get(driverContext)),
+                List.of(aggregation.get(driverContext)),
                 new TestResultPageSinkOperator(pages::add)
             )
         );
         return pages;
+    }
+
+    /** Groups by the long column at {@code groupChannel} and aggregates the long column at {@code valueChannel}. */
+    private static Operator.OperatorFactory groupedAggregation(AggregatorMode mode, int groupChannel, int valueChannel) {
+        return groupedAggregation(mode, groupChannel, valueChannel, false);
+    }
+
+    /**
+     * {@code emitEveryBatch} makes a partial aggregation emit what it has after every batch it reads, which a grouping does on its own
+     * only when its keys are mostly unique.
+     */
+    private static Operator.OperatorFactory groupedAggregation(
+        AggregatorMode mode,
+        int groupChannel,
+        int valueChannel,
+        boolean emitEveryBatch
+    ) {
+        List<Integer> sum;
+        List<Integer> max;
+        List<Integer> count;
+        if (mode.isInputPartial()) {
+            sum = List.of(groupChannel + 1, groupChannel + 2, groupChannel + 3);
+            max = List.of(groupChannel + 4, groupChannel + 5);
+            count = List.of(groupChannel + 6, groupChannel + 7);
+        } else {
+            sum = max = count = List.of(valueChannel);
+        }
+        return new HashAggregationOperator.Builder().mode(mode)
+            .groups(List.of(new BlockHash.GroupSpec(groupChannel, ElementType.LONG)))
+            .aggregators(
+                List.of(
+                    new SumLongAggregatorFunctionSupplier(TestWarningsSource.INSTANCE).groupingAggregatorFactory(mode, sum),
+                    new MaxLongAggregatorFunctionSupplier().groupingAggregatorFactory(mode, max),
+                    CountAggregatorFunction.supplier().groupingAggregatorFactory(mode, count)
+                )
+            )
+            .partialEmit(emitEveryBatch ? 1 : between(1, 100), emitEveryBatch ? 0.0 : randomDoubleBetween(0.1, 10.0, true))
+            .maxPageSize(between(1, 64))
+            .build();
+    }
+
+    /** The final aggregates of partial pages, by group. */
+    private Map<Object, List<Object>> combinedGroups(BlockFactory factory, List<Page> partials) {
+        DriverContext driverContext = new DriverContext(nonBreakingBigArrays(), factory, null);
+        List<Page> combined = new TestDriverRunner().builder(driverContext)
+            .input(partials.iterator())
+            .run(groupedAggregation(AggregatorMode.FINAL, 0, 0));
+        return groups(combined);
+    }
+
+    private static Map<Object, List<Object>> groups(List<Page> pages) {
+        Map<Object, List<Object>> groups = new TreeMap<>();
+        for (Page page : pages) {
+            try {
+                for (int position = 0; position < page.getPositionCount(); position++) {
+                    List<Object> values = new ArrayList<>();
+                    for (int b = 1; b < page.getBlockCount(); b++) {
+                        values.add(BlockUtils.toJavaObject(page.getBlock(b), position));
+                    }
+                    assertThat(groups.put(BlockUtils.toJavaObject(page.getBlock(0), position), values), nullValue());
+                }
+            } finally {
+                page.releaseBlocks();
+            }
+        }
+        return groups;
     }
 
     private static List<Object> values(List<Page> pages) {

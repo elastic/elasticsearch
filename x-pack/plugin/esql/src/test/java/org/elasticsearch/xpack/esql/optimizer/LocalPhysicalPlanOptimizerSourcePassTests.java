@@ -278,11 +278,32 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
         assertThat(carried(plan), contains("languages"));
     }
 
-    public void testAGroupedAggregationKeepsItsFieldExtraction() {
+    public void testAGroupedAggregationHasItsKeyAndItsFieldsCarriedByTheSource() {
         PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | stats s = sum(languages) by first_name");
 
+        assertThat(aggregateOverTheSource(plan).child(), instanceOf(EsQueryExec.class));
+        assertThat(carried(plan), containsInAnyOrder("first_name", "languages"));
+        assertFalse(plan.anyMatch(FieldExtractExec.class::isInstance));
+    }
+
+    public void testAGroupingByAComputedColumnIsSuppliedByTheSource() {
+        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | eval g = emp_no / 10 | stats s = sum(salary) by g");
+
+        assertThat(aggregateOverTheSource(plan).child(), instanceOf(EsQueryExec.class));
+        assertThat(computed(plan), contains("g"));
+        assertThat(carried(plan), contains("salary"));
+    }
+
+    public void testAGroupingByAFieldTheSourceCannotLoadKeepsItsFieldExtraction() {
+        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | stats c = count(*) by gender");
+
         assertThat(aggregateOverTheSource(plan).child(), instanceOf(FieldExtractExec.class));
-        assertThat(carried(plan), is(empty()));
+    }
+
+    public void testAGroupingByACategorizeAliasKeepsItsFieldExtraction() {
+        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | stats c = count(*) by category = categorize(first_name)");
+
+        assertThat(aggregateOverTheSource(plan).child(), instanceOf(FieldExtractExec.class));
     }
 
     public void testAnAggregationOverAFieldTheSourceCannotLoadKeepsItsFieldExtraction() {

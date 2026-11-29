@@ -22,11 +22,12 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * An ungrouped aggregation that reads fields extracted from a source evaluating a residual filter has the source load those fields
- * itself, for the docs that pass, and emit them, so the aggregation sits directly on the source. This changes nothing about what is
- * read; it moves the read into the batch the source already works on, which lets the source feed the aggregation without emitting
- * rows. It applies only when the source can load every extracted field the way an extraction would; otherwise the extraction stays.
- * A source evaluates a residual filter only when the {@code source_pass} pragma is on, so no further check is needed.
+ * An aggregation that reads fields extracted from a source evaluating a residual filter, and groups only by attributes, has the
+ * source load those fields itself, for the docs that pass, and emit them, so the aggregation sits directly on the source. This
+ * changes nothing about what is read; it moves the read into the batch the source already works on, which lets the source feed the
+ * aggregation without emitting rows. It applies only when the source can load every extracted field the way an extraction would;
+ * otherwise the extraction stays. A source evaluates a residual filter only when the {@code source_pass} pragma is on, so no further
+ * check is needed.
  */
 public final class CarryAggregatedColumnsToSource extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
     AggregateExec,
@@ -34,8 +35,8 @@ public final class CarryAggregatedColumnsToSource extends PhysicalOptimizerRules
     @Override
     protected PhysicalPlan rule(AggregateExec aggregate, LocalPhysicalOptimizerContext context) {
         if (aggregate instanceof TimeSeriesAggregateExec
-            || aggregate.groupings().isEmpty() == false
-            || aggregate.getMode().isInputPartial()) {
+            || aggregate.getMode().isInputPartial()
+            || aggregate.groupings().stream().allMatch(Attribute.class::isInstance) == false) {
             return aggregate;
         }
         if (aggregate.child() instanceof FieldExtractExec extract

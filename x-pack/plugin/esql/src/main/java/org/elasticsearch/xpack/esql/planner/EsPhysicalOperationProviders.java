@@ -94,6 +94,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.TemporalityAttribute;
 import org.elasticsearch.xpack.esql.core.expression.TimeSeriesMetadataAttribute;
@@ -850,10 +851,10 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
     }
 
     /**
-     * An ungrouped aggregation directly over a source that runs a pass, as one operator that feeds the aggregation the columns the
-     * pass carries and computes, batch by batch, without emitting rows. {@code null} when the aggregation or the source is not one
-     * this can take: the aggregation must be ungrouped and read raw input, and the source must evaluate a residual filter, hold no
-     * limit or sort, and emit nothing but its doc ids and the pass's columns.
+     * An aggregation directly over a source that runs a pass, as one operator that feeds the aggregation the columns the pass carries
+     * and computes, batch by batch, without emitting rows. {@code null} when the aggregation or the source is not one this can take:
+     * the aggregation must read raw input and group only by columns of the pass, and the source must evaluate a residual filter, hold
+     * no limit or sort, and emit nothing but its doc ids and the pass's columns.
      */
     @Nullable
     PhysicalOperation aggregatingSourcePhysicalOperation(
@@ -883,7 +884,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         }, passColumns.build());
         PhysicalOperation aggregation = groupingPhysicalOperation(aggregate, standIn, null, false, context);
         if (aggregation.intermediateOperatorFactories.size() != 1
-            || aggregation.intermediateOperatorFactories.get(0) instanceof AggregationOperator.AggregationOperatorFactory == false) {
+            || (aggregation.intermediateOperatorFactories.get(0) instanceof AggregationOperator.AggregationOperatorFactory
+                || aggregation.intermediateOperatorFactories.get(0) instanceof HashAggregationOperator.Factory) == false) {
             return null;
         }
         long minCostForDoc = context.queryPragmas().minDocsPerSlice(LuceneSliceQueue.MIN_DOCS_PER_SLICE);
@@ -905,9 +907,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
     }
 
     private static boolean canAggregateInSource(AggregateExec aggregate, EsQueryExec source) {
-        if (aggregate.getClass() != AggregateExec.class
-            || aggregate.groupings().isEmpty() == false
-            || aggregate.getMode().isInputPartial()) {
+        if (aggregate.getClass() != AggregateExec.class || aggregate.getMode().isInputPartial()) {
             return false;
         }
         if (source.residualFilter() == null || source.limit() != null || source.indexMode().isTsdb() || source.hasScoring()) {
@@ -916,13 +916,22 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         if (source.sorts() != null && source.sorts().isEmpty() == false) {
             return false;
         }
-        int emitted = 0;
+        Set<NameId> passColumns = new HashSet<>();
         for (Attribute attribute : source.output()) {
             if (EsQueryExec.isDocAttribute(attribute) == false) {
-                emitted++;
+                passColumns.add(attribute.id());
             }
         }
-        return emitted == source.carriedColumns().size() + source.computedColumns().size();
+        if (passColumns.size() != source.carriedColumns().size() + source.computedColumns().size()) {
+            return false;
+        }
+        for (Expression grouping : aggregate.groupings()) {
+            if (grouping instanceof Attribute attribute && passColumns.contains(attribute.id())) {
+                continue;
+            }
+            return false;
+        }
+        return true;
     }
 
     List<ValuesSourceReaderOperator.FieldInfo> extractFields(FieldExtractExec fieldExtractExec) {

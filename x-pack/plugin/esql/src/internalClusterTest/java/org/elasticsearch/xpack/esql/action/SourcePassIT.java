@@ -298,11 +298,57 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         );
     }
 
-    public void testAGroupedStatsIsNotAggregatedByTheSource() {
+    public void testAGroupedStatsIsAggregatedByTheSource() {
         String query = "FROM " + INDEX + " | WHERE a > b | STATS s = SUM(a) BY k";
-        assertTrue(
-            operatorsByDriver(query, true).stream().noneMatch(operators -> operators.stream().anyMatch(o -> o.startsWith("LuceneAgg")))
-        );
+        List<List<String>> drivers = operatorsByDriver(query, true);
+        assertTrue(drivers.stream().anyMatch(operators -> operators.stream().anyMatch(o -> o.startsWith("LuceneAggregatingOperator"))));
+        for (List<String> operators : drivers) {
+            if (operators.stream().anyMatch(o -> o.startsWith("LuceneAggregatingOperator"))) {
+                assertTrue(operators.stream().noneMatch(o -> o.startsWith("LuceneSourceOperator")));
+                assertTrue(operators.stream().noneMatch(o -> o.startsWith("HashAggregationOperator")));
+                assertTrue(operators.stream().noneMatch(o -> o.startsWith("ValuesSourceReaderOperator")));
+            }
+        }
+    }
+
+    public void testAGroupedStatsByAKeyword() {
+        samePipeline("WHERE a > b | STATS s = SUM(a), c = COUNT(*), m = MAX(b) BY k | SORT k");
+    }
+
+    public void testAGroupedStatsByALongWithNulls() {
+        samePipeline("WHERE a > b | STATS c = COUNT(*), s = SUM(id) BY a | SORT a");
+    }
+
+    public void testAGroupedStatsByTwoKeys() {
+        samePipeline("WHERE a > b | STATS c = COUNT(*), m = MAX(id) BY k, a | SORT k, a");
+    }
+
+    public void testAGroupedStatsByAMultivaluedField() {
+        samePipeline("WHERE a > b | STATS c = COUNT(*), s = SUM(a) BY mv | SORT mv");
+    }
+
+    public void testAGroupedStatsByAComputedColumn() {
+        samePipeline("WHERE a > b | EVAL g = a / 10 | STATS c = COUNT(*), s = SUM(b) BY g | SORT g");
+    }
+
+    public void testAGroupedStatsOfAKeywordAggregate() {
+        samePipeline("WHERE a > b | STATS m = MAX(k), c = COUNT(k) BY a | SORT a");
+    }
+
+    public void testAGroupedStatsWithFilteredAggregates() {
+        samePipeline("WHERE a > b | STATS s = SUM(a) WHERE b > 10, c = COUNT(*) WHERE k == \"x\" BY k | SORT k");
+    }
+
+    public void testAGroupedStatsOverRowsThatNeverPass() {
+        samePipeline("WHERE a > b AND a < b | STATS c = COUNT(*), s = SUM(a) BY k | SORT k");
+    }
+
+    public void testAGroupedStatsBesideALuceneQuery() {
+        samePipeline("WHERE k == \"x\" AND a > b | STATS c = COUNT(*), m = MAX(id) BY a | SORT a");
+    }
+
+    public void testAGroupedStatsFollowedByATopOfTheGroups() {
+        samePipeline("WHERE a > b | STATS s = SUM(id) BY a | SORT s DESC | LIMIT 5");
     }
 
     public void testALimitStopsTheSourceEarly() {

@@ -21,6 +21,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsIdentifier;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsPattern;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.randomizeCase;
 import static org.elasticsearch.xpack.esql.plan.QuerySettings.UNMAPPED_FIELDS;
 import static org.hamcrest.Matchers.containsString;
@@ -218,5 +220,22 @@ public class SetParserTests extends AbstractStatementParserTests {
             "SET unmapped_fields=\"" + mode + "\"; row a = 1",
             "Error validating setting [unmapped_fields]: Invalid unmapped_fields resolution [" + mode + "], must be one of "
         );
+    }
+
+    public void testSetWithIdentifierParamIsRejected() {
+        expectSettingMustBeConstant(paramAsIdentifier("i", "x"));
+    }
+
+    public void testSetWithPatternParamIsRejected() {
+        expectSettingMustBeConstant(paramAsPattern("i", "x*"));
+    }
+
+    private void expectSettingMustBeConstant(QueryParam param) {
+        String setting = randomFrom("unmapped_fields", "time_zone");
+        ParsingException e = expectThrows(
+            ParsingException.class,
+            () -> statement("SET " + setting + " = ?i; row a = 1", new QueryParams(List.of(param)))
+        );
+        assertThat(e.getMessage(), containsString("Setting [" + setting + "] must be a constant"));
     }
 }

@@ -32,6 +32,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -466,6 +467,53 @@ public class CancellableRateLimitedFluxIteratorTests extends ESTestCase {
 
         // Subsequent hasNext() must fail immediately even on a thread that is not interrupted.
         assertThat(assertThrows(RuntimeException.class, iterator::hasNext).getCause(), instanceOf(InterruptedException.class));
+    }
+
+    /**
+     * {@code cancel()} can run entirely between the done check in {@code onNext} and its {@code queue.offer}. Nothing reads
+     * the queue of a cancelled iterator, so the element must still reach the cleaner. One thread delivers an element while
+     * this thread cancels, many times, and every element must be cleaned exactly once.
+     */
+    public void testCancelRacingOnNextCleansTheElement() throws Exception {
+        final int iterations = 200_000;
+        final var current = new AtomicReference<CancellableRateLimitedFluxIterator<Integer>>();
+        final var started = new AtomicInteger();
+        final var delivered = new AtomicInteger();
+        final var producer = new Thread(() -> {
+            for (int i = 1; i <= iterations; i++) {
+                while (started.get() != i) {
+                    Thread.onSpinWait();
+                }
+                current.get().onNext(i);
+                delivered.set(i);
+            }
+        }, "producer");
+        producer.start();
+
+        int notCleanedOnce = 0;
+        for (int i = 1; i <= iterations; i++) {
+            final var cleaned = new AtomicInteger();
+            final var iterator = new CancellableRateLimitedFluxIterator<Integer>(2, element -> cleaned.incrementAndGet());
+            iterator.onSubscribe(new Subscription() {
+                @Override
+                public void request(long n) {}
+
+                @Override
+                public void cancel() {}
+            });
+            current.set(iterator);
+            started.set(i);
+            iterator.cancel();
+            while (delivered.get() != i) {
+                Thread.onSpinWait();
+            }
+            if (cleaned.get() != 1) {
+                notCleanedOnce++;
+            }
+        }
+        producer.join();
+
+        assertThat("elements not cleaned exactly once out of " + iterations, notCleanedOnce, equalTo(0));
     }
 
     public void runOnNewThread(Runnable runnable) {

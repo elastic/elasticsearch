@@ -18,11 +18,14 @@ import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
+import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.hamcrest.Matcher;
 
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.List;
 import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.empty;
@@ -30,6 +33,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0)
@@ -185,6 +189,42 @@ public class DesiredBalanceReconcilerMetricsIT extends ESIntegTestCase {
             assertThat((String) nodeStat.attributes().get("node_name"), is(in(nodeNames)));
         }
         assertTrue(currentNodeForecastedDiskUsageMetrics.stream().anyMatch(m -> m.getLong() > 0L));
+    }
+
+    public void testDesiredBalanceComputationHistograms() throws Exception {
+        internalCluster().startNodes(2);
+        prepareCreate("test").setSettings(indexSettings(2, 1)).get();
+        ensureGreen();
+
+        final var telemetryPlugin = getTelemetryPlugin(internalCluster().getMasterName());
+        final var reasons = Arrays.stream(DesiredBalance.ComputationFinishReason.values())
+            .map(DesiredBalance.ComputationFinishReason::name)
+            .collect(Collectors.toSet());
+        assertBusy(() -> {
+            for (var name : List.of(
+                DesiredBalanceMetrics.COMPUTATION_DURATION_HISTOGRAM_METRIC_NAME,
+                DesiredBalanceMetrics.COMPUTATION_ITERATIONS_HISTOGRAM_METRIC_NAME,
+                DesiredBalanceMetrics.COMPUTATION_SHARD_MOVES_HISTOGRAM_METRIC_NAME
+            )) {
+                final var measurements = telemetryPlugin.getLongHistogramMeasurement(name);
+                assertThat(name, measurements, not(empty()));
+                for (var measurement : measurements) {
+                    assertThat((String) measurement.attributes().get(DesiredBalanceMetrics.COMPUTATION_REASON_ATTRIBUTE), is(in(reasons)));
+                }
+            }
+        });
+
+        // Read the histogram before the counter so every recorded computation is already included in the counter
+        final var iterationsPerComputation = telemetryPlugin.getLongHistogramMeasurement(
+            DesiredBalanceMetrics.COMPUTATION_ITERATIONS_HISTOGRAM_METRIC_NAME
+        );
+        telemetryPlugin.collect();
+        final long totalIterations = telemetryPlugin.getLongAsyncCounterMeasurement(
+            DesiredBalanceMetrics.COMPUTATIONS_ITERATIONS_METRIC_NAME
+        ).stream().mapToLong(Measurement::getLong).max().orElseThrow();
+        // Per-computation values, not the cumulative counter, so they must sum to no more than the cumulative total
+        assertThat(iterationsPerComputation.stream().mapToLong(Measurement::getLong).sum(), lessThanOrEqualTo(totalIterations));
+        iterationsPerComputation.forEach(measurement -> assertThat(measurement.getLong(), greaterThanOrEqualTo(1L)));
     }
 
     private static void assertOnlyMasterIsPublishingMetrics() {

@@ -454,6 +454,20 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                 )
             )
             .addLookupIndex(
+                "ne_lookup_two",
+                resolution(
+                    "ne_lookup_two",
+                    index(
+                        "ne_lookup_two",
+                        IndexMode.LOOKUP,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.qty", "long"),
+                        field("items.sku", "keyword")
+                    )
+                )
+            )
+            .addLookupIndex(
                 "ne_lookup_note",
                 resolution("ne_lookup_note", index("ne_lookup_note", IndexMode.LOOKUP, field("id", "keyword"), field("note", "keyword")))
             )

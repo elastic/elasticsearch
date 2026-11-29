@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.optimizer;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
-import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.postoptimizer.LogicalPlanPostOptimizerRule;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 
@@ -34,7 +33,7 @@ public class LogicalPlanPostOptimizer {
         }
         SubscribableListener<LogicalPlan> chain = SubscribableListener.newSucceeded(plan);
         for (LogicalPlanPostOptimizerRule rule : rules) {
-            chain = chain.andThen((l, p) -> rule.apply(p, context, PlanningCpuTracker.inheritMeteredCpu(l)));
+            chain = chain.andThen((l, p) -> rule.apply(p, context, l));
         }
         chain.addListener(listener.delegateFailureAndWrap((l, p) -> {
             p.setOptimized();

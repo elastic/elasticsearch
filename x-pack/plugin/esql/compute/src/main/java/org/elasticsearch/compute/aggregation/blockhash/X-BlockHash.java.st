@@ -13,7 +13,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.BitArray;
 import org.elasticsearch.common.util.$Hash$Table;
-$if(int)$
+$if(runs)$
 import org.elasticsearch.compute.aggregation.GroupRuns;
 $endif$
 import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
@@ -72,7 +72,7 @@ $endif$
      */
     private boolean seenNull;
 
-$if(int)$
+$if(runs)$
     /**
      * Scratch for the runs of the page being added, reused for every page.
      */
@@ -100,7 +100,9 @@ $if(int)$
      * saves one hash probe per row that repeats the previous key, and the aggregators that cannot combine a run still pay
      * to expand it, so it only pays when keys repeat several times in a row. Measured with {@code COUNT}, {@code AVG},
      * {@code MIN}, {@code MAX} and filtered aggregations: at 2 the aggregators that expand runs lose up to 40% on keys whose
-     * runs average 2 to 3 rows, at 4 and above every measured shape stays within noise of the row by row path.
+     * runs average 2 to 3 rows, at 4 and above every measured shape stays within noise of the row by row path. The same
+     * sweep on sorted and shuffled long and date keys, including {@code BUCKET} keys, on an Apple M4 and on Graviton2 confirmed
+     * the value for the long hash, whose row by row path prefetches: no shape lost more than noise.
      */
     private static final int MIN_AVERAGE_RUN_LENGTH = 4;
 
@@ -158,7 +160,7 @@ $if(hasVector)$
             }
             return;
         }
-$if(int)$
+$if(runs)$
         if (vector.getPositionCount() > 0) {
             addRuns(vector, addInput);
             return;
@@ -219,7 +221,7 @@ $endif$
     }
 $endif$
 
-$if(int)$
+$if(runs)$
     /**
      * Path of {@link #add(Page, GroupingAggregatorFunction.AddInput)} for a vector page. Keys often arrive in runs of equal
      * adjacent values: the primary {@code index.sort.field} of the shard, a time series, or just a dominant value. This
@@ -711,7 +713,7 @@ $elseif(DoubleRange)$
         b.append(", size=").append(ByteSizeValue.ofBytes(hash.ramBytesUsed()));
 $endif$
         b.append(", seenNull=").append(seenNull);
-$if(int)$
+$if(runs)$
         if (runPages + rowByRowPages > 0) {
             b.append(", runPages=").append(runPages).append(", rowByRowPages=").append(rowByRowPages);
         }

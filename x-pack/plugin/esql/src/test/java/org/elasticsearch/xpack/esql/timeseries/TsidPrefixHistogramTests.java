@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.timeseries;
 
 import org.apache.lucene.index.SortedDocValues;
 import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.util.BitSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
@@ -57,6 +58,66 @@ public class TsidPrefixHistogramTests extends ESTestCase {
 
         var none = leaf(partitions, 450, new BitSetIterator(new FixedBitSet(450), 0), 1000, 1999, 0);
         assertThat(none.totalPrefixes(), equalTo(0));
+    }
+
+    public void testLeafChecksFilterAtFewDocsPerPartition() throws IOException {
+        var partitions = new PrefixPartitions(4, new int[] { 0, 2, 3, 7 }, new int[] { 0, 100, 300, 400 });
+        DocIdSetIterator approximation = DocIdSetIterator.all(450);
+        int[] checks = new int[1];
+        TwoPhaseIterator twoPhase = new TwoPhaseIterator(approximation) {
+            @Override
+            public boolean matches() {
+                checks[0]++;
+                int doc = approximation.docID();
+                return (doc >= 100 && doc < 200) || doc == 449;
+            }
+
+            @Override
+            public float matchCost() {
+                return 1;
+            }
+        };
+        var task = new CancellableTask(1, "test", "test", "", TaskId.EMPTY_TASK_ID, Map.of());
+        var histogram = TsidPrefixHistogramCollector.collectOneLeaf(
+            task,
+            partitions,
+            10,
+            450,
+            DocIdSetIterator.all(450),
+            new TsidPrefixHistogramCollector.DocFilter(approximation, twoPhase),
+            tenDocsPerSeries(450),
+            1000,
+            1999,
+            0
+        );
+        // half the checked docs of the second partition match; the last doc of the last partition is never checked
+        assertThat(histogram, equalTo(new TsidPrefixHistogram(10, new int[] { 2 }, new double[] { 10_000 }, 1, 1000, 1999, 450)));
+        assertThat(checks[0], equalTo(partitions.numPartitions() * TsidPrefixHistogramCollector.FILTER_CHECKS_PER_PARTITION));
+    }
+
+    public void testLeafChecksFilterAtTheCandidateOfEachPartition() throws IOException {
+        var partitions = new PrefixPartitions(4, new int[] { 0, 2, 3, 7 }, new int[] { 0, 100, 300, 400 });
+        FixedBitSet candidates = new FixedBitSet(450);
+        candidates.set(150);
+        candidates.set(320);
+        candidates.set(410);
+        FixedBitSet matching = new FixedBitSet(450);
+        matching.set(150);
+        matching.set(449);
+        var task = new CancellableTask(1, "test", "test", "", TaskId.EMPTY_TASK_ID, Map.of());
+        var histogram = TsidPrefixHistogramCollector.collectOneLeaf(
+            task,
+            partitions,
+            10,
+            450,
+            new BitSetIterator(candidates, 3),
+            new TsidPrefixHistogramCollector.DocFilter(new BitSetIterator(matching, 2), null),
+            tenDocsPerSeries(450),
+            1000,
+            1999,
+            0
+        );
+        assertThat(histogram, equalTo(new TsidPrefixHistogram(10, new int[] { 2 }, new double[] { 20_000 }, 1, 1000, 1999, 3)));
     }
 
     public void testGroupsCappedByDocs() throws IOException {
@@ -260,6 +321,7 @@ public class TsidPrefixHistogramTests extends ESTestCase {
             10,
             maxDoc,
             matching,
+            null,
             tenDocsPerSeries(maxDoc),
             min,
             max,

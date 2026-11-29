@@ -37,10 +37,8 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.test.cluster.stateless.local.DefaultStatelessLocalConfigProvider.node;
-import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
-import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
@@ -80,6 +78,9 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
         return builder.module("stateless")
             .setting("xpack.ml.enabled", "false")
             .setting("xpack.watcher.enabled", "false")
+            .setting("logger.org.elasticsearch.action.admin.indices.refresh.TransportUnpromotableShardRefreshAction", "TRACE")
+            .setting("logger.org.elasticsearch.index.engine.Engine", "TRACE")
+            .setting("logger.org.elasticsearch.xpack.stateless.commits.StatelessCommitService", "TRACE")
             .user(USER, PASSWORD)
             .build();
     }
@@ -473,17 +474,29 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
                     );
                     final var search = new Request("GET", "/" + indexName + "/_search");
                     search.setJsonEntity("""
-                        {"size":0,"track_total_hits":true}
+                        {"size":0,"track_total_hits":true,"profile":true}
                         """);
                     final var response = ObjectPath.createFromResponse(client().performRequest(search));
                     if (allShardsSucceeded(refresh) && allShardsSucceeded(response)) {
                         final long hits = ((Number) response.evaluate("hits.total.value")).longValue();
                         final long attemptedAfterSearch = attempted.getOrDefault(indexName, 0L);
-                        assertThat(
-                            "unexpected hit count for [" + indexName + "]",
-                            hits,
-                            allOf(greaterThanOrEqualTo(ackedBeforeRefresh), lessThanOrEqualTo(attemptedAfterSearch))
-                        );
+                        if (hits < ackedBeforeRefresh || hits > attemptedAfterSearch) {
+                            final var message = Strings.format(
+                                "unexpected hit count for [%s]: got [%d], expected between [%d] and [%d]",
+                                indexName,
+                                hits,
+                                ackedBeforeRefresh,
+                                attemptedAfterSearch
+                            );
+                            logger.error(
+                                "--> {}: refresh {}, search {}, served by {}",
+                                message,
+                                refresh.evaluate("_shards"),
+                                response.evaluate("_shards"),
+                                servingShardCopies(response)
+                            );
+                            throw new AssertionError(message);
+                        }
                         verifiedSearches++;
                     } else {
                         incompleteSearches++;
@@ -509,6 +522,11 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
                 incompleteSearches,
                 failedSearches
             );
+        }
+
+        private static List<String> servingShardCopies(ObjectPath response) throws IOException {
+            final List<Map<String, Object>> shards = response.evaluate("profile.shards");
+            return shards.stream().map(shard -> (String) shard.get("id")).toList();
         }
     }
 }

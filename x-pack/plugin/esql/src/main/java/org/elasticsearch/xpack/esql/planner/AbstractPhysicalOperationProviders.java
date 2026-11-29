@@ -93,9 +93,33 @@ public abstract class AbstractPhysicalOperationProviders {
         return analysisRegistry;
     }
 
+    /** The operator an aggregation runs as, and the layout of the pages it emits. */
+    public record AggregationOperation(Operator.OperatorFactory factory, Layout layout) {}
+
     public final PhysicalOperation groupingPhysicalOperation(
         AggregateExec aggregateExec,
         PhysicalOperation source,
+        HashAggregationOperator.ParallelConfig parallelConfig,
+        boolean allowPartitionedOutput,
+        LocalExecutionPlannerContext context
+    ) {
+        AggregationOperation aggregation = aggregationOperation(
+            aggregateExec,
+            source.layout,
+            parallelConfig,
+            allowPartitionedOutput,
+            context
+        );
+        return source.with(aggregation.factory(), aggregation.layout());
+    }
+
+    /**
+     * The operator an aggregation runs as when its input has the layout {@code sourceLayout}, so an aggregation can be planned without
+     * the operation that produces its input.
+     */
+    public final AggregationOperation aggregationOperation(
+        AggregateExec aggregateExec,
+        Layout sourceLayout,
         HashAggregationOperator.ParallelConfig parallelConfig,
         boolean allowPartitionedOutput,
         LocalExecutionPlannerContext context
@@ -105,8 +129,6 @@ public abstract class AbstractPhysicalOperationProviders {
         Operator.OperatorFactory operatorFactory = null;
         AggregatorMode aggregatorMode = aggregateExec.getMode();
         var aggregates = aggregateExec.aggregates();
-
-        var sourceLayout = source.layout;
 
         if (aggregateExec.groupings().isEmpty()) {
             // not grouping
@@ -179,7 +201,7 @@ public abstract class AbstractPhysicalOperationProviders {
                     }
                 }
                 layout.append(groupAttributeLayout);
-                Layout.ChannelAndType groupInput = source.layout.get(sourceGroupAttribute.id());
+                Layout.ChannelAndType groupInput = sourceLayout.get(sourceGroupAttribute.id());
                 groupSpecs.add(new GroupSpec(groupInput == null ? null : groupInput.channel(), sourceGroupAttribute, group, pushedTopN));
             }
 
@@ -240,7 +262,7 @@ public abstract class AbstractPhysicalOperationProviders {
             }
         }
         if (operatorFactory != null) {
-            return source.with(operatorFactory, layout.build());
+            return new AggregationOperation(operatorFactory, layout.build());
         }
         throw new EsqlIllegalArgumentException("no operator factory");
     }

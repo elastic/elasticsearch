@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.optimizer;
 
 import org.elasticsearch.Build;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
@@ -25,13 +26,16 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.core.util.TestUtils;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.CarryAggregatedColumnsToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.CarryLoadedColumnsToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushResidualToSourcePass;
+import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsStatsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
@@ -660,6 +664,101 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
         assertThat(extracted(plan), is(empty()));
     }
 
+    public void testAnUngroupedAggregationOfFieldsTheFilterDoesNotReadHasThemCarriedByTheSource() {
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | stats s = sum(languages), m = max(languages)");
+
+        assertThat(aggregateOverTheSource(plan).child(), instanceOf(EsQueryExec.class));
+        assertThat(carried(plan), contains("languages"));
+        assertFalse(plan.anyMatch(FieldExtractExec.class::isInstance));
+    }
+
+    public void testAnAggregationOverAnEvalAndAFieldHasBothSuppliedByTheSource() {
+        PhysicalPlan plan = withPass.plan(
+            "from test | where emp_no > salary | eval x = emp_no + salary | stats s = sum(x), m = max(languages)"
+        );
+
+        assertThat(aggregateOverTheSource(plan).child(), instanceOf(EsQueryExec.class));
+        assertThat(computed(plan), contains("x"));
+        assertThat(carried(plan), contains("languages"));
+    }
+
+    public void testAGroupedAggregationHasItsKeyAndItsFieldsCarriedByTheSource() {
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | stats s = sum(languages) by first_name");
+
+        assertThat(aggregateOverTheSource(plan).child(), instanceOf(EsQueryExec.class));
+        assertThat(carried(plan), containsInAnyOrder("first_name", "languages"));
+        assertFalse(plan.anyMatch(FieldExtractExec.class::isInstance));
+    }
+
+    public void testAGroupingByAComputedColumnIsSuppliedByTheSource() {
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | eval g = emp_no / 10 | stats s = sum(salary) by g");
+
+        assertThat(aggregateOverTheSource(plan).child(), instanceOf(EsQueryExec.class));
+        assertThat(computed(plan), contains("g"));
+        assertThat(carried(plan), contains("salary"));
+    }
+
+    public void testAGroupingByAFieldTheSourceCannotLoadKeepsItsFieldExtraction() {
+        for (FieldAttribute field : fieldsTheSourceCannotLoad()) {
+            AggregateExec aggregate = aggregateOverAnExtraction(field, List.of(field));
+
+            assertThat(field.name(), new CarryAggregatedColumnsToSource().apply(aggregate, contextWithThePassOn()), is(aggregate));
+        }
+    }
+
+    public void testAGroupingByACategorizeAliasKeepsItsFieldExtraction() {
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | stats c = count(*) by category = categorize(first_name)");
+
+        assertThat(aggregateOverTheSource(plan).child(), instanceOf(FieldExtractExec.class));
+    }
+
+    public void testAnAggregationOverAFieldTheSourceCannotLoadKeepsItsFieldExtraction() {
+        for (FieldAttribute field : fieldsTheSourceCannotLoad()) {
+            AggregateExec aggregate = aggregateOverAnExtraction(field, List.of());
+
+            assertThat(field.name(), new CarryAggregatedColumnsToSource().apply(aggregate, contextWithThePassOn()), is(aggregate));
+        }
+    }
+
+    public void testWithoutAResidualAnAggregationKeepsItsFieldExtraction() {
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > 10 | stats s = sum(languages)");
+
+        assertThat(aggregateOverTheSource(plan).child(), instanceOf(FieldExtractExec.class));
+        assertThat(carried(plan), is(empty()));
+    }
+
+    public void testWithoutThePragmaAnAggregationKeepsItsFieldExtraction() {
+        PhysicalPlan plan = plannerOptimizer.plan("from test | where emp_no > salary | stats s = sum(languages)");
+
+        assertThat(aggregateOverTheSource(plan).child(), instanceOf(FieldExtractExec.class));
+    }
+
+    public void testAnAggregationOverAFilterFreeEvalAndAFieldIsSuppliedByTheSource() {
+        PhysicalPlan plan = withPass.plan("from test | eval x = emp_no + salary | stats s = sum(x), m = max(languages)");
+
+        assertThat(aggregateOverTheSource(plan).child(), instanceOf(EsQueryExec.class));
+        assertThat(source(plan).runsPass(), is(true));
+        assertThat(source(plan).residualFilter(), is(nullValue()));
+        assertThat(computed(plan), contains("x"));
+        assertThat(carried(plan), contains("languages"));
+        assertFalse(plan.anyMatch(FieldExtractExec.class::isInstance));
+    }
+
+    public void testAGroupedAggregationOverAFilterFreeEvalIsSuppliedByTheSource() {
+        PhysicalPlan plan = withPass.plan("from test | eval g = emp_no / 10 | stats s = sum(salary) by g");
+
+        assertThat(aggregateOverTheSource(plan).child(), instanceOf(EsQueryExec.class));
+        assertThat(computed(plan), contains("g"));
+        assertThat(carried(plan), contains("salary"));
+    }
+
+    public void testAnAggregationDoesNotStartAPassWhenNothingElseDoes() {
+        PhysicalPlan plan = withPass.plan("from test | stats s = sum(languages) by first_name");
+
+        assertThat(aggregateOverTheSource(plan).child(), instanceOf(FieldExtractExec.class));
+        assertThat(source(plan).runsPass(), is(false));
+    }
+
     public void testSeveralAliasesOverFieldsMoveTogether() {
         PhysicalPlan plan = withPass.plan(
             "from test | where emp_no > salary | eval x = emp_no + 1, y = salary * 2 | stats sx = sum(x), sy = sum(y)"
@@ -887,6 +986,42 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
             null,
             List.of(new EsQueryExec.QueryBuilderAndTags(null, List.of()))
         );
+    }
+
+    private static List<FieldAttribute> fieldsTheSourceCannotLoad() {
+        return List.of(
+            new FieldAttribute(Source.EMPTY, "unmapped", new PotentiallyUnmappedKeywordEsField("unmapped")),
+            new FieldAttribute(Source.EMPTY, "unsupported", new UnsupportedEsField("unsupported", List.of("x")))
+        );
+    }
+
+    private static AggregateExec aggregateOverAnExtraction(FieldAttribute field, List<Attribute> groupings) {
+        FieldExtractExec extract = new FieldExtractExec(
+            Source.EMPTY,
+            sourceHolding().withPass(),
+            List.of(field),
+            MappedFieldType.FieldExtractPreference.NONE
+        );
+        return new AggregateExec(
+            Source.EMPTY,
+            extract,
+            groupings,
+            List.of(new Alias(Source.EMPTY, "c", new Count(Source.EMPTY, field))),
+            AggregatorMode.SINGLE,
+            List.of(),
+            null
+        );
+    }
+
+    private static AggregateExec aggregateOverTheSource(PhysicalPlan plan) {
+        List<AggregateExec> aggregates = new ArrayList<>();
+        plan.forEachDown(AggregateExec.class, aggregate -> {
+            if (aggregate.child() instanceof EsQueryExec || aggregate.child() instanceof FieldExtractExec) {
+                aggregates.add(aggregate);
+            }
+        });
+        assertThat(aggregates, hasSize(1));
+        return aggregates.get(0);
     }
 
     private static EsQueryExec source(PhysicalPlan plan) {

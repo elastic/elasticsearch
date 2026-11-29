@@ -92,8 +92,8 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
             .run(new NestedExpandFromContainerOperator.Factory(1, TYPES).get(context));
         List<List<Object>> actual = new ArrayList<>();
         for (Page page : expanded) {
-            LongBlock prices = page.getBlock(2);
-            BytesRefBlock notes = page.getBlock(3);
+            LongBlock prices = page.getBlock(1);
+            BytesRefBlock notes = page.getBlock(2);
             for (int p = 0; p < page.getPositionCount(); p++) {
                 actual.add(
                     Arrays.asList(
@@ -207,6 +207,42 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
         assertThat(big.breaker().getUsed(), equalTo(0L));
     }
 
+    public void testExpandingParentsWithManyChildrenDoesNotCopyTheContainerForEachChild() {
+        int children = 1000;
+        BlockFactory small = blockFactory(ByteSizeValue.ofMb(1));
+        BytesRefBlock container;
+        try (BytesRefBlock.Builder packed = small.newBytesRefBlockBuilder(2)) {
+            for (int parent = 0; parent < 2; parent++) {
+                try (
+                    LongBlock.Builder prices = small.newLongBlockBuilder(children);
+                    BytesRefBlock.Builder notes = small.newBytesRefBlockBuilder(children)
+                ) {
+                    for (int i = 0; i < children; i++) {
+                        prices.appendLong(i);
+                        notes.appendBytesRef(new BytesRef("note-" + i));
+                    }
+                    try (Page page = new Page(children, prices.build(), notes.build())) {
+                        NestedContainerCodec.append(packed, page, small, NestedContainerCodec.MAX_ENCODED_BYTES);
+                    }
+                }
+            }
+            container = packed.build();
+        }
+        DriverContext context = new DriverContext(small.bigArrays(), small, null);
+        LongBlock ids = small.newLongBlockBuilder(2).appendLong(7L).appendLong(8L).build();
+        List<Page> expanded = new TestDriverRunner().builder(context)
+            .input(List.of(new Page(ids, container)))
+            .run(new NestedExpandFromContainerOperator.Factory(1, TYPES).get(context));
+        int rows = 0;
+        for (Page page : expanded) {
+            assertThat(page.getBlockCount(), equalTo(3));
+            rows += page.getPositionCount();
+            page.releaseBlocks();
+        }
+        assertThat(rows, equalTo(2 * children));
+        assertThat(small.breaker().getUsed(), equalTo(0L));
+    }
+
     public void testExpandingAConstantNullContainerKeepsEveryParentWithNullChildren() {
         var context = driverContext();
         Page input = new Page(context.blockFactory().newConstantNullBlock(3));
@@ -217,8 +253,8 @@ public class NestedContainerOperatorTests extends NestedIndexOperatorTestCase {
         Page page = expanded.get(0);
         assertThat(page.getPositionCount(), equalTo(3));
         for (int p = 0; p < 3; p++) {
+            assertThat(page.getBlock(0).isNull(p), equalTo(true));
             assertThat(page.getBlock(1).isNull(p), equalTo(true));
-            assertThat(page.getBlock(2).isNull(p), equalTo(true));
         }
         page.releaseBlocks();
         assertThat(context.breaker().getUsed(), equalTo(0L));

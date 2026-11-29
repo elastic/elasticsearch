@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
+import java.util.stream.IntStream;
 
 /**
  * Emits one row per child document that a container column carries, repeating the parent columns, and appends one block per
@@ -111,7 +112,7 @@ public final class NestedExpandFromContainerOperator extends AbstractPageMapping
             }
             Page parents = null;
             try {
-                parents = page.filter(true, positions, 0, count);
+                parents = filterWithoutContainer(page, positions, count);
                 Page result = parents.appendBlocks(blocks);
                 parents = null;
                 blocks = null;
@@ -127,6 +128,17 @@ public final class NestedExpandFromContainerOperator extends AbstractPageMapping
             if (blocks != null) {
                 Releasables.closeExpectNoException(blocks);
             }
+        }
+    }
+
+    /** The rows of the parents' columns, without the container, which every child of a parent would otherwise copy. */
+    private Page filterWithoutContainer(Page page, int[] positions, int count) {
+        int[] channels = IntStream.range(0, page.getBlockCount()).filter(channel -> channel != factory.containerChannel()).toArray();
+        Page withoutContainer = page.projectBlocks(channels);
+        try {
+            return withoutContainer.filter(true, positions, 0, count);
+        } finally {
+            withoutContainer.releaseBlocks();
         }
     }
 

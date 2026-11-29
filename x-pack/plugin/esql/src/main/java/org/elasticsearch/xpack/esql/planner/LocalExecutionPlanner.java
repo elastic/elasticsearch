@@ -3035,7 +3035,13 @@ public class LocalExecutionPlanner {
         PhysicalOperation source = plan(expand.child(), context);
         if (expand.container() != null) {
             int containerChannel = source.layout.get(expand.container().id()).channel();
-            Layout.Builder layout = source.layout.builder();
+            Layout.Builder layout = new Layout.Builder();
+            List<Layout.ChannelSet> channels = source.layout.inverse();
+            for (int channel = 0; channel < channels.size(); channel++) {
+                if (channel != containerChannel) {
+                    layout.append(channels.get(channel));
+                }
+            }
             layout.append(expand.expanded());
             List<DataType> types = expand.expanded().stream().map(Attribute::dataType).toList();
             return source.with(new NestedExpandFromContainerOperator.Factory(containerChannel, types), layout.build());

@@ -19,24 +19,22 @@ import java.util.List;
  * Runs optimization rules that may do asynchronous work, such as fetching statistics for cost-based decisions.
  */
 public class LogicalPlanPostOptimizer {
+    public static final LogicalPlanPostOptimizer INSTANCE = new LogicalPlanPostOptimizer(List.of());
+
     private final List<LogicalPlanPostOptimizerRule> rules;
 
-    public LogicalPlanPostOptimizer(LogicalPostOptimizerContext context) {
-        this(List.of());
-    }
-
     LogicalPlanPostOptimizer(List<LogicalPlanPostOptimizerRule> rules) {
-        this.rules = rules;
+        this.rules = List.copyOf(rules);
     }
 
-    public void postOptimize(LogicalPlan plan, ActionListener<LogicalPlan> listener) {
+    public void postOptimize(LogicalPlan plan, LogicalPostOptimizerContext context, ActionListener<LogicalPlan> listener) {
         if (plan.optimized() == false) {
             listener.onFailure(new IllegalStateException("Expected optimized plan"));
             return;
         }
         SubscribableListener<LogicalPlan> chain = SubscribableListener.newSucceeded(plan);
         for (LogicalPlanPostOptimizerRule rule : rules) {
-            chain = chain.andThen((l, p) -> rule.apply(p, PlanningCpuTracker.inheritMeteredCpu(l)));
+            chain = chain.andThen((l, p) -> rule.apply(p, context, PlanningCpuTracker.inheritMeteredCpu(l)));
         }
         chain.addListener(listener.delegateFailureAndWrap((l, p) -> {
             p.setOptimized();

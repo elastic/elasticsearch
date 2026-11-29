@@ -867,16 +867,6 @@ public class EsqlSession {
                     var logicalPlanOptimizer = new LogicalPlanOptimizer(
                         new LogicalOptimizerContext(finalConfiguration, foldContext, minimumVersion, flags)
                     );
-                    var logicalPlanPostOptimizer = new LogicalPlanPostOptimizer(
-                        new LogicalPostOptimizerContext(
-                            finalConfiguration,
-                            request.filter(),
-                            flags,
-                            minimumVersion,
-                            transportService,
-                            queryTask
-                        )
-                    );
                     var physicalPlanOptimizer = new PhysicalPlanOptimizer(new PhysicalOptimizerContext(configuration, minimumVersion));
 
                     var columnMetadata = new Holder<Map<NameId, Map<String, Object>>>();
@@ -888,7 +878,18 @@ public class EsqlSession {
                                 planningCpu.meteredCpu(l)
                             );
                         })
-                        .<LogicalPlan>andThen((l, p) -> logicalPlanPostOptimizer.postOptimize(p, planningCpu.meteredCpu(l)))
+                        .<LogicalPlan>andThen((l, p) -> LogicalPlanPostOptimizer.INSTANCE.postOptimize(
+                            p,
+                            new LogicalPostOptimizerContext(
+                                finalConfiguration,
+                                request.filter(),
+                                flags,
+                                minimumVersion,
+                                transportService,
+                                queryTask
+                            ),
+                            planningCpu.meteredCpu(l)
+                        ))
                         .<Result>andThen((l, p) -> {
                             columnMetadata.set(
                                 createColumnMetadata(

@@ -8,11 +8,12 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.logical.postoptimizer;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.xpack.esql.optimizer.LogicalPostOptimizerContext;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 
 /**
  * An optimization rule that may complete asynchronously.
  */
 public interface LogicalPlanPostOptimizerRule {
-    void apply(LogicalPlan plan, ActionListener<LogicalPlan> listener);
+    void apply(LogicalPlan plan, LogicalPostOptimizerContext context, ActionListener<LogicalPlan> listener);
 }

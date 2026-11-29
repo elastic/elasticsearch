@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 167891
+pr: 167994
+summary: Reject identifier and pattern params in SET with a 400
+type: bug

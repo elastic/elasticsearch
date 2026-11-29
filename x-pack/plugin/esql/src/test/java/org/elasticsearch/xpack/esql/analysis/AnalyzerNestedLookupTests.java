@@ -118,6 +118,15 @@ public class AnalyzerNestedLookupTests extends AnalyzerTestCase {
         assertThat(predicates.getFirst().container() != null, is(true));
     }
 
+    public void testExpandReadsTheLookupCollectionWhenTheDrivingIndexHasOneOfTheSameName() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne | LOOKUP JOIN ne_lookup ON id | NESTED_EXPAND items | KEEP id, items.qty");
+        List<NestedExpand> expands = new ArrayList<>();
+        plan.forEachDown(NestedExpand.class, expands::add);
+        assertThat(expands, hasSize(1));
+        assertThat(expands.getFirst().container() != null, is(true));
+        assertThat(names(expands.getFirst().expanded()), contains("items.qty"));
+    }
+
     private void assertNoContainer(String query) {
         LogicalPlan plan = nestedAnalyzer().query(query);
         assertThat(names(plan.output()).stream().filter(name -> name.startsWith(NestedContainerField.NAME_PREFIX)).toList(), is(empty()));

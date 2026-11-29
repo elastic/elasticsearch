@@ -1986,7 +1986,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             for (Attribute attribute : childrenOutput) {
                 if (attribute instanceof FieldAttribute field
                     && field.field() instanceof NestedScopeField child
-                    && inNestedPath(field.name(), rootName)) {
+                    && inNestedPath(field.name(), rootName)
+                    && NestedRowChecks.fromLookupIndex(expand.child(), field.id()) == fromLookup) {
                     // A child that another index nests under a different path carries a conflict: one path is read for all indices
                     if (child.conflict() != null) {
                         String publicName = field.name().substring(NestedScopeField.PREFIX.length());

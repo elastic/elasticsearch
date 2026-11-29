@@ -15,7 +15,6 @@ import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 
-import java.util.Locale;
 import java.util.Map;
 
 import static org.elasticsearch.cluster.routing.allocation.allocator.DesiredBalanceStatsTests.randomDesiredBalanceStats;
@@ -58,10 +57,7 @@ public class DesiredBalanceMetricsTests extends ESTestCase {
 
         metrics.recordComputation(reason, duration, iterations, shardMoves);
 
-        final var expectedAttributes = Map.<String, Object>of(
-            DesiredBalanceMetrics.COMPUTATION_REASON_ATTRIBUTE,
-            reason.name().toLowerCase(Locale.ROOT)
-        );
+        final var expectedAttributes = Map.<String, Object>of(DesiredBalanceMetrics.COMPUTATION_REASON_ATTRIBUTE, reason.name());
         final var recorder = meterRegistry.getRecorder();
         for (var expected : Map.of(
             DesiredBalanceMetrics.COMPUTATION_DURATION_HISTOGRAM_METRIC_NAME,

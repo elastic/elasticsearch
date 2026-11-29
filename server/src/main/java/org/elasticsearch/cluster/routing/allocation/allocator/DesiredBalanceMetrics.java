@@ -20,7 +20,6 @@ import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.ToLongFunction;
@@ -364,7 +363,7 @@ public class DesiredBalanceMetrics {
      * broken down by it.
      */
     void recordComputation(DesiredBalance.ComputationFinishReason reason, long durationMillis, long iterations, long shardMoves) {
-        final var attributes = Map.<String, Object>of(COMPUTATION_REASON_ATTRIBUTE, reason.name().toLowerCase(Locale.ROOT));
+        final var attributes = Map.<String, Object>of(COMPUTATION_REASON_ATTRIBUTE, reason.name());
         computationDurationHistogram.record(durationMillis, attributes);
         computationIterationsHistogram.record(iterations, attributes);
         computationShardMovesHistogram.record(shardMoves, attributes);

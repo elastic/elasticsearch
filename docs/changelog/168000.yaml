@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 167389
+pr: 168000
+summary: "Fix `TO_INTEGER` on `unsigned_long` values of 2^63 and above"
+type: bug

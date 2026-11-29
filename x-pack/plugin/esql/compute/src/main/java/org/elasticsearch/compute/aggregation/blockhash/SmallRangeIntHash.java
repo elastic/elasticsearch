@@ -12,13 +12,19 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.swisshash.LongSwissHash;
 
+import java.util.Objects;
+import java.util.function.Function;
+
 /**
  * A {@link LongHashTable} that speculates that every key lies in {@code [0, range)}.
  * <p>
  *     While that holds the table is two plain {@code int} arrays: {@code idOf[key]} holds the id of a key plus one
  *     ({@code 0} meaning the key is unseen) and {@code keyOf[id]} holds the key of an id. A lookup is a range check and an
  *     array read, with no hashing, probing or key comparison. The two arrays cost {@code 8 * range} bytes, which for
- *     the default range is the same 32 KB that a fresh {@link LongSwissHash} reserves.
+ *     the default range is the same 32 KB that a fresh {@link LongSwissHash} reserves. They are allocated, and charged to the
+ *     breaker, only when the first key in range arrives, so a table that is migrated before that, because it stays empty or
+ *     because its first key is out of range, never pays for them. Zeroing 32 KB for every short-lived table is not free, while
+ *     the Swiss hash takes its pages from a recycler.
  * </p>
  * <p>
  *     The first key outside the range migrates the table to the hash that {@link HashImplFactory#newLongHash} builds.
@@ -26,7 +32,9 @@ import org.elasticsearch.swisshash.LongSwissHash;
  *     migration is one way: the table never returns to the arrays, not even after {@link #clear()}. Both tables are alive
  *     while migrating, so the memory briefly doubles.
  * </p>
- * Ids follow the contract of {@link LongHashTable}: they start at 0 and grow in the order that keys are first added.
+ * <p>
+ *     Ids follow the contract of {@link LongHashTable}: they start at 0 and grow in the order that keys are first added.
+ * </p>
  */
 final class SmallRangeIntHash implements LongHashTable, Releasable {
     /**
@@ -35,6 +43,7 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
     static final int DEFAULT_RANGE = 4096;
 
     private final BlockFactory blockFactory;
+    private final Function<BlockFactory, LongHashTable> newDelegate;
     private final int range;
     /**
      * Mask of the bits that must be clear in a key for it to be in range. The range is a power of two so that the range check is
@@ -52,21 +61,50 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
      */
     private LongHashTable delegate;
 
+    private boolean closed;
+
     SmallRangeIntHash(BlockFactory blockFactory) {
         this(blockFactory, DEFAULT_RANGE);
     }
 
     SmallRangeIntHash(BlockFactory blockFactory, int range) {
+        this(blockFactory, range, HashImplFactory::newLongHash);
+    }
+
+    /**
+     * @param newDelegate builds the table that takes over after the first key out of range. Production code uses
+     *                    {@link HashImplFactory#newLongHash}, which is the Swiss hash unless it is unavailable. Tests pass the plain
+     *                    hash to cover that fallback, which the factory only picks once per JVM.
+     */
+    SmallRangeIntHash(BlockFactory blockFactory, int range, Function<BlockFactory, LongHashTable> newDelegate) {
         if (range <= 0 || Integer.bitCount(range) != 1) {
             throw new IllegalArgumentException("range must be a positive power of two but was [" + range + "]");
         }
+        this.newDelegate = newDelegate;
         this.blockFactory = blockFactory;
         this.range = range;
         this.outOfRangeMask = ~(long) (range - 1);
         this.arrayBytes = 2L * Integer.BYTES * range;
+    }
+
+    /**
+     * Allocates the two arrays when the first key in range arrives.
+     */
+    private void allocateArrays() {
         blockFactory.breaker().addEstimateBytesAndMaybeBreak(arrayBytes, "SmallRangeIntHash");
-        this.idOfPlusOne = new int[range];
-        this.keyOf = new int[range];
+        boolean success = false;
+        try {
+            idOfPlusOne = new int[range];
+            keyOf = new int[range];
+            success = true;
+        } finally {
+            if (success == false) {
+                // The arrays were not allocated, so nothing will release the bytes
+                idOfPlusOne = null;
+                keyOf = null;
+                blockFactory.breaker().addWithoutBreaking(-arrayBytes);
+            }
+        }
     }
 
     @Override
@@ -77,6 +115,10 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
         if ((key & outOfRangeMask) != 0) {
             migrate();
             return delegate.add(key);
+        }
+        assert closed == false : "closed";
+        if (idOfPlusOne == null) {
+            allocateArrays();
         }
         int slot = (int) key;
         int idPlusOne = idOfPlusOne[slot];
@@ -94,7 +136,7 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
         if (delegate != null) {
             return delegate.find(key);
         }
-        if ((key & outOfRangeMask) != 0) {
+        if ((key & outOfRangeMask) != 0 || idOfPlusOne == null) {
             return -1;
         }
         return idOfPlusOne[(int) key] - 1;
@@ -105,7 +147,9 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
         if (delegate != null) {
             return delegate.get(id);
         }
-        return keyOf[Math.toIntExact(id)];
+        assert closed == false : "closed";
+        // Only ids that were handed out are valid, like in the hashes that this table migrates to
+        return keyOf[Objects.checkIndex(Math.toIntExact(id), size)];
     }
 
     @Override
@@ -119,6 +163,7 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
             delegate.clear();
             return;
         }
+        assert closed == false : "closed";
         for (int id = 0; id < size; id++) {
             idOfPlusOne[keyOf[id]] = 0;
         }
@@ -153,7 +198,7 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
 
     private void migrate() {
         assert delegate == null;
-        LongHashTable next = HashImplFactory.newLongHash(blockFactory);
+        LongHashTable next = newDelegate.apply(blockFactory);
         boolean success = false;
         try {
             for (int id = 0; id < size; id++) {
@@ -167,28 +212,33 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
             }
         }
         delegate = next;
-        idOfPlusOne = null;
-        keyOf = null;
-        blockFactory.breaker().addWithoutBreaking(-arrayBytes);
+        releaseArrays();
     }
 
-    @Override
-    public void close() {
-        if (delegate != null) {
-            delegate.close();
-            delegate = null;
-        } else if (idOfPlusOne != null) {
+    /**
+     * Drops the arrays and their breaker charge, if they were ever allocated.
+     */
+    private void releaseArrays() {
+        if (idOfPlusOne != null) {
             idOfPlusOne = null;
             keyOf = null;
             blockFactory.breaker().addWithoutBreaking(-arrayBytes);
         }
     }
 
-    /**
-     * The exclusive upper bound of the keys that take the array path.
-     */
-    int range() {
-        return range;
+    @Override
+    public void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        if (delegate != null) {
+            // Keep the reference, so that a closed table that migrated is not mistaken for one that is still two arrays
+            delegate.close();
+        } else {
+            releaseArrays();
+            size = 0;
+        }
     }
 
     @Override

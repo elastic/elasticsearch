@@ -7,6 +7,8 @@
 
 package org.elasticsearch.compute.aggregation.blockhash;
 
+import org.elasticsearch.common.util.LongHash;
+import org.elasticsearch.common.util.LongHashTable;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.test.ComputeTestCase;
 
@@ -15,6 +17,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -171,8 +174,11 @@ public class SmallRangeIntHashTests extends ComputeTestCase {
         BlockFactory bf = blockFactory();
         long before = bf.breaker().getUsed();
         SmallRangeIntHash direct = new SmallRangeIntHash(bf, 4096);
-        assertThat("the two arrays are charged", bf.breaker().getUsed() - before, equalTo(2L * Integer.BYTES * 4096));
+        assertThat("nothing is charged before the first key", bf.breaker().getUsed(), equalTo(before));
         direct.add(5);
+        assertThat("the two arrays are charged for the first key", bf.breaker().getUsed() - before, equalTo(2L * Integer.BYTES * 4096));
+        direct.add(6);
+        assertThat("and only once", bf.breaker().getUsed() - before, equalTo(2L * Integer.BYTES * 4096));
         direct.close();
         assertThat(bf.breaker().getUsed(), equalTo(before));
 
@@ -181,6 +187,108 @@ public class SmallRangeIntHashTests extends ComputeTestCase {
         migrated.add(-1);
         assertThat("the arrays are released once migrated, the other table is charged", bf.breaker().getUsed(), greaterThan(before));
         migrated.close();
+        assertThat(bf.breaker().getUsed(), equalTo(before));
+    }
+
+    /**
+     * A table that is migrated before it sees a key in range never allocates the arrays, which are the cost of a short-lived table.
+     */
+    public void testArraysAreNotAllocatedUntilAKeyInRangeArrives() {
+        BlockFactory bf = blockFactory();
+        long before = bf.breaker().getUsed();
+        long[] usedWhenMigrating = new long[1];
+        Function<BlockFactory, LongHashTable> plain = factory -> {
+            usedWhenMigrating[0] = factory.breaker().getUsed();
+            return new LongHash(1, factory.bigArrays());
+        };
+        long arrayBytes = 2L * Integer.BYTES * 64;
+
+        try (SmallRangeIntHash outOfRangeFirst = new SmallRangeIntHash(bf, 64, plain)) {
+            assertThat(outOfRangeFirst.find(3), equalTo(-1L));
+            assertThat("an empty table finds nothing", outOfRangeFirst.size(), equalTo(0L));
+            assertThat(outOfRangeFirst.add(1000), equalTo(0L));
+            assertThat("no arrays were charged before the migration", usedWhenMigrating[0], equalTo(before));
+            assertThat(outOfRangeFirst.add(3), equalTo(1L));
+            assertThat(outOfRangeFirst.get(0), equalTo(1000L));
+        }
+        assertThat(bf.breaker().getUsed(), equalTo(before));
+
+        try (SmallRangeIntHash inRangeFirst = new SmallRangeIntHash(bf, 64, plain)) {
+            inRangeFirst.add(3);
+            inRangeFirst.add(1000);
+            assertThat("the arrays were charged when the table migrated", usedWhenMigrating[0], equalTo(before + arrayBytes));
+        }
+        assertThat(bf.breaker().getUsed(), equalTo(before));
+
+        try (SmallRangeIntHash empty = new SmallRangeIntHash(bf, 64, plain)) {
+            empty.clear();
+            assertThat(empty.size(), equalTo(0L));
+            expectThrows(IndexOutOfBoundsException.class, () -> empty.get(0));
+            empty.forceSwiss();
+            assertFalse(empty.isDirect());
+            assertThat("migrating an empty table charges no arrays", usedWhenMigrating[0], equalTo(before));
+        }
+        assertThat(bf.breaker().getUsed(), equalTo(before));
+    }
+
+    public void testGetRejectsIdsThatWereNotHandedOut() {
+        try (SmallRangeIntHash hash = new SmallRangeIntHash(blockFactory(), 32)) {
+            hash.add(5);
+            hash.add(9);
+            assertThat(hash.get(1), equalTo(9L));
+            expectThrows(IndexOutOfBoundsException.class, () -> hash.get(2));
+            expectThrows(IndexOutOfBoundsException.class, () -> hash.get(-1));
+            hash.clear();
+            expectThrows(IndexOutOfBoundsException.class, () -> hash.get(0));
+        }
+    }
+
+    public void testCloseIsIdempotentAndKeepsTheMode() {
+        BlockFactory bf = blockFactory();
+        long before = bf.breaker().getUsed();
+
+        SmallRangeIntHash direct = new SmallRangeIntHash(bf, 32);
+        direct.add(5);
+        direct.close();
+        direct.close();
+        assertThat("closing twice releases the arrays once", bf.breaker().getUsed(), equalTo(before));
+        assertThat("a closed table holds nothing", direct.size(), equalTo(0L));
+
+        SmallRangeIntHash migrated = new SmallRangeIntHash(bf, 32);
+        migrated.add(5);
+        migrated.add(1000);
+        migrated.close();
+        migrated.close();
+        assertFalse("a closed table that migrated does not look like one with arrays", migrated.isDirect());
+        assertThat(bf.breaker().getUsed(), equalTo(before));
+    }
+
+    /**
+     * Without the Swiss hash, which the JVM decides once, the table migrates to the plain {@link LongHash}. The tests above only see
+     * that fallback on a JVM that lacks the vector module, so build it explicitly here.
+     */
+    public void testMigratesToThePlainHashWhenThereIsNoSwissHash() {
+        BlockFactory bf = blockFactory();
+        long before = bf.breaker().getUsed();
+        try (SmallRangeIntHash hash = new SmallRangeIntHash(bf, 64, factory -> new LongHash(1, factory.bigArrays()))) {
+            assertThat(hash.add(40), equalTo(0L));
+            assertThat(hash.add(7), equalTo(1L));
+            assertThat(hash.swissOrNull(), nullValue());
+            assertTrue("looking for the Swiss hash does not migrate", hash.isDirect());
+
+            assertThat("no Swiss hash to partition", hash.forceSwiss(), nullValue());
+            assertFalse("but the table did migrate", hash.isDirect());
+            assertThat(hash.swissOrNull(), nullValue());
+
+            assertThat(hash.size(), equalTo(2L));
+            assertThat(hash.get(0), equalTo(40L));
+            assertThat(hash.get(1), equalTo(7L));
+            assertThat(hash.find(7), equalTo(1L));
+            assertThat(hash.add(40), equalTo(-1L));
+            assertThat(hash.add(1_000_000), equalTo(2L));
+            assertThat(hash.add(-5), equalTo(3L));
+            assertThat(hash.get(3), equalTo(-5L));
+        }
         assertThat(bf.breaker().getUsed(), equalTo(before));
     }
 

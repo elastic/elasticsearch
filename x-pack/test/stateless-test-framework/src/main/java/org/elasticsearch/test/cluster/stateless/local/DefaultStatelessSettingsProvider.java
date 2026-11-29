@@ -8,6 +8,7 @@
 package org.elasticsearch.test.cluster.stateless.local;
 
 import com.carrotsearch.randomizedtesting.RandomizedContext;
+import com.carrotsearch.randomizedtesting.generators.RandomPicks;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -90,9 +91,7 @@ public class DefaultStatelessSettingsProvider extends DefaultSettingsProvider {
     }
 
     private static Map<String, String> randomDataNodeRecoveryThrottlingSettings(Random random) {
-        // Temporary pin for a single CI run, will be reverted in the next commit
-        // final RecoveryThrottlingMode mode = RandomPicks.randomFrom(random, RecoveryThrottlingMode.values());
-        final RecoveryThrottlingMode mode = RecoveryThrottlingMode.MASTER;
+        final RecoveryThrottlingMode mode = RandomPicks.randomFrom(random, RecoveryThrottlingMode.values());
         final Map<String, String> settings = dataNodeRecoveryThrottlingSettings(mode, random);
         LOGGER.info("Using data node recovery throttling mode [{}] with settings {}", mode, settings);
         return settings;
@@ -128,8 +127,7 @@ public class DefaultStatelessSettingsProvider extends DefaultSettingsProvider {
     /// test node heap, so that a test node gets a similar range of limits as what we would actually see in production.
     /// The minimum heap for concurrent primary recoveries is disabled.
     private static Map<String, String> heapBasedPrimaryRecoverySettings(Random random) {
-        // final int simulatedHeapGb = random.nextInt(1, 32);
-        final int simulatedHeapGb = 31; // Temporary pin for a single CI run, will be reverted in the next commit
+        final int simulatedHeapGb = random.nextInt(1, 32);
         final long simulatedConcurrentRecoveries = Math.round(1.5 * simulatedHeapGb);
         LOGGER.info(
             "Simulating production node heap [{}gb] with a heap-based limit of [{}] concurrent primary recoveries, "

@@ -52,6 +52,7 @@ import org.elasticsearch.compute.lucene.pass.PassStage;
 import org.elasticsearch.compute.lucene.pass.SharedDocColumns;
 import org.elasticsearch.compute.lucene.pass.SourcePassQuery;
 import org.elasticsearch.compute.lucene.query.DataPartitioning;
+import org.elasticsearch.compute.lucene.query.LuceneCountOperator;
 import org.elasticsearch.compute.lucene.query.LuceneOperator;
 import org.elasticsearch.compute.lucene.query.LuceneSliceQueue;
 import org.elasticsearch.compute.lucene.query.LuceneSourceOperator;
@@ -181,6 +182,10 @@ public class SourcePassBenchmark {
         long native_ = luceneOnly();
         long nativeTree = treeNativeOnly();
         long two = afterSource();
+        long counted = countInSource();
+        if (counted != two) {
+            throw new AssertionError("count: separate filter emitted [" + two + "], count source counted [" + counted + "]");
+        }
         long one = inSource();
         if (native_ != nativeTree) {
             throw new AssertionError("native only: operator emitted [" + native_ + "], tree emitted [" + nativeTree + "]");
@@ -308,6 +313,39 @@ public class SourcePassBenchmark {
         });
     }
 
+    /** The same tree, counted by the count source: each window adds up the docs it accepted and no page of doc ids is built. */
+    @Benchmark
+    public long countInSource() throws IOException {
+        SourcePassQuery query = new SourcePassQuery(
+            driver -> new AndStage(
+                NativeStage.of(termWeight),
+                new ExpressionStage(new ProductAbove(PRODUCT_THRESHOLD), List.of("price", "qty"), columns())
+            ),
+            windowSize,
+            "count in source"
+        );
+        SourceOperator operator = new LuceneCountOperator.Factory(
+            new IndexedByShardIdFromSingleton<>(shard),
+            ctx -> List.of(new LuceneSliceQueue.QueryAndTags(query, List.of())),
+            DataPartitioning.SHARD,
+            0,
+            1,
+            List.of(),
+            LuceneOperator.NO_LIMIT,
+            () -> 0L,
+            1,
+            QueryWarnings.NOOP
+        ).get(driverContext);
+        return drain(operator, page -> {
+            LongBlock counts = page.getBlock(0);
+            long total = 0;
+            for (int position = 0; position < counts.getPositionCount(); position++) {
+                total += counts.getLong(counts.getFirstValueIndex(position));
+            }
+            return total;
+        }, true);
+    }
+
     @Benchmark
     public long inSourceWithOutputUnshared() throws IOException {
         return inSourceWithOutput(columns());
@@ -338,6 +376,10 @@ public class SourcePassBenchmark {
     }
 
     private long drain(SourceOperator operator, PageCount perPage) {
+        return drain(operator, perPage, false);
+    }
+
+    private long drain(SourceOperator operator, PageCount perPage, boolean ignored) {
         long emitted = 0;
         try {
             while (operator.isFinished() == false) {

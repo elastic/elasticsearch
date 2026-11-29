@@ -53,7 +53,6 @@ setup:
           {
             "job_id": "esql-feed-job",
             "esql_query": "FROM esql-feed-data | KEEP @timestamp, host",
-            "grouping_interval": "1h",
             "delayed_data_check_config": {"enabled": false}
           }
   - match: { datafeed_id: "esql-feed-mapped" }
@@ -69,7 +68,6 @@ setup:
           {
             "job_id": "esql-feed-job",
             "esql_query": "FROM esql-feed-data | STATS c = COUNT(*) BY @timestamp = BUCKET(@timestamp, 1 hour)",
-            "grouping_interval": "1h",
             "delayed_data_check_config": {"enabled": false}
           }
   - match: { datafeed_id: "esql-feed-bucket" }
@@ -101,7 +99,6 @@ setup:
           {
             "job_id": "esql-feed-hour-job",
             "esql_query": "FROM esql-feed-data | KEEP @timestamp, host | RENAME @timestamp AS hour",
-            "grouping_interval": "1h",
             "delayed_data_check_config": {"enabled": false}
           }
 
@@ -131,7 +128,6 @@ setup:
           {
             "job_id": "esql-feed-event-time-job",
             "esql_query": "FROM esql-feed-data | STATS c = COUNT(*) BY event_time = BUCKET(event_time, 1 hour)",
-            "grouping_interval": "1h",
             "delayed_data_check_config": {"enabled": false}
           }
   - match: { datafeed_id: "esql-feed-event-time" }
@@ -163,7 +159,6 @@ setup:
           {
             "job_id": "esql-feed-host-job",
             "esql_query": "FROM esql-feed-data | KEEP host, @timestamp",
-            "grouping_interval": "1h",
             "delayed_data_check_config": {"enabled": false}
           }
 
@@ -194,7 +189,6 @@ setup:
           {
             "job_id": "esql-feed-summary-job",
             "esql_query": "FROM esql-feed-data | STATS doc_count = COUNT(*) BY @timestamp = BUCKET(@timestamp, 1 hour)",
-            "grouping_interval": "1h",
             "delayed_data_check_config": {"enabled": true}
           }
   - match: { datafeed_id: "esql-feed-summary" }
@@ -227,10 +221,121 @@ setup:
           {
             "job_id": "esql-feed-summary-missing-job",
             "esql_query": "FROM esql-feed-data | STATS c = COUNT(*) BY @timestamp = BUCKET(@timestamp, 1 hour)",
-            "grouping_interval": "1h",
             "delayed_data_check_config": {"enabled": true}
           }
   - match: { error.reason: "/doc_count/" }
+
+---
+"Test put ES|QL datafeed with a time column truncated by EVAL without STATS":
+  - do:
+      headers:
+        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
+      ml.put_datafeed:
+        datafeed_id: esql-feed-date-trunc
+        body: >
+          {
+            "job_id": "esql-feed-job",
+            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(15 minutes, @timestamp) | KEEP @timestamp, host",
+            "frequency": "30m",
+            "delayed_data_check_config": {"enabled": false}
+          }
+  - match: { datafeed_id: "esql-feed-date-trunc" }
+
+---
+"Test put ES|QL datafeed with a time bucket that does not divide the bucket span":
+  - do:
+      catch: /time column \[@timestamp\] is bucketed by the interval \[2h\]\. The interval must be a divisor of the job bucket_span \[1h\]/
+      headers:
+        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
+      ml.put_datafeed:
+        datafeed_id: esql-feed-two-hours
+        body: >
+          {
+            "job_id": "esql-feed-job",
+            "esql_query": "FROM esql-feed-data | STATS c = COUNT(*) BY @timestamp = BUCKET(@timestamp, 2 hours)",
+            "delayed_data_check_config": {"enabled": false}
+          }
+
+---
+"Test put ES|QL datafeed with a frequency that is not a multiple of the time bucket":
+  - do:
+      catch: /frequency \[10m\] must be a multiple of the interval \[15m\] of the time column \[@timestamp\]/
+      headers:
+        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
+      ml.put_datafeed:
+        datafeed_id: esql-feed-bad-frequency
+        body: >
+          {
+            "job_id": "esql-feed-job",
+            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(15 minutes, @timestamp) | KEEP @timestamp",
+            "frequency": "10m",
+            "delayed_data_check_config": {"enabled": false}
+          }
+
+---
+"Test put ES|QL datafeed with the removed grouping_interval setting":
+  - do:
+      catch: /unknown field \[grouping_interval\]/
+      headers:
+        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
+      ml.put_datafeed:
+        datafeed_id: esql-feed-grouping-interval
+        body: >
+          {
+            "job_id": "esql-feed-job",
+            "esql_query": "FROM esql-feed-data | KEEP @timestamp",
+            "grouping_interval": "1h",
+            "delayed_data_check_config": {"enabled": false}
+          }
+
+---
+"Test update ES|QL datafeed to a frequency that is not a multiple of the time bucket":
+  - do:
+      headers:
+        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
+      ml.put_datafeed:
+        datafeed_id: esql-feed-update-frequency
+        body: >
+          {
+            "job_id": "esql-feed-job",
+            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(15 minutes, @timestamp) | KEEP @timestamp",
+            "frequency": "30m",
+            "delayed_data_check_config": {"enabled": false}
+          }
+  - match: { frequency: "30m" }
+
+  - do:
+      catch: /frequency \[10m\] must be a multiple of the interval \[15m\] of the time column \[@timestamp\]/
+      headers:
+        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
+      ml.update_datafeed:
+        datafeed_id: esql-feed-update-frequency
+        body: >
+          {
+            "frequency": "10m"
+          }
+
+  - do:
+      headers:
+        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
+      ml.get_datafeeds:
+        datafeed_id: esql-feed-update-frequency
+  - match: { datafeeds.0.frequency: "30m" }
+
+---
+"Test put ES|QL datafeed with a weekly time bucket":
+  - do:
+      catch: /calendar interval \[1 week\]/
+      headers:
+        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
+      ml.put_datafeed:
+        datafeed_id: esql-feed-weekly
+        body: >
+          {
+            "job_id": "esql-feed-job",
+            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(1 week, @timestamp) | KEEP @timestamp",
+            "delayed_data_check_config": {"enabled": false}
+          }
 
 ---
 "Test put raw ES|QL datafeed without delayed_data_check_config defaults it to disabled":
@@ -257,8 +362,7 @@ setup:
         body: >
           {
             "job_id": "esql-feed-raw-job",
-            "esql_query": "FROM esql-feed-data | KEEP @timestamp, bytes",
-            "grouping_interval": "1h"
+            "esql_query": "FROM esql-feed-data | KEEP @timestamp, bytes"
           }
   - match: { datafeed_id: "esql-feed-raw" }
   - match: { delayed_data_check_config.enabled: false }
@@ -294,7 +398,6 @@ setup:
           {
             "job_id": "esql-feed-raw-enabled-job",
             "esql_query": "FROM esql-feed-data | KEEP @timestamp, bytes",
-            "grouping_interval": "1h",
             "delayed_data_check_config": {"enabled": true}
           }
   - match: { error.reason: "/delayed_data_check_config/" }

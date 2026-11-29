@@ -328,7 +328,6 @@ public class DatafeedJobValidatorTests extends ESTestCase {
 
         DatafeedConfig.Builder builder = new DatafeedConfig.Builder("esql-datafeed", "esql-job");
         builder.setEsqlQuery("FROM kibana_sample_data_logs | KEEP @timestamp,bytes");
-        builder.setGroupingInterval(TimeValue.timeValueMinutes(1));
         DatafeedConfig datafeedConfig = builder.build();
 
         assertFalse(datafeedConfig.getDelayedDataCheckConfig().isEnabled());
@@ -374,7 +373,6 @@ public class DatafeedJobValidatorTests extends ESTestCase {
 
         DatafeedConfig.Builder builder = new DatafeedConfig.Builder("esql-datafeed", "esql-job");
         builder.setEsqlQuery("FROM logs");
-        builder.setGroupingInterval(TimeValue.timeValueMinutes(1));
         builder.setDelayedDataCheckConfig(DelayedDataCheckConfig.disabledDelayedDataCheckConfig());
         DatafeedConfig datafeedConfig = builder.build();
         DatafeedJobValidator.validate(datafeedConfig, job, xContentRegistry());
@@ -383,7 +381,6 @@ public class DatafeedJobValidatorTests extends ESTestCase {
     private static DatafeedConfig createEsqlDatafeedWithDelayedData() {
         DatafeedConfig.Builder builder = new DatafeedConfig.Builder("esql-datafeed", "esql-job");
         builder.setEsqlQuery("FROM logs");
-        builder.setGroupingInterval(TimeValue.timeValueMinutes(1));
         builder.setDelayedDataCheckConfig(DelayedDataCheckConfig.enabledDelayedDataCheckConfig(TimeValue.timeValueMinutes(10)));
         return builder.build();
     }

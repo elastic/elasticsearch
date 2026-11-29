@@ -50,6 +50,7 @@ import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doAnswer;
@@ -116,16 +117,15 @@ public class JobConfigProviderTests extends ESTestCase {
     private static DatafeedConfig.Builder newEsqlDatafeed() {
         // Explicit: these tests probe the summary count column, which only applies when the delayed data check is enabled.
         return new DatafeedConfig.Builder("df", "job").setEsqlQuery(ESQL_QUERY)
-            .setGroupingInterval(TimeValue.timeValueHours(1))
             .setDelayedDataCheckConfig(DelayedDataCheckConfig.defaultDelayedDataCheckConfig());
     }
 
     /** Completes the {@code validateQuery} probe with {@code failure}, or successfully when it is null. */
     private void stubProbe(Exception failure) {
         doAnswer(invocation -> {
-            complete(invocation.getArgument(6), failure);
+            complete(invocation.getArgument(8), failure);
             return null;
-        }).when(queryValidator).validateQuery(any(), any(), anyString(), any(), anyString(), any(), any(), any());
+        }).when(queryValidator).validateQuery(any(), any(), anyString(), any(), anyString(), any(), any(), any(), any(), any());
     }
 
     private static void complete(ActionListener<Boolean> listener, Exception failure) {
@@ -187,7 +187,18 @@ public class JobConfigProviderTests extends ESTestCase {
         validateExpectingSuccess(newProvider(false), newEsqlDatafeed().setProjectRouting("_alias:prod-*").build());
 
         // cross-project search is off, so the project routing is not applied to the probe
-        verify(queryValidator).validateQuery(same(client), eq(HEADERS), eq(ESQL_QUERY), eq(null), eq("time"), eq("c"), any(), eq("df"));
+        verify(queryValidator).validateQuery(
+            same(client),
+            eq(HEADERS),
+            eq(ESQL_QUERY),
+            eq(null),
+            eq("time"),
+            eq("c"),
+            eq(TimeValue.timeValueHours(1)),
+            isNull(),
+            any(),
+            eq("df")
+        );
         verifyNoMoreInteractions(queryValidator);
     }
 
@@ -242,6 +253,8 @@ public class JobConfigProviderTests extends ESTestCase {
             eq(projectRouting),
             eq("time"),
             eq("c"),
+            eq(TimeValue.timeValueHours(1)),
+            isNull(),
             any(),
             eq("df")
         );

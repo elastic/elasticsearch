@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.analysis.rules;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -17,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.type.NestedContainerField;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 
@@ -78,7 +80,10 @@ public final class NestedRowChecks {
         return new FieldAttribute(source, null, null, name, new NestedContainerField(name, path, paths, types), Nullability.TRUE, id, true);
     }
 
-    /** Makes the right side of the LOOKUP JOIN that owns {@code collection} output {@code container}. */
+    /**
+     * Makes the right side of the LOOKUP JOIN that owns {@code collection} output {@code container}, and every projection
+     * between that join and the top of {@code plan} that sits on it, such as a {@code RENAME} or {@code KEEP}, keep it.
+     */
     public static LogicalPlan withContainer(LogicalPlan plan, NameId collection, FieldAttribute container) {
         return plan.transformUp(LookupJoin.class, join -> {
             if (containsAttribute(join.right(), collection) == false) {
@@ -93,7 +98,18 @@ public final class NestedRowChecks {
                 return relation.withAttributes(attributes);
             });
             return join.replaceChildren(join.left(), right);
-        });
+        }).transformUp(Project.class, project -> keepContainer(project, container));
+    }
+
+    /** {@code project} with {@code container} added to its projections when its child outputs the container and it drops it. */
+    public static Project keepContainer(Project project, FieldAttribute container) {
+        if (project.child().outputSet().contains(container) == false
+            || project.projections().stream().anyMatch(p -> p.id().equals(container.id()))) {
+            return project;
+        }
+        List<NamedExpression> projections = new ArrayList<>(project.projections());
+        projections.add(container);
+        return project.withProjections(projections);
     }
 
     /** Whether a relation in {@code plan} outputs the attribute {@code id}. */

@@ -185,6 +185,14 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         assertThat(names(expand.expanded()), hasItem("items.sku"));
     }
 
+    public void testExpansionOfALookupCollectionAfterARenameKeepsItsContainer() {
+        LogicalPlan plan = nestedPlan(
+            "FROM ne_orders | KEEP id | LOOKUP JOIN ne_lookup ON id | RENAME items AS i | NESTED_EXPAND i | KEEP id, i.qty | SORT id, i.qty"
+        );
+        NestedExpand expand = onlyExpand(plan);
+        assertTrue(expand.child().outputSet().contains(expand.container()));
+    }
+
     public void testChildOfAnyTypeIsAColumn() {
         LogicalPlan plan = nestedPlan("FROM ne | NESTED_EXPAND items | KEEP items.qty, items.loc");
         var project = as(plan, Project.class);

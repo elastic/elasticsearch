@@ -14,7 +14,6 @@ import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
-import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedContainerField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
@@ -198,12 +197,8 @@ public final class LowerNestedAcrossBoundary extends ParameterizedRule<LogicalPl
             output.add(container);
             return merge.replaceSubPlansAndOutput(merge.children(), output);
         }
-        if (node instanceof Project project && project.child().outputSet().contains(container)) {
-            if (project.projections().stream().noneMatch(p -> p.id().equals(container.id()))) {
-                List<NamedExpression> projections = new ArrayList<>(project.projections());
-                projections.add(container);
-                return project.withProjections(projections);
-            }
+        if (node instanceof Project project) {
+            return NestedRowChecks.keepContainer(project, container);
         }
         return node;
     }

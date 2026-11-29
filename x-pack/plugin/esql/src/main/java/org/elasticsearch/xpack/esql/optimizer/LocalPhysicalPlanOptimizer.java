@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.InsertFieldEx
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LoadNestedFromIndex;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushCountByKeywordToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushCountQueryAndTagsToSource;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushCountToSourcePass;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushExpressionsToFieldLoad;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushFiltersToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushLimitToExternalSource;
@@ -117,12 +118,13 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
 
         // runs after every pushdown decision has been made, so that moving a filter into the source cannot change which sorts and
         // limits are pushed before it. A limit above the source that now evaluates the filter is pushed into it, so the source stops
-        // once enough docs passed
+        // once enough docs passed, and an ungrouped COUNT(*) above it runs on the count source
         var residualFilter = new Batch<>(
             "Push residual filter to source",
             Limiter.ONCE,
             new PushResidualToSourcePass(),
-            new PushLimitToSource()
+            new PushLimitToSource(),
+            new PushCountToSourcePass()
         );
 
         // add the field extraction in just one pass

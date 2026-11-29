@@ -38,9 +38,9 @@ import java.util.TreeSet;
 import java.util.function.IntPredicate;
 
 /**
- * Three segments of random docs with a category, a nullable price and a quantity, some of them deleted. The arrays are
- * the brute-force answer a filter over the index has to match. {@code price} and {@code quantity} are doc values, so an
- * {@link ExpressionStage} can read them through {@link Columns}.
+ * Three segments of random docs with a category, a nullable price and a quantity, some of them deleted unless the fixture is built
+ * without deletes. The arrays are the brute-force answer a filter over the index has to match. {@code price} and {@code quantity}
+ * are doc values, so an {@link ExpressionStage} can read them through {@link Columns}.
  */
 final class SourcePassFixture implements Closeable {
     static final int SEGMENTS = 3;
@@ -56,6 +56,10 @@ final class SourcePassFixture implements Closeable {
     final IndexSearcher searcher;
 
     SourcePassFixture() throws IOException {
+        this(true);
+    }
+
+    SourcePassFixture(boolean deleting) throws IOException {
         int docs = SEGMENTS * DOCS_PER_SEGMENT;
         category = new String[docs];
         price = new Long[docs];
@@ -80,7 +84,7 @@ final class SourcePassFixture implements Closeable {
                 }
             }
             for (int i = 0; i < docs; i++) {
-                if (ESTestCase.randomInt(19) == 0) {
+                if (deleting && ESTestCase.randomInt(19) == 0) {
                     deleted[i] = true;
                     writer.deleteDocuments(new Term("id", Integer.toString(i)));
                 }

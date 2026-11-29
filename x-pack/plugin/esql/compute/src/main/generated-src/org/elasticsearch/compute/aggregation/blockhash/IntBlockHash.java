@@ -101,8 +101,9 @@ final class IntBlockHash extends PartitionedBlockHash {
         super(blockFactory);
         this.channel = channel;
         // Speculate that the keys are small non-negative ints, which is cheaper than any hash. The first key out of range
-        // migrates to the regular hash.
-        this.hash = new SmallRangeIntHash(blockFactory);
+        // migrates to the regular hash. Without the Swiss hash, which cannot be partitioned anyway, keep the plain hash: it
+        // starts small and grows, while the arrays are a fixed 32 KB charge to the breaker for every hash.
+        this.hash = HashImplFactory.SWISS_HASH_AVAILABLE ? new SmallRangeIntHash(blockFactory) : HashImplFactory.newLongHash(blockFactory);
     }
 
     @Override
@@ -337,7 +338,8 @@ final class IntBlockHash extends PartitionedBlockHash {
      * a hash that still speculates on a small key range migrates first.
      */
     private LongSwissHash swissForPartitioning() {
-        return ((SmallRangeIntHash) hash).forceSwiss();
+        // The plain hash that stands in when there is no Swiss hash is never a Swiss hash
+        return hash instanceof SmallRangeIntHash small ? small.forceSwiss() : null;
     }
 
     @Override
@@ -398,10 +400,9 @@ final class IntBlockHash extends PartitionedBlockHash {
 
     @Override
     public void ensureCapacity(int size) {
-        // Pre-sizing is pointless while the keys are still in the small array table, so don't migrate just for it.
-        LongSwissHash swiss = ((SmallRangeIntHash) hash).swissOrNull();
-        if (swiss != null) {
-            swiss.ensureCapacity(size);
+        if (hash instanceof SmallRangeIntHash small) {
+            // Don't migrate just to pre-size: the table remembers the size and applies it when it migrates
+            small.ensureCapacity(size);
         }
     }
 

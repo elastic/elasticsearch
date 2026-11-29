@@ -21,6 +21,7 @@ import java.util.function.Function;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
 /**
@@ -285,6 +286,59 @@ public class SmallRangeIntHashTests extends ComputeTestCase {
         expectThrows(IllegalStateException.class, () -> allocated.add(6));
         expectThrows(IllegalStateException.class, allocated::forceSwiss);
         assertThat("the arrays were released once and not charged again", bf.breaker().getUsed(), equalTo(before));
+
+        // A table that migrated must refuse too, not write through to the delegate that close() already released
+        SmallRangeIntHash migrated = new SmallRangeIntHash(bf, 32);
+        migrated.add(5);
+        migrated.add(1000);
+        migrated.close();
+        assertThat("a closed table answers like an empty one", migrated.size(), equalTo(0L));
+        assertThat(migrated.find(5), equalTo(-1L));
+        assertThat(migrated.find(1000), equalTo(-1L));
+        assertThat(migrated.swissOrNull(), nullValue());
+        expectThrows(IllegalStateException.class, () -> migrated.add(5));
+        expectThrows(IllegalStateException.class, () -> migrated.add(7));
+        expectThrows(IllegalStateException.class, () -> migrated.add(2000));
+        expectThrows(IllegalStateException.class, migrated::forceSwiss);
+        assertThat("nothing was charged after the close", bf.breaker().getUsed(), equalTo(before));
+    }
+
+    /**
+     * The callers that pre-size ask once, up front, while the table is still arrays. The hint must not be lost: the table that takes
+     * over has to be as big as if it had been asked directly.
+     */
+    public void testPreSizingWhileDirectIsAppliedWhenMigrating() {
+        assumeTrue("pre-sizing is only defined on the Swiss hash", HashImplFactory.SWISS_HASH_AVAILABLE);
+        BlockFactory bf = blockFactory();
+        long before = bf.breaker().getUsed();
+
+        long withHint;
+        try (SmallRangeIntHash hash = new SmallRangeIntHash(bf, 64)) {
+            hash.add(3);
+            hash.ensureCapacity(200_000);
+            assertTrue("pre-sizing does not migrate", hash.isDirect());
+            hash.add(1000);
+            assertThat(hash.swissOrNull(), notNullValue());
+            withHint = bf.breaker().getUsed() - before;
+        }
+        assertThat(bf.breaker().getUsed(), equalTo(before));
+
+        long withoutHint;
+        try (SmallRangeIntHash hash = new SmallRangeIntHash(bf, 64)) {
+            hash.add(3);
+            hash.add(1000);
+            withoutHint = bf.breaker().getUsed() - before;
+        }
+        assertThat("the migrated table was pre-sized", withHint, greaterThan(withoutHint + 500_000L));
+
+        try (SmallRangeIntHash hash = new SmallRangeIntHash(bf, 64)) {
+            hash.add(3);
+            hash.add(1000);
+            long migratedAlready = bf.breaker().getUsed();
+            hash.ensureCapacity(200_000);
+            assertThat("asking after the migration pre-sizes too", bf.breaker().getUsed(), greaterThan(migratedAlready + 500_000L));
+        }
+        assertThat(bf.breaker().getUsed(), equalTo(before));
     }
 
     /**

@@ -137,8 +137,9 @@ $endif$
         this.channel = channel;
 $if(int)$
         // Speculate that the keys are small non-negative ints, which is cheaper than any hash. The first key out of range
-        // migrates to the regular hash.
-        this.hash = new SmallRangeIntHash(blockFactory);
+        // migrates to the regular hash. Without the Swiss hash, which cannot be partitioned anyway, keep the plain hash: it
+        // starts small and grows, while the arrays are a fixed 32 KB charge to the breaker for every hash.
+        this.hash = HashImplFactory.SWISS_HASH_AVAILABLE ? new SmallRangeIntHash(blockFactory) : HashImplFactory.newLongHash(blockFactory);
 $else$
         this.hash = HashImplFactory.new$Hash$(blockFactory);
 $endif$
@@ -633,7 +634,8 @@ $if(partitioned)$
      */
     private $swissHash$ swissForPartitioning() {
 $if(int)$
-        return ((SmallRangeIntHash) hash).forceSwiss();
+        // The plain hash that stands in when there is no Swiss hash is never a Swiss hash
+        return hash instanceof SmallRangeIntHash small ? small.forceSwiss() : null;
 $else$
         return hash instanceof $swissHash$ swiss ? swiss : null;
 $endif$
@@ -698,14 +700,15 @@ $endif$
     @Override
     public void ensureCapacity(int size) {
 $if(int)$
-        // Pre-sizing is pointless while the keys are still in the small array table, so don't migrate just for it.
-        $swissHash$ swiss = ((SmallRangeIntHash) hash).swissOrNull();
-        if (swiss != null) {
+        if (hash instanceof SmallRangeIntHash small) {
+            // Don't migrate just to pre-size: the table remembers the size and applies it when it migrates
+            small.ensureCapacity(size);
+        }
 $else$
         if (hash instanceof $swissHash$ swiss) {
-$endif$
             swiss.ensureCapacity(size);
         }
+$endif$
     }
 
     @Override

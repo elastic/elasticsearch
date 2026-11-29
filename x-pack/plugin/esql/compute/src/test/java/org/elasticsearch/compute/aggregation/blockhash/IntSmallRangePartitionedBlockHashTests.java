@@ -62,7 +62,9 @@ public class IntSmallRangePartitionedBlockHashTests extends PartitionedBlockHash
             try (IntBlock.Builder builder = blockFactory.newIntBlockBuilder(positionCount)) {
                 for (int p = 0; p < positionCount; p++) {
                     if (p == outlierPosition) {
-                        builder.appendInt(randomBoolean() ? -1 : range + between(0, 100));
+                        // Out of the speculated range for sure: range itself may be smaller than DEFAULT_RANGE, which a key just above
+                        // it would still be inside
+                        builder.appendInt(randomBoolean() ? -1 : SmallRangeIntHash.DEFAULT_RANGE + between(0, 100));
                     } else if (randomInt(19) == 0) {
                         builder.appendNull();
                     } else if (randomInt(4) == 0) {
@@ -108,31 +110,65 @@ public class IntSmallRangePartitionedBlockHashTests extends PartitionedBlockHash
             hash.ensureCapacity(100_000);
             assertTrue("pre-sizing must not migrate", table.isDirect());
 
-            int[] split = new int[1];
-            PartitionedHashTable.PartitionSplitter splitter = new PartitionedHashTable.PartitionSplitter() {
-                @Override
-                public void split(int firstId, short[] shiftedIds, int batchSize, int[] batchPartitionCounts, int[] partitionOffsets) {
-                    for (int count : batchPartitionCounts) {
-                        split[0] += count;
-                    }
-                }
-
-                @Override
-                public void release(CircuitBreaker breaker) {}
-            };
-            PartitionedHashTable.PartitionedHashKeys partitioned = hash.splitPartition(blockFactory.breaker(), splitter);
-            try {
-                assertFalse("splitting migrates to the Swiss hash", table.isDirect());
-                assertThat("every key is split", split[0], equalTo(keys));
-                int inPartitions = 0;
-                for (int partition = 0; partition < PartitionedHashTable.NUM_PARTITIONS; partition++) {
-                    inPartitions += partitioned.keysInPartition(partition);
-                }
-                assertThat(inPartitions, equalTo(keys));
-            } finally {
-                partitioned.releaseAll(blockFactory.breaker());
-            }
+            assertSplitCountsEveryKey(blockFactory, hash, keys);
+            assertFalse("splitting migrates to the Swiss hash", table.isDirect());
             assertThat("ids are the same after the migration", table.find(keys - 1), equalTo((long) keys - 1));
+        }
+    }
+
+    /**
+     * A key out of range migrates the table while pages are added, before any partitioning, so the split starts from a hash that the
+     * keys migrated and not from one that the split has to migrate.
+     */
+    public void testKeyOutOfRangeMigratesBeforeTheSplit() {
+        assumeTrue("partitioning needs the Swiss hash", PartitionedBlockHash.supportPartitioning());
+        BlockFactory blockFactory = blockFactory();
+        int inRange = between(2, SmallRangeIntHash.DEFAULT_RANGE);
+        int[] values = new int[inRange + 1];
+        for (int i = 0; i < inRange; i++) {
+            values[i] = i;
+        }
+        int outlier = randomBoolean() ? -1 : SmallRangeIntHash.DEFAULT_RANGE + between(0, 100);
+        values[inRange] = outlier;
+        try (IntBlockHash hash = new IntBlockHash(0, blockFactory)) {
+            Page page = new Page(blockFactory.newIntArrayVector(values, values.length).asBlock());
+            try {
+                hash.add(page, new NoopAddInput());
+            } finally {
+                page.releaseBlocks();
+            }
+            SmallRangeIntHash table = (SmallRangeIntHash) hash.hash;
+            assertFalse("the key out of range migrated the table, not the split", table.isDirect());
+
+            assertSplitCountsEveryKey(blockFactory, hash, values.length);
+            assertThat(table.find(outlier), equalTo((long) inRange));
+            assertThat(table.find(inRange - 1), equalTo((long) inRange - 1));
+        }
+    }
+
+    private void assertSplitCountsEveryKey(BlockFactory blockFactory, IntBlockHash hash, int keys) {
+        int[] split = new int[1];
+        PartitionedHashTable.PartitionSplitter splitter = new PartitionedHashTable.PartitionSplitter() {
+            @Override
+            public void split(int firstId, short[] shiftedIds, int batchSize, int[] batchPartitionCounts, int[] partitionOffsets) {
+                for (int count : batchPartitionCounts) {
+                    split[0] += count;
+                }
+            }
+
+            @Override
+            public void release(CircuitBreaker breaker) {}
+        };
+        PartitionedHashTable.PartitionedHashKeys partitioned = hash.splitPartition(blockFactory.breaker(), splitter);
+        try {
+            assertThat("every key is split", split[0], equalTo(keys));
+            int inPartitions = 0;
+            for (int partition = 0; partition < PartitionedHashTable.NUM_PARTITIONS; partition++) {
+                inPartitions += partitioned.keysInPartition(partition);
+            }
+            assertThat(inPartitions, equalTo(keys));
+        } finally {
+            partitioned.releaseAll(blockFactory.breaker());
         }
     }
 

@@ -55,6 +55,12 @@ import java.util.concurrent.TimeUnit;
  *     allocating the table and of migrating out of the speculation is part of the result.
  * </p>
  * <p>
+ *     {@code long} is only a like-for-like baseline for {@code random} keys. {@code IntBlockHash} already looks a key up once per
+ *     run of equal keys, while {@code LongBlockHash} looks up every row, so on {@code sorted} pages the {@code int} versus
+ *     {@code long} ratio also counts that older difference. To measure only what the direct table adds, run the {@code int}
+ *     cells on a build with and a build without it.
+ * </p>
+ * <p>
  *     The result is reported per row.
  * </p>
  */
@@ -90,6 +96,7 @@ public class BlockHashSmallRangeBenchmark {
 
     /**
      * {@code random} draws every key uniformly, {@code sorted} has long runs of equal keys, like the sort field of an index.
+     * Only {@code random} makes {@code long} a like-for-like baseline for {@code int}, see the class description.
      */
     @Param({ "random", "sorted" })
     public String distribution;

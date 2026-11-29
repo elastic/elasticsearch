@@ -61,6 +61,12 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
      */
     private LongHashTable delegate;
 
+    /**
+     * The largest size that {@link #ensureCapacity} asked for while the table was still arrays. The delegate is pre-sized to it
+     * when it takes over, so that the callers that pre-size once, up front, do not lose the hint.
+     */
+    private int pendingCapacity;
+
     private boolean closed;
 
     SmallRangeIntHash(BlockFactory blockFactory) {
@@ -171,10 +177,23 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
     }
 
     /**
-     * Is the table still two arrays?
+     * Has the table not migrated yet, and is it still open? Its arrays are allocated only once the first key in range arrives.
      */
     boolean isDirect() {
-        return delegate == null;
+        return delegate == null && closed == false;
+    }
+
+    /**
+     * Grows the Swiss hash so that it can hold at least {@code minSize} entries without resizing. While the table is still arrays
+     * this does not migrate, because pre-sizing is pointless for a table that may never need the Swiss hash. It remembers the size
+     * and applies it when the table migrates.
+     */
+    void ensureCapacity(int minSize) {
+        if (delegate instanceof LongSwissHash swiss) {
+            swiss.ensureCapacity(minSize);
+        } else if (delegate == null && closed == false) {
+            pendingCapacity = Math.max(pendingCapacity, minSize);
+        }
     }
 
     /**
@@ -212,6 +231,9 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
         LongHashTable next = newDelegate.apply(blockFactory);
         boolean success = false;
         try {
+            if (pendingCapacity > 0 && next instanceof LongSwissHash swiss) {
+                swiss.ensureCapacity(pendingCapacity);
+            }
             for (int id = 0; id < size; id++) {
                 long added = next.add(keyOf[id]);
                 assert added == id : "migration must keep ids stable but key [" + keyOf[id] + "] got [" + added + "] not [" + id + "]";
@@ -243,12 +265,14 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
             return;
         }
         closed = true;
-        if (delegate != null) {
-            // Keep the reference, so that a closed table that migrated is not mistaken for one that is still two arrays
-            delegate.close();
-        } else {
-            releaseArrays();
-            size = 0;
+        // Forget the delegate after closing it: a closed table must behave the same whether it migrated or not. It answers like an
+        // empty one, and add() and forceSwiss() throw, rather than writing through to a delegate whose pages were already returned
+        LongHashTable toClose = delegate;
+        delegate = null;
+        releaseArrays();
+        size = 0;
+        if (toClose != null) {
+            toClose.close();
         }
     }
 

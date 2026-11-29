@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.stateless.recovery;
 
+import org.elasticsearch.client.Node;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.cluster.routing.allocation.RecoveryDirectCancellationService;
@@ -45,22 +46,21 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /// Runs a recovery-heavy workload against a multi-node stateless cluster.
 /// This test suite runs with data node recovery throttling (DNRT) enabled with tight limits. It creates many indices,
-/// indexes in the background, and repeatedly triggers concurrent recoveries (relocations, replica changes, close/reopen,
-/// node restarts). It checks that the cluster always returns to green and no acknowledged write is lost.
+/// indexes and searches in the background, and repeatedly triggers concurrent recoveries (relocations, replica changes,
+/// close/reopen, node restarts). It checks that the cluster always returns to green and no acknowledged write is lost.
 ///
-/// All requests go through the master node, which is never restarted: restarted nodes come back on a different HTTP port.
+/// Requests are spread across all the nodes. A restarted node comes back on a different HTTP port, so the client is pointed
+/// at the new addresses after every restart (see [#updateClientNodes()]).
 public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
 
     private static final String USER = "admin-user";
     private static final String PASSWORD = "x-pack-test-password";
 
-    private static final List<String> INDEX_NODE_NAMES = List.of("index-1", "index-2");
+    private static final List<String> INDEX_NODE_NAMES = List.of("index-1", "index-2", "index-3");
     private static final List<String> SEARCH_NODE_NAMES = List.of("search-1", "search-2");
     /// Data node names in the order they are added to the cluster. See [#buildCluster()].
     private static final List<String> DATA_NODE_NAMES = Stream.concat(INDEX_NODE_NAMES.stream(), SEARCH_NODE_NAMES.stream()).toList();
-    /// The master is added after all the data nodes.
-    private static final int MASTER_NODE = DATA_NODE_NAMES.size();
-    private static final int NUM_NODES = 1 + DATA_NODE_NAMES.size();
+    private static final int NUM_NODES = DATA_NODE_NAMES.size();
 
     /// Generous because with tight limits, recoveries queue up and complete one at a time.
     private static final TimeValue AWAIT_TIMEOUT = TimeValue.timeValueMinutes(3);
@@ -68,17 +68,16 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
     @ClassRule
     public static final StatelessElasticsearchCluster cluster = buildCluster();
 
-    /// Adds the data nodes in [#DATA_NODE_NAMES] order, then the master at index [#MASTER_NODE].
+    /// Adds the nodes in [#DATA_NODE_NAMES] order.
     private static StatelessElasticsearchCluster buildCluster() {
         final var builder = StatelessElasticsearchCluster.localEmptyNode();
         for (final var nodeName : DATA_NODE_NAMES) {
             final var roles = INDEX_NODE_NAMES.contains(nodeName)
-                ? "[remote_cluster_client,ingest,index]"
+                ? "[master,remote_cluster_client,ingest,index]"
                 : "[remote_cluster_client,search]";
             builder.withNode(node(nodeName, roles));
         }
-        return builder.withNode(masterNode -> masterNode.name("master").setting("node.roles", "[master]"))
-            .module("stateless")
+        return builder.module("stateless")
             .setting("xpack.ml.enabled", "false")
             .setting("xpack.watcher.enabled", "false")
             .user(USER, PASSWORD)
@@ -95,13 +94,13 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
         DROP_AND_RESTORE_REPLICAS,
         // Closes some indices, then reopens them.
         CLOSE_AND_REOPEN,
-        // Restarts an index or search node in place, possibly forcibly.
+        // Restarts an index (possibly the elected master) or search node in place, possibly forcibly.
         RESTART_DATA_NODE
     }
 
     @Override
     protected String getTestRestCluster() {
-        return cluster.getHttpAddress(MASTER_NODE);
+        return cluster.getHttpAddresses();
     }
 
     @Override
@@ -145,8 +144,8 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
     private void runDisruptionRounds(List<String> indices) throws IOException {
         final int rounds = between(3, 6);
         for (int round = 0; round < rounds; round++) {
-            // The first round recovers all the shards of a node at once (relocating them off it, or restarting it), which
-            // always exceeds the data node recovery limits, so the test leverages data node recovery queueing.
+            // The first round always moves or restarts a whole node at once. That recovers all of its shards together,
+            // more than the data node recovery limits (at most 3) allow, so every run exercises data node recovery queueing.
             final var disruption = round == 0
                 ? randomFrom(Disruption.RELOCATE_OFF_INDEX_NODE, Disruption.RELOCATE_OFF_SEARCH_NODE, Disruption.RESTART_DATA_NODE)
                 : randomFrom(Disruption.values());
@@ -196,12 +195,18 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
         }
     }
 
-    private static void restartNodeInPlace(String nodeName, boolean forcibly) {
+    private void restartNodeInPlace(String nodeName, boolean forcibly) {
         try {
             cluster.restartNodeInPlace(DATA_NODE_NAMES.indexOf(nodeName), forcibly);
         } catch (RuntimeException e) {
             throw new AssertionError("cluster did not become ready after restarting node [" + nodeName + "]" + clusterDiagnostics(), e);
         }
+        updateClientNodes();
+    }
+
+    /// Points the client at the current HTTP address of every node.
+    private void updateClientNodes() {
+        client().setNodes(parseClusterHosts(cluster.getHttpAddresses()).stream().map(Node::new).toList());
     }
 
     private static void closeIndices(List<String> indices) throws IOException {

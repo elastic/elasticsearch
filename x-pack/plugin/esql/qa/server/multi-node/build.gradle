@@ -106,8 +106,12 @@ def generatedParquetFixtures = files(layout.buildDirectory.dir("parquet-fixtures
 generatedParquetFixtures.builtBy(tasks.named('generateParquetFixtures'))
 
 // Package the fixtures in the javaRestTestJar consumed by downstream (e.g. serverless) test runners.
+// The REST tests write compressed variants of the csv/ndjson/tsv fixtures into this same directory at runtime
+// (see FixtureUtils#writeCompressedVariantsToFixturesPath), so exclude them to keep the jar deterministic.
 tasks.named('javaRestTestJar') {
-  from(generatedParquetFixtures)
+  from(generatedParquetFixtures) {
+    exclude '**/*.gz', '**/*.zst', '**/*.zstd', '**/*.bz2', '**/*.bz'
+  }
 }
 
 tasks.named('javaRestTest') {

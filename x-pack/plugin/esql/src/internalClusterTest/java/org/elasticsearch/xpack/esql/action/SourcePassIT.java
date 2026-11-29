@@ -182,6 +182,78 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         sameRows("WHERE a > 10 AND a * b > 400 | STATS c = COUNT(*), s = SUM(b) BY k | SORT k");
     }
 
+    public void testAnEvalOverTwoFieldsBeforeAStats() {
+        samePipeline("WHERE a > b | EVAL x = a + b | STATS c = COUNT(*), s = SUM(x)");
+    }
+
+    public void testAnEvalAndAFieldTheStatsReadsToo() {
+        samePipeline("WHERE a > b | EVAL x = a + b | STATS s = SUM(x), m = MAX(a), t = SUM(b)");
+    }
+
+    public void testAFieldOnlyTheEvalReadsAndTheStatsReadsToo() {
+        samePipeline("WHERE a > b | EVAL x = id + 1 | STATS s = SUM(x), m = MAX(id)");
+    }
+
+    public void testAnEvalBesideALuceneQuery() {
+        samePipeline("WHERE k == \"x\" AND a > b | EVAL x = a + b | STATS s = SUM(x)");
+    }
+
+    public void testAnEvalOverNullsAndMultivalues() {
+        samePipeline("WHERE a > b | EVAL x = mv + 1, y = a - b | STATS sx = SUM(x), cx = COUNT(x), sy = SUM(y)");
+    }
+
+    public void testADivisionByZeroInAnEvalIsNull() {
+        samePipeline("WHERE a > b | EVAL x = a / (a - a) | STATS c = COUNT(x), n = COUNT(*)");
+    }
+
+    public void testSeveralAliasesOfOneEval() {
+        samePipeline("WHERE a > b | EVAL x = a + 1, y = b * 2 | STATS sx = SUM(x), sy = SUM(y)");
+    }
+
+    public void testAnEvalThatShadowsAField() {
+        samePipeline("WHERE a > b | EVAL a = a + 100 | STATS s = SUM(a), c = COUNT(*)");
+    }
+
+    public void testAnEvalBeforeAGroupedStats() {
+        samePipeline("WHERE a > b | EVAL x = a + b | STATS s = SUM(x), c = COUNT(*) BY k | SORT k");
+    }
+
+    public void testAnEvalBeforeATopN() {
+        samePipeline("WHERE a > b | EVAL x = a * b | SORT x DESC, id | LIMIT 20 | KEEP id, x");
+    }
+
+    public void testAnEvalThatComputesAKeyword() {
+        samePipeline("WHERE a > b | EVAL u = TO_UPPER(k) | STATS c = COUNT(*) BY u | SORT u");
+    }
+
+    public void testAnEvalThatFieldExtractionRunsAsABlockLoaderFunction() {
+        samePipeline("WHERE a > b | EVAL n = LENGTH(k) | STATS s = SUM(n)");
+    }
+
+    public void testAnEvalOverRowsThatNeverPass() {
+        samePipeline("WHERE a > b AND a < b | EVAL x = a + b | STATS c = COUNT(x), s = SUM(x)");
+    }
+
+    public void testAnEvalOverEveryRow() {
+        samePipeline("WHERE a >= 0 AND b >= 0 AND a + b >= 0 | EVAL x = a + b | STATS c = COUNT(*), s = SUM(x)");
+    }
+
+    public void testAFilterOverAnEvalAboveTheSource() {
+        samePipeline("WHERE a > b | EVAL x = a + b | WHERE x > 40 | STATS c = COUNT(*), s = SUM(x)");
+    }
+
+    public void testASecondEvalOverTheFirst() {
+        samePipeline("WHERE a > b | EVAL x = a + b | EVAL y = x * 2 | STATS s = SUM(y)");
+    }
+
+    public void testTheSourceComputesTheEval() {
+        String query = "FROM " + INDEX + " | WHERE a > b | EVAL x = a + b | STATS s = SUM(x)";
+        assertTrue(operators(query, false).stream().anyMatch(operator -> operator.startsWith("EvalOperator")));
+        List<String> withTheTree = operators(query, true);
+        assertTrue(withTheTree.stream().anyMatch(operator -> operator.startsWith("LuceneSourceOperator")));
+        assertTrue(withTheTree.stream().noneMatch(operator -> operator.startsWith("EvalOperator")));
+    }
+
     public void testALimitStopsTheSourceEarly() {
         String query = "FROM " + INDEX + " | WHERE a > b | LIMIT 7 | STATS c = COUNT(*)";
         long matching = (long) rows("FROM " + INDEX + " | WHERE a > b | STATS c = COUNT(*)", false).get(0).get(0);
@@ -261,6 +333,27 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         String query = "FROM " + INDEX + " | " + where + suffix;
         List<List<Object>> expected = rows(query, false);
         assertThat(rows(query, true), equalTo(expected));
+    }
+
+    private void samePipeline(String pipeline) {
+        String query = "FROM " + INDEX + " | " + pipeline;
+        List<List<Object>> expected = rows(query, false);
+        assertThat(rows(query, true), equalTo(expected));
+    }
+
+    private List<String> operators(String query, boolean tree) {
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query);
+        request.profile(true);
+        request.pragmas(pragmas(tree));
+        List<String> operators = new ArrayList<>();
+        try (EsqlQueryResponse response = run(request)) {
+            for (DriverProfile driver : response.profile().drivers()) {
+                for (OperatorStatus operator : driver.operators()) {
+                    operators.add(operator.operator());
+                }
+            }
+        }
+        return operators;
     }
 
     private List<List<Object>> rows(String query, boolean tree) {

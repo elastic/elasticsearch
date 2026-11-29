@@ -885,7 +885,13 @@ public class LocalExecutionPlanner {
         var queryFunction = switch (stat) {
             case EsStatsQueryExec.BasicStat basic -> statsQuery.residualFilter() == null
                 ? esProvider.querySupplierForField(basic.filter(statsQuery.query()), basic.name())
-                : esProvider.sourcePassQuerySupplier(basic.filter(statsQuery.query()), statsQuery.residualFilter(), List.of(), context);
+                : esProvider.sourcePassQuerySupplier(
+                    basic.filter(statsQuery.query()),
+                    statsQuery.residualFilter(),
+                    List.of(),
+                    List.of(),
+                    context
+                );
             case EsStatsQueryExec.ByStat byStat -> esProvider.querySupplier(byStat.queryBuilderAndTags());
         };
         final LuceneOperator.Factory luceneFactory = esProvider.countSource(context, queryFunction, stat.tagTypes(), statsQuery.limit());

@@ -7,12 +7,10 @@
 
 package org.elasticsearch.compute.lucene.pass;
 
-import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BooleanVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
-import org.elasticsearch.core.Releasables;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -41,19 +39,7 @@ public final class ExpressionStage implements PassStage {
         if (count == 0) {
             return;
         }
-        Block[] blocks = new Block[fields.size()];
-        boolean loaded = false;
-        try {
-            for (int i = 0; i < blocks.length; i++) {
-                blocks[i] = batch.column(fields.get(i));
-            }
-            loaded = true;
-        } finally {
-            if (loaded == false) {
-                Releasables.closeWhileHandlingException(blocks);
-            }
-        }
-        try (Page page = new Page(count, blocks); BooleanBlock result = (BooleanBlock) evaluator.eval(page)) {
+        try (Page page = new Page(count, batch.columns(fields)); BooleanBlock result = (BooleanBlock) evaluator.eval(page)) {
             BooleanVector vector = result.asVector();
             if (vector != null && vector.isConstant()) {
                 if (vector.getBoolean(0) == false) {

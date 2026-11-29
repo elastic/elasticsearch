@@ -19,9 +19,9 @@ import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import java.util.List;
 
 /**
- * A source that evaluates a residual filter has already loaded the fields the filter reads, for the docs the filter keeps.
- * Where the plan then extracts one of those fields for its output, the source emits the column it loaded and the extraction no
- * longer loads it again. Only the fields that the extraction would load the way the filter did move, and an extraction left
+ * A source that evaluates a residual filter has already loaded the fields the filter and its computed columns read, for the docs the
+ * filter keeps. Where the plan then extracts one of those fields for its output, the source emits the column it loaded and the
+ * extraction no longer loads it again. Only the fields that the extraction would load the way the filter did move, and an extraction left
  * with nothing to load goes away.
  */
 public final class CarryLoadedColumnsToSource extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
@@ -47,9 +47,13 @@ public final class CarryLoadedColumnsToSource extends PhysicalOptimizerRules.Par
         return extract;
     }
 
+    private static boolean readByAComputedColumn(EsQueryExec source, Attribute attribute) {
+        return source.computedColumns().stream().anyMatch(computed -> computed.child().references().contains(attribute));
+    }
+
     private static boolean carries(FieldExtractExec extract, EsQueryExec source, Attribute attribute) {
         return attribute instanceof FieldAttribute
-            && source.residualFilter().references().contains(attribute)
+            && (source.residualFilter().references().contains(attribute) || readByAComputedColumn(source, attribute))
             && extract.fieldExtractPreference(attribute) == MappedFieldType.FieldExtractPreference.NONE;
     }
 }

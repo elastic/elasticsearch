@@ -14,6 +14,7 @@ import org.elasticsearch.core.Releasables;
 
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -48,6 +49,23 @@ public final class Batch implements Releasable {
 
     public Selection selection() {
         return selection;
+    }
+
+    /** {@link #column} for each of {@code fields}, in order. The caller closes the blocks. The selection must not be empty. */
+    public Block[] columns(List<String> fields) throws IOException {
+        Block[] blocks = new Block[fields.size()];
+        boolean loaded = false;
+        try {
+            for (int i = 0; i < blocks.length; i++) {
+                blocks[i] = column(fields.get(i));
+            }
+            loaded = true;
+            return blocks;
+        } finally {
+            if (loaded == false) {
+                Releasables.closeWhileHandlingException(blocks);
+            }
+        }
     }
 
     /** {@code field} for each doc in play, one block position per doc. The caller closes the block. The selection must not be empty. */

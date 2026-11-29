@@ -9,10 +9,13 @@ package org.elasticsearch.compute.lucene.pass;
 
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -25,9 +28,31 @@ public final class SourcePass implements Releasable {
     private final DocColumns source;
     private final List<String> carriedFields;
     private final List<ElementType> carriedTypes;
+    private final List<ComputedColumn> computed;
+    private final List<ElementType> outputTypes;
     private Batch batch;
 
+    /**
+     * A column the pass computes for the docs that passed: {@code evaluator} runs over the columns {@code fields}, in that order, and
+     * returns a block of {@code type}. Closing the pass closes the evaluator.
+     */
+    public record ComputedColumn(ExpressionEvaluator evaluator, List<String> fields, ElementType type) {
+        public ComputedColumn {
+            fields = List.copyOf(fields);
+        }
+    }
+
     public SourcePass(PassStage root, DocColumns source, List<String> carriedFields, List<ElementType> carriedTypes) {
+        this(root, source, carriedFields, carriedTypes, List.of());
+    }
+
+    public SourcePass(
+        PassStage root,
+        DocColumns source,
+        List<String> carriedFields,
+        List<ElementType> carriedTypes,
+        List<ComputedColumn> computed
+    ) {
         if (carriedFields.size() != carriedTypes.size()) {
             throw new IllegalArgumentException("a type is needed for each carried field");
         }
@@ -35,6 +60,12 @@ public final class SourcePass implements Releasable {
         this.source = source;
         this.carriedFields = List.copyOf(carriedFields);
         this.carriedTypes = List.copyOf(carriedTypes);
+        this.computed = List.copyOf(computed);
+        List<ElementType> outputs = new ArrayList<>(carriedTypes);
+        for (ComputedColumn column : computed) {
+            outputs.add(column.type());
+        }
+        this.outputTypes = List.copyOf(outputs);
     }
 
     /** A pass that hands on no columns. */
@@ -52,12 +83,15 @@ public final class SourcePass implements Releasable {
     }
 
     public boolean carries() {
-        return carriedFields.isEmpty() == false;
+        return outputTypes.isEmpty() == false;
     }
 
-    /** The element type of each carried column, in the order the blocks of the pages appear after the doc block. */
+    /**
+     * The element type of each column the pass hands on, in the order the blocks of the pages appear after the doc block: the
+     * carried columns, then the computed ones.
+     */
     public List<ElementType> carriedTypes() {
-        return carriedTypes;
+        return outputTypes;
     }
 
     /** The batch the stages work on, created for windows of up to {@code windowSize} docs the first time it is asked for. */
@@ -68,13 +102,24 @@ public final class SourcePass implements Releasable {
         return batch;
     }
 
-    /** One block per carried column for the docs of {@code batch} that passed. The caller closes them. */
+    /**
+     * One block per carried column and then one per computed column, for the docs of {@code batch} that passed. A computed column
+     * reads the columns it needs through the batch, so a field the stages or a carried column already loaded is not loaded again.
+     * The caller closes the blocks.
+     */
     public Block[] carry(Batch batch) throws IOException {
-        Block[] blocks = new Block[carriedFields.size()];
+        Block[] blocks = new Block[outputTypes.size()];
         boolean loaded = false;
         try {
-            for (int i = 0; i < blocks.length; i++) {
+            for (int i = 0; i < carriedFields.size(); i++) {
                 blocks[i] = batch.column(carriedFields.get(i));
+            }
+            int count = batch.selection().count();
+            for (int i = 0; i < computed.size(); i++) {
+                ComputedColumn column = computed.get(i);
+                try (Page page = new Page(count, batch.columns(column.fields()))) {
+                    blocks[carriedFields.size() + i] = column.evaluator().eval(page);
+                }
             }
             loaded = true;
             return blocks;
@@ -87,6 +132,12 @@ public final class SourcePass implements Releasable {
 
     @Override
     public void close() {
-        Releasables.close(root, batch == null ? source : batch);
+        List<Releasable> toClose = new ArrayList<>();
+        toClose.add(root);
+        for (ComputedColumn column : computed) {
+            toClose.add(column.evaluator());
+        }
+        toClose.add(batch == null ? source : batch);
+        Releasables.close(toClose);
     }
 }

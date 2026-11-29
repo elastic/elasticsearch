@@ -90,7 +90,7 @@ public final class PushResidualToSourcePass extends PhysicalOptimizerRules.Param
         return true;
     }
 
-    private static boolean loadable(FieldAttribute attribute) {
+    static boolean loadable(FieldAttribute attribute) {
         Class<?> fieldClass = attribute.field().getClass();
         boolean plain = fieldClass == EsField.class || fieldClass == KeywordEsField.class || fieldClass == DateEsField.class;
         return plain && LOADABLE_TYPES.contains(attribute.dataType());

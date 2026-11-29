@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.is;
 
 /**
  * {@link SharedDocColumns} loads a field once for the docs a window has in play and answers the later nodes of the window,
@@ -146,6 +147,43 @@ public class SharedDocColumnsTests extends ComputeTestCase {
             assertThat(passing, equalTo(expected));
             assertThat(recording.loaded, hasSize(300));
         }
+    }
+
+    public void testDocsOfTheSameLengthThatDifferAreNotTakenForTheCachedOnes() throws IOException {
+        LeafReaderContext leaf = index.reader.leaves().get(0);
+        int[] loaded = range(0, 100);
+        int[] shifted = range(1, 101);
+        try (SharedDocColumns columns = new SharedDocColumns(delegate)) {
+            columns.load("quantity", leaf, loaded).close();
+            for (int[] docs : List.of(everyOther(loaded), everyOther(loaded), shifted)) {
+                try (LongBlock block = (LongBlock) columns.load("quantity", leaf, docs)) {
+                    assertValues(block, leaf, docs);
+                }
+            }
+        }
+        assertThat(delegate.loads, equalTo(List.of("quantity:100", "quantity:100")));
+    }
+
+    public void testTwoFieldsLoadedForTheSameDocsAreEachAnsweredForTheSameSubset() throws IOException {
+        LeafReaderContext leaf = index.reader.leaves().get(1);
+        int[] all = range(0, 150);
+        int[] subset = everyOther(all);
+        try (SharedDocColumns columns = new SharedDocColumns(delegate)) {
+            columns.load("quantity", leaf, all).close();
+            columns.load("price", leaf, all).close();
+            try (
+                LongBlock quantity = (LongBlock) columns.load("quantity", leaf, subset);
+                LongBlock price = (LongBlock) columns.load("price", leaf, subset)
+            ) {
+                assertValues(quantity, leaf, subset);
+                assertThat(price.getPositionCount(), equalTo(subset.length));
+                for (int position = 0; position < subset.length; position++) {
+                    Long expected = index.price[leaf.docBase + subset[position]];
+                    assertThat(price.isNull(position), is(expected == null));
+                }
+            }
+        }
+        assertThat(delegate.loads, equalTo(List.of("quantity:150", "price:150")));
     }
 
     public void testClosingTwiceClosesTheDelegateOnce() throws IOException {

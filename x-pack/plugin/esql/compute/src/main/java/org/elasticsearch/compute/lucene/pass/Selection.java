@@ -38,11 +38,7 @@ public final class Selection {
         bits.clear();
         bits.set(0, window.length());
         if (live != null) {
-            for (int bit = 0; bit < window.length(); bit++) {
-                if (live.get(from + bit) == false) {
-                    bits.clear(bit);
-                }
-            }
+            live.applyMask(bits, from);
         }
         docs = null;
         bitsStale = false;

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.compute.lucene.pass;
 
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.test.ESTestCase;
@@ -65,6 +66,31 @@ public class SelectionTests extends ESTestCase {
         assertThat(selection.count(), equalTo(expected.size()));
         assertThat(selection.bits().cardinality(), equalTo(expected.size()));
         assertThat(selection.from(), equalTo(from));
+    }
+
+    public void testLiveDocsAreAppliedWithOneMaskAndNotOneDocAtATime() {
+        int from = randomIntBetween(0, 1000);
+        int length = between(1, 300);
+        FixedBitSet liveBits = new FixedBitSet(from + length);
+        for (int doc = 0; doc < from + length; doc++) {
+            if (randomInt(9) != 0) {
+                liveBits.set(doc);
+            }
+        }
+        CountingLive live = new CountingLive(liveBits);
+        Selection selection = new Selection(length + between(0, 70));
+
+        selection.reset(new DocWindow(null, from, from + length), live);
+
+        List<Integer> expected = new ArrayList<>();
+        for (int i = 0; i < length; i++) {
+            if (liveBits.get(from + i)) {
+                expected.add(from + i);
+            }
+        }
+        assertThat(toList(selection.docs()), equalTo(expected));
+        assertThat(live.gets, equalTo(0));
+        assertThat(live.masks, equalTo(1));
     }
 
     public void testNarrowingByPositionKeepsDocsBitsAndLineageInStep() {
@@ -246,5 +272,39 @@ public class SelectionTests extends ESTestCase {
             list.add(doc);
         }
         return list;
+    }
+
+    /** Live docs that count how they are read: one doc at a time, or masked in bulk. */
+    private static final class CountingLive implements Bits {
+        private final FixedBitSet live;
+        int gets;
+        int masks;
+
+        CountingLive(FixedBitSet live) {
+            this.live = live;
+        }
+
+        @Override
+        public boolean get(int index) {
+            gets++;
+            return live.get(index);
+        }
+
+        @Override
+        public int length() {
+            return live.length();
+        }
+
+        @Override
+        public void applyMask(FixedBitSet bitSet, int offset) {
+            masks++;
+            for (int bit = bitSet.nextSetBit(0); bit != DocIdSetIterator.NO_MORE_DOCS; bit = bit + 1 >= bitSet.length()
+                ? DocIdSetIterator.NO_MORE_DOCS
+                : bitSet.nextSetBit(bit + 1)) {
+                if (live.get(offset + bit) == false) {
+                    bitSet.clear(bit);
+                }
+            }
+        }
     }
 }

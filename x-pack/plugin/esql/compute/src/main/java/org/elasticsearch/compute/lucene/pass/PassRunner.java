@@ -15,8 +15,8 @@ import java.io.IOException;
 
 /**
  * Runs a source pass over a shard in windows. Each segment is cut into windows of doc ids. A window starts with every live doc in play,
- * the root stage rejects some, and the consumer receives what is left. A segment with deleted docs pays one
- * liveness check per doc in the window, because {@code Bits} has no bulk form.
+ * the root stage rejects some, and the consumer receives what is left. The deleted docs of a window are removed with
+ * {@link Bits#applyMask}, so a live-docs implementation that can mask a bit set in bulk does.
  */
 public final class PassRunner {
     private PassRunner() {}

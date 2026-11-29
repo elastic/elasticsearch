@@ -8,13 +8,18 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.Build;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.support.WriteRequest;
+import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.lucene.query.LuceneSourceOperator;
 import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.compute.operator.OperatorStatus;
 import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -25,12 +30,21 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.in;
+import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
@@ -207,6 +221,21 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         assertThat(rows(query, true), equalTo(expected));
     }
 
+    public void testAConjunctNeverRaisesAWarningTheSeparateFilterDoesNot() throws Exception {
+        for (String where : List.of(
+            "a / b > 1 AND ABS(a) > 100",
+            "mv > a AND ABS(a) > 100",
+            "a > b + 100 AND 10 / a > 1",
+            "a > b AND mv > a AND 10 / a > 1"
+        )) {
+            String query = "FROM " + INDEX + " | WHERE " + where + " | STATS c = COUNT(*)";
+            assertThat(where, rows(query, true), equalTo(rows(query, false)));
+            List<String> separate = warnings(query, false);
+            assertThat(where, separate, is(not(empty())));
+            assertThat(where, warnings(query, true), everyItem(is(in(separate))));
+        }
+    }
+
     public void testNoRowsPass() {
         sameRows("WHERE a > b AND a < b");
     }
@@ -271,6 +300,39 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         }
         assertThat(queries, hasItem(startsWith("SourcePassQuery[")));
         assertThat(rows(query, false), equalTo(List.of(List.of(expected))));
+    }
+
+    private List<String> warnings(String query, boolean tree) throws Exception {
+        DiscoveryNode coordinator = randomFrom(clusterService().state().nodes().stream().toList());
+        List<String> warnings = new CopyOnWriteArrayList<>();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        CountDownLatch done = new CountDownLatch(1);
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query);
+        request.pragmas(pragmas(tree));
+        client(coordinator.getName()).execute(EsqlQueryAction.INSTANCE, request, ActionListener.wrap(response -> {
+            try {
+                getValuesList(response);
+                ThreadContext threadContext = internalCluster().getInstance(TransportService.class, coordinator.getName())
+                    .getThreadPool()
+                    .getThreadContext();
+                for (String header : threadContext.getResponseHeaders().getOrDefault("Warning", List.of())) {
+                    String warning = HeaderWarning.extractWarningValueFromWarningHeader(header, false);
+                    if (warning.startsWith("Line ")) {
+                        warnings.add(warning);
+                    }
+                }
+            } finally {
+                done.countDown();
+            }
+        }, e -> {
+            failure.set(e);
+            done.countDown();
+        }));
+        assertTrue("the query did not complete", done.await(30, TimeUnit.SECONDS));
+        if (failure.get() != null) {
+            throw failure.get();
+        }
+        return warnings;
     }
 
     private void sameRows(String where) {

@@ -610,7 +610,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         QueryBuilder queryBuilder = esQueryExec.query();
         List<FieldAttribute> carriedColumns = esQueryExec.carriedColumns();
         // One stage for each conjunct, the ones that read fewer fields first, so a field a later conjunct reads is loaded only for the docs
-        // the earlier ones kept. The result is the same: a doc passes only when every conjunct is a single true value.
+        // the earlier ones kept. The result is the same: a doc passes only when every conjunct is a single true value. A conjunct is
+        // evaluated only for the docs the earlier ones kept, so it can raise fewer warnings than a separate filter, which evaluates every
+        // conjunct for every doc its source emits, but never more.
         Expression residual = esQueryExec.residualFilter();
         List<Expression> conjuncts = new ArrayList<>(Predicates.splitAnd(residual));
         conjuncts.sort(Comparator.comparingInt(conjunct -> conjunct.references().size()));

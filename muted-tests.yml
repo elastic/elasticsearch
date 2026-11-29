@@ -783,3 +783,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:prometheus-k8s-delta.delta_all_value_types_promql}
   issue: https://github.com/elastic/elasticsearch/issues/167961
+- class: org.elasticsearch.xpack.esql.datasources.ExternalFieldExtractOperatorTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testSimpleLargeInput
+  issue: https://github.com/elastic/elasticsearch/issues/167981

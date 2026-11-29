@@ -140,14 +140,15 @@ class LossySumDoubleAggregator {
 
             @Override
             public void addRuns(int positionOffset, GroupRuns runs) {
-                // The lossy sum adds a constant vector's page in a local before it touches the state, and a run is the same
-                // thing for one group: one local sum, one update.
+                // Start from the group's current sum and add the values in order, as the row by row path does, so a run gives
+                // the same sum, and the same overflow to infinity, while it still touches the state once.
                 for (int run = 0; run < runs.runCount(); run++) {
-                    double sum = 0.0;
+                    int groupId = runs.groupId(run);
+                    double sum = state.getOrDefault(groupId);
                     for (int p = positionOffset + runs.start(run), end = positionOffset + runs.end(run); p < end; p++) {
                         sum += values.getDouble(p);
                     }
-                    state.increment(runs.groupId(run), sum);
+                    state.set(groupId, sum);
                 }
             }
 

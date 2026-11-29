@@ -114,10 +114,12 @@ public interface GroupingAggregatorFunction extends Releasable {
          * <p>
          *     The runs are a statement about the shape of the ids, never about their order: a group may appear in many
          *     runs, and the result must equal what {@link #add(int, IntVector)} produces for the expanded ids. The default
-         *     does exactly that. The one difference allowed is the lossy double sum, which adds a run in a local before it
-         *     touches the state, as it already does for a page of one group, so its last digits can depend on how the ids
-         *     were split into runs. Everything else must give the same result: a sum of longs, for example, adds every value
-         *     to the group in order so that it overflows at the same value as the row by row path.
+         *     does exactly that. Two differences are allowed. {@code SUM(int)} adds the total of a run to its group with one
+         *     {@code addExact}, so a partial sum inside a run that would overflow the group's long, which needs a state close
+         *     to the limit, is not reported. The lossy double sum is not exact either way, so its last digits may differ
+         *     from the sum it takes of a page of one group in a local. Everything else must give the same result: a sum of
+         *     longs, for example, adds every value to the group in order so that it overflows at the same value as the row
+         *     by row path.
          * </p>
          * @param positionOffset offset into the {@link Page} used to build this {@link AddInput} of the first run
          * @param runs the runs. They are only valid until this method returns.

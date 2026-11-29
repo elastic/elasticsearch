@@ -29,6 +29,7 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -412,6 +413,68 @@ public class RunAwareNumericAggregationTests extends ComputeTestCase {
             assertThat(type.toString(), result, equalTo(sum.reference().apply(Arrays.asList(values))));
             assertNotEquals("the fixture must tell a compensated sum from a plain one", plain, ((Number) result).doubleValue(), 0.0);
         }
+    }
+
+    /**
+     * The correction of a compensated sum is state of the group: a group that appears in two runs of one page must carry it from
+     * the first run into the second. The big value and half of the small ones are in the first run and the rest, with the
+     * negated big value, in the second, so a run that did not save its correction gives a different total.
+     */
+    public void testCompensationCarriesAcrossRuns() {
+        final int rows = 24;
+        final int[] keys = new int[rows];
+        final Object[] doubles = new Object[rows];
+        final Object[] floats = new Object[rows];
+        for (int row = 0; row < rows; row++) {
+            keys[row] = (row / 8) == 1 ? 1 : 0;
+            final boolean first = row == 0;
+            final boolean last = row == rows - 1;
+            doubles[row] = first ? 1e16 : last ? -1e16 : 1.0;
+            floats[row] = first ? 1e16f : last ? -1e16f : 3.0f;
+        }
+        for (Object[] values : List.of(doubles, floats)) {
+            final ElementType type = values == doubles ? ElementType.DOUBLE : ElementType.FLOAT;
+            final Agg sum = type == ElementType.DOUBLE ? SUM_DOUBLE : SUM_FLOAT;
+            final Map<Integer, List<Object>> expected = expected(List.of(keys), List.<Object[]>of(values), List.of(sum));
+            assertThat(type.toString(), read(type, List.of(keys), List.<Object[]>of(values), List.of(sum)), equalTo(expected));
+            assertThat(hashDescription, matchesPattern(".*runPages=[1-9][0-9]*.*"));
+            final double plain = IntStream.range(0, rows)
+                .filter(row -> keys[row] == 0)
+                .mapToDouble(row -> ((Number) values[row]).doubleValue())
+                .reduce(0, Double::sum);
+            assertNotEquals("the fixture must tell a compensated sum from a plain one", plain, (Double) expected.get(0).get(0), 0.0);
+        }
+    }
+
+    /**
+     * The lossy sum of a run starts from the group's current sum, as the row by row path does. A group that holds
+     * {@code -MAX_VALUE} and then meets a run of two {@code MAX_VALUE} ends at {@code MAX_VALUE}, where a run summed from zero
+     * first would overflow to infinity.
+     */
+    public void testLossySumStartsFromTheGroupsSum() {
+        final int[] keys = new int[15];
+        final Object[] values = new Object[15];
+        for (int row = 0; row < 15; row++) {
+            keys[row] = row / 5 == 1 ? 1 : 0;
+            values[row] = row == 0 ? -Double.MAX_VALUE : row == 10 || row == 11 ? Double.MAX_VALUE : row / 5 == 1 ? 1.0 : 0.0;
+        }
+        // the sum in row order, which is what the row by row path computes
+        double expected = 0.0;
+        for (int row = 0; row < 15; row++) {
+            if (keys[row] == 0) {
+                expected += (Double) values[row];
+            }
+        }
+        assertThat(expected, equalTo(Double.MAX_VALUE));
+        final Map<Integer, List<Object>> result = read(
+            ElementType.DOUBLE,
+            List.of(keys),
+            List.<Object[]>of(values),
+            List.of(LOSSY_SUM_DOUBLE)
+        );
+        assertThat(result.get(0), equalTo(Arrays.asList((Object) Double.MAX_VALUE)));
+        assertThat(result.get(1), equalTo(Arrays.asList((Object) 5.0)));
+        assertThat(hashDescription, matchesPattern(".*runPages=[1-9][0-9]*.*"));
     }
 
     private void check(Shape shape, ElementType type, Supplier<Object> value, List<Agg> aggs) {

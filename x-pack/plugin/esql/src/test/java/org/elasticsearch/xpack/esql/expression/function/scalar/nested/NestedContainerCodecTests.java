@@ -9,19 +9,16 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
-import org.elasticsearch.common.io.stream.ByteBufferStreamInput;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
-import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.ComputeTestCase;
-import org.elasticsearch.xpack.esql.core.type.NestedContainerField;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
+import java.util.HexFormat;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -48,21 +45,56 @@ public class NestedContainerCodecTests extends ComputeTestCase {
         }
     }
 
-    public void testBytesDecodeAtTheContainerVersionWhateverTheCurrentVersionIs() throws IOException {
+    private static final String GOLDEN_FORMAT = "01";
+    private static final String GOLDEN_PAGE = "02020201020200000000000000010000000000000002060102020200010202616200";
+
+    public void testEncodingStartsWithTheFormatByte() {
         BlockFactory factory = blockFactory();
-        try (Page children = children(factory)) {
+        try (Page children = goldenChildren(factory)) {
             BytesRef bytes = encode(factory, children);
-            try (
-                BlockStreamInput in = new BlockStreamInput(
-                    new ByteBufferStreamInput(ByteBuffer.wrap(bytes.bytes, bytes.offset, bytes.length)),
-                    factory
-                )
-            ) {
-                in.setTransportVersion(NestedContainerField.VERSION);
-                try (Page decoded = new Page(in)) {
-                    assertThat(decoded.getPositionCount(), equalTo(3));
-                }
-            }
+            assertThat(bytes.bytes[bytes.offset], equalTo((byte) 1));
+        }
+    }
+
+    public void testEncodingMatchesTheGoldenBytes() {
+        BlockFactory factory = blockFactory();
+        try (Page children = goldenChildren(factory)) {
+            BytesRef bytes = encode(factory, children);
+            byte[] encoded = new byte[bytes.length];
+            System.arraycopy(bytes.bytes, bytes.offset, encoded, 0, bytes.length);
+            assertThat(HexFormat.of().formatHex(encoded), equalTo(GOLDEN_FORMAT + GOLDEN_PAGE));
+        }
+    }
+
+    public void testGoldenBytesDecode() throws IOException {
+        BlockFactory factory = blockFactory();
+        BytesRef golden = new BytesRef(HexFormat.of().parseHex(GOLDEN_FORMAT + GOLDEN_PAGE));
+        try (Page decoded = NestedContainerCodec.decode(factory, golden)) {
+            assertThat(decoded.getPositionCount(), equalTo(2));
+            LongBlock longs = decoded.getBlock(0);
+            BytesRefBlock texts = decoded.getBlock(1);
+            assertThat(longs.getLong(0), equalTo(1L));
+            assertThat(longs.getLong(1), equalTo(2L));
+            assertThat(texts.getBytesRef(0, new BytesRef()), equalTo(new BytesRef("a")));
+            assertThat(texts.getBytesRef(1, new BytesRef()), equalTo(new BytesRef("b")));
+        }
+        assertThat(factory.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testAnUnknownFormatIsRejected() {
+        BlockFactory factory = blockFactory();
+        BytesRef unknown = new BytesRef(HexFormat.of().parseHex("63" + GOLDEN_PAGE));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> NestedContainerCodec.decode(factory, unknown));
+        assertThat(e.getMessage(), containsString("format [99]"));
+        assertThat(factory.breaker().getUsed(), equalTo(0L));
+    }
+
+    private static Page goldenChildren(BlockFactory factory) {
+        try (LongBlock.Builder longs = factory.newLongBlockBuilder(2); BytesRefBlock.Builder texts = factory.newBytesRefBlockBuilder(2)) {
+            longs.appendLong(1).appendLong(2);
+            texts.appendBytesRef(new BytesRef("a"));
+            texts.appendBytesRef(new BytesRef("b"));
+            return new Page(2, longs.build(), texts.build());
         }
     }
 

@@ -26,7 +26,9 @@ import java.nio.ByteBuffer;
 /**
  * Stores the child documents of one parent, a page with one position per child and one block per child field, as the single
  * value of a container column. The page uses the blocks' own wire format, so every type and multivalue a block holds survives.
- * Producer and consumer can be nodes of different versions, so both read and write it at {@link NestedContainerField#VERSION}.
+ * Producer and consumer can be nodes of different versions, so both read and write the page at
+ * {@link NestedContainerField#VERSION}. A leading format byte names the layout of the rest, so a later layout can be told from this
+ * one without a new transport version.
  */
 public final class NestedContainerCodec {
     private NestedContainerCodec() {}
@@ -38,6 +40,9 @@ public final class NestedContainerCodec {
     public static final int MAX_ENCODED_BYTES = 1 << 20;
 
     static final String BREAKER_LABEL = "nested_container";
+
+    /** The first byte of every encoding, which names how the rest is laid out. */
+    static final byte FORMAT = 1;
 
     /**
      * Fails as soon as the blocks being built for one parent take more than {@code maxBytes}, before the parent's remaining
@@ -67,6 +72,7 @@ public final class NestedContainerCodec {
     public static void append(BytesRefBlock.Builder target, Page children, BlockFactory blockFactory, int maxBytes) {
         try (ReleasableBytesStreamOutput out = new ReleasableBytesStreamOutput(1024, blockFactory.bigArrays())) {
             out.setTransportVersion(NestedContainerField.VERSION);
+            out.writeByte(FORMAT);
             children.writeTo(out);
             int length = out.size();
             if (length > maxBytes) {
@@ -94,6 +100,10 @@ public final class NestedContainerCodec {
             )
         ) {
             in.setTransportVersion(NestedContainerField.VERSION);
+            byte format = in.readByte();
+            if (format != FORMAT) {
+                throw new IllegalArgumentException("unknown nested container format [" + format + "]");
+            }
             return new Page(in);
         }
     }

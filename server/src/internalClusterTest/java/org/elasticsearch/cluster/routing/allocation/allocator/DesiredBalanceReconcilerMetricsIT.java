@@ -214,17 +214,21 @@ public class DesiredBalanceReconcilerMetricsIT extends ESIntegTestCase {
             }
         });
 
-        // Read the histogram before the counter so every recorded computation is already included in the counter
-        final var iterationsPerComputation = telemetryPlugin.getLongHistogramMeasurement(
+        // Sum the histogram once (the getter returns a live list), then wait for the counter, which is only updated by reconciliation,
+        // to catch up with every computation in that sum
+        final long iterationsSum = telemetryPlugin.getLongHistogramMeasurement(
             DesiredBalanceMetrics.COMPUTATION_ITERATIONS_HISTOGRAM_METRIC_NAME
-        );
-        telemetryPlugin.collect();
-        final long totalIterations = telemetryPlugin.getLongAsyncCounterMeasurement(
-            DesiredBalanceMetrics.COMPUTATIONS_ITERATIONS_METRIC_NAME
-        ).stream().mapToLong(Measurement::getLong).max().orElseThrow();
+        ).stream().mapToLong(Measurement::getLong).sum();
         // Per-computation values, not the cumulative counter, so they must sum to no more than the cumulative total
-        assertThat(iterationsPerComputation.stream().mapToLong(Measurement::getLong).sum(), lessThanOrEqualTo(totalIterations));
-        iterationsPerComputation.forEach(measurement -> assertThat(measurement.getLong(), greaterThanOrEqualTo(1L)));
+        assertBusy(() -> {
+            telemetryPlugin.collect();
+            final long totalIterations = telemetryPlugin.getLongAsyncCounterMeasurement(
+                DesiredBalanceMetrics.COMPUTATIONS_ITERATIONS_METRIC_NAME
+            ).stream().mapToLong(Measurement::getLong).max().orElseThrow();
+            assertThat(iterationsSum, lessThanOrEqualTo(totalIterations));
+        });
+        telemetryPlugin.getLongHistogramMeasurement(DesiredBalanceMetrics.COMPUTATION_ITERATIONS_HISTOGRAM_METRIC_NAME)
+            .forEach(measurement -> assertThat(measurement.getLong(), greaterThanOrEqualTo(1L)));
         // the index has 2 primaries and 2 replicas, so a computation cannot move more than 4 shard copies
         telemetryPlugin.getLongHistogramMeasurement(DesiredBalanceMetrics.COMPUTATION_SHARD_MOVES_HISTOGRAM_METRIC_NAME)
             .forEach(measurement -> assertThat(measurement.getLong(), lessThanOrEqualTo(4L)));

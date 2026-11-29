@@ -225,6 +225,9 @@ public class DesiredBalanceReconcilerMetricsIT extends ESIntegTestCase {
         // Per-computation values, not the cumulative counter, so they must sum to no more than the cumulative total
         assertThat(iterationsPerComputation.stream().mapToLong(Measurement::getLong).sum(), lessThanOrEqualTo(totalIterations));
         iterationsPerComputation.forEach(measurement -> assertThat(measurement.getLong(), greaterThanOrEqualTo(1L)));
+        // the index has 2 primaries and 2 replicas, so a computation cannot move more than 4 shard copies
+        telemetryPlugin.getLongHistogramMeasurement(DesiredBalanceMetrics.COMPUTATION_SHARD_MOVES_HISTOGRAM_METRIC_NAME)
+            .forEach(measurement -> assertThat(measurement.getLong(), lessThanOrEqualTo(4L)));
     }
 
     private static void assertOnlyMasterIsPublishingMetrics() {

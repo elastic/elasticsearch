@@ -10,6 +10,7 @@ package org.elasticsearch.compute.aggregation;
 import org.elasticsearch.compute.ann.Aggregator;
 import org.elasticsearch.compute.ann.GroupingAggregator;
 import org.elasticsearch.compute.ann.IntermediateState;
+import org.elasticsearch.compute.data.LongVector;
 
 @Aggregator({ @IntermediateState(name = "min", type = "LONG"), @IntermediateState(name = "seen", type = "BOOLEAN") })
 @GroupingAggregator(supportsPartitioning = true)
@@ -25,5 +26,31 @@ class MinLongAggregator {
 
     public static void combine(LongArrayState state, int groupId, long v) {
         state.min(groupId, v);
+    }
+
+    /**
+     * Wraps the generated input for a page of longs without nulls or multivalues, so that group ids that arrive as
+     * {@link GroupRuns runs} take the minimum of each run and touch the state once per run. {@link Math#min} is associative and
+     * commutative, so this gives what applying every value to the state in turn gives.
+     */
+    public static GroupingAggregatorFunction.AddInput wrapAddInput(
+        GroupingAggregatorFunction.AddInput delegate,
+        LongArrayState state,
+        LongVector values
+    ) {
+        return new RunsAddInput(delegate) {
+            @Override
+            public void addRuns(int positionOffset, GroupRuns runs) {
+                for (int run = 0; run < runs.runCount(); run++) {
+                    int start = positionOffset + runs.start(run);
+                    int end = positionOffset + runs.end(run);
+                    long extreme = values.getLong(start);
+                    for (int p = start + 1; p < end; p++) {
+                        extreme = Math.min(extreme, values.getLong(p));
+                    }
+                    state.min(runs.groupId(run), extreme);
+                }
+            }
+        };
     }
 }

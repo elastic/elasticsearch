@@ -19,6 +19,8 @@ import org.elasticsearch.compute.ann.IntermediateState;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.DoubleBlock;
+import org.elasticsearch.compute.data.DoubleVector;
+import org.elasticsearch.compute.data.FloatVector;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Releasables;
@@ -73,6 +75,46 @@ class SumDoubleAggregator {
 
     public static void combine(GroupingSumState current, int groupId, double v) {
         current.add(v, groupId);
+    }
+
+    /**
+     * Wraps the generated input for a page of doubles without nulls or multivalues, so that group ids that arrive as
+     * {@link GroupRuns runs} touch the state of a group once per run. The values of a run are still added one by one, in
+     * order, with the compensated summation of {@link GroupingSumState#add}, only on locals instead of on the state, so the
+     * sum is bit for bit the one the row by row path computes.
+     */
+    public static GroupingAggregatorFunction.AddInput wrapAddInput(
+        GroupingAggregatorFunction.AddInput delegate,
+        GroupingSumState state,
+        DoubleVector values
+    ) {
+        return new RunsAddInput(delegate) {
+            @Override
+            public void addRuns(int positionOffset, GroupRuns runs) {
+                for (int run = 0; run < runs.runCount(); run++) {
+                    state.addRun(runs.groupId(run), values, positionOffset + runs.start(run), positionOffset + runs.end(run));
+                }
+            }
+        };
+    }
+
+    /**
+     * Like {@link #wrapAddInput(GroupingAggregatorFunction.AddInput, GroupingSumState, DoubleVector)} for floats, which the
+     * row by row path widens to doubles.
+     */
+    public static GroupingAggregatorFunction.AddInput wrapAddInput(
+        GroupingAggregatorFunction.AddInput delegate,
+        GroupingSumState state,
+        FloatVector values
+    ) {
+        return new RunsAddInput(delegate) {
+            @Override
+            public void addRuns(int positionOffset, GroupRuns runs) {
+                for (int run = 0; run < runs.runCount(); run++) {
+                    state.addRun(runs.groupId(run), values, positionOffset + runs.start(run), positionOffset + runs.end(run));
+                }
+            }
+        };
     }
 
     public static void combineIntermediate(GroupingSumState current, int groupId, double inValue, double inDelta, boolean seen) {
@@ -238,6 +280,60 @@ class SumDoubleAggregator {
             double updatedValue = value + correctedSum;
             deltas.set(groupId, correctedSum - (updatedValue - value));
             values.set(groupId, updatedValue);
+        }
+
+        /**
+         * Add the values {@code [from, to)} of {@code input} to {@code groupId}, one by one and in order, exactly as
+         * {@link #add(double, int)} does for each of them, but reading the group's sum and delta once and writing them back
+         * once. The arithmetic is the same sequence of operations, so the result is bit for bit the same.
+         */
+        void addRun(int groupId, DoubleVector input, int from, int to) {
+            ensureCapacity(groupId);
+            trackGroupId(groupId);
+            double value = values.get(groupId);
+            double delta = deltas.get(groupId);
+            for (int p = from; p < to; p++) {
+                double valueToAdd = input.getDouble(p);
+                if (Double.isFinite(valueToAdd) == false) {
+                    value += valueToAdd;
+                    continue;
+                }
+                if (Double.isFinite(value) == false) {
+                    continue;
+                }
+                double correctedSum = valueToAdd + (delta + 0d);
+                double updatedValue = value + correctedSum;
+                delta = correctedSum - (updatedValue - value);
+                value = updatedValue;
+            }
+            values.set(groupId, value);
+            deltas.set(groupId, delta);
+        }
+
+        /**
+         * {@link #addRun(int, DoubleVector, int, int)} for floats, widened to doubles as {@link #add(double, int)} sees them.
+         */
+        void addRun(int groupId, FloatVector input, int from, int to) {
+            ensureCapacity(groupId);
+            trackGroupId(groupId);
+            double value = values.get(groupId);
+            double delta = deltas.get(groupId);
+            for (int p = from; p < to; p++) {
+                double valueToAdd = input.getFloat(p);
+                if (Double.isFinite(valueToAdd) == false) {
+                    value += valueToAdd;
+                    continue;
+                }
+                if (Double.isFinite(value) == false) {
+                    continue;
+                }
+                double correctedSum = valueToAdd + (delta + 0d);
+                double updatedValue = value + correctedSum;
+                delta = correctedSum - (updatedValue - value);
+                value = updatedValue;
+            }
+            values.set(groupId, value);
+            deltas.set(groupId, delta);
         }
 
         void ensureCapacity(int groupId) {

@@ -91,6 +91,11 @@ public class BlockHashManySmallHashesBenchmark {
     private Page page;
     private final Sink sink = new Sink();
 
+    /**
+     * The hash of the last iteration. It is only written so that the hashes escape, see {@link #buildManyHashes()}.
+     */
+    private BlockHash lastHash;
+
     @Setup
     public void setup() {
         CircuitBreakerService breakerService = new HierarchyCircuitBreakerService(
@@ -127,6 +132,7 @@ public class BlockHashManySmallHashesBenchmark {
 
     @TearDown
     public void tearDown() {
+        lastHash = null;
         page.releaseBlocks();
     }
 
@@ -141,6 +147,10 @@ public class BlockHashManySmallHashesBenchmark {
         boolean addRows = keys.equals("empty") == false;
         for (int i = 0; i < HASHES; i++) {
             try (BlockHash hash = BlockHash.build(List.of(new BlockHash.GroupSpec(0, elementType)), blockFactory, ROWS_PER_HASH, false)) {
+                // Publishing the hash to a field makes it escape, so the JIT cannot remove its allocation. An operator keeps its
+                // hash for as long as it runs, so the cost of creating one is real there. Without this, a hash that allocates
+                // almost nothing, like an empty one, could be optimized away and look free.
+                lastHash = hash;
                 if (addRows) {
                     hash.add(page, sink);
                 }

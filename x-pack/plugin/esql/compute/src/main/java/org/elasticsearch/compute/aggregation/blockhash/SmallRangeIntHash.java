@@ -91,6 +91,7 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
      * Allocates the two arrays when the first key in range arrives.
      */
     private void allocateArrays() {
+        ensureOpen();
         blockFactory.breaker().addEstimateBytesAndMaybeBreak(arrayBytes, "SmallRangeIntHash");
         boolean success = false;
         try {
@@ -116,8 +117,9 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
             migrate();
             return delegate.add(key);
         }
-        assert closed == false : "closed";
         if (idOfPlusOne == null) {
+            // Only a table that has not allocated yet, or that was closed, gets here. The check lives in the slow path so that
+            // the common case does not pay for it
             allocateArrays();
         }
         int slot = (int) key;
@@ -147,7 +149,6 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
         if (delegate != null) {
             return delegate.get(id);
         }
-        assert closed == false : "closed";
         // Only ids that were handed out are valid, like in the hashes that this table migrates to
         return keyOf[Objects.checkIndex(Math.toIntExact(id), size)];
     }
@@ -163,7 +164,6 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
             delegate.clear();
             return;
         }
-        assert closed == false : "closed";
         for (int id = 0; id < size; id++) {
             idOfPlusOne[keyOf[id]] = 0;
         }
@@ -196,8 +196,19 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
         return delegate instanceof LongSwissHash swiss ? swiss : null;
     }
 
+    /**
+     * A closed table that never migrated has no arrays and no delegate. Using it must not allocate again: nothing would release
+     * the arrays or the delegate.
+     */
+    private void ensureOpen() {
+        if (closed) {
+            throw new IllegalStateException("[SmallRangeIntHash] is closed");
+        }
+    }
+
     private void migrate() {
         assert delegate == null;
+        ensureOpen();
         LongHashTable next = newDelegate.apply(blockFactory);
         boolean success = false;
         try {

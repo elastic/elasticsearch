@@ -264,6 +264,30 @@ public class SmallRangeIntHashTests extends ComputeTestCase {
     }
 
     /**
+     * Assertions are off in production, so a closed table must refuse to allocate again by itself: the arrays or the delegate that
+     * it would build could never be released.
+     */
+    public void testClosedTableDoesNotAllocateAgain() {
+        BlockFactory bf = blockFactory();
+        long before = bf.breaker().getUsed();
+
+        SmallRangeIntHash neverAllocated = new SmallRangeIntHash(bf, 32);
+        neverAllocated.close();
+        expectThrows(IllegalStateException.class, () -> neverAllocated.add(5));
+        expectThrows(IllegalStateException.class, () -> neverAllocated.add(1000));
+        expectThrows(IllegalStateException.class, neverAllocated::forceSwiss);
+        assertThat(neverAllocated.find(5), equalTo(-1L));
+        assertThat(bf.breaker().getUsed(), equalTo(before));
+
+        SmallRangeIntHash allocated = new SmallRangeIntHash(bf, 32);
+        allocated.add(5);
+        allocated.close();
+        expectThrows(IllegalStateException.class, () -> allocated.add(6));
+        expectThrows(IllegalStateException.class, allocated::forceSwiss);
+        assertThat("the arrays were released once and not charged again", bf.breaker().getUsed(), equalTo(before));
+    }
+
+    /**
      * Without the Swiss hash, which the JVM decides once, the table migrates to the plain {@link LongHash}. The tests above only see
      * that fallback on a JVM that lacks the vector module, so build it explicitly here.
      */

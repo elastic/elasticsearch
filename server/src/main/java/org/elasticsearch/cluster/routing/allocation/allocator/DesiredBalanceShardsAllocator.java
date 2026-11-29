@@ -198,6 +198,7 @@ public class DesiredBalanceShardsAllocator implements ShardsAllocator {
                 final var previousDesiredBalance = new AtomicReference<DesiredBalance>();
                 final long computationStartMillis = threadPool.rawRelativeTimeInMillis();
                 final long iterationsBefore = desiredBalanceComputer.iterations.sum();
+                final long shardMovementsBefore = computedShardMovements.sum();
                 recordTime(
                     cumulativeComputationTime,
                     // We set currentDesiredBalance back to INITIAL when the node stands down as master in onNoLongerMaster.
@@ -226,7 +227,7 @@ public class DesiredBalanceShardsAllocator implements ShardsAllocator {
                         currentDesiredBalance.finishReason(),
                         threadPool.rawRelativeTimeInMillis() - computationStartMillis,
                         desiredBalanceComputer.iterations.sum() - iterationsBefore,
-                        DesiredBalance.shardMovements(previousDesiredBalance.get(), currentDesiredBalance)
+                        computedShardMovements.sum() - shardMovementsBefore
                     );
                 }
                 if (discarded) {

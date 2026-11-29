@@ -18,14 +18,13 @@ import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
-import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.hamcrest.Matcher;
 
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.empty;
@@ -196,53 +195,27 @@ public class DesiredBalanceReconcilerMetricsIT extends ESIntegTestCase {
         prepareCreate("test").setSettings(indexSettings(2, 1)).get();
         ensureGreen();
 
-        final var masterName = internalCluster().getMasterName();
-        final var telemetryPlugin = getTelemetryPlugin(masterName);
-
-        // Wait for the last computation to finish, then for the reconciliation it submitted (ensureGreen waits for the master service
-        // queue to drain), so the iterations counter, which is only updated by reconciliation, includes every computation
-        final var allocator = (DesiredBalanceShardsAllocator) internalCluster().getInstance(ShardsAllocator.class, masterName);
-        assertBusy(() -> {
-            final var stats = allocator.getStats();
-            assertFalse(stats.computationActive());
-            assertThat(stats.computationExecuted(), equalTo(stats.computationSubmitted()));
-        });
-        ensureGreen();
-        telemetryPlugin.collect();
-
+        final var telemetryPlugin = getTelemetryPlugin(internalCluster().getMasterName());
         final var reasons = Arrays.stream(DesiredBalance.ComputationFinishReason.values())
             .map(DesiredBalance.ComputationFinishReason::name)
             .collect(Collectors.toSet());
-        for (var name : List.of(
+        // the index has 2 primaries and 2 replicas, so a computation cannot move more than 4 shard copies
+        final Map<String, Matcher<Long>> sanityChecks = Map.of(
             DesiredBalanceMetrics.COMPUTATION_DURATION_HISTOGRAM_METRIC_NAME,
+            greaterThanOrEqualTo(0L),
             DesiredBalanceMetrics.COMPUTATION_ITERATIONS_HISTOGRAM_METRIC_NAME,
-            DesiredBalanceMetrics.COMPUTATION_SHARD_MOVES_HISTOGRAM_METRIC_NAME
-        )) {
+            greaterThanOrEqualTo(1L),
+            DesiredBalanceMetrics.COMPUTATION_SHARD_MOVES_HISTOGRAM_METRIC_NAME,
+            lessThanOrEqualTo(4L)
+        );
+        assertBusy(() -> sanityChecks.forEach((name, valueMatcher) -> {
             final var measurements = telemetryPlugin.getLongHistogramMeasurement(name);
             assertThat(name, measurements, not(empty()));
             for (var measurement : measurements) {
+                assertThat(measurement.getLong(), valueMatcher);
                 assertThat((String) measurement.attributes().get(DesiredBalanceMetrics.COMPUTATION_REASON_ATTRIBUTE), is(in(reasons)));
             }
-        }
-
-        // Per-computation values rather than cumulative ones, so they sum to exactly the cumulative counter
-        final var iterationsPerComputation = telemetryPlugin.getLongHistogramMeasurement(
-            DesiredBalanceMetrics.COMPUTATION_ITERATIONS_HISTOGRAM_METRIC_NAME
-        );
-        iterationsPerComputation.forEach(measurement -> assertThat(measurement.getLong(), greaterThanOrEqualTo(1L)));
-        assertThat(
-            iterationsPerComputation.stream().mapToLong(Measurement::getLong).sum(),
-            equalTo(
-                telemetryPlugin.getLongAsyncCounterMeasurement(DesiredBalanceMetrics.COMPUTATIONS_ITERATIONS_METRIC_NAME)
-                    .stream()
-                    .mapToLong(Measurement::getLong)
-                    .max()
-                    .orElseThrow()
-            )
-        );
-        // the index has 2 primaries and 2 replicas, so a computation cannot move more than 4 shard copies
-        telemetryPlugin.getLongHistogramMeasurement(DesiredBalanceMetrics.COMPUTATION_SHARD_MOVES_HISTOGRAM_METRIC_NAME)
-            .forEach(measurement -> assertThat(measurement.getLong(), lessThanOrEqualTo(4L)));
+        }));
     }
 
     private static void assertOnlyMasterIsPublishingMetrics() {

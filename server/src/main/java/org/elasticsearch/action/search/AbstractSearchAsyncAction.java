@@ -371,7 +371,7 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
     /**
      * The transition gate: moves from {@code currentPhase} to its {@link SearchPhase#getNextPhase() successor}, unless all shards
      * failed, or some did and partial results are not allowed, in which case the search fails under the current phase's name and the
-     * successor is never built.
+     * successor is never built. The state diagram on {@link SearchPhase} shows the phases and the transitions between them.
      */
     protected void executeNextPhase(SearchPhase currentPhase) {
         final String currentPhaseName = currentPhase.getName();

@@ -23,6 +23,48 @@ import java.util.Objects;
 
 /**
  * Base class for all individual search phases like collecting distributed frequencies, fetching documents, querying shards.
+ *
+ * <p>A phase signals that it is done by handing itself to {@link AbstractSearchAsyncAction#executeNextPhase(SearchPhase)}, the
+ * transition gate, which decides between moving on, to the phase {@link #getNextPhase()} builds, and failing the search.
+ *
+ * <p>The phase names are part of the API: they appear as the {@code phase} of a {@link SearchPhaseExecutionException} and of a
+ * {@link SearchPhaseFailure}, and they key the per-phase metrics in
+ * {@link org.elasticsearch.rest.action.search.SearchResponseMetrics}. They must not change.
+ *
+ * <p>State diagram. Every arrow below except the final "send response" edges goes through the transition gate, which turns
+ * "all shards failed" or disallowed partial results into a failure instead of moving on:
+ *
+ * <pre>
+ *  can_match (shard pre-filter; a {@link CanMatchPreFilterSearchPhase}, not a {@code SearchPhase}: it runs before the async
+ *      |      action exists and hands over through a listener in TransportSearchAction, outside this machine)
+ *      |
+ *      |   QUERY_THEN_FETCH                DFS_QUERY_THEN_FETCH
+ *      +----> query                          +---> dfs ---> dfs_query
+ *               |                                               |
+ *               +----------------------+------------------------+
+ *                                      v
+ *                rank builder present? +---yes---> rank-feature
+ *                                      |                |
+ *                                      no               |
+ *                                      v                v
+ *                                    fetch &lt;------------+
+ *                                      |
+ *                                      v
+ *                                    expand  (skips its work when there is no collapse with inner hits, or no hits)
+ *                                      |
+ *                                      v
+ *                             fetch_lookup_fields  (skips its work when no hit has lookup fields)
+ *                                      |
+ *                                      v
+ *                 [send response: the terminal phase responds directly, without passing the gate again]
+ *
+ *  open_pit ---> open_pit  (the response-sending step reuses the name) ---> [send response]
+ * </pre>
+ *
+ * <p>Failure edges are not in the diagram: any phase can end the search through
+ * {@link AbstractSearchAsyncAction#onPhaseFailure}, either from the gate itself (reported under the <em>current</em> phase's name)
+ * or from a phase whose {@code run()} throws (reported under <em>that</em> phase's name). The scroll machine
+ * ({@link SearchScrollAsyncAction}) is separate and reuses only the {@code query} and {@code fetch} names.
  */
 abstract class SearchPhase {
     private final String name;

@@ -476,43 +476,61 @@ public class CancellableRateLimitedFluxIteratorTests extends ESTestCase {
      */
     public void testCancelRacingOnNextCleansTheElement() throws Exception {
         final int iterations = 200_000;
+        final int stop = Integer.MAX_VALUE;
         final var current = new AtomicReference<CancellableRateLimitedFluxIterator<Integer>>();
         final var started = new AtomicInteger();
         final var delivered = new AtomicInteger();
+        final var producerFailure = new AtomicReference<Throwable>();
         final var producer = new Thread(() -> {
-            for (int i = 1; i <= iterations; i++) {
-                while (started.get() != i) {
-                    Thread.onSpinWait();
+            try {
+                for (int i = 1; i <= iterations; i++) {
+                    while (started.get() < i) {
+                        Thread.onSpinWait();
+                    }
+                    if (started.get() == stop) {
+                        return;
+                    }
+                    current.get().onNext(i);
+                    delivered.set(i);
                 }
-                current.get().onNext(i);
-                delivered.set(i);
+            } catch (Throwable t) {
+                producerFailure.set(t);
+            } finally {
+                delivered.set(stop);
             }
         }, "producer");
         producer.start();
 
         int notCleanedOnce = 0;
-        for (int i = 1; i <= iterations; i++) {
-            final var cleaned = new AtomicInteger();
-            final var iterator = new CancellableRateLimitedFluxIterator<Integer>(2, element -> cleaned.incrementAndGet());
-            iterator.onSubscribe(new Subscription() {
-                @Override
-                public void request(long n) {}
+        try {
+            for (int i = 1; i <= iterations && producerFailure.get() == null; i++) {
+                final var cleaned = new AtomicInteger();
+                final var iterator = new CancellableRateLimitedFluxIterator<Integer>(2, element -> cleaned.incrementAndGet());
+                iterator.onSubscribe(new Subscription() {
+                    @Override
+                    public void request(long n) {}
 
-                @Override
-                public void cancel() {}
-            });
-            current.set(iterator);
-            started.set(i);
-            iterator.cancel();
-            while (delivered.get() != i) {
-                Thread.onSpinWait();
+                    @Override
+                    public void cancel() {}
+                });
+                current.set(iterator);
+                started.set(i);
+                iterator.cancel();
+                while (delivered.get() < i) {
+                    Thread.onSpinWait();
+                }
+                if (cleaned.get() != 1) {
+                    notCleanedOnce++;
+                }
             }
-            if (cleaned.get() != 1) {
-                notCleanedOnce++;
-            }
+        } finally {
+            started.set(stop);
+            producer.join(TimeUnit.SECONDS.toMillis(10));
         }
-        producer.join();
 
+        if (producerFailure.get() != null) {
+            throw new AssertionError("producer failed", producerFailure.get());
+        }
         assertThat("elements not cleaned exactly once out of " + iterations, notCleanedOnce, equalTo(0));
     }
 

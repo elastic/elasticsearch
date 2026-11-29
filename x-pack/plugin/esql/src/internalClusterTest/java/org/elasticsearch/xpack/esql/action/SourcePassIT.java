@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.common.settings.Settings;
@@ -16,6 +17,7 @@ import org.elasticsearch.compute.operator.OperatorStatus;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.Before;
+import org.junit.BeforeClass;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -39,6 +41,11 @@ import static org.hamcrest.Matchers.startsWith;
 public class SourcePassIT extends AbstractEsqlIntegTestCase {
     private static final String INDEX = "source_pass";
     private static final int DOCS = 600;
+
+    @BeforeClass
+    public static void requireSnapshotBuild() {
+        assumeTrue("the source_pass pragma is snapshot-only", Build.current().isSnapshot());
+    }
 
     @Before
     public void populate() {

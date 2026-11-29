@@ -204,6 +204,10 @@ class CancellableRateLimitedFluxIterator<T> implements Subscriber<T>, Iterator<T
             // cleaning possibly non-consumed outstanding elements.
             cancelSubscription();
             onError(new RuntimeException("Queue is full: Reactive Streams source doesn't respect backpressure"));
+        } else if (doneState.get().isDoneWithError()) {
+            // cancel() or onError() ran between the done check above and the offer, so it may have cleared the queue before
+            // this element arrived. Nothing reads the queue after an error, so clean it here.
+            clearQueue();
         }
         signalConsumer();
     }

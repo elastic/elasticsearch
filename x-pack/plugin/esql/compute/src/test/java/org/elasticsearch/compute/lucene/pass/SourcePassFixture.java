@@ -25,6 +25,7 @@ import org.apache.lucene.store.Directory;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
+import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
@@ -183,5 +184,44 @@ final class SourcePassFixture implements Closeable {
 
     ExpressionStage expensive(BlockFactory factory) {
         return new ExpressionStage(new ProductGreaterThan(factory, THRESHOLD), List.of("price", "quantity"));
+    }
+
+    /** {@code price * quantity}, null when the price is null. */
+    static final class Product implements ExpressionEvaluator {
+        private final BlockFactory factory;
+
+        Product(BlockFactory factory) {
+            this.factory = factory;
+        }
+
+        @Override
+        public Block eval(Page page) {
+            LongBlock price = page.getBlock(0);
+            LongBlock quantity = page.getBlock(1);
+            try (LongBlock.Builder builder = factory.newLongBlockBuilder(page.getPositionCount())) {
+                for (int position = 0; position < page.getPositionCount(); position++) {
+                    if (price.isNull(position) || quantity.isNull(position)) {
+                        builder.appendNull();
+                    } else {
+                        builder.appendLong(
+                            price.getLong(price.getFirstValueIndex(position)) * quantity.getLong(quantity.getFirstValueIndex(position))
+                        );
+                    }
+                }
+                return builder.build();
+            }
+        }
+
+        @Override
+        public long baseRamBytesUsed() {
+            return 0;
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    SourcePass.ComputedColumn product(BlockFactory factory) {
+        return new SourcePass.ComputedColumn(new Product(factory), List.of("price", "quantity"), ElementType.LONG);
     }
 }

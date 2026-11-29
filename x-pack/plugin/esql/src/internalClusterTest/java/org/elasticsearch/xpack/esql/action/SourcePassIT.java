@@ -247,11 +247,62 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testTheSourceComputesTheEval() {
-        String query = "FROM " + INDEX + " | WHERE a > b | EVAL x = a + b | STATS s = SUM(x)";
+        String query = "FROM " + INDEX + " | WHERE a > b | EVAL x = a + b | SORT x DESC, id | LIMIT 20 | KEEP id, x";
         assertTrue(operators(query, false).stream().anyMatch(operator -> operator.startsWith("EvalOperator")));
         List<String> withTheTree = operators(query, true);
         assertTrue(withTheTree.stream().anyMatch(operator -> operator.startsWith("LuceneSourceOperator")));
         assertTrue(withTheTree.stream().noneMatch(operator -> operator.startsWith("EvalOperator")));
+    }
+
+    public void testAnUngroupedStatsOfSeveralAggregates() {
+        samePipeline("WHERE a > b | STATS s = SUM(a), c = COUNT(*), m = MAX(b), n = MIN(b), v = AVG(a), cb = COUNT(b)");
+    }
+
+    public void testAnUngroupedStatsOverNullsAndMultivalues() {
+        samePipeline("WHERE a > b | STATS s = SUM(mv), c = COUNT(mv), m = MIN(mv), x = MAX(mv)");
+    }
+
+    public void testAnUngroupedStatsOverAKeyword() {
+        samePipeline("WHERE a > b | STATS m = MAX(k), c = COUNT(k)");
+    }
+
+    public void testAnUngroupedStatsWithFilteredAggregates() {
+        samePipeline("WHERE a > b | STATS s = SUM(a) WHERE b > 10, c = COUNT(*) WHERE k == \"x\"");
+    }
+
+    public void testAnUngroupedStatsOverAnEvalAndAField() {
+        samePipeline("WHERE a > b | EVAL x = a + b | STATS s = SUM(x), m = MAX(a), c = COUNT(*)");
+    }
+
+    public void testAnUngroupedStatsOverRowsThatNeverPass() {
+        samePipeline("WHERE a > b AND a < b | STATS s = SUM(a), c = COUNT(a), m = MAX(b)");
+    }
+
+    public void testAnUngroupedStatsBesideALuceneQuery() {
+        samePipeline("WHERE k == \"x\" AND a > b | STATS s = SUM(a), m = MAX(id)");
+    }
+
+    public void testAnUngroupedStatsIsAggregatedByTheSource() {
+        String query = "FROM " + INDEX + " | WHERE a > b | STATS s = SUM(a), m = MAX(b)";
+        List<List<String>> drivers = operatorsByDriver(query, true);
+        assertTrue(drivers.stream().anyMatch(operators -> operators.stream().anyMatch(o -> o.startsWith("LuceneAggregatingOperator"))));
+        for (List<String> operators : drivers) {
+            if (operators.stream().anyMatch(o -> o.startsWith("LuceneAggregatingOperator"))) {
+                assertTrue(operators.stream().noneMatch(o -> o.startsWith("LuceneSourceOperator")));
+                assertTrue(operators.stream().noneMatch(o -> o.startsWith("AggregationOperator")));
+                assertTrue(operators.stream().noneMatch(o -> o.startsWith("ValuesSourceReaderOperator")));
+            }
+        }
+        assertTrue(
+            operatorsByDriver(query, false).stream().noneMatch(operators -> operators.stream().anyMatch(o -> o.startsWith("LuceneAgg")))
+        );
+    }
+
+    public void testAGroupedStatsIsNotAggregatedByTheSource() {
+        String query = "FROM " + INDEX + " | WHERE a > b | STATS s = SUM(a) BY k";
+        assertTrue(
+            operatorsByDriver(query, true).stream().noneMatch(operators -> operators.stream().anyMatch(o -> o.startsWith("LuceneAgg")))
+        );
     }
 
     public void testALimitStopsTheSourceEarly() {
@@ -339,6 +390,19 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         String query = "FROM " + INDEX + " | " + pipeline;
         List<List<Object>> expected = rows(query, false);
         assertThat(rows(query, true), equalTo(expected));
+    }
+
+    private List<List<String>> operatorsByDriver(String query, boolean tree) {
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query);
+        request.profile(true);
+        request.pragmas(pragmas(tree));
+        List<List<String>> drivers = new ArrayList<>();
+        try (EsqlQueryResponse response = run(request)) {
+            for (DriverProfile driver : response.profile().drivers()) {
+                drivers.add(driver.operators().stream().map(OperatorStatus::operator).toList());
+            }
+        }
+        return drivers;
     }
 
     private List<String> operators(String query, boolean tree) {

@@ -31,6 +31,7 @@ import org.elasticsearch.compute.lucene.pass.PassStage;
 import org.elasticsearch.compute.lucene.pass.ReaderDocColumns;
 import org.elasticsearch.compute.lucene.pass.SourcePass;
 import org.elasticsearch.compute.lucene.pass.SourcePassQuery;
+import org.elasticsearch.compute.lucene.query.LuceneAggregatingOperator;
 import org.elasticsearch.compute.lucene.query.LuceneCountOperator;
 import org.elasticsearch.compute.lucene.query.LuceneOperator;
 import org.elasticsearch.compute.lucene.query.LuceneSliceQueue;
@@ -40,6 +41,7 @@ import org.elasticsearch.compute.lucene.query.MinCompetitiveQuery;
 import org.elasticsearch.compute.lucene.query.TimeSeriesSourceOperator;
 import org.elasticsearch.compute.lucene.read.ReadDimsOperator;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
+import org.elasticsearch.compute.operator.AggregationOperator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.HashAggregationOperator;
 import org.elasticsearch.compute.operator.Operator;
@@ -108,6 +110,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractC
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
+import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec.Sort;
 import org.elasticsearch.xpack.esql.plan.physical.EstimatesRowSize;
@@ -641,7 +644,10 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         }
         List<ElementType> computedTypes = computedColumns.stream().map(alias -> PlannerUtils.toElementType(alias.dataType())).toList();
         String description = residual.toString();
-        List<String> carriedNames = carriedColumns.stream().map(attribute -> getFieldName(attribute)).toList();
+        List<String> carriedNames = new ArrayList<>(carriedColumns.size());
+        for (FieldAttribute attribute : carriedColumns) {
+            carriedNames.add(registerReader(attribute, readers, nullsFiltered));
+        }
         List<ElementType> carriedTypes = carriedColumns.stream()
             .map(attribute -> PlannerUtils.toElementType(attribute.dataType(), MappedFieldType.FieldExtractPreference.NONE))
             .toList();
@@ -676,6 +682,22 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         };
     }
 
+    /** Registers, once, the reader that loads {@code attribute} for a pass, and returns the name the pass asks for it by. */
+    private String registerReader(FieldAttribute attribute, Map<String, Operator.OperatorFactory> readers, Set<String> nullsFiltered) {
+        var fieldInfos = extractFields(List.of(attribute), attr -> MappedFieldType.FieldExtractPreference.NONE, nullsFiltered);
+        String name = fieldInfos.get(0).name();
+        readers.computeIfAbsent(
+            name,
+            ignored -> valuesSourceReader(
+                fieldInfos,
+                0,
+                plannerSettings.docSequenceBytesRefFieldThreshold(),
+                ByteSizeValue.ofBytes(Long.MAX_VALUE)
+            )
+        );
+        return name;
+    }
+
     /** Builds the evaluator of {@code expression} over the fields it reads, and registers a reader for each of those fields. */
     private PassExpression passExpression(
         Expression expression,
@@ -700,17 +722,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         );
         List<String> fieldNames = new ArrayList<>();
         for (FieldAttribute attribute : fieldAttributes) {
-            var fieldInfos = extractFields(List.of(attribute), attr -> MappedFieldType.FieldExtractPreference.NONE, nullsFiltered);
-            fieldNames.add(fieldInfos.get(0).name());
-            readers.computeIfAbsent(
-                fieldInfos.get(0).name(),
-                name -> valuesSourceReader(
-                    fieldInfos,
-                    0,
-                    plannerSettings.docSequenceBytesRefFieldThreshold(),
-                    ByteSizeValue.ofBytes(Long.MAX_VALUE)
-                )
-            );
+            fieldNames.add(registerReader(attribute, readers, nullsFiltered));
         }
         return new PassExpression(evaluatorFactory, fieldNames);
     }
@@ -835,6 +847,82 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         int instanceCount = Math.max(1, luceneFactory.taskConcurrency());
         context.driverParallelism(new DriverParallelism(DriverParallelism.Type.DATA_PARALLELISM, instanceCount));
         return PhysicalOperation.fromSource(luceneFactory, layout.build());
+    }
+
+    /**
+     * An ungrouped aggregation directly over a source that runs a pass, as one operator that feeds the aggregation the columns the
+     * pass carries and computes, batch by batch, without emitting rows. {@code null} when the aggregation or the source is not one
+     * this can take: the aggregation must be ungrouped and read raw input, and the source must evaluate a residual filter, hold no
+     * limit or sort, and emit nothing but its doc ids and the pass's columns.
+     */
+    @Nullable
+    PhysicalOperation aggregatingSourcePhysicalOperation(
+        AggregateExec aggregate,
+        EsQueryExec source,
+        LocalExecutionPlannerContext context
+    ) {
+        if (canAggregateInSource(aggregate, source) == false) {
+            return null;
+        }
+        Layout.Builder passColumns = new Layout.Builder();
+        for (Attribute attribute : source.output()) {
+            if (EsQueryExec.isDocAttribute(attribute) == false) {
+                passColumns.append(attribute);
+            }
+        }
+        PhysicalOperation standIn = PhysicalOperation.fromSource(new SourceOperator.SourceOperatorFactory() {
+            @Override
+            public SourceOperator get(DriverContext driverContext) {
+                throw new IllegalStateException("only the aggregation of this operation is used");
+            }
+
+            @Override
+            public String describe() {
+                return "pass columns";
+            }
+        }, passColumns.build());
+        PhysicalOperation aggregation = groupingPhysicalOperation(aggregate, standIn, null, false, context);
+        if (aggregation.intermediateOperatorFactories.size() != 1
+            || aggregation.intermediateOperatorFactories.get(0) instanceof AggregationOperator.AggregationOperatorFactory == false) {
+            return null;
+        }
+        long minCostForDoc = context.queryPragmas().minDocsPerSlice(LuceneSliceQueue.MIN_DOCS_PER_SLICE);
+        LuceneAggregatingOperator.Factory factory = new LuceneAggregatingOperator.Factory(
+            shardContexts,
+            sourcePassQuerySupplier(source, context),
+            context.queryPragmas().dataPartitioning(plannerSettings.defaultDataPartitioning()),
+            LuceneSourceOperator.Factory.autoStrategy(minCostForDoc),
+            context.queryPragmas().docsThresholdForAutoPartitioning(plannerSettings.docsThresholdForAutoPartitioning()),
+            context.queryPragmas().taskConcurrency(),
+            directoryBytesRead,
+            context.queryPragmas().minDocsPerSlice(LuceneSliceQueue.MIN_DOCS_PER_SLICE),
+            singleValueQueryWarnings,
+            aggregation.intermediateOperatorFactories.get(0)
+        );
+        int instanceCount = Math.max(1, factory.taskConcurrency());
+        context.driverParallelism(new DriverParallelism(DriverParallelism.Type.DATA_PARALLELISM, instanceCount));
+        return PhysicalOperation.fromSource(factory, aggregation.layout);
+    }
+
+    private static boolean canAggregateInSource(AggregateExec aggregate, EsQueryExec source) {
+        if (aggregate.getClass() != AggregateExec.class
+            || aggregate.groupings().isEmpty() == false
+            || aggregate.getMode().isInputPartial()) {
+            return false;
+        }
+        if (source.residualFilter() == null || source.limit() != null || source.indexMode().isTsdb() || source.hasScoring()) {
+            return false;
+        }
+        if (source.sorts() != null && source.sorts().isEmpty() == false) {
+            return false;
+        }
+        int emitted = 0;
+        for (Attribute attribute : source.output()) {
+            if (EsQueryExec.isDocAttribute(attribute) == false) {
+                emitted++;
+            }
+        }
+        return emitted == source.carriedColumns().size() + source.computedColumns().size();
     }
 
     List<ValuesSourceReaderOperator.FieldInfo> extractFields(FieldExtractExec fieldExtractExec) {

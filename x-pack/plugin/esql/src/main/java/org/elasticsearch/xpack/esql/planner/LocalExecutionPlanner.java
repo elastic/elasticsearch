@@ -853,6 +853,13 @@ public class LocalExecutionPlanner {
         LocalExecutionPlannerContext context,
         boolean allowPartitionedOutput
     ) {
+        if (physicalOperationProviders instanceof EsPhysicalOperationProviders esProvider
+            && aggregate.child() instanceof EsQueryExec source) {
+            PhysicalOperation aggregatedBySource = esProvider.aggregatingSourcePhysicalOperation(aggregate, source, context);
+            if (aggregatedBySource != null) {
+                return aggregatedBySource;
+            }
+        }
         var source = plan(aggregate.child(), context);
         HashAggregationOperator.ParallelConfig parallelConfig = null;
         if (parallelWorkerExecutor != null) {

@@ -23,15 +23,15 @@ import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
-import org.elasticsearch.compute.lucene.filter.AndDocFilter;
-import org.elasticsearch.compute.lucene.filter.CarryingDocFilter;
-import org.elasticsearch.compute.lucene.filter.DocColumns;
-import org.elasticsearch.compute.lucene.filter.DocFilter;
-import org.elasticsearch.compute.lucene.filter.DocFilterQuery;
-import org.elasticsearch.compute.lucene.filter.ExpressionDocFilter;
-import org.elasticsearch.compute.lucene.filter.NativeDocFilter;
-import org.elasticsearch.compute.lucene.filter.ReaderDocColumns;
-import org.elasticsearch.compute.lucene.filter.SharedDocColumns;
+import org.elasticsearch.compute.lucene.pass.AndStage;
+import org.elasticsearch.compute.lucene.pass.CarryingPass;
+import org.elasticsearch.compute.lucene.pass.DocColumns;
+import org.elasticsearch.compute.lucene.pass.ExpressionStage;
+import org.elasticsearch.compute.lucene.pass.NativeStage;
+import org.elasticsearch.compute.lucene.pass.PassStage;
+import org.elasticsearch.compute.lucene.pass.ReaderDocColumns;
+import org.elasticsearch.compute.lucene.pass.SharedDocColumns;
+import org.elasticsearch.compute.lucene.pass.SourcePassQuery;
 import org.elasticsearch.compute.lucene.query.LuceneCountOperator;
 import org.elasticsearch.compute.lucene.query.LuceneOperator;
 import org.elasticsearch.compute.lucene.query.LuceneSliceQueue;
@@ -147,7 +147,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
     private static final Logger logger = LogManager.getLogger(EsPhysicalOperationProviders.class);
 
     /** How many docs of a segment a residual filter reads and evaluates at once. */
-    private static final int DOC_FILTER_WINDOW_SIZE = 4096;
+    private static final int SOURCE_PASS_WINDOW_SIZE = 4096;
 
     /**
      * Context of each shard we're operating against. Note these objects are shared across multiple operators as
@@ -590,10 +590,10 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
     }
 
     /**
-     * The query of a source whose {@code WHERE} has a part Lucene cannot run: a {@link DocFilterQuery} that evaluates the part on each
+     * The query of a source whose {@code WHERE} has a part Lucene cannot run: a {@link SourcePassQuery} that evaluates the part on each
      * batch of docs the query matches. Every driver builds its own tree, with its own evaluator and column readers.
      */
-    private Function<org.elasticsearch.compute.lucene.ShardContext, List<LuceneSliceQueue.QueryAndTags>> docFilterQuerySupplier(
+    private Function<org.elasticsearch.compute.lucene.ShardContext, List<LuceneSliceQueue.QueryAndTags>> sourcePassQuerySupplier(
         EsQueryExec esQueryExec,
         LocalExecutionPlannerContext context
     ) {
@@ -640,17 +640,17 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             ShardContext shard = shardContexts.get(shardContext.index());
             Weight nativeWeight;
             try {
-                nativeWeight = queryBuilder == null ? null : NativeDocFilter.weight(shard.searcher(), shard.toQuery(queryBuilder));
+                nativeWeight = queryBuilder == null ? null : NativeStage.weight(shard.searcher(), shard.toQuery(queryBuilder));
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
-            DocFilterQuery query = new DocFilterQuery(driverContext -> {
+            SourcePassQuery query = new SourcePassQuery(driverContext -> {
                 DocColumns reader = new ReaderDocColumns(driverContext, shardContext.index(), readers);
                 DocColumns columns = carriedNames.isEmpty() ? reader : new SharedDocColumns(reader);
-                DocFilter expression = new ExpressionDocFilter(evaluatorFactory.get(driverContext), fieldNames, columns);
-                DocFilter root = nativeWeight == null ? expression : new AndDocFilter(NativeDocFilter.of(nativeWeight), expression);
-                return carriedNames.isEmpty() ? root : new CarryingDocFilter(root, columns, carriedNames, carriedTypes);
-            }, DOC_FILTER_WINDOW_SIZE, description);
+                PassStage expression = new ExpressionStage(evaluatorFactory.get(driverContext), fieldNames, columns);
+                PassStage root = nativeWeight == null ? expression : new AndStage(NativeStage.of(nativeWeight), expression);
+                return carriedNames.isEmpty() ? root : new CarryingPass(root, columns, carriedNames, carriedTypes);
+            }, SOURCE_PASS_WINDOW_SIZE, description);
             return List.of(new LuceneSliceQueue.QueryAndTags(query, List.of()));
         };
     }
@@ -756,7 +756,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 shardContexts,
                 esQueryExec.residualFilter() == null
                     ? querySupplier(esQueryExec.queryBuilderAndTags())
-                    : docFilterQuerySupplier(esQueryExec, context),
+                    : sourcePassQuerySupplier(esQueryExec, context),
                 context.queryPragmas().dataPartitioning(plannerSettings.defaultDataPartitioning()),
                 autoStrategy,
                 context.queryPragmas().docsThresholdForAutoPartitioning(plannerSettings.docsThresholdForAutoPartitioning()),

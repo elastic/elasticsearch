@@ -28,7 +28,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushLimitToEx
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushLimitToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushMinMaxStatsToLocalSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushNestedPredicateToSource;
-import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushResidualFilterToSource;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushResidualToSourcePass;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushSampleToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushStatsToExternalSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushStatsToSource;
@@ -119,7 +119,7 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
         var residualFilter = new Batch<>(
             "Push residual filter to source",
             Limiter.ONCE,
-            new PushResidualFilterToSource(),
+            new PushResidualToSourcePass(),
             new PushLimitToSource()
         );
 

@@ -26,7 +26,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.PartialLeafReaderContext;
 import org.elasticsearch.compute.lucene.ShardContext;
-import org.elasticsearch.compute.lucene.filter.DocFilterScope;
+import org.elasticsearch.compute.lucene.pass.SourcePassScope;
 import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.IsBlockedResult;
@@ -508,7 +508,7 @@ public abstract class LuceneOperator extends SourceOperator {
         private final LeafReaderContext leafReaderContext;
         private final List<Object> tags;
         private final LeafExecutionScope executionScope = new LeafExecutionScope();
-        private final DocFilterScope docFilterScope;
+        private final SourcePassScope sourcePassScope;
 
         private BulkScorer bulkScorer;
         private int position;
@@ -522,7 +522,7 @@ public abstract class LuceneOperator extends SourceOperator {
             List<Object> tags,
             LeafReaderContext leafReaderContext
         ) {
-            this.docFilterScope = new DocFilterScope(driverContext);
+            this.sourcePassScope = new SourcePassScope(driverContext);
             this.shardContext = shardContext;
             this.weight = weight;
             this.tags = tags;
@@ -535,8 +535,8 @@ public abstract class LuceneOperator extends SourceOperator {
             // the previous bulk scorer, if any, is dropped here. Docs it collected may still wait for a page, so what its tree
             // carried for them is kept
             executionScope.release();
-            docFilterScope.closeTrees();
-            try (Releasable ignored = docFilterScope.bind()) {
+            sourcePassScope.closeTrees();
+            try (Releasable ignored = sourcePassScope.bind()) {
                 this.bulkScorer = executionScope.capture(() -> weight.bulkScorer(leafReaderContext));
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
@@ -544,16 +544,16 @@ public abstract class LuceneOperator extends SourceOperator {
         }
 
         /**
-         * Releases the execution memory that building the bulk scorer charged to the request circuit breaker, and the doc filter
+         * Releases the execution memory that building the bulk scorer charged to the request circuit breaker, and the source pass
          * trees it built, which Lucene gives a bulk scorer no way to release.
          */
         void releaseExecutionMemory() {
             executionScope.release();
-            docFilterScope.close();
+            sourcePassScope.close();
         }
 
-        DocFilterScope docFilterScope() {
-            return docFilterScope;
+        SourcePassScope sourcePassScope() {
+            return sourcePassScope;
         }
 
         void scoreNextRange(LeafCollector collector, Bits acceptDocs, int numDocs) throws IOException {

@@ -1011,11 +1011,11 @@ public class EsqlQueryRequestTests extends ESTestCase {
         assertNull(request.validate());
     }
 
-    public void testDocFilterTreePragmaOnlyOnSnapshot() throws IOException {
+    public void testSourcePassPragmaOnlyOnSnapshot() throws IOException {
         String json = """
             {
                 "query": "ROW x = 1",
-                "pragma": {"doc_filter_tree": true}
+                "pragma": {"source_pass": true}
             }
             """;
 

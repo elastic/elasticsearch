@@ -38,13 +38,13 @@ public class QueryPragmasTests extends ESTestCase {
         assertThat(pragmas.timeSeriesTargetChunkRows(clusterDefault), equalTo(clusterDefault));
     }
 
-    public void testDocFilterTreeIsOffUnlessTheQuerySetsIt() {
-        assertThat(new QueryPragmas(Settings.EMPTY).docFilterTree(), equalTo(false));
-        assertThat(new QueryPragmas(Settings.builder().put("doc_filter_tree", true).build()).docFilterTree(), equalTo(true));
+    public void testSourcePassIsOffUnlessTheQuerySetsIt() {
+        assertThat(new QueryPragmas(Settings.EMPTY).sourcePass(), equalTo(false));
+        assertThat(new QueryPragmas(Settings.builder().put("source_pass", true).build()).sourcePass(), equalTo(true));
     }
 
-    public void testDocFilterTreeIsValidPragmaName() {
-        assertThat(QueryPragmas.VALID_PRAGMA_NAMES, hasItem(QueryPragmas.DOC_FILTER_TREE.getKey()));
+    public void testSourcePassIsValidPragmaName() {
+        assertThat(QueryPragmas.VALID_PRAGMA_NAMES, hasItem(QueryPragmas.SOURCE_PASS.getKey()));
     }
 
     public void testMaxBranchCountPerMergeIsValidPragmaName() {

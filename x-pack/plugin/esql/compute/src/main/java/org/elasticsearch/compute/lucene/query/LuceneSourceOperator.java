@@ -593,7 +593,7 @@ public class LuceneSourceOperator extends LuceneOperator {
                 IntVector leaf = null;
                 IntVector docs = null;
                 int metadataBlocks = numMetadataBlocks();
-                int carriedBlocks = scorer.docFilterScope().carriedCount();
+                int carriedBlocks = scorer.sourcePassScope().carriedCount();
                 Block[] blocks = new Block[1 + metadataBlocks + scorer.tags().size() + carriedBlocks];
                 currentPagePos -= discardedDocs;
                 try {
@@ -612,7 +612,7 @@ public class LuceneSourceOperator extends LuceneOperator {
                     for (Object e : scorer.tags()) {
                         blocks[b++] = BlockUtils.constantBlock(blockFactory, e, currentPagePos);
                     }
-                    for (Block carried : scorer.docFilterScope().takeCarried(currentPagePos)) {
+                    for (Block carried : scorer.sourcePassScope().takeCarried(currentPagePos)) {
                         blocks[b++] = carried;
                     }
                     page = new Page(currentPagePos, blocks);

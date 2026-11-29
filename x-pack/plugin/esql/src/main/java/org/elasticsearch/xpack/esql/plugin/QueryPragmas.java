@@ -272,7 +272,7 @@ public final class QueryPragmas implements Writeable {
      * query matches, instead of in a separate filter after the source. It does not change how Lucene scans the shard. Off unless
      * the query turns it on.
      */
-    public static final Setting<Boolean> DOC_FILTER_TREE = Setting.boolSetting("doc_filter_tree", false);
+    public static final Setting<Boolean> SOURCE_PASS = Setting.boolSetting("source_pass", false);
 
     public static final QueryPragmas EMPTY = new QueryPragmas(Settings.EMPTY);
 
@@ -308,7 +308,7 @@ public final class QueryPragmas implements Writeable {
         TIME_SERIES_SINGLE_PASS,
         TIME_SERIES_REDUCE_PER_INDEX,
         FETCH_PHASE,
-        DOC_FILTER_TREE
+        SOURCE_PASS
     ).map(Setting::getKey).toList();
 
     private final Settings settings;
@@ -625,8 +625,8 @@ public final class QueryPragmas implements Writeable {
         return settings.hasValue(FETCH_PHASE.getKey()) ? FETCH_PHASE.get(settings) : null;
     }
 
-    public boolean docFilterTree() {
-        return DOC_FILTER_TREE.get(settings);
+    public boolean sourcePass() {
+        return SOURCE_PASS.get(settings);
     }
 
     public boolean isEmpty() {

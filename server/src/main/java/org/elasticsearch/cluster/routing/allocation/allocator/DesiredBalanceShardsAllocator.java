@@ -196,7 +196,7 @@ public class DesiredBalanceShardsAllocator implements ShardsAllocator {
                 }
 
                 final var previousDesiredBalance = new AtomicReference<DesiredBalance>();
-                final long computationStartMillis = threadPool.relativeTimeInMillis();
+                final long computationStartMillis = threadPool.rawRelativeTimeInMillis();
                 final long iterationsBefore = desiredBalanceComputer.iterations.sum();
                 recordTime(
                     cumulativeComputationTime,
@@ -224,7 +224,7 @@ public class DesiredBalanceShardsAllocator implements ShardsAllocator {
                     // a discarded result has no meaningful finish reason or moves, so it is not recorded
                     desiredBalanceMetrics.recordComputation(
                         currentDesiredBalance.finishReason(),
-                        threadPool.relativeTimeInMillis() - computationStartMillis,
+                        threadPool.rawRelativeTimeInMillis() - computationStartMillis,
                         desiredBalanceComputer.iterations.sum() - iterationsBefore,
                         DesiredBalance.shardMovements(previousDesiredBalance.get(), currentDesiredBalance)
                     );

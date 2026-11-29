@@ -112,7 +112,7 @@ public class ExplainResponseTests extends AbstractXContentSerializingTestCase<Ex
                 explanation,
                 () -> randomExplanation(randomExplanation(randomExplanation()), randomExplanation())
             );
-            default -> getResult = mutateGetResult(getResult);
+            case 3 -> getResult = mutateGetResult(getResult);
         }
         return new ExplainResponse(index, id, instance.isExists(), explanation, getResult);
     }
@@ -133,7 +133,7 @@ public class ExplainResponseTests extends AbstractXContentSerializingTestCase<Ex
             }
             case 1 -> source = randomValueOtherThan(source, () -> RandomObjects.randomSource(random()));
             case 2 -> documentFields = randomFieldsMap();
-            default -> metaFields = randomFieldsMap();
+            case 3 -> metaFields = randomFieldsMap();
         }
         return new GetResult(
             toMutate.getIndex(),

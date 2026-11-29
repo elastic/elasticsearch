@@ -593,7 +593,8 @@ public class LuceneSourceOperator extends LuceneOperator {
                 IntVector leaf = null;
                 IntVector docs = null;
                 int metadataBlocks = numMetadataBlocks();
-                Block[] blocks = new Block[1 + metadataBlocks + scorer.tags().size()];
+                int carriedBlocks = scorer.sourcePassScope().carriedCount();
+                Block[] blocks = new Block[1 + metadataBlocks + scorer.tags().size() + carriedBlocks];
                 currentPagePos -= discardedDocs;
                 try {
                     int shardId = scorer.shardContext().index();
@@ -610,6 +611,9 @@ public class LuceneSourceOperator extends LuceneOperator {
                     b += metadataBlocks;
                     for (Object e : scorer.tags()) {
                         blocks[b++] = BlockUtils.constantBlock(blockFactory, e, currentPagePos);
+                    }
+                    for (Block carried : scorer.sourcePassScope().takeCarried(currentPagePos)) {
+                        blocks[b++] = carried;
                     }
                     page = new Page(currentPagePos, blocks);
                     shardRowsEmitted[shardId] += page.getPositionCount();

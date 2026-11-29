@@ -10,9 +10,11 @@ package org.elasticsearch.xpack.esql.analysis.rules;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
+import org.elasticsearch.xpack.esql.plan.logical.Drop;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -56,7 +58,85 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
             between.add(command);
             below = command.child();
         }
-        return below instanceof MergePlan merge ? distribute(unary, between, merge) : unary;
+        if (below instanceof MergePlan == false) {
+            return unary;
+        }
+        MergePlan merge = (MergePlan) below;
+        Extraction extraction = extract(unary, definedBy(between));
+        if (extraction.helpers().isEmpty()) {
+            return distribute(unary, between, merge);
+        }
+        LogicalPlan moved = distributeOverBranches(new Eval(unary.source(), unary.child(), extraction.helpers()));
+        LogicalPlan result = distributeOverBranches(extraction.rest().replaceChild(moved));
+        List<NamedExpression> helperNames = extraction.helpers()
+            .stream()
+            .map(helper -> (NamedExpression) new UnresolvedAttribute(unary.source(), helper.name()))
+            .toList();
+        return new Drop(unary.source(), result, helperNames);
+    }
+
+    /**
+     * The calls of {@code NESTED_ANY} of a command that cannot move into the branches with the rest of their condition or field: one
+     * that is combined with a column some branch may lack, which is null for that branch after the merge but unknown inside it, and
+     * one that defines a name an {@code EVAL} between the command and the merge defines too, which would override it from above the
+     * merge. Each call becomes a helper column computed in the branches, and {@code rest} reads the helper where the call was.
+     */
+    private record Extraction(List<Alias> helpers, UnaryPlan rest) {}
+
+    private static Extraction extract(UnaryPlan unary, Set<String> definedBetween) {
+        List<Alias> helpers = new ArrayList<>();
+        if (unary instanceof Filter filter) {
+            List<Expression> conjuncts = new ArrayList<>();
+            for (Expression conjunct : Predicates.splitAnd(filter.condition())) {
+                conjuncts.add(callsNestedAny(conjunct) && readsOutsideNestedAny(conjunct) ? withHelpers(conjunct, helpers) : conjunct);
+            }
+            return helpers.isEmpty()
+                ? new Extraction(helpers, unary)
+                : new Extraction(helpers, new Filter(filter.source(), filter.child(), Predicates.combineAnd(conjuncts)));
+        }
+        if (unary instanceof Eval eval) {
+            List<Alias> fields = new ArrayList<>();
+            for (Alias field : eval.fields()) {
+                boolean extract = callsNestedAny(field.child())
+                    && (readsOutsideNestedAny(field.child()) || definedBetween.contains(field.name()));
+                fields.add(extract ? field.replaceChild(withHelpers(field.child(), helpers)) : field);
+            }
+            return helpers.isEmpty()
+                ? new Extraction(helpers, unary)
+                : new Extraction(helpers, new Eval(eval.source(), eval.child(), fields));
+        }
+        return new Extraction(helpers, unary);
+    }
+
+    private static Expression withHelpers(Expression expression, List<Alias> helpers) {
+        return expression.transformDown(UnresolvedFunction.class, function -> {
+            if (function.name().equalsIgnoreCase("nested_any") == false) {
+                return function;
+            }
+            String name = "$$nested_any_" + function.source().lineNumber() + "_" + function.source().columnNumber();
+            helpers.add(new Alias(function.source(), name, function));
+            return new UnresolvedAttribute(function.source(), name);
+        });
+    }
+
+    private static boolean readsOutsideNestedAny(Expression expression) {
+        if (expression instanceof UnresolvedFunction function && function.name().equalsIgnoreCase("nested_any")) {
+            return false;
+        }
+        if (expression instanceof UnresolvedAttribute) {
+            return true;
+        }
+        return expression.children().stream().anyMatch(DistributeNestedOverBranches::readsOutsideNestedAny);
+    }
+
+    private static Set<String> definedBy(List<UnaryPlan> between) {
+        Set<String> defined = new HashSet<>();
+        for (UnaryPlan command : between) {
+            if (command instanceof Eval eval) {
+                eval.fields().forEach(f -> defined.add(f.name()));
+            }
+        }
+        return defined;
     }
 
     /** The part of a command that reads nested documents, and what is left of it for after the merge. */
@@ -64,12 +144,7 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
 
     private static LogicalPlan distribute(UnaryPlan unary, List<UnaryPlan> between, MergePlan merge) {
         Split split = split(unary);
-        Set<String> defined = new HashSet<>();
-        for (UnaryPlan command : between) {
-            if (command instanceof Eval eval) {
-                eval.fields().forEach(f -> defined.add(f.name()));
-            }
-        }
+        Set<String> defined = definedBy(between);
         Set<String> reads = new HashSet<>();
         split.moved().expressions().forEach(e -> e.forEachDown(UnresolvedAttribute.class, a -> reads.add(a.name())));
         if (reads.stream().anyMatch(defined::contains)) {

@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
@@ -403,6 +404,36 @@ public class AnalyzerNestedCollectionColumnTests extends AnalyzerTestCase {
         )) {
             assertNoCollectionColumnLeft(query, nestedAnalyzer().statement(query));
         }
+    }
+
+    public void testReadingThroughAnAliasIsNotBlockedByALaterColumnOfTheCollectionsName() {
+        for (String query : List.of(
+            "FROM ne | EVAL o = items | EVAL items = 1 | NESTED_EXPAND o | KEEP id, o.sku",
+            "FROM ne | EVAL o = items | EVAL items = 1 | WHERE NESTED_ANY(o, o.qty > 1) | KEEP id",
+            "FROM ne | EVAL o = items | EVAL items = 1 | EVAL hit = NESTED_ANY(o, o.qty > 1) | KEEP id, hit"
+        )) {
+            LogicalPlan plan = nestedAnalyzer().statement(query);
+            assertNoCollectionColumnLeft(query, plan);
+        }
+    }
+
+    public void testReadingAnExpandedCollectionAsAValueSaysItWasExpanded() {
+        nestedAnalyzer().error(
+            "FROM ne | EVAL o = items | NESTED_EXPAND o | WHERE o IS NOT NULL",
+            allOf(containsString("[o] is a nested collection [items]"), containsString("already expanded"))
+        );
+    }
+
+    public void testAWildcardKeepBesideACollectionColumnStillSeesLoadedFields() {
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "SET unmapped_fields=\"load\"; FROM ne | EVAL o = items | KEEP o, * | EVAL z = missing_name | KEEP id, z"
+        );
+        assertThat(names(plan.output()), contains("id", "z"));
+    }
+
+    public void testTheOriginalNameOfARenamedCollectionIsStillAccepted() {
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | RENAME items AS i | NESTED_EXPAND items | KEEP id, items.sku");
+        assertThat(names(plan.output()), contains("id", "items.sku"));
     }
 
     private TestAnalyzer nestedAnalyzer() {

@@ -497,3 +497,116 @@ id:keyword
 1
 3
 ;
+
+expandThroughARenameWhenUnmappedFieldsAreLoaded
+required_capability: nested_expand
+required_capability: optional_fields_v5
+
+SET unmapped_fields="load"\;
+FROM nested_orders
+| RENAME items AS i
+| NESTED_EXPAND i
+| KEEP id, i.sku, i.qty
+| SORT id, i.sku
+;
+
+id:keyword | i.sku:keyword | i.qty:long
+1          | a             | 1
+1          | b             | 2
+2          | null          | null
+3          | c             | 5
+;
+
+keptCollectionColumnBesideAWildcardWhenUnmappedFieldsAreLoaded
+required_capability: nested_expand
+required_capability: optional_fields_v5
+
+SET unmapped_fields="load"\;
+FROM nested_orders
+| EVAL o = items
+| KEEP o, *
+| NESTED_EXPAND o
+| EVAL z = no_such_field
+| KEEP id, z, o.sku
+| SORT id, o.sku
+;
+
+id:keyword | z:keyword | o.sku:keyword
+1          | null      | a
+1          | null      | b
+2          | null      | null
+3          | null      | c
+;
+
+droppedCollectionColumnWhenUnmappedFieldsAreLoaded
+required_capability: nested_expand
+required_capability: optional_fields_v5
+
+SET unmapped_fields="load"\;
+FROM nested_orders
+| EVAL o = items
+| DROP id
+| NESTED_EXPAND o
+| EVAL z = no_such_field
+| KEEP z, o.sku
+| SORT o.sku
+;
+
+z:keyword | o.sku:keyword
+null      | a
+null      | b
+null      | c
+null      | null
+;
+
+anyMixedWithAColumnOfOneSubqueryAfterSubqueries
+required_capability: nested_expand
+required_capability: fn_nested_any
+required_capability: subquery_in_from_command
+
+FROM (FROM nested_orders | EVAL x = 1), (FROM nested_orders)
+| WHERE x > 1 OR NESTED_ANY(items.qty > 4)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+3
+3
+;
+
+evalOfNestedAnyAfterAnEarlierEvalOfTheSameNameAfterFork
+required_capability: nested_expand
+required_capability: fn_nested_any
+required_capability: fork_v9
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL hit = 1
+| EVAL hit = NESTED_ANY(items.qty > 4)
+| KEEP id, hit, _fork
+| SORT id
+;
+
+id:keyword | hit:boolean | _fork:keyword
+1          | false      | fork1
+3          | true       | fork2
+;
+
+expandThroughAnAliasAfterALaterColumnOfTheCollectionsName
+required_capability: nested_expand
+
+FROM nested_orders
+| EVAL o = items
+| EVAL items = 1
+| NESTED_EXPAND o
+| KEEP id, o.sku
+| SORT id, o.sku
+;
+
+id:keyword | o.sku:keyword
+1          | a
+1          | b
+2          | null
+3          | c
+;

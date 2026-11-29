@@ -17,12 +17,15 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.rule.Rule;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Predicate;
 
 /**
@@ -47,10 +50,17 @@ public final class RemoveNestedReferences extends Rule<LogicalPlan, LogicalPlan>
                 Attribute.class,
                 a -> ordinaryTypes.containsKey(a.id()) ? a.withDataType(ordinaryTypes.get(a.id())) : a
             );
+        Set<String> expanded = new HashSet<>();
+        cleaned.forEachDown(NestedExpand.class, expand -> expand.expanded().forEach(a -> {
+            int dot = a.name().lastIndexOf('.');
+            if (dot > 0) {
+                expanded.add(a.name().substring(0, dot));
+            }
+        }));
         cleaned.forEachDown(p -> {
-            p.forEachExpression(Attribute.class, a -> checkNotAReference(a, references));
+            p.forEachExpression(Attribute.class, a -> checkNotAReference(a, references, expanded));
             if (p.resolved()) {
-                p.output().forEach(a -> checkNotAReference(a, references));
+                p.output().forEach(a -> checkNotAReference(a, references, expanded));
             }
         });
         return cleaned;
@@ -118,16 +128,14 @@ public final class RemoveNestedReferences extends Rule<LogicalPlan, LogicalPlan>
         return plan;
     }
 
-    private static void checkNotAReference(Attribute attribute, Map<NameId, String> references) {
+    private static void checkNotAReference(Attribute attribute, Map<NameId, String> references, Set<String> expanded) {
         String path = references.get(attribute.id());
         if (path != null) {
+            String advice = expanded.contains(attribute.name())
+                ? " that NESTED_EXPAND already expanded; read its fields, such as [" + attribute.name() + ".<field>]"
+                : "; read it with NESTED_EXPAND or NESTED_ANY";
             throw new VerificationException(
-                List.of(
-                    Failure.fail(
-                        attribute,
-                        "[" + attribute.name() + "] is a nested collection [" + path + "]; read it with NESTED_EXPAND or NESTED_ANY"
-                    )
-                )
+                List.of(Failure.fail(attribute, "[" + attribute.name() + "] is a nested collection [" + path + "]" + advice))
             );
         }
     }

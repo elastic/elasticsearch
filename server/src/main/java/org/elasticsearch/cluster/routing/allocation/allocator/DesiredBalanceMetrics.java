@@ -122,6 +122,28 @@ public class DesiredBalanceMetrics {
         "es.allocator.desired_balance.computation.shard_moves.histogram";
     public static final String COMPUTATION_REASON_ATTRIBUTE = "es_computation_reason";
     /**
+     * Explicit shard move buckets so that computations that made no moves (0) are distinguishable from those that made one. Computations
+     * are not expected to exceed 50,000 moves.
+     */
+    static final List<Long> COMPUTATION_SHARD_MOVES_BUCKETS = List.of(
+        0L,
+        1L,
+        2L,
+        5L,
+        10L,
+        25L,
+        50L,
+        100L,
+        250L,
+        500L,
+        1_000L,
+        2_500L,
+        5_000L,
+        10_000L,
+        25_000L,
+        50_000L
+    );
+    /**
      * Explicit duration buckets because the default ladder tops out at about 131 seconds
      * Upper bounds in ms: 10ms to 6h, denser below 60s where most computations finish.
      */
@@ -231,7 +253,8 @@ public class DesiredBalanceMetrics {
             COMPUTATION_SHARD_MOVES_HISTOGRAM_METRIC_NAME,
             "Number of shard moves a desired balance computation made relative to the previous desired balance, "
                 + "by the reason it finished",
-            "unit"
+            "unit",
+            COMPUTATION_SHARD_MOVES_BUCKETS
         );
         meterRegistry.registerLongAsyncGauge(
             UNASSIGNED_SHARDS_METRIC_NAME,

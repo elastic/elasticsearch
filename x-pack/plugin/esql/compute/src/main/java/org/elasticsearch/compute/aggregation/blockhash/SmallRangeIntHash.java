@@ -63,7 +63,7 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
 
     /**
      * The largest size that {@link #ensureCapacity} asked for while the table was still arrays. The delegate is pre-sized to it
-     * when it takes over, so that the callers that pre-size once, up front, do not lose the hint.
+     * when a key out of range makes it take over, so that the callers that pre-size once, up front, do not lose the hint.
      */
     private int pendingCapacity;
 
@@ -120,7 +120,7 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
             return delegate.add(key);
         }
         if ((key & outOfRangeMask) != 0) {
-            migrate();
+            migrate(true);
             return delegate.add(key);
         }
         if (idOfPlusOne == null) {
@@ -168,6 +168,11 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
     public void clear() {
         if (delegate != null) {
             delegate.clear();
+            // A migration that was forced to split the keys did not apply the hint, as the table may be closed right after. Clearing
+            // is the sign that the table takes more input, and it is empty now, so growing it is cheap
+            if (pendingCapacity > 0 && delegate instanceof LongSwissHash swiss) {
+                swiss.ensureCapacity(pendingCapacity);
+            }
             return;
         }
         for (int id = 0; id < size; id++) {
@@ -186,7 +191,7 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
     /**
      * Grows the Swiss hash so that it can hold at least {@code minSize} entries without resizing. While the table is still arrays
      * this does not migrate, because pre-sizing is pointless for a table that may never need the Swiss hash. It remembers the size
-     * and applies it when the table migrates.
+     * and applies it when a key out of range migrates the table, or when a table that was migrated to split its keys is cleared.
      */
     void ensureCapacity(int minSize) {
         if (delegate instanceof LongSwissHash swiss) {
@@ -203,7 +208,8 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
      */
     LongSwissHash forceSwiss() {
         if (delegate == null) {
-            migrate();
+            // Only the keys that the table holds are read to split them, and it may be closed right after, so do not pre-size
+            migrate(false);
         }
         return delegate instanceof LongSwissHash swiss ? swiss : null;
     }
@@ -225,13 +231,17 @@ final class SmallRangeIntHash implements LongHashTable, Releasable {
         }
     }
 
-    private void migrate() {
+    /**
+     * @param applyHint pre-size the delegate to the capacity that was asked for while the table was arrays. A key out of range
+     *                  migrates because more input is coming, so it does. A migration that is forced to split the table does not.
+     */
+    private void migrate(boolean applyHint) {
         assert delegate == null;
         ensureOpen();
         LongHashTable next = newDelegate.apply(blockFactory);
         boolean success = false;
         try {
-            if (pendingCapacity > 0 && next instanceof LongSwissHash swiss) {
+            if (applyHint && pendingCapacity > 0 && next instanceof LongSwissHash swiss) {
                 swiss.ensureCapacity(pendingCapacity);
             }
             for (int id = 0; id < size; id++) {

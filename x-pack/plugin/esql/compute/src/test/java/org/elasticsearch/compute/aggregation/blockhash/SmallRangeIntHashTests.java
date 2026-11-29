@@ -232,6 +232,41 @@ public class SmallRangeIntHashTests extends ComputeTestCase {
         assertThat(bf.breaker().getUsed(), equalTo(before));
     }
 
+    /**
+     * A migration that is forced to split the keys only reads what the table holds, and the table may be closed right after, so it
+     * must not allocate the size that was asked for. Clearing the table is the sign that it takes more input, and applies the size.
+     */
+    public void testForcedMigrationDefersThePreSizingUntilTheTableIsCleared() {
+        assumeTrue("pre-sizing is only defined on the Swiss hash", HashImplFactory.SWISS_HASH_AVAILABLE);
+        BlockFactory bf = blockFactory();
+        long before = bf.breaker().getUsed();
+
+        long forced;
+        long cleared;
+        try (SmallRangeIntHash hash = new SmallRangeIntHash(bf, 64)) {
+            hash.ensureCapacity(200_000);
+            hash.add(3);
+            hash.add(9);
+            assertThat(hash.forceSwiss(), notNullValue());
+            forced = bf.breaker().getUsed() - before;
+            assertThat(hash.size(), equalTo(2L));
+
+            hash.clear();
+            cleared = bf.breaker().getUsed() - before;
+        }
+        assertThat(bf.breaker().getUsed(), equalTo(before));
+
+        long withoutHint;
+        try (SmallRangeIntHash hash = new SmallRangeIntHash(bf, 64)) {
+            hash.add(3);
+            hash.add(9);
+            hash.forceSwiss();
+            withoutHint = bf.breaker().getUsed() - before;
+        }
+        assertThat("the forced migration did not apply the hint", forced, equalTo(withoutHint));
+        assertThat("clearing applied it", cleared, greaterThan(forced + 500_000L));
+    }
+
     public void testGetRejectsIdsThatWereNotHandedOut() {
         try (SmallRangeIntHash hash = new SmallRangeIntHash(blockFactory(), 32)) {
             hash.add(5);
@@ -314,9 +349,11 @@ public class SmallRangeIntHashTests extends ComputeTestCase {
 
         long withHint;
         try (SmallRangeIntHash hash = new SmallRangeIntHash(bf, 64)) {
-            hash.add(3);
+            // The parallel aggregation asks before the first page, when neither array exists yet
             hash.ensureCapacity(200_000);
             assertTrue("pre-sizing does not migrate", hash.isDirect());
+            assertThat("and does not allocate anything", bf.breaker().getUsed(), equalTo(before));
+            hash.add(3);
             hash.add(1000);
             assertThat(hash.swissOrNull(), notNullValue());
             withHint = bf.breaker().getUsed() - before;

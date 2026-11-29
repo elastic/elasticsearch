@@ -592,19 +592,25 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
     /** An expression a pass evaluates: how to evaluate it, and the fields it reads, in the order the evaluator expects them. */
     private record PassExpression(ExpressionEvaluator.Factory evaluator, List<String> fields) {}
 
-    /**
-     * The pass a source runs over the docs its Lucene query matches: it evaluates the residual filter, if the source has one, on each
-     * batch of docs and loads the carried columns for the docs that pass. Every driver builds its own pass, with its own evaluators
-     * and column readers.
-     */
     private PassSource passSource(EsQueryExec esQueryExec, LocalExecutionPlannerContext context) {
-        QueryBuilder queryBuilder = esQueryExec.query();
-        List<FieldAttribute> carriedColumns = esQueryExec.carriedColumns();
+        return passSource(esQueryExec.query(), esQueryExec.residualFilter(), esQueryExec.carriedColumns(), context);
+    }
+
+    /**
+     * The pass a source stage runs over the docs its Lucene {@code queryBuilder} matches: it evaluates {@code residual}, if there is
+     * one, on each batch of docs and loads {@code carriedColumns} for the docs that pass. Every driver builds its own pass, with its
+     * own evaluators and column readers. A count source passes no carried columns.
+     */
+    public PassSource passSource(
+        @Nullable QueryBuilder queryBuilder,
+        @Nullable Expression residual,
+        List<FieldAttribute> carriedColumns,
+        LocalExecutionPlannerContext context
+    ) {
         // One stage for each conjunct, the ones that read fewer fields first, so a field a later conjunct reads is loaded only for the docs
         // the earlier ones kept. The result is the same: a doc passes only when every conjunct is a single true value. A conjunct is
         // evaluated only for the docs the earlier ones kept, so it can raise fewer warnings than a separate filter, which evaluates every
         // conjunct for every doc its source emits, but never more.
-        Expression residual = esQueryExec.residualFilter();
         List<Expression> conjuncts = new ArrayList<>(residual == null ? List.of() : Predicates.splitAnd(residual));
         conjuncts.sort(Comparator.comparingInt(conjunct -> conjunct.references().size()));
         Set<String> nullsFiltered = nullsFilteredFieldsAfterSourceQueries(

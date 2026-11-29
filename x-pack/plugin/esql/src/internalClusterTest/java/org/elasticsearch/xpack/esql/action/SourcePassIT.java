@@ -54,6 +54,7 @@ import static org.hamcrest.Matchers.startsWith;
  */
 public class SourcePassIT extends AbstractEsqlIntegTestCase {
     private static final String INDEX = "source_pass";
+    private static final String DELETED_DOCS = "source_pass_deleted_docs";
     private static final int DOCS = 600;
 
     @BeforeClass
@@ -151,6 +152,98 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         }
         assertTrue(operators.stream().anyMatch(operator -> operator.startsWith("LuceneSourceOperator")));
         assertTrue(operators.stream().noneMatch(operator -> operator.startsWith("ValuesSourceReaderOperator")));
+    }
+
+    public void testACountOverTheFilterMatchesTheSeparateFilter() {
+        sameRows("WHERE a > b | STATS c = COUNT(*)");
+    }
+
+    public void testACountOverTheFilterBesideALuceneQueryMatchesTheSeparateFilter() {
+        sameRows("WHERE a > b AND k == \"x\" | STATS c = COUNT(*)");
+    }
+
+    public void testACountOverTheFilterRunsOnTheCountSource() {
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest("FROM " + INDEX + " | WHERE a > b | STATS c = COUNT(*)");
+        request.profile(true);
+        request.pragmas(pragmas(true));
+        List<String> operators = new ArrayList<>();
+        try (EsqlQueryResponse response = run(request)) {
+            for (DriverProfile driver : response.profile().drivers()) {
+                for (OperatorStatus operator : driver.operators()) {
+                    operators.add(operator.operator());
+                }
+            }
+        }
+        assertTrue(operators.stream().anyMatch(operator -> operator.startsWith("LuceneCountOperator")));
+        assertTrue(operators.stream().noneMatch(operator -> operator.startsWith("LuceneSourceOperator")));
+    }
+
+    public void testAGroupedCountOverSeveralConjunctsMatchesTheSeparateFilter() {
+        sameRows("WHERE a > 10 AND a * b > 400 | STATS c = COUNT(*), s = SUM(b) BY k | SORT k");
+    }
+
+    public void testACountOfOneRunsOnTheCountSource() {
+        assertCountSource("WHERE a > b | STATS c = COUNT(1)", true);
+    }
+
+    public void testACountWithAnAggregateFilterRunsOnTheCountSource() {
+        assertCountSource("WHERE a > b | STATS c = COUNT(*) WHERE k == \"x\"", true);
+    }
+
+    public void testTwoCountsRunOnTheCountSource() {
+        assertCountSource("WHERE a > b | STATS c = COUNT(*), d = COUNT(*)", true);
+    }
+
+    public void testACountOverAFilterThatDividesByZeroRunsOnTheCountSource() {
+        assertCountSource("WHERE a / b > 1 | STATS c = COUNT(*)", true);
+    }
+
+    public void testACountOverAFilterOnAMultivaluedFieldRunsOnTheCountSource() {
+        assertCountSource("WHERE mv > a | STATS c = COUNT(*)", true);
+    }
+
+    public void testACountOverADisjunctionRunsOnTheCountSource() {
+        assertCountSource("WHERE a > b OR k == \"x\" | STATS c = COUNT(*)", true);
+    }
+
+    public void testACountOverANegatedFilterRunsOnTheCountSource() {
+        assertCountSource("WHERE NOT (a > b) | STATS c = COUNT(*)", true);
+    }
+
+    public void testACountBesideALuceneQueryRunsOnTheCountSource() {
+        assertCountSource("WHERE a > b AND k == \"x\" | STATS c = COUNT(*)", true);
+    }
+
+    public void testACountOverAFilterThatRejectsEverythingRunsOnTheCountSource() {
+        assertCountSource("WHERE a > b AND a < b | STATS c = COUNT(*)", true);
+    }
+
+    public void testACountOfAFieldStaysOnTheRowSource() {
+        assertCountSource("WHERE a > b | STATS c = COUNT(a)", false);
+    }
+
+    public void testACountOfAMultivaluedFieldStaysOnTheRowSource() {
+        assertCountSource("WHERE a > b | STATS c = COUNT(mv)", false);
+    }
+
+    public void testACountBesideAnotherAggregateStaysOnTheRowSource() {
+        assertCountSource("WHERE a > b | STATS c = COUNT(*), s = SUM(a)", false);
+    }
+
+    public void testAGroupedCountStaysOnTheRowSource() {
+        assertCountSource("WHERE a > b | STATS c = COUNT(*) BY k | SORT k", false);
+    }
+
+    public void testADistinctCountStaysOnTheRowSource() {
+        assertCountSource("WHERE a > b | STATS c = COUNT_DISTINCT(k)", false);
+    }
+
+    public void testALimitBeforeTheCountStaysOnTheRowSource() {
+        assertCountSource("WHERE a > b | LIMIT 10 | STATS c = COUNT(*)", false);
+    }
+
+    public void testAnMvExpandBeforeTheCountStaysOnTheRowSource() {
+        assertCountSource("WHERE a > b | MV_EXPAND mv | STATS c = COUNT(*)", false);
     }
 
     public void testSeveralConjunctsOnDifferentFieldsMatchTheSeparateFilter() {
@@ -333,6 +426,69 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
             throw failure.get();
         }
         return warnings;
+    }
+
+    private void assertCountSource(String pipeline, boolean onCountSource) {
+        populateDeletedDocs();
+        String query = "FROM " + DELETED_DOCS + " | " + pipeline;
+        List<List<Object>> expected = rows(query, false);
+        assertThat(rows(query, true), equalTo(expected));
+        List<String> operators = operators(query, true);
+        assertThat(operators.stream().anyMatch(operator -> operator.startsWith("LuceneCountOperator")), is(onCountSource));
+        assertThat(operators.stream().anyMatch(operator -> operator.startsWith("LuceneSourceOperator")), is(onCountSource == false));
+    }
+
+    private void populateDeletedDocs() {
+        client().admin()
+            .indices()
+            .prepareCreate(DELETED_DOCS)
+            .setSettings(Settings.builder().put("index.number_of_shards", between(1, 3)))
+            .setMapping("a", "type=integer", "b", "type=integer", "k", "type=keyword", "mv", "type=integer")
+            .get();
+        BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        for (int i = 0; i < DOCS; i++) {
+            Map<String, Object> doc = new HashMap<>();
+            if (randomInt(9) != 0) {
+                doc.put("a", randomIntBetween(0, 50));
+            }
+            if (randomInt(9) != 0) {
+                doc.put("b", randomIntBetween(0, 50));
+            }
+            if (randomInt(4) != 0) {
+                doc.put("k", randomFrom("x", "y", "zz", "wwww"));
+            }
+            if (randomInt(5) == 0) {
+                doc.put("mv", List.of(randomIntBetween(0, 50), randomIntBetween(0, 50)));
+            } else if (randomInt(5) != 0) {
+                doc.put("mv", randomIntBetween(0, 50));
+            }
+            bulk.add(client().prepareIndex(DELETED_DOCS).setId("d" + i).setSource(doc));
+            if (i % 200 == 199) {
+                assertFalse(bulk.get().hasFailures());
+                client().admin().indices().prepareFlush(DELETED_DOCS).get();
+                bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+            }
+        }
+        BulkRequestBuilder deletes = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        for (int i = 0; i < DOCS; i += 7) {
+            deletes.add(client().prepareDelete(DELETED_DOCS, "d" + i));
+        }
+        assertFalse(deletes.get().hasFailures());
+    }
+
+    private List<String> operators(String query, boolean tree) {
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query);
+        request.profile(true);
+        request.pragmas(pragmas(tree));
+        List<String> operators = new ArrayList<>();
+        try (EsqlQueryResponse response = run(request)) {
+            for (DriverProfile driver : response.profile().drivers()) {
+                for (OperatorStatus operator : driver.operators()) {
+                    operators.add(operator.operator());
+                }
+            }
+        }
+        return operators;
     }
 
     private void sameRows(String where) {

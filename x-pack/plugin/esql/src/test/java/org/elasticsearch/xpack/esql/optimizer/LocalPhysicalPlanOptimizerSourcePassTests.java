@@ -232,6 +232,38 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
         assertFalse(plan.anyMatch(FieldExtractExec.class::isInstance));
     }
 
+    public void testACountOverTheFilterRunsOnTheCountSourceAndKeepsTheResidual() {
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | stats c = count(*)");
+
+        List<EsStatsQueryExec> stats = plan.collect(EsStatsQueryExec.class);
+        assertThat(stats, hasSize(1));
+        assertThat(stats.get(0).residualFilter(), notNullValue());
+        assertThat(stats.get(0).residualFilter().toString(), is("emp_no > salary"));
+        assertFalse(plan.anyMatch(EsQueryExec.class::isInstance));
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+    }
+
+    public void testWithoutThePragmaACountOverTheFilterIsNotPushedToTheSource() {
+        PhysicalPlan plan = plannerOptimizer.plan("from test | where emp_no > salary | stats c = count(*)");
+
+        assertFalse(plan.anyMatch(EsStatsQueryExec.class::isInstance));
+        assertTrue(plan.anyMatch(FilterExec.class::isInstance));
+    }
+
+    public void testAnAggregateThatIsNotACountKeepsTheSourceAndItsResidual() {
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | stats s = sum(emp_no)");
+
+        assertFalse(plan.anyMatch(EsStatsQueryExec.class::isInstance));
+        assertThat(source(plan).residualFilter(), notNullValue());
+    }
+
+    public void testAGroupedCountKeepsTheSourceAndItsResidual() {
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | stats c = count(*) by languages");
+
+        assertFalse(plan.anyMatch(EsStatsQueryExec.class::isInstance));
+        assertThat(source(plan).residualFilter(), notNullValue());
+    }
+
     public void testASortOverTheFilterIsNotPushedIntoTheSource() {
         PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | sort emp_no | limit 10 | keep emp_no");
 

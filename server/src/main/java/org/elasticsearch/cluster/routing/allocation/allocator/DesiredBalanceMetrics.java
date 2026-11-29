@@ -114,13 +114,13 @@ public class DesiredBalanceMetrics {
     public static final String COMPUTATIONS_TIME_METRIC_NAME = "es.allocator.desired_balance.computations.time";
     public static final String RECONCILIATIONS_TIME_METRIC_NAME = "es.allocator.desired_balance.reconciliations.time";
 
-    // Per-computation histograms, each recorded with a "reason" attribute (see DesiredBalance.ComputationFinishReason).
+    // Per-computation histograms, each recorded with an "es_computation_reason" attribute (see DesiredBalance.ComputationFinishReason).
     public static final String COMPUTATION_DURATION_HISTOGRAM_METRIC_NAME = "es.allocator.desired_balance.computation.duration.histogram";
     public static final String COMPUTATION_ITERATIONS_HISTOGRAM_METRIC_NAME =
         "es.allocator.desired_balance.computation.iterations.histogram";
     public static final String COMPUTATION_SHARD_MOVES_HISTOGRAM_METRIC_NAME =
         "es.allocator.desired_balance.computation.shard_moves.histogram";
-    public static final String COMPUTATION_REASON_ATTRIBUTE = "reason";
+    public static final String COMPUTATION_REASON_ATTRIBUTE = "es_computation_reason";
     /**
      * Explicit duration buckets because the default ladder tops out at about 131 seconds
      * Upper bounds in ms: 10ms to 6h, denser below 60s where most computations finish.

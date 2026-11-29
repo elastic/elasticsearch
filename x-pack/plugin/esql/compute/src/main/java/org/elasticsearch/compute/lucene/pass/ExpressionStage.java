@@ -24,11 +24,15 @@ import java.util.List;
  * null or multivalued result rejects the doc, as in {@link org.elasticsearch.compute.operator.FilterOperator}. Closing
  * the stage closes the evaluator. An evaluator that reads the index itself, such as the Lucene query of a full-text function, also
  * gets the doc ids of the docs in play, as the last block of the page.
+ * <p>
+ * {@link #keepingUnknown} keeps the docs whose result is anything but a single false instead, so a stage that needs to know whether
+ * any doc is true or unknown can tell them from the docs that are definitely false.
  */
 public final class ExpressionStage implements PassStage {
     private final ExpressionEvaluator evaluator;
     private final List<String> fields;
     private final boolean readsDocs;
+    private final boolean keepUnknown;
     private int[] kept = new int[0];
 
     public ExpressionStage(ExpressionEvaluator evaluator, List<String> fields) {
@@ -36,9 +40,19 @@ public final class ExpressionStage implements PassStage {
     }
 
     public ExpressionStage(ExpressionEvaluator evaluator, List<String> fields, boolean readsDocs) {
+        this(evaluator, fields, readsDocs, false);
+    }
+
+    private ExpressionStage(ExpressionEvaluator evaluator, List<String> fields, boolean readsDocs, boolean keepUnknown) {
         this.evaluator = evaluator;
         this.fields = List.copyOf(fields);
         this.readsDocs = readsDocs;
+        this.keepUnknown = keepUnknown;
+    }
+
+    /** A stage that keeps every doc whose result is true, null or multivalued, and rejects only a single false. */
+    public static ExpressionStage keepingUnknown(ExpressionEvaluator evaluator, List<String> fields) {
+        return new ExpressionStage(evaluator, fields, false, true);
     }
 
     @Override
@@ -68,7 +82,7 @@ public final class ExpressionStage implements PassStage {
                 }
             } else {
                 for (int i = 0; i < count; i++) {
-                    if (passes(result, i)) {
+                    if (passes(result, i, keepUnknown)) {
                         kept[passing++] = i;
                     }
                 }
@@ -97,10 +111,11 @@ public final class ExpressionStage implements PassStage {
         }
     }
 
-    private static boolean passes(BooleanBlock result, int position) {
-        return result.isNull(position) == false
-            && result.getValueCount(position) == 1
-            && result.getBoolean(result.getFirstValueIndex(position));
+    private static boolean passes(BooleanBlock result, int position, boolean keepUnknown) {
+        if (result.isNull(position) || result.getValueCount(position) != 1) {
+            return keepUnknown;
+        }
+        return result.getBoolean(result.getFirstValueIndex(position));
     }
 
     @Override

@@ -152,13 +152,53 @@ public class ExpressionStageTests extends ComputeTestCase {
         public void close() {}
     }
 
+    public void testKeepingUnknownRejectsOnlyASingleFalse() throws IOException {
+        List<Boolean[]> results = Arrays.asList(
+            new Boolean[] { true },
+            new Boolean[] { false },
+            NULL,
+            new Boolean[] { true, false },
+            new Boolean[] { false, false },
+            new Boolean[] { false },
+            new Boolean[] { true }
+        );
+
+        assertThat(passing(results, true), equalTo(List.of(0, 2, 3, 4, 6)));
+    }
+
+    public void testKeepingUnknownAgreesWithTheOrdinaryStageWhereNoResultIsUnknown() throws IOException {
+        List<Boolean[]> results = Arrays.asList(
+            new Boolean[] { true },
+            new Boolean[] { false },
+            new Boolean[] { true },
+            new Boolean[] { false }
+        );
+
+        assertThat(passing(results, true), equalTo(passing(results, false)));
+        assertThat(passing(results, true), equalTo(List.of(0, 2)));
+    }
+
+    public void testKeepingUnknownKeepsEveryDocOfAConstantTrueAndNoneOfAConstantFalse() throws IOException {
+        assertThat(passing(Arrays.asList(new Boolean[] { true }, new Boolean[] { true }), true), equalTo(List.of(0, 1)));
+        assertThat(passing(Arrays.asList(new Boolean[] { false }, new Boolean[] { false }), true), equalTo(List.of()));
+    }
+
     private static List<Boolean[]> one(Boolean... values) {
         return List.<Boolean[]>of(values);
     }
 
     private List<Integer> passing(List<Boolean[]> results) throws IOException {
+        return passing(results, false);
+    }
+
+    private List<Integer> passing(List<Boolean[]> results, boolean keepUnknown) throws IOException {
         int count = results.size();
-        try (Batch batch = new Batch(count, noColumns()); ExpressionStage stage = new ExpressionStage(new Fixed(results), List.of())) {
+        try (
+            Batch batch = new Batch(count, noColumns());
+            ExpressionStage stage = keepUnknown
+                ? ExpressionStage.keepingUnknown(new Fixed(results), List.of())
+                : new ExpressionStage(new Fixed(results), List.of())
+        ) {
             batch.reset(new DocWindow(null, 0, count), null);
             stage.run(batch);
             List<Integer> passing = new ArrayList<>();

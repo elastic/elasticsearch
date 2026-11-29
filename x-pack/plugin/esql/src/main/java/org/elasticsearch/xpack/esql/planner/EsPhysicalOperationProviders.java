@@ -597,7 +597,19 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         EsQueryExec esQueryExec,
         LocalExecutionPlannerContext context
     ) {
-        Expression residual = esQueryExec.residualFilter();
+        return sourcePassQuerySupplier(esQueryExec.query(), esQueryExec.residualFilter(), esQueryExec.carriedColumns(), context);
+    }
+
+    /**
+     * The same query for any source stage that runs a pass: the Lucene {@code queryBuilder} first, then {@code residual} on the docs it
+     * matches, and {@code carriedColumns} loaded for the docs that pass. A count source runs it with no carried columns.
+     */
+    public Function<org.elasticsearch.compute.lucene.ShardContext, List<LuceneSliceQueue.QueryAndTags>> sourcePassQuerySupplier(
+        @Nullable QueryBuilder queryBuilder,
+        Expression residual,
+        List<FieldAttribute> carriedColumns,
+        LocalExecutionPlannerContext context
+    ) {
         List<FieldAttribute> fieldAttributes = new ArrayList<>();
         Layout.Builder layout = new Layout.Builder();
         for (Attribute attribute : residual.references()) {
@@ -613,7 +625,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             context.analysisRegistry(),
             context.plannerSettings()
         );
-        Set<String> nullsFiltered = nullsFilteredFieldsAfterSourceQueries(esQueryExec.queryBuilderAndTags());
+        Set<String> nullsFiltered = nullsFilteredFieldsAfterSourceQueries(
+            List.of(new EsQueryExec.QueryBuilderAndTags(queryBuilder, List.of()))
+        );
         List<String> fieldNames = new ArrayList<>();
         Map<String, Operator.OperatorFactory> readers = new HashMap<>();
         for (FieldAttribute attribute : fieldAttributes) {
@@ -629,11 +643,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 )
             );
         }
-        QueryBuilder queryBuilder = esQueryExec.query();
         String description = residual.toString();
-        List<String> carriedNames = esQueryExec.carriedColumns().stream().map(attribute -> getFieldName(attribute)).toList();
-        List<ElementType> carriedTypes = esQueryExec.carriedColumns()
-            .stream()
+        List<String> carriedNames = carriedColumns.stream().map(attribute -> getFieldName(attribute)).toList();
+        List<ElementType> carriedTypes = carriedColumns.stream()
             .map(attribute -> PlannerUtils.toElementType(attribute.dataType(), MappedFieldType.FieldExtractPreference.NONE))
             .toList();
         return shardContext -> {

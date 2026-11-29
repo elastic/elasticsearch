@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.InsertExterna
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.InsertFieldExtraction;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LoadNestedFromIndex;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushCountQueryAndTagsToSource;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushCountToSourcePass;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushExpressionsToFieldLoad;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushFiltersToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushLimitToExternalSource;
@@ -120,7 +121,8 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
             "Push residual filter to source",
             Limiter.ONCE,
             new PushResidualToSourcePass(),
-            new PushLimitToSource()
+            new PushLimitToSource(),
+            new PushCountToSourcePass()
         );
 
         // add the field extraction in just one pass

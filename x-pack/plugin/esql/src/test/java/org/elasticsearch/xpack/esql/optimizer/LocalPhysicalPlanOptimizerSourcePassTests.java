@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
+import org.elasticsearch.xpack.esql.plan.physical.EsStatsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
@@ -131,6 +132,38 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
         assertThat(source.limit().fold(FoldContext.small()), is(10));
         assertThat(carried(plan), contains("emp_no"));
         assertFalse(plan.anyMatch(FieldExtractExec.class::isInstance));
+    }
+
+    public void testACountOverTheFilterRunsOnTheCountSourceAndKeepsTheResidual() {
+        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | stats c = count(*)");
+
+        List<EsStatsQueryExec> stats = plan.collect(EsStatsQueryExec.class);
+        assertThat(stats, hasSize(1));
+        assertThat(stats.get(0).residualFilter(), notNullValue());
+        assertThat(stats.get(0).residualFilter().toString(), is("emp_no > salary"));
+        assertFalse(plan.anyMatch(EsQueryExec.class::isInstance));
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+    }
+
+    public void testWithoutThePragmaACountOverTheFilterIsNotPushedToTheSource() {
+        PhysicalPlan plan = plannerOptimizer.plan("from test | where emp_no > salary | stats c = count(*)");
+
+        assertFalse(plan.anyMatch(EsStatsQueryExec.class::isInstance));
+        assertTrue(plan.anyMatch(FilterExec.class::isInstance));
+    }
+
+    public void testAnAggregateThatIsNotACountKeepsTheSourceAndItsResidual() {
+        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | stats s = sum(emp_no)");
+
+        assertFalse(plan.anyMatch(EsStatsQueryExec.class::isInstance));
+        assertThat(source(plan).residualFilter(), notNullValue());
+    }
+
+    public void testAGroupedCountKeepsTheSourceAndItsResidual() {
+        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | stats c = count(*) by languages");
+
+        assertFalse(plan.anyMatch(EsStatsQueryExec.class::isInstance));
+        assertThat(source(plan).residualFilter(), notNullValue());
     }
 
     public void testASortOverTheFilterIsNotPushedIntoTheSource() {

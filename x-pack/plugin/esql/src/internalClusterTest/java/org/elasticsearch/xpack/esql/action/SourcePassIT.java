@@ -138,6 +138,30 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         assertTrue(operators.stream().noneMatch(operator -> operator.startsWith("ValuesSourceReaderOperator")));
     }
 
+    public void testACountOverTheFilterMatchesTheSeparateFilter() {
+        sameRows("WHERE a > b | STATS c = COUNT(*)");
+    }
+
+    public void testACountOverTheFilterBesideALuceneQueryMatchesTheSeparateFilter() {
+        sameRows("WHERE a > b AND k == \"x\" | STATS c = COUNT(*)");
+    }
+
+    public void testACountOverTheFilterRunsOnTheCountSource() {
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest("FROM " + INDEX + " | WHERE a > b | STATS c = COUNT(*)");
+        request.profile(true);
+        request.pragmas(pragmas(true));
+        List<String> operators = new ArrayList<>();
+        try (EsqlQueryResponse response = run(request)) {
+            for (DriverProfile driver : response.profile().drivers()) {
+                for (OperatorStatus operator : driver.operators()) {
+                    operators.add(operator.operator());
+                }
+            }
+        }
+        assertTrue(operators.stream().anyMatch(operator -> operator.startsWith("LuceneCountOperator")));
+        assertTrue(operators.stream().noneMatch(operator -> operator.startsWith("LuceneSourceOperator")));
+    }
+
     public void testALimitStopsTheSourceEarly() {
         String query = "FROM " + INDEX + " | WHERE a > b | LIMIT 7 | STATS c = COUNT(*)";
         long matching = (long) rows("FROM " + INDEX + " | WHERE a > b | STATS c = COUNT(*)", false).get(0).get(0);

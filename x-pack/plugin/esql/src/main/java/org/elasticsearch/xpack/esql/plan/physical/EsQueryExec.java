@@ -364,9 +364,13 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
 
     /**
      * The fields the source loads for the docs its residual filter keeps and emits after the doc ids, in the order of its output.
-     * A source emits no other field, so these are the output fields that are fields of the index.
+     * A source emits no other field, so these are the output fields that are fields of the index. A source that evaluates no residual
+     * filter carries nothing: any field in its output, such as a tag, is not one it loads.
      */
     public List<FieldAttribute> carriedColumns() {
+        if (residualFilter == null) {
+            return List.of();
+        }
         return attrs.stream().filter(EsQueryExec::isCarried).map(FieldAttribute.class::cast).toList();
     }
 

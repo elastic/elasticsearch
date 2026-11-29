@@ -8,9 +8,15 @@
 package org.elasticsearch.xpack.esql.optimizer;
 
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.util.TestUtils;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsStatsQueryExec;
@@ -51,6 +57,23 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
     public void planWithTheTreeOn() {
         Configuration on = EsqlTestUtils.configuration(new QueryPragmas(Settings.builder().put("source_pass", true).build()));
         withTree = new TestPlannerOptimizer(on, makeAnalyzer("mapping-basic.json"));
+    }
+
+    public void testASourceWithoutAResidualCarriesNothingEvenWhenItsOutputHoldsFields() {
+        FieldAttribute field = TestUtils.getFieldAttribute("round_to_tag", DataType.DATETIME);
+        EsQueryExec source = new EsQueryExec(
+            Source.EMPTY,
+            "test",
+            IndexMode.STANDARD,
+            List.of(field),
+            null,
+            null,
+            null,
+            List.of(new EsQueryExec.QueryBuilderAndTags(null, List.of()))
+        );
+
+        assertThat(source.carriedColumns(), is(empty()));
+        assertThat(source.withResidualFilter(Literal.TRUE).carriedColumns(), contains(field));
     }
 
     public void testAFilterBetweenTwoFieldsMovesIntoTheSource() {

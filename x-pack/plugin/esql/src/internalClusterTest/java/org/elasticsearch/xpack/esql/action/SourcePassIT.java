@@ -13,6 +13,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.lucene.query.LuceneSourceOperator;
 import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.compute.operator.OperatorStatus;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.Before;
 
@@ -23,6 +24,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -351,6 +353,50 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         samePipeline("WHERE a > b | STATS s = SUM(id) BY a | SORT s DESC | LIMIT 5");
     }
 
+    public void testNestedDocsAreNotReturnedByAFilterTheSourceEvaluates() {
+        String nested = "nested_docs";
+        client().admin()
+            .indices()
+            .prepareCreate(nested)
+            .setSettings(Settings.builder().put("index.number_of_shards", between(1, 2)))
+            .setMapping("a", "type=integer", "b", "type=integer", "cat", "type=keyword", "items", "type=nested")
+            .get();
+        BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        for (int i = 0; i < 200; i++) {
+            Map<String, Object> doc = new HashMap<>();
+            doc.put("a", randomIntBetween(0, 10));
+            doc.put("b", randomIntBetween(0, 10));
+            if (randomBoolean()) {
+                doc.put("cat", randomFrom("x", "y"));
+            }
+            doc.put("items", List.of(Map.of("x", randomInt(5)), Map.of("x", randomInt(5))));
+            bulk.add(client().prepareIndex(nested).setSource(doc));
+        }
+        assertFalse(bulk.get().hasFailures());
+
+        sameRowsIn(nested, "WHERE a * b > 5 OR cat IS NULL | STATS c = COUNT(*)");
+        sameRowsIn(nested, "WHERE a * b > 5 OR cat IS NULL | KEEP a, b, cat | SORT a, b, cat | LIMIT 500");
+    }
+
+    public void testADocAFilteredAliasHidesIsNotReturnedByAFilterTheSourceEvaluates() {
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareAliases(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
+                .addAlias(INDEX, "only_x", QueryBuilders.termQuery("k", "x"))
+        );
+
+        sameRowsIn("only_x", "WHERE a * b > 5 OR k IS NULL | STATS c = COUNT(*)");
+        sameRowsIn("only_x", "WHERE a * b > 5 OR k IS NULL | KEEP id | SORT id | LIMIT 500");
+    }
+
+    public void testTheRequestFilterStillNarrowsAFilterTheSourceEvaluates() {
+        String query = "FROM " + INDEX + " | WHERE a * b > 5 | STATS c = COUNT(*)";
+        List<List<Object>> expected = rowsWithFilter(query, false);
+        assertThat(rowsWithFilter(query, true), equalTo(expected));
+        assertThat((long) expected.get(0).get(0) < (long) rows(query, false).get(0).get(0), equalTo(true));
+    }
+
     public void testALimitStopsTheSourceEarly() {
         String query = "FROM " + INDEX + " | WHERE a > b | LIMIT 7 | STATS c = COUNT(*)";
         long matching = (long) rows("FROM " + INDEX + " | WHERE a > b | STATS c = COUNT(*)", false).get(0).get(0);
@@ -430,6 +476,23 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         String query = "FROM " + INDEX + " | " + where + suffix;
         List<List<Object>> expected = rows(query, false);
         assertThat(rows(query, true), equalTo(expected));
+    }
+
+    private void sameRowsIn(String source, String pipeline) {
+        String query = "FROM " + source + " | " + pipeline;
+        List<List<Object>> expected = rows(query, false);
+        assertThat(rows(query, true), equalTo(expected));
+    }
+
+    private List<List<Object>> rowsWithFilter(String query, boolean tree) {
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query);
+        request.filter(QueryBuilders.rangeQuery("id").lt(DOCS / 2));
+        request.pragmas(pragmas(tree));
+        try (EsqlQueryResponse response = run(request)) {
+            List<List<Object>> rows = new ArrayList<>();
+            getValuesList(response).forEach(rows::add);
+            return rows;
+        }
     }
 
     private void samePipeline(String pipeline) {

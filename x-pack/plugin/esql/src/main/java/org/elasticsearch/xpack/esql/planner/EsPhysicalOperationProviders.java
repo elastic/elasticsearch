@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.planner;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.Weight;
@@ -656,7 +657,10 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             ShardContext shard = shardContexts.get(shardContext.index());
             Weight nativeWeight;
             try {
-                nativeWeight = queryBuilder == null ? null : NativeStage.weight(shard.searcher(), shard.toQuery(queryBuilder));
+                // toQuery adds what a shard always filters out, such as nested docs and the filter of an alias, even when nothing was
+                // pushed
+                Query shardQuery = shard.toQuery(queryBuilder == null ? QueryBuilders.matchAllQuery() : queryBuilder);
+                nativeWeight = shardQuery instanceof MatchAllDocsQuery ? null : NativeStage.weight(shard.searcher(), shardQuery);
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }

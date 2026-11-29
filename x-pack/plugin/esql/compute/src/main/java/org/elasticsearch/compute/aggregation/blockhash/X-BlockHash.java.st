@@ -135,7 +135,13 @@ $endif$
     $Type$BlockHash(int channel, BlockFactory blockFactory) {
         super(blockFactory);
         this.channel = channel;
+$if(int)$
+        // Speculate that the keys are small non-negative ints, which is cheaper than any hash. The first key out of range
+        // migrates to the regular hash.
+        this.hash = new SmallRangeIntHash(blockFactory);
+$else$
         this.hash = HashImplFactory.new$Hash$(blockFactory);
+$endif$
     }
 
     @Override
@@ -621,12 +627,25 @@ $if(partitioned)$
         }
     }
 
+    /**
+     * The Swiss hash to partition, or {@code null} if this hash has none. Partitioning is only defined on the Swiss hash, so
+     * a hash that still speculates on a small key range migrates first.
+     */
+    private $swissHash$ swissForPartitioning() {
+$if(int)$
+        return ((SmallRangeIntHash) hash).forceSwiss();
+$else$
+        return hash instanceof $swissHash$ swiss ? swiss : null;
+$endif$
+    }
+
     @Override
     public PartitionedHashTable.PartitionedHashKeys splitPartition(
         CircuitBreaker breaker,
         PartitionedHashTable.PartitionSplitter partitionSplitter
     ) {
-        if (hash instanceof $swissHash$ swiss) {
+        $swissHash$ swiss = swissForPartitioning();
+        if (swiss != null) {
             // Swiss ordinals are 0-indexed but group IDs reserve 0 for null, so non-null keys start at 1.
             // withOffset(+1) shifts firstId so the aggregation splitter reads from the correct group-ID slots.
             var groupIdSplitter = PartitionedHashTable.PartitionSplitter.withOffset(partitionSplitter, 1);
@@ -656,7 +675,8 @@ $if(partitioned)$
 
     @Override
     public boolean combinePartition(PartitionedHashTable.PartitionedHashKeys keys, int partitionIndex, int[] resultIds) {
-        if (hash instanceof $swissHash$ swiss) {
+        $swissHash$ swiss = swissForPartitioning();
+        if (swiss != null) {
             PartitionedHashKeysWithSeenNull withSeenNull = (PartitionedHashKeysWithSeenNull) keys;
             int numNonNullKeys = withSeenNull.delegate().keysInPartition(partitionIndex);
             boolean appendOnly = swiss.combinePartition(withSeenNull.delegate(), partitionIndex, resultIds);
@@ -677,7 +697,13 @@ $if(partitioned)$
 
     @Override
     public void ensureCapacity(int size) {
+$if(int)$
+        // Pre-sizing is pointless while the keys are still in the small array table, so don't migrate just for it.
+        $swissHash$ swiss = ((SmallRangeIntHash) hash).swissOrNull();
+        if (swiss != null) {
+$else$
         if (hash instanceof $swissHash$ swiss) {
+$endif$
             swiss.ensureCapacity(size);
         }
     }

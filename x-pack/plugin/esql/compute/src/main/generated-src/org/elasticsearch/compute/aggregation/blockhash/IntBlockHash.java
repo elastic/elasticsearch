@@ -100,7 +100,9 @@ final class IntBlockHash extends PartitionedBlockHash {
     IntBlockHash(int channel, BlockFactory blockFactory) {
         super(blockFactory);
         this.channel = channel;
-        this.hash = HashImplFactory.newLongHash(blockFactory);
+        // Speculate that the keys are small non-negative ints, which is cheaper than any hash. The first key out of range
+        // migrates to the regular hash.
+        this.hash = new SmallRangeIntHash(blockFactory);
     }
 
     @Override
@@ -330,12 +332,21 @@ final class IntBlockHash extends PartitionedBlockHash {
         }
     }
 
+    /**
+     * The Swiss hash to partition, or {@code null} if this hash has none. Partitioning is only defined on the Swiss hash, so
+     * a hash that still speculates on a small key range migrates first.
+     */
+    private LongSwissHash swissForPartitioning() {
+        return ((SmallRangeIntHash) hash).forceSwiss();
+    }
+
     @Override
     public PartitionedHashTable.PartitionedHashKeys splitPartition(
         CircuitBreaker breaker,
         PartitionedHashTable.PartitionSplitter partitionSplitter
     ) {
-        if (hash instanceof LongSwissHash swiss) {
+        LongSwissHash swiss = swissForPartitioning();
+        if (swiss != null) {
             // Swiss ordinals are 0-indexed but group IDs reserve 0 for null, so non-null keys start at 1.
             // withOffset(+1) shifts firstId so the aggregation splitter reads from the correct group-ID slots.
             var groupIdSplitter = PartitionedHashTable.PartitionSplitter.withOffset(partitionSplitter, 1);
@@ -365,7 +376,8 @@ final class IntBlockHash extends PartitionedBlockHash {
 
     @Override
     public boolean combinePartition(PartitionedHashTable.PartitionedHashKeys keys, int partitionIndex, int[] resultIds) {
-        if (hash instanceof LongSwissHash swiss) {
+        LongSwissHash swiss = swissForPartitioning();
+        if (swiss != null) {
             PartitionedHashKeysWithSeenNull withSeenNull = (PartitionedHashKeysWithSeenNull) keys;
             int numNonNullKeys = withSeenNull.delegate().keysInPartition(partitionIndex);
             boolean appendOnly = swiss.combinePartition(withSeenNull.delegate(), partitionIndex, resultIds);
@@ -386,7 +398,9 @@ final class IntBlockHash extends PartitionedBlockHash {
 
     @Override
     public void ensureCapacity(int size) {
-        if (hash instanceof LongSwissHash swiss) {
+        // Pre-sizing is pointless while the keys are still in the small array table, so don't migrate just for it.
+        LongSwissHash swiss = ((SmallRangeIntHash) hash).swissOrNull();
+        if (swiss != null) {
             swiss.ensureCapacity(size);
         }
     }

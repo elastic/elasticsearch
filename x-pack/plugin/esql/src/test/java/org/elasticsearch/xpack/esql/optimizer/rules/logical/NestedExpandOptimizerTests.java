@@ -175,6 +175,24 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         assertThat(expand.paths(), empty());
     }
 
+    public void testALookupExpansionIsNotPrunedWhenNoChildColumnIsRead() {
+        LogicalPlan plan = lookupPlan("FROM ne_orders | LOOKUP JOIN ne_lookup ON id | NESTED_EXPAND items | KEEP id");
+        List<NestedExpand> expands = new ArrayList<>();
+        plan.forEachDown(NestedExpand.class, expands::add);
+        assertThat(expands.size(), equalTo(1));
+        assertThat(names(expands.getFirst().expanded()), contains("items.qty"));
+        assertThat(expands.getFirst().container() != null, equalTo(true));
+    }
+
+    public void testALookupExpansionIsNotPrunedWhenSomeChildColumnsAreRead() {
+        LogicalPlan plan = lookupPlan("FROM ne_orders | LOOKUP JOIN ne_lookup_two ON id | NESTED_EXPAND items | KEEP id, items.qty");
+        List<NestedExpand> expands = new ArrayList<>();
+        plan.forEachDown(NestedExpand.class, expands::add);
+        assertThat(expands.size(), equalTo(1));
+        assertThat(names(expands.getFirst().expanded()), containsInAnyOrder("items.qty", "items.sku"));
+        assertThat(expands.getFirst().container() != null, equalTo(true));
+    }
+
     public void testALookupExpansionAfterARenameKeepsItsContainer() {
         LogicalPlan plan = lookupPlan(
             "FROM ne_orders | LOOKUP JOIN ne_lookup_two ON id | RENAME items AS i | NESTED_EXPAND i | KEEP id, i.qty, i.sku"

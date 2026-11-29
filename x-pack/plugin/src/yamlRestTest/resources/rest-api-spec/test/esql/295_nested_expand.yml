@@ -259,6 +259,24 @@ setup:
   - match: { values.1: ["a", 2] }
 
 ---
+"NESTED_EXPAND of a lookup document keeps one row per object when no child column is read":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_expand_lookup_join]
+      reason: "NESTED_EXPAND over a LOOKUP JOIN is snapshot-only"
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_orders | LOOKUP JOIN ne_lookup_items ON id | NESTED_EXPAND items | KEEP id | SORT id | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: ["a"] }
+  - match: { values.1: ["a"] }
+
+---
 "NESTED_ANY reads the nested objects of the lookup document":
   - requires:
       test_runner_features: [capabilities, allowed_warnings_regex]

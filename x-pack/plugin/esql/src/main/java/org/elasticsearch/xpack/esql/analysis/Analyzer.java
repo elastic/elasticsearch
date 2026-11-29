@@ -4799,7 +4799,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             UnionTypeResolutionState state
         ) {
             return plan.transformDown(NestedExpand.class, expand -> {
-                if (expand.bound() == false) {
+                if (expand.bound() == false || expand.container() != null) {
                     return expand;
                 }
                 List<Attribute> expanded = new ArrayList<>(expand.expanded());

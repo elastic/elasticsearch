@@ -110,7 +110,7 @@ public final class PruneColumns extends Rule<LogicalPlan, LogicalPlan> {
 
     /** Drops child columns nothing above the expansion reads, so their loaders and scripts do not run. */
     private static LogicalPlan pruneNestedExpand(NestedExpand expand, AttributeSet.Builder used) {
-        if (expand.bound() == false) {
+        if (expand.bound() == false || expand.container() != null) {
             return expand;
         }
         List<Attribute> kept = new ArrayList<>();

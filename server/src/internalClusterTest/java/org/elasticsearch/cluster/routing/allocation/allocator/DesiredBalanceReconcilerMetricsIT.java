@@ -196,39 +196,50 @@ public class DesiredBalanceReconcilerMetricsIT extends ESIntegTestCase {
         prepareCreate("test").setSettings(indexSettings(2, 1)).get();
         ensureGreen();
 
-        final var telemetryPlugin = getTelemetryPlugin(internalCluster().getMasterName());
+        final var masterName = internalCluster().getMasterName();
+        final var telemetryPlugin = getTelemetryPlugin(masterName);
+
+        // Wait for the last computation to finish, then for the reconciliation it submitted (ensureGreen waits for the master service
+        // queue to drain), so the iterations counter, which is only updated by reconciliation, includes every computation
+        final var allocator = (DesiredBalanceShardsAllocator) internalCluster().getInstance(ShardsAllocator.class, masterName);
+        assertBusy(() -> {
+            final var stats = allocator.getStats();
+            assertFalse(stats.computationActive());
+            assertThat(stats.computationExecuted(), equalTo(stats.computationSubmitted()));
+        });
+        ensureGreen();
+        telemetryPlugin.collect();
+
         final var reasons = Arrays.stream(DesiredBalance.ComputationFinishReason.values())
             .map(DesiredBalance.ComputationFinishReason::name)
             .collect(Collectors.toSet());
-        assertBusy(() -> {
-            for (var name : List.of(
-                DesiredBalanceMetrics.COMPUTATION_DURATION_HISTOGRAM_METRIC_NAME,
-                DesiredBalanceMetrics.COMPUTATION_ITERATIONS_HISTOGRAM_METRIC_NAME,
-                DesiredBalanceMetrics.COMPUTATION_SHARD_MOVES_HISTOGRAM_METRIC_NAME
-            )) {
-                final var measurements = telemetryPlugin.getLongHistogramMeasurement(name);
-                assertThat(name, measurements, not(empty()));
-                for (var measurement : measurements) {
-                    assertThat((String) measurement.attributes().get(DesiredBalanceMetrics.COMPUTATION_REASON_ATTRIBUTE), is(in(reasons)));
-                }
+        for (var name : List.of(
+            DesiredBalanceMetrics.COMPUTATION_DURATION_HISTOGRAM_METRIC_NAME,
+            DesiredBalanceMetrics.COMPUTATION_ITERATIONS_HISTOGRAM_METRIC_NAME,
+            DesiredBalanceMetrics.COMPUTATION_SHARD_MOVES_HISTOGRAM_METRIC_NAME
+        )) {
+            final var measurements = telemetryPlugin.getLongHistogramMeasurement(name);
+            assertThat(name, measurements, not(empty()));
+            for (var measurement : measurements) {
+                assertThat((String) measurement.attributes().get(DesiredBalanceMetrics.COMPUTATION_REASON_ATTRIBUTE), is(in(reasons)));
             }
-        });
+        }
 
-        // Sum the histogram once (the getter returns a live list), then wait for the counter, which is only updated by reconciliation,
-        // to catch up with every computation in that sum
-        final long iterationsSum = telemetryPlugin.getLongHistogramMeasurement(
+        // Per-computation values rather than cumulative ones, so they sum to exactly the cumulative counter
+        final var iterationsPerComputation = telemetryPlugin.getLongHistogramMeasurement(
             DesiredBalanceMetrics.COMPUTATION_ITERATIONS_HISTOGRAM_METRIC_NAME
-        ).stream().mapToLong(Measurement::getLong).sum();
-        // Per-computation values, not the cumulative counter, so they must sum to no more than the cumulative total
-        assertBusy(() -> {
-            telemetryPlugin.collect();
-            final long totalIterations = telemetryPlugin.getLongAsyncCounterMeasurement(
-                DesiredBalanceMetrics.COMPUTATIONS_ITERATIONS_METRIC_NAME
-            ).stream().mapToLong(Measurement::getLong).max().orElseThrow();
-            assertThat(iterationsSum, lessThanOrEqualTo(totalIterations));
-        });
-        telemetryPlugin.getLongHistogramMeasurement(DesiredBalanceMetrics.COMPUTATION_ITERATIONS_HISTOGRAM_METRIC_NAME)
-            .forEach(measurement -> assertThat(measurement.getLong(), greaterThanOrEqualTo(1L)));
+        );
+        iterationsPerComputation.forEach(measurement -> assertThat(measurement.getLong(), greaterThanOrEqualTo(1L)));
+        assertThat(
+            iterationsPerComputation.stream().mapToLong(Measurement::getLong).sum(),
+            equalTo(
+                telemetryPlugin.getLongAsyncCounterMeasurement(DesiredBalanceMetrics.COMPUTATIONS_ITERATIONS_METRIC_NAME)
+                    .stream()
+                    .mapToLong(Measurement::getLong)
+                    .max()
+                    .orElseThrow()
+            )
+        );
         // the index has 2 primaries and 2 replicas, so a computation cannot move more than 4 shard copies
         telemetryPlugin.getLongHistogramMeasurement(DesiredBalanceMetrics.COMPUTATION_SHARD_MOVES_HISTOGRAM_METRIC_NAME)
             .forEach(measurement -> assertThat(measurement.getLong(), lessThanOrEqualTo(4L)));

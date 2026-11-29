@@ -878,18 +878,20 @@ public class EsqlSession {
                                 planningCpu.meteredCpu(l)
                             );
                         })
-                        .<LogicalPlan>andThen((l, p) -> LogicalPlanPostOptimizer.INSTANCE.postOptimize(
-                            p,
-                            new LogicalPostOptimizerContext(
-                                finalConfiguration,
-                                request.filter(),
-                                flags,
-                                minimumVersion,
-                                transportService,
-                                queryTask
-                            ),
-                            planningCpu.meteredCpu(l)
-                        ))
+                        .<LogicalPlan>andThen(
+                            (l, p) -> LogicalPlanPostOptimizer.INSTANCE.postOptimize(
+                                p,
+                                new LogicalPostOptimizerContext(
+                                    finalConfiguration,
+                                    request.filter(),
+                                    flags,
+                                    minimumVersion,
+                                    transportService,
+                                    queryTask
+                                ),
+                                planningCpu.meteredCpu(l)
+                            )
+                        )
                         .<Result>andThen((l, p) -> {
                             columnMetadata.set(
                                 createColumnMetadata(

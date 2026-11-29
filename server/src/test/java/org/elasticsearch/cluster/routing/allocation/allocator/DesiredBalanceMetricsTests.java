@@ -15,11 +15,13 @@ import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 
+import java.util.Locale;
 import java.util.Map;
 
 import static org.elasticsearch.cluster.routing.allocation.allocator.DesiredBalanceStatsTests.randomDesiredBalanceStats;
 import static org.elasticsearch.telemetry.RecordingMeterRegistry.measures;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.hasSize;
 
 public class DesiredBalanceMetricsTests extends ESTestCase {
 
@@ -44,6 +46,36 @@ public class DesiredBalanceMetricsTests extends ESTestCase {
         assertEquals(0, metrics.unassignedShards());
         assertEquals(0, metrics.undesiredAllocations());
         assertSame(desiredBalanceStats, metrics.desiredBalanceStats()); // not zeroed out
+    }
+
+    public void testComputationHistogramsAreAttributedWithFinishReason() {
+        RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
+        DesiredBalanceMetrics metrics = new DesiredBalanceMetrics(meterRegistry);
+        final var reason = randomFrom(DesiredBalance.ComputationFinishReason.values());
+        final long duration = randomNonNegativeInt();
+        final long iterations = randomNonNegativeInt();
+        final long shardMoves = randomNonNegativeInt();
+
+        metrics.recordComputation(reason, duration, iterations, shardMoves);
+
+        final var expectedAttributes = Map.<String, Object>of(
+            DesiredBalanceMetrics.COMPUTATION_REASON_ATTRIBUTE,
+            reason.name().toLowerCase(Locale.ROOT)
+        );
+        final var recorder = meterRegistry.getRecorder();
+        for (var expected : Map.of(
+            DesiredBalanceMetrics.COMPUTATION_DURATION_HISTOGRAM_METRIC_NAME,
+            duration,
+            DesiredBalanceMetrics.COMPUTATION_ITERATIONS_HISTOGRAM_METRIC_NAME,
+            iterations,
+            DesiredBalanceMetrics.COMPUTATION_SHARD_MOVES_HISTOGRAM_METRIC_NAME,
+            shardMoves
+        ).entrySet()) {
+            final var measurements = recorder.getMeasurements(InstrumentType.LONG_HISTOGRAM, expected.getKey());
+            assertThat(measurements, hasSize(1));
+            assertEquals(expected.getValue().longValue(), measurements.getFirst().getLong());
+            assertEquals(expectedAttributes, measurements.getFirst().attributes());
+        }
     }
 
     public void testMetricsAreOnlyPublishedWhenNodeIsMaster() {

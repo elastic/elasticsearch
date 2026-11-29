@@ -196,6 +196,8 @@ public class DesiredBalanceShardsAllocator implements ShardsAllocator {
                 }
 
                 final var previousDesiredBalance = new AtomicReference<DesiredBalance>();
+                final long computationStartMillis = threadPool.relativeTimeInMillis();
+                final long iterationsBefore = desiredBalanceComputer.iterations.sum();
                 recordTime(
                     cumulativeComputationTime,
                     // We set currentDesiredBalance back to INITIAL when the node stands down as master in onNoLongerMaster.
@@ -216,7 +218,18 @@ public class DesiredBalanceShardsAllocator implements ShardsAllocator {
                 computationsExecuted.inc();
 
                 final DesiredBalance currentDesiredBalance = currentDesiredBalanceRef.get();
-                if (currentDesiredBalance == DesiredBalance.NOT_MASTER || currentDesiredBalance == DesiredBalance.BECOME_MASTER_INITIAL) {
+                final boolean discarded = currentDesiredBalance == DesiredBalance.NOT_MASTER
+                    || currentDesiredBalance == DesiredBalance.BECOME_MASTER_INITIAL;
+                if (discarded == false) {
+                    // a discarded result has no meaningful finish reason or moves, so it is not recorded
+                    desiredBalanceMetrics.recordComputation(
+                        currentDesiredBalance.finishReason(),
+                        threadPool.relativeTimeInMillis() - computationStartMillis,
+                        desiredBalanceComputer.iterations.sum() - iterationsBefore,
+                        DesiredBalance.shardMovements(previousDesiredBalance.get(), currentDesiredBalance)
+                    );
+                }
+                if (discarded) {
                     logger.debug(
                         () -> Strings.format(
                             "Desired balance computation for [%s] is discarded since master has concurrently changed. "

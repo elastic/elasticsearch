@@ -442,6 +442,9 @@ public final class QuerySettings {
             if (def.snapshotOnly() && ctx.isSnapshot() == false) {
                 throw new ParsingException(setting.source(), "Setting [" + setting.name() + "] is only available in snapshot builds");
             }
+            if (def.type() != null && setting.value().resolved() == false) {
+                throw new ParsingException(setting.source(), "Setting [" + setting.name() + "] must be a constant");
+            }
             if (def.type() != null && setting.value().dataType() != def.type()) {
                 throw new ParsingException(setting.source(), "Setting [" + setting.name() + "] must be of type " + def.type());
             }

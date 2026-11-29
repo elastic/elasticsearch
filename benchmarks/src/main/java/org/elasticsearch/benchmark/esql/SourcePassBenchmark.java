@@ -44,12 +44,11 @@ import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.lucene.IndexedByShardIdFromSingleton;
 import org.elasticsearch.compute.lucene.ShardContext;
 import org.elasticsearch.compute.lucene.pass.AndStage;
-import org.elasticsearch.compute.lucene.pass.CarryingPass;
 import org.elasticsearch.compute.lucene.pass.DocColumns;
 import org.elasticsearch.compute.lucene.pass.ExpressionStage;
 import org.elasticsearch.compute.lucene.pass.NativeStage;
 import org.elasticsearch.compute.lucene.pass.PassStage;
-import org.elasticsearch.compute.lucene.pass.SharedDocColumns;
+import org.elasticsearch.compute.lucene.pass.SourcePass;
 import org.elasticsearch.compute.lucene.pass.SourcePassQuery;
 import org.elasticsearch.compute.lucene.query.DataPartitioning;
 import org.elasticsearch.compute.lucene.query.LuceneCountOperator;
@@ -108,7 +107,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *       node uses, as a field extraction followed by a filter does.</li>
  *   <li>{@code inSource}: the term query and the expression in one tree; the columns are loaded for the docs the term query
  *       matches, in windows.</li>
- *   <li>{@code afterSourceWithOutput}, {@code inSourceWithOutput} (nodes share loaded columns) and {@code inSourceWithOutputUnshared}: the expression is {@code price > 10 AND price * qty > 400}
+ *   <li>{@code afterSourceWithOutput}, {@code inSourceWithOutput} (the nodes read through one batch): the expression is {@code price > 10 AND price * qty > 400}
  *       and the query outputs both columns. The separate filter step loads each column once. The tree has a node for each
  *       conjunct, each loading what it reads, and the output loads again for the docs that pass; see the {@code LOADS}
  *       lines printed by {@link #setup()} for how many values each variant loads.</li>
@@ -196,30 +195,24 @@ public class SourcePassBenchmark {
         valuesLoaded.set(0);
         long twoOut = afterSourceWithOutput();
         long twoLoads = valuesLoaded.getAndSet(0);
-        long oneOut = inSourceWithOutputUnshared();
+        long oneOut = inSourceWithOutput();
         long oneLoads = valuesLoaded.getAndSet(0);
-        long sharedOut = inSourceWithOutput();
-        long sharedLoads = valuesLoaded.getAndSet(0);
         long carriedOut = inSourceCarried();
         long carriedLoads = valuesLoaded.getAndSet(0);
         if (carriedOut != oneOut) {
-            throw new AssertionError("with output: carried columns emitted [" + carriedOut + "], unshared [" + oneOut + "]");
-        }
-        if (sharedOut != oneOut) {
-            throw new AssertionError("with output: shared columns emitted [" + sharedOut + "], unshared [" + oneOut + "]");
+            throw new AssertionError("with output: carried columns emitted [" + carriedOut + "], reloaded [" + oneOut + "]");
         }
         if (twoOut != oneOut) {
             throw new AssertionError("with output: separate filter emitted [" + twoOut + "], in-source filter emitted [" + oneOut + "]");
         }
         System.out.printf(
-            "LOADS hits=%s matches=%d passing=%d withOutput=%d afterSourceValuesLoaded=%d inSourceUnsharedValuesLoaded=%d inSourceSharedValuesLoaded=%d inSourceCarriedValuesLoaded=%d%n",
+            "LOADS hits=%s matches=%d passing=%d withOutput=%d afterSourceValuesLoaded=%d inSourceValuesLoaded=%d inSourceCarriedValuesLoaded=%d%n",
             hits,
             native_,
             two,
             twoOut,
             twoLoads,
             oneLoads,
-            sharedLoads,
             carriedLoads
         );
     }
@@ -241,7 +234,7 @@ public class SourcePassBenchmark {
 
     @Benchmark
     public long treeNativeOnly() throws IOException {
-        return drain(operator(new SourcePassQuery(() -> NativeStage.of(termWeight), windowSize, "native")), null);
+        return drain(operator(new SourcePassQuery(() -> SourcePass.of(NativeStage.of(termWeight)), windowSize, "native")), null);
     }
 
     @Benchmark
@@ -261,9 +254,9 @@ public class SourcePassBenchmark {
     public long inSource() throws IOException {
         DocColumns columns = columns();
         SourcePassQuery query = new SourcePassQuery(
-            () -> new AndStage(
-                NativeStage.of(termWeight),
-                new ExpressionStage(new ProductAbove(PRODUCT_THRESHOLD), List.of("price", "qty"), columns)
+            () -> SourcePass.of(
+                new AndStage(NativeStage.of(termWeight), new ExpressionStage(new ProductAbove(PRODUCT_THRESHOLD), List.of("price", "qty"))),
+                columns
             ),
             windowSize,
             "filter in source"
@@ -284,10 +277,30 @@ public class SourcePassBenchmark {
         });
     }
 
-    /** The two nodes read their fields through {@link SharedDocColumns}, so a field a window already loaded is not loaded again. */
+    /** The two nodes read their fields through the batch, so a field a window already loaded is not loaded again. */
     @Benchmark
     public long inSourceWithOutput() throws IOException {
-        return inSourceWithOutput(new SharedDocColumns(columns()));
+        DocColumns columns = columns();
+        SourcePassQuery query = new SourcePassQuery(
+            () -> SourcePass.of(
+                new AndStage(
+                    NativeStage.of(termWeight),
+                    new ExpressionStage(new PriceAbove(PRICE_THRESHOLD), List.of("price")),
+                    new ExpressionStage(new ProductAbove(PRODUCT_THRESHOLD), List.of("price", "qty"))
+                ),
+                columns
+            ),
+            windowSize,
+            "filter in source, two nodes"
+        );
+        return drain(operator(query), page -> {
+            try {
+                loadOutput(page, columns);
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+            return page.getPositionCount();
+        });
     }
 
     /**
@@ -297,13 +310,12 @@ public class SourcePassBenchmark {
     @Benchmark
     public long inSourceCarried() throws IOException {
         SourcePassQuery query = new SourcePassQuery(driver -> {
-            SharedDocColumns shared = new SharedDocColumns(columns());
             PassStage root = new AndStage(
                 NativeStage.of(termWeight),
-                new ExpressionStage(new PriceAbove(PRICE_THRESHOLD), List.of("price"), shared),
-                new ExpressionStage(new ProductAbove(PRODUCT_THRESHOLD), List.of("price", "qty"), shared)
+                new ExpressionStage(new PriceAbove(PRICE_THRESHOLD), List.of("price")),
+                new ExpressionStage(new ProductAbove(PRODUCT_THRESHOLD), List.of("price", "qty"))
             );
-            return new CarryingPass(root, shared, List.of("price", "qty"), List.of(ElementType.LONG, ElementType.LONG));
+            return new SourcePass(root, columns(), List.of("price", "qty"), List.of(ElementType.LONG, ElementType.LONG));
         }, windowSize, "filter in source, carried");
         return drain(operator(query), page -> {
             if (page.getBlockCount() != 3 || page.getBlock(1).getPositionCount() != page.getPositionCount()) {
@@ -317,9 +329,9 @@ public class SourcePassBenchmark {
     @Benchmark
     public long countInSource() throws IOException {
         SourcePassQuery query = new SourcePassQuery(
-            driver -> new AndStage(
-                NativeStage.of(termWeight),
-                new ExpressionStage(new ProductAbove(PRODUCT_THRESHOLD), List.of("price", "qty"), columns())
+            driver -> SourcePass.of(
+                new AndStage(NativeStage.of(termWeight), new ExpressionStage(new ProductAbove(PRODUCT_THRESHOLD), List.of("price", "qty"))),
+                columns()
             ),
             windowSize,
             "count in source"
@@ -344,31 +356,6 @@ public class SourcePassBenchmark {
             }
             return total;
         }, true);
-    }
-
-    @Benchmark
-    public long inSourceWithOutputUnshared() throws IOException {
-        return inSourceWithOutput(columns());
-    }
-
-    private long inSourceWithOutput(DocColumns columns) throws IOException {
-        SourcePassQuery query = new SourcePassQuery(
-            () -> new AndStage(
-                NativeStage.of(termWeight),
-                new ExpressionStage(new PriceAbove(PRICE_THRESHOLD), List.of("price"), columns),
-                new ExpressionStage(new ProductAbove(PRODUCT_THRESHOLD), List.of("price", "qty"), columns)
-            ),
-            windowSize,
-            "filter in source, two nodes"
-        );
-        return drain(operator(query), page -> {
-            try {
-                loadOutput(page, columns);
-            } catch (IOException e) {
-                throw new AssertionError(e);
-            }
-            return page.getPositionCount();
-        });
     }
 
     private interface PageCount {

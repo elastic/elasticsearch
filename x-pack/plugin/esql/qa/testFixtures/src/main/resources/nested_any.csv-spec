@@ -231,6 +231,25 @@ id:keyword
 3
 ;
 
+anyChildOfALookupDocumentMatchesWhenUnmappedFieldsAreNullified
+required_capability: fn_nested_any
+required_capability: nested_expand_lookup_join
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM nested_orders
+| KEEP id
+| LOOKUP JOIN nested_orders_lookup ON id
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+3
+;
+
 anyThroughARename
 required_capability: fn_nested_any
 

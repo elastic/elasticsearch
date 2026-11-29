@@ -254,6 +254,28 @@ id:keyword | i.sku:keyword
 3          | c
 ;
 
+expandALookupDocumentAfterRenameWhenUnmappedFieldsAreNullified
+required_capability: nested_expand
+required_capability: nested_expand_lookup_join
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM nested_orders
+| KEEP id
+| LOOKUP JOIN nested_orders_lookup ON id
+| RENAME items AS i
+| NESTED_EXPAND i
+| KEEP id, i.sku
+| SORT id, i.sku
+;
+
+id:keyword | i.sku:keyword
+1          | a
+1          | b
+2          | null
+3          | c
+;
+
 expandThroughARename
 required_capability: nested_expand
 

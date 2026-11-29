@@ -181,7 +181,7 @@ final class SourcePassFixture implements Closeable {
         public void close() {}
     }
 
-    ExpressionStage expensive(DocColumns columns, BlockFactory factory) {
-        return new ExpressionStage(new ProductGreaterThan(factory, THRESHOLD), List.of("price", "quantity"), columns);
+    ExpressionStage expensive(BlockFactory factory) {
+        return new ExpressionStage(new ProductGreaterThan(factory, THRESHOLD), List.of("price", "quantity"));
     }
 }

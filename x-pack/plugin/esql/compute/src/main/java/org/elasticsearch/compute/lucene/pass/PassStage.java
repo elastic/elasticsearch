@@ -7,26 +7,21 @@
 
 package org.elasticsearch.compute.lucene.pass;
 
-import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.core.Releasable;
 
 import java.io.IOException;
 
 /**
- * A stage of the pass a source runs on each window of a shard. A node is given a window of doc ids and the docs still in play, and rejects
- * some of them. It keeps only the docs for which its predicate is true: a doc whose predicate is false or null is
- * rejected, so a node cannot be negated.
+ * A stage of the pass a source runs on each window of a shard. A stage is given the {@link Batch} of a window, narrows its
+ * {@link Selection} to the docs its predicate keeps, and asks the batch for the columns it reads. A doc whose predicate is false or
+ * null is rejected, so a stage cannot be negated.
  * <p>
- * Windows of one segment arrive in ascending order. A node reads and evaluates only the docs still in play, so what an
- * earlier node rejected costs the later ones nothing. A tree keeps per-segment state, so one driver uses it and no two
- * threads share it.
+ * Windows of one segment arrive in ascending order. A stage works on the docs still in play, so what an earlier stage rejected costs
+ * the later ones nothing. A pass keeps per-segment state, so one driver uses it and no two threads share it.
  */
 public interface PassStage extends Releasable {
-    /**
-     * Clears the bit of every doc in {@code window} that this node rejects. Bit {@code i} of {@code inPlay} is doc
-     * {@code window.from() + i}, and a bit at or past {@code window.length()} is clear on entry and stays clear.
-     */
-    void filter(DocWindow window, FixedBitSet inPlay) throws IOException;
+    /** Narrows the selection of {@code batch} to the docs this stage keeps. */
+    void run(Batch batch) throws IOException;
 
     @Override
     default void close() {}

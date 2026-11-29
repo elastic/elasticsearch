@@ -7,7 +7,6 @@
 
 package org.elasticsearch.compute.lucene.pass;
 
-import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.core.Releasables;
 
 import java.io.IOException;
@@ -26,12 +25,12 @@ public final class AndStage implements PassStage {
     }
 
     @Override
-    public void filter(DocWindow window, FixedBitSet inPlay) throws IOException {
+    public void run(Batch batch) throws IOException {
         for (PassStage child : children) {
-            if (inPlay.scanIsEmpty()) {
+            if (batch.selection().isEmpty()) {
                 return;
             }
-            child.filter(window, inPlay);
+            child.run(batch);
         }
     }
 

@@ -8,7 +8,6 @@
 package org.elasticsearch.compute.lucene.pass;
 
 import org.apache.lucene.index.LeafReaderContext;
-import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -42,8 +41,8 @@ public class ExpressionStageBreakerTests extends ComputeTestCase {
         int tripped = 0;
         for (long limit : new long[] { 1, 64, 512, 2048, 4096, 8192, 16384, 32768 }) {
             BlockFactory limited = blockFactory(ByteSizeValue.ofBytes(limit));
-            try (ExpressionStage filter = index.expensive(new SourcePassFixture.Columns(limited), limited)) {
-                filter(filter);
+            try (Batch batch = batch(new SourcePassFixture.Columns(limited)); ExpressionStage filter = index.expensive(limited)) {
+                filter(filter, batch);
             } catch (CircuitBreakingException e) {
                 tripped++;
             }
@@ -55,8 +54,8 @@ public class ExpressionStageBreakerTests extends ComputeTestCase {
     public void testACrankyBreakerNeverLeaks() {
         for (int attempt = 0; attempt < 40; attempt++) {
             testWithCrankyBlockFactory(cranky -> {
-                try (ExpressionStage filter = index.expensive(new SourcePassFixture.Columns(cranky), cranky)) {
-                    filter(filter);
+                try (Batch batch = batch(new SourcePassFixture.Columns(cranky)); ExpressionStage filter = index.expensive(cranky)) {
+                    filter(filter, batch);
                 } catch (IOException e) {
                     throw new AssertionError(e);
                 }
@@ -64,11 +63,14 @@ public class ExpressionStageBreakerTests extends ComputeTestCase {
         }
     }
 
-    private void filter(ExpressionStage filter) throws IOException {
+    private Batch batch(DocColumns columns) {
         LeafReaderContext leaf = index.reader.leaves().get(0);
-        int to = Math.min(leaf.reader().maxDoc(), 500);
-        FixedBitSet inPlay = new FixedBitSet(to);
-        inPlay.set(0, to);
-        filter.filter(new DocWindow(leaf, 0, to), inPlay);
+        Batch batch = new Batch(500, columns);
+        batch.reset(new DocWindow(leaf, 0, Math.min(leaf.reader().maxDoc(), 500)), null);
+        return batch;
+    }
+
+    private void filter(ExpressionStage filter, Batch batch) throws IOException {
+        filter.run(batch);
     }
 }

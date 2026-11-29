@@ -24,13 +24,12 @@ import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.pass.AndStage;
-import org.elasticsearch.compute.lucene.pass.CarryingPass;
 import org.elasticsearch.compute.lucene.pass.DocColumns;
 import org.elasticsearch.compute.lucene.pass.ExpressionStage;
 import org.elasticsearch.compute.lucene.pass.NativeStage;
 import org.elasticsearch.compute.lucene.pass.PassStage;
 import org.elasticsearch.compute.lucene.pass.ReaderDocColumns;
-import org.elasticsearch.compute.lucene.pass.SharedDocColumns;
+import org.elasticsearch.compute.lucene.pass.SourcePass;
 import org.elasticsearch.compute.lucene.pass.SourcePassQuery;
 import org.elasticsearch.compute.lucene.query.LuceneCountOperator;
 import org.elasticsearch.compute.lucene.query.LuceneOperator;
@@ -658,10 +657,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             }
             SourcePassQuery query = new SourcePassQuery(driverContext -> {
                 DocColumns reader = new ReaderDocColumns(driverContext, shardContext.index(), readers);
-                DocColumns columns = carriedNames.isEmpty() ? reader : new SharedDocColumns(reader);
-                PassStage expression = new ExpressionStage(evaluatorFactory.get(driverContext), fieldNames, columns);
+                PassStage expression = new ExpressionStage(evaluatorFactory.get(driverContext), fieldNames);
                 PassStage root = nativeWeight == null ? expression : new AndStage(NativeStage.of(nativeWeight), expression);
-                return carriedNames.isEmpty() ? root : new CarryingPass(root, columns, carriedNames, carriedTypes);
+                return new SourcePass(root, reader, carriedNames, carriedTypes);
             }, SOURCE_PASS_WINDOW_SIZE, description);
             return List.of(new LuceneSliceQueue.QueryAndTags(query, List.of()));
         };

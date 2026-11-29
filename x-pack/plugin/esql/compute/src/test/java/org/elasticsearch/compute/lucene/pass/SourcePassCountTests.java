@@ -117,9 +117,9 @@ public class SourcePassCountTests extends ComputeTestCase {
 
     private long count(BlockFactory factory, DataPartitioning partitioning, int limit, int drivers, String category) throws IOException {
         SourcePassQuery query = new SourcePassQuery(driver -> {
-            DocColumns columns = new DocFilterlessColumns(factory);
+            DocColumns columns = new SourcePassFixture.Columns(factory);
             PassStage native_ = NativeStage.of(weightOf(category));
-            return "a".equals(category) ? new AndStage(native_, index.expensive(columns, factory)) : native_;
+            return SourcePass.of("a".equals(category) ? new AndStage(native_, index.expensive(factory)) : native_, columns);
         }, randomFrom(37, 64, 128, 4096), "count");
         LuceneCountOperator.Factory operator = new LuceneCountOperator.Factory(
             new IndexedByShardIdFromSingleton<>(shard),
@@ -157,21 +157,6 @@ public class SourcePassCountTests extends ComputeTestCase {
             return "a".equals(category) ? categoryA : NativeStage.weight(shard.searcher(), new TermQuery(new Term("category", category)));
         } catch (IOException e) {
             throw new AssertionError(e);
-        }
-    }
-
-    /** Columns for the expression stage, loaded from doc values and charged to the given factory. */
-    private static final class DocFilterlessColumns implements DocColumns {
-        private final SourcePassFixture.Columns delegate;
-
-        private DocFilterlessColumns(BlockFactory factory) {
-            this.delegate = new SourcePassFixture.Columns(factory);
-        }
-
-        @Override
-        public org.elasticsearch.compute.data.Block load(String field, org.apache.lucene.index.LeafReaderContext leaf, int[] docs)
-            throws IOException {
-            return delegate.load(field, leaf, docs);
         }
     }
 }

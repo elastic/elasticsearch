@@ -9,7 +9,6 @@ package org.elasticsearch.compute.lucene.pass;
 
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.TermQuery;
-import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
@@ -205,7 +204,7 @@ public class SourcePassQueryDriverTests extends ComputeTestCase {
             try {
                 Tracked tree = new Tracked(NativeStage.of(NativeStage.weight(shard.searcher(), new TermQuery(new Term("category", "a")))));
                 trees.add(tree);
-                return tree;
+                return SourcePass.of(tree);
             } catch (IOException e) {
                 throw new AssertionError(e);
             }
@@ -250,8 +249,8 @@ public class SourcePassQueryDriverTests extends ComputeTestCase {
         }
 
         @Override
-        public void filter(DocWindow window, FixedBitSet inPlay) throws IOException {
-            delegate.filter(window, inPlay);
+        public void run(Batch batch) throws IOException {
+            delegate.run(batch);
         }
 
         @Override

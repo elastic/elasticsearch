@@ -7,7 +7,6 @@
 
 package org.elasticsearch.compute.lucene.pass;
 
-import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.Page;
@@ -68,18 +67,15 @@ public class ExpressionStageTests extends ComputeTestCase {
 
     private List<Integer> passing(List<Boolean[]> results) throws IOException {
         int count = results.size();
-        FixedBitSet inPlay = new FixedBitSet(count);
-        inPlay.set(0, count);
-        try (ExpressionStage filter = new ExpressionStage(new Fixed(results), List.of(), noColumns())) {
-            filter.filter(new DocWindow(null, 0, count), inPlay);
-        }
-        List<Integer> passing = new ArrayList<>();
-        for (int doc = 0; doc < count; doc++) {
-            if (inPlay.get(doc)) {
+        try (Batch batch = new Batch(count, noColumns()); ExpressionStage stage = new ExpressionStage(new Fixed(results), List.of())) {
+            batch.reset(new DocWindow(null, 0, count), null);
+            stage.run(batch);
+            List<Integer> passing = new ArrayList<>();
+            for (int doc : batch.selection().docs()) {
                 passing.add(doc);
             }
+            return passing;
         }
-        return passing;
     }
 
     private static DocColumns noColumns() {

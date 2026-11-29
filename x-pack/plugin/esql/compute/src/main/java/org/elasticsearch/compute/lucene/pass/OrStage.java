@@ -20,7 +20,6 @@ import java.util.List;
 public final class OrStage implements PassStage {
     private final List<PassStage> children;
     private FixedBitSet remaining;
-    private FixedBitSet attempt;
     private FixedBitSet kept;
 
     public OrStage(PassStage... children) {
@@ -28,27 +27,26 @@ public final class OrStage implements PassStage {
     }
 
     @Override
-    public void filter(DocWindow window, FixedBitSet inPlay) throws IOException {
-        if (remaining == null || remaining.length() != inPlay.length()) {
-            remaining = new FixedBitSet(inPlay.length());
-            attempt = new FixedBitSet(inPlay.length());
-            kept = new FixedBitSet(inPlay.length());
+    public void run(Batch batch) throws IOException {
+        Selection selection = batch.selection();
+        FixedBitSet bits = selection.bits();
+        if (remaining == null || remaining.length() != bits.length()) {
+            remaining = new FixedBitSet(bits.length());
+            kept = new FixedBitSet(bits.length());
         }
         remaining.clear();
-        remaining.or(inPlay);
+        remaining.or(bits);
         kept.clear();
         for (PassStage child : children) {
             if (remaining.scanIsEmpty()) {
                 break;
             }
-            attempt.clear();
-            attempt.or(remaining);
-            child.filter(window, attempt);
-            kept.or(attempt);
-            remaining.andNot(attempt);
+            selection.replaceBits(remaining);
+            child.run(batch);
+            kept.or(selection.bits());
+            remaining.andNot(selection.bits());
         }
-        inPlay.clear();
-        inPlay.or(kept);
+        selection.replaceBits(kept);
     }
 
     @Override

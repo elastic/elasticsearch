@@ -100,9 +100,17 @@ public class CarriedColumnsTests extends ComputeTestCase {
         List<Page> pages = new ArrayList<>();
         BlockFactory factory = blockFactory();
         DriverContext driverContext = new DriverContext(nonBreakingBigArrays(), factory, null);
-        SourceOperator operator = operator(DataPartitioning.SEGMENT, LuceneOperator.NO_LIMIT, 64, () -> category(factory, "none")).get(
-            driverContext
-        );
+        SourceOperator operator = operator(
+            DataPartitioning.SEGMENT,
+            LuceneOperator.NO_LIMIT,
+            64,
+            () -> new SourcePass(
+                category(factory, "none"),
+                new SourcePassFixture.Columns(factory),
+                List.of("quantity", "price"),
+                List.of(ElementType.LONG, ElementType.LONG)
+            )
+        ).get(driverContext);
         new TestDriverRunner().run(
             TestDriverFactory.create(driverContext, operator, List.of(), new TestResultPageSinkOperator(pages::add))
         );
@@ -217,15 +225,14 @@ public class CarriedColumnsTests extends ComputeTestCase {
         }
     }
 
-    private CarryingPass tree(BlockFactory factory) {
+    private SourcePass tree(BlockFactory factory) {
         SourcePassFixture.Columns recording = new SourcePassFixture.Columns(factory);
         recordings.add(recording);
-        SharedDocColumns columns = new SharedDocColumns(recording);
-        PassStage root = new AndStage(NativeStage.of(categoryA), index.expensive(columns, factory));
-        return new CarryingPass(root, columns, List.of("quantity", "price"), List.of(ElementType.LONG, ElementType.LONG));
+        PassStage root = new AndStage(NativeStage.of(categoryA), index.expensive(factory));
+        return new SourcePass(root, recording, List.of("quantity", "price"), List.of(ElementType.LONG, ElementType.LONG));
     }
 
-    private LuceneSourceOperator.Factory operator(DataPartitioning partitioning, int limit, int maxPageSize, Supplier<PassStage> tree) {
+    private LuceneSourceOperator.Factory operator(DataPartitioning partitioning, int limit, int maxPageSize, Supplier<SourcePass> tree) {
         SourcePassQuery query = new SourcePassQuery(driver -> tree.get(), randomFrom(37, 64, 128, 4096), "carry");
         return new LuceneSourceOperator.Factory(
             new IndexedByShardIdFromSingleton<>(shard),

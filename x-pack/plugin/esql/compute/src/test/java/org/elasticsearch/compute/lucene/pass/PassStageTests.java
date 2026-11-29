@@ -45,11 +45,13 @@ public class PassStageTests extends ComputeTestCase {
     private BlockFactory factory;
     private SourcePassFixture index;
     private int windowSize;
+    private SourcePassFixture.Columns columns;
 
     @Before
     public void buildIndex() throws IOException {
         factory = blockFactory();
         windowSize = randomFrom(37, 64, 128, 4096);
+        columns = new SourcePassFixture.Columns(factory);
         index = new SourcePassFixture();
         assertThat(index.reader.leaves().size(), equalTo(SourcePassFixture.SEGMENTS));
     }
@@ -93,13 +95,13 @@ public class PassStageTests extends ComputeTestCase {
     }
 
     public void testAnExpressionAloneEvaluatesEveryLiveDoc() throws IOException {
-        try (PassStage filter = index.expensive(new SourcePassFixture.Columns(factory), factory)) {
+        try (PassStage filter = index.expensive(factory)) {
             assertThat(passing(filter), equalTo(index.expected(index::expensive)));
         }
     }
 
     public void testANullExpressionResultDoesNotPass() throws IOException {
-        try (PassStage filter = index.expensive(new SourcePassFixture.Columns(factory), factory)) {
+        try (PassStage filter = index.expensive(factory)) {
             for (int doc : passing(filter)) {
                 assertThat(index.price[doc] != null, is(true));
             }
@@ -107,17 +109,15 @@ public class PassStageTests extends ComputeTestCase {
     }
 
     public void testANativeLeafAndAnExpressionCountTheSameDocsAsBruteForce() throws IOException {
-        SourcePassFixture.Columns columns = new SourcePassFixture.Columns(factory);
         TreeSet<Integer> expected = index.expected(doc -> index.category[doc].equals("a") && index.expensive(doc));
-        try (PassStage filter = new AndStage(index.category("a"), index.expensive(columns, factory))) {
+        try (PassStage filter = new AndStage(index.category("a"), index.expensive(factory))) {
             assertThat(passing(filter), equalTo(expected));
-            assertThat(PassRunner.count(index.reader, filter, windowSize), equalTo((long) expected.size()));
+            assertThat(count(filter), equalTo((long) expected.size()));
         }
     }
 
     public void testTheExpressionLoadsOnlyDocsTheNativeLeafKept() throws IOException {
-        SourcePassFixture.Columns columns = new SourcePassFixture.Columns(factory);
-        try (PassStage filter = new AndStage(index.category("a"), index.expensive(columns, factory))) {
+        try (PassStage filter = new AndStage(index.category("a"), index.expensive(factory))) {
             passing(filter);
         }
         assertThat(columns.loaded.isEmpty(), is(false));
@@ -129,22 +129,20 @@ public class PassStageTests extends ComputeTestCase {
     }
 
     public void testNothingIsLoadedWhenTheNativeLeafKeepsNothing() throws IOException {
-        SourcePassFixture.Columns columns = new SourcePassFixture.Columns(factory);
         try (
             PassStage filter = new AndStage(
                 NativeStage.of(index.searcher, new TermQuery(new Term("category", "none"))),
-                index.expensive(columns, factory)
+                index.expensive(factory)
             )
         ) {
             assertThat(passing(filter), is(empty()));
-            assertThat(PassRunner.count(index.reader, filter, windowSize), equalTo(0L));
+            assertThat(count(filter), equalTo(0L));
         }
         assertThat(columns.loaded, is(empty()));
     }
 
     public void testAnOrExpressionOnlySeesWhatTheOtherSideRejected() throws IOException {
-        SourcePassFixture.Columns columns = new SourcePassFixture.Columns(factory);
-        try (PassStage filter = new OrStage(index.category("a"), index.expensive(columns, factory))) {
+        try (PassStage filter = new OrStage(index.category("a"), index.expensive(factory))) {
             assertThat(passing(filter), equalTo(index.expected(doc -> index.category[doc].equals("a") || index.expensive(doc))));
         }
         assertThat(columns.loaded.isEmpty(), is(false));
@@ -154,10 +152,9 @@ public class PassStageTests extends ComputeTestCase {
     }
 
     public void testAnAndInsideAnOrKeepsTheBranchesApart() throws IOException {
-        SourcePassFixture.Columns columns = new SourcePassFixture.Columns(factory);
         try (
             PassStage filter = new OrStage(
-                new AndStage(index.category("a"), index.expensive(columns, factory)),
+                new AndStage(index.category("a"), index.expensive(factory)),
                 new AndStage(
                     index.category("b"),
                     NativeStage.of(index.searcher, SortedNumericDocValuesField.newSlowRangeQuery("quantity", 1, 5))
@@ -178,19 +175,22 @@ public class PassStageTests extends ComputeTestCase {
 
     private TreeSet<Integer> passing(PassStage filter) throws IOException {
         TreeSet<Integer> docs = new TreeSet<>();
-        PassRunner.run(index.reader, filter, windowSize, (window, passing) -> {
-            for (int bit = passing.nextSetBit(0); bit != DocIdSetIterator.NO_MORE_DOCS; bit = next(passing, bit)) {
-                docs.add(window.leaf().docBase + window.from() + bit);
-            }
-        });
+        try (SourcePass pass = SourcePass.of(filter, columns)) {
+            PassRunner.run(index.reader, pass, windowSize, (window, passing) -> {
+                for (int doc : passing.docs()) {
+                    docs.add(window.leaf().docBase + doc);
+                }
+            });
+        }
         return docs;
     }
 
-    private static int next(FixedBitSet bits, int bit) {
-        return bit + 1 < bits.length() ? bits.nextSetBit(bit + 1) : DocIdSetIterator.NO_MORE_DOCS;
+    private long count(PassStage filter) throws IOException {
+        try (SourcePass pass = SourcePass.of(filter, columns)) {
+            return PassRunner.count(index.reader, pass, windowSize);
+        }
     }
 
-    /** Counts how a native leaf walks the matching docs. */
     private static final class CountingQuery extends Query {
         private final Query in;
         private final AtomicInteger nextDocCalls = new AtomicInteger();

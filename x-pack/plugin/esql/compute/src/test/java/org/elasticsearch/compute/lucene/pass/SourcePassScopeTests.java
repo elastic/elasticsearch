@@ -14,7 +14,6 @@ import org.apache.lucene.search.LeafCollector;
 import org.apache.lucene.search.Scorable;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Weight;
-import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.core.Releasable;
@@ -49,7 +48,7 @@ public class SourcePassScopeTests extends ComputeTestCase {
             seen.add(context);
             Tree tree = new Tree();
             trees.add(tree);
-            return tree;
+            return SourcePass.of(tree);
         }, 64, "scoped");
         weight = query.createWeight(index.searcher, ScoreMode.COMPLETE_NO_SCORES, 1f);
     }
@@ -163,7 +162,7 @@ public class SourcePassScopeTests extends ComputeTestCase {
         int closes;
 
         @Override
-        public void filter(DocWindow window, FixedBitSet inPlay) {}
+        public void run(Batch batch) {}
 
         @Override
         public void close() {

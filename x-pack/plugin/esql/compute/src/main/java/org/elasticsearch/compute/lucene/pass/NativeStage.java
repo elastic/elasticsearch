@@ -19,6 +19,7 @@ import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.FixedBitSet;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -58,44 +59,51 @@ public final class NativeStage implements PassStage {
     }
 
     @Override
-    public void filter(DocWindow window, FixedBitSet inPlay) throws IOException {
+    public void run(Batch batch) throws IOException {
+        DocWindow window = batch.window();
+        Selection selection = batch.selection();
         SegmentState state = state(window);
         if (state == null) {
-            inPlay.clear();
+            selection.clear();
             return;
         }
         state.nextFrom = window.to();
         if (state.twoPhase != null) {
-            confirm(window, state, inPlay);
+            confirm(state, selection);
             return;
         }
         DocIdSetIterator iterator = state.iterator;
         if (iterator.docID() < window.from()) {
             iterator.advance(window.from());
         }
-        if (scratch == null || scratch.length() != inPlay.length()) {
-            scratch = new FixedBitSet(inPlay.length());
+        FixedBitSet bits = selection.bits();
+        if (scratch == null || scratch.length() != bits.length()) {
+            scratch = new FixedBitSet(bits.length());
         } else {
             scratch.clear();
         }
         if (iterator.docID() < window.to()) {
             iterator.intoBitSet(window.to(), scratch, window.from());
         }
-        inPlay.and(scratch);
+        selection.and(scratch);
     }
 
-    private static void confirm(DocWindow window, SegmentState state, FixedBitSet inPlay) throws IOException {
+    private static void confirm(SegmentState state, Selection selection) throws IOException {
         DocIdSetIterator approximation = state.iterator;
-        for (int bit = inPlay.nextSetBit(0); bit != DocIdSetIterator.NO_MORE_DOCS; bit = bit + 1 < inPlay.length()
-            ? inPlay.nextSetBit(bit + 1)
-            : DocIdSetIterator.NO_MORE_DOCS) {
-            int doc = window.from() + bit;
+        int[] docs = selection.docs();
+        int[] kept = new int[docs.length];
+        int next = 0;
+        for (int position = 0; position < docs.length; position++) {
+            int doc = docs[position];
             if (approximation.docID() < doc) {
                 approximation.advance(doc);
             }
-            if (approximation.docID() != doc || state.twoPhase.matches() == false) {
-                inPlay.clear(bit);
+            if (approximation.docID() == doc && state.twoPhase.matches()) {
+                kept[next++] = position;
             }
+        }
+        if (next < docs.length) {
+            selection.narrowTo(Arrays.copyOf(kept, next));
         }
     }
 

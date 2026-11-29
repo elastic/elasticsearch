@@ -7,45 +7,45 @@
 
 package org.elasticsearch.compute.lucene.pass;
 
-import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
+import org.elasticsearch.compute.data.BooleanVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.core.Releasables;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.List;
 
 /**
  * An ordinary {@link ExpressionEvaluator} used as a node of the tree. It loads only the columns it reads, and only for
  * the docs still in play, evaluates them as one page, and keeps the docs whose result is a single true value. A false,
  * null or multivalued result rejects the doc, as in {@link org.elasticsearch.compute.operator.FilterOperator}. Closing
- * the node closes the evaluator and the columns.
+ * the node closes the evaluator.
  */
 public final class ExpressionStage implements PassStage {
     private final ExpressionEvaluator evaluator;
     private final List<String> fields;
-    private final DocColumns columns;
+    private int[] kept = new int[0];
 
-    public ExpressionStage(ExpressionEvaluator evaluator, List<String> fields, DocColumns columns) {
+    public ExpressionStage(ExpressionEvaluator evaluator, List<String> fields) {
         this.evaluator = evaluator;
         this.fields = List.copyOf(fields);
-        this.columns = columns;
     }
 
     @Override
-    public void filter(DocWindow window, FixedBitSet inPlay) throws IOException {
-        int count = inPlay.cardinality();
+    public void run(Batch batch) throws IOException {
+        Selection selection = batch.selection();
+        int count = selection.count();
         if (count == 0) {
             return;
         }
-        int[] docs = PassRunner.docsInPlay(inPlay, window.from());
         Block[] blocks = new Block[fields.size()];
         boolean loaded = false;
         try {
             for (int i = 0; i < blocks.length; i++) {
-                blocks[i] = columns.load(fields.get(i), window.leaf(), docs);
+                blocks[i] = batch.column(fields.get(i));
             }
             loaded = true;
         } finally {
@@ -54,16 +54,44 @@ public final class ExpressionStage implements PassStage {
             }
         }
         try (Page page = new Page(count, blocks); BooleanBlock result = (BooleanBlock) evaluator.eval(page)) {
-            for (int i = 0; i < count; i++) {
-                if (result.isNull(i) || result.getValueCount(i) != 1 || result.getBoolean(result.getFirstValueIndex(i)) == false) {
-                    inPlay.clear(docs[i] - window.from());
+            BooleanVector vector = result.asVector();
+            if (vector != null && vector.isConstant()) {
+                if (vector.getBoolean(0) == false) {
+                    selection.narrowTo(new int[0]);
                 }
+                return;
+            }
+            if (kept.length < count) {
+                kept = new int[count];
+            }
+            int passing = 0;
+            if (vector != null) {
+                for (int i = 0; i < count; i++) {
+                    if (vector.getBoolean(i)) {
+                        kept[passing++] = i;
+                    }
+                }
+            } else {
+                for (int i = 0; i < count; i++) {
+                    if (passes(result, i)) {
+                        kept[passing++] = i;
+                    }
+                }
+            }
+            if (passing < count) {
+                selection.narrowTo(Arrays.copyOf(kept, passing));
             }
         }
     }
 
+    private static boolean passes(BooleanBlock result, int position) {
+        return result.isNull(position) == false
+            && result.getValueCount(position) == 1
+            && result.getBoolean(result.getFirstValueIndex(position));
+    }
+
     @Override
     public void close() {
-        Releasables.close(evaluator, columns);
+        evaluator.close();
     }
 }

@@ -22,7 +22,7 @@ import java.util.List;
  * driver calls {@link #bind()} around the code that builds the bulk scorer, and a tree built there takes the scope's context
  * and is owned by the scope. Closing the scope closes the trees built under it that are still open, and no others.
  * <p>
- * A tree that {@link CarriesColumns carries columns} hands the scope the columns it loaded for the docs of each window that
+ * A pass that {@link SourcePass#carries() carries columns} hands the scope the columns it loaded for the docs of each window that
  * passed. The source operator takes them with {@link #takeCarried} when it builds the page for those docs. They are kept
  * apart from the trees because the source can replace a bulk scorer, and the tree that goes with it, while it still holds docs
  * that no page has been built for.

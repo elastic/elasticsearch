@@ -15,7 +15,6 @@ import org.apache.lucene.search.Scorable;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.TotalHitCountCollectorManager;
 import org.apache.lucene.search.Weight;
-import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.After;
 import org.junit.Before;
@@ -45,7 +44,7 @@ public class SourcePassQueryLifecycleTests extends ESTestCase {
         query = new SourcePassQuery(() -> {
             Counting tree = new Counting(index, false);
             trees.add(tree);
-            return tree;
+            return SourcePass.of(tree);
         }, randomFrom(37, 64, 128), "lifecycle");
     }
 
@@ -87,7 +86,7 @@ public class SourcePassQueryLifecycleTests extends ESTestCase {
         SourcePassQuery broken = new SourcePassQuery(() -> {
             Counting tree = new Counting(index, true);
             failing.add(tree);
-            return tree;
+            return SourcePass.of(tree);
         }, 64, "broken");
         BulkScorer scorer = bulkScorer(broken, 0);
 
@@ -100,13 +99,13 @@ public class SourcePassQueryLifecycleTests extends ESTestCase {
     }
 
     public void testAFailingCloseDoesNotMaskTheScorerFailure() throws IOException {
-        SourcePassQuery query = new SourcePassQuery(() -> new Counting(index, false) {
+        SourcePassQuery query = new SourcePassQuery(() -> SourcePass.of(new Counting(index, false) {
             @Override
             public void close() {
                 super.close();
                 throw new IllegalArgumentException("close fails");
             }
-        }, 64, "close fails");
+        }), 64, "close fails");
         BulkScorer scorer = bulkScorer(query, 0);
 
         IllegalStateException failure = expectThrows(
@@ -191,11 +190,11 @@ public class SourcePassQueryLifecycleTests extends ESTestCase {
         }
 
         @Override
-        public void filter(DocWindow window, FixedBitSet inPlay) throws IOException {
+        public void run(Batch batch) throws IOException {
             if (failing) {
                 throw new IllegalStateException("the filter fails");
             }
-            delegate.filter(window, inPlay);
+            delegate.run(batch);
         }
 
         @Override

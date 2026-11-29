@@ -21,7 +21,6 @@ import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.Bits;
-import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -59,21 +58,21 @@ public final class SourcePassQuery extends Query implements Releasable {
         }
     };
 
-    private final Function<DriverContext, PassStage> tree;
+    private final Function<DriverContext, SourcePass> tree;
     private final boolean needsDriver;
     private final int windowSize;
     private final String description;
     private final OpenTrees open = new OpenTrees();
 
-    public SourcePassQuery(Supplier<PassStage> tree, int windowSize, String description) {
+    public SourcePassQuery(Supplier<SourcePass> tree, int windowSize, String description) {
         this(ignored -> tree.get(), false, windowSize, description);
     }
 
-    public SourcePassQuery(Function<DriverContext, PassStage> tree, int windowSize, String description) {
+    public SourcePassQuery(Function<DriverContext, SourcePass> tree, int windowSize, String description) {
         this(tree, true, windowSize, description);
     }
 
-    private SourcePassQuery(Function<DriverContext, PassStage> tree, boolean needsDriver, int windowSize, String description) {
+    private SourcePassQuery(Function<DriverContext, SourcePass> tree, boolean needsDriver, int windowSize, String description) {
         if (windowSize <= 0) {
             throw new IllegalArgumentException("window size must be positive, got [" + windowSize + "]");
         }
@@ -127,11 +126,11 @@ public final class SourcePassQuery extends Query implements Releasable {
         OpenTrees owner = scope == null ? open : scope.open();
         OwnedTree owned = new OwnedTree(tree.apply(scope == null ? null : scope.driverContext()), owner);
         owner.add(owned);
-        CarriesColumns carrier = scope != null && owned.root instanceof CarriesColumns carries ? carries : null;
-        if (carrier != null) {
-            scope.carriedTypes(carrier.carriedTypes());
+        boolean carries = scope != null && owned.pass.carries();
+        if (carries) {
+            scope.carriedTypes(owned.pass.carriedTypes());
         }
-        return new TreeBulkScorer(owned, context, windowSize, scope, carrier);
+        return new TreeBulkScorer(owned, context, windowSize, carries ? scope : null);
     }
 
     @Override
@@ -161,12 +160,12 @@ public final class SourcePassQuery extends Query implements Releasable {
 
     /** A tree that is closed once, whether by its scorer or by its owner, and forgets itself in the owner when it is. */
     private static final class OwnedTree implements Releasable {
-        private final PassStage root;
+        private final SourcePass pass;
         private final OpenTrees owner;
         private final AtomicBoolean closed = new AtomicBoolean();
 
-        private OwnedTree(PassStage root, OpenTrees owner) {
-            this.root = root;
+        private OwnedTree(SourcePass pass, OpenTrees owner) {
+            this.pass = pass;
             this.owner = owner;
         }
 
@@ -174,7 +173,7 @@ public final class SourcePassQuery extends Query implements Releasable {
         public void close() {
             if (closed.compareAndSet(false, true)) {
                 owner.remove(this);
-                root.close();
+                pass.close();
             }
         }
     }
@@ -183,18 +182,14 @@ public final class SourcePassQuery extends Query implements Releasable {
         private final OwnedTree owned;
         private final LeafReaderContext leaf;
         private final int windowSize;
-        private final FixedBitSet inPlay;
-        private final SourcePassScope scope;
-        private final CarriesColumns carrier;
+        private final SourcePassScope carryTo;
         private boolean exhausted;
 
-        private TreeBulkScorer(OwnedTree owned, LeafReaderContext leaf, int windowSize, SourcePassScope scope, CarriesColumns carrier) {
+        private TreeBulkScorer(OwnedTree owned, LeafReaderContext leaf, int windowSize, SourcePassScope carryTo) {
             this.owned = owned;
             this.leaf = leaf;
             this.windowSize = windowSize;
-            this.inPlay = new FixedBitSet(windowSize);
-            this.scope = scope;
-            this.carrier = carrier;
+            this.carryTo = carryTo;
         }
 
         @Override
@@ -210,14 +205,14 @@ public final class SourcePassQuery extends Query implements Releasable {
                 collector.setScorer(CONSTANT_SCORE);
                 int maxDoc = leaf.reader().maxDoc();
                 int end = Math.min(max, maxDoc);
+                Batch batch = owned.pass.batch(windowSize);
                 for (int from = min; from < end; from += windowSize) {
-                    DocWindow window = new DocWindow(leaf, from, Math.min(end, from + windowSize));
-                    PassRunner.putLiveDocsInPlay(window, acceptDocs, inPlay);
-                    owned.root.filter(window, inPlay);
-                    if (carrier != null && inPlay.scanIsEmpty() == false) {
-                        scope.carry(carrier.carry(window, PassRunner.docsInPlay(inPlay, window.from())));
+                    batch.reset(new DocWindow(leaf, from, Math.min(end, from + windowSize)), acceptDocs);
+                    owned.pass.root().run(batch);
+                    if (carryTo != null && batch.selection().isEmpty() == false) {
+                        carryTo.carry(owned.pass.carry(batch));
                     }
-                    collector.collect(new BitSetDocIdStream(inPlay, from));
+                    collector.collect(new BitSetDocIdStream(batch.selection().bits(), from));
                 }
                 completed = true;
                 if (end >= maxDoc) {

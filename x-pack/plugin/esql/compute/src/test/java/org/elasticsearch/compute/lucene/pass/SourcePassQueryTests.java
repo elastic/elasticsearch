@@ -81,7 +81,7 @@ public class SourcePassQueryTests extends ComputeTestCase {
     public void testAnOrTreeEmitsTheUnionOnceEach() throws IOException {
         IntPredicate keep = doc -> index.category[doc].equals("a") || index.expensive(doc);
         List<Integer> docs = run(DataPartitioning.SEGMENT, LuceneOperator.NO_LIMIT, between(16, 1024), () -> {
-            return new OrStage(category("a"), index.expensive(new SourcePassFixture.Columns(factory), factory));
+            return SourcePass.of(new OrStage(category("a"), index.expensive(factory)), new SourcePassFixture.Columns(factory));
         });
         assertThat(new TreeSet<>(docs), equalTo(index.expected(keep)));
         assertThat(docs, hasSize(index.expected(keep).size()));
@@ -98,12 +98,17 @@ public class SourcePassQueryTests extends ComputeTestCase {
     }
 
     public void testATreeThatKeepsNothingEmitsNothing() throws IOException {
-        List<Integer> docs = run(randomFrom(DataPartitioning.values()), LuceneOperator.NO_LIMIT, between(16, 256), () -> category("none"));
+        List<Integer> docs = run(
+            randomFrom(DataPartitioning.values()),
+            LuceneOperator.NO_LIMIT,
+            between(16, 256),
+            () -> SourcePass.of(category("none"))
+        );
         assertThat(docs, hasSize(0));
     }
 
     public void testAScoringModeIsRejectedWhenTheWeightIsCreated() {
-        SourcePassQuery query = new SourcePassQuery(() -> category("a"), 64, "scores");
+        SourcePassQuery query = new SourcePassQuery(() -> SourcePass.of(category("a")), 64, "scores");
         for (ScoreMode mode : List.of(ScoreMode.COMPLETE, ScoreMode.TOP_SCORES, ScoreMode.TOP_DOCS_WITH_SCORES)) {
             IllegalArgumentException failure = expectThrows(
                 IllegalArgumentException.class,
@@ -115,7 +120,7 @@ public class SourcePassQueryTests extends ComputeTestCase {
     }
 
     public void testAModeThatNeedsNoScoresIsAccepted() throws IOException {
-        SourcePassQuery query = new SourcePassQuery(() -> category("a"), 64, "no scores");
+        SourcePassQuery query = new SourcePassQuery(() -> SourcePass.of(category("a")), 64, "no scores");
         for (ScoreMode mode : List.of(ScoreMode.COMPLETE_NO_SCORES, ScoreMode.TOP_DOCS)) {
             assertThat(query.createWeight(shard.searcher(), mode, 1f), notNullValue());
         }
@@ -129,8 +134,8 @@ public class SourcePassQueryTests extends ComputeTestCase {
         assertThat(ExceptionsHelper.unwrap(failure, IllegalArgumentException.class), notNullValue());
     }
 
-    private Supplier<PassStage> expensiveInCategoryA() {
-        return () -> new AndStage(category("a"), index.expensive(new SourcePassFixture.Columns(factory), factory));
+    private Supplier<SourcePass> expensiveInCategoryA() {
+        return () -> SourcePass.of(new AndStage(category("a"), index.expensive(factory)), new SourcePassFixture.Columns(factory));
     }
 
     private PassStage category(String value) {
@@ -144,11 +149,11 @@ public class SourcePassQueryTests extends ComputeTestCase {
     }
 
     /** The global doc ids the operator emits, in emission order. */
-    private List<Integer> run(DataPartitioning partitioning, int limit, int maxPageSize, Supplier<PassStage> tree) throws IOException {
+    private List<Integer> run(DataPartitioning partitioning, int limit, int maxPageSize, Supplier<SourcePass> tree) throws IOException {
         return run(partitioning, limit, maxPageSize, tree, false);
     }
 
-    private List<Integer> run(DataPartitioning partitioning, int limit, int maxPageSize, Supplier<PassStage> tree, boolean needsScore)
+    private List<Integer> run(DataPartitioning partitioning, int limit, int maxPageSize, Supplier<SourcePass> tree, boolean needsScore)
         throws IOException {
         SourcePassQuery query = new SourcePassQuery(tree, randomFrom(37, 64, 128, 4096), "test");
         LuceneSourceOperator.Factory operator = new LuceneSourceOperator.Factory(

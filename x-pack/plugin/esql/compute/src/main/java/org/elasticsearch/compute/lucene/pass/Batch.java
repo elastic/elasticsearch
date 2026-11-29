@@ -7,7 +7,9 @@
 
 package org.elasticsearch.compute.lucene.pass;
 
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.Bits;
+import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -28,6 +30,7 @@ public final class Batch implements Releasable {
     private final DocColumns source;
     private final Selection selection;
     private final Map<String, Loaded> loaded = new HashMap<>();
+    private FixedBitSet competitiveDocs;
     private DocWindow window;
     private boolean closed;
 
@@ -49,6 +52,28 @@ public final class Batch implements Releasable {
 
     public Selection selection() {
         return selection;
+    }
+
+    /**
+     * Keeps in play only the docs of this window that {@code competitive} matches. The iterator only moves forward, so one iterator
+     * can restrict the consecutive windows of a segment, and it is left on the first doc at or after the end of this window.
+     */
+    public void restrictTo(DocIdSetIterator competitive) throws IOException {
+        int from = window.from();
+        if (competitive.docID() < from) {
+            competitive.advance(from);
+        }
+        if (competitive.docID() >= window.to()) {
+            selection.clear();
+            return;
+        }
+        if (competitiveDocs == null) {
+            competitiveDocs = new FixedBitSet(selection.bits().length());
+        } else {
+            competitiveDocs.clear();
+        }
+        competitive.intoBitSet(window.to(), competitiveDocs, from);
+        selection.and(competitiveDocs);
     }
 
     /** {@link #column} for each of {@code fields}, in order. The caller closes the blocks. The selection must not be empty. */

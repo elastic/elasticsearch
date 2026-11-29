@@ -31,6 +31,16 @@ public interface PassStage extends Releasable {
      */
     default void prepare(LeafReaderContext leaf) throws IOException {}
 
+    /**
+     * The first doc of {@code leaf} at or after {@code from} that this stage could keep, or {@link
+     * org.apache.lucene.search.DocIdSetIterator#NO_MORE_DOCS}. A stage that cannot tell answers {@code from}. The pass skips the
+     * windows before the answer, so it must never be later than the first doc the stage keeps. Asking moves a stage forward: later
+     * calls and windows must not start before {@code from}.
+     */
+    default int nextCandidate(LeafReaderContext leaf, int from) throws IOException {
+        return from;
+    }
+
     @Override
     default void close() {}
 }

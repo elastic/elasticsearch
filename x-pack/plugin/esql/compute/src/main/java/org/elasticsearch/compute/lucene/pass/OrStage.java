@@ -8,6 +8,7 @@
 package org.elasticsearch.compute.lucene.pass;
 
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.core.Releasables;
 
@@ -55,6 +56,15 @@ public final class OrStage implements PassStage {
         for (PassStage child : children) {
             child.prepare(leaf);
         }
+    }
+
+    @Override
+    public int nextCandidate(LeafReaderContext leaf, int from) throws IOException {
+        int candidate = DocIdSetIterator.NO_MORE_DOCS;
+        for (PassStage child : children) {
+            candidate = Math.min(candidate, child.nextCandidate(leaf, from));
+        }
+        return candidate;
     }
 
     @Override

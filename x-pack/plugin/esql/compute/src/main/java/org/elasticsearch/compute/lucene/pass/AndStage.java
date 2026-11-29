@@ -43,6 +43,15 @@ public final class AndStage implements PassStage {
     }
 
     @Override
+    public int nextCandidate(LeafReaderContext leaf, int from) throws IOException {
+        int candidate = from;
+        for (PassStage child : children) {
+            candidate = Math.max(candidate, child.nextCandidate(leaf, from));
+        }
+        return candidate;
+    }
+
+    @Override
     public void close() {
         Releasables.close(children);
     }

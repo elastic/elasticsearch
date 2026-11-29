@@ -22,6 +22,7 @@ import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.Bits;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 
@@ -29,6 +30,7 @@ import java.io.IOException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 
 /**
  * Runs a {@link PassStage} tree as a Lucene query, so a source operator reads the docs that pass it through its ordinary
@@ -60,24 +62,48 @@ public final class SourcePassQuery extends Query implements Releasable {
 
     private final Function<DriverContext, SourcePass> tree;
     private final boolean needsDriver;
+    @Nullable
+    private final ToLongFunction<LeafReaderContext> leafCost;
     private final int windowSize;
     private final String description;
     private final OpenTrees open = new OpenTrees();
 
     public SourcePassQuery(Supplier<SourcePass> tree, int windowSize, String description) {
-        this(ignored -> tree.get(), false, windowSize, description);
+        this(ignored -> tree.get(), false, null, windowSize, description);
+    }
+
+    /** {@code leafCost} is the cost the query reports for a segment, which decides how the segment is split among drivers. */
+    public SourcePassQuery(Supplier<SourcePass> tree, ToLongFunction<LeafReaderContext> leafCost, int windowSize, String description) {
+        this(ignored -> tree.get(), false, leafCost, windowSize, description);
     }
 
     public SourcePassQuery(Function<DriverContext, SourcePass> tree, int windowSize, String description) {
-        this(tree, true, windowSize, description);
+        this(tree, true, null, windowSize, description);
     }
 
-    private SourcePassQuery(Function<DriverContext, SourcePass> tree, boolean needsDriver, int windowSize, String description) {
+    /** {@code leafCost} is the cost the query reports for a segment, which decides how the segment is split among drivers. */
+    public SourcePassQuery(
+        Function<DriverContext, SourcePass> tree,
+        ToLongFunction<LeafReaderContext> leafCost,
+        int windowSize,
+        String description
+    ) {
+        this(tree, true, leafCost, windowSize, description);
+    }
+
+    private SourcePassQuery(
+        Function<DriverContext, SourcePass> tree,
+        boolean needsDriver,
+        @Nullable ToLongFunction<LeafReaderContext> leafCost,
+        int windowSize,
+        String description
+    ) {
         if (windowSize <= 0) {
             throw new IllegalArgumentException("window size must be positive, got [" + windowSize + "]");
         }
         this.tree = tree;
         this.needsDriver = needsDriver;
+        this.leafCost = leafCost;
         this.windowSize = windowSize;
         this.description = description;
     }
@@ -106,7 +132,7 @@ public final class SourcePassQuery extends Query implements Releasable {
 
                     @Override
                     public long cost() {
-                        return maxDoc;
+                        return leafCost == null ? maxDoc : leafCost.applyAsLong(context);
                     }
                 };
             }
@@ -209,16 +235,34 @@ public final class SourcePassQuery extends Query implements Releasable {
             boolean completed = false;
             try {
                 collector.setScorer(CONSTANT_SCORE);
+                DocIdSetIterator competitive = collector.competitiveIterator();
                 int maxDoc = leaf.reader().maxDoc();
                 int end = Math.min(max, maxDoc);
                 Batch batch = owned.pass.batch(windowSize);
-                for (int from = min; from < end; from += windowSize) {
-                    batch.reset(new DocWindow(leaf, from, Math.min(end, from + windowSize)), acceptDocs);
+                int from = min;
+                while (from < end) {
+                    int next = owned.pass.root().nextCandidate(leaf, from);
+                    if (competitive != null) {
+                        if (competitive.docID() < from) {
+                            competitive.advance(from);
+                        }
+                        next = Math.max(next, competitive.docID());
+                    }
+                    if (next >= end) {
+                        break;
+                    }
+                    from = next;
+                    int to = Math.min(end, from + windowSize);
+                    batch.reset(new DocWindow(leaf, from, to), acceptDocs);
+                    if (competitive != null) {
+                        batch.restrictTo(competitive);
+                    }
                     owned.pass.root().run(batch);
                     if (carryTo != null && batch.selection().isEmpty() == false) {
                         carryTo.carry(owned.pass.carry(batch));
                     }
                     collector.collect(new BitSetDocIdStream(batch.selection().bits(), from));
+                    from = to;
                 }
                 completed = true;
                 if (end >= maxDoc) {

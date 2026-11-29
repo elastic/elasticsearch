@@ -7,12 +7,14 @@
 
 package org.elasticsearch.xpack.esql.planner;
 
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.Weight;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
@@ -682,7 +684,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                     );
                 }
                 return new SourcePass(root, reader, carriedNames, carriedTypes, columns);
-            }, SOURCE_PASS_WINDOW_SIZE, description);
+            }, leaf -> nativeCost(nativeWeight, leaf), SOURCE_PASS_WINDOW_SIZE, description);
             return List.of(new LuceneSliceQueue.QueryAndTags(query, List.of()));
         };
     }
@@ -701,6 +703,22 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             )
         );
         return name;
+    }
+
+    /**
+     * What the pass costs on a segment: the docs its Lucene query matches, because the expressions run only on those, or the whole
+     * segment when it has no Lucene query. This is what decides how the segment is split among drivers.
+     */
+    private static long nativeCost(@Nullable Weight nativeWeight, LeafReaderContext leaf) {
+        if (nativeWeight == null) {
+            return leaf.reader().maxDoc();
+        }
+        try {
+            ScorerSupplier supplier = nativeWeight.scorerSupplier(leaf);
+            return supplier == null ? 0 : supplier.cost();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     /** Builds the evaluator of {@code expression} over the fields it reads, and registers a reader for each of those fields. */

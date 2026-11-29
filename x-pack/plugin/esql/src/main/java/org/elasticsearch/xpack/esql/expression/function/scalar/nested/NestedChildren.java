@@ -12,6 +12,7 @@ import org.apache.lucene.search.join.BitSetProducer;
 import org.apache.lucene.util.BitSet;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.IntVector;
@@ -20,6 +21,7 @@ import org.elasticsearch.compute.lucene.AlwaysReferencedIndexedByShardId;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -44,7 +46,9 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.IntPredicate;
@@ -92,8 +96,58 @@ public final class NestedChildren implements Releasable {
         PlannerSettings settings,
         Configuration configuration
     ) {
-        List<String> fields = paths.stream().map(p -> path + "." + p).toList();
-        IndexedByShardId<Shard> shards = shardContexts.map(shard -> {
+        IndexedByShardId<Shard> shards = shards(shardContexts, path);
+        if (paths.isEmpty()) {
+            return new Factory(shards, null);
+        }
+        List<ValuesSourceReaderOperator.FieldInfo> infos = new ArrayList<>(paths.size());
+        for (int f = 0; f < paths.size(); f++) {
+            infos.add(
+                fieldInfo(shardContexts, shards, path + "." + paths.get(f), types.get(f), unionTypes.get(f), settings, configuration)
+            );
+        }
+        // A page of PAGE_SIZE children can still hold more bytes than a page may, so the reader splits it like any other
+        return new Factory(shards, reader(shardContexts, infos, settings.valuesLoadingJumboSize(), settings));
+    }
+
+    /**
+     * One reader for each child field {@code paths}, relative to the nested field {@code path}, that hands back the field of every doc
+     * it is given in one page, keyed by the full name of the field. They load the fields as {@link #factory} does, so a pass reading
+     * them through {@code ReaderDocColumns} sees what {@link NestedChildren} reads.
+     */
+    public static Map<String, Operator.OperatorFactory> columnReaders(
+        IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shardContexts,
+        String path,
+        List<String> paths,
+        List<DataType> types,
+        List<UnionTypeEsField> unionTypes,
+        PlannerSettings settings,
+        Configuration configuration
+    ) {
+        IndexedByShardId<Shard> shards = shards(shardContexts, path);
+        Map<String, Operator.OperatorFactory> readers = new HashMap<>();
+        for (int f = 0; f < paths.size(); f++) {
+            String name = path + "." + paths.get(f);
+            ValuesSourceReaderOperator.FieldInfo info = fieldInfo(
+                shardContexts,
+                shards,
+                name,
+                types.get(f),
+                unionTypes.get(f),
+                settings,
+                configuration
+            );
+            readers.put(name, reader(shardContexts, List.of(info), ByteSizeValue.ofBytes(Long.MAX_VALUE), settings));
+        }
+        return readers;
+    }
+
+    /** The root and nested-type filters of {@code path} on each shard, built only once a shard is read. */
+    public static IndexedByShardId<Shard> shards(
+        IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shardContexts,
+        String path
+    ) {
+        return shardContexts.map(shard -> {
             if (shard instanceof EsPhysicalOperationProviders.DefaultShardContext == false) {
                 return new Shard(shard.searcher().getIndexReader(), null, null);
             }
@@ -108,62 +162,14 @@ public final class NestedChildren implements Releasable {
                 context.bitsetFilter(nested.nestedTypeFilter())
             );
         });
-        if (fields.isEmpty()) {
-            return new Factory(shards, null);
-        }
-        List<ValuesSourceReaderOperator.FieldInfo> infos = new ArrayList<>(fields.size());
-        for (int f = 0; f < fields.size(); f++) {
-            String name = fields.get(f);
-            DataType type = types.get(f);
-            UnionTypeEsField union = unionTypes.get(f);
-            infos.add(new ValuesSourceReaderOperator.FieldInfo(name, PlannerUtils.toElementType(type), false, (driverContext, shard) -> {
-                var context = (EsPhysicalOperationProviders.DefaultShardContext) shardContexts.get(shard);
-                if (type == DataType.UNSUPPORTED) {
-                    // As for a top-level column, an unsupported child reads as nulls without asking its mapper for a loader
-                    return ValuesSourceReaderOperator.LOAD_CONSTANT_NULLS;
-                }
-                MappedFieldType fieldType = context.fieldType(name);
-                if (fieldType instanceof FlattenedFieldMapper.KeyedFlattenedFieldType) {
-                    return keyChild(context, driverContext, name, type, union, settings, configuration);
-                }
-                BlockLoader loader = context.nestedChildBlockLoader(
-                    name,
-                    new BlockLoaderWarnings(driverContext, Source.EMPTY),
-                    settings.blockLoaderSizeOrdinals(),
-                    settings.blockLoaderSizeScript()
-                );
-                BitSetProducer parents = shards.get(shard).parents();
-                if (loader instanceof FallbackSyntheticSourceBlockLoader fallback) {
-                    // The child's own _ignored_source misses the values the nested object or an object above it keeps whole, so
-                    // they are read from the _source. It holds them under the paths of the field, not of an alias to it, and
-                    // under those of the fields that copy to it.
-                    Set<String> sourcePaths = context.executionContext().sourcePath(fieldType.name());
-                    loader = new NestedChildSourceBlockLoader(fallback, sourcePaths.isEmpty() ? Set.of(fieldType.name()) : sourcePaths);
-                }
-                if (fieldType instanceof AbstractScriptFieldType && parents != null) {
-                    // This shard maps the name as a runtime field, which runs on the parent rather than on the child
-                    loader = new NestedParentBlockLoader(
-                        loader,
-                        parents,
-                        context::newSourceLoader,
-                        NestedParentBlockLoader.valueBlockFactory(driverContext.blockFactory())
-                    );
-                } else if (loader.rowStrideStoredFieldSpec().requiresSource() && context.storesFilteredSource()) {
-                    driverContext.addWarning(
-                        Strings.format(
-                            "Field [%s] cannot be retrieved from the filtered _source of index [%s]; returning null",
-                            name,
-                            context.executionContext().getFullyQualifiedIndex().getName()
-                        )
-                    );
-                    loader = ConstantNull.INSTANCE;
-                }
-                if (union != null) {
-                    return context.convertedNestedChild(union, name, loader);
-                }
-                return ValuesSourceReaderOperator.load(loader);
-            }));
-        }
+    }
+
+    private static ValuesSourceReaderOperator.Factory reader(
+        IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shardContexts,
+        List<ValuesSourceReaderOperator.FieldInfo> infos,
+        ByteSizeValue jumboSize,
+        PlannerSettings settings
+    ) {
         var readers = shardContexts.map(
             s -> new ValuesSourceReaderOperator.ShardContext(
                 s.searcher().getIndexReader(),
@@ -171,19 +177,65 @@ public final class NestedChildren implements Releasable {
                 s.storedFieldsSequentialProportion()
             )
         );
-        return new Factory(
-            shards,
-            // A page of PAGE_SIZE children can still hold more bytes than a page may, so the reader splits it like any other
-            new ValuesSourceReaderOperator.Factory(
-                settings.valuesLoadingJumboSize(),
-                infos,
-                readers,
-                true,
-                0,
-                settings.sourceReservationFactor(),
-                () -> 0
-            )
-        );
+        return new ValuesSourceReaderOperator.Factory(jumboSize, infos, readers, true, 0, settings.sourceReservationFactor(), () -> 0);
+    }
+
+    private static ValuesSourceReaderOperator.FieldInfo fieldInfo(
+        IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shardContexts,
+        IndexedByShardId<Shard> shards,
+        String name,
+        DataType type,
+        @Nullable UnionTypeEsField union,
+        PlannerSettings settings,
+        Configuration configuration
+    ) {
+        return new ValuesSourceReaderOperator.FieldInfo(name, PlannerUtils.toElementType(type), false, (driverContext, shard) -> {
+            var context = (EsPhysicalOperationProviders.DefaultShardContext) shardContexts.get(shard);
+            if (type == DataType.UNSUPPORTED) {
+                // As for a top-level column, an unsupported child reads as nulls without asking its mapper for a loader
+                return ValuesSourceReaderOperator.LOAD_CONSTANT_NULLS;
+            }
+            MappedFieldType fieldType = context.fieldType(name);
+            if (fieldType instanceof FlattenedFieldMapper.KeyedFlattenedFieldType) {
+                return keyChild(context, driverContext, name, type, union, settings, configuration);
+            }
+            BlockLoader loader = context.nestedChildBlockLoader(
+                name,
+                new BlockLoaderWarnings(driverContext, Source.EMPTY),
+                settings.blockLoaderSizeOrdinals(),
+                settings.blockLoaderSizeScript()
+            );
+            BitSetProducer parents = shards.get(shard).parents();
+            if (loader instanceof FallbackSyntheticSourceBlockLoader fallback) {
+                // The child's own _ignored_source misses the values the nested object or an object above it keeps whole, so
+                // they are read from the _source. It holds them under the paths of the field, not of an alias to it, and
+                // under those of the fields that copy to it.
+                Set<String> sourcePaths = context.executionContext().sourcePath(fieldType.name());
+                loader = new NestedChildSourceBlockLoader(fallback, sourcePaths.isEmpty() ? Set.of(fieldType.name()) : sourcePaths);
+            }
+            if (fieldType instanceof AbstractScriptFieldType && parents != null) {
+                // This shard maps the name as a runtime field, which runs on the parent rather than on the child
+                loader = new NestedParentBlockLoader(
+                    loader,
+                    parents,
+                    context::newSourceLoader,
+                    NestedParentBlockLoader.valueBlockFactory(driverContext.blockFactory())
+                );
+            } else if (loader.rowStrideStoredFieldSpec().requiresSource() && context.storesFilteredSource()) {
+                driverContext.addWarning(
+                    Strings.format(
+                        "Field [%s] cannot be retrieved from the filtered _source of index [%s]; returning null",
+                        name,
+                        context.executionContext().getFullyQualifiedIndex().getName()
+                    )
+                );
+                loader = ConstantNull.INSTANCE;
+            }
+            if (union != null) {
+                return context.convertedNestedChild(union, name, loader);
+            }
+            return ValuesSourceReaderOperator.load(loader);
+        });
     }
 
     /**

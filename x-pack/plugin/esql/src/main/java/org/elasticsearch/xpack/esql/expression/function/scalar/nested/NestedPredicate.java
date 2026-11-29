@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
+import org.apache.lucene.search.MatchNoDocsQuery;
+import org.apache.lucene.search.Query;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
@@ -16,7 +18,11 @@ import org.elasticsearch.compute.lucene.query.LuceneQueryEvaluator.ShardConfig;
 import org.elasticsearch.compute.lucene.query.LuceneQueryExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.mapper.NestedObjectMapper;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryShardException;
+import org.elasticsearch.index.query.Rewriteable;
+import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -37,6 +43,7 @@ import org.elasticsearch.xpack.esql.planner.Layout;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -68,6 +75,13 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
      */
     @Nullable
     private final QueryBuilder queryBuilder;
+    /**
+     * An exact query over this nested field's child documents that every child the predicate keeps matches. A source that runs the
+     * predicate over the child documents applies it natively, and {@link #body} holds only the conjuncts it does not cover. Unlike
+     * {@link #queryBuilder} it does not decide a parent by itself. It is not serialized.
+     */
+    @Nullable
+    private final QueryBuilder childFilter;
 
     public NestedPredicate(
         Source source,
@@ -78,12 +92,26 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
         @Nullable QueryBuilder queryBuilder,
         Configuration configuration
     ) {
+        this(source, path, body, inputs, relativePaths, queryBuilder, null, configuration);
+    }
+
+    public NestedPredicate(
+        Source source,
+        String path,
+        Expression body,
+        List<Attribute> inputs,
+        List<String> relativePaths,
+        @Nullable QueryBuilder queryBuilder,
+        @Nullable QueryBuilder childFilter,
+        Configuration configuration
+    ) {
         super(source, List.of(body), configuration);
         this.path = path;
         this.body = body;
         this.inputs = List.copyOf(inputs);
         this.relativePaths = List.copyOf(relativePaths);
         this.queryBuilder = queryBuilder;
+        this.childFilter = childFilter;
     }
 
     private NestedPredicate(StreamInput in) throws IOException {
@@ -148,7 +176,52 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
     }
 
     public NestedPredicate withQueryBuilder(QueryBuilder queryBuilder) {
-        return new NestedPredicate(source(), path, body, inputs, relativePaths, queryBuilder, configuration());
+        return new NestedPredicate(source(), path, body, inputs, relativePaths, queryBuilder, childFilter, configuration());
+    }
+
+    @Nullable
+    public QueryBuilder childFilter() {
+        return childFilter;
+    }
+
+    /**
+     * Applies {@code childFilter} and replaces the body with the conjuncts it does not cover. Inputs the new body does not read are
+     * dropped, so those fields are not loaded.
+     */
+    public NestedPredicate withChildFilter(QueryBuilder childFilter, Expression body) {
+        AttributeSet used = body.references();
+        List<Attribute> keptInputs = new ArrayList<>();
+        List<String> keptPaths = new ArrayList<>();
+        for (int i = 0; i < inputs.size(); i++) {
+            if (used.contains(inputs.get(i))) {
+                keptInputs.add(inputs.get(i));
+                keptPaths.add(relativePaths.get(i));
+            }
+        }
+        return new NestedPredicate(source(), path, body, keptInputs, keptPaths, queryBuilder, childFilter, configuration());
+    }
+
+    /**
+     * {@link #childFilter} as a query over the child documents of {@code context}'s shard, built inside this nested field's scope.
+     * A single-value check treats a nested field as missing until the scope says the query matches that field's child documents.
+     * {@link SearchExecutionContext#toQuery} replaces the nested scope before it rewrites, and adds the filter that hides nested
+     * documents, which would drop the children this query has to match, so the scope is set around {@link Rewriteable#rewrite} and
+     * {@link QueryBuilder#toQuery} directly. A shard that does not map the path has no children.
+     */
+    public Query childQuery(SearchExecutionContext context) {
+        NestedObjectMapper mapper = context.nestedLookup().getNestedMappers().get(path);
+        if (mapper == null) {
+            return new MatchNoDocsQuery("unmapped nested field [" + path + "]");
+        }
+        context.nestedScope().nextLevel(mapper);
+        try {
+            Query query = Rewriteable.rewrite(childFilter, context, true).toQuery(context);
+            return query == null ? new MatchNoDocsQuery("No query left after rewrite.") : query;
+        } catch (IOException e) {
+            throw new QueryShardException(context, "failed to create nested child query: {}", e, e.getMessage());
+        } finally {
+            context.nestedScope().previousLevel();
+        }
     }
 
     /** The full names of the child fields this predicate reads. */
@@ -200,12 +273,21 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
 
     @Override
     protected NodeInfo<NestedPredicate> info() {
-        return NodeInfo.create(this, NestedPredicate::new, path, body, inputs, relativePaths, queryBuilder, configuration());
+        return NodeInfo.create(this, NestedPredicate::new, path, body, inputs, relativePaths, queryBuilder, childFilter, configuration());
     }
 
     @Override
     public NestedPredicate replaceChildren(List<Expression> newChildren) {
-        return new NestedPredicate(source(), path, newChildren.getFirst(), inputs, relativePaths, queryBuilder, configuration());
+        return new NestedPredicate(
+            source(),
+            path,
+            newChildren.getFirst(),
+            inputs,
+            relativePaths,
+            queryBuilder,
+            childFilter,
+            configuration()
+        );
     }
 
     /** The inputs are loaded from the child documents by {@link NestedChildren}, so they are not columns of the parent row. */
@@ -222,16 +304,20 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
             && body.equals(other.body)
             && inputs.equals(other.inputs)
             && relativePaths.equals(other.relativePaths)
-            && Objects.equals(queryBuilder, other.queryBuilder);
+            && Objects.equals(queryBuilder, other.queryBuilder)
+            && Objects.equals(childFilter, other.childFilter);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), path, body, inputs, relativePaths, queryBuilder);
+        return Objects.hash(super.hashCode(), path, body, inputs, relativePaths, queryBuilder, childFilter);
     }
 
     @Override
     public ExpressionEvaluator.Factory toEvaluator(EvaluatorMapper.ToEvaluator toEvaluator) {
+        if (childFilter != null) {
+            throw new IllegalStateException("a predicate with a child filter is evaluated over child documents by the source");
+        }
         if (queryBuilder != null) {
             return new LuceneQueryExpressionEvaluator.Factory(
                 toEvaluator.shardContexts().map(shard -> new ShardConfig(shard.toQuery(queryBuilder), shard.searcher()))

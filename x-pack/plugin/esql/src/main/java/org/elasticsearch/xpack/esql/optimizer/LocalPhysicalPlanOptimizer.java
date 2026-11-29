@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.ReplaceSampledStatsBySampleAndStats;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.CarryAggregatedColumnsToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.CarryLoadedColumnsToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.EnableSpatialDistancePushdown;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.EvaluateNestedPredicateInLucene;
@@ -152,7 +153,8 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
             // render. Idempotent and independent of deferred extraction (no TopN/ColumnExtractorAware
             // preconditions).
             new InjectRowPositionForRecordRef(),
-            new CarryLoadedColumnsToSource()
+            new CarryLoadedColumnsToSource(),
+            new CarryAggregatedColumnsToSource()
         );
 
         return List.of(pushdown, substitutionRules, residualFilter, fieldExtraction);

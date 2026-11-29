@@ -7,19 +7,37 @@
 
 package org.elasticsearch.compute.lucene.pass;
 
+import org.apache.lucene.document.Document;
+import org.apache.lucene.document.SortedDocValuesField;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.tests.index.RandomIndexWriter;
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.IndexedByShardIdFromSingleton;
+import org.elasticsearch.compute.lucene.query.DataPartitioning;
+import org.elasticsearch.compute.lucene.query.LuceneOperator;
+import org.elasticsearch.compute.lucene.query.LuceneSliceQueue;
+import org.elasticsearch.compute.lucene.query.LuceneSourceOperator;
+import org.elasticsearch.compute.lucene.query.LuceneSourceOperatorTests;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperatorTests;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
+import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.compute.test.ComputeTestCase;
+import org.elasticsearch.compute.test.TestDriverFactory;
+import org.elasticsearch.compute.test.TestDriverRunner;
+import org.elasticsearch.compute.test.TestResultPageSinkOperator;
+import org.elasticsearch.index.mapper.KeywordFieldMapper;
 import org.elasticsearch.index.mapper.NumberFieldMapper;
 import org.elasticsearch.index.mapper.SourceLoader;
 import org.junit.After;
@@ -32,9 +50,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
 
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 
 /**
  * {@link ReaderDocColumns} loads a column for chosen docs of one segment through the engine's own
@@ -102,6 +123,61 @@ public class ReaderDocColumnsTests extends ComputeTestCase {
                         long expected = index.quantity[leaf.docBase + docs[position]];
                         assertThat(quantities.getLong(quantities.getFirstValueIndex(position)), equalTo(expected));
                     }
+                }
+            }
+        }
+    }
+
+    public void testAKeywordIsLoadedAsOrdinalsWheneverAFieldExtractionLoadsItAsOrdinals() throws IOException {
+        KeywordFieldMapper.KeywordFieldType keyword = new KeywordFieldMapper.KeywordFieldType("kw");
+        try (Directory directory = newDirectory()) {
+            IndexReader reader;
+            try (RandomIndexWriter writer = new RandomIndexWriter(random(), directory)) {
+                Document doc = new Document();
+                for (int i = 0; i < 500; i++) {
+                    doc.clear();
+                    doc.add(new SortedDocValuesField("kw", new BytesRef("kw=" + i % 7)));
+                    writer.addDocument(doc);
+                }
+                reader = writer.getReader();
+            }
+            try (reader) {
+                Operator.OperatorFactory extraction = ValuesSourceReaderOperatorTests.factory(reader, keyword, ElementType.BYTES_REF);
+                List<Page> extracted = new ArrayList<>();
+                LuceneSourceOperator.Factory source = new LuceneSourceOperator.Factory(
+                    new IndexedByShardIdFromSingleton<>(new LuceneSourceOperatorTests.MockShardContext(reader, 0)),
+                    ctx -> List.of(new LuceneSliceQueue.QueryAndTags(Queries.ALL_DOCS_INSTANCE, List.of())),
+                    DataPartitioning.SEGMENT,
+                    DataPartitioning.AutoStrategy.DEFAULT,
+                    LuceneOperator.SMALL_INDEX_BOUNDARY,
+                    1,
+                    between(16, 128),
+                    LuceneOperator.NO_LIMIT,
+                    false,
+                    () -> 0L,
+                    LuceneSliceQueue.MIN_DOCS_PER_SLICE,
+                    QueryWarnings.EMIT
+                );
+                new TestDriverRunner().run(
+                    TestDriverFactory.create(
+                        driverContext,
+                        source.get(driverContext),
+                        List.of(extraction.get(driverContext)),
+                        new TestResultPageSinkOperator(extracted::add)
+                    )
+                );
+                assertThat(extracted, is(not(empty())));
+                for (Page page : extracted) {
+                    assertThat(((BytesRefBlock) page.getBlock(1)).asOrdinals(), is(notNullValue()));
+                    page.releaseBlocks();
+                }
+
+                LeafReaderContext leaf = reader.leaves().get(0);
+                try (
+                    ReaderDocColumns columns = new ReaderDocColumns(driverContext, 0, Map.of("kw", extraction));
+                    BytesRefBlock loaded = (BytesRefBlock) columns.load("kw", leaf, sortedSample(leaf.reader().maxDoc()))
+                ) {
+                    assertThat(loaded.asOrdinals(), is(notNullValue()));
                 }
             }
         }

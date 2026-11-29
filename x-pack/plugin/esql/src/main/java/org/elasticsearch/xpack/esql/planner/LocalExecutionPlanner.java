@@ -859,7 +859,6 @@ public class LocalExecutionPlanner {
         LocalExecutionPlannerContext context,
         boolean allowPartitionedOutput
     ) {
-        var source = plan(aggregate.child(), context);
         HashAggregationOperator.ParallelConfig parallelConfig = null;
         if (parallelWorkerExecutor != null) {
             parallelConfig = new HashAggregationOperator.ParallelConfig(
@@ -873,6 +872,20 @@ public class LocalExecutionPlanner {
                     .getBytes()
             );
         }
+        if (physicalOperationProviders instanceof EsPhysicalOperationProviders esProvider
+            && aggregate.child() instanceof EsQueryExec esQuery) {
+            PhysicalOperation aggregatedBySource = esProvider.aggregatingSourcePhysicalOperation(
+                aggregate,
+                esQuery,
+                parallelConfig,
+                allowPartitionedOutput,
+                context
+            );
+            if (aggregatedBySource != null) {
+                return aggregatedBySource;
+            }
+        }
+        var source = plan(aggregate.child(), context);
         return physicalOperationProviders.groupingPhysicalOperation(aggregate, source, parallelConfig, allowPartitionedOutput, context);
     }
 

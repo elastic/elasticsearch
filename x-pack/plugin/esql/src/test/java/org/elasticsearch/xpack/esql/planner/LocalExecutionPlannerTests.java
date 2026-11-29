@@ -45,6 +45,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
 import org.elasticsearch.compute.lucene.IndexedByShardIdFromList;
 import org.elasticsearch.compute.lucene.query.DataPartitioning;
+import org.elasticsearch.compute.lucene.query.LuceneAggregatingOperator;
 import org.elasticsearch.compute.lucene.query.LuceneSourceOperator;
 import org.elasticsearch.compute.lucene.query.LuceneTopNSourceOperator;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
@@ -137,6 +138,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.index.EsIndexGenerator;
 import org.elasticsearch.xpack.esql.inference.InferenceService;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
@@ -153,6 +155,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.local.CopyingLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
+import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.DistinctByExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
@@ -235,6 +238,8 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     private final ArrayList<Releasable> releasables = new ArrayList<>();
 
     private Settings settings = SETTINGS;
+
+    private Executor parallelWorkerExecutor = null;
 
     public LocalExecutionPlannerTests(@Name("estimatedRowSizeIsHuge") boolean estimatedRowSizeIsHuge) {
         this.estimatedRowSizeIsHuge = estimatedRowSizeIsHuge;
@@ -336,6 +341,86 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             () -> planner().plan("test", FoldContext.small(), PlannerSettings.DEFAULTS, sorted, EmptyIndexedByShardId.instance(), false)
         );
         assertThat(e.getMessage(), containsString("a source that runs a pass cannot sort or read a time series"));
+    }
+
+    public void testAGroupedPartialAggregationOverASourcePassIsOneOperatorThatKeepsItsParallelWorkers() throws IOException {
+        parallelWorkerExecutor = EsExecutors.DIRECT_EXECUTOR_SERVICE;
+
+        assertThat(
+            sourceOperatorFactoryOfAggregationOverAPass(AggregatorMode.INITIAL, true),
+            instanceOf(LuceneAggregatingOperator.Factory.class)
+        );
+    }
+
+    public void testAGroupedSingleAggregationOverASourcePassWithParallelWorkersStaysAfterTheSource() throws IOException {
+        parallelWorkerExecutor = EsExecutors.DIRECT_EXECUTOR_SERVICE;
+
+        assertThat(
+            sourceOperatorFactoryOfAggregationOverAPass(AggregatorMode.SINGLE, true),
+            instanceOf(LuceneSourceOperator.Factory.class)
+        );
+    }
+
+    public void testAGroupedSingleAggregationOverASourcePassWithoutParallelWorkersIsOneOperator() throws IOException {
+        assertThat(
+            sourceOperatorFactoryOfAggregationOverAPass(AggregatorMode.SINGLE, true),
+            instanceOf(LuceneAggregatingOperator.Factory.class)
+        );
+    }
+
+    public void testAnUngroupedSingleAggregationOverASourcePassWithParallelWorkersIsOneOperator() throws IOException {
+        parallelWorkerExecutor = EsExecutors.DIRECT_EXECUTOR_SERVICE;
+
+        assertThat(
+            sourceOperatorFactoryOfAggregationOverAPass(AggregatorMode.SINGLE, false),
+            instanceOf(LuceneAggregatingOperator.Factory.class)
+        );
+    }
+
+    private SourceOperator.SourceOperatorFactory sourceOperatorFactoryOfAggregationOverAPass(AggregatorMode mode, boolean grouped)
+        throws IOException {
+        FieldAttribute a = new FieldAttribute(
+            Source.EMPTY,
+            "a",
+            new EsField("a", DataType.INTEGER, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        FieldAttribute b = new FieldAttribute(
+            Source.EMPTY,
+            "b",
+            new EsField("b", DataType.INTEGER, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        EsQueryExec source = new EsQueryExec(
+            Source.EMPTY,
+            EsIndexGenerator.esIndex("test").name(),
+            IndexMode.STANDARD,
+            List.of(new FieldAttribute(Source.EMPTY, EsQueryExec.DOC_ID_FIELD.getName(), EsQueryExec.DOC_ID_FIELD)),
+            null,
+            null,
+            10,
+            List.of(new EsQueryExec.QueryBuilderAndTags(null, List.of())),
+            new GreaterThan(Source.EMPTY, a, b, null),
+            false,
+            List.of()
+        ).withCarriedColumns(List.of(a));
+        AggregateExec aggregate = new AggregateExec(
+            Source.EMPTY,
+            source,
+            grouped ? List.of(a) : List.of(),
+            List.of(new Alias(Source.EMPTY, "count(a)", new Count(Source.EMPTY, a))),
+            mode,
+            List.of(),
+            10
+        );
+
+        LocalExecutionPlanner.LocalExecutionPlan plan = planner().plan(
+            "test",
+            FoldContext.small(),
+            PlannerSettings.DEFAULTS,
+            aggregate,
+            EmptyIndexedByShardId.instance(),
+            false
+        );
+        return plan.driverFactories.get(0).driverSupplier().physicalOperation().sourceOperatorFactory;
     }
 
     public void testLuceneTopNSourceOperator() throws IOException {
@@ -2703,7 +2788,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             operatorFactoryRegistry,
             snapshotBuild,
             fetchOperators,
-            null, // parallelWorkerExecutor - not needed for these tests
+            parallelWorkerExecutor,
             0,    // esqlWorkerPoolSize - not needed for these tests
             MatcherWatchdog.noop(),
             TransportVersion.current(),

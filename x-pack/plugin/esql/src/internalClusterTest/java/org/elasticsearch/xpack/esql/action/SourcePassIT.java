@@ -17,9 +17,13 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.lucene.query.LuceneSourceOperator;
 import org.elasticsearch.compute.operator.DriverProfile;
+import org.elasticsearch.compute.operator.HashAggregationOperator;
 import org.elasticsearch.compute.operator.OperatorStatus;
+import org.elasticsearch.compute.operator.ParallelHashAggregationOperator;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -134,6 +138,14 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         sameRows("WHERE a > b AND mv IS NOT NULL");
     }
 
+    public void testStatsOverAFilter() {
+        sameRows("WHERE a > b | STATS c = COUNT(*), s = SUM(a), m = MAX(b)");
+    }
+
+    public void testGroupedStatsOverAFilter() {
+        sameRows("WHERE a > b | STATS c = COUNT(*) BY k | SORT k");
+    }
+
     public void testTheColumnsTheFilterLoadedAreEmittedByTheSource() {
         sameRows("WHERE a > b | KEEP id, a, b");
     }
@@ -183,67 +195,67 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testACountOfOneRunsOnTheCountSource() {
-        assertCountSource("WHERE a > b | STATS c = COUNT(1)", true);
+        assertCountSource("WHERE a > b | STATS c = COUNT(1)", "LuceneCountOperator");
     }
 
     public void testACountWithAnAggregateFilterRunsOnTheCountSource() {
-        assertCountSource("WHERE a > b | STATS c = COUNT(*) WHERE k == \"x\"", true);
+        assertCountSource("WHERE a > b | STATS c = COUNT(*) WHERE k == \"x\"", "LuceneCountOperator");
     }
 
     public void testTwoCountsRunOnTheCountSource() {
-        assertCountSource("WHERE a > b | STATS c = COUNT(*), d = COUNT(*)", true);
+        assertCountSource("WHERE a > b | STATS c = COUNT(*), d = COUNT(*)", "LuceneCountOperator");
     }
 
     public void testACountOverAFilterThatDividesByZeroRunsOnTheCountSource() {
-        assertCountSource("WHERE a / b > 1 | STATS c = COUNT(*)", true);
+        assertCountSource("WHERE a / b > 1 | STATS c = COUNT(*)", "LuceneCountOperator");
     }
 
     public void testACountOverAFilterOnAMultivaluedFieldRunsOnTheCountSource() {
-        assertCountSource("WHERE mv > a | STATS c = COUNT(*)", true);
+        assertCountSource("WHERE mv > a | STATS c = COUNT(*)", "LuceneCountOperator");
     }
 
     public void testACountOverADisjunctionRunsOnTheCountSource() {
-        assertCountSource("WHERE a > b OR k == \"x\" | STATS c = COUNT(*)", true);
+        assertCountSource("WHERE a > b OR k == \"x\" | STATS c = COUNT(*)", "LuceneCountOperator");
     }
 
     public void testACountOverANegatedFilterRunsOnTheCountSource() {
-        assertCountSource("WHERE NOT (a > b) | STATS c = COUNT(*)", true);
+        assertCountSource("WHERE NOT (a > b) | STATS c = COUNT(*)", "LuceneCountOperator");
     }
 
     public void testACountBesideALuceneQueryRunsOnTheCountSource() {
-        assertCountSource("WHERE a > b AND k == \"x\" | STATS c = COUNT(*)", true);
+        assertCountSource("WHERE a > b AND k == \"x\" | STATS c = COUNT(*)", "LuceneCountOperator");
     }
 
     public void testACountOverAFilterThatRejectsEverythingRunsOnTheCountSource() {
-        assertCountSource("WHERE a > b AND a < b | STATS c = COUNT(*)", true);
+        assertCountSource("WHERE a > b AND a < b | STATS c = COUNT(*)", "LuceneCountOperator");
     }
 
     public void testACountOfAFieldStaysOnTheRowSource() {
-        assertCountSource("WHERE a > b | STATS c = COUNT(a)", false);
+        assertCountSource("WHERE a > b | STATS c = COUNT(a)", "LuceneAggregatingOperator");
     }
 
     public void testACountOfAMultivaluedFieldStaysOnTheRowSource() {
-        assertCountSource("WHERE a > b | STATS c = COUNT(mv)", false);
+        assertCountSource("WHERE a > b | STATS c = COUNT(mv)", "LuceneAggregatingOperator");
     }
 
     public void testACountBesideAnotherAggregateStaysOnTheRowSource() {
-        assertCountSource("WHERE a > b | STATS c = COUNT(*), s = SUM(a)", false);
+        assertCountSource("WHERE a > b | STATS c = COUNT(*), s = SUM(a)", "LuceneAggregatingOperator");
     }
 
     public void testAGroupedCountStaysOnTheRowSource() {
-        assertCountSource("WHERE a > b | STATS c = COUNT(*) BY k | SORT k", false);
+        assertCountSource("WHERE a > b | STATS c = COUNT(*) BY k | SORT k", "LuceneAggregatingOperator");
     }
 
     public void testADistinctCountStaysOnTheRowSource() {
-        assertCountSource("WHERE a > b | STATS c = COUNT_DISTINCT(k)", false);
+        assertCountSource("WHERE a > b | STATS c = COUNT_DISTINCT(k)", "LuceneAggregatingOperator");
     }
 
     public void testALimitBeforeTheCountStaysOnTheRowSource() {
-        assertCountSource("WHERE a > b | LIMIT 10 | STATS c = COUNT(*)", false);
+        assertCountSource("WHERE a > b | LIMIT 10 | STATS c = COUNT(*)", "LuceneSourceOperator");
     }
 
     public void testAnMvExpandBeforeTheCountStaysOnTheRowSource() {
-        assertCountSource("WHERE a > b | MV_EXPAND mv | STATS c = COUNT(*)", false);
+        assertCountSource("WHERE a > b | MV_EXPAND mv | STATS c = COUNT(*)", "LuceneSourceOperator");
     }
 
     public void testSeveralConjunctsOnDifferentFieldsMatchTheSeparateFilter() {
@@ -342,6 +354,27 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         samePipeline("EVAL x = a + b | STATS s = SUM(x), c = COUNT(*) BY k | SORT k");
     }
 
+    public void testAFilterFreeEvalBeforeAStatsIsAggregatedByTheSource() {
+        for (String stats : List.of("STATS s = SUM(x)", "STATS s = SUM(x), c = COUNT(*), m = MAX(a) BY k")) {
+            String query = "FROM " + INDEX + " | EVAL x = a * 2 + b | " + stats;
+            List<List<String>> drivers = operatorsByDriver(query, true);
+            assertTrue(drivers.stream().anyMatch(operators -> operators.stream().anyMatch(o -> o.startsWith("LuceneAggregatingOperator"))));
+            assertTrue(drivers.stream().flatMap(List::stream).noneMatch(o -> o.startsWith("EvalOperator")));
+            assertTrue(
+                operatorsByDriver(query, false).stream().noneMatch(operators -> operators.stream().anyMatch(o -> o.startsWith("LuceneAgg")))
+            );
+            assertThat(stats, sorted(rows(query, true)), equalTo(sorted(rows(query, false))));
+        }
+    }
+
+    public void testAStatsWithNothingForThePassToDoIsNotAggregatedByTheSource() {
+        String query = "FROM " + INDEX + " | STATS s = SUM(a) BY k";
+        assertTrue(
+            operatorsByDriver(query, true).stream().noneMatch(operators -> operators.stream().anyMatch(o -> o.startsWith("LuceneAgg")))
+        );
+        assertThat(sorted(rows(query, true)), equalTo(sorted(rows(query, false))));
+    }
+
     public void testAFilterFreeEvalOverNullsAndMultivalues() {
         samePipeline("EVAL x = mv + 1, y = a - b | STATS sx = SUM(x), cx = COUNT(x), sy = SUM(y)");
     }
@@ -363,15 +396,176 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testAFilterFreeEvalOverDeletedDocs() {
-        assertCountSource("EVAL x = a + b | STATS c = COUNT(*), s = SUM(x)", false);
+        assertCountSource("EVAL x = a + b | STATS c = COUNT(*), s = SUM(x)", "LuceneAggregatingOperator");
     }
 
     public void testTheSourceComputesAFilterFreeEval() {
         String query = "FROM " + INDEX + " | EVAL x = a + b | STATS s = SUM(x)";
         assertTrue(operators(query, false).stream().anyMatch(operator -> operator.startsWith("EvalOperator")));
         List<String> withThePass = operators(query, true);
-        assertTrue(withThePass.stream().anyMatch(operator -> operator.startsWith("LuceneSourceOperator")));
+        assertTrue(withThePass.stream().anyMatch(operator -> operator.startsWith("LuceneAggregatingOperator")));
         assertTrue(withThePass.stream().noneMatch(operator -> operator.startsWith("EvalOperator")));
+    }
+
+    public void testAnUngroupedStatsOfSeveralAggregates() {
+        samePipeline("WHERE a > b | STATS s = SUM(a), c = COUNT(*), m = MAX(b), n = MIN(b), v = AVG(a), cb = COUNT(b)");
+    }
+
+    public void testAnUngroupedStatsOverNullsAndMultivalues() {
+        samePipeline("WHERE a > b | STATS s = SUM(mv), c = COUNT(mv), m = MIN(mv), x = MAX(mv)");
+    }
+
+    public void testAnUngroupedStatsOverAKeyword() {
+        samePipeline("WHERE a > b | STATS m = MAX(k), c = COUNT(k)");
+    }
+
+    public void testAnUngroupedStatsWithFilteredAggregates() {
+        samePipeline("WHERE a > b | STATS s = SUM(a) WHERE b > 10, c = COUNT(*) WHERE k == \"x\"");
+    }
+
+    public void testAnUngroupedStatsOverAnEvalAndAField() {
+        samePipeline("WHERE a > b | EVAL x = a + b | STATS s = SUM(x), m = MAX(a), c = COUNT(*)");
+    }
+
+    public void testAnUngroupedStatsOverRowsThatNeverPass() {
+        samePipeline("WHERE a > b AND a < b | STATS s = SUM(a), c = COUNT(a), m = MAX(b)");
+    }
+
+    public void testAnUngroupedStatsBesideALuceneQuery() {
+        samePipeline("WHERE k == \"x\" AND a > b | STATS s = SUM(a), m = MAX(id)");
+    }
+
+    public void testAnUngroupedStatsIsAggregatedByTheSource() {
+        String query = "FROM " + INDEX + " | WHERE a > b | STATS s = SUM(a), m = MAX(b)";
+        List<List<String>> drivers = operatorsByDriver(query, true);
+        assertTrue(drivers.stream().anyMatch(operators -> operators.stream().anyMatch(o -> o.startsWith("LuceneAggregatingOperator"))));
+        for (List<String> operators : drivers) {
+            if (operators.stream().anyMatch(o -> o.startsWith("LuceneAggregatingOperator"))) {
+                assertTrue(operators.stream().noneMatch(o -> o.startsWith("LuceneSourceOperator")));
+                assertTrue(operators.stream().noneMatch(o -> o.startsWith("AggregationOperator")));
+                assertTrue(operators.stream().noneMatch(o -> o.startsWith("ValuesSourceReaderOperator")));
+            }
+        }
+        assertTrue(
+            operatorsByDriver(query, false).stream().noneMatch(operators -> operators.stream().anyMatch(o -> o.startsWith("LuceneAgg")))
+        );
+    }
+
+    public void testAGroupedStatsIsAggregatedByTheSource() {
+        String query = "FROM " + INDEX + " | WHERE a > b | STATS s = SUM(a) BY k";
+        List<List<String>> drivers = operatorsByDriver(query, true);
+        assertTrue(drivers.stream().anyMatch(operators -> operators.stream().anyMatch(o -> o.startsWith("LuceneAggregatingOperator"))));
+        for (List<String> operators : drivers) {
+            if (operators.stream().anyMatch(o -> o.startsWith("LuceneAggregatingOperator"))) {
+                assertTrue(operators.stream().noneMatch(o -> o.startsWith("LuceneSourceOperator")));
+                assertTrue(operators.stream().noneMatch(o -> o.startsWith("HashAggregationOperator")));
+                assertTrue(operators.stream().noneMatch(o -> o.startsWith("ValuesSourceReaderOperator")));
+            }
+        }
+    }
+
+    public void testAGroupedStatsByAKeyword() {
+        samePipeline("WHERE a > b | STATS s = SUM(a), c = COUNT(*), m = MAX(b) BY k | SORT k");
+    }
+
+    public void testAGroupedStatsByALongWithNulls() {
+        samePipeline("WHERE a > b | STATS c = COUNT(*), s = SUM(id) BY a | SORT a");
+    }
+
+    public void testAGroupedStatsByTwoKeys() {
+        samePipeline("WHERE a > b | STATS c = COUNT(*), m = MAX(id) BY k, a | SORT k, a");
+    }
+
+    public void testAGroupedStatsByAMultivaluedField() {
+        samePipeline("WHERE a > b | STATS c = COUNT(*), s = SUM(a) BY mv | SORT mv");
+    }
+
+    public void testAGroupedStatsByAComputedColumn() {
+        samePipeline("WHERE a > b | EVAL g = a / 10 | STATS c = COUNT(*), s = SUM(b) BY g | SORT g");
+    }
+
+    public void testAGroupedStatsOfAKeywordAggregate() {
+        samePipeline("WHERE a > b | STATS m = MAX(k), c = COUNT(k) BY a | SORT a");
+    }
+
+    public void testAGroupedStatsWithFilteredAggregates() {
+        samePipeline("WHERE a > b | STATS s = SUM(a) WHERE b > 10, c = COUNT(*) WHERE k == \"x\" BY k | SORT k");
+    }
+
+    public void testAGroupedStatsOverRowsThatNeverPass() {
+        samePipeline("WHERE a > b AND a < b | STATS c = COUNT(*), s = SUM(a) BY k | SORT k");
+    }
+
+    public void testAGroupedStatsBesideALuceneQuery() {
+        samePipeline("WHERE k == \"x\" AND a > b | STATS c = COUNT(*), m = MAX(id) BY a | SORT a");
+    }
+
+    public void testAGroupedStatsFollowedByATopOfTheGroups() {
+        samePipeline("WHERE a > b | STATS s = SUM(id) BY a | SORT s DESC | LIMIT 5");
+    }
+
+    public void testAGroupingAboveThePartitioningThresholdIsAggregatedByTheSourceAndPartitionsItsOutput() {
+        String dataNode = randomFrom(clusterService().state().nodes().getDataNodes().values()).getName();
+        String index = "source_pass_partitioned";
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate(index)
+                .setSettings(Settings.builder().put("index.routing.allocation.require._name", dataNode).put("index.number_of_shards", 2))
+                .setMapping("id", "type=integer", "a", "type=integer", "b", "type=integer")
+        );
+        int docs = between(2000, 4000);
+        BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        for (int i = 0; i < docs; i++) {
+            bulk.add(client().prepareIndex(index).setSource("id", i, "a", i % 3, "b", i % 2));
+        }
+        assertFalse(bulk.get().hasFailures());
+        String query = "FROM " + index + " | WHERE a > b | STATS c = COUNT(*), s = SUM(a) BY id | SORT id | LIMIT " + docs;
+
+        List<List<Object>> expected = null;
+        for (boolean tree : new boolean[] { false, true }) {
+            EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query);
+            request.profile(true);
+            request.acceptedPragmaRisks(true);
+            request.pragmas(
+                new QueryPragmas(
+                    Settings.builder()
+                        .put("source_pass", tree)
+                        .put(PlannerSettings.AGG_PARTITIONING_COUNT_THRESHOLD.getKey(), docs / 8)
+                        .put(PlannerSettings.PARTIAL_AGGREGATION_EMIT_KEYS_THRESHOLD.getKey(), 1)
+                        .put(QueryPragmas.TASK_CONCURRENCY.getKey(), 1)
+                        .build()
+                )
+            );
+            try (
+                EsqlQueryResponse response = client(dataNode).execute(EsqlQueryAction.INSTANCE, request).actionGet(TimeValue.THIRTY_SECONDS)
+            ) {
+                int partitionedBlocksReceived = 0;
+                boolean aggregatedBySource = false;
+                for (DriverProfile driver : response.profile().drivers()) {
+                    for (OperatorStatus operator : driver.operators()) {
+                        aggregatedBySource |= operator.operator().startsWith("LuceneAggregatingOperator");
+                        if (driver.description().contains("final") && operator.status() instanceof HashAggregationOperator.Status status) {
+                            for (var extra : status.extraFields()) {
+                                if (extra instanceof ParallelHashAggregationOperator.PartitioningStatus partitioning) {
+                                    partitionedBlocksReceived += partitioning.partitionedBlocksReceived();
+                                }
+                            }
+                        }
+                    }
+                }
+                assertThat(aggregatedBySource, equalTo(tree));
+                assertThat(partitionedBlocksReceived, greaterThan(0));
+                List<List<Object>> rows = new ArrayList<>();
+                getValuesList(response).forEach(rows::add);
+                if (expected == null) {
+                    expected = rows;
+                } else {
+                    assertThat(rows, equalTo(expected));
+                }
+            }
+        }
+        assertThat(expected.size(), greaterThan(0));
     }
 
     public void testNestedDocsAreNotReturnedByAFilterTheSourceEvaluates() {
@@ -438,6 +632,23 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
             List<String> separate = warnings(query, false);
             assertThat(where, separate, is(not(empty())));
             assertThat(where, warnings(query, true), everyItem(is(in(separate))));
+        }
+    }
+
+    public void testAnAggregationRaisesTheWarningsTheSeparatePipelineDoes() throws Exception {
+        for (String stats : List.of(
+            "STATS s = SUM(10 / (a - b))",
+            "STATS s = SUM(a) WHERE 10 / (a - b) > 1",
+            "STATS s = SUM(10 / (a - b)) BY k",
+            "STATS s = SUM(mv + a), c = COUNT(*)",
+            "STATS s = SUM(a) WHERE mv > 10 BY k"
+        )) {
+            String query = "FROM " + INDEX + " | WHERE a >= b | " + stats;
+            List<List<Object>> expected = rows(query, false);
+            List<String> separate = warnings(query, false);
+            assertThat(stats, separate, is(not(empty())));
+            assertThat(stats, sorted(rows(query, true)), equalTo(sorted(expected)));
+            assertThat(stats, new TreeSet<>(warnings(query, true)), equalTo(new TreeSet<>(separate)));
         }
     }
 
@@ -540,14 +751,19 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         return warnings;
     }
 
-    private void assertCountSource(String pipeline, boolean onCountSource) {
+    private void assertCountSource(String pipeline, String sourceOperator) {
         populateDeletedDocs();
         String query = "FROM " + DELETED_DOCS + " | " + pipeline;
         List<List<Object>> expected = rows(query, false);
         assertThat(rows(query, true), equalTo(expected));
         List<String> operators = operators(query, true);
-        assertThat(operators.stream().anyMatch(operator -> operator.startsWith("LuceneCountOperator")), is(onCountSource));
-        assertThat(operators.stream().anyMatch(operator -> operator.startsWith("LuceneSourceOperator")), is(onCountSource == false));
+        for (String candidate : List.of("LuceneCountOperator", "LuceneAggregatingOperator", "LuceneSourceOperator")) {
+            assertThat(
+                candidate,
+                operators.stream().anyMatch(operator -> operator.startsWith(candidate)),
+                is(candidate.equals(sourceOperator))
+            );
+        }
     }
 
     private void populateDeletedDocs() {
@@ -588,6 +804,19 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         assertFalse(deletes.get().hasFailures());
     }
 
+    private List<List<String>> operatorsByDriver(String query, boolean tree) {
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query);
+        request.profile(true);
+        request.pragmas(pragmas(tree));
+        List<List<String>> drivers = new ArrayList<>();
+        try (EsqlQueryResponse response = run(request)) {
+            for (DriverProfile driver : response.profile().drivers()) {
+                drivers.add(driver.operators().stream().map(OperatorStatus::operator).toList());
+            }
+        }
+        return drivers;
+    }
+
     private List<String> operators(String query, boolean tree) {
         EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query);
         request.profile(true);
@@ -601,6 +830,10 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
             }
         }
         return operators;
+    }
+
+    private static List<String> sorted(List<List<Object>> rows) {
+        return rows.stream().map(Object::toString).sorted().toList();
     }
 
     private void sameRows(String where) {

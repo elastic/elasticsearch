@@ -477,6 +477,25 @@ public class RunAwareNumericAggregationTests extends ComputeTestCase {
         assertThat(hashDescription, matchesPattern(".*runPages=[1-9][0-9]*.*"));
     }
 
+    /**
+     * A page that is one run keeps the subtotal of the page, as a page of one group did before runs. The group already holds
+     * {@code MAX_VALUE} and the next page is {@code MAX_VALUE, -MAX_VALUE}, whose subtotal is zero: adding the values to the
+     * group one by one would overflow to infinity on the first, where the subtotal leaves it finite.
+     */
+    public void testLossySumOfASingleRunPageKeepsItsSubtotal() {
+        final int[] keys = new int[5];
+        final Object[] first = { Double.MAX_VALUE, 0.0, 0.0, 0.0, 0.0 };
+        final Object[] second = { Double.MAX_VALUE, -Double.MAX_VALUE, 0.0, 0.0, 0.0 };
+        final Map<Integer, List<Object>> result = read(
+            ElementType.DOUBLE,
+            List.of(keys, keys.clone()),
+            List.of(first, second),
+            List.of(LOSSY_SUM_DOUBLE)
+        );
+        assertThat(result.get(0), equalTo(Arrays.asList((Object) Double.MAX_VALUE)));
+        assertThat(hashDescription, matchesPattern(".*runPages=[1-9][0-9]*.*"));
+    }
+
     private void check(Shape shape, ElementType type, Supplier<Object> value, List<Agg> aggs) {
         final List<int[]> keys = new ArrayList<>();
         final List<Object[]> values = new ArrayList<>();

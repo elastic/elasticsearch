@@ -277,6 +277,24 @@ setup:
   - match: { values.1: ["a"] }
 
 ---
+"NESTED_ANY over a lookup document does not return the container column":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [fn_nested_any, nested_expand_lookup_join]
+      reason: "NESTED_ANY over a LOOKUP JOIN is snapshot-only"
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_orders | LOOKUP JOIN ne_lookup_items ON id | WHERE NESTED_ANY(items.qty > 1) | LIMIT 10'
+  - length: { columns: 1 }
+  - match: { columns.0.name: id }
+  - length: { values: 1 }
+
+---
 "NESTED_ANY reads the nested objects of the lookup document":
   - requires:
       test_runner_features: [capabilities, allowed_warnings_regex]

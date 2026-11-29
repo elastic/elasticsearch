@@ -90,3 +90,28 @@ FROM uint32_pushdown
 min_u32:long | max_u32:long
 50000        | 4000000000
 ;
+
+// A comparison over arithmetic on two columns, beside a pushed equality. Only u16 is projected, so the residual reads u32 on the
+// page the reader emits. The row at u16 150 has u32 + u16 = 200150.
+uint32SourceResidualOverArithmetic
+required_capability: external_command
+dataset: uint32_pushdown: "{{uint32_pushdown}}"
+
+FROM uint32_pushdown
+| WHERE u16 == 150 AND u32 + u16 > 200100
+| KEEP u16;
+
+u16:integer
+150
+;
+
+uint32SourceResidualOverArithmeticDropsTheRow
+required_capability: external_command
+dataset: uint32_pushdown: "{{uint32_pushdown}}"
+
+FROM uint32_pushdown
+| WHERE u16 == 150 AND u32 + u16 > 200200
+| KEEP u16;
+
+u16:integer
+;

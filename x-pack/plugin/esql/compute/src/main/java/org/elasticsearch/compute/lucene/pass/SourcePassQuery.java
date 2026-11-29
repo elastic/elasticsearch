@@ -100,7 +100,7 @@ public final class SourcePassQuery extends Query implements Releasable {
                     }
 
                     @Override
-                    public BulkScorer bulkScorer() {
+                    public BulkScorer bulkScorer() throws IOException {
                         return newScorer(context);
                     }
 
@@ -118,7 +118,7 @@ public final class SourcePassQuery extends Query implements Releasable {
         };
     }
 
-    private TreeBulkScorer newScorer(LeafReaderContext context) {
+    private TreeBulkScorer newScorer(LeafReaderContext context) throws IOException {
         SourcePassScope scope = SourcePassScope.current();
         if (needsDriver && scope == null) {
             throw new IllegalStateException("a source pass tree needs the driver that builds it, but no scope is bound");
@@ -126,6 +126,12 @@ public final class SourcePassQuery extends Query implements Releasable {
         OpenTrees owner = scope == null ? open : scope.open();
         OwnedTree owned = new OwnedTree(tree.apply(scope == null ? null : scope.driverContext()), owner);
         owner.add(owned);
+        try {
+            owned.pass.root().prepare(context);
+        } catch (IOException | RuntimeException e) {
+            Releasables.closeWhileHandlingException(owned);
+            throw e;
+        }
         boolean carries = scope != null && owned.pass.carries();
         if (carries) {
             scope.carriedTypes(owned.pass.carriedTypes());

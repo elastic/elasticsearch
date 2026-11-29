@@ -7,6 +7,7 @@
 
 package org.elasticsearch.compute.lucene.pass;
 
+import org.apache.lucene.index.LeafReaderContext;
 import org.elasticsearch.core.Releasable;
 
 import java.io.IOException;
@@ -22,6 +23,13 @@ import java.io.IOException;
 public interface PassStage extends Releasable {
     /** Narrows the selection of {@code batch} to the docs this stage keeps. */
     void run(Batch batch) throws IOException;
+
+    /**
+     * Builds what this stage needs for {@code leaf} before its first window. It is called while the scorer of the pass for the leaf is
+     * being built, which is when memory that a Lucene scorer charges to the circuit breaker is charged to the owner of that scorer,
+     * who releases it. A stage that builds such a scorer on its first window instead would charge it where nobody releases it.
+     */
+    default void prepare(LeafReaderContext leaf) throws IOException {}
 
     @Override
     default void close() {}

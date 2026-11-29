@@ -7,6 +7,7 @@
 
 package org.elasticsearch.compute.lucene.pass;
 
+import org.apache.lucene.index.LeafReaderContext;
 import org.elasticsearch.core.Releasables;
 
 import java.io.IOException;
@@ -31,6 +32,13 @@ public final class AndStage implements PassStage {
                 return;
             }
             child.run(batch);
+        }
+    }
+
+    @Override
+    public void prepare(LeafReaderContext leaf) throws IOException {
+        for (PassStage child : children) {
+            child.prepare(leaf);
         }
     }
 

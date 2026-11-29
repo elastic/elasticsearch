@@ -107,6 +107,11 @@ public final class NativeStage implements PassStage {
         }
     }
 
+    @Override
+    public void prepare(LeafReaderContext leaf) throws IOException {
+        state(new DocWindow(leaf, 0, 0));
+    }
+
     private SegmentState state(DocWindow window) throws IOException {
         LeafReaderContext leaf = window.leaf();
         SegmentState state = segments.get(leaf.ord);

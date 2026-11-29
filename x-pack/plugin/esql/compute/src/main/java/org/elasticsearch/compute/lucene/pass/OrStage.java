@@ -7,6 +7,7 @@
 
 package org.elasticsearch.compute.lucene.pass;
 
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.core.Releasables;
 
@@ -47,6 +48,13 @@ public final class OrStage implements PassStage {
             remaining.andNot(selection.bits());
         }
         selection.replaceBits(kept);
+    }
+
+    @Override
+    public void prepare(LeafReaderContext leaf) throws IOException {
+        for (PassStage child : children) {
+            child.prepare(leaf);
+        }
     }
 
     @Override

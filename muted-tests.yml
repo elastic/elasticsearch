@@ -671,3 +671,8 @@ tests:
   - :server:internalClusterTest
   method: testQueryVectorBase64Parity
   issue: https://github.com/elastic/elasticsearch/issues/167830
+- class: org.elasticsearch.index.codec.vectors.cluster.ByteLloydKMeansLocalTests
+  tasks:
+  - :server:test
+  method: testKMeansNeighbors
+  issue: https://github.com/elastic/elasticsearch/issues/167986

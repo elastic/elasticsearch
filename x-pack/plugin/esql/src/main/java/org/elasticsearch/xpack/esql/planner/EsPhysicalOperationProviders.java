@@ -90,6 +90,7 @@ import org.elasticsearch.search.lookup.SearchLookup;
 import org.elasticsearch.search.lookup.SourceFilter;
 import org.elasticsearch.search.sort.SortAndFormats;
 import org.elasticsearch.search.sort.SortBuilder;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -599,7 +600,13 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         EsQueryExec esQueryExec,
         LocalExecutionPlannerContext context
     ) {
-        return sourcePassQuerySupplier(esQueryExec.query(), esQueryExec.residualFilter(), esQueryExec.carriedColumns(), context);
+        return sourcePassQuerySupplier(
+            esQueryExec.query(),
+            esQueryExec.residualFilter(),
+            esQueryExec.carriedColumns(),
+            esQueryExec.computedColumns(),
+            context
+        );
     }
 
     /** An expression a pass evaluates: how to evaluate it, and the fields it reads, in the order the evaluator expects them. */
@@ -607,13 +614,15 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
 
     /**
      * The query of a source stage that runs a pass: a {@link SourcePassQuery} that runs the Lucene {@code queryBuilder}, then evaluates
-     * {@code residual}, if there is one, on each batch of docs the query matches and loads {@code carriedColumns} for the docs that pass.
-     * Every driver builds its own tree, with its own evaluators and column readers. A count source passes no carried columns.
+     * {@code residual}, if there is one, on each batch of docs the query matches, loads {@code carriedColumns} and evaluates
+     * {@code computedColumns} for the docs that pass. Every driver builds its own tree, with its own evaluators and column readers. A
+     * count source passes neither.
      */
     public Function<org.elasticsearch.compute.lucene.ShardContext, List<LuceneSliceQueue.QueryAndTags>> sourcePassQuerySupplier(
         @Nullable QueryBuilder queryBuilder,
         @Nullable Expression residual,
         List<FieldAttribute> carriedColumns,
+        List<Alias> computedColumns,
         LocalExecutionPlannerContext context
     ) {
         // One stage for each conjunct, the ones that read fewer fields first, so a field a later conjunct reads is loaded only for the docs
@@ -630,6 +639,11 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         for (Expression conjunct : conjuncts) {
             conjunctStages.add(passExpression(conjunct, readers, nullsFiltered, context));
         }
+        List<PassExpression> computed = new ArrayList<>();
+        for (Alias alias : computedColumns) {
+            computed.add(passExpression(alias.child(), readers, nullsFiltered, context));
+        }
+        List<ElementType> computedTypes = computedColumns.stream().map(alias -> PlannerUtils.toElementType(alias.dataType())).toList();
         String description = residual == null ? "no residual filter" : residual.toString();
         List<String> carriedNames = new ArrayList<>(carriedColumns.size());
         for (FieldAttribute attribute : carriedColumns) {
@@ -659,7 +673,14 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                     stages.add(new ExpressionStage(conjunct.evaluator().get(driverContext), conjunct.fields()));
                 }
                 PassStage root = stages.size() == 1 ? stages.get(0) : new AndStage(stages.toArray(PassStage[]::new));
-                return new SourcePass(root, reader, carriedNames, carriedTypes);
+                List<SourcePass.ComputedColumn> columns = new ArrayList<>(computed.size());
+                for (int i = 0; i < computed.size(); i++) {
+                    PassExpression expression = computed.get(i);
+                    columns.add(
+                        new SourcePass.ComputedColumn(expression.evaluator().get(driverContext), expression.fields(), computedTypes.get(i))
+                    );
+                }
+                return new SourcePass(root, reader, carriedNames, carriedTypes, columns);
             }, leaf -> nativeCost(nativeWeight, leaf), SOURCE_PASS_WINDOW_SIZE, description);
             return List.of(new LuceneSliceQueue.QueryAndTags(query, List.of()));
         };

@@ -1783,12 +1783,14 @@ public class DatafeedConfig implements SimpleDiffable<DatafeedConfig>, ToXConten
 
         /**
          * The configured delayed data check, or the default when unset. ES|QL datafeeds default to disabled because the check needs
-         * a summary count column that a first-time user has not set up (g2sz.101, superseded by g2sz.102).
+         * a summary count column that a first-time user has not set up.
          */
         private DelayedDataCheckConfig effectiveDelayedDataCheckConfig() {
             if (delayedDataCheckConfig != null) {
                 return delayedDataCheckConfig;
             }
+            // TODO: remove the ES|QL branch, and the opt-out hint in DATAFEED_ESQL_DELAYED_DATA_REQUIRES_SUMMARY_COUNT_FIELD, when
+            // the DESCRIBE-based summary count rule (required for aggregated queries, optional for raw ones) replaces this default.
             return esqlQuery != null
                 ? DelayedDataCheckConfig.disabledDelayedDataCheckConfig()
                 : DelayedDataCheckConfig.defaultDelayedDataCheckConfig();

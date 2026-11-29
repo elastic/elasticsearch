@@ -133,6 +133,11 @@ public abstract class EscfColumn implements SliceableColumn {
         return validity == null;
     }
 
+    /** Returns {@code true} if at least one document in this column is present. */
+    public final boolean hasPresentDoc() {
+        return docCount > 0 && (validity == null || validity.nextSetBit(0) != DocIdSetIterator.NO_MORE_DOCS);
+    }
+
     /**
      * Returns {@code true} if any document in this column carries more than one value. Always
      * {@code false} for scalar columns; {@link EscfArrayColumn} and {@link EscfUnionColumn} override this. Used by

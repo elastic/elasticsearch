@@ -210,6 +210,34 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertTrue(col.isAbsent(0));
         assertTrue(col.isAbsent(1));
         assertEquals(SourceValueType.ABSENT, col.getTypeByte(0));
+        assertFalse(col.hasPresentDoc());
+    }
+
+    public void testHasPresentDoc() {
+        EscfColumnBuilder dense = builder();
+        dense.addBoolean(true);
+        dense.addBoolean(false);
+        assertTrue(EscfColumn.from(dense.finish(2)).hasPresentDoc());
+
+        int docCount = between(2, 200);
+        int presentDoc = between(0, docCount - 1);
+        EscfColumnBuilder sparse = builder();
+        for (int doc = 0; doc < docCount; doc++) {
+            if (doc == presentDoc) {
+                sparse.addLong(doc);
+            } else {
+                sparse.addAbsent();
+            }
+        }
+        EscfColumn sparseColumn = EscfColumn.from(sparse.finish(docCount));
+        assertFalse(sparseColumn.isDense());
+        assertTrue(sparseColumn.hasPresentDoc());
+        // a window that does not contain the present document
+        if (presentDoc > 0) {
+            assertFalse(sparseColumn.sliceInternal(0, presentDoc).hasPresentDoc());
+        }
+
+        assertFalse(EscfColumn.from(builder().finish(0)).hasPresentDoc());
     }
 
     public void testDenseColumnKeepsNullValidity() {

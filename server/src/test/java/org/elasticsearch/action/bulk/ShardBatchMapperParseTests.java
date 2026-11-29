@@ -1066,6 +1066,129 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
         }
     }
 
+    public void testFieldOnlyInDocsOfOtherShardStaysColumnar() throws IOException {
+        final boolean required = randomBoolean();
+        final String mapping = Strings.format("""
+            {
+              "dynamic": "strict",
+              "properties": {
+                "f": { "type": "boolean"%s },
+                "g": { "type": "keyword" }
+              }
+            }""", required ? ", \"nullability\": false, \"on_failure\": \"ignore\"" : "");
+
+        IndexShard shard = newShardWithMapping(mapping, COLUMNAR_SETTINGS);
+        try {
+            final BulkItemRequest[] items = new BulkItemRequest[randomIntBetween(1, 5)];
+            try (SourceBatch batch = encodeWithOtherShardDoc(items, doc("f", true, "g", "other"))) {
+                final EngineBatch[] result = new EngineBatch[1];
+                MockLog.assertThatLogger(
+                    () -> result[0] = mapBatchWithKindGate(shard, items, batch),
+                    ShardBatchMapper.class,
+                    new MockLog.UnseenEventExpectation(
+                        "no fallback",
+                        ShardBatchMapper.class.getCanonicalName(),
+                        Level.WARN,
+                        "columnar batch mapping failed on *"
+                    )
+                );
+                assertNotNull("a field that only documents of another shard have must not cause columnar fallback", result[0]);
+
+                final MappedColumns mc = result[0].columns();
+                mc.fillPrimaryTerm(1L);
+                for (int doc = 0; doc < items.length; doc++) {
+                    mc.setSeqNo(doc, doc);
+                    mc.setVersion(doc, 1L);
+                }
+                final MappedColumns.RowCursor cursor = mc.rowCursor();
+                for (int doc = 0; doc < items.length; doc++) {
+                    cursor.advance();
+                    final List<IndexableField> fields = cursor.fields();
+                    assertTrue("doc [" + doc + "]", fields.stream().noneMatch(fld -> "f".equals(fld.name())));
+                    assertTrue("doc [" + doc + "]", fields.stream().anyMatch(fld -> "g".equals(fld.name())));
+                    // nullability=false still applies to a field that no document of the batch has
+                    assertEquals("doc [" + doc + "]", required, fields.stream().anyMatch(fld -> "_ignored".equals(fld.name())));
+                }
+            }
+        } finally {
+            closeShards(shard);
+        }
+    }
+
+    public void testRequiredFieldOnlyInDocsOfOtherShardCausesColumnarFallback() throws IOException {
+        final String mapping = """
+            {
+              "dynamic": "strict",
+              "properties": {
+                "f": { "type": "boolean", "nullability": false, "on_failure": "fail" },
+                "g": { "type": "keyword" }
+              }
+            }""";
+
+        IndexShard shard = newShardWithMapping(mapping, COLUMNAR_SETTINGS);
+        try {
+            final BulkItemRequest[] items = new BulkItemRequest[randomIntBetween(1, 5)];
+            try (SourceBatch batch = encodeWithOtherShardDoc(items, doc("f", true, "g", "other"))) {
+                MockLog.assertThatLogger(
+                    () -> assertNull(mapBatchWithKindGate(shard, items, batch)),
+                    ShardBatchMapper.class,
+                    new MockLog.PatternAndExceptionSeenEventExpectation(
+                        "nullability fallback",
+                        ShardBatchMapper.class.getCanonicalName(),
+                        Level.WARN,
+                        "columnar batch mapping failed on .*",
+                        UnsupportedOperationException.class,
+                        "mapColumnBatch: nullability=false field [f] has a null or absent value"
+                    )
+                );
+            }
+        } finally {
+            closeShards(shard);
+        }
+    }
+
+    // Fills items with documents that have only the field g, and encodes them as this shard's partition of a bulk whose other
+    // partition gets otherShardDoc. The partitions share one schema, as on the coordinating node.
+    private static SourceBatch encodeWithOtherShardDoc(BulkItemRequest[] items, BytesReference otherShardDoc) throws IOException {
+        try (EscfEncoder encoder = new EscfEncoder()) {
+            final boolean otherShardFirst = randomBoolean();
+            if (otherShardFirst) {
+                encoder.addDocument(otherShardDoc, XContentType.JSON, 1);
+            }
+            for (int doc = 0; doc < items.length; doc++) {
+                items[doc] = new BulkItemRequest(doc, indexRequest("doc" + doc));
+                encoder.addDocument(doc("g", "v" + doc), XContentType.JSON, 0);
+            }
+            if (otherShardFirst == false) {
+                encoder.addDocument(otherShardDoc, XContentType.JSON, 1);
+            }
+            return encoder.buildPartition(0);
+        }
+    }
+
+    // As mapBatch, but resolves the mappers from the batch, as a shard does, so that the column kinds are checked.
+    private EngineBatch mapBatchWithKindGate(IndexShard shard, BulkItemRequest[] items, SourceBatch batch) {
+        final BatchMapperResolution resolution = ShardBatchMapper.resolveMappers(
+            batch,
+            shard.mapperService().mappingLookup(),
+            shard.indexSettings()
+        );
+        assertNotNull("the batch must resolve", resolution);
+        return releaseAfterTest(
+            ShardBatchMapper.mapColumnBatch(
+                items,
+                batch,
+                shard,
+                0,
+                items.length,
+                resolution,
+                Engine.Operation.Origin.PRIMARY,
+                recycler,
+                DocumentParsingProvider.EMPTY_INSTANCE
+            )
+        );
+    }
+
     /** A document whose {@code f} is an array of {@code count} random values of {@code type}. */
     private static BytesReference arrayDoc(String type, int count) throws IOException {
         try (XContentBuilder b = XContentFactory.jsonBuilder()) {

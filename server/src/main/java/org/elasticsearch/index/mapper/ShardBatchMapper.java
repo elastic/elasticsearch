@@ -85,7 +85,8 @@ public final class ShardBatchMapper {
      */
     public static BatchMapperResolution resolveMappers(SourceBatch batch, MappingLookup lookup, IndexSettings indexSettings) {
         ColumnSupport columnSupport = batch instanceof EscfBatch escf
-            ? (mapper, leaf) -> mapper.supportsColumnKind(escf.column(leaf).kind())
+            // A column without values has the default kind, which says nothing about the field, and no mapper maps it.
+            ? (mapper, leaf) -> escf.column(leaf).hasPresentDoc() == false || mapper.supportsColumnKind(escf.column(leaf).kind())
             : (mapper, leaf) -> true;
         return resolveMappers(batch.schema(), lookup, indexSettings, batch::isEmptyObjectColumn, columnSupport);
     }

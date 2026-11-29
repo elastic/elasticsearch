@@ -30,6 +30,7 @@ import org.elasticsearch.action.support.replication.TransportReplicationAction;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Template;
+import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -666,6 +667,102 @@ public class BatchBulkIT extends ESIntegTestCase {
                         assertNotNull(hit.getId(), field);
                         assertThat(hit.getId(), field.getValues().size(), equalTo(1));
                         assertEquals(hit.getId(), expected.doubleValue(), ((Number) field.getValue()).doubleValue(), 1e-9);
+                    }
+                }
+            }
+        );
+    }
+
+    public void testColumnarFieldOnlyInDocsOfOtherShard() {
+        final String index = "test-columnar-field-on-other-shard";
+        assertAcked(
+            indicesAdmin().prepareCreate(index)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.number_of_shards", 2)
+                        .put("index.number_of_replicas", 1)
+                        .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+                )
+                .setMapping("""
+                    {"dynamic":"strict","properties":{"host":{"type":"keyword"},"trusted":{"type":"boolean"}}}""")
+        );
+        ensureGreen(index);
+
+        final String coordinatingNode = findCoordinatingNode();
+
+        // Only the documents of shard 0 have the boolean field. The bulk has one schema for the two shards, so the batch of shard 1
+        // has a column for the field, without a value in it.
+        final IndexRouting indexRouting = IndexRouting.fromIndexMetadata(
+            clusterService().state().metadata().getProject().getIndexSafe(resolveIndex(index))
+        );
+        final int minDocsPerShard = randomIntBetween(1, 20);
+        final int[] docsPerShard = new int[2];
+        final Map<String, Boolean> sent = new LinkedHashMap<>();
+        final BulkRequest bulkRequest = new BulkRequest();
+        for (int i = 0; docsPerShard[0] < minDocsPerShard || docsPerShard[1] < minDocsPerShard; i++) {
+            final String id = "doc-" + i;
+            final int shard = indexRouting.getShard(id, null);
+            docsPerShard[shard]++;
+            final IndexRequest indexRequest = new IndexRequest(index).id(id).opType(DocWriteRequest.OpType.CREATE);
+            if (shard == 0) {
+                sent.put(id, randomBoolean());
+                indexRequest.source(XContentType.JSON, "host", "host-" + (i % 5), "trusted", sent.get(id));
+            } else {
+                sent.put(id, null);
+                indexRequest.source(XContentType.JSON, "host", "host-" + (i % 5));
+            }
+            bulkRequest.add(indexRequest);
+        }
+        final int numDocs = sent.size();
+
+        final Logger batchLogger = LogManager.getLogger(ShardBatchIndexer.class);
+        final Level origLevel = batchLogger.getLevel();
+        Loggers.setLevel(batchLogger, Level.TRACE);
+        try (var mockLog = MockLog.capture(ShardBatchIndexer.class, ShardBatchMapper.class)) {
+            for (int shard = 0; shard < 2; shard++) {
+                mockLog.addExpectation(
+                    new MockLog.SeenEventExpectation(
+                        "batch indexed on primary of shard " + shard,
+                        ShardBatchIndexer.class.getName(),
+                        Level.TRACE,
+                        "batch indexed [" + docsPerShard[shard] + "] operations on primary shard [[" + index + "][" + shard + "]]"
+                    )
+                );
+            }
+            // Also covers the replicas, which map the batch again.
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation(
+                    "no batch mapping fallback",
+                    ShardBatchMapper.class.getName(),
+                    Level.WARN,
+                    "columnar batch mapping failed*"
+                )
+            );
+
+            BulkResponse bulkResponse = client(coordinatingNode).bulk(bulkRequest).actionGet();
+            assertNoFailures(bulkResponse);
+            assertThat(bulkResponse.getItems().length, equalTo(numDocs));
+
+            mockLog.assertAllExpectationsMatched();
+        } finally {
+            Loggers.setLevel(batchLogger, origLevel);
+        }
+
+        refresh(index);
+
+        assertResponse(
+            prepareSearch(index).setQuery(QueryBuilders.matchAllQuery()).setSize(numDocs).addDocValueField("trusted"),
+            searchResponse -> {
+                assertNoFailures(searchResponse);
+                assertThat(searchResponse.getHits().getHits().length, equalTo(numDocs));
+                for (SearchHit hit : searchResponse.getHits().getHits()) {
+                    final Boolean expected = sent.get(hit.getId());
+                    final var field = hit.field("trusted");
+                    if (expected == null) {
+                        assertTrue(hit.getId(), field == null || field.getValues().isEmpty());
+                    } else {
+                        assertNotNull(hit.getId(), field);
+                        assertThat(hit.getId(), field.getValues(), equalTo(List.of(expected)));
                     }
                 }
             }

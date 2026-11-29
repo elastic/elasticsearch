@@ -2758,7 +2758,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     sharedErrorBudget
                 );
             }
-            return SourceResidualPages.wrap(pages, pushedExpressions, projectedAttributes, blockFactory, rowLimit);
+            return SourceResidualPages.wrap(pages, pushedExpressions, projectedAttributes, blockFactory, rowLimit, warningSink);
         } catch (Throwable t) {
             reader.close();
             throw t;

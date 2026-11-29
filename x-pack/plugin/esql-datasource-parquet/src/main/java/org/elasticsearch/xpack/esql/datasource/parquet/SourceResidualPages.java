@@ -7,12 +7,14 @@
 
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
+import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.FilterOperator;
 import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -28,6 +30,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.function.Consumer;
 
 /**
  * Runs a source residual on each page a parquet reader emits. The reader has already applied its native filter.
@@ -39,16 +42,20 @@ final class SourceResidualPages implements CloseableIterator<Page> {
         ParquetPushedExpressions pushed,
         List<Attribute> attributes,
         BlockFactory blockFactory,
-        int rowLimit
+        int rowLimit,
+        @Nullable Consumer<String> warningSink
     ) {
         if (pushed == null || pushed.sourceResidual().isEmpty()) {
             return pages;
         }
-        return new SourceResidualPages(pages, pushed.sourceResidual(), attributes, blockFactory, rowLimit);
+        return new SourceResidualPages(pages, pushed.sourceResidual(), attributes, blockFactory, rowLimit, warningSink);
     }
 
     private final CloseableIterator<Page> pages;
+    private final DriverContext driverContext;
     private final FilterOperator filter;
+    @Nullable
+    private final Consumer<String> warningSink;
     private Page pending;
     private boolean finished;
     private int remaining;
@@ -58,10 +65,12 @@ final class SourceResidualPages implements CloseableIterator<Page> {
         List<Expression> residual,
         List<Attribute> attributes,
         BlockFactory blockFactory,
-        int rowLimit
+        int rowLimit,
+        @Nullable Consumer<String> warningSink
     ) {
         this.pages = pages;
         this.remaining = rowLimit;
+        this.warningSink = warningSink;
         Map<String, Attribute> byName = new HashMap<>();
         for (Attribute attribute : attributes) {
             byName.put(attribute.name(), attribute);
@@ -74,7 +83,8 @@ final class SourceResidualPages implements CloseableIterator<Page> {
             return onPage;
         });
         var evaluator = EvalMapper.toEvaluator(FoldContext.small(), combined, new Layout.Builder().append(attributes).build());
-        this.filter = new FilterOperator(evaluator.get(new DriverContext(blockFactory.bigArrays(), blockFactory, null)));
+        this.driverContext = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
+        this.filter = new FilterOperator(evaluator.get(driverContext));
     }
 
     @Override
@@ -129,13 +139,32 @@ final class SourceResidualPages implements CloseableIterator<Page> {
         return kept;
     }
 
+    /**
+     * Releases the page that was filtered and not taken, and what the residual's evaluator holds. The warnings its evaluation raised
+     * go to the read's sink, or to the response headers when the read has none, because this iterator is the only owner of its
+     * context and nothing else would report them.
+     */
     @Override
     public void close() {
-        Releasables.closeExpectNoException(filter);
+        Page notTaken = pending;
+        pending = null;
         try {
-            IOUtils.close(pages);
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
+            Releasables.closeExpectNoException(notTaken == null ? () -> {} : notTaken::releaseBlocks, filter);
+            driverContext.finish();
+            for (String warning : driverContext.warnings()) {
+                if (warningSink != null) {
+                    warningSink.accept(warning);
+                } else {
+                    HeaderWarning.addWarning("{}", warning);
+                }
+            }
+            Releasables.closeExpectNoException(driverContext.getSnapshot());
+        } finally {
+            try {
+                IOUtils.close(pages);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
         }
     }
 }

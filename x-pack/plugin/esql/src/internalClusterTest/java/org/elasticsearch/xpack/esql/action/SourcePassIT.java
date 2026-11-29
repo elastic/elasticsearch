@@ -162,6 +162,26 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         assertTrue(operators.stream().noneMatch(operator -> operator.startsWith("LuceneSourceOperator")));
     }
 
+    public void testSeveralConjunctsOnDifferentFieldsMatchTheSeparateFilter() {
+        sameRows("WHERE a > 10 AND a * b > 400 AND LENGTH(k) > 1");
+    }
+
+    public void testAConjunctThatRejectsEverythingStopsTheRest() {
+        sameRows("WHERE a > 1000 AND a / b > 1");
+    }
+
+    public void testAConjunctWithNullsAndAnotherWithMultivaluesMatchTheSeparateFilter() {
+        sameRows("WHERE mv > 5 AND a > b AND a IS NOT NULL");
+    }
+
+    public void testSeveralConjunctsBesideALuceneQueryMatchTheSeparateFilter() {
+        sameRows("WHERE k == \"x\" AND a > 10 AND a * b > 400");
+    }
+
+    public void testAGroupedCountOverSeveralConjunctsMatchesTheSeparateFilter() {
+        sameRows("WHERE a > 10 AND a * b > 400 | STATS c = COUNT(*), s = SUM(b) BY k | SORT k");
+    }
+
     public void testALimitStopsTheSourceEarly() {
         String query = "FROM " + INDEX + " | WHERE a > b | LIMIT 7 | STATS c = COUNT(*)";
         long matching = (long) rows("FROM " + INDEX + " | WHERE a > b | STATS c = COUNT(*)", false).get(0).get(0);

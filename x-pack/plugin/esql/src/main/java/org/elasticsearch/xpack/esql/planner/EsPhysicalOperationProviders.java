@@ -104,6 +104,7 @@ import org.elasticsearch.xpack.esql.expression.function.BlockLoaderWarnings;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
+import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
@@ -126,6 +127,7 @@ import org.elasticsearch.xpack.esql.type.EsqlDataTypeRegistry;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -599,6 +601,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         return sourcePassQuerySupplier(esQueryExec.query(), esQueryExec.residualFilter(), esQueryExec.carriedColumns(), context);
     }
 
+    /** An expression a pass evaluates: how to evaluate it, and the fields it reads, in the order the evaluator expects them. */
+    private record PassExpression(ExpressionEvaluator.Factory evaluator, List<String> fields) {}
+
     /**
      * The same query for any source stage that runs a pass: the Lucene {@code queryBuilder} first, then {@code residual} on the docs it
      * matches, and {@code carriedColumns} loaded for the docs that pass. A count source runs it with no carried columns.
@@ -609,38 +614,17 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         List<FieldAttribute> carriedColumns,
         LocalExecutionPlannerContext context
     ) {
-        List<FieldAttribute> fieldAttributes = new ArrayList<>();
-        Layout.Builder layout = new Layout.Builder();
-        for (Attribute attribute : residual.references()) {
-            FieldAttribute field = (FieldAttribute) attribute;
-            fieldAttributes.add(field);
-            layout.append(field);
-        }
-        ExpressionEvaluator.Factory evaluatorFactory = EvalMapper.toEvaluator(
-            context.foldCtx(),
-            residual,
-            layout.build(),
-            shardContexts,
-            context.analysisRegistry(),
-            context.plannerSettings()
-        );
+        // One stage for each conjunct, the ones that read fewer fields first, so a field a later conjunct reads is loaded only for the docs
+        // the earlier ones kept. The result is the same: a doc passes only when every conjunct is a single true value.
+        List<Expression> conjuncts = new ArrayList<>(Predicates.splitAnd(residual));
+        conjuncts.sort(Comparator.comparingInt(conjunct -> conjunct.references().size()));
         Set<String> nullsFiltered = nullsFilteredFieldsAfterSourceQueries(
             List.of(new EsQueryExec.QueryBuilderAndTags(queryBuilder, List.of()))
         );
-        List<String> fieldNames = new ArrayList<>();
         Map<String, Operator.OperatorFactory> readers = new HashMap<>();
-        for (FieldAttribute attribute : fieldAttributes) {
-            var fieldInfos = extractFields(List.of(attribute), attr -> MappedFieldType.FieldExtractPreference.NONE, nullsFiltered);
-            fieldNames.add(fieldInfos.get(0).name());
-            readers.put(
-                fieldInfos.get(0).name(),
-                valuesSourceReader(
-                    fieldInfos,
-                    0,
-                    plannerSettings.docSequenceBytesRefFieldThreshold(),
-                    ByteSizeValue.ofBytes(Long.MAX_VALUE)
-                )
-            );
+        List<PassExpression> conjunctStages = new ArrayList<>();
+        for (Expression conjunct : conjuncts) {
+            conjunctStages.add(passExpression(conjunct, readers, nullsFiltered, context));
         }
         String description = residual.toString();
         List<String> carriedNames = carriedColumns.stream().map(attribute -> getFieldName(attribute)).toList();
@@ -657,12 +641,57 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             }
             SourcePassQuery query = new SourcePassQuery(driverContext -> {
                 DocColumns reader = new ReaderDocColumns(driverContext, shardContext.index(), readers);
-                PassStage expression = new ExpressionStage(evaluatorFactory.get(driverContext), fieldNames);
-                PassStage root = nativeWeight == null ? expression : new AndStage(NativeStage.of(nativeWeight), expression);
+                List<PassStage> stages = new ArrayList<>();
+                if (nativeWeight != null) {
+                    stages.add(NativeStage.of(nativeWeight));
+                }
+                for (PassExpression conjunct : conjunctStages) {
+                    stages.add(new ExpressionStage(conjunct.evaluator().get(driverContext), conjunct.fields()));
+                }
+                PassStage root = stages.size() == 1 ? stages.get(0) : new AndStage(stages.toArray(PassStage[]::new));
                 return new SourcePass(root, reader, carriedNames, carriedTypes);
             }, SOURCE_PASS_WINDOW_SIZE, description);
             return List.of(new LuceneSliceQueue.QueryAndTags(query, List.of()));
         };
+    }
+
+    /** Builds the evaluator of {@code expression} over the fields it reads, and registers a reader for each of those fields. */
+    private PassExpression passExpression(
+        Expression expression,
+        Map<String, Operator.OperatorFactory> readers,
+        Set<String> nullsFiltered,
+        LocalExecutionPlannerContext context
+    ) {
+        Layout.Builder layout = new Layout.Builder();
+        List<FieldAttribute> fieldAttributes = new ArrayList<>();
+        for (Attribute attribute : expression.references()) {
+            FieldAttribute field = (FieldAttribute) attribute;
+            fieldAttributes.add(field);
+            layout.append(field);
+        }
+        ExpressionEvaluator.Factory evaluatorFactory = EvalMapper.toEvaluator(
+            context.foldCtx(),
+            expression,
+            layout.build(),
+            shardContexts,
+            context.analysisRegistry(),
+            context.plannerSettings()
+        );
+        List<String> fieldNames = new ArrayList<>();
+        for (FieldAttribute attribute : fieldAttributes) {
+            var fieldInfos = extractFields(List.of(attribute), attr -> MappedFieldType.FieldExtractPreference.NONE, nullsFiltered);
+            fieldNames.add(fieldInfos.get(0).name());
+            readers.computeIfAbsent(
+                fieldInfos.get(0).name(),
+                name -> valuesSourceReader(
+                    fieldInfos,
+                    0,
+                    plannerSettings.docSequenceBytesRefFieldThreshold(),
+                    ByteSizeValue.ofBytes(Long.MAX_VALUE)
+                )
+            );
+        }
+        return new PassExpression(evaluatorFactory, fieldNames);
     }
 
     /**

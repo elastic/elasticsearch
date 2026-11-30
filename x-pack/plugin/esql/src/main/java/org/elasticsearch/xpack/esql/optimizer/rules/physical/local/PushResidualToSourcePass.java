@@ -126,14 +126,19 @@ public final class PushResidualToSourcePass extends PhysicalOptimizerRules.Param
         return condition.transformUp(Attribute.class, a -> all.resolve(a, a));
     }
 
-    private static boolean canTake(EsQueryExec source, FilterExec filter, Expression condition, LocalPhysicalOptimizerContext context) {
+    /** Whether the source is one that can run a pass: no time series, limit, sort, scores or tags, and a single query. */
+    static boolean canRunPass(EsQueryExec source) {
         if (source.indexMode().isTsdb() || source.limit() != null || (source.sorts() != null && source.sorts().isEmpty() == false)) {
             return false;
         }
-        if (source.hasScoring() || PlannerUtils.usesScoring(filter)) {
+        if (source.hasScoring()) {
             return false;
         }
-        if (source.queryBuilderAndTags().size() > 1 || source.queryBuilderAndTags().stream().anyMatch(q -> q.tags().isEmpty() == false)) {
+        return source.queryBuilderAndTags().size() <= 1 && source.queryBuilderAndTags().stream().allMatch(q -> q.tags().isEmpty());
+    }
+
+    private static boolean canTake(EsQueryExec source, FilterExec filter, Expression condition, LocalPhysicalOptimizerContext context) {
+        if (canRunPass(source) == false || PlannerUtils.usesScoring(filter)) {
             return false;
         }
         if (condition.anyMatch(e -> e instanceof NestedPredicate || e instanceof Score)) {

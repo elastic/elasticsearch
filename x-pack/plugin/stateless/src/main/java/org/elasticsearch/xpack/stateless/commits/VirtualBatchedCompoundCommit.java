@@ -345,12 +345,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
                     assert blobLocation != null : commitFile;
                     assert (blobLocation.blob() instanceof BccBlob bcc && bcc.termAndGeneration().before(primaryTermAndGeneration))
                         || (blobLocation.blob() instanceof MergeBlob merge && merge.primaryTerm() <= primaryTermAndGeneration.primaryTerm())
-                        : "expected a "
-                            + MergeBlob.class.getSimpleName()
-                            + " or a "
-                            + BccBlob.class.getSimpleName()
-                            + " with a term/gen less than "
-                            + primaryTermAndGeneration;
+                        : "expected a MergeBlob or a BccBlob with a term/gen less than " + primaryTermAndGeneration;
                 }
                 referencedFiles.put(commitFile, blobLocation);
             }

@@ -1,0 +1,220 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.telemetry;
+
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
+import org.elasticsearch.telemetry.metric.LongCounter;
+import org.elasticsearch.telemetry.metric.LongHistogram;
+import org.elasticsearch.telemetry.metric.MeterRegistry;
+
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * APM metrics for {@code POST /_query/stream}, covering what the generic REST and ES|QL query metrics cannot see in a streamed
+ * response: why the response ended, when its first row was sent, how long it stayed open, and how much it sent.
+ *
+ * <p>The shared ES|QL metrics ({@code es.esql.query.*} and the {@code _xpack/usage} counters) are deliberately not touched: a stream
+ * query still counts in them like any other query, and a response that ends at {@code max_rows} or {@code max_bytes} shows up there
+ * as a cancellation, because that is how the query is ended. {@link Termination} is what tells those apart from a client that went
+ * away.</p>
+ *
+ * <p>Every metric carries the {@link #STORE} attribute, which is {@code none} until the stored modes launch. That way the stored modes
+ * show up as new values of the same attribute rather than as new metrics.</p>
+ *
+ * @see <a href="https://github.com/elastic/elasticsearch/blob/main/modules/apm/METERING.md">METERING</a>
+ */
+public class StreamMetrics {
+
+    private static final Logger logger = LogManager.getLogger(StreamMetrics.class);
+
+    /** A {@link StreamMetrics} that records nothing, for callers and tests that do not measure. */
+    public static final StreamMetrics NOOP = new StreamMetrics(MeterRegistry.NOOP);
+
+    /**
+     * Number of streaming responses, by {@link #STORE}, {@link #TERMINATION}, {@link #MAX_ROWS_SET} and {@link #MAX_BYTES_SET}.
+     * Counted once per response, when it is released.
+     */
+    public static final String REQUESTS_TOTAL = "es.esql.stream.requests.total";
+
+    /**
+     * Milliseconds from the start of the response handling to the first row written to the client, by {@link #STORE}. A response that
+     * wrote no rows has no sample, so the count of this histogram is the number of responses that sent at least one row.
+     */
+    public static final String TIME_TO_FIRST_ROW_HISTOGRAM = "es.esql.stream.time_to_first_row.histogram";
+
+    /**
+     * Milliseconds that a response was open, from the start of the response handling until it was released, by {@link #STORE} and
+     * {@link #TERMINATION}. This is not the query's {@code took}: a response that ends at a limit or because the client went away is
+     * over before the query is.
+     */
+    public static final String RESPONSE_DURATION_HISTOGRAM = "es.esql.stream.response.duration.histogram";
+
+    /** Rows written to the client in one response, by {@link #STORE} and {@link #TERMINATION}. */
+    public static final String ROWS_SENT_HISTOGRAM = "es.esql.stream.rows_sent.histogram";
+
+    /**
+     * Bytes written to the client in one response, by {@link #STORE} and {@link #TERMINATION}. This counts the columns line and the
+     * rows, which is what {@code max_bytes} counts, and not the last line.
+     */
+    public static final String BYTES_SENT_HISTOGRAM = "es.esql.stream.bytes_sent.histogram";
+
+    /** The {@code store} mode of the request: {@code none}, {@code overflow} or {@code all}. */
+    public static final String STORE = "es_esql_stream_store";
+
+    /** How the response ended, one of the {@link Termination} values. */
+    public static final String TERMINATION = "es_esql_stream_termination";
+
+    /** Whether the request set {@code max_rows}. */
+    public static final String MAX_ROWS_SET = "es_esql_stream_max_rows_set";
+
+    /** Whether the request set {@code max_bytes}. */
+    public static final String MAX_BYTES_SET = "es_esql_stream_max_bytes_set";
+
+    /** How a streaming response ended. Written to the {@link #TERMINATION} attribute in lower case. */
+    public enum Termination {
+        /** The whole result was sent, and the last line says so. */
+        COMPLETED,
+        /** The query or the response failed, and the last line carries the error. */
+        FAILED,
+        /** The response ended at {@code max_rows}, with rows left over. */
+        LIMIT_ROWS,
+        /** The response ended at {@code max_bytes}, with rows left over. */
+        LIMIT_BYTES,
+        /**
+         * The client went away, or the query was cancelled, before the outcome of the response was decided: the response was released
+         * with no outcome, or the query failed with a cancellation. That is a disconnect in nearly every case, but a cancel through
+         * the task management API ends up here too. An outcome that was already decided when the client went away, for example a
+         * footer that was never read, keeps its own value.
+         */
+        CLIENT_CLOSED;
+
+        @Override
+        public String toString() {
+            return name().toLowerCase(Locale.ROOT);
+        }
+    }
+
+    /** Millisecond boundaries, from 1 ms to 1 hour: a stream, unlike a query, may stay open for much longer than a few minutes. */
+    private static final List<Long> MILLIS_BUCKET_BOUNDARIES = List.of(
+        1L,
+        5L,
+        10L,
+        25L,
+        50L,
+        100L,
+        250L,
+        500L,
+        1_000L,
+        2_500L,
+        5_000L,
+        10_000L,
+        30_000L,
+        60_000L,
+        300_000L,
+        600_000L,
+        1_800_000L,
+        3_600_000L
+    );
+
+    /** Row count boundaries, from 0 (a response with no rows) to 10 million. */
+    private static final List<Long> ROWS_BUCKET_BOUNDARIES = List.of(0L, 1L, 10L, 100L, 1_000L, 10_000L, 100_000L, 1_000_000L, 10_000_000L);
+
+    /** Byte boundaries, from 0 to 1 GiB. */
+    private static final List<Long> BYTES_BUCKET_BOUNDARIES = List.of(
+        0L,
+        1_024L,
+        10_240L,
+        102_400L,
+        1_048_576L,
+        10_485_760L,
+        104_857_600L,
+        1_073_741_824L
+    );
+
+    private final LongCounter requestsCounter;
+    private final LongHistogram timeToFirstRowHistogram;
+    private final LongHistogram responseDurationHistogram;
+    private final LongHistogram rowsSentHistogram;
+    private final LongHistogram bytesSentHistogram;
+
+    public StreamMetrics(MeterRegistry meterRegistry) {
+        requestsCounter = meterRegistry.registerLongCounter(
+            REQUESTS_TOTAL,
+            "ES|QL streaming responses, by store mode, how the response ended and which limits the request set",
+            "unit"
+        );
+        timeToFirstRowHistogram = meterRegistry.registerLongHistogram(
+            TIME_TO_FIRST_ROW_HISTOGRAM,
+            "Time from the start of an ES|QL streaming response to its first row, by store mode",
+            "ms",
+            MILLIS_BUCKET_BOUNDARIES
+        );
+        responseDurationHistogram = meterRegistry.registerLongHistogram(
+            RESPONSE_DURATION_HISTOGRAM,
+            "Time an ES|QL streaming response was open, by store mode and how it ended",
+            "ms",
+            MILLIS_BUCKET_BOUNDARIES
+        );
+        rowsSentHistogram = meterRegistry.registerLongHistogram(
+            ROWS_SENT_HISTOGRAM,
+            "Rows an ES|QL streaming response sent, by store mode and how it ended",
+            "unit",
+            ROWS_BUCKET_BOUNDARIES
+        );
+        bytesSentHistogram = meterRegistry.registerLongHistogram(
+            BYTES_SENT_HISTOGRAM,
+            "Bytes an ES|QL streaming response sent, by store mode and how it ended",
+            "bytes",
+            BYTES_BUCKET_BOUNDARIES
+        );
+    }
+
+    /**
+     * Records one finished response. Best-effort: a failure to record is logged and swallowed, because this runs while the response
+     * is released and must not keep its resources from being released.
+     *
+     * @param store                  the {@code store} mode of the request
+     * @param termination            how the response ended
+     * @param maxRowsSet             whether the request set {@code max_rows}
+     * @param maxBytesSet            whether the request set {@code max_bytes}
+     * @param rowsSent               rows written to the client
+     * @param bytesSent              bytes written to the client
+     * @param responseMillis         how long the response was open
+     * @param timeToFirstRowMillis   time to the first row, or a negative value if the response wrote no rows
+     */
+    public void recordResponse(
+        String store,
+        Termination termination,
+        boolean maxRowsSet,
+        boolean maxBytesSet,
+        long rowsSent,
+        long bytesSent,
+        long responseMillis,
+        long timeToFirstRowMillis
+    ) {
+        try {
+            Map<String, Object> storeAttributes = Map.of(STORE, store);
+            Map<String, Object> terminationAttributes = Map.of(STORE, store, TERMINATION, termination.toString());
+            requestsCounter.incrementBy(
+                1,
+                Map.of(STORE, store, TERMINATION, termination.toString(), MAX_ROWS_SET, maxRowsSet, MAX_BYTES_SET, maxBytesSet)
+            );
+            if (timeToFirstRowMillis >= 0) {
+                timeToFirstRowHistogram.record(timeToFirstRowMillis, storeAttributes);
+            }
+            responseDurationHistogram.record(responseMillis, terminationAttributes);
+            rowsSentHistogram.record(rowsSent, terminationAttributes);
+            bytesSentHistogram.record(bytesSent, terminationAttributes);
+        } catch (Exception e) {
+            logger.debug("failed to record streaming response metrics", e);
+        }
+    }
+}

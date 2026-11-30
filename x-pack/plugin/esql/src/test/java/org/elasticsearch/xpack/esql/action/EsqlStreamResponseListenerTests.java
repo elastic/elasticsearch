@@ -33,6 +33,10 @@ import org.elasticsearch.rest.ChunkedRestResponseBodyPart;
 import org.elasticsearch.rest.RestChannel;
 import org.elasticsearch.rest.RestResponse;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.rest.FakeRestChannel;
 import org.elasticsearch.test.rest.FakeRestRequest;
@@ -43,6 +47,7 @@ import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 import org.junit.After;
 import org.junit.Before;
 
@@ -60,20 +65,35 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
+import static org.elasticsearch.xpack.esql.telemetry.StreamMetrics.MAX_BYTES_SET;
+import static org.elasticsearch.xpack.esql.telemetry.StreamMetrics.MAX_ROWS_SET;
+import static org.elasticsearch.xpack.esql.telemetry.StreamMetrics.STORE;
+import static org.elasticsearch.xpack.esql.telemetry.StreamMetrics.TERMINATION;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasKey;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
 
 public class EsqlStreamResponseListenerTests extends ESTestCase {
 
     private BlockFactory blockFactory;
+    private RecordingMeterRegistry meterRegistry;
+    private StreamMetrics streamMetrics;
 
     @Before
     public void newBlockFactory() {
         blockFactory = BlockFactory.builder(
             new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofGb(1)).withCircuitBreaking()
         ).build();
+    }
+
+    @Before
+    public void newStreamMetrics() {
+        meterRegistry = new RecordingMeterRegistry();
+        streamMetrics = new StreamMetrics(meterRegistry);
     }
 
     @After
@@ -931,12 +951,12 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         return subscribe(columns, nullColumns, zoneId, options, isPartial, new ThreadContext(Settings.EMPTY));
     }
 
-    private static EsqlStreamResponseListener newResponseListener(RestChannel channel) {
+    private EsqlStreamResponseListener newResponseListener(RestChannel channel) {
         return newResponseListener(channel, new ThreadContext(Settings.EMPTY));
     }
 
-    private static EsqlStreamResponseListener newResponseListener(RestChannel channel, ThreadContext threadContext) {
-        return new EsqlStreamResponseListener(channel, threadContext, null, null, null, null, StreamOptions.NONE);
+    private EsqlStreamResponseListener newResponseListener(RestChannel channel, ThreadContext threadContext) {
+        return new EsqlStreamResponseListener(channel, threadContext, null, null, null, null, StreamOptions.NONE, streamMetrics);
     }
 
     private Subscribed subscribe(StreamOptions options, ThreadContext threadContext) {
@@ -954,7 +974,16 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         PageStreamPublisher publisher = new PageStreamPublisher();
         PageStreamPublisher.Producer producer = publisher.registerProducer();
         FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
-        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(channel, threadContext, null, null, null, null, options);
+        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(
+            channel,
+            threadContext,
+            null,
+            null,
+            null,
+            null,
+            options,
+            streamMetrics
+        );
         listener.resultStreamListener()
             .onResponse(new EsqlStreamQueryAction.ResultStream(columns, publisher, nullColumns, zoneId, null, isPartial));
         return new Subscribed(publisher, producer, channel, listener);
@@ -1174,6 +1203,180 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
 
     /** What a client sees on the wire: the columns line, every row, and the last line. */
     private record Drained(Map<String, Object> columns, List<List<Object>> rows, Map<String, Object> footer) {}
+
+    private List<Measurement> measurements(InstrumentType type, String name) {
+        return meterRegistry.getRecorder().getMeasurements(type, name);
+    }
+
+    private Measurement onlyMeasurement(InstrumentType type, String name) {
+        List<Measurement> measurements = measurements(type, name);
+        assertThat(name, measurements, hasSize(1));
+        return measurements.getFirst();
+    }
+
+    /**
+     * Asserts that exactly one response was recorded, that it ended as {@code termination} with the given limits set by the request
+     * and {@code rowsSent} rows sent, and that its histograms carry the same attributes.
+     */
+    private void assertResponseRecorded(StreamMetrics.Termination termination, boolean maxRowsSet, boolean maxBytesSet, long rowsSent) {
+        Measurement count = onlyMeasurement(InstrumentType.LONG_COUNTER, StreamMetrics.REQUESTS_TOTAL);
+        assertThat(count.getLong(), equalTo(1L));
+        assertThat(
+            count.attributes(),
+            equalTo(Map.of(STORE, "none", TERMINATION, termination.toString(), MAX_ROWS_SET, maxRowsSet, MAX_BYTES_SET, maxBytesSet))
+        );
+        Map<String, Object> attributes = Map.of(STORE, "none", TERMINATION, termination.toString());
+        Measurement duration = onlyMeasurement(InstrumentType.LONG_HISTOGRAM, StreamMetrics.RESPONSE_DURATION_HISTOGRAM);
+        assertThat(duration.attributes(), equalTo(attributes));
+        assertThat(duration.getLong(), greaterThanOrEqualTo(0L));
+        Measurement rows = onlyMeasurement(InstrumentType.LONG_HISTOGRAM, StreamMetrics.ROWS_SENT_HISTOGRAM);
+        assertThat(rows.attributes(), equalTo(attributes));
+        assertThat(rows.getLong(), equalTo(rowsSent));
+        Measurement bytes = onlyMeasurement(InstrumentType.LONG_HISTOGRAM, StreamMetrics.BYTES_SENT_HISTOGRAM);
+        assertThat(bytes.attributes(), equalTo(attributes));
+        assertThat(bytes.getLong(), greaterThanOrEqualTo(0L));
+    }
+
+    public void testMetricsForACompletedResponse() throws IOException {
+        Subscribed s = subscribe(simpleColumns(), null);
+        Drained drained = drainStream(s, List.of(buildLargePage(3, 1)), 5L, List.of());
+        assertThat(drained.rows().size(), equalTo(3));
+        assertThat(
+            "nothing is recorded until the response is released",
+            measurements(InstrumentType.LONG_COUNTER, StreamMetrics.REQUESTS_TOTAL),
+            empty()
+        );
+
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.COMPLETED, false, false, 3);
+        Measurement firstRow = onlyMeasurement(InstrumentType.LONG_HISTOGRAM, StreamMetrics.TIME_TO_FIRST_ROW_HISTOGRAM);
+        assertThat(firstRow.attributes(), equalTo(Map.of(STORE, "none")));
+        assertThat(firstRow.getLong(), greaterThanOrEqualTo(0L));
+        assertThat(onlyMeasurement(InstrumentType.LONG_HISTOGRAM, StreamMetrics.BYTES_SENT_HISTOGRAM).getLong(), greaterThan(0L));
+    }
+
+    public void testMetricsForAnEmptyResult() throws IOException {
+        Subscribed s = subscribe(simpleColumns(), null);
+        drainStream(s, List.of(), 5L, List.of());
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.COMPLETED, false, false, 0);
+        assertThat(
+            "a response that sent no rows has no time to first row",
+            measurements(InstrumentType.LONG_HISTOGRAM, StreamMetrics.TIME_TO_FIRST_ROW_HISTOGRAM),
+            empty()
+        );
+    }
+
+    public void testMetricsForAResponseThatEndsAtMaxRows() throws IOException {
+        sendOnePageEndingAtLimit(new StreamOptions(StreamOptions.Store.NONE, 2, StreamOptions.NO_LIMIT), 5);
+
+        assertResponseRecorded(StreamMetrics.Termination.LIMIT_ROWS, true, false, 2);
+        assertThat(measurements(InstrumentType.LONG_HISTOGRAM, StreamMetrics.TIME_TO_FIRST_ROW_HISTOGRAM), hasSize(1));
+    }
+
+    public void testMetricsForAResponseThatEndsAtMaxBytes() throws IOException {
+        long maxBytes = columnsLineBytes() + 2 * ROW_LINE_BYTES;
+        // columnsLineBytes() sends and releases a response of its own, which is recorded as well
+        meterRegistry.getRecorder().resetCalls();
+
+        sendOnePageEndingAtLimit(new StreamOptions(StreamOptions.Store.NONE, StreamOptions.NO_LIMIT, maxBytes), 5);
+
+        assertResponseRecorded(StreamMetrics.Termination.LIMIT_BYTES, false, true, 2);
+        assertThat(
+            onlyMeasurement(InstrumentType.LONG_HISTOGRAM, StreamMetrics.BYTES_SENT_HISTOGRAM).getLong(),
+            greaterThanOrEqualTo(maxBytes)
+        );
+    }
+
+    public void testMetricsForAMaxRowsLimitOfZero() throws IOException {
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 0, StreamOptions.NO_LIMIT));
+        s.producer().addPage(buildLargePage(2, 1));
+        ChunkedRestResponseBodyPart columnsPart = s.response().chunkedContent();
+        encodeBodyPart(columnsPart);
+        assertTrue(nextPart(columnsPart, () -> {}).isLastPart());
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.LIMIT_ROWS, true, false, 0);
+        assertThat(
+            "no row was written, so there is no time to first row",
+            measurements(InstrumentType.LONG_HISTOGRAM, StreamMetrics.TIME_TO_FIRST_ROW_HISTOGRAM),
+            empty()
+        );
+    }
+
+    /** When both limits are set, the one that ends the response is the one that is recorded, and a row limit wins a tie. */
+    public void testMetricsRecordTheLimitThatEndedTheResponse() throws IOException {
+        long bytesFor2Rows = columnsLineBytes() + 2 * ROW_LINE_BYTES;
+        meterRegistry.getRecorder().resetCalls();
+
+        sendOnePageEndingAtLimit(new StreamOptions(StreamOptions.Store.NONE, 1, ByteSizeValue.ofGb(1).getBytes()), 5);
+        assertResponseRecorded(StreamMetrics.Termination.LIMIT_ROWS, true, true, 1);
+        meterRegistry.getRecorder().resetCalls();
+
+        sendOnePageEndingAtLimit(new StreamOptions(StreamOptions.Store.NONE, 4, bytesFor2Rows), 5);
+        assertResponseRecorded(StreamMetrics.Termination.LIMIT_BYTES, true, true, 2);
+    }
+
+    /** The query is cancelled once the response ends at a limit; that failure must not replace the limit as the way it ended. */
+    public void testMetricsKeepTheLimitWhenTheQueryIsCancelledAfterIt() throws IOException {
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 2, StreamOptions.NO_LIMIT));
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(5, 1));
+        assertThat(decodeRows(pagePart).size(), equalTo(2));
+        s.publisher().failStream(new TaskCancelledException("the streaming response ended before the query finished"));
+        assertTrue(nextPart(pagePart, () -> {}).isLastPart());
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.LIMIT_ROWS, true, false, 2);
+    }
+
+    public void testMetricsForAFailureAfterRowsWereSent() throws IOException {
+        Subscribed s = subscribe(simpleColumns(), null);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(3, 1));
+        encodeBodyPart(pagePart);
+        ChunkedRestResponseBodyPart errorPart = nextPart(pagePart, () -> s.publisher().failStream(new RuntimeException("compute failed")));
+        assertTrue(errorPart.isLastPart());
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, false, false, 3);
+    }
+
+    public void testMetricsForAFailureBeforeTheFirstRow() {
+        FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
+        newResponseListener(channel).onFailure(new RuntimeException("exception"));
+        channel.capturedResponse().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, false, false, 0);
+        assertThat(measurements(InstrumentType.LONG_HISTOGRAM, StreamMetrics.TIME_TO_FIRST_ROW_HISTOGRAM), empty());
+    }
+
+    /** A cancelled query is a client that went away, whether it was cancelled before the response started or after. */
+    public void testMetricsForACancelledQuery() throws IOException {
+        FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
+        newResponseListener(channel).onFailure(new TaskCancelledException("cancelled"));
+        channel.capturedResponse().close();
+        assertResponseRecorded(StreamMetrics.Termination.CLIENT_CLOSED, false, false, 0);
+        meterRegistry.getRecorder().resetCalls();
+
+        Subscribed s = subscribe(simpleColumns(), null);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(3, 1));
+        encodeBodyPart(pagePart);
+        ChunkedRestResponseBodyPart errorPart = nextPart(pagePart, () -> s.publisher().failStream(new TaskCancelledException("cancelled")));
+        assertTrue(errorPart.isLastPart());
+        s.response().close();
+        assertResponseRecorded(StreamMetrics.Termination.CLIENT_CLOSED, false, false, 3);
+    }
+
+    /** A response that is released before any outcome was decided, such as when the connection closes, was cut off by the client. */
+    public void testMetricsForAResponseReleasedBeforeItsOutcome() throws IOException {
+        Subscribed s = subscribe(simpleColumns(), null);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(3, 1));
+        encodeBodyPart(pagePart);
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.CLIENT_CLOSED, false, false, 3);
+    }
 
     private Drained drainStream(Subscribed s, List<Page> pages, long tookMillis, List<String> warnings) throws IOException {
         return drainStream(s, pages, tookMillis, warnings, false);

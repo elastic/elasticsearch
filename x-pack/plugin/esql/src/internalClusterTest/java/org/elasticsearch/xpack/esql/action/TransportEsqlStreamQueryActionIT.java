@@ -36,6 +36,7 @@ import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.test.rest.FakeRestRequest;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.json.JsonXContent;
+import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -293,7 +294,8 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             ProjectId.DEFAULT,
             bulks,
             internalCluster().getInstance(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST),
-            options
+            options,
+            StreamMetrics.NOOP
         );
         client().execute(
             EsqlStreamQueryAction.INSTANCE,

@@ -41,6 +41,7 @@ import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xpack.esql.plugin.TransportEsqlStreamQueryAction;
 import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamWriter;
+import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -117,9 +118,19 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private final EscfBulkService escfBulkService;
     private final CircuitBreaker breaker;
     private final StreamOptions options;
+    private final StreamMetrics metrics;
 
     private final long startNanos = System.nanoTime();
     private final AtomicBoolean terminalEmitted = new AtomicBoolean(false);
+    /**
+     * How the response ended. It is set once, by whichever path wins {@link #terminalEmitted}, so it names what the response did
+     * and not what the query did afterwards: a response that ends at a limit cancels the query, which fails with a cancellation
+     * that must not overwrite the limit. Still {@code null} when the response is released before any of those paths ran.
+     */
+    private final AtomicReference<StreamMetrics.Termination> termination = new AtomicReference<>();
+    private final AtomicBoolean metricsRecorded = new AtomicBoolean(false);
+    /** Milliseconds after {@link #startNanos} at which the first row was written, or {@code -1} while none has been. */
+    private final AtomicLong firstRowMillis = new AtomicLong(-1);
     private volatile boolean subscribed = false;
     private final StreamingSubscriber subscriber = new StreamingSubscriber();
 
@@ -156,7 +167,8 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         ProjectId projectId,
         EscfBulkService escfBulkService,
         CircuitBreaker breaker,
-        StreamOptions options
+        StreamOptions options,
+        StreamMetrics metrics
     ) {
         this.channel = channel;
         this.threadContext = threadContext;
@@ -165,6 +177,35 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         this.escfBulkService = escfBulkService;
         this.breaker = breaker;
         this.options = options;
+        this.metrics = metrics;
+    }
+
+    /** How a response that ended with {@code e} is reported: a cancellation is a client that went away, anything else a failure. */
+    private static StreamMetrics.Termination terminationOf(Exception e) {
+        return ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null
+            ? StreamMetrics.Termination.CLIENT_CLOSED
+            : StreamMetrics.Termination.FAILED;
+    }
+
+    /**
+     * Reports the response to the metrics, once: this runs from {@link #release()}, which can run more than once, and after the
+     * last row and byte are counted. A response released with no outcome decided was cut off by the client.
+     */
+    private void recordMetrics() {
+        if (metricsRecorded.compareAndSet(false, true) == false) {
+            return;
+        }
+        StreamMetrics.Termination ended = termination.get();
+        metrics.recordResponse(
+            options.store().toString(),
+            ended != null ? ended : StreamMetrics.Termination.CLIENT_CLOSED,
+            options.hasRowLimit(),
+            options.hasByteLimit(),
+            rowsWritten.get(),
+            bytesWritten.get(),
+            (System.nanoTime() - startNanos) / 1_000_000L,
+            firstRowMillis.get()
+        );
     }
 
     /** Whether the rows and bytes written so far already fill {@code max_rows} or {@code max_bytes}. */
@@ -205,6 +246,10 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         if (terminalEmitted.compareAndSet(false, true) == false) {
             return;
         }
+        termination.compareAndSet(
+            null,
+            options.rowLimitReached(rowsWritten.get()) ? StreamMetrics.Termination.LIMIT_ROWS : StreamMetrics.Termination.LIMIT_BYTES
+        );
         ChunkedRestResponseBodyPart footerPart = limitFooterPart();
         if (responseSent == false) {
             // Nothing was sent yet (max_rows is 0): the response is the columns line and this last line.
@@ -348,6 +393,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     }
 
     private void release() {
+        recordMetrics();
         Flow.Subscription subscription = subscriber.subscription;
         try {
             if (subscription != null && writer == null) {
@@ -376,6 +422,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 logger.debug("failure response already sent; discarding duplicate onFailure", e);
                 return;
             }
+            termination.compareAndSet(null, terminationOf(e));
             PageStreamPublisher.StreamFooter footer = preHeaderFailureFooter != null ? preHeaderFailureFooter : fallbackFailureFooter(e);
             RestStatus status = RestStatus.fromCode(footer.status());
             RestResponse response = RestResponse.chunked(status, new NdjsonFooterBodyPart(footer, false), this::release);
@@ -411,6 +458,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private void onDeferredSendFailure(RestStatus status, Exception e) {
         logger.warn("failed to send streaming response", e);
         terminalEmitted.set(true);
+        termination.compareAndSet(null, terminationOf(e));
         synchronized (continuationMonitor) {
             pendingPagePart = null;
             pendingTerminalPart = null;
@@ -527,6 +575,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 }
             }
             if (terminalEmitted.compareAndSet(false, true)) {
+                termination.compareAndSet(null, terminationOf(e));
                 PageStreamPublisher.StreamFooter footer = publisher.footer();
                 if (footer == null) {
                     footer = fallbackFailureFooter(e);
@@ -554,6 +603,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             if (terminalEmitted.compareAndSet(false, true)) {
                 PageStreamPublisher.StreamFooter footer = publisher.footer();
                 Exception failure = storeFailure;
+                termination.compareAndSet(null, failure == null ? StreamMetrics.Termination.COMPLETED : StreamMetrics.Termination.FAILED);
                 ChunkedRestResponseBodyPart footerPart = failure == null
                     ? new NdjsonFooterBodyPart(footer, true)
                     : new NdjsonFooterBodyPart(footerWithError(footer, failure), false);
@@ -690,6 +740,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 final boolean limitInsidePage = rows.stoppedAtLimit();
                 rowsWritten.addAndGet(written);
                 bytesWritten.addAndGet(chunkStream.size());
+                if (written > 0) {
+                    firstRowMillis.compareAndSet(-1, (System.nanoTime() - startNanos) / 1_000_000L);
+                }
                 if (rows.allRowsWritten() || limitInsidePage) {
                     encoded = true;
                     if (limitInsidePage || options.store() == StreamOptions.Store.ALL) {

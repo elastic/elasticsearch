@@ -44,10 +44,10 @@ import static org.hamcrest.Matchers.startsWith;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-public class IndexingFailuresDebugListenerTests extends ESTestCase {
+public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
 
     static MockAppender appender;
-    static Logger testLogger1 = LogManager.getLogger(IndexingFailuresDebugListener.class);
+    static Logger testLogger1 = LogManager.getLogger(IndexingFailuresDiagnosticListener.class);
     static Level origLogLevel = testLogger1.getLevel();
     private static final IndexSettings INDEX_SETTINGS = IndexSettingsModule.newIndexSettings(
         "index",
@@ -77,11 +77,11 @@ public class IndexingFailuresDebugListenerTests extends ESTestCase {
         when(mockShard.routingEntry()).thenReturn(shardRouting);
         when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
         when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
-        IndexingFailuresDebugListener indexingFailuresDebugListener = new IndexingFailuresDebugListener(mockShard);
+        IndexingFailuresDiagnosticListener indexingFailuresDiagnosticListener = new IndexingFailuresDiagnosticListener(mockShard);
 
         ParsedDocument doc = EngineTestCase.createParsedDoc("1", null);
         Engine.Index index = new Engine.Index(Uid.encodeId("doc_id"), 1, doc);
-        indexingFailuresDebugListener.postIndex(shardId, index, new RuntimeException("test exception"));
+        indexingFailuresDiagnosticListener.postIndex(shardId, index, new RuntimeException("test exception"));
         String message = appender.getLastEventAndReset().getMessage().getFormattedMessage();
         assertThat(
             message,
@@ -103,11 +103,11 @@ public class IndexingFailuresDebugListenerTests extends ESTestCase {
             when(mockShard.routingEntry()).thenReturn(shardRouting);
             when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
             when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
-            IndexingFailuresDebugListener indexingFailuresDebugListener = new IndexingFailuresDebugListener(mockShard);
+            IndexingFailuresDiagnosticListener indexingFailuresDiagnosticListener = new IndexingFailuresDiagnosticListener(mockShard);
 
             ParsedDocument doc = EngineTestCase.createParsedDoc("1", null);
             Engine.Index index = new Engine.Index(Uid.encodeId("doc_id"), 1, doc);
-            indexingFailuresDebugListener.postIndex(shardId, index, new RuntimeException("test exception"));
+            indexingFailuresDiagnosticListener.postIndex(shardId, index, new RuntimeException("test exception"));
             assertThat(appender.getLastEventAndReset(), nullValue());
         } finally {
             Loggers.setLevel(testLogger1, previousLevel);
@@ -121,14 +121,14 @@ public class IndexingFailuresDebugListenerTests extends ESTestCase {
         when(mockShard.routingEntry()).thenReturn(shardRouting);
         when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
         when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
-        IndexingFailuresDebugListener indexingFailuresDebugListener = new IndexingFailuresDebugListener(mockShard);
+        IndexingFailuresDiagnosticListener indexingFailuresDiagnosticListener = new IndexingFailuresDiagnosticListener(mockShard);
 
         ParsedDocument doc = EngineTestCase.createParsedDoc("1", null);
         Engine.Index index = new Engine.Index(Uid.encodeId("doc_id"), 1, doc);
         Engine.IndexResult indexResult = mock(Engine.IndexResult.class);
         when(indexResult.getResultType()).thenReturn(Engine.Result.Type.FAILURE);
         when(indexResult.getFailure()).thenReturn(new RuntimeException("test exception"));
-        indexingFailuresDebugListener.postIndex(shardId, index, indexResult);
+        indexingFailuresDiagnosticListener.postIndex(shardId, index, indexResult);
         String message = appender.getLastEventAndReset().getMessage().getFormattedMessage();
         assertThat(
             message,
@@ -147,14 +147,14 @@ public class IndexingFailuresDebugListenerTests extends ESTestCase {
         when(mockShard.routingEntry()).thenReturn(shardRouting);
         when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
         when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
-        IndexingFailuresDebugListener indexingFailuresDebugListener = new IndexingFailuresDebugListener(mockShard);
+        IndexingFailuresDiagnosticListener indexingFailuresDiagnosticListener = new IndexingFailuresDiagnosticListener(mockShard);
 
         ParsedDocument doc = EngineTestCase.createParsedDoc("1", null);
         Engine.Index index = new Engine.Index(Uid.encodeId("doc_id"), 1, doc);
         Engine.IndexResult indexResult = mock(Engine.IndexResult.class);
         when(indexResult.getResultType()).thenReturn(Engine.Result.Type.SUCCESS);
         when(indexResult.getFailure()).thenReturn(new RuntimeException("test exception"));
-        indexingFailuresDebugListener.postIndex(shardId, index, indexResult);
+        indexingFailuresDiagnosticListener.postIndex(shardId, index, indexResult);
         assertThat(appender.getLastEventAndReset(), nullValue());
     }
 
@@ -165,7 +165,7 @@ public class IndexingFailuresDebugListenerTests extends ESTestCase {
         when(mockShard.routingEntry()).thenReturn(shardRouting);
         when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
         when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
-        IndexingFailuresDebugListener listener = new IndexingFailuresDebugListener(mockShard);
+        IndexingFailuresDiagnosticListener listener = new IndexingFailuresDiagnosticListener(mockShard);
 
         IndexOperationBatch batch = primaryBatch(1);
         Engine.IndexResult indexResult = mock(Engine.IndexResult.class);
@@ -190,7 +190,7 @@ public class IndexingFailuresDebugListenerTests extends ESTestCase {
         when(mockShard.routingEntry()).thenReturn(shardRouting);
         when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
         when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
-        IndexingFailuresDebugListener listener = new IndexingFailuresDebugListener(mockShard);
+        IndexingFailuresDiagnosticListener listener = new IndexingFailuresDiagnosticListener(mockShard);
 
         final int docCount = randomIntBetween(1, 8);
         IndexOperationBatch batch = primaryBatch(docCount);
@@ -216,7 +216,7 @@ public class IndexingFailuresDebugListenerTests extends ESTestCase {
         when(mockShard.routingEntry()).thenReturn(shardRouting);
         when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
         when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
-        IndexingFailuresDebugListener listener = new IndexingFailuresDebugListener(mockShard);
+        IndexingFailuresDiagnosticListener listener = new IndexingFailuresDiagnosticListener(mockShard);
 
         IndexOperationBatch batch = primaryBatch(1);
         Engine.IndexResult indexResult = mock(Engine.IndexResult.class);
@@ -269,7 +269,7 @@ public class IndexingFailuresDebugListenerTests extends ESTestCase {
             when(indexResult.getResultType()).thenReturn(Engine.Result.Type.FAILURE);
             when(indexResult.getFailure()).thenReturn(failure);
             appender.getLastEventAndReset();
-            new IndexingFailuresDebugListener(mockShard).postIndexBatch(shardId, primaryBatch(1), List.of(indexResult));
+            new IndexingFailuresDiagnosticListener(mockShard).postIndexBatch(shardId, primaryBatch(1), List.of(indexResult));
             return appender.getLastEventAndReset();
         } finally {
             Loggers.setLevel(testLogger1, previousLevel);

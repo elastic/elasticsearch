@@ -22,13 +22,13 @@ import java.util.List;
 
 import static org.elasticsearch.core.Strings.format;
 
-public class IndexingFailuresDebugListener implements IndexingOperationListener {
+public class IndexingFailuresDiagnosticListener implements IndexingOperationListener {
 
-    private static final Logger LOGGER = LogManager.getLogger(IndexingFailuresDebugListener.class);
+    private static final Logger LOGGER = LogManager.getLogger(IndexingFailuresDiagnosticListener.class);
 
     private final IndexShard indexShard;
 
-    public IndexingFailuresDebugListener(IndexShard indexShard) {
+    public IndexingFailuresDiagnosticListener(IndexShard indexShard) {
         this.indexShard = indexShard;
     }
 

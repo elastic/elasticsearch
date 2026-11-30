@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.CsvTestUtils.TestResults;
 import org.elasticsearch.xpack.esql.CsvTestUtils.Type;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.junit.BeforeClass;
 
 import java.util.ArrayList;
@@ -118,7 +119,12 @@ public class CsvFillNullIT extends CsvIT {
 
         Map<String, Fill> fills = new ConcurrentHashMap<>();
         for (Object[] spec : selected) {
-            fills.put(spec[1] + "." + spec[2], Fill.values()[rng.nextInt(Fill.values().length)]);
+            // DEFAULT would collapse the multivalue of an INLINE STATS aggregate (#167811), so such a spec is sampled with the no-op only,
+            // and no slot of the sample is spent on a run that the test then skips.
+            Fill fill = collapsesInlineStatsMultivalueUnderDefault((CsvSpecReader.CsvTestCase) spec[4])
+                ? Fill.NULL_NO_OP
+                : Fill.values()[rng.nextInt(Fill.values().length)];
+            fills.put(spec[1] + "." + spec[2], fill);
         }
         fillByTest = fills;
         logger.info(
@@ -250,7 +256,8 @@ public class CsvFillNullIT extends CsvIT {
      * {@code keyword}) is an ordinary column that {@code *} does fill, so it is distinguished by type rather than name alone.
      */
     private static boolean leftAloneByAllFields(String name, String rawType) {
-        return MetadataAttribute.isSupported(name) || (name.equals("_unmapped_fields") && Type.asType(rawType) == Type.SOURCE);
+        return MetadataAttribute.isSupported(name)
+            || (name.equals(UnmappedFieldsAttribute.ATTRIBUTE_NAME) && Type.asType(rawType) == Type.SOURCE);
     }
 
     private static Object defaultValue(Type type) {
@@ -283,10 +290,6 @@ public class CsvFillNullIT extends CsvIT {
             Fill fill = fillByTest.get(testId);
             assumeTrue("not sampled for FILLNULL", fill != null);
             if (fill == Fill.DEFAULT) {
-                assumeTrue(
-                    "INLINE STATS aggregate multivalue collapses under FILLNULL DEFAULT (#167811)",
-                    collapsesInlineStatsMultivalueUnderDefault(testCase) == false
-                );
                 expectUnfillableWarning(testCase);
             }
             return new TransformedQuery(testCase.query + "\n| FILLNULL " + fill.keyword + " ON *", Settings.EMPTY);
@@ -328,10 +331,7 @@ public class CsvFillNullIT extends CsvIT {
                 + "]; provide an explicit value"
                 + suffix;
             if (testCase.expectedWarningsRegex.isEmpty() == false) {
-                // A spec that declares regex warnings is asserted as an allow-list (AssertWarnings.AllowedRegexes): an added
-                // pattern is permitted but not required to appear, so a regression that dropped the FILLNULL warning would
-                // still pass. The harness offers no way to also require one extra warning, so skip this combination rather
-                // than assert it weakly; the DEFAULT warning is still asserted exactly on the many specs without regex warnings.
+                // Regex warnings are an allow-list, which cannot require this warning, so skip. Other specs assert it exactly.
                 assumeTrue("cannot require the FILLNULL warning on a spec that declares regex warnings", false);
             }
             // transformQuery runs once per iteration on the shared CsvTestCase, so guard against adding the same warning twice

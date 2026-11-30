@@ -42,6 +42,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.BiConsumer;
+import java.util.stream.Collectors;
 
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
 
@@ -393,46 +394,56 @@ public final class Sequence extends LogicalPlan
     @Override
     public void postOptimizationVerification(Failures failures) {
         Attribute marker = new ReferenceAttribute(Source.EMPTY, null, "sequence_source_row", DataType.LONG, Nullability.FALSE, null, true);
+        List<SequenceCondition> conditions = collect(SequenceCondition.class);
         for (int index = 0; index < children().size(); index++) {
             SequenceStage stage = (SequenceStage) children().get(index);
+            Map<NameId, List<Attribute>> stageOutput = stage.output().stream().collect(Collectors.groupingBy(Attribute::id));
             List<Attribute> payloads = new ArrayList<>();
             List<Attribute> mandatory = new ArrayList<>();
+            boolean validBindings = true;
+            // Union widening preserves the producer ID but can leave the wide reference with the original type.
             for (int column = 0; column < sourceAttributes.size(); column++) {
-                if (sourceStages.get(column) == index && isProvenanceAttribute(sourceAttributes.get(column)) == false) {
-                    payloads.add(sourceAttributes.get(column));
-                }
-            }
-            for (SequenceCondition condition : collect(SequenceCondition.class)) {
-                for (SequenceCondition.Input input : condition.activeInputs()) {
-                    if (input.stage() == index && input.stage() != condition.ownStage() && payloads.contains(input.source()) == false) {
-                        List<Attribute> canonical = stage.output()
-                            .stream()
-                            .filter(attribute -> attribute.id().equals(input.source().id()))
-                            .toList();
-                        if (canonical.size() != 1 || canonical.getFirst().dataType() != input.source().dataType()) {
-                            failures.add(
-                                fail(condition, "SEQUENCE stage [{}] lost condition column [{}]", index + 1, input.source().name())
-                            );
-                            continue;
-                        }
-                        payloads.add(canonical.getFirst());
-                    } else if (input.stage() == index && input.stage() == condition.ownStage()) {
-                        List<Attribute> canonical = condition.child()
-                            .output()
-                            .stream()
-                            .filter(attribute -> attribute.id().equals(input.source().id()))
-                            .toList();
-                        if (canonical.size() != 1 || canonical.getFirst().dataType() != input.source().dataType()) {
-                            failures.add(
-                                fail(condition, "SEQUENCE stage [{}] lost own condition column [{}]", index + 1, input.source().name())
-                            );
-                            continue;
-                        }
-                        if (mandatory.stream().noneMatch(attribute -> attribute.id().equals(canonical.getFirst().id()))) {
-                            mandatory.add(canonical.getFirst());
-                        }
+                Attribute binding = sourceAttributes.get(column);
+                if (sourceStages.get(column) == index && isProvenanceAttribute(binding) == false) {
+                    List<Attribute> matches = stageOutput.getOrDefault(binding.id(), List.of());
+                    Attribute canonical = verifyBinding(index, "output", binding, output.get(column), matches, failures);
+                    if (canonical == null) {
+                        validBindings = false;
+                    } else {
+                        payloads.add(canonical);
                     }
                 }
+            }
+            for (SequenceCondition condition : conditions) {
+                for (SequenceCondition.Input input : condition.activeInputs()) {
+                    if (input.stage() != index) {
+                        continue;
+                    }
+                    boolean own = input.stage() == condition.ownStage();
+                    Attribute binding = input.source();
+                    List<Attribute> matches = own
+                        ? condition.child().output().stream().filter(attribute -> attribute.id().equals(binding.id())).toList()
+                        : stageOutput.getOrDefault(binding.id(), List.of());
+                    Attribute canonical = verifyBinding(
+                        index,
+                        own ? "own condition" : "condition",
+                        binding,
+                        input.reference(),
+                        matches,
+                        failures
+                    );
+                    if (canonical == null) {
+                        validBindings = false;
+                        continue;
+                    }
+                    List<Attribute> required = own ? mandatory : payloads;
+                    if (required.stream().noneMatch(attribute -> attribute.id().equals(canonical.id()))) {
+                        required.add(canonical);
+                    }
+                }
+            }
+            if (validBindings == false) {
+                continue;
             }
             for (EsRelation source : SequenceStageProjection.eventSources(stage)) {
                 var prepared = SequenceStageProjection.prepare(stage, payloads, mandatory, source, marker, EmptyLocalSupplier.EMPTY);
@@ -476,6 +487,42 @@ public final class Sequence extends LogicalPlan
                 }
             }
         }
+    }
+
+    private static Attribute verifyBinding(
+        int stage,
+        String use,
+        Attribute source,
+        Attribute reference,
+        List<Attribute> matches,
+        Failures failures
+    ) {
+        if (matches.size() != 1) {
+            failures.add(fail(reference, "SEQUENCE stage [{}] lost {} column [{}]", stage + 1, use, source.name()));
+            return null;
+        }
+        Attribute canonical = matches.getFirst();
+        DataType expected = reference.dataType();
+        DataType actual = canonical.dataType();
+        if (expected != actual) {
+            String advice = expected == DataType.DATETIME && actual == DataType.DATE_NANOS
+                ? ", so use an explicit TO_DATE_NANOS(...) cast in each UNION ALL branch"
+                : "";
+            failures.add(
+                fail(
+                    reference,
+                    "SEQUENCE stage [{}] {} column [{}] changed type from [{}] to [{}]{}",
+                    stage + 1,
+                    use,
+                    source.name(),
+                    expected.esNameIfPossible(),
+                    actual.esNameIfPossible(),
+                    advice
+                )
+            );
+            return null;
+        }
+        return canonical;
     }
 
     @Override

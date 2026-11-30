@@ -541,6 +541,8 @@ public class ViewResolver {
                         l.onResponse(result);
                     })
                 );
+                // LOOKUP JOIN resolves its target as an index, even when a view has the same name.
+                case UnresolvedRelation ur when ur.indexMode() == IndexMode.LOOKUP -> planListener.onResponse(ur);
                 case UnresolvedRelation ur -> replaceViewsUnresolvedRelation(
                     ur,
                     projectRouting,
@@ -767,10 +769,11 @@ public class ViewResolver {
 
         doEsqlResolveViewsRequest(req, listener.delegateFailureAndWrap((l1, response) -> {
             if (response.views().length == 0) {
+                // Rewrite the source's full expression. Wildcards deduplicated for view lookup are still index patterns.
                 listener.onResponse(
                     crossProjectModeDecider.crossProjectEnabled()
                         ? unresolvedRelation
-                        : stripValidConcreteViewExclusions(unresolvedRelation, patterns)
+                        : stripValidConcreteViewExclusions(unresolvedRelation, urPatterns)
                 );
                 return;
             }

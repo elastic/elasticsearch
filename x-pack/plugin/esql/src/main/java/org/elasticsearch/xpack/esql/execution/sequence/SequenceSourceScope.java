@@ -43,7 +43,8 @@ final class SequenceSourceScope {
         filters.forEach((alias, indices) -> {
             var clause = boolQuery().filter(termsQuery("_index", indices));
             if (alias != null) {
-                clause.filter(alias);
+                // A sibling shard rewrites both bool filters. Guard the alias before it consults the sibling's mappings.
+                clause.filter(new SequenceSourceQueryBuilder(boolQuery().filter(alias), List.copyOf(indices)));
             }
             membership.should(clause);
         });

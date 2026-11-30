@@ -129,6 +129,8 @@ dependencies {
   internalClusterTestImplementation(testArtifact(project(":modules:ip-location")))
   internalClusterTestImplementation(testArtifact(project(":modules:ip-location"), "internalClusterTest"))
   internalClusterTestImplementation project(':test:fixtures:geoip-fixture')
+  internalClusterTestImplementation project(':modules:lang-painless')
+  internalClusterTestImplementation project(':modules:lang-painless:spi')
   internalClusterTestImplementation project(':modules:reindex')
   internalClusterTestImplementation project(":modules:mapper-extras")
   internalClusterTestImplementation project(":plugins:mapper-size")

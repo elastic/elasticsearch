@@ -25,7 +25,7 @@ final class SequenceSourceExpressions {
             Sequence.class,
             sequence -> sequence.transformUp(
                 UnresolvedRelation.class,
-                relation -> relation.transformPropertiesOnly(IndexPattern.class, pattern -> resolve(pattern, startedMillis))
+                relation -> relation.withIndexPattern(resolve(relation.indexPattern(), startedMillis))
             )
         );
     }

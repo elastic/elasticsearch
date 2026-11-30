@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.SequenceProvenance;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.elasticsearch.xpack.esql.view.DeleteViewAction;
 import org.elasticsearch.xpack.esql.view.PutViewAction;
 import org.elasticsearch.xpack.unsignedlong.UnsignedLongMapperPlugin;
 import org.junit.After;
@@ -37,6 +38,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.index.query.QueryBuilders.rangeQuery;
 import static org.elasticsearch.index.query.QueryBuilders.termQuery;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
@@ -221,6 +223,105 @@ public class SequenceNativeIT extends AbstractSequenceIntegTestCase {
                 });
                 assertThat(error.getMessage(), containsString("SEQUENCE is not supported inside view definitions [sequence-view]"));
             }
+        }
+    }
+
+    public void testViewExclusionInBothSequenceStages() {
+        assertSequenceViewExclusion("logs-*,-logs-view");
+    }
+
+    public void testViewExclusionInFirstSequenceStage() {
+        assertSequenceViewExclusion("logs-*");
+    }
+
+    private void assertSequenceViewExclusion(String finishSource) {
+        for (String index : List.of("logs-a", "view-decoy-events")) {
+            assertAcked(
+                indicesAdmin().prepareCreate(index)
+                    .setSettings(indexSettings(1, 0))
+                    .setMapping("@timestamp", "type=date", "host", "type=keyword", "ev", "type=keyword")
+            );
+        }
+        assertFalse(
+            client().prepareBulk()
+                .add(prepareIndex("logs-a").setId("real-a").setSource("@timestamp", "2026-01-01T00:00:00Z", "host", "h1", "ev", "a"))
+                .add(prepareIndex("logs-a").setId("real-b").setSource("@timestamp", "2026-01-01T00:00:05Z", "host", "h1", "ev", "b"))
+                .add(
+                    prepareIndex("view-decoy-events").setId("decoy-a")
+                        .setSource("@timestamp", "2026-01-01T00:00:01Z", "host", "h1", "ev", "a")
+                )
+                .add(
+                    prepareIndex("view-decoy-events").setId("decoy-b")
+                        .setSource("@timestamp", "2026-01-01T00:00:04Z", "host", "h1", "ev", "b")
+                )
+                .get()
+                .hasFailures()
+        );
+        refresh("logs-a", "view-decoy-events");
+        String sequence = """
+            SEQUENCE BY host WITHIN 30s PRIMARY 1
+            (FROM logs-*,-logs-view | WHERE ev == "a" | KEEP host, ev),
+            (FROM %s | WHERE ev == "b" | KEEP host, ev)
+            """.formatted(finishSource);
+        assertSequenceViewExclusionResult("before view creation", sequence);
+        assertAcked(
+            client().execute(
+                PutViewAction.INSTANCE,
+                new PutViewAction.Request(
+                    TEST_REQUEST_TIMEOUT,
+                    TEST_REQUEST_TIMEOUT,
+                    new View("logs-view", "FROM view-decoy-events METADATA _id")
+                )
+            )
+        );
+        try {
+            // The view's events can replace either real member if a stage accidentally reads the view.
+            assertViewExclusionIds("FROM logs-view METADATA _id | SORT @timestamp | KEEP _id | LIMIT 10", "decoy-a", "decoy-b");
+            assertViewExclusionIds("FROM logs-*,-logs-view METADATA _id | SORT @timestamp | KEEP _id | LIMIT 10", "real-a", "real-b");
+            String ordinary = "FROM logs-*,-logs-view | LIMIT 1";
+            try (var response = run(ordinary)) {
+                var rows = getValuesList(response);
+                logger.info("View exclusion control [{}] rows={} is_partial={}", ordinary, rows, response.isPartial());
+                assertFalse(ordinary, response.isPartial());
+                assertEquals(ordinary, List.of("@timestamp", "ev", "host"), response.columns().stream().map(c -> c.name()).toList());
+                assertEquals(ordinary, 1, rows.size());
+                var realRows = List.of(List.of("2026-01-01T00:00:00.000Z", "a", "h1"), List.of("2026-01-01T00:00:05.000Z", "b", "h1"));
+                assertTrue(ordinary + " rows=" + rows, realRows.contains(rows.getFirst()));
+            }
+            assertSequenceViewExclusionResult("with view", sequence);
+        } finally {
+            assertAcked(
+                client().execute(
+                    DeleteViewAction.INSTANCE,
+                    new DeleteViewAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, new String[] { "logs-view" })
+                )
+            );
+        }
+    }
+
+    private void assertViewExclusionIds(String query, String first, String second) {
+        try (var response = run(query)) {
+            var rows = getValuesList(response);
+            logger.info("View exclusion control [{}] rows={} is_partial={}", query, rows, response.isPartial());
+            assertFalse(query, response.isPartial());
+            assertEquals(query, List.of(List.of(first), List.of(second)), rows);
+        }
+    }
+
+    private void assertSequenceViewExclusionResult(String witness, String query) {
+        try (var response = run(query)) {
+            var rows = getValuesList(response);
+            logger.info("SEQUENCE view exclusion [{}] query={} rows={} is_partial={}", witness, query, rows, response.isPartial());
+            assertFalse(witness, response.isPartial());
+            assertEquals(witness, List.of("host", "ev", "sequence_provenance"), response.columns().stream().map(c -> c.name()).toList());
+            assertEquals(witness + " rows=" + rows, 1, rows.size());
+            var row = rows.getFirst();
+            assertEquals(witness, List.of("h1", "a"), row.subList(0, 2));
+            assertEquals(
+                witness,
+                List.of(new SequenceProvenance.Member(1, "logs-a", "real-a"), new SequenceProvenance.Member(2, "logs-a", "real-b")),
+                SequenceProvenance.decode(row.getLast())
+            );
         }
     }
 
@@ -582,6 +683,44 @@ public class SequenceNativeIT extends AbstractSequenceIntegTestCase {
                 """, terminal))) {
                 assertValues(response.values(), List.of(List.of("shared", "allowed", "end")));
             }
+        }
+    }
+
+    public void testFilteredAliasRangeUsesOnlyItsOwnDateFormat() {
+        String first = "sequence-first";
+        String last = "sequence-last";
+        String alias = "sequence-recent";
+        assertAcked(
+            indicesAdmin().prepareCreate(first)
+                .setMapping("@timestamp", "type=date", "key", "type=keyword", "day", "type=date,format=dd/MM/yyyy")
+        );
+        assertAcked(indicesAdmin().prepareCreate(last).setMapping("@timestamp", "type=date", "key", "type=keyword", "day", "type=date"));
+        assertAcked(
+            indicesAdmin().prepareAliases(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
+                .addAlias(first, alias, rangeQuery("day").gte("01/01/2026"))
+        );
+        assertFalse(
+            client().prepareBulk()
+                .add(prepareIndex(first).setId("allowed").setSource("@timestamp", BASE.toString(), "key", "k", "day", "01/01/2026"))
+                .add(
+                    prepareIndex(first).setId("excluded")
+                        .setSource("@timestamp", BASE.plusMillis(1).toString(), "key", "k", "day", "31/12/2025")
+                )
+                .add(
+                    prepareIndex(last).setId("finish")
+                        .setSource("@timestamp", BASE.plusMillis(2).toString(), "key", "k", "day", "2026-01-01")
+                )
+                .get()
+                .hasFailures()
+        );
+        refresh(first, last);
+        try (var response = run("""
+            SEQUENCE BY key WITHIN 30s PRIMARY 1
+              (FROM sequence-recent,sequence-last METADATA _id | WHERE _id != "finish" | KEEP key, _id),
+              (FROM sequence-recent,sequence-last METADATA _id | WHERE _id == "finish" | KEEP key, _id)
+            | EVAL finish = MEMBER(2, _id) | KEEP _id, finish | LIMIT 10
+            """)) {
+            assertValues(response.values(), List.of(List.of("allowed", "finish")));
         }
     }
 

@@ -26,7 +26,10 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.SpatialRelatesFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TemporaryNameGenerator;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -380,6 +383,11 @@ public final class SequenceStageInput {
         }
         if (active && plan instanceof Filter filter) {
             for (Expression predicate : Predicates.splitAnd(filter.condition())) {
+                // ES|QL's mapped-only exists builder deserializes as a regular exists query in a remote PIT search.
+                // Spatial relations translate to a local-only shape query. Evaluate both kinds in the stage.
+                if (predicate.anyMatch(e -> e instanceof IsNull || e instanceof IsNotNull || e instanceof SpatialRelatesFunction)) {
+                    continue;
+                }
                 if (selected.outputSet().containsAll(predicate.references())
                     // Score is computed by this Search request, not a mapped source field. A term query on it would
                     // rewrite to match_none before the local metadata predicate can run.

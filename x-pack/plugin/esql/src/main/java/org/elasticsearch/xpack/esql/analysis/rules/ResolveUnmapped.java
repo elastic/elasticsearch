@@ -763,6 +763,14 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * UAs whose names match a child's output are skipped — ResolveRefs will wire them up on the next iteration.
      */
     private static void collectLoadCandidates(LogicalPlan node, Consumer<UnresolvedAttribute> sink) {
+        if (node.childrenResolved() == false) {
+            // NULLIFY can visit unfinished SEQUENCE stages before their projections have an output schema.
+            // MEMBER refers to an earlier stage and does not need the current children's output.
+            for (Expression expr : node.expressions()) {
+                expr.forEachUp(MemberReference.class, sink);
+            }
+            return;
+        }
         if (node instanceof LookupJoin lj) {
             Set<String> leftOutputNames = new HashSet<>(Expressions.names(lj.left().output()));
             Set<String> rightOutputNames = new HashSet<>(Expressions.names(lj.right().output()));

@@ -25,6 +25,7 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.blockloader.script.BlockScriptReader.ScriptBlockLoader;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.fetch.FetchContext;
 import org.elasticsearch.search.fetch.FetchSubPhase;
@@ -266,7 +267,13 @@ public final class SequenceDocValuesFetchSubPhase implements FetchSubPhase {
             this.fields = fields;
             this.blockFactory = blockFactory;
             this.loaderFactory = new ComputeBlockLoaderFactory(blockFactory);
-            this.storedFields = StoredFieldsSpec.build(fields, field -> field.loader.rowStrideStoredFieldSpec());
+            var storedFields = StoredFieldsSpec.build(fields, field -> field.loader.rowStrideStoredFieldSpec());
+            // Script loaders can read source through the fetch lookup, whose lazy fallback reads only stored source.
+            if (context.getSearchExecutionContext().isSourceSynthetic()
+                && fields.stream().anyMatch(field -> field.loader instanceof ScriptBlockLoader)) {
+                storedFields = storedFields.merge(StoredFieldsSpec.NEEDS_SOURCE);
+            }
+            this.storedFields = storedFields;
         }
 
         @Override

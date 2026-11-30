@@ -18,32 +18,27 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.benchmark.index.mapper.MapperServiceFactory;
+import org.elasticsearch.benchmark.internal.BenchmarkLogging;
 import org.elasticsearch.cluster.ClusterModule;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.compress.CompressedXContent;
-import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.lucene.Lucene;
-import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.LoggingDeprecationHandler;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
-import org.elasticsearch.index.fielddata.IndexFieldDataCache;
 import org.elasticsearch.index.mapper.MapperMetrics;
 import org.elasticsearch.index.mapper.MapperRegistry;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SourceToParse;
-import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.search.QueryParserHelper;
-import org.elasticsearch.index.search.stats.SearchStatsSettings;
-import org.elasticsearch.index.search.stats.ShardSearchStats;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.similarity.SimilarityService;
 import org.elasticsearch.indices.IndicesModule;
-import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
 import org.elasticsearch.script.Script;
 import org.elasticsearch.script.ScriptCompiler;
 import org.elasticsearch.script.ScriptContext;
@@ -77,6 +72,10 @@ import java.util.concurrent.TimeUnit;
 @OutputTimeUnit(TimeUnit.MICROSECONDS)
 @BenchmarkMode(Mode.AverageTime)
 public class QueryParserHelperBenchmark {
+
+    static {
+        BenchmarkLogging.configure();
+    }
 
     private static final int NUMBER_OF_MAPPING_FIELDS = 1000;
 
@@ -131,38 +130,11 @@ public class QueryParserHelperBenchmark {
 
     @Benchmark
     public void expand() {
-        Map<String, Float> fields = QueryParserHelper.resolveMappingFields(buildSearchExecutionContext(), Map.of("*", 1f));
-        assert fields.size() > 0 && fields.size() < NUMBER_OF_MAPPING_FIELDS;
-    }
-
-    protected SearchExecutionContext buildSearchExecutionContext() {
-        final SimilarityService similarityService = new SimilarityService(mapperService.getIndexSettings(), null, Map.of());
-        final long nowInMillis = 1;
-        return new SearchExecutionContext(
-            0,
-            0,
-            mapperService.getIndexSettings(),
-            null,
-            (ft, fdc) -> ft.fielddataBuilder(fdc).build(new IndexFieldDataCache.None(), new NoneCircuitBreakerService()),
-            mapperService,
-            mapperService.mappingLookup(),
-            similarityService,
-            null,
-            XContentParserConfiguration.EMPTY.withRegistry(new NamedXContentRegistry(ClusterModule.getNamedXWriteables()))
-                .withDeprecationHandler(LoggingDeprecationHandler.INSTANCE),
-            new NamedWriteableRegistry(ClusterModule.getNamedWriteables()),
-            null,
-            new IndexSearcher(indexReader),
-            () -> nowInMillis,
-            null,
-            null,
-            () -> true,
-            null,
-            Collections.emptyMap(),
-            null,
-            MapperMetrics.NOOP,
-            new ShardSearchStats(new SearchStatsSettings(new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)))
+        Map<String, Float> fields = QueryParserHelper.resolveMappingFields(
+            MapperServiceFactory.createSearchExecutionContext(mapperService, new IndexSearcher(indexReader)),
+            Map.of("*", 1f)
         );
+        assert fields.size() > 0 && fields.size() < NUMBER_OF_MAPPING_FIELDS;
     }
 
     protected final MapperService createMapperService(String mappings) {

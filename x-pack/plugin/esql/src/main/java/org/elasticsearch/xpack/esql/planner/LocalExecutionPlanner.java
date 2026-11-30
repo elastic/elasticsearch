@@ -2522,6 +2522,8 @@ public class LocalExecutionPlanner {
         }
 
         int pushedLimit = externalSource.pushedLimit();
+        boolean filterPushed = externalSource.pushedFilter() != null;
+        int scanBoundingLimit = scanBoundingLimit(pushedLimit, filterPushed);
 
         FileList fileList = externalSource.fileList();
         int splitCount = externalSource.splits().size();
@@ -2544,8 +2546,19 @@ public class LocalExecutionPlanner {
         if (splitCount > 1) {
             instanceCount = limitDriverCount(pushedLimit, pageSize, splitCount, context.queryPragmas().taskConcurrency(context.settings()));
         }
-        instanceCount = capInstanceCountByCoveringSplits(instanceCount, pushedLimit, externalSource.splits(), externalSource.config());
-        int effectiveBufferSize = externalSourceBufferSize(pushedLimit, instanceCount, pageSize);
+        // The drivers a LIMIT without a filter starts. With a pushed filter the LIMIT cannot bound the scan, so every
+        // driver starts, and the reader ramp opens this many splits first so a large LIMIT does not start below that.
+        int filteredLimitRampStart = instanceCount;
+        if (filterPushed && splitCount > 1) {
+            instanceCount = fullScanDriverCount(splitCount, context.queryPragmas().taskConcurrency(context.settings()));
+        }
+        instanceCount = capInstanceCountByCoveringSplits(
+            instanceCount,
+            scanBoundingLimit,
+            externalSource.splits(),
+            externalSource.config()
+        );
+        int effectiveBufferSize = externalSourceBufferSize(scanBoundingLimit, instanceCount, pageSize);
         // Hive-style partition column names from the serialized PARTITION_COLUMNS_KEY stamp via the
         // node-safe accessor, not the fileList: on a data node the resolved FileList is not serialized
         // (see the slice-queue note above), so reading it there yields nothing, whereas the stamp
@@ -2590,6 +2603,7 @@ public class LocalExecutionPlanner {
             .maxConcurrentOpenSegments(context.queryPragmas().maxConcurrentOpenSegments())
             .maxRecordBytes(Math.toIntExact(context.queryPragmas().maxRecordSize().getBytes()))
             .parallelism(instanceCount)
+            .filteredLimitRampStart(filteredLimitRampStart)
             .deferredExtraction(externalSource.deferredExtraction())
             .minTransportVersion(minTransportVersion)
             .build();
@@ -2980,6 +2994,26 @@ public class LocalExecutionPlanner {
             }
         }
         return count;
+    }
+
+    /**
+     * The pushed LIMIT when it bounds how many rows the source scans, else {@link FormatReader#NO_LIMIT}. A filter pushed
+     * whole into the source (no {@code FilterExec} left above it) still lets {@code PushLimitToExternalSource} push the
+     * LIMIT, but how many rows the reader must scan to find N matches is unknown, so covering-split and buffer sizing
+     * treat it as a full scan and every driver starts ({@link #fullScanDriverCount}). The reader keeps the pushed limit
+     * as its row cap, so results are unchanged, and the source opens splits through the filtered-LIMIT reader ramp
+     * rather than all at once.
+     */
+    static int scanBoundingLimit(int pushedLimit, boolean filterPushed) {
+        return filterPushed ? FormatReader.NO_LIMIT : pushedLimit;
+    }
+
+    /**
+     * Drivers a full scan over {@code splitCount} splits starts: one per split, capped by {@code task_concurrency}, as
+     * {@link #limitDriverCount} gives without a LIMIT.
+     */
+    static int fullScanDriverCount(int splitCount, int taskConcurrency) {
+        return Math.min(splitCount, Math.max(1, taskConcurrency));
     }
 
     /**

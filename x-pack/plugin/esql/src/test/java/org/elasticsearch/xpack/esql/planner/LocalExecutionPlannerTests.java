@@ -70,6 +70,7 @@ import org.elasticsearch.compute.test.NoOpReleasable;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.compute.test.TestDriverRunner;
 import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.grok.MatcherWatchdog;
@@ -207,6 +208,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
@@ -491,6 +493,29 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             notNullValue()
         );
         assertThat(captured.get().sliceQueue().totalSlices(), equalTo(1));
+    }
+
+    /**
+     * A LIMIT pushed together with a filter cannot bound the scan, so it starts every driver the splits allow, where the
+     * same LIMIT without a filter starts fewer. Either way the reader keeps the LIMIT as its row cap.
+     */
+    public void testExternalSourceLimitWithPushedFilterStartsAllDrivers() throws IOException {
+        int splits = 8;
+        int limit = 10_000;
+        QueryPragmas pragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), splits).build());
+        PlannedExternalSource filtered = planExternalSourceWithSplits(Settings.EMPTY, pragmas, splits, limit, "pushed-filter");
+        PlannedExternalSource unfiltered = planExternalSourceWithSplits(Settings.EMPTY, pragmas, splits, limit, null);
+
+        assertThat(filtered.plan().driverFactories.get(0).driverParallelism().instanceCount(), equalTo(splits));
+        assertThat(filtered.context().parallelism(), equalTo(splits));
+        assertThat(unfiltered.plan().driverFactories.get(0).driverParallelism().instanceCount(), lessThan(splits));
+        assertThat(filtered.context().rowLimit(), equalTo(limit));
+        assertThat(unfiltered.context().rowLimit(), equalTo(limit));
+        // The reader ramp starts at the drivers the unfiltered LIMIT starts, not below.
+        assertThat(
+            filtered.context().filteredLimitRampStart(),
+            equalTo(unfiltered.plan().driverFactories.get(0).driverParallelism().instanceCount())
+        );
     }
 
     /**
@@ -2786,6 +2811,20 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
 
     private PlannedExternalSource planExternalSourceWithSplits(Settings extraNodeSettings, QueryPragmas queryPragmas, int splitCount)
         throws IOException {
+        return planExternalSourceWithSplits(extraNodeSettings, queryPragmas, splitCount, FormatReader.NO_LIMIT, null);
+    }
+
+    /**
+     * Plans an external source over {@code splitCount} statistics-free splits, with {@code pushedLimit} pushed into it
+     * ({@link FormatReader#NO_LIMIT} for none) and, when non-null, an opaque {@code pushedFilter} pushed with it.
+     */
+    private PlannedExternalSource planExternalSourceWithSplits(
+        Settings extraNodeSettings,
+        QueryPragmas queryPragmas,
+        int splitCount,
+        int pushedLimit,
+        @Nullable Object pushedFilter
+    ) throws IOException {
         AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
         SourceOperatorFactoryProvider provider = capturingProvider(captured);
         OperatorFactoryRegistry operatorFactoryRegistry = new OperatorFactoryRegistry(Map.of(), Map.of("file", provider), Runnable::run);
@@ -2808,7 +2847,12 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             null,
             10
         ).withSplits(splits);
-        assertThat(exec.pushedLimit(), equalTo(FormatReader.NO_LIMIT));
+        if (pushedLimit != FormatReader.NO_LIMIT) {
+            exec = exec.withPushedLimit(pushedLimit);
+        }
+        if (pushedFilter != null) {
+            exec = exec.withPushedFilter(pushedFilter);
+        }
         LocalExecutionPlanner.LocalExecutionPlan plan = planner(operatorFactoryRegistry, extraNodeSettings, queryPragmas).plan(
             "test",
             FoldContext.small(),

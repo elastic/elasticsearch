@@ -37,6 +37,7 @@ import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
@@ -244,6 +245,48 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
         LogEvent event = postIndexBatchFailure(Level.TRACE, realError);
         assertThat(event.getLevel(), equalTo(Level.DEBUG));
         assertThat(event.getMessage().getFormattedMessage(), startsWith("real-index-fail [doc-0]"));
+    }
+
+    /**
+     * A real failure logs at debug until the window elapses, then once at warn, then at debug again until the next window.
+     */
+    public void testRealFailureWarnsOncePerWindow() {
+        var previousLevel = testLogger1.getLevel();
+        try {
+            Loggers.setLevel(testLogger1, Level.DEBUG);
+            var shardId = ShardId.fromString("[index][123]");
+            var mockShard = mock(IndexShard.class);
+            when(mockShard.routingEntry()).thenReturn(
+                TestShardRouting.newShardRouting(shardId, "node-id", true, ShardRoutingState.STARTED)
+            );
+            when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
+            when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
+            var now = new AtomicLong(randomLongBetween(0, Long.MAX_VALUE / 2));
+            var listener = new IndexingFailuresDiagnosticListener(mockShard, now::get);
+
+            Engine.IndexResult failedResult = mock(Engine.IndexResult.class);
+            when(failedResult.getResultType()).thenReturn(Engine.Result.Type.FAILURE);
+            when(failedResult.getFailure()).thenReturn(new RuntimeException("test exception"));
+            Engine.Index index = new Engine.Index(Uid.encodeId("doc_id"), 1, EngineTestCase.createParsedDoc("1", null));
+            Runnable logFailure = randomFrom(
+                () -> listener.postIndex(shardId, index, new RuntimeException("test exception")),
+                () -> listener.postIndex(shardId, index, failedResult),
+                () -> listener.postIndexBatch(shardId, primaryBatch(1), List.of(failedResult)),
+                () -> listener.postIndexBatch(shardId, primaryBatch(1), new RuntimeException("test exception"))
+            );
+            appender.getLastEventAndReset();
+
+            logFailure.run();
+            assertThat(appender.getLastEventAndReset().getLevel(), equalTo(Level.DEBUG));
+
+            now.addAndGet(IndexingFailuresDiagnosticListener.WARN_WINDOW_MILLIS + randomLongBetween(0, 1000));
+            logFailure.run();
+            assertThat(appender.getLastEventAndReset().getLevel(), equalTo(Level.WARN));
+            logFailure.run();
+            assertThat(appender.getLastEventAndReset().getLevel(), equalTo(Level.DEBUG));
+        } finally {
+            Loggers.setLevel(testLogger1, previousLevel);
+        }
     }
 
     private static Exception randomUserError() {

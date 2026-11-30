@@ -18,10 +18,10 @@ import org.elasticsearch.index.engine.IndexOperationBatch;
 import org.elasticsearch.index.engine.InternalEngine;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 
-import java.time.Clock;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 import static org.elasticsearch.core.Strings.format;
 
@@ -29,23 +29,25 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
 
     private static final Logger LOGGER = LogManager.getLogger(IndexingFailuresDiagnosticListener.class);
 
+    static final long WARN_WINDOW_MILLIS = TimeUnit.HOURS.toMillis(1);
+
     private final IndexShard indexShard;
-    private final Clock clock;
-    private AtomicLong nextWindow;
+    private final LongSupplier nowMillis;
+    private final AtomicLong nextWarnMillis;
 
     public IndexingFailuresDiagnosticListener(IndexShard indexShard) {
-        this.indexShard = indexShard;
-        this.clock = Clock.systemUTC();
-        this.nextWindow = new AtomicLong(getNextWindow());
+        this(indexShard, System::currentTimeMillis);
     }
 
-    private long getNextWindow() {
-        return clock.millis() + TimeUnit.HOURS.toMillis(1);
+    IndexingFailuresDiagnosticListener(IndexShard indexShard, LongSupplier nowMillis) {
+        this.indexShard = indexShard;
+        this.nowMillis = nowMillis;
+        this.nextWarnMillis = new AtomicLong(0);
     }
 
     @Override
     public void postIndex(ShardId shardId, Engine.Index index, Engine.IndexResult result) {
-        if (LOGGER.isDebugEnabled()) {
+        if (LOGGER.isWarnEnabled()) {
             if (result.getResultType() == Engine.Result.Type.FAILURE) {
                 postIndex(shardId, index, result.getFailure());
             }
@@ -54,22 +56,24 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
 
     @Override
     public void postIndex(ShardId shardId, Engine.Index index, Exception ex) {
-        if (LOGGER.isDebugEnabled()) {
-            LOGGER.debug(
-                () -> format(
-                    "index-fail [%s] seq# [%s] allocation-id [%s] primaryTerm [%s] operationPrimaryTerm [%s] origin [%s] "
-                        + "index [%s] index-mode [%s]",
-                    index.id(),
-                    index.seqNo(),
-                    indexShard.routingEntry().allocationId(),
-                    index.primaryTerm(),
-                    indexShard.getOperationPrimaryTerm(),
-                    index.origin(),
-                    indexShard.indexSettings().getIndex().getName(),
-                    indexShard.indexSettings().getMode()
-                ),
-                ex
+        if (LOGGER.isWarnEnabled()) {
+            Supplier<Object> message = () -> format(
+                "index-fail [%s] seq# [%s] allocation-id [%s] primaryTerm [%s] operationPrimaryTerm [%s] origin [%s] "
+                    + "index [%s] index-mode [%s]",
+                index.id(),
+                index.seqNo(),
+                indexShard.routingEntry().allocationId(),
+                index.primaryTerm(),
+                indexShard.getOperationPrimaryTerm(),
+                index.origin(),
+                indexShard.indexSettings().getIndex().getName(),
+                indexShard.indexSettings().getMode()
             );
+            if (isUserError(ex)) {
+                LOGGER.debug(message, ex);
+            } else {
+                logWarnOncePerWindow(message, ex);
+            }
         }
     }
 
@@ -97,7 +101,7 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
 
     @Override
     public void postIndexBatch(ShardId shardId, IndexOperationBatch batch, Exception ex) {
-        if (LOGGER.isDebugEnabled()) {
+        if (LOGGER.isWarnEnabled()) {
             logEntireBatchFailure(batch, ex);
         }
     }
@@ -106,13 +110,21 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
         if (isUserError(ex)) {
             LOGGER.trace(getMessageSupplier("index-fail", batch, i), ex);
         } else {
-            var current = clock.millis();
-            var nextExecution = getNextWindow();
-            if (current >= nextExecution && nextWindow.compareAndSet(nextExecution, getNextWindow())) {
-                LOGGER.warn(getMessageSupplier("real-index-fail", batch, i), ex);
-            } else {
-                LOGGER.debug(getMessageSupplier("real-index-fail", batch, i), ex);
-            }
+            logWarnOncePerWindow(getMessageSupplier("real-index-fail", batch, i), ex);
+        }
+    }
+
+    /**
+     * Logs the first failure of each window at warn so that it is visible by default, and all others at debug.
+     * The window is shared by all failure types on this shard.
+     */
+    private void logWarnOncePerWindow(Supplier<Object> message, Exception ex) {
+        long windowStart = nextWarnMillis.get();
+        long now = nowMillis.getAsLong();
+        if (now >= windowStart && nextWarnMillis.compareAndSet(windowStart, now + WARN_WINDOW_MILLIS)) {
+            LOGGER.warn(message, ex);
+        } else {
+            LOGGER.debug(message, ex);
         }
     }
 
@@ -146,7 +158,7 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
     }
 
     private void logEntireBatchFailure(IndexOperationBatch batch, Exception ex) {
-        LOGGER.debug(
+        logWarnOncePerWindow(
             () -> format(
                 "index-fail batch docCount [%s] startingSeqNo [%s] allocation-id [%s] primaryTerm [%s] "
                     + "operationPrimaryTerm [%s] origin [%s] index [%s] index-mode [%s]",

@@ -104,7 +104,7 @@ public class ExecutionBreakerWeightTests extends ESTestCase {
 
     /**
      * A search context's searcher charges the breaker of its query's {@link QueryScheduler.QueryPart}, so the settle must lower the
-     * query's memory to the retained set too, releasing under the label it charged under.
+     * query's memory to the retained set too.
      */
     public void testSettleThroughQueryBreaker() throws IOException {
         Query query = polygonQuery();

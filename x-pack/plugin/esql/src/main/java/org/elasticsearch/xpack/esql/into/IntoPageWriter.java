@@ -59,8 +59,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * Streams an {@code INTO} query's pages through one {@link EscfBulkWriter}. Each driver has
  * its own producer. The writer bounds the bulks in flight with the node's {@link EscfBulkService#defaultPolicy()} and
  * charges the query breaker and coordinating indexing pressure. Rows are written with {@code create} unless
- * {@link IntoOptions#collisions()} is {@link IntoOptions.Collisions#REPLACE}, which overwrites with {@code index}. A
- * {@code _id} column sets each document's id instead of being written to its source.
+ * {@link IntoOptions#collisions()} is {@link IntoOptions.Collisions#REPLACE}, which overwrites any rows in the {@code index} with the same _id. A
+ * {@code _id} column sets each document's id instead of being auto-generated in bulk indexing.
  * A row the destination refuses fails the run, unless {@link IntoOptions#keepGoing()} is set: then it is counted and the
  * run continues. A bulk request that fails as a whole always fails the run, as does a row whose failure is transient
  * (too many requests or service unavailable), because that row was not refused by the destination and dropping it would

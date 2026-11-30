@@ -45,6 +45,11 @@ public class MultivalueDedupeLong {
      * the number of values in {@link #work} for the current position.
      */
     int w;
+    /**
+     * After {@link #copyMissingSkippingNullElements}, the index in {@link #work} at which the position's first
+     * {@code null} element falls, or {@code -1} if it holds none. The other copy methods reset it.
+     */
+    int nullAt = -1;
 
     public MultivalueDedupeLong(LongBlock block) {
         this.block = block;
@@ -60,6 +65,7 @@ public class MultivalueDedupeLong {
             return block;
         }
         try (LongBlock.Builder builder = blockFactory.newLongBlockBuilder(block.getPositionCount())) {
+            boolean nullElements = block.mayHaveNullElements();
             for (int p = 0; p < block.getPositionCount(); p++) {
                 if (block.isNull(p)) {
                     builder.appendNull();
@@ -67,6 +73,11 @@ public class MultivalueDedupeLong {
                 }
                 int count = block.getValueCount(p);
                 int first = block.getFirstValueIndex(p);
+                if (nullElements && block.nullElementCount(p) > 0) {
+                    copyMissingSkippingNullElements(first, count);
+                    writeUniquedWorkWithNull(builder);
+                    continue;
+                }
                 switch (count) {
                     case 1 -> builder.appendLong(block.getLong(first));
                     default -> {
@@ -113,6 +124,7 @@ public class MultivalueDedupeLong {
             return block;
         }
         try (LongBlock.Builder builder = blockFactory.newLongBlockBuilder(block.getPositionCount())) {
+            boolean nullElements = block.mayHaveNullElements();
             for (int p = 0; p < block.getPositionCount(); p++) {
                 if (block.isNull(p)) {
                     builder.appendNull();
@@ -120,6 +132,11 @@ public class MultivalueDedupeLong {
                 }
                 int count = block.getValueCount(p);
                 int first = block.getFirstValueIndex(p);
+                if (nullElements && block.nullElementCount(p) > 0) {
+                    copyMissingSkippingNullElements(first, count);
+                    writeUniquedWorkWithNull(builder);
+                    continue;
+                }
                 switch (count) {
                     case 1 -> builder.appendLong(block.getLong(first));
                     default -> {
@@ -146,6 +163,7 @@ public class MultivalueDedupeLong {
             return block;
         }
         try (LongBlock.Builder builder = blockFactory.newLongBlockBuilder(block.getPositionCount())) {
+            boolean nullElements = block.mayHaveNullElements();
             for (int p = 0; p < block.getPositionCount(); p++) {
                 if (block.isNull(p)) {
                     builder.appendNull();
@@ -153,6 +171,11 @@ public class MultivalueDedupeLong {
                 }
                 int count = block.getValueCount(p);
                 int first = block.getFirstValueIndex(p);
+                if (nullElements && block.nullElementCount(p) > 0) {
+                    copyMissingSkippingNullElements(first, count);
+                    writeUniquedWorkWithNull(builder);
+                    continue;
+                }
                 switch (count) {
                     case 1 -> builder.appendLong(block.getLong(first));
                     default -> {
@@ -170,6 +193,7 @@ public class MultivalueDedupeLong {
      */
     public LongBlock sortToBlock(BlockFactory blockFactory, boolean ascending) {
         try (LongBlock.Builder builder = blockFactory.newLongBlockBuilder(block.getPositionCount())) {
+            boolean nullElements = block.mayHaveNullElements();
             for (int p = 0; p < block.getPositionCount(); p++) {
                 if (block.isNull(p)) {
                     builder.appendNull();
@@ -177,6 +201,11 @@ public class MultivalueDedupeLong {
                 }
                 int count = block.getValueCount(p);
                 int first = block.getFirstValueIndex(p);
+                if (nullElements && block.nullElementCount(p) > 0) {
+                    int nulls = copySkippingNullElementsAndSort(first, count);
+                    writeSortedWorkWithNulls(builder, ascending, nulls);
+                    continue;
+                }
                 switch (count) {
                     case 1 -> builder.appendLong(block.getLong(first));
                     default -> {
@@ -197,6 +226,7 @@ public class MultivalueDedupeLong {
     public MultivalueDedupe.HashResult hashAdd(BlockFactory blockFactory, LongHashTable hash) {
         try (IntBlock.Builder builder = blockFactory.newIntBlockBuilder(block.getPositionCount())) {
             boolean sawNull = false;
+            boolean nullElements = block.mayHaveNullElements();
             for (int p = 0; p < block.getPositionCount(); p++) {
                 if (block.isNull(p)) {
                     sawNull = true;
@@ -205,6 +235,13 @@ public class MultivalueDedupeLong {
                 }
                 int count = block.getValueCount(p);
                 int first = block.getFirstValueIndex(p);
+                if (nullElements && block.nullElementCount(p) > 0) {
+                    // a null element groups as null does: into the null group, beside the position's values
+                    sawNull = true;
+                    copyMissingSkippingNullElements(first, count);
+                    hashAddUniquedWorkWithNull(hash, builder);
+                    continue;
+                }
                 switch (count) {
                     case 1 -> {
                         long v = block.getLong(first);
@@ -231,6 +268,7 @@ public class MultivalueDedupeLong {
      */
     public IntBlock hashLookup(BlockFactory blockFactory, LongHashTable hash) {
         try (IntBlock.Builder builder = blockFactory.newIntBlockBuilder(block.getPositionCount())) {
+            boolean nullElements = block.mayHaveNullElements();
             for (int p = 0; p < block.getPositionCount(); p++) {
                 if (block.isNull(p)) {
                     builder.appendInt(0);
@@ -238,6 +276,11 @@ public class MultivalueDedupeLong {
                 }
                 int count = block.getValueCount(p);
                 int first = block.getFirstValueIndex(p);
+                if (nullElements && block.nullElementCount(p) > 0) {
+                    copyMissingSkippingNullElements(first, count);
+                    hashLookupUniquedWorkWithNull(hash, builder);
+                    continue;
+                }
                 switch (count) {
                     case 1 -> {
                         long v = block.getLong(first);
@@ -269,14 +312,15 @@ public class MultivalueDedupeLong {
             @Override
             protected void readNextBatch() {
                 int position = firstPosition();
-                if (w > 0) {
-                    // The last block didn't fit so we have to *make* it fit
-                    ensureCapacity(w);
+                if (w > 0 || nullAt >= 0) {
+                    // The last block didn't fit so we have to *make* it fit; a pending [null] has w == 0 and nullAt == 0
+                    ensureCapacity(w + (nullAt >= 0 ? 1 : 0));
                     startPosition();
                     encodeUniquedWork(this);
                     endPosition();
                     position++;
                 }
+                boolean nullElements = block.mayHaveNullElements();
                 for (; position < block.getPositionCount(); position++) {
                     if (block.isNull(position)) {
                         encodeNull();
@@ -284,6 +328,17 @@ public class MultivalueDedupeLong {
                     }
                     int count = block.getValueCount(position);
                     int first = block.getFirstValueIndex(position);
+                    if (nullElements && block.nullElementCount(position) > 0) {
+                        // a null element encodes as a null position does: as an empty value, beside the values
+                        copyMissingSkippingNullElements(first, count);
+                        if (hasCapacity(w + 1)) {
+                            startPosition();
+                            encodeUniquedWork(this);
+                            endPosition();
+                            continue;
+                        }
+                        return;
+                    }
                     switch (count) {
                         case 1 -> {
                             long v = block.getLong(first);
@@ -294,6 +349,7 @@ public class MultivalueDedupeLong {
                             } else {
                                 work[0] = v;
                                 w = 1;
+                                nullAt = -1;
                                 return;
                             }
                         }
@@ -330,6 +386,7 @@ public class MultivalueDedupeLong {
     void copyAndSort(int first, int count) {
         grow(count);
         int end = first + count;
+        nullAt = -1;
 
         w = 0;
         for (int i = first; i < end; i++) {
@@ -346,6 +403,7 @@ public class MultivalueDedupeLong {
     void copyMissing(int first, int count) {
         grow(count);
         int end = first + count;
+        nullAt = -1;
 
         work[0] = block.getLong(first);
         w = 1;
@@ -580,6 +638,122 @@ public class MultivalueDedupeLong {
         for (int i = 0; i < w; i++) {
             encoder.encode(work[i]);
         }
+        if (nullAt >= 0) {
+            encoder.encodeNullValue();
+        }
+    }
+
+    /**
+     * {@link #copyMissing} for a position holding {@code null} elements: fills {@link #work} with its unique values,
+     * skipping the {@code null} elements, and records in {@link #nullAt} where the first one falls. {@code n^2}, as
+     * {@link #copyMissing}, whatever the count: positions holding {@code null} elements are not on the fast path.
+     */
+    void copyMissingSkippingNullElements(int first, int count) {
+        grow(count);
+        int end = first + count;
+        w = 0;
+        nullAt = -1;
+        i: for (int i = first; i < end; i++) {
+            if (block.isNullElement(i)) {
+                if (nullAt < 0) {
+                    nullAt = w;
+                }
+                continue;
+            }
+            long v = block.getLong(i);
+            for (int j = 0; j < w; j++) {
+                if (valuesEqual(v, work[j])) {
+                    continue i;
+                }
+            }
+            work[w++] = v;
+        }
+    }
+
+    /**
+     * {@link #copyAndSort} for a position holding {@code null} elements: sorts its values, keeping duplicates and
+     * skipping the {@code null} elements, and returns how many there were.
+     */
+    int copySkippingNullElementsAndSort(int first, int count) {
+        grow(count);
+        int end = first + count;
+        w = 0;
+        nullAt = -1;
+        int nulls = 0;
+        for (int i = first; i < end; i++) {
+            if (block.isNullElement(i)) {
+                nulls++;
+                continue;
+            }
+            work[w++] = block.getLong(i);
+        }
+        Arrays.sort(work, 0, w);
+        return nulls;
+    }
+
+    /** Writes {@link #work} with one {@code null} element at {@link #nullAt}, where the position's first one was. */
+    private void writeUniquedWorkWithNull(LongBlock.Builder builder) {
+        builder.beginPositionEntry();
+        for (int i = 0; i < w; i++) {
+            if (i == nullAt) {
+                builder.appendNullElement();
+            }
+            builder.appendLong(work[i]);
+        }
+        if (nullAt == w) {
+            builder.appendNullElement();
+        }
+        builder.endPositionEntry();
+    }
+
+    /** Writes a sorted {@link #work} and {@code nulls} {@code null} elements, last ascending and first descending, as SORT places nulls. */
+    private void writeSortedWorkWithNulls(LongBlock.Builder builder, boolean ascending, int nulls) {
+        builder.beginPositionEntry();
+        if (ascending == false) {
+            for (int n = 0; n < nulls; n++) {
+                builder.appendNullElement();
+            }
+        }
+        for (int i = 0; i < w; i++) {
+            builder.appendLong(ascending ? work[i] : work[w - i - 1]);
+        }
+        if (ascending) {
+            for (int n = 0; n < nulls; n++) {
+                builder.appendNullElement();
+            }
+        }
+        builder.endPositionEntry();
+    }
+
+    /** Adds {@link #work} to the hash beside the null group, {@code 0}, which a {@code null} element joins. */
+    private void hashAddUniquedWorkWithNull(LongHashTable hash, IntBlock.Builder builder) {
+        if (w == 0) {
+            builder.appendInt(0);
+            return;
+        }
+        builder.beginPositionEntry();
+        builder.appendInt(0);
+        for (int i = 0; i < w; i++) {
+            hashAdd(builder, hash, work[i]);
+        }
+        builder.endPositionEntry();
+    }
+
+    /** Looks {@link #work} up in the hash beside the null group, {@code 0}, which a {@code null} element joins. */
+    private void hashLookupUniquedWorkWithNull(LongHashTable hash, IntBlock.Builder builder) {
+        if (w == 0) {
+            builder.appendInt(0);
+            return;
+        }
+        builder.beginPositionEntry();
+        builder.appendInt(0);
+        for (int i = 0; i < w; i++) {
+            long found = hashLookup(hash, work[i]);
+            if (found >= 0) {
+                appendFound(builder, found);
+            }
+        }
+        builder.endPositionEntry();
     }
 
     /**

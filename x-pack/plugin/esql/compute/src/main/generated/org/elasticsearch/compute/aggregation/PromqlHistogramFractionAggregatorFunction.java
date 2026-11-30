@@ -175,22 +175,30 @@ public final class PromqlHistogramFractionAggregatorFunction implements Aggregat
 
   private void addRawBlock(DoubleBlock countBlock, BytesRefBlock upperBoundBlock) {
     BytesRef upperBoundScratch = new BytesRef();
+    boolean countNullElements = countBlock.mayHaveNullElements();
+    boolean upperBoundNullElements = upperBoundBlock.mayHaveNullElements();
     for (int p = 0; p < countBlock.getPositionCount(); p++) {
       int countValueCount = countBlock.getValueCount(p);
-      if (countValueCount == 0) {
+      if (countValueCount == 0 || (countNullElements && countBlock.nullElementCount(p) == countValueCount)) {
         continue;
       }
       int upperBoundValueCount = upperBoundBlock.getValueCount(p);
-      if (upperBoundValueCount == 0) {
+      if (upperBoundValueCount == 0 || (upperBoundNullElements && upperBoundBlock.nullElementCount(p) == upperBoundValueCount)) {
         continue;
       }
       int countStart = countBlock.getFirstValueIndex(p);
       int countEnd = countStart + countValueCount;
       for (int countOffset = countStart; countOffset < countEnd; countOffset++) {
+        if (countNullElements && countBlock.isNullElement(countOffset)) {
+          continue;
+        }
         double countValue = countBlock.getDouble(countOffset);
         int upperBoundStart = upperBoundBlock.getFirstValueIndex(p);
         int upperBoundEnd = upperBoundStart + upperBoundValueCount;
         for (int upperBoundOffset = upperBoundStart; upperBoundOffset < upperBoundEnd; upperBoundOffset++) {
+          if (upperBoundNullElements && upperBoundBlock.isNullElement(upperBoundOffset)) {
+            continue;
+          }
           BytesRef upperBoundValue = upperBoundBlock.getBytesRef(upperBoundOffset, upperBoundScratch);
           PromqlHistogramFractionAggregator.combine(state, countValue, upperBoundValue);
         }
@@ -201,25 +209,33 @@ public final class PromqlHistogramFractionAggregatorFunction implements Aggregat
   private void addRawBlock(DoubleBlock countBlock, BytesRefBlock upperBoundBlock,
       BooleanVector mask) {
     BytesRef upperBoundScratch = new BytesRef();
+    boolean countNullElements = countBlock.mayHaveNullElements();
+    boolean upperBoundNullElements = upperBoundBlock.mayHaveNullElements();
     for (int p = 0; p < countBlock.getPositionCount(); p++) {
       if (mask.getBoolean(p) == false) {
         continue;
       }
       int countValueCount = countBlock.getValueCount(p);
-      if (countValueCount == 0) {
+      if (countValueCount == 0 || (countNullElements && countBlock.nullElementCount(p) == countValueCount)) {
         continue;
       }
       int upperBoundValueCount = upperBoundBlock.getValueCount(p);
-      if (upperBoundValueCount == 0) {
+      if (upperBoundValueCount == 0 || (upperBoundNullElements && upperBoundBlock.nullElementCount(p) == upperBoundValueCount)) {
         continue;
       }
       int countStart = countBlock.getFirstValueIndex(p);
       int countEnd = countStart + countValueCount;
       for (int countOffset = countStart; countOffset < countEnd; countOffset++) {
+        if (countNullElements && countBlock.isNullElement(countOffset)) {
+          continue;
+        }
         double countValue = countBlock.getDouble(countOffset);
         int upperBoundStart = upperBoundBlock.getFirstValueIndex(p);
         int upperBoundEnd = upperBoundStart + upperBoundValueCount;
         for (int upperBoundOffset = upperBoundStart; upperBoundOffset < upperBoundEnd; upperBoundOffset++) {
+          if (upperBoundNullElements && upperBoundBlock.isNullElement(upperBoundOffset)) {
+            continue;
+          }
           BytesRef upperBoundValue = upperBoundBlock.getBytesRef(upperBoundOffset, upperBoundScratch);
           PromqlHistogramFractionAggregator.combine(state, countValue, upperBoundValue);
         }

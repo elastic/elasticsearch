@@ -112,6 +112,7 @@ public final class MinFloatGroupingAggregatorFunction implements GroupingAggrega
   }
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, FloatBlock vBlock) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -127,6 +128,9 @@ public final class MinFloatGroupingAggregatorFunction implements GroupingAggrega
         int vStart = vBlock.getFirstValueIndex(valuesPosition);
         int vEnd = vStart + vBlock.getValueCount(valuesPosition);
         for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+          if (vNullElements && vBlock.isNullElement(vOffset)) {
+            continue;
+          }
           float vValue = vBlock.getFloat(vOffset);
           MinFloatAggregator.combine(state, groupId, vValue);
         }
@@ -199,6 +203,7 @@ public final class MinFloatGroupingAggregatorFunction implements GroupingAggrega
   }
 
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, FloatBlock vBlock) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -214,6 +219,9 @@ public final class MinFloatGroupingAggregatorFunction implements GroupingAggrega
         int vStart = vBlock.getFirstValueIndex(valuesPosition);
         int vEnd = vStart + vBlock.getValueCount(valuesPosition);
         for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+          if (vNullElements && vBlock.isNullElement(vOffset)) {
+            continue;
+          }
           float vValue = vBlock.getFloat(vOffset);
           MinFloatAggregator.combine(state, groupId, vValue);
         }
@@ -286,6 +294,7 @@ public final class MinFloatGroupingAggregatorFunction implements GroupingAggrega
   }
 
   private void addRawInput(int positionOffset, IntVector groups, FloatBlock vBlock) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (vBlock.isNull(valuesPosition)) {
@@ -295,6 +304,9 @@ public final class MinFloatGroupingAggregatorFunction implements GroupingAggrega
       int vStart = vBlock.getFirstValueIndex(valuesPosition);
       int vEnd = vStart + vBlock.getValueCount(valuesPosition);
       for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+        if (vNullElements && vBlock.isNullElement(vOffset)) {
+          continue;
+        }
         float vValue = vBlock.getFloat(vOffset);
         MinFloatAggregator.combine(state, groupId, vValue);
       }
@@ -362,11 +374,12 @@ public final class MinFloatGroupingAggregatorFunction implements GroupingAggrega
   }
 
   private void maybeEnableGroupIdTracking(SeenGroupIds seenGroupIds, FloatBlock vBlock) {
-    if (vBlock.mayHaveNulls()) {
+    if (vBlock.mayHaveNulls() || vBlock.mayHaveNullElements()) {
       /*
-       * Some values in the block are null so some group ids may not
-       * be seen. We need to track which ones so we can initialize
-       * them to null when we read their values.
+       * Some values in the block are null, or null elements, which are
+       * skipped, so some group ids may not be seen. We need to track
+       * which ones so we can initialize them to null when we read their
+       * values.
        */
       state.enableGroupIdTracking(seenGroupIds);
     }

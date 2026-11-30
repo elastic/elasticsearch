@@ -133,14 +133,18 @@ public final class SpatialExtentGeoShapeSourceValuesAggregatorFunction implement
 
   private void addRawBlock(BytesRefBlock bytesBlock) {
     BytesRef bytesScratch = new BytesRef();
+    boolean bytesNullElements = bytesBlock.mayHaveNullElements();
     for (int p = 0; p < bytesBlock.getPositionCount(); p++) {
       int bytesValueCount = bytesBlock.getValueCount(p);
-      if (bytesValueCount == 0) {
+      if (bytesValueCount == 0 || (bytesNullElements && bytesBlock.nullElementCount(p) == bytesValueCount)) {
         continue;
       }
       int bytesStart = bytesBlock.getFirstValueIndex(p);
       int bytesEnd = bytesStart + bytesValueCount;
       for (int bytesOffset = bytesStart; bytesOffset < bytesEnd; bytesOffset++) {
+        if (bytesNullElements && bytesBlock.isNullElement(bytesOffset)) {
+          continue;
+        }
         BytesRef bytesValue = bytesBlock.getBytesRef(bytesOffset, bytesScratch);
         SpatialExtentGeoShapeSourceValuesAggregator.combine(state, bytesValue);
       }
@@ -149,17 +153,21 @@ public final class SpatialExtentGeoShapeSourceValuesAggregatorFunction implement
 
   private void addRawBlock(BytesRefBlock bytesBlock, BooleanVector mask) {
     BytesRef bytesScratch = new BytesRef();
+    boolean bytesNullElements = bytesBlock.mayHaveNullElements();
     for (int p = 0; p < bytesBlock.getPositionCount(); p++) {
       if (mask.getBoolean(p) == false) {
         continue;
       }
       int bytesValueCount = bytesBlock.getValueCount(p);
-      if (bytesValueCount == 0) {
+      if (bytesValueCount == 0 || (bytesNullElements && bytesBlock.nullElementCount(p) == bytesValueCount)) {
         continue;
       }
       int bytesStart = bytesBlock.getFirstValueIndex(p);
       int bytesEnd = bytesStart + bytesValueCount;
       for (int bytesOffset = bytesStart; bytesOffset < bytesEnd; bytesOffset++) {
+        if (bytesNullElements && bytesBlock.isNullElement(bytesOffset)) {
+          continue;
+        }
         BytesRef bytesValue = bytesBlock.getBytesRef(bytesOffset, bytesScratch);
         SpatialExtentGeoShapeSourceValuesAggregator.combine(state, bytesValue);
       }

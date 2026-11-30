@@ -110,6 +110,7 @@ public final class CountDistinctBooleanGroupingAggregatorFunction implements Gro
   }
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, BooleanBlock vBlock) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -125,6 +126,9 @@ public final class CountDistinctBooleanGroupingAggregatorFunction implements Gro
         int vStart = vBlock.getFirstValueIndex(valuesPosition);
         int vEnd = vStart + vBlock.getValueCount(valuesPosition);
         for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+          if (vNullElements && vBlock.isNullElement(vOffset)) {
+            continue;
+          }
           boolean vValue = vBlock.getBoolean(vOffset);
           CountDistinctBooleanAggregator.combine(state, groupId, vValue);
         }
@@ -196,6 +200,7 @@ public final class CountDistinctBooleanGroupingAggregatorFunction implements Gro
   }
 
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, BooleanBlock vBlock) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -211,6 +216,9 @@ public final class CountDistinctBooleanGroupingAggregatorFunction implements Gro
         int vStart = vBlock.getFirstValueIndex(valuesPosition);
         int vEnd = vStart + vBlock.getValueCount(valuesPosition);
         for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+          if (vNullElements && vBlock.isNullElement(vOffset)) {
+            continue;
+          }
           boolean vValue = vBlock.getBoolean(vOffset);
           CountDistinctBooleanAggregator.combine(state, groupId, vValue);
         }
@@ -282,6 +290,7 @@ public final class CountDistinctBooleanGroupingAggregatorFunction implements Gro
   }
 
   private void addRawInput(int positionOffset, IntVector groups, BooleanBlock vBlock) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (vBlock.isNull(valuesPosition)) {
@@ -291,6 +300,9 @@ public final class CountDistinctBooleanGroupingAggregatorFunction implements Gro
       int vStart = vBlock.getFirstValueIndex(valuesPosition);
       int vEnd = vStart + vBlock.getValueCount(valuesPosition);
       for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+        if (vNullElements && vBlock.isNullElement(vOffset)) {
+          continue;
+        }
         boolean vValue = vBlock.getBoolean(vOffset);
         CountDistinctBooleanAggregator.combine(state, groupId, vValue);
       }
@@ -347,11 +359,12 @@ public final class CountDistinctBooleanGroupingAggregatorFunction implements Gro
   }
 
   private void maybeEnableGroupIdTracking(SeenGroupIds seenGroupIds, BooleanBlock vBlock) {
-    if (vBlock.mayHaveNulls()) {
+    if (vBlock.mayHaveNulls() || vBlock.mayHaveNullElements()) {
       /*
-       * Some values in the block are null so some group ids may not
-       * be seen. We need to track which ones so we can initialize
-       * them to null when we read their values.
+       * Some values in the block are null, or null elements, which are
+       * skipped, so some group ids may not be seen. We need to track
+       * which ones so we can initialize them to null when we read their
+       * values.
        */
       state.enableGroupIdTracking(seenGroupIds);
     }

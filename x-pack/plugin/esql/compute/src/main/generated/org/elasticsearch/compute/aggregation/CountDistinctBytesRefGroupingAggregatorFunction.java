@@ -114,6 +114,7 @@ public final class CountDistinctBytesRefGroupingAggregatorFunction implements Gr
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, BytesRefBlock vBlock) {
     BytesRef vScratch = new BytesRef();
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -129,6 +130,9 @@ public final class CountDistinctBytesRefGroupingAggregatorFunction implements Gr
         int vStart = vBlock.getFirstValueIndex(valuesPosition);
         int vEnd = vStart + vBlock.getValueCount(valuesPosition);
         for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+          if (vNullElements && vBlock.isNullElement(vOffset)) {
+            continue;
+          }
           BytesRef vValue = vBlock.getBytesRef(vOffset, vScratch);
           CountDistinctBytesRefAggregator.combine(state, groupId, vValue);
         }
@@ -188,6 +192,7 @@ public final class CountDistinctBytesRefGroupingAggregatorFunction implements Gr
 
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, BytesRefBlock vBlock) {
     BytesRef vScratch = new BytesRef();
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -203,6 +208,9 @@ public final class CountDistinctBytesRefGroupingAggregatorFunction implements Gr
         int vStart = vBlock.getFirstValueIndex(valuesPosition);
         int vEnd = vStart + vBlock.getValueCount(valuesPosition);
         for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+          if (vNullElements && vBlock.isNullElement(vOffset)) {
+            continue;
+          }
           BytesRef vValue = vBlock.getBytesRef(vOffset, vScratch);
           CountDistinctBytesRefAggregator.combine(state, groupId, vValue);
         }
@@ -262,6 +270,7 @@ public final class CountDistinctBytesRefGroupingAggregatorFunction implements Gr
 
   private void addRawInput(int positionOffset, IntVector groups, BytesRefBlock vBlock) {
     BytesRef vScratch = new BytesRef();
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (vBlock.isNull(valuesPosition)) {
@@ -271,6 +280,9 @@ public final class CountDistinctBytesRefGroupingAggregatorFunction implements Gr
       int vStart = vBlock.getFirstValueIndex(valuesPosition);
       int vEnd = vStart + vBlock.getValueCount(valuesPosition);
       for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+        if (vNullElements && vBlock.isNullElement(vOffset)) {
+          continue;
+        }
         BytesRef vValue = vBlock.getBytesRef(vOffset, vScratch);
         CountDistinctBytesRefAggregator.combine(state, groupId, vValue);
       }
@@ -314,11 +326,12 @@ public final class CountDistinctBytesRefGroupingAggregatorFunction implements Gr
   }
 
   private void maybeEnableGroupIdTracking(SeenGroupIds seenGroupIds, BytesRefBlock vBlock) {
-    if (vBlock.mayHaveNulls()) {
+    if (vBlock.mayHaveNulls() || vBlock.mayHaveNullElements()) {
       /*
-       * Some values in the block are null so some group ids may not
-       * be seen. We need to track which ones so we can initialize
-       * them to null when we read their values.
+       * Some values in the block are null, or null elements, which are
+       * skipped, so some group ids may not be seen. We need to track
+       * which ones so we can initialize them to null when we read their
+       * values.
        */
       state.enableGroupIdTracking(seenGroupIds);
     }

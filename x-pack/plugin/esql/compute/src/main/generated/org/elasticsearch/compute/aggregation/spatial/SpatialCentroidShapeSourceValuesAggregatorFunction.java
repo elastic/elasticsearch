@@ -139,14 +139,18 @@ public final class SpatialCentroidShapeSourceValuesAggregatorFunction implements
 
   private void addRawBlock(BytesRefBlock wkbBlock) {
     BytesRef wkbScratch = new BytesRef();
+    boolean wkbNullElements = wkbBlock.mayHaveNullElements();
     for (int p = 0; p < wkbBlock.getPositionCount(); p++) {
       int wkbValueCount = wkbBlock.getValueCount(p);
-      if (wkbValueCount == 0) {
+      if (wkbValueCount == 0 || (wkbNullElements && wkbBlock.nullElementCount(p) == wkbValueCount)) {
         continue;
       }
       int wkbStart = wkbBlock.getFirstValueIndex(p);
       int wkbEnd = wkbStart + wkbValueCount;
       for (int wkbOffset = wkbStart; wkbOffset < wkbEnd; wkbOffset++) {
+        if (wkbNullElements && wkbBlock.isNullElement(wkbOffset)) {
+          continue;
+        }
         BytesRef wkbValue = wkbBlock.getBytesRef(wkbOffset, wkbScratch);
         SpatialCentroidShapeSourceValuesAggregator.combine(state, wkbValue);
       }
@@ -155,17 +159,21 @@ public final class SpatialCentroidShapeSourceValuesAggregatorFunction implements
 
   private void addRawBlock(BytesRefBlock wkbBlock, BooleanVector mask) {
     BytesRef wkbScratch = new BytesRef();
+    boolean wkbNullElements = wkbBlock.mayHaveNullElements();
     for (int p = 0; p < wkbBlock.getPositionCount(); p++) {
       if (mask.getBoolean(p) == false) {
         continue;
       }
       int wkbValueCount = wkbBlock.getValueCount(p);
-      if (wkbValueCount == 0) {
+      if (wkbValueCount == 0 || (wkbNullElements && wkbBlock.nullElementCount(p) == wkbValueCount)) {
         continue;
       }
       int wkbStart = wkbBlock.getFirstValueIndex(p);
       int wkbEnd = wkbStart + wkbValueCount;
       for (int wkbOffset = wkbStart; wkbOffset < wkbEnd; wkbOffset++) {
+        if (wkbNullElements && wkbBlock.isNullElement(wkbOffset)) {
+          continue;
+        }
         BytesRef wkbValue = wkbBlock.getBytesRef(wkbOffset, wkbScratch);
         SpatialCentroidShapeSourceValuesAggregator.combine(state, wkbValue);
       }

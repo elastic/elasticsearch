@@ -138,13 +138,22 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
                 switch (valueCount) {
                     case 0 -> builder.appendNull();
                     case 1 -> {
-                        var b = bytesBlock.getBytesRef(start, scratch);
-                        builder.appendInt(Math.toIntExact(hashOrdToGroup(bytesHash.add(b))));
+                        if (bytesBlock.isNullElement(start)) {
+                            // a null element stays one in the ords, which the long-int hash groups as null
+                            builder.beginPositionEntry().appendNullElement().endPositionEntry();
+                        } else {
+                            var b = bytesBlock.getBytesRef(start, scratch);
+                            builder.appendInt(Math.toIntExact(hashOrdToGroup(bytesHash.add(b))));
+                        }
                     }
                     default -> {
                         // handling multi-valued
                         builder.beginPositionEntry();
                         for (int v = start; v < end; v++) {
+                            if (bytesBlock.isNullElement(v)) {
+                                builder.appendNullElement();
+                                continue;
+                            }
                             var b = bytesBlock.getBytesRef(v, scratch);
                             builder.appendInt(Math.toIntExact(hashOrdToGroup(bytesHash.add(b))));
                         }
@@ -225,13 +234,22 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
                 switch (valueCount) {
                     case 0 -> builder.appendNull();
                     case 1 -> {
-                        var b = bytes.getBytesRef(start, scratch);
-                        builder.appendInt(Math.toIntExact(bytesHash.find(b)));
+                        if (bytes.isNullElement(start)) {
+                            // a null element stays one in the ords, which the long-int hash groups as null
+                            builder.beginPositionEntry().appendNullElement().endPositionEntry();
+                        } else {
+                            var b = bytes.getBytesRef(start, scratch);
+                            builder.appendInt(Math.toIntExact(bytesHash.find(b)));
+                        }
                     }
                     default -> {
                         // handling multi-valued
                         builder.beginPositionEntry();
                         for (int v = start; v < end; v++) {
+                            if (bytes.isNullElement(v)) {
+                                builder.appendNullElement();
+                                continue;
+                            }
                             var b = bytes.getBytesRef(v, scratch);
                             builder.appendInt(Math.toIntExact(bytesHash.find(b)));
                         }

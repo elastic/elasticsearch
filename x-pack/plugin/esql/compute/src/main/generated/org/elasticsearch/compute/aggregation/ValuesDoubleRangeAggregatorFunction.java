@@ -93,14 +93,18 @@ public final class ValuesDoubleRangeAggregatorFunction implements AggregatorFunc
 
   private void addRawBlock(DoubleRangeBlock valueBlock) {
     DoubleRangeBlockBuilder.DoubleRange valueScratch = new DoubleRangeBlockBuilder.DoubleRange();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int p = 0; p < valueBlock.getPositionCount(); p++) {
       int valueValueCount = valueBlock.getValueCount(p);
-      if (valueValueCount == 0) {
+      if (valueValueCount == 0 || (valueNullElements && valueBlock.nullElementCount(p) == valueValueCount)) {
         continue;
       }
       int valueStart = valueBlock.getFirstValueIndex(p);
       int valueEnd = valueStart + valueValueCount;
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         DoubleRangeBlockBuilder.DoubleRange valueValue = valueBlock.getDoubleRange(valueOffset, valueScratch);
         ValuesDoubleRangeAggregator.combine(state, valueValue);
       }
@@ -109,17 +113,21 @@ public final class ValuesDoubleRangeAggregatorFunction implements AggregatorFunc
 
   private void addRawBlock(DoubleRangeBlock valueBlock, BooleanVector mask) {
     DoubleRangeBlockBuilder.DoubleRange valueScratch = new DoubleRangeBlockBuilder.DoubleRange();
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
     for (int p = 0; p < valueBlock.getPositionCount(); p++) {
       if (mask.getBoolean(p) == false) {
         continue;
       }
       int valueValueCount = valueBlock.getValueCount(p);
-      if (valueValueCount == 0) {
+      if (valueValueCount == 0 || (valueNullElements && valueBlock.nullElementCount(p) == valueValueCount)) {
         continue;
       }
       int valueStart = valueBlock.getFirstValueIndex(p);
       int valueEnd = valueStart + valueValueCount;
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         DoubleRangeBlockBuilder.DoubleRange valueValue = valueBlock.getDoubleRange(valueOffset, valueScratch);
         ValuesDoubleRangeAggregator.combine(state, valueValue);
       }

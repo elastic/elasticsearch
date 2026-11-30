@@ -248,6 +248,14 @@ public abstract class BatchEncoder implements Releasable, Accountable {
         }
 
         /**
+         * Encodes a {@code null} element at the current position as {@link #encodeNull} encodes a {@code null}
+         * position: as an empty value, which reads back as {@code null}.
+         */
+        final void encodeNullValue() {
+            addingValue();
+        }
+
+        /**
          * The number of bytes in all entries in the batch.
          */
         final int bytesLength() {
@@ -297,7 +305,12 @@ public abstract class BatchEncoder implements Releasable, Accountable {
                 return 0;
             } else {
                 assert index < valueCount : index + " > " + valueCount;
-                return readValueAtBlockIndex(block.getFirstValueIndex(blockPosition) + index, dst);
+                int valueIndex = block.getFirstValueIndex(blockPosition) + index;
+                if (block.isNullElement(valueIndex)) {
+                    // a null element reads as a null position does: as an empty value
+                    return 0;
+                }
+                return readValueAtBlockIndex(valueIndex, dst);
             }
         }
 

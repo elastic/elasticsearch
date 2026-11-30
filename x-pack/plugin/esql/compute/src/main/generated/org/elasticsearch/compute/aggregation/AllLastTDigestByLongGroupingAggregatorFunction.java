@@ -127,6 +127,8 @@ public final class AllLastTDigestByLongGroupingAggregatorFunction implements Gro
   private void addRawInput(int positionOffset, IntArrayBlock groups, TDigestBlock tdigestBlock,
       LongBlock sortKeyBlock) {
     TDigestHolder tdigestScratch = new TDigestHolder();
+    boolean tdigestNullElements = tdigestBlock.mayHaveNullElements();
+    boolean sortKeyNullElements = sortKeyBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -145,10 +147,16 @@ public final class AllLastTDigestByLongGroupingAggregatorFunction implements Gro
         int tdigestStart = tdigestBlock.getFirstValueIndex(valuesPosition);
         int tdigestEnd = tdigestStart + tdigestBlock.getValueCount(valuesPosition);
         for (int tdigestOffset = tdigestStart; tdigestOffset < tdigestEnd; tdigestOffset++) {
+          if (tdigestNullElements && tdigestBlock.isNullElement(tdigestOffset)) {
+            continue;
+          }
           TDigestHolder tdigestValue = tdigestBlock.getTDigestHolder(tdigestOffset, tdigestScratch);
           int sortKeyStart = sortKeyBlock.getFirstValueIndex(valuesPosition);
           int sortKeyEnd = sortKeyStart + sortKeyBlock.getValueCount(valuesPosition);
           for (int sortKeyOffset = sortKeyStart; sortKeyOffset < sortKeyEnd; sortKeyOffset++) {
+            if (sortKeyNullElements && sortKeyBlock.isNullElement(sortKeyOffset)) {
+              continue;
+            }
             long sortKeyValue = sortKeyBlock.getLong(sortKeyOffset);
             AllLastTDigestByLongAggregator.combine(state, groupId, tdigestValue, sortKeyValue);
           }
@@ -160,6 +168,7 @@ public final class AllLastTDigestByLongGroupingAggregatorFunction implements Gro
   private void addRawInput(int positionOffset, IntArrayBlock groups, TDigestBlock tdigestBlock,
       LongVector sortKeyVector) {
     TDigestHolder tdigestScratch = new TDigestHolder();
+    boolean tdigestNullElements = tdigestBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -173,6 +182,9 @@ public final class AllLastTDigestByLongGroupingAggregatorFunction implements Gro
         int tdigestStart = tdigestBlock.getFirstValueIndex(valuesPosition);
         int tdigestEnd = tdigestStart + tdigestBlock.getValueCount(valuesPosition);
         for (int tdigestOffset = tdigestStart; tdigestOffset < tdigestEnd; tdigestOffset++) {
+          if (tdigestNullElements && tdigestBlock.isNullElement(tdigestOffset)) {
+            continue;
+          }
           TDigestHolder tdigestValue = tdigestBlock.getTDigestHolder(tdigestOffset, tdigestScratch);
           AllLastTDigestByLongAggregator.combine(state, groupId, tdigestValue, sortKeyValue);
         }
@@ -244,6 +256,8 @@ public final class AllLastTDigestByLongGroupingAggregatorFunction implements Gro
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, TDigestBlock tdigestBlock,
       LongBlock sortKeyBlock) {
     TDigestHolder tdigestScratch = new TDigestHolder();
+    boolean tdigestNullElements = tdigestBlock.mayHaveNullElements();
+    boolean sortKeyNullElements = sortKeyBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -262,10 +276,16 @@ public final class AllLastTDigestByLongGroupingAggregatorFunction implements Gro
         int tdigestStart = tdigestBlock.getFirstValueIndex(valuesPosition);
         int tdigestEnd = tdigestStart + tdigestBlock.getValueCount(valuesPosition);
         for (int tdigestOffset = tdigestStart; tdigestOffset < tdigestEnd; tdigestOffset++) {
+          if (tdigestNullElements && tdigestBlock.isNullElement(tdigestOffset)) {
+            continue;
+          }
           TDigestHolder tdigestValue = tdigestBlock.getTDigestHolder(tdigestOffset, tdigestScratch);
           int sortKeyStart = sortKeyBlock.getFirstValueIndex(valuesPosition);
           int sortKeyEnd = sortKeyStart + sortKeyBlock.getValueCount(valuesPosition);
           for (int sortKeyOffset = sortKeyStart; sortKeyOffset < sortKeyEnd; sortKeyOffset++) {
+            if (sortKeyNullElements && sortKeyBlock.isNullElement(sortKeyOffset)) {
+              continue;
+            }
             long sortKeyValue = sortKeyBlock.getLong(sortKeyOffset);
             AllLastTDigestByLongAggregator.combine(state, groupId, tdigestValue, sortKeyValue);
           }
@@ -277,6 +297,7 @@ public final class AllLastTDigestByLongGroupingAggregatorFunction implements Gro
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, TDigestBlock tdigestBlock,
       LongVector sortKeyVector) {
     TDigestHolder tdigestScratch = new TDigestHolder();
+    boolean tdigestNullElements = tdigestBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -290,6 +311,9 @@ public final class AllLastTDigestByLongGroupingAggregatorFunction implements Gro
         int tdigestStart = tdigestBlock.getFirstValueIndex(valuesPosition);
         int tdigestEnd = tdigestStart + tdigestBlock.getValueCount(valuesPosition);
         for (int tdigestOffset = tdigestStart; tdigestOffset < tdigestEnd; tdigestOffset++) {
+          if (tdigestNullElements && tdigestBlock.isNullElement(tdigestOffset)) {
+            continue;
+          }
           TDigestHolder tdigestValue = tdigestBlock.getTDigestHolder(tdigestOffset, tdigestScratch);
           AllLastTDigestByLongAggregator.combine(state, groupId, tdigestValue, sortKeyValue);
         }
@@ -361,6 +385,8 @@ public final class AllLastTDigestByLongGroupingAggregatorFunction implements Gro
   private void addRawInput(int positionOffset, IntVector groups, TDigestBlock tdigestBlock,
       LongBlock sortKeyBlock) {
     TDigestHolder tdigestScratch = new TDigestHolder();
+    boolean tdigestNullElements = tdigestBlock.mayHaveNullElements();
+    boolean sortKeyNullElements = sortKeyBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (tdigestBlock.isNull(valuesPosition)) {
@@ -373,10 +399,16 @@ public final class AllLastTDigestByLongGroupingAggregatorFunction implements Gro
       int tdigestStart = tdigestBlock.getFirstValueIndex(valuesPosition);
       int tdigestEnd = tdigestStart + tdigestBlock.getValueCount(valuesPosition);
       for (int tdigestOffset = tdigestStart; tdigestOffset < tdigestEnd; tdigestOffset++) {
+        if (tdigestNullElements && tdigestBlock.isNullElement(tdigestOffset)) {
+          continue;
+        }
         TDigestHolder tdigestValue = tdigestBlock.getTDigestHolder(tdigestOffset, tdigestScratch);
         int sortKeyStart = sortKeyBlock.getFirstValueIndex(valuesPosition);
         int sortKeyEnd = sortKeyStart + sortKeyBlock.getValueCount(valuesPosition);
         for (int sortKeyOffset = sortKeyStart; sortKeyOffset < sortKeyEnd; sortKeyOffset++) {
+          if (sortKeyNullElements && sortKeyBlock.isNullElement(sortKeyOffset)) {
+            continue;
+          }
           long sortKeyValue = sortKeyBlock.getLong(sortKeyOffset);
           AllLastTDigestByLongAggregator.combine(state, groupId, tdigestValue, sortKeyValue);
         }
@@ -387,6 +419,7 @@ public final class AllLastTDigestByLongGroupingAggregatorFunction implements Gro
   private void addRawInput(int positionOffset, IntVector groups, TDigestBlock tdigestBlock,
       LongVector sortKeyVector) {
     TDigestHolder tdigestScratch = new TDigestHolder();
+    boolean tdigestNullElements = tdigestBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       int groupId = groups.getInt(groupPosition);
@@ -394,6 +427,9 @@ public final class AllLastTDigestByLongGroupingAggregatorFunction implements Gro
       int tdigestStart = tdigestBlock.getFirstValueIndex(valuesPosition);
       int tdigestEnd = tdigestStart + tdigestBlock.getValueCount(valuesPosition);
       for (int tdigestOffset = tdigestStart; tdigestOffset < tdigestEnd; tdigestOffset++) {
+        if (tdigestNullElements && tdigestBlock.isNullElement(tdigestOffset)) {
+          continue;
+        }
         TDigestHolder tdigestValue = tdigestBlock.getTDigestHolder(tdigestOffset, tdigestScratch);
         AllLastTDigestByLongAggregator.combine(state, groupId, tdigestValue, sortKeyValue);
       }
@@ -466,19 +502,21 @@ public final class AllLastTDigestByLongGroupingAggregatorFunction implements Gro
 
   private void maybeEnableGroupIdTracking(SeenGroupIds seenGroupIds, TDigestBlock tdigestBlock,
       LongBlock sortKeyBlock) {
-    if (tdigestBlock.mayHaveNulls()) {
+    if (tdigestBlock.mayHaveNulls() || tdigestBlock.mayHaveNullElements()) {
       /*
-       * Some values in the block are null so some group ids may not
-       * be seen. We need to track which ones so we can initialize
-       * them to null when we read their values.
+       * Some values in the block are null, or null elements, which are
+       * skipped, so some group ids may not be seen. We need to track
+       * which ones so we can initialize them to null when we read their
+       * values.
        */
       state.enableGroupIdTracking(seenGroupIds);
     }
-    if (sortKeyBlock.mayHaveNulls()) {
+    if (sortKeyBlock.mayHaveNulls() || sortKeyBlock.mayHaveNullElements()) {
       /*
-       * Some values in the block are null so some group ids may not
-       * be seen. We need to track which ones so we can initialize
-       * them to null when we read their values.
+       * Some values in the block are null, or null elements, which are
+       * skipped, so some group ids may not be seen. We need to track
+       * which ones so we can initialize them to null when we read their
+       * values.
        */
       state.enableGroupIdTracking(seenGroupIds);
     }

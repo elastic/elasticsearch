@@ -93,14 +93,18 @@ public final class ValuesLongRangeAggregatorFunction implements AggregatorFuncti
 
   private void addRawBlock(LongRangeBlock vBlock) {
     LongRangeBlockBuilder.LongRange vScratch = new LongRangeBlockBuilder.LongRange();
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int p = 0; p < vBlock.getPositionCount(); p++) {
       int vValueCount = vBlock.getValueCount(p);
-      if (vValueCount == 0) {
+      if (vValueCount == 0 || (vNullElements && vBlock.nullElementCount(p) == vValueCount)) {
         continue;
       }
       int vStart = vBlock.getFirstValueIndex(p);
       int vEnd = vStart + vValueCount;
       for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+        if (vNullElements && vBlock.isNullElement(vOffset)) {
+          continue;
+        }
         LongRangeBlockBuilder.LongRange vValue = vBlock.getLongRange(vOffset, vScratch);
         ValuesLongRangeAggregator.combine(state, vValue);
       }
@@ -109,17 +113,21 @@ public final class ValuesLongRangeAggregatorFunction implements AggregatorFuncti
 
   private void addRawBlock(LongRangeBlock vBlock, BooleanVector mask) {
     LongRangeBlockBuilder.LongRange vScratch = new LongRangeBlockBuilder.LongRange();
+    boolean vNullElements = vBlock.mayHaveNullElements();
     for (int p = 0; p < vBlock.getPositionCount(); p++) {
       if (mask.getBoolean(p) == false) {
         continue;
       }
       int vValueCount = vBlock.getValueCount(p);
-      if (vValueCount == 0) {
+      if (vValueCount == 0 || (vNullElements && vBlock.nullElementCount(p) == vValueCount)) {
         continue;
       }
       int vStart = vBlock.getFirstValueIndex(p);
       int vEnd = vStart + vValueCount;
       for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+        if (vNullElements && vBlock.isNullElement(vOffset)) {
+          continue;
+        }
         LongRangeBlockBuilder.LongRange vValue = vBlock.getLongRange(vOffset, vScratch);
         ValuesLongRangeAggregator.combine(state, vValue);
       }

@@ -119,6 +119,7 @@ public final class SpatialExtentCartesianPointSourceValuesGroupingAggregatorFunc
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, BytesRefBlock bytesBlock) {
     BytesRef bytesScratch = new BytesRef();
+    boolean bytesNullElements = bytesBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -134,6 +135,9 @@ public final class SpatialExtentCartesianPointSourceValuesGroupingAggregatorFunc
         int bytesStart = bytesBlock.getFirstValueIndex(valuesPosition);
         int bytesEnd = bytesStart + bytesBlock.getValueCount(valuesPosition);
         for (int bytesOffset = bytesStart; bytesOffset < bytesEnd; bytesOffset++) {
+          if (bytesNullElements && bytesBlock.isNullElement(bytesOffset)) {
+            continue;
+          }
           BytesRef bytesValue = bytesBlock.getBytesRef(bytesOffset, bytesScratch);
           SpatialExtentCartesianPointSourceValuesAggregator.combine(state, groupId, bytesValue);
         }
@@ -235,6 +239,7 @@ public final class SpatialExtentCartesianPointSourceValuesGroupingAggregatorFunc
 
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, BytesRefBlock bytesBlock) {
     BytesRef bytesScratch = new BytesRef();
+    boolean bytesNullElements = bytesBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -250,6 +255,9 @@ public final class SpatialExtentCartesianPointSourceValuesGroupingAggregatorFunc
         int bytesStart = bytesBlock.getFirstValueIndex(valuesPosition);
         int bytesEnd = bytesStart + bytesBlock.getValueCount(valuesPosition);
         for (int bytesOffset = bytesStart; bytesOffset < bytesEnd; bytesOffset++) {
+          if (bytesNullElements && bytesBlock.isNullElement(bytesOffset)) {
+            continue;
+          }
           BytesRef bytesValue = bytesBlock.getBytesRef(bytesOffset, bytesScratch);
           SpatialExtentCartesianPointSourceValuesAggregator.combine(state, groupId, bytesValue);
         }
@@ -352,6 +360,7 @@ public final class SpatialExtentCartesianPointSourceValuesGroupingAggregatorFunc
 
   private void addRawInput(int positionOffset, IntVector groups, BytesRefBlock bytesBlock) {
     BytesRef bytesScratch = new BytesRef();
+    boolean bytesNullElements = bytesBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (bytesBlock.isNull(valuesPosition)) {
@@ -361,6 +370,9 @@ public final class SpatialExtentCartesianPointSourceValuesGroupingAggregatorFunc
       int bytesStart = bytesBlock.getFirstValueIndex(valuesPosition);
       int bytesEnd = bytesStart + bytesBlock.getValueCount(valuesPosition);
       for (int bytesOffset = bytesStart; bytesOffset < bytesEnd; bytesOffset++) {
+        if (bytesNullElements && bytesBlock.isNullElement(bytesOffset)) {
+          continue;
+        }
         BytesRef bytesValue = bytesBlock.getBytesRef(bytesOffset, bytesScratch);
         SpatialExtentCartesianPointSourceValuesAggregator.combine(state, groupId, bytesValue);
       }
@@ -446,11 +458,12 @@ public final class SpatialExtentCartesianPointSourceValuesGroupingAggregatorFunc
   }
 
   private void maybeEnableGroupIdTracking(SeenGroupIds seenGroupIds, BytesRefBlock bytesBlock) {
-    if (bytesBlock.mayHaveNulls()) {
+    if (bytesBlock.mayHaveNulls() || bytesBlock.mayHaveNullElements()) {
       /*
-       * Some values in the block are null so some group ids may not
-       * be seen. We need to track which ones so we can initialize
-       * them to null when we read their values.
+       * Some values in the block are null, or null elements, which are
+       * skipped, so some group ids may not be seen. We need to track
+       * which ones so we can initialize them to null when we read their
+       * values.
        */
       state.enableGroupIdTracking(seenGroupIds);
     }

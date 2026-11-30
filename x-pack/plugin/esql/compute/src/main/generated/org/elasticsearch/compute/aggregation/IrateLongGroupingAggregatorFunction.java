@@ -157,6 +157,8 @@ public final class IrateLongGroupingAggregatorFunction implements GroupingAggreg
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, LongBlock valueBlock,
       LongBlock timestampBlock, BytesRefBlock temporalityBlock) {
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean timestampNullElements = timestampBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -178,10 +180,16 @@ public final class IrateLongGroupingAggregatorFunction implements GroupingAggreg
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           long valueValue = valueBlock.getLong(valueOffset);
           int timestampStart = timestampBlock.getFirstValueIndex(valuesPosition);
           int timestampEnd = timestampStart + timestampBlock.getValueCount(valuesPosition);
           for (int timestampOffset = timestampStart; timestampOffset < timestampEnd; timestampOffset++) {
+            if (timestampNullElements && timestampBlock.isNullElement(timestampOffset)) {
+              continue;
+            }
             long timestampValue = timestampBlock.getLong(timestampOffset);
             try {
               IrateLongAggregator.combine(state, groupId, valueValue, timestampValue, valuesPosition, temporalityBlock);
@@ -250,6 +258,8 @@ public final class IrateLongGroupingAggregatorFunction implements GroupingAggreg
 
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, LongBlock valueBlock,
       LongBlock timestampBlock, BytesRefBlock temporalityBlock) {
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean timestampNullElements = timestampBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -271,10 +281,16 @@ public final class IrateLongGroupingAggregatorFunction implements GroupingAggreg
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           long valueValue = valueBlock.getLong(valueOffset);
           int timestampStart = timestampBlock.getFirstValueIndex(valuesPosition);
           int timestampEnd = timestampStart + timestampBlock.getValueCount(valuesPosition);
           for (int timestampOffset = timestampStart; timestampOffset < timestampEnd; timestampOffset++) {
+            if (timestampNullElements && timestampBlock.isNullElement(timestampOffset)) {
+              continue;
+            }
             long timestampValue = timestampBlock.getLong(timestampOffset);
             try {
               IrateLongAggregator.combine(state, groupId, valueValue, timestampValue, valuesPosition, temporalityBlock);
@@ -343,6 +359,8 @@ public final class IrateLongGroupingAggregatorFunction implements GroupingAggreg
 
   private void addRawInput(int positionOffset, IntVector groups, LongBlock valueBlock,
       LongBlock timestampBlock, BytesRefBlock temporalityBlock) {
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean timestampNullElements = timestampBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (valueBlock.isNull(valuesPosition)) {
@@ -358,10 +376,16 @@ public final class IrateLongGroupingAggregatorFunction implements GroupingAggreg
       int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
       int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         long valueValue = valueBlock.getLong(valueOffset);
         int timestampStart = timestampBlock.getFirstValueIndex(valuesPosition);
         int timestampEnd = timestampStart + timestampBlock.getValueCount(valuesPosition);
         for (int timestampOffset = timestampStart; timestampOffset < timestampEnd; timestampOffset++) {
+          if (timestampNullElements && timestampBlock.isNullElement(timestampOffset)) {
+            continue;
+          }
           long timestampValue = timestampBlock.getLong(timestampOffset);
           try {
             IrateLongAggregator.combine(state, groupId, valueValue, timestampValue, valuesPosition, temporalityBlock);
@@ -415,27 +439,30 @@ public final class IrateLongGroupingAggregatorFunction implements GroupingAggreg
 
   private void maybeEnableGroupIdTracking(SeenGroupIds seenGroupIds, LongBlock valueBlock,
       LongBlock timestampBlock, BytesRefBlock temporalityBlock) {
-    if (valueBlock.mayHaveNulls()) {
+    if (valueBlock.mayHaveNulls() || valueBlock.mayHaveNullElements()) {
       /*
-       * Some values in the block are null so some group ids may not
-       * be seen. We need to track which ones so we can initialize
-       * them to null when we read their values.
+       * Some values in the block are null, or null elements, which are
+       * skipped, so some group ids may not be seen. We need to track
+       * which ones so we can initialize them to null when we read their
+       * values.
        */
       state.enableGroupIdTracking(seenGroupIds);
     }
-    if (timestampBlock.mayHaveNulls()) {
+    if (timestampBlock.mayHaveNulls() || timestampBlock.mayHaveNullElements()) {
       /*
-       * Some values in the block are null so some group ids may not
-       * be seen. We need to track which ones so we can initialize
-       * them to null when we read their values.
+       * Some values in the block are null, or null elements, which are
+       * skipped, so some group ids may not be seen. We need to track
+       * which ones so we can initialize them to null when we read their
+       * values.
        */
       state.enableGroupIdTracking(seenGroupIds);
     }
-    if (temporalityBlock.mayHaveNulls()) {
+    if (temporalityBlock.mayHaveNulls() || temporalityBlock.mayHaveNullElements()) {
       /*
-       * Some values in the block are null so some group ids may not
-       * be seen. We need to track which ones so we can initialize
-       * them to null when we read their values.
+       * Some values in the block are null, or null elements, which are
+       * skipped, so some group ids may not be seen. We need to track
+       * which ones so we can initialize them to null when we read their
+       * values.
        */
       state.enableGroupIdTracking(seenGroupIds);
     }

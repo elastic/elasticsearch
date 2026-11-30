@@ -123,7 +123,8 @@ public class CountApproximateGroupingAggregatorFunction implements GroupingAggre
      * @return
      */
     protected int getBlockValueCountAtPosition(Block values, int position) {
-        return values.getValueCount(position);
+        // COUNT counts values: null elements, like null positions, are not counted
+        return values.getValueCount(position) - values.nullElementCount(position);
     }
 
     private void addRawInput(int positionOffset, IntArrayBlock groups, Block values) {

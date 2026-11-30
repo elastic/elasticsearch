@@ -147,6 +147,8 @@ public final class DeltaFloatGroupingAggregatorFunction implements GroupingAggre
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, FloatBlock valueBlock,
       LongBlock timestampBlock) {
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean timestampNullElements = timestampBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -165,10 +167,16 @@ public final class DeltaFloatGroupingAggregatorFunction implements GroupingAggre
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           float valueValue = valueBlock.getFloat(valueOffset);
           int timestampStart = timestampBlock.getFirstValueIndex(valuesPosition);
           int timestampEnd = timestampStart + timestampBlock.getValueCount(valuesPosition);
           for (int timestampOffset = timestampStart; timestampOffset < timestampEnd; timestampOffset++) {
+            if (timestampNullElements && timestampBlock.isNullElement(timestampOffset)) {
+              continue;
+            }
             long timestampValue = timestampBlock.getLong(timestampOffset);
             DeltaFloatAggregator.combine(state, groupId, valueValue, timestampValue);
           }
@@ -258,6 +266,8 @@ public final class DeltaFloatGroupingAggregatorFunction implements GroupingAggre
 
   private void addRawInput(int positionOffset, IntBigArrayBlock groups, FloatBlock valueBlock,
       LongBlock timestampBlock) {
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean timestampNullElements = timestampBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       if (groups.isNull(groupPosition)) {
         continue;
@@ -276,10 +286,16 @@ public final class DeltaFloatGroupingAggregatorFunction implements GroupingAggre
         int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
         int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
         for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+          if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+            continue;
+          }
           float valueValue = valueBlock.getFloat(valueOffset);
           int timestampStart = timestampBlock.getFirstValueIndex(valuesPosition);
           int timestampEnd = timestampStart + timestampBlock.getValueCount(valuesPosition);
           for (int timestampOffset = timestampStart; timestampOffset < timestampEnd; timestampOffset++) {
+            if (timestampNullElements && timestampBlock.isNullElement(timestampOffset)) {
+              continue;
+            }
             long timestampValue = timestampBlock.getLong(timestampOffset);
             DeltaFloatAggregator.combine(state, groupId, valueValue, timestampValue);
           }
@@ -369,6 +385,8 @@ public final class DeltaFloatGroupingAggregatorFunction implements GroupingAggre
 
   private void addRawInput(int positionOffset, IntVector groups, FloatBlock valueBlock,
       LongBlock timestampBlock) {
+    boolean valueNullElements = valueBlock.mayHaveNullElements();
+    boolean timestampNullElements = timestampBlock.mayHaveNullElements();
     for (int groupPosition = 0; groupPosition < groups.getPositionCount(); groupPosition++) {
       int valuesPosition = groupPosition + positionOffset;
       if (valueBlock.isNull(valuesPosition)) {
@@ -381,10 +399,16 @@ public final class DeltaFloatGroupingAggregatorFunction implements GroupingAggre
       int valueStart = valueBlock.getFirstValueIndex(valuesPosition);
       int valueEnd = valueStart + valueBlock.getValueCount(valuesPosition);
       for (int valueOffset = valueStart; valueOffset < valueEnd; valueOffset++) {
+        if (valueNullElements && valueBlock.isNullElement(valueOffset)) {
+          continue;
+        }
         float valueValue = valueBlock.getFloat(valueOffset);
         int timestampStart = timestampBlock.getFirstValueIndex(valuesPosition);
         int timestampEnd = timestampStart + timestampBlock.getValueCount(valuesPosition);
         for (int timestampOffset = timestampStart; timestampOffset < timestampEnd; timestampOffset++) {
+          if (timestampNullElements && timestampBlock.isNullElement(timestampOffset)) {
+            continue;
+          }
           long timestampValue = timestampBlock.getLong(timestampOffset);
           DeltaFloatAggregator.combine(state, groupId, valueValue, timestampValue);
         }
@@ -459,19 +483,21 @@ public final class DeltaFloatGroupingAggregatorFunction implements GroupingAggre
 
   private void maybeEnableGroupIdTracking(SeenGroupIds seenGroupIds, FloatBlock valueBlock,
       LongBlock timestampBlock) {
-    if (valueBlock.mayHaveNulls()) {
+    if (valueBlock.mayHaveNulls() || valueBlock.mayHaveNullElements()) {
       /*
-       * Some values in the block are null so some group ids may not
-       * be seen. We need to track which ones so we can initialize
-       * them to null when we read their values.
+       * Some values in the block are null, or null elements, which are
+       * skipped, so some group ids may not be seen. We need to track
+       * which ones so we can initialize them to null when we read their
+       * values.
        */
       state.enableGroupIdTracking(seenGroupIds);
     }
-    if (timestampBlock.mayHaveNulls()) {
+    if (timestampBlock.mayHaveNulls() || timestampBlock.mayHaveNullElements()) {
       /*
-       * Some values in the block are null so some group ids may not
-       * be seen. We need to track which ones so we can initialize
-       * them to null when we read their values.
+       * Some values in the block are null, or null elements, which are
+       * skipped, so some group ids may not be seen. We need to track
+       * which ones so we can initialize them to null when we read their
+       * values.
        */
       state.enableGroupIdTracking(seenGroupIds);
     }

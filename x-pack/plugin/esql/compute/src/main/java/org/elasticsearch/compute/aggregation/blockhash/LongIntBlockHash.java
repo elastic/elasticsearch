@@ -151,6 +151,21 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     static final long INT_NULL_MASK = 0x000F_0000_0000_0000L;
     static final long WIDEN = 0xFFFFFFFFL;
 
+    /** The int half of a key: {@link #INT_NULL_MASK} for a {@code null} element, which groups as {@code null} does. */
+    private static long intKey(IntBlock block, int valueIndex) {
+        return block.isNullElement(valueIndex) ? INT_NULL_MASK : block.getInt(valueIndex) & WIDEN;
+    }
+
+    /** The long half of a key; {@code 0} for a {@code null} element, which {@link #longNullMask} marks. */
+    private static long longKey(LongBlock block, int valueIndex) {
+        return block.isNullElement(valueIndex) ? 0 : block.getLong(valueIndex);
+    }
+
+    /** {@link #LONG_NULL_MASK} for a {@code null} element, which groups as {@code null} does, else {@code 0}. */
+    private static long longNullMask(LongBlock block, int valueIndex) {
+        return block.isNullElement(valueIndex) ? LONG_NULL_MASK : 0;
+    }
+
     private class AddBlockWork extends AddPage {
         final LongBlock longBlock;
         final IntBlock intBlock;
@@ -181,14 +196,14 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
             switch (intCount) {
                 case 0 -> appendOrdSv(p, Math.toIntExact(hashOrdToGroup(hash.add(0, LONG_NULL_MASK | INT_NULL_MASK))));
                 case 1 -> {
-                    final long intValue = intBlock.getInt(intBlock.getFirstValueIndex(p)) & WIDEN;
+                    final long intValue = intKey(intBlock, intBlock.getFirstValueIndex(p));
                     appendOrdSv(p, Math.toIntExact(hashOrdToGroup(hash.add(0, intValue | LONG_NULL_MASK))));
                 }
                 default -> {
                     int start = intBlock.getFirstValueIndex(p);
                     int end = start + intCount;
                     for (int v = start; v < end; v++) {
-                        final long intValue = intBlock.getInt(v) & WIDEN;
+                        final long intValue = intKey(intBlock, v);
                         appendOrdInMv(p, Math.toIntExact(hashOrdToGroup(hash.add(0, intValue | LONG_NULL_MASK))));
                     }
                     finishMv();
@@ -200,15 +215,17 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
             switch (longCount) {
                 case 0 -> appendOrdSv(p, Math.toIntExact(hashOrdToGroup(hash.add(0, LONG_NULL_MASK | INT_NULL_MASK))));
                 case 1 -> {
-                    final long longValue = longBlock.getLong(longBlock.getFirstValueIndex(p));
-                    appendOrdSv(p, Math.toIntExact(hashOrdToGroup(hash.add(longValue, INT_NULL_MASK))));
+                    final long longValue = longKey(longBlock, longBlock.getFirstValueIndex(p));
+                    final long longNull = longNullMask(longBlock, longBlock.getFirstValueIndex(p));
+                    appendOrdSv(p, Math.toIntExact(hashOrdToGroup(hash.add(longValue, INT_NULL_MASK | longNull))));
                 }
                 default -> {
                     int start = longBlock.getFirstValueIndex(p);
                     int end = start + longCount;
                     for (int v = start; v < end; v++) {
-                        final long longValue = longBlock.getLong(v);
-                        appendOrdInMv(p, Math.toIntExact(hashOrdToGroup(hash.add(longValue, INT_NULL_MASK))));
+                        final long longValue = longKey(longBlock, v);
+                        final long longNull = longNullMask(longBlock, v);
+                        appendOrdInMv(p, Math.toIntExact(hashOrdToGroup(hash.add(longValue, INT_NULL_MASK | longNull))));
                     }
                     finishMv();
                 }
@@ -219,18 +236,20 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
             final int longStart = longBlock.getFirstValueIndex(p);
             final int intStart = intBlock.getFirstValueIndex(p);
             if (longCount == 1 && intCount == 1) {
-                final long longValue = longBlock.getLong(longStart);
-                final long intValue = intBlock.getInt(intStart) & WIDEN;
-                appendOrdSv(p, Math.toIntExact(hashOrdToGroup(hash.add(longValue, intValue))));
+                final long longValue = longKey(longBlock, longStart);
+                final long longNull = longNullMask(longBlock, longStart);
+                final long intValue = intKey(intBlock, intStart);
+                appendOrdSv(p, Math.toIntExact(hashOrdToGroup(hash.add(longValue, intValue | longNull))));
                 return;
             }
             final int longEnd = longStart + longCount;
             final int intEnd = intStart + intCount;
             for (int l = longStart; l < longEnd; l++) {
-                final long longValue = longBlock.getLong(l);
+                final long longValue = longKey(longBlock, l);
+                final long longNull = longNullMask(longBlock, l);
                 for (int i = intStart; i < intEnd; i++) {
-                    final long intValue = intBlock.getInt(i) & WIDEN;
-                    appendOrdInMv(p, Math.toIntExact(hashOrdToGroup(hash.add(longValue, intValue))));
+                    final long intValue = intKey(intBlock, i);
+                    appendOrdInMv(p, Math.toIntExact(hashOrdToGroup(hash.add(longValue, intValue | longNull))));
                 }
             }
             finishMv();
@@ -346,7 +365,7 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
             if (intCount == 0) {
                 appendFound(ords, hash.find(0, LONG_NULL_MASK | INT_NULL_MASK));
             } else if (intCount == 1) {
-                long intValue = intBlock.getInt(intBlock.getFirstValueIndex(position)) & WIDEN;
+                long intValue = intKey(intBlock, intBlock.getFirstValueIndex(position));
                 appendFound(ords, hash.find(0, intValue | LONG_NULL_MASK));
             } else {
                 int start = intBlock.getFirstValueIndex(position);
@@ -355,7 +374,7 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
                 boolean began = false;
                 int count = 0;
                 for (int v = start; v < end; v++) {
-                    long intValue = intBlock.getInt(v) & WIDEN;
+                    long intValue = intKey(intBlock, v);
                     long found = hash.find(0, intValue | LONG_NULL_MASK);
                     if (found >= 0) {
                         if (firstFound < 0) {
@@ -381,8 +400,9 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
 
         private void lookupEmptyInt(IntBlock.Builder ords, int longCount) {
             if (longCount == 1) {
-                long longValue = longBlock.getLong(longBlock.getFirstValueIndex(position));
-                appendFound(ords, hash.find(longValue, INT_NULL_MASK));
+                long longValue = longKey(longBlock, longBlock.getFirstValueIndex(position));
+                long longNull = longNullMask(longBlock, longBlock.getFirstValueIndex(position));
+                appendFound(ords, hash.find(longValue, INT_NULL_MASK | longNull));
             } else {
                 int start = longBlock.getFirstValueIndex(position);
                 int end = start + longCount;
@@ -390,8 +410,9 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
                 boolean began = false;
                 int count = 0;
                 for (int v = start; v < end; v++) {
-                    long longValue = longBlock.getLong(v);
-                    long found = hash.find(longValue, INT_NULL_MASK);
+                    long longValue = longKey(longBlock, v);
+                    long longNull = longNullMask(longBlock, v);
+                    long found = hash.find(longValue, INT_NULL_MASK | longNull);
                     if (found >= 0) {
                         if (firstFound < 0) {
                             firstFound = found;
@@ -418,9 +439,10 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
             int longStart = longBlock.getFirstValueIndex(position);
             int intStart = intBlock.getFirstValueIndex(position);
             if (longCount == 1 && intCount == 1) {
-                long longValue = longBlock.getLong(longStart);
-                long intValue = intBlock.getInt(intStart) & WIDEN;
-                appendFound(ords, hash.find(longValue, intValue));
+                long longValue = longKey(longBlock, longStart);
+                long longNull = longNullMask(longBlock, longStart);
+                long intValue = intKey(intBlock, intStart);
+                appendFound(ords, hash.find(longValue, intValue | longNull));
                 return;
             }
             int longEnd = longStart + longCount;
@@ -429,10 +451,11 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
             boolean began = false;
             int count = 0;
             for (int l = longStart; l < longEnd; l++) {
-                long longValue = longBlock.getLong(l);
+                long longValue = longKey(longBlock, l);
+                long longNull = longNullMask(longBlock, l);
                 for (int i = intStart; i < intEnd; i++) {
-                    long intValue = intBlock.getInt(i) & WIDEN;
-                    long found = hash.find(longValue, intValue);
+                    long intValue = intKey(intBlock, i);
+                    long found = hash.find(longValue, intValue | longNull);
                     if (found >= 0) {
                         if (firstFound < 0) {
                             firstFound = found;

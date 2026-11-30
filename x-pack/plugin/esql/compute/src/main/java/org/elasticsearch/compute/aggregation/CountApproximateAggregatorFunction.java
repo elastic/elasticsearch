@@ -119,7 +119,8 @@ public class CountApproximateAggregatorFunction implements AggregatorFunction {
      * @return
      */
     protected int getBlockValueCountAtPosition(Block block, int position) {
-        return block.getValueCount(position);
+        // COUNT counts values: null elements, like null positions, are not counted
+        return block.getValueCount(position) - block.nullElementCount(position);
     }
 
     @Override

@@ -275,22 +275,30 @@ public final class TopIntIntAggregatorFunction implements AggregatorFunction {
   }
 
   private void addRawBlock(IntBlock vBlock, IntBlock outputValueBlock) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
+    boolean outputValueNullElements = outputValueBlock.mayHaveNullElements();
     for (int p = 0; p < vBlock.getPositionCount(); p++) {
       int vValueCount = vBlock.getValueCount(p);
-      if (vValueCount == 0) {
+      if (vValueCount == 0 || (vNullElements && vBlock.nullElementCount(p) == vValueCount)) {
         continue;
       }
       int outputValueValueCount = outputValueBlock.getValueCount(p);
-      if (outputValueValueCount == 0) {
+      if (outputValueValueCount == 0 || (outputValueNullElements && outputValueBlock.nullElementCount(p) == outputValueValueCount)) {
         continue;
       }
       int vStart = vBlock.getFirstValueIndex(p);
       int vEnd = vStart + vValueCount;
       for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+        if (vNullElements && vBlock.isNullElement(vOffset)) {
+          continue;
+        }
         int vValue = vBlock.getInt(vOffset);
         int outputValueStart = outputValueBlock.getFirstValueIndex(p);
         int outputValueEnd = outputValueStart + outputValueValueCount;
         for (int outputValueOffset = outputValueStart; outputValueOffset < outputValueEnd; outputValueOffset++) {
+          if (outputValueNullElements && outputValueBlock.isNullElement(outputValueOffset)) {
+            continue;
+          }
           int outputValueValue = outputValueBlock.getInt(outputValueOffset);
           TopIntIntAggregator.combine(state, vValue, outputValueValue);
         }
@@ -299,25 +307,33 @@ public final class TopIntIntAggregatorFunction implements AggregatorFunction {
   }
 
   private void addRawBlock(IntBlock vBlock, IntBlock outputValueBlock, BooleanVector mask) {
+    boolean vNullElements = vBlock.mayHaveNullElements();
+    boolean outputValueNullElements = outputValueBlock.mayHaveNullElements();
     for (int p = 0; p < vBlock.getPositionCount(); p++) {
       if (mask.getBoolean(p) == false) {
         continue;
       }
       int vValueCount = vBlock.getValueCount(p);
-      if (vValueCount == 0) {
+      if (vValueCount == 0 || (vNullElements && vBlock.nullElementCount(p) == vValueCount)) {
         continue;
       }
       int outputValueValueCount = outputValueBlock.getValueCount(p);
-      if (outputValueValueCount == 0) {
+      if (outputValueValueCount == 0 || (outputValueNullElements && outputValueBlock.nullElementCount(p) == outputValueValueCount)) {
         continue;
       }
       int vStart = vBlock.getFirstValueIndex(p);
       int vEnd = vStart + vValueCount;
       for (int vOffset = vStart; vOffset < vEnd; vOffset++) {
+        if (vNullElements && vBlock.isNullElement(vOffset)) {
+          continue;
+        }
         int vValue = vBlock.getInt(vOffset);
         int outputValueStart = outputValueBlock.getFirstValueIndex(p);
         int outputValueEnd = outputValueStart + outputValueValueCount;
         for (int outputValueOffset = outputValueStart; outputValueOffset < outputValueEnd; outputValueOffset++) {
+          if (outputValueNullElements && outputValueBlock.isNullElement(outputValueOffset)) {
+            continue;
+          }
           int outputValueValue = outputValueBlock.getInt(outputValueOffset);
           TopIntIntAggregator.combine(state, vValue, outputValueValue);
         }

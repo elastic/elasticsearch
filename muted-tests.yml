@@ -676,3 +676,8 @@ tests:
   - :server:test
   method: testKMeansNeighbors
   issue: https://github.com/elastic/elasticsearch/issues/167986
+- class: org.elasticsearch.xpack.stateless.vector.StatelessDirectIORestIT
+  tasks:
+  - :x-pack:plugin:stateless:javaRestTest
+  method: testBasicIndexAndSearchVectors
+  issue: https://github.com/elastic/elasticsearch/issues/168015

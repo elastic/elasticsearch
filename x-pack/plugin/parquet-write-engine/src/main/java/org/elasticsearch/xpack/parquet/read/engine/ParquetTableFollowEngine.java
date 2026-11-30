@@ -34,10 +34,7 @@ import org.elasticsearch.index.engine.RefreshFailedEngineException;
 import org.elasticsearch.index.engine.SafeCommitInfo;
 import org.elasticsearch.index.engine.Segment;
 import org.elasticsearch.index.mapper.DocumentParser;
-import org.elasticsearch.index.mapper.FieldMapper;
-import org.elasticsearch.index.mapper.Mapper;
 import org.elasticsearch.index.mapper.MappingLookup;
-import org.elasticsearch.index.mapper.MetadataFieldMapper;
 import org.elasticsearch.index.seqno.SeqNoStats;
 import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.DenseVectorStats;
@@ -57,17 +54,14 @@ import org.elasticsearch.xpack.parquet.read.dv.Conversion;
 import org.elasticsearch.xpack.parquet.read.dv.ExternalFilePiece;
 import org.elasticsearch.xpack.parquet.read.dv.ParquetFileInfo;
 import org.elasticsearch.xpack.parquet.read.dv.ParquetReadContext;
-import org.elasticsearch.xpack.parquet.read.repository.FileLocation;
 import org.elasticsearch.xpack.parquet.read.repository.ParquetBackedSettings;
 import org.elasticsearch.xpack.parquet.read.repository.ParquetFiles;
-import org.elasticsearch.xpack.parquet.write.file.BatchParquetWriter;
 import org.elasticsearch.xpack.parquet.write.table.TableReader;
 
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -79,14 +73,15 @@ import java.util.function.Function;
 /**
  * A read-only engine that follows an Iceberg table: its segments are stubs that reference the data files of the table (see
  * {@link ExternalParquetCodecReader}), and a reload brings them up to date with the current snapshot of the table. The search replicas
- * of an index of the write engine run it over the files of their shard, and an index that mounts a table runs it over its share of
- * the files of the table.
+ * of an index of the write engine follow a {@link FollowedTable.Managed} table, the files of their shard, and an index that mounts a
+ * table follows a {@link FollowedTable.Unmanaged} one, its share of the files of the table. The reads are the same for both; the
+ * {@link FollowedTable} says who commits the table, where the fields come from, what announces a new version and who deletes files.
  *
- * <p>The shard's own store holds the stubs, one segment for each data file, in the order that the {@link FileSelector} gives. A reload
- * that finds only new files appends their stubs, so the readers of the other segments (and their caches) stay; a reload that finds a
- * file gone (a compaction replaced it) or a change of the mapping builds the stubs again. The commit of the store records which files
- * its stubs reference, so a shard that starts again continues from there. A copy of a table has nothing that the table does not have,
- * so the store holds no state that matters: it is rebuilt whenever it disagrees with the table.
+ * <p>The shard's own store holds the stubs, one segment for each data file, in the order that {@link FollowedTable#filesOfShard} gives. A
+ * reload that finds only new files appends their stubs, so the readers of the other segments (and their caches) stay; a reload that finds a
+ * file gone (a compaction replaced it) or a change of the mapping builds the stubs again. The commit of the store records which files its
+ * stubs reference, so a shard that starts again continues from there. A copy of a table has nothing that the table does not have, so the
+ * store holds no state that matters: it is rebuilt whenever it disagrees with the table.
  *
  * <p>A reload happens on every refresh of the shard, the scheduled one ({@code index.refresh_interval}) included, and when the primary
  * asks for a version of the table: the primary of an index of the write engine announces each version that it commits, and answers a
@@ -105,55 +100,7 @@ public final class ParquetTableFollowEngine extends Engine {
     /** The fields that the stubs of the last commit bind, comma separated: the stubs are built again when the mapping changes. */
     static final String FIELDS_KEY = "parquet.follow.fields";
 
-    /** Chooses the data files of the table that the shard serves, in the order of their rows. */
-    @FunctionalInterface
-    public interface FileSelector {
-        List<TableReader.DataFileEntry> select(TableReader.Contents contents);
-    }
-
-    /**
-     * The fields that the stubs serve, and the column of each. A field whose column a file lacks gets no binding in the stub of that file.
-     * A conversion of {@link Conversion#NONE} for a floating point column means the sortable encoding of the column.
-     */
-    @FunctionalInterface
-    public interface FieldSource {
-        List<ParquetBackedSettings.FieldSpec> fields(MappingLookup mappingLookup);
-    }
-
-    /**
-     * The fields of an index of the write engine: each mapped field of a type that the engine writes is the column of the same name, a
-     * flat column named by the full path of the field. A list field ({@code multi_value}) is a nested column and not served yet, so it
-     * finds no flat column and gets no binding.
-     */
-    public static final FieldSource MAPPED_FIELDS = mappingLookup -> {
-        final List<ParquetBackedSettings.FieldSpec> fields = new ArrayList<>();
-        for (Mapper mapper : mappingLookup.fieldMappers()) {
-            if (mapper instanceof FieldMapper fieldMapper
-                && (fieldMapper instanceof MetadataFieldMapper) == false
-                && BatchParquetWriter.SUPPORTED_FIELD_TYPES.contains(fieldMapper.typeName())) {
-                fields.add(new ParquetBackedSettings.FieldSpec(fieldMapper.fullPath(), fieldMapper.fullPath(), Conversion.NONE));
-            }
-        }
-        fields.sort(Comparator.comparing(ParquetBackedSettings.FieldSpec::field));
-        return fields;
-    };
-
-    /** What the engine needs to reach the table and its files. */
-    public interface TableAccess {
-
-        /** The reader of the table, which the first call may open (it runs on a thread that may use the repository). */
-        TableReader tableReader() throws IOException;
-
-        /** Where a data file of the table is, as the stubs store it. */
-        FileLocation locate(TableReader.DataFileEntry file);
-
-        /** Opens the file that a stub references, see {@link ParquetReadContext.Resolver}. */
-        ParquetReadContext.Resolver resolver();
-    }
-
-    private final TableAccess access;
-    private final FileSelector selector;
-    private final FieldSource fieldSource;
+    private final FollowedTable table;
     private final Executor reloadExecutor;
     private final String historyUUID;
     private final ElasticsearchReaderManager readerManager;
@@ -170,17 +117,9 @@ public final class ParquetTableFollowEngine extends Engine {
     private volatile FieldInfos fieldInfos = FieldInfos.EMPTY;
 
     @SuppressWarnings("this-escape")
-    public ParquetTableFollowEngine(
-        EngineConfig config,
-        TableAccess access,
-        FileSelector selector,
-        FieldSource fieldSource,
-        Executor reloadExecutor
-    ) {
+    public ParquetTableFollowEngine(EngineConfig config, FollowedTable table, Executor reloadExecutor) {
         super(config);
-        this.access = access;
-        this.selector = selector;
-        this.fieldSource = fieldSource;
+        this.table = table;
         this.reloadExecutor = reloadExecutor;
         store.incRef();
         boolean success = false;
@@ -189,7 +128,7 @@ public final class ParquetTableFollowEngine extends Engine {
             final SegmentInfos commit = store.readLastCommittedSegmentsInfo();
             this.historyUUID = commit.getUserData().get(HISTORY_UUID_KEY);
             reader = ParquetReadContext.with(
-                access.resolver(),
+                table.resolver(),
                 () -> ElasticsearchDirectoryReader.wrap(DirectoryReader.open(store.directory()), shardId)
             );
             this.readerManager = new ElasticsearchReaderManager(reader);
@@ -261,8 +200,8 @@ public final class ParquetTableFollowEngine extends Engine {
     private void readTableHere() throws IOException {
         synchronized (reloadMutex) {
             ensureOpen();
-            final TableReader.Contents contents = access.tableReader().read();
-            updateStubs(selector.select(contents));
+            final TableReader.Contents contents = table.tableReader().read();
+            updateStubs(table.filesOfShard(contents));
             committedVersion = contents.version();
         }
     }
@@ -290,14 +229,14 @@ public final class ParquetTableFollowEngine extends Engine {
     }
 
     private boolean updateStubs(List<TableReader.DataFileEntry> files) throws IOException {
-        final List<ParquetBackedSettings.FieldSpec> fields = fieldSource.fields(engineConfig.getMapperService().mappingLookup());
+        final List<ParquetBackedSettings.FieldSpec> fields = table.fields(engineConfig.getMapperService().mappingLookup());
         final String fieldsSignature = String.join(
             ",",
             fields.stream().map(f -> f.field() + ":" + f.column() + ":" + f.conversion()).toList()
         );
         final List<String> locations = new ArrayList<>(files.size());
         for (TableReader.DataFileEntry file : files) {
-            locations.add(access.locate(file).toString());
+            locations.add(table.locate(file).toString());
         }
 
         final SegmentInfos commit = store.readLastCommittedSegmentsInfo();
@@ -324,7 +263,7 @@ public final class ParquetTableFollowEngine extends Engine {
             .setCodec(new ParquetAttachCodec())
             .setCommitOnClose(false);
         final long base = rowBase;
-        ParquetReadContext.with(access.resolver(), () -> {
+        ParquetReadContext.with(table.resolver(), () -> {
             long nextRow = base;
             try (IndexWriter writer = new IndexWriter(store.directory(), iwc)) {
                 for (int i = firstNew; i < files.size(); i++) {
@@ -355,7 +294,7 @@ public final class ParquetTableFollowEngine extends Engine {
     }
 
     private ParquetFileInfo readFooter(String location, long length) throws IOException {
-        final StorageObject object = access.resolver().open(location, length);
+        final StorageObject object = table.resolver().open(location, length);
         try {
             return ParquetFileInfo.read(location, object);
         } finally {
@@ -405,10 +344,12 @@ public final class ParquetTableFollowEngine extends Engine {
 
     /**
      * Completes the listener once the engine shows {@code minGeneration} or a later version of the table. The primary of an index of the
-     * write engine gives the version of the table that holds its uploads as the generation of its refresh.
+     * write engine gives the version of the table that holds its uploads as the generation of its refresh. Only a search replica waits
+     * for a version, so only a table whose writer announces its versions is asked for one.
      */
     @Override
     public void addPrimaryTermAndGenerationListener(long minPrimaryTerm, long minGeneration, ActionListener<Long> listener) {
+        assert table.announcesVersions() : "a copy of " + table + " waits for version [" + minGeneration + "], which nothing announces";
         final long loaded = loadedVersion;
         if (loaded >= minGeneration) {
             listener.onResponse(loaded);
@@ -542,7 +483,7 @@ public final class ParquetTableFollowEngine extends Engine {
      * @return whether this call refreshed
      */
     private boolean refreshReader(boolean blocking) throws IOException {
-        return ParquetReadContext.with(access.resolver(), () -> {
+        return ParquetReadContext.with(table.resolver(), () -> {
             if (blocking) {
                 readerManager.maybeRefreshBlocking();
                 return true;

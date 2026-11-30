@@ -14,7 +14,6 @@ import org.elasticsearch.blobcache.BlobCacheMetrics;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
-import org.elasticsearch.cluster.routing.Murmur3HashFunction;
 import org.elasticsearch.cluster.routing.ShardRoutingRoleStrategy;
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDecider;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -46,8 +45,8 @@ import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.threadpool.ExecutorBuilder;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
-import org.elasticsearch.xpack.parquet.read.dv.ParquetReadContext;
 import org.elasticsearch.xpack.parquet.read.dv.ScanRegistry;
+import org.elasticsearch.xpack.parquet.read.engine.FollowedTable;
 import org.elasticsearch.xpack.parquet.read.engine.ParquetEngineFactory;
 import org.elasticsearch.xpack.parquet.read.engine.ParquetTableFollowEngine;
 import org.elasticsearch.xpack.parquet.read.mount.MountParquetAction;
@@ -56,11 +55,9 @@ import org.elasticsearch.xpack.parquet.read.mount.RestMountParquetAction;
 import org.elasticsearch.xpack.parquet.read.mount.RestPreviewParquetAction;
 import org.elasticsearch.xpack.parquet.read.mount.TransportMountParquetAction;
 import org.elasticsearch.xpack.parquet.read.mount.TransportPreviewParquetAction;
-import org.elasticsearch.xpack.parquet.read.repository.FileLocation;
 import org.elasticsearch.xpack.parquet.read.repository.ParquetBackedSettings;
 import org.elasticsearch.xpack.parquet.read.repository.ParquetBlobCache;
 import org.elasticsearch.xpack.parquet.read.repository.ParquetFiles;
-import org.elasticsearch.xpack.parquet.read.repository.RepositoryLocation;
 import org.elasticsearch.xpack.parquet.write.engine.ParquetWriteEngine;
 import org.elasticsearch.xpack.parquet.write.table.CatalogRegistration;
 import org.elasticsearch.xpack.parquet.write.table.RepositoryCatalog;
@@ -72,10 +69,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -269,136 +263,46 @@ public class ParquetWriteEnginePlugin extends Plugin implements EnginePlugin, Cl
     }
 
     /**
-     * The engine of a search replica of an index of the write engine: it serves the files of its shard in the table of the index, of
-     * every history of the shard, in the order of their histories and sequence numbers.
+     * The engine of a search replica of an index of the write engine: it follows the managed table of the index, the files of its shard
+     * of every history of the shard, in the order of their histories and sequence numbers.
      */
     private Engine newSearchReplicaEngine(EngineConfig config) {
         final ShardId shardId = config.getShardId();
         final Settings indexSettings = config.getIndexSettings().getSettings();
-        final String repositoryName = ParquetFormatSettings.REPOSITORY.get(indexSettings);
-        final List<String> tablePath = tablePath(shardId, indexSettings);
-        final SetOnce<TableReader> reader = new SetOnce<>();
-        final ParquetReadContext.Resolver resolver = ParquetEngineFactory.resolver(files::get, cache::get);
-        final ParquetTableFollowEngine.TableAccess access = new ParquetTableFollowEngine.TableAccess() {
-            @Override
-            public TableReader tableReader() throws IOException {
-                if (reader.get() == null) {
-                    reader.trySet(openTableReader(shardId, indexSettings));
-                }
-                return reader.get();
-            }
-
-            @Override
-            public FileLocation locate(TableReader.DataFileEntry file) {
-                final TableReader tableReader = reader.get();
-                assert tableReader != null : "a file is located after the table was read";
-                return new RepositoryLocation(repositoryName, String.join("/", tablePath) + "/" + file.pathInTable(tableReader.location()));
-            }
-
-            @Override
-            public ParquetReadContext.Resolver resolver() {
-                return resolver;
-            }
-        };
-        return new ParquetTableFollowEngine(
-            config,
-            access,
-            contents -> filesOfShard(shardId, contents),
-            ParquetTableFollowEngine.MAPPED_FIELDS,
-            // the reads of the table use the blob store of the repository, which only generic and snapshot threads may get
-            threadPool.generic()
+        final FollowedTable table = FollowedTable.managed(
+            shardId,
+            ParquetFormatSettings.REPOSITORY.get(indexSettings),
+            tablePath(shardId, indexSettings),
+            () -> openTableReader(shardId, indexSettings),
+            ParquetEngineFactory.resolver(files::get, cache::get)
         );
+        // the reads of the table use the blob store of the repository, which only generic and snapshot threads may get
+        return new ParquetTableFollowEngine(config, table, threadPool.generic());
     }
 
     /**
-     * The engine of a copy of an index that mounts an Iceberg table: it serves the share of the data files of the table that belongs to
-     * its shard, with the fields that the mount derived.
+     * The engine of a copy of an index that mounts an Iceberg table: it follows the table, which another writer owns, and serves the
+     * share of its data files that belongs to its shard with the fields that the mount derived.
      */
     private Engine newMountedTableEngine(EngineConfig config) {
         final ShardId shardId = config.getShardId();
         final Settings indexSettings = config.getIndexSettings().getSettings();
         final String repositoryName = ParquetBackedSettings.REPOSITORY.get(indexSettings);
         final List<String> tablePath = ParquetBackedSettings.tablePathSegments(ParquetBackedSettings.TABLE_PATH.get(indexSettings));
-        final List<ParquetBackedSettings.FieldSpec> fields = ParquetBackedSettings.fieldSpecs(indexSettings);
-        final int numberOfShards = config.getIndexSettings().getNumberOfShards();
-        final SetOnce<TableReader> reader = new SetOnce<>();
-        final ParquetReadContext.Resolver resolver = ParquetEngineFactory.resolver(files::get, cache::get);
-        final ParquetTableFollowEngine.TableAccess access = new ParquetTableFollowEngine.TableAccess() {
-            @Override
-            public TableReader tableReader() throws IOException {
-                if (reader.get() == null) {
-                    final ProjectId projectId = clusterService.state().metadata().projectFor(shardId.getIndex()).id();
-                    reader.trySet(tableReaders.get().open(projectId, repositoryName, tablePath));
-                }
-                return reader.get();
-            }
-
-            @Override
-            public FileLocation locate(TableReader.DataFileEntry file) {
-                return new RepositoryLocation(
-                    repositoryName,
-                    String.join("/", tablePath) + "/" + file.pathInTable(reader.get().location())
-                );
-            }
-
-            @Override
-            public ParquetReadContext.Resolver resolver() {
-                return resolver;
-            }
-        };
-        return new ParquetTableFollowEngine(
-            config,
-            access,
-            contents -> filesOfMountedShard(shardId.id(), numberOfShards, contents),
-            mappingLookup -> fields,
-            // the reads of the table use the blob store of the repository, which only generic and snapshot threads may get
-            threadPool.generic()
+        final FollowedTable table = FollowedTable.unmanaged(
+            shardId,
+            config.getIndexSettings().getNumberOfShards(),
+            repositoryName,
+            tablePath,
+            ParquetBackedSettings.fieldSpecs(indexSettings),
+            () -> {
+                final ProjectId projectId = clusterService.state().metadata().projectFor(shardId.getIndex()).id();
+                return tableReaders.get().open(projectId, repositoryName, tablePath);
+            },
+            ParquetEngineFactory.resolver(files::get, cache::get)
         );
-    }
-
-    /**
-     * The data files of a table that belong to one shard of an index that mounts it: a file belongs to the shard that the hash of its
-     * path chooses, so it stays in its shard whatever other files the table gains or loses. The files are ordered by the commit that
-     * added them, so that an append adds stubs after the ones that the shard has.
-     */
-    static List<TableReader.DataFileEntry> filesOfMountedShard(int shard, int numberOfShards, TableReader.Contents contents) {
-        final List<TableReader.DataFileEntry> files = new ArrayList<>();
-        for (TableReader.DataFileEntry file : contents.files()) {
-            if (Math.floorMod(Murmur3HashFunction.hash(file.location()), numberOfShards) == shard) {
-                files.add(file);
-            }
-        }
-        files.sort(Comparator.comparingLong(TableReader.DataFileEntry::sequenceNumber).thenComparing(TableReader.DataFileEntry::location));
-        return files;
-    }
-
-    /**
-     * The files of one shard of the table of an index of the write engine, of all the histories of the shard. A file of the write
-     * engine is named by its shard, its history and its range of sequence numbers, and the files are ordered by history and range.
-     *
-     * @throws IllegalStateException if another index owns the table
-     */
-    static List<TableReader.DataFileEntry> filesOfShard(ShardId shardId, TableReader.Contents contents) {
-        final String owner = TableReader.ownerIndexUuid(contents.properties());
-        if (owner != null && owner.equals(shardId.getIndex().getUUID()) == false) {
-            throw new IllegalStateException(
-                "the table of " + shardId.getIndex() + " belongs to the index [" + owner + "]; set another [index.parquet.base_path]"
-            );
-        }
-        final List<TableReader.DataFileEntry> files = new ArrayList<>();
-        final Map<TableReader.DataFileEntry, TableReader.ShardFileName> names = new HashMap<>();
-        for (TableReader.DataFileEntry file : contents.files()) {
-            final TableReader.ShardFileName name = TableReader.parseShardFileName(file.location());
-            if (name != null && name.shard() == shardId.id()) {
-                files.add(file);
-                names.put(file, name);
-            }
-        }
-        files.sort(
-            Comparator.comparing((TableReader.DataFileEntry file) -> names.get(file).historyUuid())
-                .thenComparingLong(file -> names.get(file).fromSeqNo())
-        );
-        return files;
+        // the reads of the table use the blob store of the repository, which only generic and snapshot threads may get
+        return new ParquetTableFollowEngine(config, table, threadPool.generic());
     }
 
     /** A reader of the table of the index of the shard, which never creates or writes the table. */

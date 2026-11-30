@@ -62,6 +62,7 @@ import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.client.WarningsHandler;
 import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
@@ -174,6 +175,7 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
 
     private static final String HISTOGRAM_FIELD_TYPE_SETTING = "xpack.otel_data.histogram_field_type";
     private static final String METRICS_BATCH_INDEXING_SETTING = "xpack.metrics.batch_indexing.enabled";
+    private static final String BATCH_INDEXING_KILL_SWITCH_SETTING = "indices.batch_indexing";
     /** The value of {@link #HISTOGRAM_FIELD_TYPE_SETTING} for the current iteration, randomised in {@link #setup()}. */
     private static String histogramFieldType;
 
@@ -243,12 +245,41 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
 
     /** Sends payloads built as OTLP protobuf directly, which can carry every {@link AttributeShape}. */
     public void testProtobufPayloads() throws Exception {
-        assertEscfMatchesDocMode(randomWorkload(EnumSet.allOf(AttributeShape.class)), OTLPMetricsEscfComparisonRestIT::exportProto);
+        assertEscfMatchesDocMode(
+            randomWorkload(EnumSet.allOf(AttributeShape.class)),
+            OTLPMetricsEscfComparisonRestIT::exportProto,
+            Bypass.NONE
+        );
     }
 
     /** Sends payloads end to end through the OpenTelemetry SDK's exporter, limited to {@link #SDK_SHAPES}. */
     public void testSdkPayloads() throws Exception {
-        assertEscfMatchesDocMode(randomWorkload(SDK_SHAPES), OTLPMetricsEscfComparisonRestIT::exportSdk);
+        assertEscfMatchesDocMode(randomWorkload(SDK_SHAPES), OTLPMetricsEscfComparisonRestIT::exportSdk, Bypass.NONE);
+    }
+
+    /**
+     * Time series indices with stored {@code _source} don't support batch indexing, because the batch path doesn't keep the
+     * key order of {@code _source}. It doesn't matter in our case because there is no user source, as the data comes from OTLP protos.
+     * However, we use this to ensure that {@link IndexSettings#isBatchIndexingSupported()} is actually respected.
+     */
+    public void testStoredSourceBypassesBatchIndexing() throws Exception {
+        assertEscfMatchesDocMode(
+            randomWorkload(EnumSet.allOf(AttributeShape.class)),
+            OTLPMetricsEscfComparisonRestIT::exportProto,
+            Bypass.STORED_SOURCE
+        );
+    }
+
+    /**
+     * {@code indices.batch_indexing} is the kill switch for every ingestion path, so with it turned off, exports must take the
+     * doc-mode path even though batch indexing is enabled for metrics.
+     */
+    public void testKillSwitchBypassesBatchIndexing() throws Exception {
+        assertEscfMatchesDocMode(
+            randomWorkload(EnumSet.allOf(AttributeShape.class)),
+            OTLPMetricsEscfComparisonRestIT::exportProto,
+            Bypass.KILL_SWITCH
+        );
     }
 
     /**
@@ -275,7 +306,7 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
         long firstTimestamp = TimeUnit.MILLISECONDS.toNanos(System.currentTimeMillis()) - TimeUnit.MINUTES.toNanos(2);
         logger.info("conflicting metric types {}, single export [{}]", specs, singleExport);
 
-        createDataStreams(1);
+        createDataStreams(1, false);
         Map<String, List<ExportResult>> results = new HashMap<>();
         int escfBatchesBefore = countEscfBatches();
         for (String dataset : List.of(DOCMODE_DATASET, ESCF_DATASET)) {
@@ -326,10 +357,11 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
      *   <li>Per-primary-shard doc counts are equal across the two three-shard streams.</li>
      *   <li>Both streams derive the same mappings from their documents.</li>
      *   <li>Every export to the ESCF stream was actually written through the ESCF path, and no export to the doc-mode
-     *       stream was.</li>
+     *       stream was. With a {@link Bypass} other than {@link Bypass#NONE}, no export to either stream may be written
+     *       through it.</li>
      * </ol>
      */
-    private void assertEscfMatchesDocMode(Workload workload, Sender sender) throws Exception {
+    private void assertEscfMatchesDocMode(Workload workload, Sender sender, Bypass bypass) throws Exception {
         int numTimestamps = randomIntBetween(1, 20);
         // Each OTLP message (MetricData) covers 1–5 consecutive timestamps, which exercises splitting a
         // multi-timestamp message into one TSDB document per (timestamp, attribute set).
@@ -345,7 +377,7 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
         }
 
         // The ESCF path only applies to an existing data stream, so both are created before the first export.
-        createDataStreams(3);
+        createDataStreams(3, bypass == Bypass.STORED_SOURCE);
         // The doc-mode exports take the XContent path because batch indexing is turned off for metrics,
         // even though indices.batch_indexing is enabled cluster-wide.
         int escfBatchesBefore = countEscfBatches();
@@ -356,12 +388,26 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
             setMetricsBatchIndexing(true);
         }
         assertThat("no doc-mode export may be written as an ESCF batch", countEscfBatches(), equalTo(escfBatchesBefore));
-        int escfExports = populate(sender, ESCF_DATASET, workload, timestamps, numTimestampsPerMsg, numSplits);
-        assertThat(
-            "every ESCF export must have been written as an ESCF batch",
-            countEscfBatches() - escfBatchesBefore,
-            equalTo(escfExports)
-        );
+        int escfExports;
+        if (bypass == Bypass.KILL_SWITCH) {
+            setBatchIndexingKillSwitch(false);
+            try {
+                escfExports = populate(sender, ESCF_DATASET, workload, timestamps, numTimestampsPerMsg, numSplits);
+            } finally {
+                setBatchIndexingKillSwitch(true);
+            }
+        } else {
+            escfExports = populate(sender, ESCF_DATASET, workload, timestamps, numTimestampsPerMsg, numSplits);
+        }
+        if (bypass != Bypass.NONE) {
+            assertThat("no export may be written as an ESCF batch with " + bypass, countEscfBatches(), equalTo(escfBatchesBefore));
+        } else {
+            assertThat(
+                "every ESCF export must have been written as an ESCF batch",
+                countEscfBatches() - escfBatchesBefore,
+                equalTo(escfExports)
+            );
+        }
         refreshAll();
         // At most 20 timestamps × 3 resources × 6 metrics × 3 attribute sets = 1080 documents, so a single
         // search per stream returns everything.
@@ -722,24 +768,29 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
      *       switch the write index and cause past timestamps to be rejected as out-of-range for the new index).</li>
      *   <li>{@code index.batch_indexing} is off, so that the doc-mode exports are not converted into a batch by {@code _bulk} and
      *       take the sequential path. This doesn't affect the ESCF exports: the OTLP endpoint builds their batches itself.</li>
+     *   <li>With {@code storedSource}, {@code _source} is stored rather than synthetic.</li>
      * </ul>
      */
-    private static void createDataStreams(int numberOfShards) throws IOException {
+    private static void createDataStreams(int numberOfShards, boolean storedSource) throws IOException {
         Request template = new Request("PUT", "_component_template/" + CUSTOM_COMPONENT_TEMPLATE);
-        template.setJsonEntity("""
-            {
-              "template": {
-                "settings": {
-                  "index.number_of_shards": $NUMBER_OF_SHARDS,
-                  "index.number_of_replicas": 0,
-                  "index.refresh_interval": "-1",
-                  "index.translog.durability": "async",
-                  "index.lifecycle.name": null,
-                  "index.requests.cache.enable": false,
-                  "index.batch_indexing": false
-                }
-              }
-            }""".replace("$NUMBER_OF_SHARDS", Integer.toString(numberOfShards)));
+        template.setJsonEntity(
+            """
+                {
+                  "template": {
+                    "settings": {
+                      "index.number_of_shards": $NUMBER_OF_SHARDS,
+                      "index.number_of_replicas": 0,
+                      "index.refresh_interval": "-1",
+                      "index.translog.durability": "async",
+                      "index.lifecycle.name": null,
+                      "index.requests.cache.enable": false,
+                      "index.mapping.source.mode": "$SOURCE_MODE",
+                      "index.batch_indexing": false
+                    }
+                  }
+                }""".replace("$NUMBER_OF_SHARDS", Integer.toString(numberOfShards))
+                .replace("$SOURCE_MODE", storedSource ? "stored" : "synthetic")
+        );
         assertOK(client().performRequest(template));
         for (String name : List.of(DOCMODE_STREAM, ESCF_STREAM)) {
             assertOK(client().performRequest(new Request("PUT", "_data_stream/" + name)));
@@ -1214,6 +1265,21 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
     /** Turns batch indexing for the OTLP endpoint on or off, so that exports take the ESCF or the doc-mode path. */
     private static void setMetricsBatchIndexing(boolean enabled) throws IOException {
         updateClusterSettings(Settings.builder().put(METRICS_BATCH_INDEXING_SETTING, enabled).build());
+    }
+
+    /** Turns the cluster-wide batch indexing kill switch on or off, which applies to every ingestion path. */
+    private static void setBatchIndexingKillSwitch(boolean enabled) throws IOException {
+        updateClusterSettings(Settings.builder().put(BATCH_INDEXING_KILL_SWITCH_SETTING, enabled).build());
+    }
+
+    /** Why the exports to the ESCF stream are expected to bypass the ESCF path, if at all. */
+    private enum Bypass {
+        /** Nothing bypasses the ESCF path: every export to the ESCF stream must be written as an ESCF batch. */
+        NONE,
+        /** Both streams use stored {@code _source}, which time series indices don't support batch indexing for. */
+        STORED_SOURCE,
+        /** The cluster-wide {@code indices.batch_indexing} kill switch is off while exporting to the ESCF stream. */
+        KILL_SWITCH
     }
 
     private static void refreshAll() throws IOException {

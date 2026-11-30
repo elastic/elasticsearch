@@ -2075,6 +2075,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     }
                 }
             }
+            // A dataset's scan reads a collection's elements once, for the expansion below, which takes the collection's
+            // scope with it; an index reads its child documents again for each expansion, through _doc
+            if (expand.child().anyMatch(ExternalRelation.class::isInstance)
+                && expand.child().anyMatch(node -> node instanceof NestedExpand lower && lower.bound() && lower.path().equals(name))) {
+                throw nestedExpandError(target, "NESTED_EXPAND cannot expand [" + name + "] of a dataset twice");
+            }
             if (root == null) {
                 if (childrenOutput.stream().anyMatch(a -> inNestedPath(a.name(), name) || inNestedPath(a.name(), rootName))) {
                     throw nestedExpandError(target, "NESTED_EXPAND requires a mapped nested field, not [" + name + "]");

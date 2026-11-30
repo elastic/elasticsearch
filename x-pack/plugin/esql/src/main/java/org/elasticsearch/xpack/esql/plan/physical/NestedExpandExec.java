@@ -12,7 +12,6 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
-import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.NestedCarrierField;
@@ -88,11 +87,7 @@ public final class NestedExpandExec extends UnaryExec {
      * as an index's carries {@code _doc}. Empty over an index.
      */
     public List<Attribute> elementColumns(List<Attribute> attributes) {
-        return attributes.stream()
-            .filter(
-                a -> a instanceof FieldAttribute field && field.field() instanceof NestedCarrierField carrier && carrier.path().equals(path)
-            )
-            .toList();
+        return attributes.stream().filter(a -> NestedCarrierField.of(a) != null && NestedCarrierField.of(a).path().equals(path)).toList();
     }
 
     @Override

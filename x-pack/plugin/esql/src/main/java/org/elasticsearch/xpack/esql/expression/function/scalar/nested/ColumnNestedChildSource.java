@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.NestedElementColumns;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.function.Consumer;
 
@@ -66,6 +67,8 @@ public final class ColumnNestedChildSource implements NestedChildSource {
         NestedElementColumns.Cursor cursor = new NestedElementColumns.Cursor(parents.getBlock(factory.elementsChannel()), values, counts);
         Children children = new Children(leaves);
         try {
+            // Inside the try: the builders are charged as they are made, so a trip on one releases those made before it
+            children.start();
             for (int row = 0; row < parents.getPositionCount(); row++) {
                 int elements = cursor.row(row);
                 for (int e = 0; e < elements; e++) {
@@ -95,10 +98,9 @@ public final class ColumnNestedChildSource implements NestedChildSource {
 
         Children(int leaves) {
             this.leaves = new Block.Builder[leaves];
-            start();
         }
 
-        private void start() {
+        void start() {
             count = 0;
             parents = blockFactory.newIntVectorBuilder(NestedChildren.PAGE_SIZE);
             for (int l = 0; l < leaves.length; l++) {
@@ -130,9 +132,12 @@ public final class ColumnNestedChildSource implements NestedChildSource {
             start();
         }
 
+        /** Releases the builders of the page in progress; safe to call more than once. */
         void close() {
             Releasables.closeExpectNoException(parents);
             Releasables.closeExpectNoException(leaves);
+            parents = null;
+            Arrays.fill(leaves, null);
         }
     }
 

@@ -9,14 +9,16 @@ package org.elasticsearch.xpack.esql.core.type;
 
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 
 import java.util.Map;
 import java.util.Objects;
 
 /**
- * One column of the element columns a dataset's reader carries beside its rows for a {@code NESTED_EXPAND} of the
- * collection at {@link #path()}, as a dataset's scan carries them to the expansion the way an index's scan carries
- * {@code _doc}. It exists only in the local physical plan of the node that reads, so it is never serialized.
+ * One of the element columns a dataset's reader carries beside its rows for a {@code NESTED_EXPAND} of the collection
+ * at {@link #path()}. The scan carries them to the expansion as an index's scan carries {@code _doc}. It exists only in
+ * the local physical plan of the node that reads, so it is never serialized.
  */
 public final class NestedCarrierField extends EsField {
 
@@ -48,6 +50,12 @@ public final class NestedCarrierField extends EsField {
         this.path = path;
         this.leaf = leaf;
         this.role = role;
+    }
+
+    /** The element column {@code attribute} is, or {@code null} when it is none. */
+    @Nullable
+    public static NestedCarrierField of(Attribute attribute) {
+        return attribute instanceof FieldAttribute field && field.field() instanceof NestedCarrierField carrier ? carrier : null;
     }
 
     public String path() {

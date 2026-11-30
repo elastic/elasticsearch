@@ -1213,6 +1213,17 @@ public class AnalyzerExternalTests extends ESTestCase {
         }
     }
 
+    /** A dataset's collection is expanded once: a second NESTED_EXPAND of it is refused at the command, by name. */
+    public void testSameCollectionExpandedTwiceRefused() {
+        assumeNestedDatasets();
+        datasetError(
+            nestedDataset(null),
+            S3_PATH,
+            "FROM " + DATASET_NAME + " | NESTED_EXPAND answers | NESTED_EXPAND answers",
+            containsString("1:57: NESTED_EXPAND cannot expand [answers] of a dataset twice")
+        );
+    }
+
     private static void assumeNestedDatasets() {
         assumeTrue("NESTED_EXPAND over datasets is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND_DATASET.isEnabled());
     }

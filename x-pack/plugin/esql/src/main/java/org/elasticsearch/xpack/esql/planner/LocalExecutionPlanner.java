@@ -2625,7 +2625,8 @@ public class LocalExecutionPlanner {
             List<Attribute> columns = new ArrayList<>(output.size());
             Map<String, List<Attribute>> byPath = new LinkedHashMap<>();
             for (Attribute attribute : output) {
-                if (attribute instanceof FieldAttribute field && field.field() instanceof NestedCarrierField carrier) {
+                NestedCarrierField carrier = NestedCarrierField.of(attribute);
+                if (carrier != null) {
                     byPath.computeIfAbsent(carrier.path(), path -> new ArrayList<>()).add(attribute);
                 } else {
                     columns.add(attribute);
@@ -2637,7 +2638,7 @@ public class LocalExecutionPlanner {
                 List<Attribute> blocks = read.getValue();
                 List<NestedRead.Leaf> leaves = new ArrayList<>();
                 for (int b = 0; b < blocks.size(); b++) {
-                    NestedCarrierField carrier = (NestedCarrierField) ((FieldAttribute) blocks.get(b)).field();
+                    NestedCarrierField carrier = NestedCarrierField.of(blocks.get(b));
                     NestedCarrierField.Role expected = b == 0 ? NestedCarrierField.Role.ELEMENTS
                         : b % 2 == 1 ? NestedCarrierField.Role.VALUES
                         : NestedCarrierField.Role.COUNTS;
@@ -3127,9 +3128,8 @@ public class LocalExecutionPlanner {
         Map<String, Integer> counts = new HashMap<>();
         Set<Integer> carried = new HashSet<>();
         for (Attribute attribute : expand.child().output()) {
-            if (attribute instanceof FieldAttribute field
-                && field.field() instanceof NestedCarrierField carrier
-                && carrier.path().equals(expand.path())) {
+            NestedCarrierField carrier = NestedCarrierField.of(attribute);
+            if (carrier != null && carrier.path().equals(expand.path())) {
                 int channel = source.layout.get(attribute.id()).channel();
                 carried.add(channel);
                 switch (carrier.role()) {

@@ -505,15 +505,14 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                     + "] does not implement ColumnExtractorAware"
             );
         }
-        // Batch-read reads multiple files in a single iterator and would not let us register
-        // one ColumnExtractor per file. Disable when deferred extraction is enabled.
         if (nestedReads.isEmpty() == false && formatReader.supportsNestedRead() == false) {
             throw new IllegalArgumentException(
                 "NESTED_EXPAND over a dataset is not supported for the [" + formatReader.formatName() + "] format"
             );
         }
         this.nestedReads = nestedReads;
-        // The batch read takes no nested reads
+        // Batch-read reads multiple files in a single iterator and would not let us register
+        // one ColumnExtractor per file. Disable when deferred extraction is enabled. It takes no nested reads either.
         this.batchReadCapable = deferredExtraction == false
             && nestedReads.isEmpty()
             && formatReader instanceof RangeAwareFormatReader rr
@@ -767,13 +766,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             return this;
         }
 
-        /** Node telemetry sink for object-store read metrics; defaults to {@link ExternalSourceMetrics#NOOP}. */
         /** The collections every read reads beside the rows; refused at {@link #build} unless the reader supports them. */
         public Builder nestedReads(List<NestedRead> nestedReads) {
             this.nestedReads = List.copyOf(nestedReads);
             return this;
         }
 
+        /** Node telemetry sink for object-store read metrics; defaults to {@link ExternalSourceMetrics#NOOP}. */
         public Builder externalSourceMetrics(ExternalSourceMetrics externalSourceMetrics) {
             this.externalSourceMetrics = externalSourceMetrics == null ? ExternalSourceMetrics.NOOP : externalSourceMetrics;
             return this;

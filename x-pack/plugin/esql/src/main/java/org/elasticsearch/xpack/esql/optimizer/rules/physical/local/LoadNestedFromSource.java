@@ -44,7 +44,7 @@ public final class LoadNestedFromSource extends PhysicalOptimizerRules.Optimizer
     protected PhysicalPlan rule(PhysicalPlan plan) {
         if (plan instanceof NestedExpandExec expand) {
             Kept kept = expand.child().anyMatch(ExternalSourceExec.class::isInstance)
-                ? new ElementColumns(expand, expand.child())
+                ? new ElementColumns(expand, plan)
                 : new Doc(carriedName(plan, CARRIED_DOC));
             PhysicalPlan child = keep(expand.child(), kept);
             return child == expand.child() ? plan : expand.replaceChild(child);
@@ -72,7 +72,7 @@ public final class LoadNestedFromSource extends PhysicalOptimizerRules.Optimizer
 
     /** Whether {@code attribute} is an element column a dataset's scan carries for a {@code NESTED_EXPAND}. */
     static boolean isElementColumn(Attribute attribute) {
-        return attribute instanceof FieldAttribute field && field.field() instanceof NestedCarrierField;
+        return NestedCarrierField.of(attribute) != null;
     }
 
     /**
@@ -189,41 +189,62 @@ public final class LoadNestedFromSource extends PhysicalOptimizerRules.Optimizer
 
     /**
      * The element columns of {@code expand}'s collection, which its dataset scan adds when asked: the element counts,
-     * then a values and a counts column per leaf, in the order the reader emits their blocks. Their names are unique in
+     * then a values and a counts column per leaf, in the order the reader emits their blocks. They are found by their
+     * collection, so a plan already carrying them is left as it is, and made only at the scan. Their names are unique in
      * the plan, so nothing above replaces them and they need no alias.
      */
     private static final class ElementColumns implements Kept {
-        private final List<Attribute> columns = new ArrayList<>();
+        private final NestedExpandExec expand;
+        private final PhysicalPlan plan;
 
         ElementColumns(NestedExpandExec expand, PhysicalPlan plan) {
+            this.expand = expand;
+            this.plan = plan;
+        }
+
+        @Override
+        public List<Attribute> in(PhysicalPlan node) {
+            List<Attribute> found = expand.elementColumns(node.output());
+            return found.size() == 1 + 2 * expand.paths().size() ? found : null;
+        }
+
+        @Override
+        public PhysicalPlan atLeaf(PhysicalPlan node) {
+            if (node instanceof ExternalSourceExec scan) {
+                List<Attribute> attributes = new ArrayList<>(scan.output());
+                attributes.addAll(columns());
+                return scan.withAttributes(attributes);
+            }
+            return node;
+        }
+
+        /**
+         * The columns, under names no column of the plan has. A values name ends in {@code $values} and a counts name in
+         * {@code $counts}, so no leaf's name can make one column's name another's.
+         */
+        private List<Attribute> columns() {
+            Set<String> taken = new HashSet<>();
+            plan.forEachDown(node -> node.output().forEach(attribute -> taken.add(attribute.name())));
             String path = expand.path();
-            String base = carriedName(plan, Attribute.rawTemporaryName("nested_expand", path));
-            columns.add(column(base, DataType.INTEGER, path, null, NestedCarrierField.Role.ELEMENTS));
-            for (int l = 0; l < expand.paths().size(); l++) {
-                String leaf = expand.paths().get(l);
-                DataType type = expand.expanded().get(l).dataType();
-                columns.add(column(base + "." + leaf, type, path, leaf, NestedCarrierField.Role.VALUES));
-                columns.add(column(base + "." + leaf + "$counts", DataType.INTEGER, path, leaf, NestedCarrierField.Role.COUNTS));
+            String prefix = Attribute.rawTemporaryName("nested_expand", path);
+            for (int suffix = 0;; suffix++) {
+                String base = suffix == 0 ? prefix : prefix + "$" + suffix;
+                List<Attribute> columns = new ArrayList<>();
+                columns.add(column(base, DataType.INTEGER, path, null, NestedCarrierField.Role.ELEMENTS));
+                for (int l = 0; l < expand.paths().size(); l++) {
+                    String leaf = expand.paths().get(l);
+                    DataType type = expand.expanded().get(l).dataType();
+                    columns.add(column(base + "." + leaf + "$values", type, path, leaf, NestedCarrierField.Role.VALUES));
+                    columns.add(column(base + "." + leaf + "$counts", DataType.INTEGER, path, leaf, NestedCarrierField.Role.COUNTS));
+                }
+                if (columns.stream().noneMatch(column -> taken.contains(column.name()))) {
+                    return columns;
+                }
             }
         }
 
         private static Attribute column(String name, DataType type, String path, String leaf, NestedCarrierField.Role role) {
             return new FieldAttribute(Source.EMPTY, name, new NestedCarrierField(name, type, path, leaf, role));
-        }
-
-        @Override
-        public List<Attribute> in(PhysicalPlan plan) {
-            return plan.outputSet().containsAll(columns) ? columns : null;
-        }
-
-        @Override
-        public PhysicalPlan atLeaf(PhysicalPlan plan) {
-            if (plan instanceof ExternalSourceExec scan) {
-                List<Attribute> attributes = new ArrayList<>(scan.output());
-                attributes.addAll(columns);
-                return scan.withAttributes(attributes);
-            }
-            return plan;
         }
 
         @Override

@@ -7,9 +7,12 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.LimitedBreaker;
+import org.elasticsearch.compute.data.BatchMetadata;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
@@ -29,6 +32,8 @@ import java.util.Arrays;
 import java.util.List;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThan;
 
 public class ColumnNestedChildSourceTests extends ESTestCase {
 
@@ -99,6 +104,29 @@ public class ColumnNestedChildSourceTests extends ESTestCase {
         );
     }
 
+    /** The output keeps the input page's batch metadata, as it does over an index. */
+    public void testBatchMetadataSurvivesTheExpansion() {
+        BatchMetadata metadata = new BatchMetadata(7, 2, true);
+        Block id = blockFactory.newLongArrayVector(new long[] { 10 }, 1).asBlock();
+        Block[] carriers = fold(new int[] { 0 }, 1, block(ElementType.LONG, 1L));
+        Page page = new Page(metadata, concat(new Block[] { id }, carriers));
+        NestedExpandOperator.Factory factory = new NestedExpandOperator.Factory(
+            childSource(1, DataType.LONG),
+            new int[] { 0 },
+            "items",
+            List.of(DataType.LONG)
+        );
+        try (Operator operator = factory.get(context)) {
+            operator.addInput(page);
+            Page out = operator.getOutput();
+            try {
+                assertThat(out.batchMetadata(), equalTo(metadata));
+            } finally {
+                out.releaseBlocks();
+            }
+        }
+    }
+
     /**
      * Expanding one collection keeps the element columns of another, so a second expansion above can find them: only the
      * channels the expansion is told to repeat come through, and they repeat per element like any column.
@@ -121,6 +149,67 @@ public class ColumnNestedChildSourceTests extends ESTestCase {
                 List.of(Arrays.asList(10L, 1, 7L, null, 1L), Arrays.asList(10L, 1, 7L, null, 2L), Arrays.asList(11L, 1, 8L, null, null))
             )
         );
+    }
+
+    /**
+     * A breaker trip at any allocation the source makes, a builder at the start of a page or a block it builds, fails the
+     * read and leaves nothing charged. The read spans two pages of children, so the trips land in both.
+     */
+    public void testBreakerTripAtEveryAllocationReleasesEverything() {
+        int elements = NestedChildren.PAGE_SIZE + 5;
+        long[] qty = new long[elements];
+        int[] rowOf = new int[elements];
+        for (int e = 0; e < elements; e++) {
+            qty[e] = e;
+            rowOf[e] = e < NestedChildren.PAGE_SIZE ? 0 : 1;
+        }
+        int tripped = 0;
+        boolean finished = false;
+        for (int nth = 1; finished == false; nth++) {
+            assertThat("the read must finish once the trip is past its last allocation", nth, lessThan(100));
+            Block[] carriers = fold(rowOf, 2, blockFactory.newLongArrayVector(qty, elements).asBlock());
+            Page page = new Page(2, carriers);
+            TrippingBreaker tripping = new TrippingBreaker(nth);
+            BlockFactory trippingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(tripping).build();
+            DriverContext trippingContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, trippingFactory, null);
+            List<Integer> pages = new ArrayList<>();
+            try (
+                NestedChildSource source = new ColumnNestedChildSource.Factory(
+                    0,
+                    new int[] { 1, 1 },
+                    new int[] { 2, 2 },
+                    List.of(DataType.LONG, DataType.LONG)
+                ).get(trippingContext)
+            ) {
+                source.read(page, loaded -> pages.add(loaded.getPositionCount()));
+                finished = true;
+                assertThat(pages, equalTo(List.of(NestedChildren.PAGE_SIZE, 5)));
+            } catch (CircuitBreakingException e) {
+                tripped++;
+            } finally {
+                page.releaseBlocks();
+            }
+            assertThat("charged after a trip at allocation " + nth, tripping.getUsed(), equalTo(0L));
+        }
+        assertThat(tripped, greaterThan(3));
+    }
+
+    /** Trips on the {@code nth} charge, and charges everything else without a limit. */
+    private static final class TrippingBreaker extends LimitedBreaker {
+        private int remaining;
+
+        TrippingBreaker(int nth) {
+            super("test", ByteSizeValue.ofGb(1));
+            this.remaining = nth;
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+            if (bytes > 0 && --remaining == 0) {
+                throw new CircuitBreakingException("tripped", bytes, 0, CircuitBreaker.Durability.TRANSIENT);
+            }
+            super.addEstimateBytesAndMaybeBreak(bytes, label);
+        }
     }
 
     private static ColumnNestedChildSource.Factory childSource(int elementsChannel, DataType type) {

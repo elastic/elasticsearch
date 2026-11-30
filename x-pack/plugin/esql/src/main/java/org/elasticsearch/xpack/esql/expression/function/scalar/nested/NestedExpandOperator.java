@@ -72,7 +72,7 @@ public final class NestedExpandOperator extends AbstractPageMappingOperator {
         }
     }
 
-    /** Copies each parent's child rows from the pages the index gives, with one null row for a parent without children. */
+    /** Copies each parent's child rows from the pages the source gives, with one null row for a parent without children. */
     private Page expand(Page page) {
         int columns = factory.types().size();
         Block.Builder[] built = new Block.Builder[columns];
@@ -158,7 +158,18 @@ public final class NestedExpandOperator extends AbstractPageMappingOperator {
     private Page output(Page page, int[] positions, int count, Block[] blocks) {
         Page parents = null;
         try {
-            parents = parentChannels(page).filter(true, positions, 0, count);
+            int[] channels = factory.parentChannels();
+            if (channels == null) {
+                parents = page.filter(true, positions, 0, count);
+            } else {
+                // Projected rather than rebuilt, so the page keeps its batch metadata
+                Page projected = page.projectBlocks(channels);
+                try {
+                    parents = projected.filter(true, positions, 0, count);
+                } finally {
+                    projected.releaseBlocks();
+                }
+            }
             Page result = parents.appendBlocks(blocks);
             parents = null;
             blocks = null;
@@ -171,19 +182,6 @@ public final class NestedExpandOperator extends AbstractPageMappingOperator {
                 parents.releaseBlocks();
             }
         }
-    }
-
-    /** {@code page} as the output repeats it: the {@link Factory#parentChannels} of it, or all of it. */
-    private Page parentChannels(Page page) {
-        int[] channels = factory.parentChannels();
-        if (channels == null) {
-            return page;
-        }
-        Block[] kept = new Block[channels.length];
-        for (int c = 0; c < channels.length; c++) {
-            kept[c] = page.getBlock(channels[c]);
-        }
-        return new Page(page.getPositionCount(), kept);
     }
 
     @Override

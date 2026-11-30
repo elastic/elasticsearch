@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -168,6 +169,42 @@ public class LoadNestedFromSourceTests extends ESTestCase {
 
         PhysicalPlan read = apply(expand(dataset()));
         assertThat(PhysicalVerifier.LOCAL_INSTANCE.verify(read, read.output()).hasFailures(), equalTo(false));
+    }
+
+    /** Applied to a plan that already carries the element columns, the rule finds them by collection and adds none. */
+    public void testDatasetRuleIsIdempotent() {
+        PhysicalPlan once = apply(expand(new ProjectExec(Source.EMPTY, dataset(), List.of(ID))));
+        assertThat(apply(once), equalTo(once));
+    }
+
+    /** The element columns take names no column of the plan has, whatever the query's own columns are called. */
+    public void testDatasetElementColumnNamesAvoidTheQuerysColumns() {
+        PhysicalPlan first = apply(expand(dataset()));
+        List<String> names = elementColumnNames(as(first, NestedExpandExec.class).child().output());
+        List<Attribute> taken = new ArrayList<>(List.of(ID));
+        for (String name : names) {
+            taken.add(new ReferenceAttribute(Source.EMPTY, null, name, DataType.KEYWORD));
+        }
+        ExternalSourceExec crowded = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://bucket/data.parquet",
+            "file",
+            taken,
+            Map.of(),
+            Map.of(),
+            null,
+            null
+        );
+        PhysicalPlan second = apply(expand(crowded));
+        List<String> renamed = elementColumnNames(as(second, NestedExpandExec.class).child().output());
+        assertThat(renamed.size(), equalTo(3));
+        for (String name : renamed) {
+            assertThat(names, not(hasItem(name)));
+        }
+    }
+
+    private static List<String> elementColumnNames(List<Attribute> attributes) {
+        return attributes.stream().filter(a -> NestedCarrierField.of(a) != null).map(Attribute::name).toList();
     }
 
     private static ExternalSourceExec dataset() {

@@ -232,7 +232,8 @@ public class MetadataSliceIT extends ESRestTestCase {
             .query(
                 "FROM "
                     + index
-                    + " METADATA _slice | WHERE _slice IN (\"s1\", \"s2\") | RENAME _slice AS my_slice | WHERE my_slice == \"s1\" | KEEP my_slice | SORT my_slice"
+                    + " METADATA _slice | WHERE _slice IN (\"s1\", \"s2\") | RENAME _slice AS my_slice"
+                    + " | WHERE my_slice == \"s1\" | KEEP my_slice | SORT my_slice"
             );
         Map<String, Object> result = runEsqlSync(builder, new AssertWarnings.NoWarnings(), profileLogger);
 
@@ -259,7 +260,8 @@ public class MetadataSliceIT extends ESRestTestCase {
             .query(
                 "FROM "
                     + index
-                    + " METADATA _slice | WHERE _slice IN (\"apple\", \"apricot\", \"banana\") AND SUBSTRING(_slice, 1, 1) == \"a\" | KEEP _slice | SORT _slice"
+                    + " METADATA _slice | WHERE _slice IN (\"apple\", \"apricot\", \"banana\") AND SUBSTRING(_slice, 1, 1) == \"a\""
+                    + " | KEEP _slice | SORT _slice"
             );
         Map<String, Object> result = runEsqlSync(builder, new AssertWarnings.NoWarnings(), profileLogger);
 

@@ -21,6 +21,13 @@ setup:
 
 ---
 "Same _id in different slices are distinct documents":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [slice_required_to_search]
+      reason: a search of a slice-enabled index must name its slices
   - do:
       index:
           index:  slice_index
@@ -264,6 +271,13 @@ setup:
 
 ---
 "A slice is a filter: an index without slices matches nothing, a sliced index needs one":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [slice_required_to_search]
+      reason: a search of a slice-enabled index must name its slices
   - do:
       indices.create:
           index: plain_index

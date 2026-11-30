@@ -1,5 +1,12 @@
 setup:
   - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [slice_required_to_search]
+      reason: a search of a slice-enabled index must name its slices
+  - requires:
       test_runner_features: [capabilities, close_to]
       capabilities:
         - method: PUT

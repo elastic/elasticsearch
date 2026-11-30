@@ -166,9 +166,9 @@ setup:
       capabilities:
         - method: POST
           path: /_search
-          capabilities: [ knn_requires_slice_selection ]
+          capabilities: [ slice_required_to_search ]
       test_runner_features: [ capabilities ]
-      reason: "knn search requires the slices to be selected by name on a slice-enabled index"
+      reason: "a search of a slice-enabled index must name its slices"
   - do:
       catch: /\[_slice\] is required when \[index.slice.enabled\] is true/
       search:

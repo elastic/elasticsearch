@@ -99,6 +99,11 @@ public final class SearchCapabilities {
     private static final String POSITIONAL_QUERIES_ON_TEXT_WITHOUT_POSITIONS = "positional_queries_on_text_without_positions";
     /** A knn search on a slice-enabled index is rejected unless the request selects the slices to search by name. */
     private static final String KNN_REQUIRES_SLICE_SELECTION = "knn_requires_slice_selection";
+    /**
+     * Any search of a slice-enabled index is rejected unless the request names the slices to search. Update-by-query and
+     * delete-by-query follow the search; reindex still reads every slice of a source without one.
+     */
+    private static final String SLICE_REQUIRED_TO_SEARCH = "slice_required_to_search";
     /** A composite aggregation with a non-positive {@code size} is rejected with a 400 instead of failing with an NPE. */
     private static final String COMPOSITE_AGG_REJECTS_NON_POSITIVE_SIZE = "composite_agg_rejects_non_positive_size";
     /** A numeric value script that returns {@code null} treats that value as missing. */
@@ -154,6 +159,7 @@ public final class SearchCapabilities {
         capabilities.add(POSITIONAL_QUERIES_ON_TEXT_WITHOUT_POSITIONS);
         capabilities.add(RANGE_FIELD_DV_QUERY_DESCRIPTION_HAS_FIELD);
         capabilities.add(KNN_REQUIRES_SLICE_SELECTION);
+        capabilities.add(SLICE_REQUIRED_TO_SEARCH);
         capabilities.add(COMPOSITE_AGG_REJECTS_NON_POSITIVE_SIZE);
         capabilities.add(NUMERIC_VALUE_SCRIPT_NULL_IS_MISSING);
         capabilities.add(DOC_LOOKUP_ENUMERATION_ILLEGAL_ARGUMENT);

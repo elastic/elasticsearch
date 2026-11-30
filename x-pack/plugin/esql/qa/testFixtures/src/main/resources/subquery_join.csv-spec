@@ -814,6 +814,7 @@ innerJoinSubqueryThenSearchOnLeftField
 required_capability: join_on_subquery
 required_capability: inner_join_on_subquery
 required_capability: match_function
+// A search on a left field is pushed below the join, to the data nodes.
 
 FROM employees
 | EVAL language_code = languages

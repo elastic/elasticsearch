@@ -259,7 +259,7 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
             }
         }
         assertThat(queries.size(), greaterThan(0));
-        assertThat(queries, hasItem(startsWith("SourcePassQuery[")));
+        assertThat(queries, hasItem(startsWith("SourcePass[")));
     }
 
     public void testOrdersFilteredByAKeywordAndAProductAreCounted() {
@@ -298,17 +298,17 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
                 }
             }
         }
-        assertThat(queries, hasItem(startsWith("SourcePassQuery[")));
+        assertThat(queries, hasItem(startsWith("SourcePass[")));
         assertThat(rows(query, false), equalTo(List.of(List.of(expected))));
     }
 
-    private List<String> warnings(String query, boolean tree) throws Exception {
+    private List<String> warnings(String query, boolean pass) throws Exception {
         DiscoveryNode coordinator = randomFrom(clusterService().state().nodes().stream().toList());
         List<String> warnings = new CopyOnWriteArrayList<>();
         AtomicReference<Exception> failure = new AtomicReference<>();
         CountDownLatch done = new CountDownLatch(1);
         EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query);
-        request.pragmas(pragmas(tree));
+        request.pragmas(pragmas(pass));
         client(coordinator.getName()).execute(EsqlQueryAction.INSTANCE, request, ActionListener.wrap(response -> {
             try {
                 getValuesList(response);
@@ -348,10 +348,10 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         assertThat(rows(query, true), equalTo(expected));
     }
 
-    private List<List<Object>> rowsWithFilter(String query, boolean tree) {
+    private List<List<Object>> rowsWithFilter(String query, boolean pass) {
         EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query);
         request.filter(QueryBuilders.rangeQuery("id").lt(DOCS / 2));
-        request.pragmas(pragmas(tree));
+        request.pragmas(pragmas(pass));
         try (EsqlQueryResponse response = run(request)) {
             List<List<Object>> rows = new ArrayList<>();
             getValuesList(response).forEach(rows::add);
@@ -359,9 +359,9 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    private List<List<Object>> rows(String query, boolean tree) {
+    private List<List<Object>> rows(String query, boolean pass) {
         EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query);
-        request.pragmas(pragmas(tree));
+        request.pragmas(pragmas(pass));
         try (EsqlQueryResponse response = run(request)) {
             List<List<Object>> rows = new ArrayList<>();
             getValuesList(response).forEach(rows::add);
@@ -369,8 +369,8 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    private static QueryPragmas pragmas(boolean tree) {
-        Settings.Builder settings = Settings.builder().put("source_pass", tree);
+    private static QueryPragmas pragmas(boolean pass) {
+        Settings.Builder settings = Settings.builder().put("source_pass", pass);
         if (randomBoolean()) {
             settings.put("data_partitioning", randomFrom("shard", "segment", "doc"));
         }

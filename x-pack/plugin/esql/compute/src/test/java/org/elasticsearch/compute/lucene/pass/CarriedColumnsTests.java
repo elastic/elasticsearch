@@ -8,9 +8,7 @@
 package org.elasticsearch.compute.lucene.pass;
 
 import org.apache.lucene.index.LeafReaderContext;
-import org.apache.lucene.index.Term;
-import org.apache.lucene.search.TermQuery;
-import org.apache.lucene.search.Weight;
+import org.apache.lucene.search.Query;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -19,7 +17,6 @@ import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.lucene.IndexedByShardIdFromSingleton;
 import org.elasticsearch.compute.lucene.query.DataPartitioning;
 import org.elasticsearch.compute.lucene.query.LuceneOperator;
 import org.elasticsearch.compute.lucene.query.LuceneSliceQueue;
@@ -27,7 +24,6 @@ import org.elasticsearch.compute.lucene.query.LuceneSourceOperator;
 import org.elasticsearch.compute.lucene.query.LuceneSourceOperatorTests.MockShardContext;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.SourceOperator;
-import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.TestDriverFactory;
 import org.elasticsearch.compute.test.TestDriverRunner;
@@ -44,27 +40,26 @@ import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
+import static org.elasticsearch.compute.lucene.pass.PassOperators.category;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 
 /**
- * A tree that carries columns hands the columns it loaded for the docs that pass to the page the source emits, so a field the
+ * A pass that carries columns hands the columns it loaded for the docs that pass to the page the source emits, so a field the
  * filter read is not read again for the output. Each row of a page must carry the value of its own doc, whatever the
  * partitioning, page size, limit or deleted docs.
  */
 public class CarriedColumnsTests extends ComputeTestCase {
     private SourcePassFixture index;
     private MockShardContext shard;
-    private Weight categoryA;
     private final List<SourcePassFixture.Columns> recordings = new ArrayList<>();
 
     @Before
     public void buildIndex() throws IOException {
         index = new SourcePassFixture();
         shard = new MockShardContext(index.reader, 0);
-        categoryA = NativeStage.weight(shard.searcher(), new TermQuery(new Term("category", "a")));
     }
 
     @After
@@ -101,11 +96,12 @@ public class CarriedColumnsTests extends ComputeTestCase {
         BlockFactory factory = blockFactory();
         DriverContext driverContext = new DriverContext(nonBreakingBigArrays(), factory, null);
         SourceOperator operator = operator(
+            category("none"),
             DataPartitioning.SEGMENT,
             LuceneOperator.NO_LIMIT,
             64,
             () -> new SourcePass(
-                category(factory, "none"),
+                new AndStage(),
                 new SourcePassFixture.Columns(factory),
                 List.of("quantity", "price"),
                 List.of(ElementType.LONG, ElementType.LONG)
@@ -137,7 +133,7 @@ public class CarriedColumnsTests extends ComputeTestCase {
     public void testAnUnfinishedScorerReleasesTheCarriedColumns() throws IOException {
         BlockFactory factory = blockFactory();
         DriverContext driverContext = new DriverContext(nonBreakingBigArrays(), factory, null);
-        SourceOperator operator = operator(DataPartitioning.SEGMENT, LuceneOperator.NO_LIMIT, 16, () -> tree(factory)).get(driverContext);
+        SourceOperator operator = operator(DataPartitioning.SEGMENT, LuceneOperator.NO_LIMIT, 16, () -> pass(factory)).get(driverContext);
         try {
             Page page = operator.getOutput();
             while (page == null) {
@@ -174,7 +170,7 @@ public class CarriedColumnsTests extends ComputeTestCase {
     public void testCarriedColumnsSurviveTheDriverMovingBetweenThreads() throws Exception {
         BlockFactory factory = blockFactory();
         DriverContext driverContext = new DriverContext(nonBreakingBigArrays(), factory, null);
-        SourceOperator operator = operator(DataPartitioning.SEGMENT, LuceneOperator.NO_LIMIT, 64, () -> tree(factory)).get(driverContext);
+        SourceOperator operator = operator(DataPartitioning.SEGMENT, LuceneOperator.NO_LIMIT, 64, () -> pass(factory)).get(driverContext);
         List<Page> pages = new ArrayList<>();
         try {
             while (operator.isFinished() == false) {
@@ -216,37 +212,36 @@ public class CarriedColumnsTests extends ComputeTestCase {
         assertThat(rows, equalTo(index.expected(keep).size()));
     }
 
-    private PassStage category(BlockFactory factory, String value) {
-        try {
-            Weight weight = NativeStage.weight(shard.searcher(), new TermQuery(new Term("category", value)));
-            return NativeStage.of(weight);
-        } catch (IOException e) {
-            throw new AssertionError(e);
-        }
-    }
-
-    private SourcePass tree(BlockFactory factory) {
+    private SourcePass pass(BlockFactory factory) {
         SourcePassFixture.Columns recording = new SourcePassFixture.Columns(factory);
         recordings.add(recording);
-        PassStage root = new AndStage(NativeStage.of(categoryA), index.expensive(factory));
-        return new SourcePass(root, recording, List.of("quantity", "price"), List.of(ElementType.LONG, ElementType.LONG));
+        return new SourcePass(
+            index.expensive(factory),
+            recording,
+            List.of("quantity", "price"),
+            List.of(ElementType.LONG, ElementType.LONG)
+        );
     }
 
-    private LuceneSourceOperator.Factory operator(DataPartitioning partitioning, int limit, int maxPageSize, Supplier<SourcePass> tree) {
-        SourcePassQuery query = new SourcePassQuery(driver -> tree.get(), randomFrom(37, 64, 128, 4096), "carry");
-        return new LuceneSourceOperator.Factory(
-            new IndexedByShardIdFromSingleton<>(shard),
-            ignored -> List.of(new LuceneSliceQueue.QueryAndTags(query, List.of())),
+    private LuceneSourceOperator.Factory operator(DataPartitioning partitioning, int limit, int maxPageSize, Supplier<SourcePass> pass) {
+        return operator(category("a"), partitioning, limit, maxPageSize, pass);
+    }
+
+    private LuceneSourceOperator.Factory operator(
+        Query query,
+        DataPartitioning partitioning,
+        int limit,
+        int maxPageSize,
+        Supplier<SourcePass> pass
+    ) {
+        return PassOperators.factory(
+            shard,
+            query,
+            new PassSource((driver, shardIndex) -> pass.get(), randomFrom(37, 64, 128, 4096)),
             partitioning,
-            DataPartitioning.AutoStrategy.DEFAULT,
-            LuceneOperator.SMALL_INDEX_BOUNDARY,
-            1,
             maxPageSize,
             limit,
-            false,
-            () -> 0L,
-            randomFrom(1, LuceneSliceQueue.MIN_DOCS_PER_SLICE),
-            QueryWarnings.EMIT
+            randomFrom(1, LuceneSliceQueue.MIN_DOCS_PER_SLICE)
         );
     }
 
@@ -255,7 +250,7 @@ public class CarriedColumnsTests extends ComputeTestCase {
     private List<Row> run(BlockFactory factory, DataPartitioning partitioning, int limit, int maxPageSize) throws IOException {
         DriverContext driverContext = new DriverContext(nonBreakingBigArrays(), factory, null);
         List<Page> pages = new ArrayList<>();
-        SourceOperator operator = operator(partitioning, limit, maxPageSize, () -> tree(factory)).get(driverContext);
+        SourceOperator operator = operator(partitioning, limit, maxPageSize, () -> pass(factory)).get(driverContext);
         new TestDriverRunner().run(
             TestDriverFactory.create(driverContext, operator, List.of(), new TestResultPageSinkOperator(pages::add))
         );

@@ -26,7 +26,8 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.PartialLeafReaderContext;
 import org.elasticsearch.compute.lucene.ShardContext;
-import org.elasticsearch.compute.lucene.pass.SourcePassScope;
+import org.elasticsearch.compute.lucene.pass.PassBatches;
+import org.elasticsearch.compute.lucene.pass.PassSource;
 import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.IsBlockedResult;
@@ -38,6 +39,7 @@ import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -102,6 +104,9 @@ public abstract class LuceneOperator extends SourceOperator {
     private int sliceIndex;
 
     private LuceneScorer currentScorer;
+
+    @Nullable
+    private PassSource passSource;
 
     long processingNanos;
     int pagesEmitted;
@@ -279,6 +284,11 @@ public abstract class LuceneOperator extends SourceOperator {
         }
     }
 
+    /** Makes the scorers of this operator run a pass over the docs their query matches. */
+    final void runPass(PassSource passSource) {
+        this.passSource = passSource;
+    }
+
     protected abstract Page getCheckedOutput() throws IOException;
 
     @Override
@@ -330,10 +340,20 @@ public abstract class LuceneOperator extends SourceOperator {
                     if (renderedQueries.add(weight.getQuery())) {
                         processedQueries.add(Status.queryString(weight.getQuery()));
                     }
+                    if (passSource != null) {
+                        processedQueries.add("SourcePass[" + passSource.description() + "]");
+                    }
                     scorerPool.releaseScorer(currentScorer);
                     currentScorer = scorerPool.getScorer(currentSlice.shardContext(), weight, partialLeaf);
                     if (currentScorer == null) {
-                        currentScorer = new LuceneScorer(driverContext, currentSlice.shardContext(), weight, currentSlice.tags(), leaf);
+                        currentScorer = new LuceneScorer(
+                            driverContext,
+                            passSource,
+                            currentSlice.shardContext(),
+                            weight,
+                            currentSlice.tags(),
+                            leaf
+                        );
                         sliceBlocked = currentSlice.leafBlockedOnCaching(currentScorer.leafReaderContext());
                         if (sliceBlocked == null || sliceBlocked.isDone()) {
                             currentScorer.reinitialize();
@@ -508,7 +528,11 @@ public abstract class LuceneOperator extends SourceOperator {
         private final LeafReaderContext leafReaderContext;
         private final List<Object> tags;
         private final LeafExecutionScope executionScope = new LeafExecutionScope();
-        private final SourcePassScope sourcePassScope;
+        private final DriverContext driverContext;
+        @Nullable
+        private final PassSource passSource;
+        @Nullable
+        private PassBatches passBatches;
 
         private BulkScorer bulkScorer;
         private int position;
@@ -517,12 +541,14 @@ public abstract class LuceneOperator extends SourceOperator {
 
         LuceneScorer(
             DriverContext driverContext,
+            @Nullable PassSource passSource,
             ShardContext shardContext,
             Weight weight,
             List<Object> tags,
             LeafReaderContext leafReaderContext
         ) {
-            this.sourcePassScope = new SourcePassScope(driverContext);
+            this.driverContext = driverContext;
+            this.passSource = passSource;
             this.shardContext = shardContext;
             this.weight = weight;
             this.tags = tags;
@@ -532,28 +558,65 @@ public abstract class LuceneOperator extends SourceOperator {
 
         private void reinitialize() {
             this.executingThread = Thread.currentThread();
-            // the previous bulk scorer, if any, is dropped here. Docs it collected may still wait for a page, so what its tree
-            // carried for them is kept
+            // the previous bulk scorer, if any, is dropped here
             executionScope.release();
-            sourcePassScope.closeTrees();
-            try (Releasable ignored = sourcePassScope.bind()) {
-                this.bulkScorer = executionScope.capture(() -> weight.bulkScorer(leafReaderContext));
+            Releasables.close(passBatches);
+            passBatches = null;
+            try {
+                if (passSource == null) {
+                    this.bulkScorer = executionScope.capture(() -> weight.bulkScorer(leafReaderContext));
+                } else {
+                    passBatches = executionScope.capture(this::newPassBatches);
+                    this.bulkScorer = NOT_INITIALIZED_BULK_SCORER;
+                }
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
         }
 
+        private PassBatches newPassBatches() throws IOException {
+            PassBatches batches = new PassBatches(
+                weight,
+                passSource.builder().build(driverContext, shardContext.index()),
+                passSource.windowSize()
+            );
+            try {
+                batches.prepare(leafReaderContext);
+                return batches;
+            } catch (IOException | RuntimeException e) {
+                Releasables.closeWhileHandlingException(batches);
+                throw e;
+            }
+        }
+
         /**
-         * Releases the execution memory that building the bulk scorer charged to the request circuit breaker, and the source pass
-         * trees it built, which Lucene gives a bulk scorer no way to release.
+         * Releases the execution memory that building the bulk scorer charged to the request circuit breaker, and the pass that
+         * reads the native scorers.
          */
         void releaseExecutionMemory() {
             executionScope.release();
-            sourcePassScope.close();
+            Releasables.close(passBatches);
+            passBatches = null;
         }
 
-        SourcePassScope sourcePassScope() {
-            return sourcePassScope;
+        @Nullable
+        PassBatches passBatches() {
+            return passBatches;
+        }
+
+        void scorePassRange(Bits acceptDocs, int numDocs, @Nullable DocIdSetIterator competitive, PassBatches.Sink sink)
+            throws IOException {
+            assert isDone() == false : "scorer is exhausted";
+            numDocs = Math.min(maxPosition - position, numDocs);
+            assert numDocs > 0 : "scorer was exhausted";
+            position = passBatches.run(
+                leafReaderContext,
+                acceptDocs,
+                position,
+                Math.min(maxPosition, position + numDocs),
+                competitive,
+                sink
+            );
         }
 
         void scoreNextRange(LeafCollector collector, Bits acceptDocs, int numDocs) throws IOException {

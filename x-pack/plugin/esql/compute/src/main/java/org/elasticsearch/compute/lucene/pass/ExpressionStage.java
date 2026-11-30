@@ -17,10 +17,10 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * An ordinary {@link ExpressionEvaluator} used as a node of the tree. It loads only the columns it reads, and only for
+ * An ordinary {@link ExpressionEvaluator} used as a stage of the pass. It loads only the columns it reads, and only for
  * the docs still in play, evaluates them as one page, and keeps the docs whose result is a single true value. A false,
  * null or multivalued result rejects the doc, as in {@link org.elasticsearch.compute.operator.FilterOperator}. Closing
- * the node closes the evaluator.
+ * the stage closes the evaluator.
  */
 public final class ExpressionStage implements PassStage {
     private final ExpressionEvaluator evaluator;

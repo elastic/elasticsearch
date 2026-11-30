@@ -9,8 +9,6 @@ package org.elasticsearch.compute.lucene.pass;
 
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.DocIdSetIterator;
-import org.apache.lucene.search.IndexSearcher;
-import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.ScorerSupplier;
@@ -24,14 +22,14 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * A Lucene query used as a leaf of the tree. The matching docs of a window are loaded into a bit set with
+ * The Lucene query of a source, as a stage of its pass. The matching docs of a window are loaded into a bit set with
  * {@link DocIdSetIterator#intoBitSet} and intersected with the docs in play, so nothing advances one doc at a time. A
  * query with a two-phase check cannot be loaded in bulk, because its approximation says only that a doc may match. For
  * that query the check runs on the docs still in play and on no others.
  * <p>
- * The leaf only decides which docs match. Its weight is built with {@link ScoreMode#COMPLETE_NO_SCORES} and any score it
- * computes is discarded, so a query whose matching set depends on scores, such as one with a minimum score, is not
- * eligible as a leaf.
+ * The stage only decides which docs match. A source that runs a pass cannot need scores, so the weight it reads is built with
+ * {@link ScoreMode#COMPLETE_NO_SCORES} and any score it computes is discarded, so a query whose matching set depends on scores,
+ * such as one with a minimum score, is not eligible.
  * <p>
  * The scorer is kept for each segment and built again only when a window starts behind it. Deleted docs are not applied
  * here; {@link Batch#reset} keeps them out of play.
@@ -40,15 +38,6 @@ public final class NativeStage implements PassStage {
     private final Weight weight;
     private final Map<Integer, SegmentState> segments = new HashMap<>();
     private FixedBitSet scratch;
-
-    /** The weight of {@code query} on {@code searcher}, which many trees can share. A tree must run on that searcher's leaves. */
-    public static Weight weight(IndexSearcher searcher, Query query) throws IOException {
-        return searcher.createWeight(searcher.rewrite(query), ScoreMode.COMPLETE_NO_SCORES, 1f);
-    }
-
-    public static NativeStage of(IndexSearcher searcher, Query query) throws IOException {
-        return of(weight(searcher, query));
-    }
 
     public static NativeStage of(Weight weight) {
         return new NativeStage(weight);

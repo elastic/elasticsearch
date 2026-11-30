@@ -8,22 +8,15 @@
 package org.elasticsearch.compute.lucene.pass;
 
 import org.apache.lucene.index.LeafReaderContext;
-import org.apache.lucene.search.BulkScorer;
-import org.apache.lucene.search.DocIdSetIterator;
-import org.apache.lucene.search.DocIdStream;
-import org.apache.lucene.search.LeafCollector;
-import org.apache.lucene.search.Scorable;
+import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Weight;
-import org.apache.lucene.util.BitSetIterator;
-import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.DocBlock;
 import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.lucene.IndexedByShardIdFromSingleton;
 import org.elasticsearch.compute.lucene.query.DataPartitioning;
 import org.elasticsearch.compute.lucene.query.LuceneOperator;
 import org.elasticsearch.compute.lucene.query.LuceneSliceQueue;
@@ -31,7 +24,6 @@ import org.elasticsearch.compute.lucene.query.LuceneSourceOperator;
 import org.elasticsearch.compute.lucene.query.LuceneSourceOperatorTests.MockShardContext;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.SourceOperator;
-import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.TestDriverFactory;
 import org.elasticsearch.compute.test.TestDriverRunner;
@@ -50,10 +42,11 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
  * A pass whose root has no stage keeps every live doc of the segment it runs on, so a pass does not need a filter to run: it still
- * works in windows, honors a limit and the competitive docs of a collector, and carries the columns of the docs it emits.
+ * works in windows, honors a limit, and carries the columns of the docs it emits.
  */
 public class EmptyPassTests extends ComputeTestCase {
     private SourcePassFixture index;
@@ -98,73 +91,50 @@ public class EmptyPassTests extends ComputeTestCase {
         }
     }
 
-    public void testOnlyTheCompetitiveLiveDocsAreCollectedAndNothingIsLoaded() throws IOException {
+    public void testEveryLiveDocIsHandedOverWindowByWindowAndNothingIsLoaded() throws IOException {
         SourcePassFixture.Columns columns = new SourcePassFixture.Columns(blockFactory());
+        Weight weight = index.searcher.createWeight(index.searcher.rewrite(new MatchAllDocsQuery()), ScoreMode.COMPLETE_NO_SCORES, 1f);
+        TreeSet<Integer> collected = new TreeSet<>();
+        int windows = 0;
+        int windowSize = randomFrom(37, 64, 128);
         for (LeafReaderContext leaf : index.reader.leaves()) {
-            FixedBitSet competitive = new FixedBitSet(leaf.reader().maxDoc());
-            for (int doc = 0; doc < competitive.length(); doc++) {
-                if (randomInt(3) == 0) {
-                    competitive.set(doc);
-                }
+            int[] seen = new int[1];
+            try (PassBatches batches = new PassBatches(weight, SourcePass.of(new AndStage(), columns), windowSize)) {
+                batches.prepare(leaf);
+                batches.run(leaf, leaf.reader().getLiveDocs(), 0, leaf.reader().maxDoc(), null, (passing, carried) -> {
+                    assertThat(passing.count(), lessThanOrEqualTo(windowSize));
+                    seen[0]++;
+                    for (int doc : passing.docs()) {
+                        collected.add(leaf.docBase + doc);
+                    }
+                    return true;
+                });
             }
-            List<Integer> collected = new ArrayList<>();
-            scorer(columns, leaf).score(
-                new Collecting(collected, new BitSetIterator(competitive, competitive.cardinality())),
-                leaf.reader().getLiveDocs(),
-                0,
-                DocIdSetIterator.NO_MORE_DOCS
-            );
-
-            TreeSet<Integer> expected = new TreeSet<>();
-            for (int doc = competitive.nextSetBit(0); doc != DocIdSetIterator.NO_MORE_DOCS; doc = nextSetBit(competitive, doc + 1)) {
-                if (index.deleted[leaf.docBase + doc] == false) {
-                    expected.add(doc);
-                }
-            }
-            assertThat(new TreeSet<>(collected), equalTo(expected));
-            assertThat(collected, hasSize(expected.size()));
+            windows += seen[0];
         }
+
+        assertThat(collected, equalTo(index.expected(doc -> true)));
+        assertThat(windows, greaterThan(index.reader.leaves().size()));
         assertThat(columns.loaded, is(empty()));
     }
 
-    private static int nextSetBit(FixedBitSet bits, int from) {
-        return from >= bits.length() ? DocIdSetIterator.NO_MORE_DOCS : bits.nextSetBit(from);
-    }
-
-    private BulkScorer scorer(SourcePassFixture.Columns columns, LeafReaderContext leaf) throws IOException {
-        SourcePassQuery query = new SourcePassQuery(
-            () -> SourcePass.of(new AndStage(), columns),
-            randomFrom(37, 64, 128, 4096),
-            "no stage"
-        );
-        Weight weight = query.createWeight(index.searcher, ScoreMode.COMPLETE_NO_SCORES, 1f);
-        return weight.scorerSupplier(leaf).bulkScorer();
-    }
-
     private LuceneSourceOperator.Factory operator(DataPartitioning partitioning, int limit, int maxPageSize, BlockFactory factory) {
-        SourcePassQuery query = new SourcePassQuery(
-            driver -> new SourcePass(
-                new AndStage(),
-                new SourcePassFixture.Columns(factory),
-                List.of("quantity", "price"),
-                List.of(ElementType.LONG, ElementType.LONG)
+        return PassOperators.factory(
+            shard,
+            new MatchAllDocsQuery(),
+            new PassSource(
+                (driver, shardIndex) -> new SourcePass(
+                    new AndStage(),
+                    new SourcePassFixture.Columns(factory),
+                    List.of("quantity", "price"),
+                    List.of(ElementType.LONG, ElementType.LONG)
+                ),
+                randomFrom(37, 64, 128, 4096)
             ),
-            randomFrom(37, 64, 128, 4096),
-            "no stage"
-        );
-        return new LuceneSourceOperator.Factory(
-            new IndexedByShardIdFromSingleton<>(shard),
-            ignored -> List.of(new LuceneSliceQueue.QueryAndTags(query, List.of())),
             partitioning,
-            DataPartitioning.AutoStrategy.DEFAULT,
-            LuceneOperator.SMALL_INDEX_BOUNDARY,
-            1,
             maxPageSize,
             limit,
-            false,
-            () -> 0L,
-            randomFrom(1, LuceneSliceQueue.MIN_DOCS_PER_SLICE),
-            QueryWarnings.EMIT
+            randomFrom(1, LuceneSliceQueue.MIN_DOCS_PER_SLICE)
         );
     }
 
@@ -198,33 +168,5 @@ public class EmptyPassTests extends ComputeTestCase {
             page.releaseBlocks();
         }
         return rows;
-    }
-
-    private static final class Collecting implements LeafCollector {
-        private final List<Integer> collected;
-        private final DocIdSetIterator competitive;
-
-        Collecting(List<Integer> collected, DocIdSetIterator competitive) {
-            this.collected = collected;
-            this.competitive = competitive;
-        }
-
-        @Override
-        public void setScorer(Scorable scorer) {}
-
-        @Override
-        public void collect(DocIdStream stream) throws IOException {
-            stream.forEach(collected::add);
-        }
-
-        @Override
-        public void collect(int doc) {
-            collected.add(doc);
-        }
-
-        @Override
-        public DocIdSetIterator competitiveIterator() {
-            return competitive;
-        }
     }
 }

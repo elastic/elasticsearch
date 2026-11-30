@@ -31,10 +31,15 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.DoubleVector;
+import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.ShardContext;
+import org.elasticsearch.compute.lucene.pass.CarriedParts;
+import org.elasticsearch.compute.lucene.pass.PassBatches;
+import org.elasticsearch.compute.lucene.pass.PassSource;
+import org.elasticsearch.compute.lucene.pass.Selection;
 import org.elasticsearch.compute.lucene.query.LuceneSliceQueue.PartitioningStrategy;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Limiter;
@@ -77,6 +82,8 @@ public class LuceneSourceOperator extends LuceneOperator {
     private int currentPagePos = 0;
     private DoubleVector.Builder scoreBuilder;
     private final LeafCollector leafCollector;
+    private final CarriedParts carriedParts = new CarriedParts();
+    private final PassBatches.Sink passSink = this::collectPassWindow;
     private final int minPageSize;
 
     @Nullable
@@ -88,6 +95,8 @@ public class LuceneSourceOperator extends LuceneOperator {
         protected final Limiter limiter;
         @Nullable
         private final MinCompetitiveQuery.Factory minCompetitive;
+        @Nullable
+        private PassSource passSource;
 
         public Factory(
             IndexedByShardId<? extends ShardContext> shardContexts,
@@ -158,9 +167,21 @@ public class LuceneSourceOperator extends LuceneOperator {
             this.minCompetitive = minCompetitive;
         }
 
+        /**
+         * Makes the operators of this factory run a pass over the docs their query matches. Called once, before the factory builds an
+         * operator. A pass cannot produce scores.
+         */
+        public Factory runPass(PassSource passSource) {
+            if (needsScore) {
+                throw new IllegalArgumentException("a source that runs a pass cannot produce scores");
+            }
+            this.passSource = passSource;
+            return this;
+        }
+
         @Override
         public SourceOperator get(DriverContext driverContext) {
-            return new LuceneSourceOperator(
+            LuceneSourceOperator operator = new LuceneSourceOperator(
                 refCounteds,
                 driverContext,
                 maxPageSize,
@@ -173,6 +194,10 @@ public class LuceneSourceOperator extends LuceneOperator {
                 minCompetitive,
                 false
             );
+            if (passSource != null) {
+                operator.runPass(passSource);
+            }
+            return operator;
         }
 
         public int maxPageSize() {
@@ -571,14 +596,23 @@ public class LuceneSourceOperator extends LuceneOperator {
                     minCompetitiveQuery.update(scorer.shardContext(), scorer.leafReaderContext());
                 }
                 try {
-                    scorer.scoreNextRange(
-                        leafCollector,
-                        scorer.leafReaderContext().reader().getLiveDocs(),
-                        // Note: if (maxPageSize - currentPagePos) is a small "remaining" interval, this could lead to slow collection with
-                        // a highly selective filter. Having a large "enough" difference between max- and minPageSize (and thus
-                        // currentPagePos) alleviates this issue.
-                        maxPageSize - currentPagePos
-                    );
+                    if (scorer.passBatches() != null) {
+                        scorer.scorePassRange(
+                            scorer.leafReaderContext().reader().getLiveDocs(),
+                            maxPageSize - currentPagePos,
+                            leafCollector.competitiveIterator(),
+                            passSink
+                        );
+                    } else {
+                        scorer.scoreNextRange(
+                            leafCollector,
+                            scorer.leafReaderContext().reader().getLiveDocs(),
+                            // Note: if (maxPageSize - currentPagePos) is a small "remaining" interval, this could lead to slow
+                            // collection with a highly selective filter. Having a large "enough" difference between max- and
+                            // minPageSize (and thus currentPagePos) alleviates this issue.
+                            maxPageSize - currentPagePos
+                        );
+                    }
                 } catch (CollectionTerminatedException ex) {
                     // The leaf collector terminated the execution
                     doneCollecting = true;
@@ -593,8 +627,8 @@ public class LuceneSourceOperator extends LuceneOperator {
                 IntVector leaf = null;
                 IntVector docs = null;
                 int metadataBlocks = numMetadataBlocks();
-                int carriedBlocks = scorer.sourcePassScope().carriedCount();
-                Block[] blocks = new Block[1 + metadataBlocks + scorer.tags().size() + carriedBlocks];
+                List<ElementType> carriedTypes = scorer.passBatches() == null ? List.of() : scorer.passBatches().carriedTypes();
+                Block[] blocks = new Block[1 + metadataBlocks + scorer.tags().size() + carriedTypes.size()];
                 currentPagePos -= discardedDocs;
                 try {
                     int shardId = scorer.shardContext().index();
@@ -612,7 +646,7 @@ public class LuceneSourceOperator extends LuceneOperator {
                     for (Object e : scorer.tags()) {
                         blocks[b++] = BlockUtils.constantBlock(blockFactory, e, currentPagePos);
                     }
-                    for (Block carried : scorer.sourcePassScope().takeCarried(currentPagePos)) {
+                    for (Block carried : carriedParts.take(currentPagePos, carriedTypes, blockFactory)) {
                         blocks[b++] = carried;
                     }
                     page = new Page(currentPagePos, blocks);
@@ -628,6 +662,18 @@ public class LuceneSourceOperator extends LuceneOperator {
         } finally {
             processingNanos += System.nanoTime() - start;
         }
+    }
+
+    /** Takes the docs of a window the pass kept, up to the limit, and the columns loaded for them. */
+    private boolean collectPassWindow(Selection passing, @Nullable Block[] carried) {
+        int taken = Math.min(passing.count(), remainingDocs);
+        System.arraycopy(passing.docs(), 0, docIds, currentPagePos, taken);
+        currentPagePos += taken;
+        remainingDocs -= taken;
+        if (carried != null) {
+            carriedParts.add(carried);
+        }
+        return remainingDocs > 0;
     }
 
     private IntVector buildDocsVector() {
@@ -668,7 +714,7 @@ public class LuceneSourceOperator extends LuceneOperator {
 
     @Override
     public void additionalClose() {
-        Releasables.close(scoreBuilder, docIdsPool, minCompetitiveQuery);
+        Releasables.close(scoreBuilder, docIdsPool, minCompetitiveQuery, carriedParts);
     }
 
     @Override

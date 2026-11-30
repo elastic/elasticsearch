@@ -25,9 +25,9 @@ public interface PassStage extends Releasable {
     void run(Batch batch) throws IOException;
 
     /**
-     * Builds what this stage needs for {@code leaf} before its first window. It is called while the scorer of the pass for the leaf is
-     * being built, which is when memory that a Lucene scorer charges to the circuit breaker is charged to the owner of that scorer,
-     * who releases it. A stage that builds such a scorer on its first window instead would charge it where nobody releases it.
+     * Builds what this stage needs for {@code leaf} before its first window. It is called inside the scope that the source operator
+     * holds for the leaf, which is when memory that a Lucene scorer charges to the circuit breaker is charged to that scope, and the
+     * operator releases it. A stage that builds such a scorer on its first window instead would charge it where nobody releases it.
      */
     default void prepare(LeafReaderContext leaf) throws IOException {}
 

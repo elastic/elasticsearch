@@ -13,7 +13,7 @@ import org.elasticsearch.core.Releasable;
 
 import java.io.IOException;
 
-/** Loads columns for the docs an {@link ExpressionStage} still has in play. */
+/** Loads columns for the docs of a window that are still in play, for the stages that read them and for the carried columns. */
 public interface DocColumns extends Releasable {
     /**
      * {@code field} for each of {@code docs}, which are ascending doc ids of {@code leaf}, one block position per doc. The caller

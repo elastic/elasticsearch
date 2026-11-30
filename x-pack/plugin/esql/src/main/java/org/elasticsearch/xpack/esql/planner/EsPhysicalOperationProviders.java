@@ -7,15 +7,11 @@
 
 package org.elasticsearch.xpack.esql.planner;
 
-import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
-import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.ScorerSupplier;
-import org.apache.lucene.search.Weight;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -29,11 +25,10 @@ import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.pass.AndStage;
 import org.elasticsearch.compute.lucene.pass.DocColumns;
 import org.elasticsearch.compute.lucene.pass.ExpressionStage;
-import org.elasticsearch.compute.lucene.pass.NativeStage;
+import org.elasticsearch.compute.lucene.pass.PassSource;
 import org.elasticsearch.compute.lucene.pass.PassStage;
 import org.elasticsearch.compute.lucene.pass.ReaderDocColumns;
 import org.elasticsearch.compute.lucene.pass.SourcePass;
-import org.elasticsearch.compute.lucene.pass.SourcePassQuery;
 import org.elasticsearch.compute.lucene.query.LuceneCountOperator;
 import org.elasticsearch.compute.lucene.query.LuceneOperator;
 import org.elasticsearch.compute.lucene.query.LuceneSliceQueue;
@@ -128,7 +123,6 @@ import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeRegistry;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -599,14 +593,11 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
     private record PassExpression(ExpressionEvaluator.Factory evaluator, List<String> fields) {}
 
     /**
-     * The query of a source that runs a pass: a {@link SourcePassQuery} that runs the Lucene query, then evaluates the residual filter,
-     * if the source has one, on each batch of docs the query matches and loads the carried columns for the docs that pass. Every driver
-     * builds its own tree, with its own evaluators and column readers.
+     * The pass a source runs over the docs its Lucene query matches: it evaluates the residual filter, if the source has one, on each
+     * batch of docs and loads the carried columns for the docs that pass. Every driver builds its own pass, with its own evaluators
+     * and column readers.
      */
-    private Function<org.elasticsearch.compute.lucene.ShardContext, List<LuceneSliceQueue.QueryAndTags>> sourcePassQuerySupplier(
-        EsQueryExec esQueryExec,
-        LocalExecutionPlannerContext context
-    ) {
+    private PassSource passSource(EsQueryExec esQueryExec, LocalExecutionPlannerContext context) {
         QueryBuilder queryBuilder = esQueryExec.query();
         List<FieldAttribute> carriedColumns = esQueryExec.carriedColumns();
         // One stage for each conjunct, the ones that read fewer fields first, so a field a later conjunct reads is loaded only for the docs
@@ -624,7 +615,6 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         for (Expression conjunct : conjuncts) {
             conjunctStages.add(passExpression(conjunct, readers, nullsFiltered, context));
         }
-        String description = residual == null ? "no residual filter" : residual.toString();
         List<String> carriedNames = new ArrayList<>(carriedColumns.size());
         for (FieldAttribute attribute : carriedColumns) {
             carriedNames.add(registerReader(attribute, readers, nullsFiltered));
@@ -632,31 +622,15 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         List<ElementType> carriedTypes = carriedColumns.stream()
             .map(attribute -> PlannerUtils.toElementType(attribute.dataType(), MappedFieldType.FieldExtractPreference.NONE))
             .toList();
-        return shardContext -> {
-            ShardContext shard = shardContexts.get(shardContext.index());
-            Weight nativeWeight;
-            try {
-                // toQuery adds what a shard always filters out, such as nested docs and the filter of an alias, even when nothing was
-                // pushed
-                Query shardQuery = shard.toQuery(queryBuilder == null ? QueryBuilders.matchAllQuery() : queryBuilder);
-                nativeWeight = shardQuery instanceof MatchAllDocsQuery ? null : NativeStage.weight(shard.searcher(), shardQuery);
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
+        return new PassSource((driverContext, shardIndex) -> {
+            DocColumns reader = new ReaderDocColumns(driverContext, shardIndex, readers);
+            PassStage[] stages = new PassStage[conjunctStages.size()];
+            for (int i = 0; i < stages.length; i++) {
+                PassExpression conjunct = conjunctStages.get(i);
+                stages[i] = new ExpressionStage(conjunct.evaluator().get(driverContext), conjunct.fields());
             }
-            SourcePassQuery query = new SourcePassQuery(driverContext -> {
-                DocColumns reader = new ReaderDocColumns(driverContext, shardContext.index(), readers);
-                List<PassStage> stages = new ArrayList<>();
-                if (nativeWeight != null) {
-                    stages.add(NativeStage.of(nativeWeight));
-                }
-                for (PassExpression conjunct : conjunctStages) {
-                    stages.add(new ExpressionStage(conjunct.evaluator().get(driverContext), conjunct.fields()));
-                }
-                PassStage root = stages.size() == 1 ? stages.get(0) : new AndStage(stages.toArray(PassStage[]::new));
-                return new SourcePass(root, reader, carriedNames, carriedTypes);
-            }, leaf -> nativeCost(nativeWeight, leaf), SOURCE_PASS_WINDOW_SIZE, description);
-            return List.of(new LuceneSliceQueue.QueryAndTags(query, List.of()));
-        };
+            return new SourcePass(new AndStage(stages), reader, carriedNames, carriedTypes);
+        }, SOURCE_PASS_WINDOW_SIZE, residual == null ? "no residual filter" : residual.toString());
     }
 
     /** Registers, once, the reader that loads {@code attribute} for a pass, and returns the name the pass asks for it by. */
@@ -673,22 +647,6 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             )
         );
         return name;
-    }
-
-    /**
-     * What the pass costs on a segment: the docs its Lucene query matches, because the expressions run only on those, or the whole
-     * segment when it has no Lucene query. This is what decides how the segment is split among drivers.
-     */
-    private static long nativeCost(@Nullable Weight nativeWeight, LeafReaderContext leaf) {
-        if (nativeWeight == null) {
-            return leaf.reader().maxDoc();
-        }
-        try {
-            ScorerSupplier supplier = nativeWeight.scorerSupplier(leaf);
-            return supplier == null ? 0 : supplier.cost();
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
     }
 
     /** Builds the evaluator of {@code expression} over the fields it reads, and registers a reader for each of those fields. */
@@ -819,9 +777,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 : LuceneSourceOperator.Factory.autoStrategy(minCostForDoc);
             luceneFactory = new LuceneSourceOperator.Factory(
                 shardContexts,
-                esQueryExec.runsPass() == false
-                    ? querySupplier(esQueryExec.queryBuilderAndTags())
-                    : sourcePassQuerySupplier(esQueryExec, context),
+                querySupplier(esQueryExec.queryBuilderAndTags()),
                 context.queryPragmas().dataPartitioning(plannerSettings.defaultDataPartitioning()),
                 autoStrategy,
                 context.queryPragmas().docsThresholdForAutoPartitioning(plannerSettings.docsThresholdForAutoPartitioning()),
@@ -834,6 +790,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 singleValueQueryWarnings,
                 planMinCompetitive(context.luceneMinCompetitivePilot().get())
             );
+            if (esQueryExec.runsPass()) {
+                ((LuceneSourceOperator.Factory) luceneFactory).runPass(passSource(esQueryExec, context));
+            }
         }
         Layout.Builder layout = new Layout.Builder();
         layout.append(esQueryExec.output());

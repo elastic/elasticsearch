@@ -11,14 +11,9 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
-import org.apache.lucene.search.BulkScorer;
-import org.apache.lucene.search.DocIdSetIterator;
-import org.apache.lucene.search.DocIdStream;
-import org.apache.lucene.search.LeafCollector;
+import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.Scorable;
 import org.apache.lucene.search.ScoreMode;
-import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.Weight;
 import org.elasticsearch.compute.test.ComputeTestCase;
@@ -35,7 +30,7 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
  * A native leaf that matches few docs tells the pass where the next candidate is, so the windows with no candidate are not read,
- * evaluated or collected, and the cost the query reports is the cost of that leaf, not of the segment.
+ * evaluated or collected.
  */
 public class SparseWindowsTests extends ComputeTestCase {
     private SourcePassFixture index;
@@ -53,7 +48,7 @@ public class SparseWindowsTests extends ComputeTestCase {
     public void testOnlyTheWindowsWithAMatchAreRun() throws IOException {
         TreeSet<Integer> matching = matchingDocs(between(1, 6));
         WindowCounter windows = new WindowCounter();
-        List<Integer> collected = collect(new RootCounter(new AndStage(nativeLeaf(matching)), windows), 37);
+        List<Integer> collected = collect(nativeQuery(matching), new RootCounter(new AndStage(), windows), 37);
 
         assertThat(new TreeSet<>(collected), equalTo(liveMatches(matching)));
         assertThat(windows.runs, lessThanOrEqualTo(matching.size()));
@@ -65,7 +60,7 @@ public class SparseWindowsTests extends ComputeTestCase {
         second.removeIf(doc -> randomBoolean());
         second.add(between(0, index.category.length - 1));
         WindowCounter windows = new WindowCounter();
-        List<Integer> collected = collect(new RootCounter(new AndStage(nativeLeaf(first), nativeLeaf(second)), windows), 64);
+        List<Integer> collected = collect(both(nativeQuery(first), nativeQuery(second)), new RootCounter(new AndStage(), windows), 64);
 
         TreeSet<Integer> both = new TreeSet<>(first);
         both.retainAll(second);
@@ -75,7 +70,7 @@ public class SparseWindowsTests extends ComputeTestCase {
 
     public void testAnExpressionAloneRunsEveryWindow() throws IOException {
         WindowCounter windows = new WindowCounter();
-        collect(windows, 100);
+        collect(new MatchAllDocsQuery(), windows, 100);
 
         int expectedWindows = 0;
         for (LeafReaderContext leaf : index.reader.leaves()) {
@@ -84,71 +79,33 @@ public class SparseWindowsTests extends ComputeTestCase {
         assertThat(windows.runs, equalTo(expectedWindows));
     }
 
-    public void testAnExhaustedCompetitiveIteratorEndsTheScan() throws IOException {
-        WindowCounter windows = new WindowCounter();
-        LeafReaderContext leaf = index.reader.leaves().get(0);
-        BulkScorer scorer = scorer(windows, leaf, 32);
-        TreeSet<Integer> competitive = new TreeSet<>(List.of(1, 2, 3));
-
-        scorer.score(
-            new Collector(new ArrayList<>(), iterator(competitive)),
-            leaf.reader().getLiveDocs(),
-            0,
-            DocIdSetIterator.NO_MORE_DOCS
-        );
-
-        assertThat(windows.runs, lessThanOrEqualTo(1));
-    }
-
-    public void testTheQueryReportsTheCostItIsGiven() throws IOException {
-        long cost = between(1, 1000);
-        SourcePassQuery query = new SourcePassQuery(() -> SourcePass.of(new WindowCounter()), leaf -> cost, 64, "cost");
-        Weight weight = query.createWeight(index.searcher, ScoreMode.COMPLETE_NO_SCORES, 1f);
-
-        for (LeafReaderContext leaf : index.reader.leaves()) {
-            assertThat(weight.scorerSupplier(leaf).cost(), equalTo(cost));
-        }
-    }
-
-    public void testTheCostIsTheSegmentWhenNoneIsGiven() throws IOException {
-        SourcePassQuery query = new SourcePassQuery(() -> SourcePass.of(new WindowCounter()), 64, "cost");
-        Weight weight = query.createWeight(index.searcher, ScoreMode.COMPLETE_NO_SCORES, 1f);
-
-        for (LeafReaderContext leaf : index.reader.leaves()) {
-            ScorerSupplier supplier = weight.scorerSupplier(leaf);
-            assertThat(supplier.cost(), equalTo((long) leaf.reader().maxDoc()));
-        }
-    }
-
-    private List<Integer> collect(PassStage root, int windowSize) throws IOException {
+    private List<Integer> collect(Query query, PassStage root, int windowSize) throws IOException {
+        Weight weight = index.searcher.createWeight(index.searcher.rewrite(query), ScoreMode.COMPLETE_NO_SCORES, 1f);
         List<Integer> collected = new ArrayList<>();
         for (LeafReaderContext leaf : index.reader.leaves()) {
-            List<Integer> leafDocs = new ArrayList<>();
-            scorer(root, leaf, windowSize).score(
-                new Collector(leafDocs, null),
-                leaf.reader().getLiveDocs(),
-                0,
-                DocIdSetIterator.NO_MORE_DOCS
-            );
-            for (int doc : leafDocs) {
-                collected.add(leaf.docBase + doc);
+            try (PassBatches batches = new PassBatches(weight, SourcePass.of(root), windowSize)) {
+                batches.prepare(leaf);
+                batches.run(leaf, leaf.reader().getLiveDocs(), 0, leaf.reader().maxDoc(), null, (passing, carried) -> {
+                    for (int doc : passing.docs()) {
+                        collected.add(leaf.docBase + doc);
+                    }
+                    return true;
+                });
             }
         }
         return collected;
     }
 
-    private BulkScorer scorer(PassStage root, LeafReaderContext leaf, int windowSize) throws IOException {
-        SourcePassQuery query = new SourcePassQuery(() -> SourcePass.of(root), windowSize, "sparse");
-        return query.createWeight(index.searcher, ScoreMode.COMPLETE_NO_SCORES, 1f).scorerSupplier(leaf).bulkScorer();
+    private static Query both(Query first, Query second) {
+        return new BooleanQuery.Builder().add(first, BooleanClause.Occur.FILTER).add(second, BooleanClause.Occur.FILTER).build();
     }
 
-    private NativeStage nativeLeaf(TreeSet<Integer> globalDocs) throws IOException {
+    private static Query nativeQuery(TreeSet<Integer> globalDocs) {
         BooleanQuery.Builder query = new BooleanQuery.Builder();
         for (int doc : globalDocs) {
             query.add(new TermQuery(new Term("id", Integer.toString(doc))), BooleanClause.Occur.SHOULD);
         }
-        Query built = globalDocs.isEmpty() ? new BooleanQuery.Builder().build() : query.build();
-        return NativeStage.of(index.searcher, built);
+        return query.build();
     }
 
     private TreeSet<Integer> matchingDocs(int count) {
@@ -169,39 +126,7 @@ public class SparseWindowsTests extends ComputeTestCase {
         return live;
     }
 
-    private static DocIdSetIterator iterator(TreeSet<Integer> docs) {
-        int[] sorted = docs.stream().mapToInt(Integer::intValue).toArray();
-        return new DocIdSetIterator() {
-            private int position = -1;
-
-            @Override
-            public int docID() {
-                return position < 0 ? -1 : position >= sorted.length ? NO_MORE_DOCS : sorted[position];
-            }
-
-            @Override
-            public int nextDoc() {
-                position++;
-                return docID();
-            }
-
-            @Override
-            public int advance(int target) {
-                int doc;
-                do {
-                    doc = nextDoc();
-                } while (doc < target);
-                return doc;
-            }
-
-            @Override
-            public long cost() {
-                return sorted.length;
-            }
-        };
-    }
-
-    /** Delegates to {@code inner}, and counts the windows the pass runs the whole tree on, whether or not a doc is left in them. */
+    /** Delegates to {@code inner}, and counts the windows the pass runs the whole root on, whether or not a doc is left in them. */
     private static final class RootCounter implements PassStage {
         private final PassStage inner;
         private final WindowCounter windows;
@@ -239,33 +164,5 @@ public class SparseWindowsTests extends ComputeTestCase {
 
         @Override
         public void close() {}
-    }
-
-    private static final class Collector implements LeafCollector {
-        private final List<Integer> collected;
-        private final DocIdSetIterator competitive;
-
-        Collector(List<Integer> collected, DocIdSetIterator competitive) {
-            this.collected = collected;
-            this.competitive = competitive;
-        }
-
-        @Override
-        public void setScorer(Scorable scorer) {}
-
-        @Override
-        public void collect(DocIdStream stream) throws IOException {
-            stream.forEach(collected::add);
-        }
-
-        @Override
-        public void collect(int doc) {
-            collected.add(doc);
-        }
-
-        @Override
-        public DocIdSetIterator competitiveIterator() {
-            return competitive;
-        }
     }
 }

@@ -15,8 +15,8 @@ import java.util.List;
 
 /**
  * Keeps the docs every child keeps. The children run in the order given, each on what the one before kept, and the
- * pass stops as soon as nothing is left in play. Put the cheap native leaves first: an expression behind them reads
- * only their survivors.
+ * pass stops as soon as nothing is left in play. Put the cheap stages first: a stage behind them reads only their
+ * survivors.
  */
 public final class AndStage implements PassStage {
     private final List<PassStage> children;

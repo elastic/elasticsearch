@@ -93,7 +93,7 @@ final class SourcePassFixture implements Closeable {
     }
 
     NativeStage category(String value) throws IOException {
-        return NativeStage.of(searcher, new TermQuery(new Term("category", value)));
+        return PassOperators.nativeStage(searcher, new TermQuery(new Term("category", value)));
     }
 
     boolean expensive(int doc) {

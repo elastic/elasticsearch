@@ -54,16 +54,16 @@ import static org.hamcrest.Matchers.nullValue;
  * plan keeps its {@link FilterExec}.
  */
 public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhysicalPlanOptimizerTests {
-    private TestPlannerOptimizer withTree;
+    private TestPlannerOptimizer withPass;
 
     public LocalPhysicalPlanOptimizerSourcePassTests(String name, Configuration config) {
         super(name, config);
     }
 
     @Before
-    public void planWithTheTreeOn() {
+    public void planWithThePassOn() {
         Configuration on = EsqlTestUtils.configuration(new QueryPragmas(Settings.builder().put("source_pass", true).build()));
-        withTree = new TestPlannerOptimizer(on, makeAnalyzer("mapping-basic.json"));
+        withPass = new TestPlannerOptimizer(on, makeAnalyzer("mapping-basic.json"));
     }
 
     public void testASourceWithoutAResidualCarriesNothingEvenWhenItsOutputHoldsFields() {
@@ -138,7 +138,7 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
             "from test | stats m = max(emp_no)",
             "from test | stats c = count(emp_no)"
         )) {
-            PhysicalPlan on = withTree.plan(query);
+            PhysicalPlan on = withPass.plan(query);
 
             assertThat(query, shape(on), equalTo(shape(plannerOptimizer.plan(query))));
             on.forEachDown(EsQueryExec.class, source -> assertThat(query, source.runsPass(), is(false)));
@@ -147,12 +147,12 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
 
     public void testWithThePragmaOnAnUngroupedCountWithoutAResidualRunsOnTheStatsSource() {
         for (String query : List.of("from test | stats c = count(*)", "from test | where emp_no > 10 | stats c = count(*)")) {
-            assertThat(query, withTree.plan(query).collect(EsStatsQueryExec.class), hasSize(1));
+            assertThat(query, withPass.plan(query).collect(EsStatsQueryExec.class), hasSize(1));
         }
     }
 
     public void testAFilterBetweenTwoFieldsMovesIntoTheSource() {
-        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | keep emp_no, salary");
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | keep emp_no, salary");
 
         assertFalse(plan.anyMatch(FilterExec.class::isInstance));
         EsQueryExec source = source(plan);
@@ -161,14 +161,14 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
     }
 
     public void testFieldsOnlyTheFilterReadsAreNotExtractedAfterTheSource() {
-        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | keep first_name");
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | keep first_name");
 
         assertThat(source(plan).residualFilter(), notNullValue());
         assertThat(extracted(plan), contains("first_name"));
     }
 
     public void testAFieldTheFilterReadsAndTheQueryKeepsIsCarriedByTheSource() {
-        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | keep emp_no, salary");
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | keep emp_no, salary");
 
         assertThat(source(plan).residualFilter(), notNullValue());
         assertThat(carried(plan), containsInAnyOrder("emp_no", "salary"));
@@ -177,20 +177,20 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
     }
 
     public void testOnlyTheFieldsTheFilterReadsAreCarried() {
-        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | keep emp_no, first_name");
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | keep emp_no, first_name");
 
         assertThat(carried(plan), contains("emp_no"));
         assertThat(extracted(plan), contains("first_name"));
     }
 
     public void testNothingIsCarriedWhenTheQueryKeepsNoFieldTheFilterReads() {
-        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | keep first_name");
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | keep first_name");
 
         assertThat(carried(plan), is(empty()));
     }
 
     public void testWithoutAResidualNothingIsCarried() {
-        PhysicalPlan plan = withTree.plan("from test | where emp_no > 10 | keep emp_no");
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > 10 | keep emp_no");
 
         assertThat(source(plan).residualFilter(), nullValue());
         assertThat(carried(plan), is(empty()));
@@ -198,7 +198,7 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
     }
 
     public void testWhatLuceneCanRunStaysInTheQueryAndTheRestMovesToTheResidual() {
-        PhysicalPlan plan = withTree.plan("from test | where first_name == \"foo\" and emp_no > salary | keep first_name");
+        PhysicalPlan plan = withPass.plan("from test | where first_name == \"foo\" and emp_no > salary | keep first_name");
 
         EsQueryExec source = source(plan);
         assertThat(source.query(), notNullValue());
@@ -208,7 +208,7 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
     }
 
     public void testAFilterLuceneRunsEntirelyLeavesNoResidual() {
-        PhysicalPlan plan = withTree.plan("from test | where emp_no > 10 | keep emp_no");
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > 10 | keep emp_no");
 
         assertThat(source(plan).residualFilter(), nullValue());
         assertFalse(plan.anyMatch(FilterExec.class::isInstance));
@@ -222,7 +222,7 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
     }
 
     public void testALimitAboveTheFilterStopsTheSourceAndItsColumnsAreCarried() {
-        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | limit 10 | keep emp_no");
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | limit 10 | keep emp_no");
 
         EsQueryExec source = source(plan);
         assertThat(source.residualFilter(), notNullValue());
@@ -233,7 +233,7 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
     }
 
     public void testASortOverTheFilterIsNotPushedIntoTheSource() {
-        PhysicalPlan plan = withTree.plan("from test | where emp_no > salary | sort emp_no | limit 10 | keep emp_no");
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | sort emp_no | limit 10 | keep emp_no");
 
         EsQueryExec source = source(plan);
         assertThat(source.residualFilter(), notNullValue());
@@ -242,14 +242,14 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
     }
 
     public void testAFilterAboveAnEvalStaysInThePlan() {
-        PhysicalPlan plan = withTree.plan("from test | eval x = salary + 1 | where emp_no > x | keep emp_no");
+        PhysicalPlan plan = withPass.plan("from test | eval x = salary + 1 | where emp_no > x | keep emp_no");
 
         assertTrue(plan.anyMatch(FilterExec.class::isInstance));
         assertThat(source(plan).residualFilter(), nullValue());
     }
 
     public void testAFilterThatReadsScoreStaysInThePlan() {
-        PhysicalPlan plan = withTree.plan("from test metadata _score | where emp_no > salary and _score > 0 | keep emp_no, _score");
+        PhysicalPlan plan = withPass.plan("from test metadata _score | where emp_no > salary and _score > 0 | keep emp_no, _score");
 
         assertTrue(plan.anyMatch(FilterExec.class::isInstance));
         assertThat(source(plan).residualFilter(), nullValue());

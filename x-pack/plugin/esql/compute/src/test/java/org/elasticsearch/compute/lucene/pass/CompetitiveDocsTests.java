@@ -8,11 +8,8 @@
 package org.elasticsearch.compute.lucene.pass;
 
 import org.apache.lucene.index.LeafReaderContext;
-import org.apache.lucene.search.BulkScorer;
 import org.apache.lucene.search.DocIdSetIterator;
-import org.apache.lucene.search.DocIdStream;
-import org.apache.lucene.search.LeafCollector;
-import org.apache.lucene.search.Scorable;
+import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Weight;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -21,19 +18,18 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.TreeSet;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.is;
-import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
- * A collector can tell a scorer which docs are still competitive, as the operator of a top N does once it holds enough rows. A pass
- * must then neither evaluate nor load nor emit the docs outside that iterator, and must emit exactly the docs its stages keep among
- * the competitive ones.
+ * The collector of the source operator can tell the pass which docs are still competitive, from the minimum competitive bound a top N
+ * publishes. A pass must then neither evaluate nor load nor emit the docs outside that iterator, and must emit exactly the docs its
+ * stages keep among the competitive ones.
  */
 public class CompetitiveDocsTests extends ComputeTestCase {
     private BlockFactory factory;
@@ -95,78 +91,73 @@ public class CompetitiveDocsTests extends ComputeTestCase {
         }
     }
 
-    public void testTheScorerOnlyEvaluatesAndCollectsTheCompetitiveDocs() throws IOException {
-        Counting counting = new Counting();
-        List<Integer> collected = new ArrayList<>();
-        LeafReaderContext leaf = index.reader.leaves().get(0);
-        TreeSet<Integer> competitive = randomDocs(0, leaf.reader().maxDoc());
-        BulkScorer scorer = scorer(counting, leaf);
+    public void testThePassOnlyEvaluatesAndCollectsTheCompetitiveLiveDocs() throws IOException {
+        for (LeafReaderContext leaf : index.reader.leaves()) {
+            TreeSet<Integer> competitive = randomDocs(0, leaf.reader().maxDoc());
+            Counting counting = new Counting();
+            TreeSet<Integer> collected = new TreeSet<>();
+            run(leaf, counting, iteratorOver(competitive), collected);
 
-        scorer.score(new Collecting(collected, iteratorOver(competitive)), leaf.reader().getLiveDocs(), 0, DocIdSetIterator.NO_MORE_DOCS);
-
-        TreeSet<Integer> live = new TreeSet<>();
-        for (int doc : competitive) {
-            if (index.deleted[leaf.docBase + doc] == false) {
-                live.add(doc);
+            TreeSet<Integer> expected = new TreeSet<>();
+            for (int doc : competitive) {
+                if (index.deleted[leaf.docBase + doc] == false) {
+                    expected.add(doc);
+                }
             }
+            assertThat(collected, equalTo(expected));
+            assertThat(counting.seen, equalTo(expected.size()));
         }
-        assertThat(new TreeSet<>(collected), equalTo(live));
-        assertThat(collected.size(), equalTo(live.size()));
-        assertThat(counting.seen, equalTo(live.size()));
-        assertThat(counting.seen, lessThan(leaf.reader().maxDoc() - 1));
     }
 
-    public void testOneIteratorServesConsecutiveRangesOfTheSameSegment() throws IOException {
-        Counting counting = new Counting();
-        List<Integer> collected = new ArrayList<>();
+    public void testAnExhaustedIteratorEndsTheRun() throws IOException {
         LeafReaderContext leaf = index.reader.leaves().get(0);
-        TreeSet<Integer> competitive = randomDocs(0, leaf.reader().maxDoc());
-        DocIdSetIterator iterator = iteratorOver(competitive);
-        BulkScorer scorer = scorer(counting, leaf);
-        Collecting collector = new Collecting(collected, iterator);
+        Counting counting = new Counting();
 
-        int position = 0;
-        while (position != DocIdSetIterator.NO_MORE_DOCS) {
-            position = scorer.score(
-                collector,
-                leaf.reader().getLiveDocs(),
-                position,
-                Math.min(leaf.reader().maxDoc(), position + between(1, 150))
-            );
-        }
+        int next = run(leaf, counting, iteratorOver(new TreeSet<>(List.of(1, 2, 3))), new TreeSet<>());
 
-        TreeSet<Integer> live = new TreeSet<>();
-        for (int doc : competitive) {
-            if (index.deleted[leaf.docBase + doc] == false) {
-                live.add(doc);
-            }
-        }
-        assertThat(new TreeSet<>(collected), equalTo(live));
-        assertThat(collected.size(), equalTo(live.size()));
+        assertThat(next, equalTo(DocIdSetIterator.NO_MORE_DOCS));
+        assertThat(counting.windows, lessThanOrEqualTo(1));
     }
 
     public void testWithoutAnIteratorEveryLiveDocIsEvaluated() throws IOException {
-        Counting counting = new Counting();
-        List<Integer> collected = new ArrayList<>();
-        LeafReaderContext leaf = index.reader.leaves().get(0);
-
-        scorer(counting, leaf).score(new Collecting(collected, null), leaf.reader().getLiveDocs(), 0, DocIdSetIterator.NO_MORE_DOCS);
-
         int live = 0;
-        for (int doc = 0; doc < leaf.reader().maxDoc(); doc++) {
-            if (index.deleted[leaf.docBase + doc] == false) {
-                live++;
-            }
+        for (LeafReaderContext leaf : index.reader.leaves()) {
+            Counting counting = new Counting();
+            TreeSet<Integer> collected = new TreeSet<>();
+            run(leaf, counting, null, collected);
+            assertThat(counting.seen, equalTo(collected.size()));
+            live += collected.size();
         }
-        assertThat(collected.size(), equalTo(live));
-        assertThat(counting.seen, equalTo(live));
+        assertThat(live, equalTo(index.expected(doc -> true).size()));
         assertThat(live, greaterThan(0));
     }
 
-    private BulkScorer scorer(PassStage stage, LeafReaderContext leaf) throws IOException {
-        SourcePassQuery query = new SourcePassQuery(() -> SourcePass.of(stage), randomFrom(37, 64, 128, 4096), "competitive");
-        Weight weight = query.createWeight(index.searcher, ScoreMode.COMPLETE_NO_SCORES, 1f);
-        return weight.scorerSupplier(leaf).bulkScorer();
+    private int run(LeafReaderContext leaf, PassStage stage, DocIdSetIterator competitive, TreeSet<Integer> collected) throws IOException {
+        Weight weight = index.searcher.createWeight(index.searcher.rewrite(new MatchAllDocsQuery()), ScoreMode.COMPLETE_NO_SCORES, 1f);
+        try (PassBatches batches = new PassBatches(weight, SourcePass.of(stage), randomFrom(37, 64, 128, 4096))) {
+            batches.prepare(leaf);
+            return batches.run(leaf, leaf.reader().getLiveDocs(), 0, DocIdSetIterator.NO_MORE_DOCS, competitive, (passing, carried) -> {
+                for (int doc : passing.docs()) {
+                    collected.add(doc);
+                }
+                return true;
+            });
+        }
+    }
+
+    /** Keeps every doc and counts the docs and the windows it is shown. */
+    private static final class Counting implements PassStage {
+        int seen;
+        int windows;
+
+        @Override
+        public void run(Batch batch) {
+            windows++;
+            seen += batch.selection().count();
+        }
+
+        @Override
+        public void close() {}
     }
 
     private TreeSet<Integer> randomDocs(int from, int to) {
@@ -219,44 +210,4 @@ public class CompetitiveDocsTests extends ComputeTestCase {
         };
     }
 
-    /** Keeps every doc and counts the docs it is shown. */
-    private static final class Counting implements PassStage {
-        int seen;
-
-        @Override
-        public void run(Batch batch) {
-            seen += batch.selection().count();
-        }
-
-        @Override
-        public void close() {}
-    }
-
-    private static final class Collecting implements LeafCollector {
-        private final List<Integer> collected;
-        private final DocIdSetIterator competitive;
-
-        Collecting(List<Integer> collected, DocIdSetIterator competitive) {
-            this.collected = collected;
-            this.competitive = competitive;
-        }
-
-        @Override
-        public void setScorer(Scorable scorer) {}
-
-        @Override
-        public void collect(DocIdStream stream) throws IOException {
-            stream.forEach(collected::add);
-        }
-
-        @Override
-        public void collect(int doc) {
-            collected.add(doc);
-        }
-
-        @Override
-        public DocIdSetIterator competitiveIterator() {
-            return competitive;
-        }
-    }
 }

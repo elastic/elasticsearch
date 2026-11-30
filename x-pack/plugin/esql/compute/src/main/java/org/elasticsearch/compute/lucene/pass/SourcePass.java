@@ -17,8 +17,9 @@ import java.util.List;
 
 /**
  * The pass one driver runs over one segment: the root {@link PassStage}, where its columns come from, and the columns it hands on
- * with the docs that pass. The first window creates the {@link Batch} the stages work on, and closing the pass closes the root
- * stage and the column source.
+ * with the docs that pass. Lucene matches the docs, so the root holds only the stages that narrow them: {@link PassBatches} puts the
+ * source's own query in front of it. The first window creates the {@link Batch} the stages work on, and closing the pass closes the
+ * root stage and the column source.
  */
 public final class SourcePass implements Releasable {
     private final PassStage root;

@@ -8,28 +8,22 @@
 package org.elasticsearch.compute.lucene.pass;
 
 import org.apache.lucene.document.LongPoint;
-import org.apache.lucene.search.Weight;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.lucene.IndexedByShardIdFromSingleton;
 import org.elasticsearch.compute.lucene.query.DataPartitioning;
 import org.elasticsearch.compute.lucene.query.LuceneOperator;
-import org.elasticsearch.compute.lucene.query.LuceneSliceQueue;
-import org.elasticsearch.compute.lucene.query.LuceneSourceOperator;
 import org.elasticsearch.compute.lucene.query.LuceneSourceOperatorTests.MockShardContext;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.SourceOperator;
-import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.junit.After;
 import org.junit.Before;
 
 import java.io.IOException;
-import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -37,9 +31,9 @@ import static org.hamcrest.Matchers.greaterThan;
 
 /**
  * A native leaf of a pass that matches through a point range charges the request circuit breaker for the memory its scorer needs.
- * That charge belongs to the scope the operator holds while it builds a segment's scorer, and is released with it; one charged
+ * That charge belongs to the scope the operator holds while it builds the pass of a segment, and is released with it; one charged
  * outside any scope stays on the breaker until the searcher closes. Whatever the windows and however often the driver moves
- * between threads and rebuilds the scorer, closing the operator must leave the breaker where it was.
+ * between threads and rebuilds the pass, closing the operator must leave the breaker where it was.
  */
 public class NativeLeafBreakerTests extends ComputeTestCase {
     private SourcePassFixture index;
@@ -62,25 +56,17 @@ public class NativeLeafBreakerTests extends ComputeTestCase {
     public void testClosingTheOperatorReleasesWhatANativePointRangeCharged() throws Exception {
         BlockFactory factory = blockFactory();
         DriverContext driverContext = new DriverContext(nonBreakingBigArrays(), factory, null);
-        Weight pointRange = NativeStage.weight(shard.searcher(), LongPoint.newRangeQuery("price", 1, 30));
-        SourcePassQuery query = new SourcePassQuery(
-            () -> SourcePass.of(new AndStage(NativeStage.of(pointRange), index.expensive(factory)), new SourcePassFixture.Columns(factory)),
-            randomFrom(37, 64, 128),
-            "point range"
-        );
-        SourceOperator operator = new LuceneSourceOperator.Factory(
-            new IndexedByShardIdFromSingleton<>(shard),
-            ignored -> List.of(new LuceneSliceQueue.QueryAndTags(query, List.of())),
+        SourceOperator operator = PassOperators.factory(
+            shard,
+            LongPoint.newRangeQuery("price", 1, 30),
+            new PassSource(
+                (driver, shardIndex) -> SourcePass.of(index.expensive(factory), new SourcePassFixture.Columns(factory)),
+                randomFrom(37, 64, 128)
+            ),
             DataPartitioning.SEGMENT,
-            DataPartitioning.AutoStrategy.DEFAULT,
-            LuceneOperator.SMALL_INDEX_BOUNDARY,
-            1,
             between(8, 32),
             LuceneOperator.NO_LIMIT,
-            false,
-            () -> 0L,
-            1,
-            QueryWarnings.EMIT
+            1
         ).get(driverContext);
 
         long mostCharged = 0;

@@ -7,8 +7,7 @@
 
 package org.elasticsearch.compute.lucene.pass;
 
-import org.apache.lucene.index.Term;
-import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.index.LeafReaderContext;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
@@ -39,6 +38,8 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.elasticsearch.compute.lucene.pass.PassOperators.category;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
@@ -49,16 +50,16 @@ import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
 /**
- * A {@link SourcePassQuery} built from a function of {@link DriverContext}, run by a {@link LuceneSourceOperator}: every tree
- * must be built for the driver that runs the operator, and every tree must be closed once the operator is, whether or not
- * its segment was read to the end.
+ * A pass a {@link LuceneSourceOperator} builds from a function of {@link DriverContext}: every pass must be built for the driver
+ * that runs the operator, and every pass must be closed once the operator is, whether or not its segment was read to the end.
  */
-public class SourcePassQueryDriverTests extends ComputeTestCase {
+public class SourcePassDriverTests extends ComputeTestCase {
     private BlockFactory factory;
     private SourcePassFixture index;
     private MockShardContext shard;
     private List<DriverContext> builtFor;
-    private List<Tracked> trees;
+    private List<Tracked> passes;
+    private Failure failure = Failure.NONE;
 
     @Before
     public void buildIndex() throws IOException {
@@ -66,7 +67,7 @@ public class SourcePassQueryDriverTests extends ComputeTestCase {
         index = new SourcePassFixture();
         shard = new MockShardContext(index.reader, 0);
         builtFor = Collections.synchronizedList(new ArrayList<>());
-        trees = Collections.synchronizedList(new ArrayList<>());
+        passes = Collections.synchronizedList(new ArrayList<>());
     }
 
     @After
@@ -74,36 +75,36 @@ public class SourcePassQueryDriverTests extends ComputeTestCase {
         index.close();
     }
 
-    public void testEveryTreeIsBuiltForTheDriverThatRunsTheOperator() throws IOException {
+    public void testEveryPassIsBuiltForTheDriverThatRunsTheOperator() throws IOException {
         DriverContext driverContext = driverContext();
 
         int emitted = run(driverContext, randomFrom(DataPartitioning.values()), LuceneOperator.NO_LIMIT);
 
         assertThat(emitted, greaterThan(0));
-        assertThat(trees, not(empty()));
+        assertThat(passes, not(empty()));
         assertThat(builtFor, everyItem(sameInstance(driverContext)));
     }
 
-    public void testEveryTreeIsClosedOnceWhenTheOperatorReadsToTheEnd() throws IOException {
+    public void testEveryPassIsClosedOnceWhenTheOperatorReadsToTheEnd() throws IOException {
         run(driverContext(), randomFrom(DataPartitioning.values()), LuceneOperator.NO_LIMIT);
 
-        assertThat(trees, not(empty()));
-        for (Tracked tree : trees) {
-            assertThat(tree.closes.get(), is(1));
+        assertThat(passes, not(empty()));
+        for (Tracked pass : passes) {
+            assertThat(pass.closes.get(), is(1));
         }
     }
 
-    public void testALimitClosesEveryTree() throws IOException {
+    public void testALimitClosesEveryPass() throws IOException {
         int emitted = run(driverContext(), DataPartitioning.SHARD, 1);
 
         assertThat(emitted, is(1));
-        assertThat(trees, not(empty()));
-        for (Tracked tree : trees) {
-            assertThat(tree.closes.get(), is(1));
+        assertThat(passes, not(empty()));
+        for (Tracked pass : passes) {
+            assertThat(pass.closes.get(), is(1));
         }
     }
 
-    public void testATreeOfAnUnfinishedSegmentIsClosedWithTheOperator() throws IOException {
+    public void testThePassOfAnUnfinishedSegmentIsClosedWithTheOperator() throws IOException {
         DriverContext driverContext = driverContext();
         Operator operator = operatorFactory(DataPartitioning.SEGMENT, LuceneOperator.NO_LIMIT).get(driverContext);
 
@@ -114,13 +115,13 @@ public class SourcePassQueryDriverTests extends ComputeTestCase {
         assertThat(page.getPositionCount(), greaterThan(0));
         page.releaseBlocks();
 
-        assertThat(trees, hasSize(1));
-        assertThat(trees.get(0).closes.get(), is(0));
+        assertThat(passes, hasSize(1));
+        assertThat(passes.get(0).closes.get(), is(0));
         operator.close();
-        assertThat(trees.get(0).closes.get(), is(1));
+        assertThat(passes.get(0).closes.get(), is(1));
     }
 
-    public void testACancelledDriverClosesEveryTree() throws IOException {
+    public void testACancelledDriverClosesEveryPass() throws IOException {
         DriverContext driverContext = driverContext();
         LuceneSourceOperator.Factory operator = operatorFactory(DataPartitioning.SEGMENT, LuceneOperator.NO_LIMIT);
         AtomicReference<Driver> driver = new AtomicReference<>();
@@ -132,19 +133,19 @@ public class SourcePassQueryDriverTests extends ComputeTestCase {
         Exception failure = expectThrows(Exception.class, () -> new TestDriverRunner().run(driver.get()));
 
         assertThat(ExceptionsHelper.unwrap(failure, TaskCancelledException.class), notNullValue());
-        assertThat(trees, not(empty()));
-        for (Tracked tree : trees) {
-            assertThat(tree.closes.get(), is(1));
+        assertThat(passes, not(empty()));
+        for (Tracked pass : passes) {
+            assertThat(pass.closes.get(), is(1));
         }
     }
 
-    public void testATreeIsClosedWhenTheDriverMovesToAnotherThread() throws Exception {
+    public void testThePassIsClosedWhenTheDriverMovesToAnotherThread() throws Exception {
         DriverContext driverContext = driverContext();
         Operator operator = operatorFactory(DataPartitioning.SEGMENT, LuceneOperator.NO_LIMIT).get(driverContext);
         try {
             nextPage(operator).releaseBlocks();
-            assertThat(trees, hasSize(1));
-            assertThat(trees.get(0).closes.get(), is(0));
+            assertThat(passes, hasSize(1));
+            assertThat(passes.get(0).closes.get(), is(0));
 
             AtomicReference<Page> page = new AtomicReference<>();
             Thread other = new Thread(() -> page.set(nextPage(operator)));
@@ -152,15 +153,66 @@ public class SourcePassQueryDriverTests extends ComputeTestCase {
             other.join();
             page.get().releaseBlocks();
 
-            assertThat(trees, hasSize(2));
-            assertThat(trees.get(0).closes.get(), is(1));
-            assertThat(trees.get(1).closes.get(), is(0));
+            assertThat(passes, hasSize(2));
+            assertThat(passes.get(0).closes.get(), is(1));
+            assertThat(passes.get(1).closes.get(), is(0));
         } finally {
             operator.close();
         }
-        for (Tracked tree : trees) {
-            assertThat(tree.closes.get(), is(1));
+        for (Tracked pass : passes) {
+            assertThat(pass.closes.get(), is(1));
         }
+    }
+
+    public void testAFailingStageLeavesThePassToBeClosedExactlyOnceByTheOperator() {
+        failure = Failure.RUN;
+        Operator operator = operatorFactory(DataPartitioning.SEGMENT, LuceneOperator.NO_LIMIT).get(driverContext());
+        try {
+            expectThrows(IllegalStateException.class, () -> nextPage(operator));
+            assertThat(passes, hasSize(1));
+            assertThat(passes.get(0).closes.get(), is(0));
+        } finally {
+            operator.close();
+        }
+        assertThat(passes.get(0).closes.get(), is(1));
+    }
+
+    public void testAFailingPrepareClosesThePassBeforeTheFailureEscapes() {
+        failure = Failure.PREPARE;
+        Operator operator = operatorFactory(DataPartitioning.SEGMENT, LuceneOperator.NO_LIMIT).get(driverContext());
+        try {
+            expectThrows(RuntimeException.class, () -> nextPage(operator));
+            assertThat(passes, not(empty()));
+            for (Tracked pass : passes) {
+                assertThat(pass.closes.get(), is(1));
+            }
+        } finally {
+            operator.close();
+        }
+        for (Tracked pass : passes) {
+            assertThat(pass.closes.get(), is(1));
+        }
+    }
+
+    public void testASourceThatNeedsScoresCannotRunAPass() {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new LuceneSourceOperator.Factory(
+                new IndexedByShardIdFromSingleton<>(shard),
+                ignored -> List.of(new LuceneSliceQueue.QueryAndTags(category("a"), List.of())),
+                DataPartitioning.SEGMENT,
+                DataPartitioning.AutoStrategy.DEFAULT,
+                LuceneOperator.SMALL_INDEX_BOUNDARY,
+                1,
+                16,
+                LuceneOperator.NO_LIMIT,
+                true,
+                () -> 0L,
+                1,
+                QueryWarnings.EMIT
+            ).runPass(new PassSource((driver, shardIndex) -> SourcePass.of(new AndStage()), 64))
+        );
+        assertThat(e.getMessage(), containsString("cannot produce scores"));
     }
 
     private static Page nextPage(Operator operator) {
@@ -171,7 +223,7 @@ public class SourcePassQueryDriverTests extends ComputeTestCase {
         return page;
     }
 
-    public void testDriversSharingAFactoryNeverBuildATreeForAnotherDriver() throws IOException {
+    public void testDriversSharingAFactoryNeverBuildAPassForAnotherDriver() throws IOException {
         DriverContext first = driverContext();
         DriverContext second = driverContext();
         LuceneSourceOperator.Factory operator = operatorFactory(DataPartitioning.SEGMENT, LuceneOperator.NO_LIMIT);
@@ -187,8 +239,8 @@ public class SourcePassQueryDriverTests extends ComputeTestCase {
 
         assertThat(builtFor, not(empty()));
         assertTrue(builtFor.stream().allMatch(context -> context == first || context == second));
-        for (Tracked tree : trees) {
-            assertThat(tree.closes.get(), is(1));
+        for (Tracked pass : passes) {
+            assertThat(pass.closes.get(), is(1));
         }
         OperatorTestCase.assertDriverContext(first);
         OperatorTestCase.assertDriverContext(second);
@@ -199,30 +251,12 @@ public class SourcePassQueryDriverTests extends ComputeTestCase {
     }
 
     private LuceneSourceOperator.Factory operatorFactory(DataPartitioning partitioning, int limit) {
-        SourcePassQuery query = new SourcePassQuery(driver -> {
+        return PassOperators.factory(shard, category("a"), new PassSource((driver, shardIndex) -> {
             builtFor.add(driver);
-            try {
-                Tracked tree = new Tracked(NativeStage.of(NativeStage.weight(shard.searcher(), new TermQuery(new Term("category", "a")))));
-                trees.add(tree);
-                return SourcePass.of(tree);
-            } catch (IOException e) {
-                throw new AssertionError(e);
-            }
-        }, randomFrom(37, 64, 128), "driver");
-        return new LuceneSourceOperator.Factory(
-            new IndexedByShardIdFromSingleton<>(shard),
-            ignored -> List.of(new LuceneSliceQueue.QueryAndTags(query, List.of())),
-            partitioning,
-            DataPartitioning.AutoStrategy.DEFAULT,
-            LuceneOperator.SMALL_INDEX_BOUNDARY,
-            1,
-            16,
-            limit,
-            false,
-            () -> 0L,
-            randomFrom(1, LuceneSliceQueue.MIN_DOCS_PER_SLICE),
-            QueryWarnings.EMIT
-        );
+            Tracked pass = new Tracked(new AndStage(), failure);
+            passes.add(pass);
+            return SourcePass.of(pass);
+        }, randomFrom(37, 64, 128)), partitioning, 16, limit, randomFrom(1, LuceneSliceQueue.MIN_DOCS_PER_SLICE));
     }
 
     private int run(DriverContext driverContext, DataPartitioning partitioning, int limit) throws IOException {
@@ -240,16 +274,34 @@ public class SourcePassQueryDriverTests extends ComputeTestCase {
         return emitted;
     }
 
+    private enum Failure {
+        NONE,
+        PREPARE,
+        RUN
+    }
+
     private static final class Tracked implements PassStage {
         private final PassStage delegate;
+        private final Failure failure;
         final AtomicInteger closes = new AtomicInteger();
 
-        private Tracked(PassStage delegate) {
+        private Tracked(PassStage delegate, Failure failure) {
             this.delegate = delegate;
+            this.failure = failure;
+        }
+
+        @Override
+        public void prepare(LeafReaderContext leaf) {
+            if (failure == Failure.PREPARE) {
+                throw new IllegalStateException("prepare failed");
+            }
         }
 
         @Override
         public void run(Batch batch) throws IOException {
+            if (failure == Failure.RUN) {
+                throw new IllegalStateException("run failed");
+            }
             delegate.run(batch);
         }
 

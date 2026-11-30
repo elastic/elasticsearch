@@ -39,7 +39,7 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
  * The pass stages on real Lucene segments. Each test compares the docs that pass with a brute-force answer
- * computed from the arrays the index was built from, so a tree that reads the wrong window or keeps a deleted doc fails.
+ * computed from the arrays the index was built from, so a pass that reads the wrong window or keeps a deleted doc fails.
  */
 public class PassStageTests extends ComputeTestCase {
     private BlockFactory factory;
@@ -77,7 +77,7 @@ public class PassStageTests extends ComputeTestCase {
 
     public void testANativeLeafReadsEachWindowWithIntoBitSet() throws IOException {
         CountingQuery counting = new CountingQuery(new TermQuery(new Term("category", "a")));
-        try (PassStage filter = NativeStage.of(index.searcher, counting)) {
+        try (PassStage filter = PassOperators.nativeStage(index.searcher, counting)) {
             assertThat(passing(filter), equalTo(index.expected(doc -> index.category[doc].equals("a"))));
         }
         assertThat(counting.nextDocCalls.get(), equalTo(0));
@@ -89,7 +89,7 @@ public class PassStageTests extends ComputeTestCase {
         Query range = SortedNumericDocValuesField.newSlowRangeQuery("quantity", 10, 20);
         Weight weight = index.searcher.createWeight(index.searcher.rewrite(range), ScoreMode.COMPLETE_NO_SCORES, 1f);
         assertThat(weight.scorer(index.reader.leaves().get(0)).twoPhaseIterator() != null, is(true));
-        try (PassStage filter = NativeStage.of(index.searcher, range)) {
+        try (PassStage filter = PassOperators.nativeStage(index.searcher, range)) {
             assertThat(passing(filter), equalTo(index.expected(doc -> index.quantity[doc] >= 10 && index.quantity[doc] <= 20)));
         }
     }
@@ -131,7 +131,7 @@ public class PassStageTests extends ComputeTestCase {
     public void testNothingIsLoadedWhenTheNativeLeafKeepsNothing() throws IOException {
         try (
             PassStage filter = new AndStage(
-                NativeStage.of(index.searcher, new TermQuery(new Term("category", "none"))),
+                PassOperators.nativeStage(index.searcher, new TermQuery(new Term("category", "none"))),
                 index.expensive(factory)
             )
         ) {

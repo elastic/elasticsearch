@@ -9,7 +9,6 @@
 
 package org.elasticsearch.index.mapper.extras;
 
-import org.apache.lucene.tests.util.LuceneTestCase;
 import org.elasticsearch.index.mapper.AbstractColumnarNullContractTestCase;
 import org.elasticsearch.index.mapper.IndexingStrategy;
 import org.elasticsearch.plugins.Plugin;
@@ -21,10 +20,6 @@ import java.util.List;
 import java.util.Map;
 
 public class MapperExtrasColumnarNullContractTests extends AbstractColumnarNullContractTestCase {
-
-    private static final String NULL_ELEMENTS_KEPT = "https://github.com/elastic/elasticsearch/issues/165909";
-    private static final String NULL_ONLY_MATCHES_EXISTS = "https://github.com/elastic/elasticsearch/issues/165909";
-    private static final String EXISTS_COUNT_DISAGREES = "https://github.com/elastic/elasticsearch/issues/165521";
 
     @Override
     protected Collection<? extends Plugin> getPlugins() {
@@ -42,7 +37,6 @@ public class MapperExtrasColumnarNullContractTests extends AbstractColumnarNullC
         return scenario("scaled_float", () -> randomIntBetween(0, 1000) / 4.0).withParameters(Map.of("scaling_factor", 100));
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ONLY_MATCHES_EXISTS)
     public void testMatchOnlyTextExistsDocument() throws IOException {
         assertExistsMatchesOnlyDocumentsWithValue(matchOnlyText(), IndexingStrategy.DOCUMENT);
     }
@@ -55,27 +49,22 @@ public class MapperExtrasColumnarNullContractTests extends AbstractColumnarNullC
         assertSourceModesAgree(matchOnlyText(), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ONLY_MATCHES_EXISTS)
     public void testMatchOnlyTextExistsBatch() throws IOException {
         assertExistsMatchesOnlyDocumentsWithValue(matchOnlyText(), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = EXISTS_COUNT_DISAGREES)
     public void testMatchOnlyTextExistsCountDocument() throws IOException {
         assertExistsCountAgreesWithHits(matchOnlyText(), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = EXISTS_COUNT_DISAGREES)
     public void testMatchOnlyTextExistsCountBatch() throws IOException {
         assertExistsCountAgreesWithHits(matchOnlyText(), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testMatchOnlyTextSourceDocument() throws IOException {
         assertSourceDropsNullElements(matchOnlyText(), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testMatchOnlyTextSourceBatch() throws IOException {
         assertSourceDropsNullElements(matchOnlyText(), IndexingStrategy.BATCH);
     }
@@ -112,12 +101,10 @@ public class MapperExtrasColumnarNullContractTests extends AbstractColumnarNullC
         assertExistsCountAgreesWithHits(scaledFloat(), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testScaledFloatSourceDocument() throws IOException {
         assertSourceDropsNullElements(scaledFloat(), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testScaledFloatSourceBatch() throws IOException {
         assertSourceDropsNullElements(scaledFloat(), IndexingStrategy.BATCH);
     }

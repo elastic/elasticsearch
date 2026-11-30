@@ -84,6 +84,7 @@ import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.BlockSourceReader;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.CustomDocValuesField;
 import org.elasticsearch.index.mapper.DocumentParserContext;
 import org.elasticsearch.index.mapper.DynamicFieldType;
@@ -2179,6 +2180,8 @@ public final class FlattenedFieldMapper extends FieldMapper implements PassThrou
         }
 
         final BytesRef nullValueBytes = nullValue != null ? new BytesRef(nullValue) : null;
+        // The null that remains after null_value is dropped, as FlattenedFieldParser#addNull does on the row path.
+        final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(ctx.indexSettings());
 
         try (EscfColumnBuilder keyed = mergeStringColumn(ctx.recycler()); EscfColumnBuilder counts = mergeLongColumn(ctx.recycler())) {
             final BytesRefBuilder docBlob = new BytesRefBuilder();
@@ -2231,8 +2234,10 @@ public final class FlattenedFieldMapper extends FieldMapper implements PassThrou
                             }
                         }
 
-                        pos = MultiValuedBinaryDocValuesField.KeyedArrayOrderInlineNull.appendSlot(docBlob, pos, keyPrefix, value);
-                        slotCount++;
+                        if (value != null || dropsNulls == false) {
+                            pos = MultiValuedBinaryDocValuesField.KeyedArrayOrderInlineNull.appendSlot(docBlob, pos, keyPrefix, value);
+                            slotCount++;
+                        }
 
                         // The value's bytes are already in docBlob, so advancing past it is safe.
                         cursorDocs[k] = cursor.nextDoc();

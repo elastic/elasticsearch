@@ -40,6 +40,7 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.BlockSourceReader;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.DataStreamTimestampFieldMapper;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.DocumentMapper;
@@ -79,6 +80,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 
@@ -884,27 +886,32 @@ public class FlattenedFieldMapperTests extends MapperTestCase {
     }
 
     /**
-     * An indexed flattened field in strictly columnar mode writes a keyed term only for a non-null leaf, but records a null leaf as a
-     * slot in the keyed binary doc values under the same Lucene field name. A document whose leaves are all null must still be accepted
-     * by Lucene next to documents with values, in either order, add no keyed postings, and keep its null for synthetic source.
+     * An indexed flattened field in strictly columnar mode writes a keyed term only for a non-null leaf. An index created before
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} records a null leaf as a slot in the keyed binary doc values under the same
+     * Lucene field name, and a document whose leaves are all null must still be accepted by Lucene next to documents with values, in
+     * either order, add no keyed postings, and keep its null for synthetic source. A newer index drops the null, so that document is
+     * simply empty.
      */
     public void testIndexedNullOnlyObjectInColumnarMode() throws IOException {
-        MapperService mapperService = createMapperService(
-            Settings.builder()
-                .put(IndexSettings.MODE.getKey(), randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR).getName())
-                .build(),
-            fieldMapping(b -> b.field("type", "flattened").field("index", true))
-        );
-        String key = randomAlphaOfLengthBetween(1, 5);
-        String value = randomAlphanumericOfLength(5);
-        assertNullOnlyDocumentIndexes(
-            mapperService,
-            "field" + FlattenedFieldMapper.KEYED_FIELD_SUFFIX,
-            key,
-            value,
-            b -> b.startObject("field").field(key, value).endObject(),
-            b -> b.startObject("field").nullField(key).endObject()
-        );
+        for (IndexVersion version : List.of(IndexVersion.current(), legacyColumnarVersion())) {
+            MapperService mapperService = createMapperService(
+                version,
+                Settings.builder()
+                    .put(IndexSettings.MODE.getKey(), randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR).getName())
+                    .build(),
+                fieldMapping(b -> b.field("type", "flattened").field("index", true))
+            );
+            String key = randomAlphaOfLengthBetween(1, 5);
+            String value = randomAlphanumericOfLength(5);
+            assertNullOnlyDocumentIndexes(
+                mapperService,
+                "field" + FlattenedFieldMapper.KEYED_FIELD_SUFFIX,
+                key,
+                value,
+                b -> b.startObject("field").field(key, value).endObject(),
+                b -> b.startObject("field").nullField(key).endObject()
+            );
+        }
     }
 
     /**
@@ -913,29 +920,38 @@ public class FlattenedFieldMapperTests extends MapperTestCase {
      */
     public void testIndexedUnmappedSinkNullOnlyDocumentInColumnarMode() throws IOException {
         assumeTrue("requires the unmapped sink", FlattenedFieldMapper.UNMAPPED_FIELDS_FEATURE_FLAG.isEnabled());
-        MapperService mapperService = createMapperService(
-            Settings.builder()
-                .put(IndexSettings.MODE.getKey(), randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR).getName())
-                .put(IndexSettings.INDEX_DISABLED_BY_DEFAULT.getKey(), false)
-                .build(),
-            topMapping(b -> b.field("dynamic", "flattened"))
-        );
-        String key = randomAlphaOfLengthBetween(1, 5);
-        String value = randomAlphanumericOfLength(5);
-        assertNullOnlyDocumentIndexes(
-            mapperService,
-            FlattenedFieldMapper.UNMAPPED_SINK_NAME + FlattenedFieldMapper.KEYED_FIELD_SUFFIX,
-            key,
-            value,
-            b -> b.field(key, value),
-            b -> b.nullField(key)
-        );
+        for (IndexVersion version : List.of(IndexVersion.current(), legacyColumnarVersion())) {
+            MapperService mapperService = createMapperService(
+                version,
+                Settings.builder()
+                    .put(IndexSettings.MODE.getKey(), randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR).getName())
+                    .put(IndexSettings.INDEX_DISABLED_BY_DEFAULT.getKey(), false)
+                    .build(),
+                topMapping(b -> b.field("dynamic", "flattened"))
+            );
+            String key = randomAlphaOfLengthBetween(1, 5);
+            String value = randomAlphanumericOfLength(5);
+            assertNullOnlyDocumentIndexes(
+                mapperService,
+                FlattenedFieldMapper.UNMAPPED_SINK_NAME + FlattenedFieldMapper.KEYED_FIELD_SUFFIX,
+                key,
+                value,
+                b -> b.field(key, value),
+                b -> b.nullField(key)
+            );
+        }
+    }
+
+    /** The newest index version that still records the null leaves of a flattened field. */
+    private static IndexVersion legacyColumnarVersion() {
+        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS);
     }
 
     /**
      * Indexes a document holding {@code key: value} and one holding only {@code key: null}, in both orders, and checks that Lucene
      * accepts both, that only the document with the value has a posting under {@code keyedField}, and that synthetic source gives the
-     * null-only document back as it was sent. Both documents get a {@code @timestamp} if the index mode requires one.
+     * null-only document back as it was sent, or without the null when the index drops it. Both documents get a {@code @timestamp} if
+     * the index mode requires one.
      */
     private void assertNullOnlyDocumentIndexes(
         MapperService mapperService,
@@ -968,7 +984,9 @@ public class FlattenedFieldMapperTests extends MapperTestCase {
             });
         }
         assertEquals(
-            source(nullOnlySource).source().originalBytes().utf8ToString(),
+            ColumnarNullPolicy.dropsNulls(mapperService.getIndexSettings())
+                ? syntheticSource(mapperService.documentMapper(), withTimestamp)
+                : source(nullOnlySource).source().originalBytes().utf8ToString(),
             syntheticSource(mapperService.documentMapper(), nullOnlySource)
         );
     }
@@ -2219,7 +2237,11 @@ public class FlattenedFieldMapperTests extends MapperTestCase {
     private static final String TIMESTAMP = "2024-01-01T00:00:00.000Z";
 
     private MapperService createMappedSubFieldMapperService(IndexMode mode, String type) throws IOException {
-        return createMapperService(Settings.builder().put(IndexSettings.MODE.getKey(), mode.getName()).build(), mapping(b -> {
+        return createMappedSubFieldMapperService(IndexVersion.current(), mode, type);
+    }
+
+    private MapperService createMappedSubFieldMapperService(IndexVersion version, IndexMode mode, String type) throws IOException {
+        return createMapperService(version, Settings.builder().put(IndexSettings.MODE.getKey(), mode.getName()).build(), mapping(b -> {
             b.startObject("@timestamp").field("type", "date").endObject();
             b.startObject("labels").field("type", "flattened");
             b.startObject("properties").startObject("n").field("type", type).endObject().endObject();
@@ -2270,20 +2292,45 @@ public class FlattenedFieldMapperTests extends MapperTestCase {
     }
 
     private void assertMappedSubFieldRoundTrips(DocumentMapper mapper, List<Object> array) throws IOException {
-        XContentBuilder expected = XContentBuilder.builder(XContentType.JSON.xContent());
-        expected.startObject().field("@timestamp", TIMESTAMP).startObject("labels").field("n", array).endObject().endObject();
+        assertMappedSubFieldSource(mapper, array, array);
+    }
+
+    /** Indexes {@code array} as the sub-field and asserts the synthetic source holds {@code expected} there, or nothing if it is null. */
+    private void assertMappedSubFieldSource(DocumentMapper mapper, List<Object> array, Object expected) throws IOException {
+        XContentBuilder expectedSource = XContentBuilder.builder(XContentType.JSON.xContent());
+        expectedSource.startObject().field("@timestamp", TIMESTAMP);
+        if (expected != null) {
+            expectedSource.startObject("labels").field("n", expected).endObject();
+        }
+        expectedSource.endObject();
         String actual = syntheticSource(mapper, b -> b.field("@timestamp", TIMESTAMP).startObject("labels").field("n", array).endObject());
-        assertThat(actual, equalTo(BytesReference.bytes(expected).utf8ToString()));
+        assertThat(actual, equalTo(BytesReference.bytes(expectedSource).utf8ToString()));
+    }
+
+    /**
+     * A mapped sub-field is parsed by its own mapper, so a strictly columnar index drops every null of its array, as it does for any
+     * other field (see {@link ColumnarNullPolicy}): what is left is the array of the remaining values, a scalar for a single value, and
+     * the sub-field being absent for none.
+     */
+    public void testMappedSubFieldDropsNullsInStrictColumnar() throws IOException {
+        String type = randomFrom("keyword", "long", "ip", "boolean", "date");
+        DocumentMapper mapper = createMappedSubFieldMapperService(IndexMode.LOGSDB_COLUMNAR, type).documentMapper();
+        List<Object> array = randomArrayWithNull(twoDistinctSubFieldValues(type));
+        List<Object> remaining = array.stream().filter(Objects::nonNull).toList();
+        assertMappedSubFieldSource(mapper, array, remaining.isEmpty() ? null : remaining.size() == 1 ? remaining.get(0) : remaining);
+        assertMappedSubFieldSource(mapper, Arrays.asList(null, null), null);
     }
 
     /**
      * A mapped sub-field tells an element of its own array from a bare value by the immediate parent the parser records, so the flattened
-     * parser has to record its own arrays and objects. In a strictly columnar index a null inside the sub-field's own array keeps its
-     * slot, while a bare null is the sub-field being absent (see MultiValuedBinaryDocValuesField#keepsNullSlot).
+     * parser has to record its own arrays and objects. In a strictly columnar index created before
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} a null inside the sub-field's own array keeps its slot, while a bare null is the
+     * sub-field being absent (see {@link ColumnarNullPolicy}).
      */
-    public void testMappedSubFieldKeepsNullsInItsOwnArrayInStrictColumnar() throws IOException {
+    public void testMappedSubFieldKeepsNullsInItsOwnArrayInLegacyStrictColumnar() throws IOException {
         String type = randomFrom("keyword", "long", "ip", "boolean", "date");
-        DocumentMapper mapper = createMappedSubFieldMapperService(IndexMode.LOGSDB_COLUMNAR, type).documentMapper();
+        DocumentMapper mapper = createMappedSubFieldMapperService(legacyColumnarVersion(), IndexMode.LOGSDB_COLUMNAR, type)
+            .documentMapper();
         assertMappedSubFieldRoundTrips(mapper, randomArrayWithNull(twoDistinctSubFieldValues(type)));
         String absent = syntheticSource(mapper, b -> b.field("@timestamp", TIMESTAMP));
         assertThat(

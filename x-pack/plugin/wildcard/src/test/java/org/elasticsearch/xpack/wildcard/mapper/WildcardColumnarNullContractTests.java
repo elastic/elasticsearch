@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.wildcard.mapper;
 
-import org.apache.lucene.tests.util.LuceneTestCase;
 import org.elasticsearch.index.mapper.AbstractColumnarNullContractTestCase;
 import org.elasticsearch.index.mapper.IndexingStrategy;
 import org.elasticsearch.plugins.Plugin;
@@ -20,9 +19,6 @@ import java.util.EnumSet;
 
 public class WildcardColumnarNullContractTests extends AbstractColumnarNullContractTestCase {
 
-    private static final String NULL_ELEMENTS_KEPT = "https://github.com/elastic/elasticsearch/issues/165909";
-    private static final String NULL_ONLY_MATCHES_EXISTS = "https://github.com/elastic/elasticsearch/issues/165909";
-
     @Override
     protected Collection<? extends Plugin> getPlugins() {
         return Collections.singleton(new Wildcard());
@@ -33,7 +29,6 @@ public class WildcardColumnarNullContractTests extends AbstractColumnarNullContr
             .requireBatchFor(EnumSet.allOf(Shape.class));
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ONLY_MATCHES_EXISTS)
     public void testWildcardExistsDocument() throws IOException {
         assertExistsMatchesOnlyDocumentsWithValue(wildcard(), IndexingStrategy.DOCUMENT);
     }
@@ -46,17 +41,14 @@ public class WildcardColumnarNullContractTests extends AbstractColumnarNullContr
         assertSourceModesAgree(wildcard(), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ONLY_MATCHES_EXISTS)
     public void testWildcardExistsBatch() throws IOException {
         assertExistsMatchesOnlyDocumentsWithValue(wildcard(), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testWildcardSourceDocument() throws IOException {
         assertSourceDropsNullElements(wildcard(), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testWildcardSourceBatch() throws IOException {
         assertSourceDropsNullElements(wildcard(), IndexingStrategy.BATCH);
     }

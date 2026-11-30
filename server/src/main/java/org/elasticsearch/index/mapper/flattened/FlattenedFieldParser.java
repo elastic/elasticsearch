@@ -18,6 +18,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.xcontent.XContentParserUtils;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.ColumnarBinaryDocValuesField;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.ContentPath;
 import org.elasticsearch.index.mapper.DocumentParserContext;
 import org.elasticsearch.index.mapper.FallbackPostMapper;
@@ -311,6 +312,9 @@ class FlattenedFieldParser {
             FallbackPostMapper.parseField(context.documentParserContext(), mappedSubField);
         } else if (nullValue != null) {
             addField(context, path, currentName, nullValue);
+        } else if (ColumnarNullPolicy.dropsNulls(context.documentParserContext().indexSettings())) {
+            // The null that remains after null_value is dropped, so the key has no value and nothing is recorded for it.
+            return;
         } else if (usesArrayOrderBinaryDocValues) {
             // Document-order mode: record a null slot with the key inline so synthetic source can reconstruct it.
             MultiValuedBinaryDocValuesField.KeyedArrayOrderInlineNull.recordNull(

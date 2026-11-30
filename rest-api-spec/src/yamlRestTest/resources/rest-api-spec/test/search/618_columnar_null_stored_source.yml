@@ -137,9 +137,9 @@ columnar_stored returns the same source as synthetic for a keyword, a long, a da
 
 ---
 columnar_stored drops the null elements of a keyword, a long, a date, a boolean, a scaled_float and a geo_point:
-  - skip:
-      awaits_fix: "https://github.com/elastic/elasticsearch/issues/165909"
-      reason: "columnar_stored keeps null array elements today"
+  - requires:
+      cluster_features: [ "mapper.columnar.null_elements_dropped" ]
+      reason: "columnar_stored builds its source at index time and drops null array elements"
 
   - do:
       search:

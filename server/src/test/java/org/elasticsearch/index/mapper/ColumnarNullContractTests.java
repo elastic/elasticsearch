@@ -9,7 +9,6 @@
 
 package org.elasticsearch.index.mapper;
 
-import org.apache.lucene.tests.util.LuceneTestCase;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.network.NetworkAddress;
 import org.elasticsearch.common.settings.Settings;
@@ -35,13 +34,6 @@ import java.util.stream.Stream;
 import static org.hamcrest.Matchers.containsString;
 
 public class ColumnarNullContractTests extends AbstractColumnarNullContractTestCase {
-
-    // The synthetic _source keeps the null elements of an array: [null] is reconstructed as [null].
-    private static final String NULL_ELEMENTS_KEPT = "https://github.com/elastic/elasticsearch/issues/165909";
-    // The exists query matches a document whose only values are nulls.
-    private static final String NULL_ONLY_MATCHES_EXISTS = "https://github.com/elastic/elasticsearch/issues/165909";
-    // The count of the exists query is lower than its hits when a document holds only nulls.
-    private static final String EXISTS_COUNT_DISAGREES = "https://github.com/elastic/elasticsearch/issues/165521";
 
     // The reconstructed _source reorders the values of a geo_point field and drops its repeated values.
 
@@ -391,12 +383,10 @@ public class ColumnarNullContractTests extends AbstractColumnarNullContractTestC
         }
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ONLY_MATCHES_EXISTS)
     public void testKeywordEmptyStringExistsDocument() throws IOException {
         assertExistsMatchesOnlyDocumentsWithValue(keywordEmptyString(), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ONLY_MATCHES_EXISTS)
     public void testKeywordEmptyStringExistsBatch() throws IOException {
         assertExistsMatchesOnlyDocumentsWithValue(keywordEmptyString(), IndexingStrategy.BATCH);
     }
@@ -409,27 +399,22 @@ public class ColumnarNullContractTests extends AbstractColumnarNullContractTestC
         assertSourceHoldsTheValues(keywordEmptyString(), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testKeywordEmptyStringSourceDocument() throws IOException {
         assertSourceDropsNullElements(keywordEmptyString(), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testKeywordEmptyStringSourceBatch() throws IOException {
         assertSourceDropsNullElements(keywordEmptyString(), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ONLY_MATCHES_EXISTS)
     public void testKeywordExistsDocument() throws IOException {
         assertExistsMatchesOnlyDocumentsWithValue(plain("keyword"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ONLY_MATCHES_EXISTS)
     public void testKeywordExistsBatch() throws IOException {
         assertExistsMatchesOnlyDocumentsWithValue(plain("keyword"), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ONLY_MATCHES_EXISTS)
     public void testTextExistsDocument() throws IOException {
         assertExistsMatchesOnlyDocumentsWithValue(plain("text"), IndexingStrategy.DOCUMENT);
     }
@@ -438,12 +423,10 @@ public class ColumnarNullContractTests extends AbstractColumnarNullContractTestC
         assertExistsMatchesOnlyDocumentsWithValue(plain("text"), IndexingStrategy.BATCH, VECTORDB_INDEXED);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ONLY_MATCHES_EXISTS)
     public void testTextExistsBatchOtherConfigurations() throws IOException {
         assertExistsMatchesOnlyDocumentsWithValue(plain("text"), IndexingStrategy.BATCH, VECTORDB_INDEXED.negate());
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = EXISTS_COUNT_DISAGREES)
     public void testKeywordExistsCountDocumentIndexed() throws IOException {
         assertExistsCountAgreesWithHits(plain("keyword"), IndexingStrategy.DOCUMENT, INDEXED);
     }
@@ -452,7 +435,6 @@ public class ColumnarNullContractTests extends AbstractColumnarNullContractTestC
         assertExistsCountAgreesWithHits(plain("keyword"), IndexingStrategy.DOCUMENT, NOT_INDEXED);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = EXISTS_COUNT_DISAGREES)
     public void testKeywordExistsCountBatchIndexed() throws IOException {
         assertExistsCountAgreesWithHits(plain("keyword"), IndexingStrategy.BATCH, INDEXED);
     }
@@ -461,7 +443,6 @@ public class ColumnarNullContractTests extends AbstractColumnarNullContractTestC
         assertExistsCountAgreesWithHits(plain("keyword"), IndexingStrategy.BATCH, NOT_INDEXED);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = EXISTS_COUNT_DISAGREES)
     public void testTextExistsCountDocumentIndexedWithoutVectordb() throws IOException {
         assertExistsCountAgreesWithHits(plain("text"), IndexingStrategy.DOCUMENT, INDEXED_WITHOUT_VECTORDB);
     }
@@ -470,7 +451,6 @@ public class ColumnarNullContractTests extends AbstractColumnarNullContractTestC
         assertExistsCountAgreesWithHits(plain("text"), IndexingStrategy.DOCUMENT, INDEXED_WITHOUT_VECTORDB.negate());
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = EXISTS_COUNT_DISAGREES)
     public void testTextExistsCountBatchIndexedWithoutVectordb() throws IOException {
         assertExistsCountAgreesWithHits(plain("text"), IndexingStrategy.BATCH, INDEXED_WITHOUT_VECTORDB);
     }
@@ -479,132 +459,106 @@ public class ColumnarNullContractTests extends AbstractColumnarNullContractTestC
         assertExistsCountAgreesWithHits(plain("text"), IndexingStrategy.BATCH, INDEXED_WITHOUT_VECTORDB.negate());
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testKeywordSourceDocument() throws IOException {
         assertSourceDropsNullElements(plain("keyword"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testKeywordSourceBatch() throws IOException {
         assertSourceDropsNullElements(plain("keyword"), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testTextSourceDocument() throws IOException {
         assertSourceDropsNullElements(plain("text"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testTextSourceBatch() throws IOException {
         assertSourceDropsNullElements(plain("text"), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testLongSourceDocument() throws IOException {
         assertSourceDropsNullElements(plain("long"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testLongSourceBatch() throws IOException {
         assertSourceDropsNullElements(plain("long"), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testIntegerSourceDocument() throws IOException {
         assertSourceDropsNullElements(plain("integer"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testIntegerSourceBatch() throws IOException {
         assertSourceDropsNullElements(plain("integer"), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testShortSourceDocument() throws IOException {
         assertSourceDropsNullElements(plain("short"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testShortSourceBatch() throws IOException {
         assertSourceDropsNullElements(plain("short"), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testByteSourceDocument() throws IOException {
         assertSourceDropsNullElements(plain("byte"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testByteSourceBatch() throws IOException {
         assertSourceDropsNullElements(plain("byte"), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testDoubleSourceDocument() throws IOException {
         assertSourceDropsNullElements(plain("double"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testDoubleSourceBatch() throws IOException {
         assertSourceDropsNullElements(plain("double"), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testFloatSourceDocument() throws IOException {
         assertSourceDropsNullElements(plain("float"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testFloatSourceBatch() throws IOException {
         assertSourceDropsNullElements(plain("float"), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testHalfFloatSourceDocument() throws IOException {
         assertSourceDropsNullElements(plain("half_float"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testHalfFloatSourceBatch() throws IOException {
         assertSourceDropsNullElements(plain("half_float"), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testDateSourceDocument() throws IOException {
         assertSourceDropsNullElements(plain("date"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testDateSourceBatch() throws IOException {
         assertSourceDropsNullElements(plain("date"), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testDateNanosSourceDocument() throws IOException {
         assertSourceDropsNullElements(plain("date_nanos"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testDateNanosSourceBatch() throws IOException {
         assertSourceDropsNullElements(plain("date_nanos"), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testBooleanSourceDocument() throws IOException {
         assertSourceDropsNullElements(plain("boolean"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testBooleanSourceBatch() throws IOException {
         assertSourceDropsNullElements(plain("boolean"), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testIpSourceDocument() throws IOException {
         assertSourceDropsNullElements(plain("ip"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testIpSourceBatch() throws IOException {
         assertSourceDropsNullElements(plain("ip"), IndexingStrategy.BATCH);
     }

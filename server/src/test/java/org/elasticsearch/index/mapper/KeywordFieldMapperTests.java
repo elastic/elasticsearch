@@ -1054,20 +1054,24 @@ public class KeywordFieldMapperTests extends MapperTestCase {
 
     /**
      * In strictly columnar mode, an array with values within {@link IndexWriter#MAX_TERM_LENGTH}
-     * must round-trip with array positions (including nulls) preserved.
+     * must round-trip with array positions preserved. A null is dropped, unless the index was created before
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, which keeps its position.
      */
     public void testColumnarArrayOrderWithPositionsPreserved_keyword() throws IOException {
-        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        DocumentMapper mapper = createMapperService(settings, mapping(b -> b.startObject("field").field("type", "keyword").endObject()))
-            .documentMapper();
-
         String shortValue = randomAlphanumericOfLength(4);
         // Use a value well within the limit to verify array-order preservation without hitting the ceiling.
         String longValue = randomAlphanumericOfLength(500);
-        assertThat(
-            syntheticSource(mapper, b -> b.array("field", longValue, null, shortValue)),
-            containsString("\"field\":[\"" + longValue + "\",null,\"" + shortValue + "\"]")
-        );
+        for (IndexVersion version : List.of(
+            IndexVersion.current(),
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS)
+        )) {
+            DocumentMapper mapper = columnarKeywordMapper(version, "field");
+            String nullElement = version.equals(IndexVersion.current()) ? "" : "null,";
+            assertThat(
+                syntheticSource(mapper, b -> b.array("field", longValue, null, shortValue)),
+                containsString("\"field\":[\"" + longValue + "\"," + nullElement + "\"" + shortValue + "\"]")
+            );
+        }
     }
 
     /**
@@ -2067,12 +2071,30 @@ public class KeywordFieldMapperTests extends MapperTestCase {
     }
 
     /**
-     * A single-element null array must round-trip as {@code [null]}. This test is a complement to
-     * {@link #testColumnarKeywordSingleElementArrayIsReshapedToScalar}. The doc values are empty for nulls, meaning we have nothing to
-     * reconstruct the source from. This is why offsets are important - they tell us that a null element was present.
+     * A single-element null array is dropped, so the field is absent.
      */
-    public void testColumnarSingleElementArrayNullRoundTrip() throws IOException {
+    public void testColumnarSingleElementArrayNullIsAbsent() throws IOException {
         DocumentMapper mapper = columnarKeywordMapper("field");
+
+        String result = syntheticSource(mapper, b -> {
+            b.startArray("field");
+            b.nullValue();
+            b.endArray();
+        });
+        assertEquals("{}", result);
+    }
+
+    /**
+     * An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} must round-trip a single-element null array as
+     * {@code [null]}. This test is a complement to {@link #testColumnarKeywordSingleElementArrayIsReshapedToScalar}. The doc values are
+     * empty for nulls, meaning we have nothing to reconstruct the source from. This is why offsets are important - they tell us that a
+     * null element was present.
+     */
+    public void testLegacyColumnarSingleElementArrayNullRoundTrip() throws IOException {
+        DocumentMapper mapper = columnarKeywordMapper(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
+            "field"
+        );
 
         String result = syntheticSource(mapper, b -> {
             b.startArray("field");
@@ -2083,8 +2105,13 @@ public class KeywordFieldMapperTests extends MapperTestCase {
     }
 
     private DocumentMapper columnarKeywordMapper(String fieldName) throws IOException {
+        return columnarKeywordMapper(IndexVersion.current(), fieldName);
+    }
+
+    private DocumentMapper columnarKeywordMapper(IndexVersion version, String fieldName) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        return createMapperService(settings, mapping(b -> b.startObject(fieldName).field("type", "keyword").endObject())).documentMapper();
+        return createMapperService(version, settings, mapping(b -> b.startObject(fieldName).field("type", "keyword").endObject()))
+            .documentMapper();
     }
 
     /**

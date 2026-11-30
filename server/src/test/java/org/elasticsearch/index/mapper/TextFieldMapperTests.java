@@ -565,41 +565,54 @@ public class TextFieldMapperTests extends MapperTestCase {
         assertTrue(textMapper.fieldType().usesBinaryDocValues());
     }
 
-    public void testColumnarArrayOrderRoundTrip() throws IOException {
+    /** The current index version and the newest one that still keeps the null elements of an array. */
+    private static List<IndexVersion> columnarNullVersions() {
+        return List.of(IndexVersion.current(), IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS));
+    }
+
+    private DocumentMapper columnarTextMapper(IndexVersion version) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        DocumentMapper mapper = createMapperService(
+        return createMapperService(
+            version,
             settings,
             mapping(b -> b.startObject("field").field("type", "text").field("doc_values", true).endObject())
         ).documentMapper();
+    }
 
+    public void testColumnarArrayOrderRoundTrip() throws IOException {
         String v1 = randomAlphanumericOfLength(4);
         String v2 = randomAlphanumericOfLength(4);
         String v3 = randomAlphanumericOfLength(4);
-        // Duplicate v2 and an interleaved null: sorted-deduped doc-values order would reorder/collapse them and drop the null; the in-order
-        // binary doc values must restore arrival order, the duplicate, and the null position.
-        assertThat(
-            syntheticSource(mapper, b -> b.array("field", v2, v1, null, v3, v2)),
-            containsString("\"field\":[\"" + v2 + "\",\"" + v1 + "\",null,\"" + v3 + "\",\"" + v2 + "\"]")
-        );
+        for (IndexVersion version : columnarNullVersions()) {
+            DocumentMapper mapper = columnarTextMapper(version);
+            // Duplicate v2 and an interleaved null: sorted-deduped doc-values order would reorder/collapse them; the in-order binary doc
+            // values must restore arrival order and the duplicate. The null is dropped, unless the index was created before the new
+            // version,
+            // which keeps its position.
+            String nullElement = version.equals(IndexVersion.current()) ? "" : "null,";
+            assertThat(
+                syntheticSource(mapper, b -> b.array("field", v2, v1, null, v3, v2)),
+                containsString("\"field\":[\"" + v2 + "\",\"" + v1 + "\"," + nullElement + "\"" + v3 + "\",\"" + v2 + "\"]")
+            );
+        }
     }
 
     /**
      * A value longer than Lucene's max term length is stored directly in the binary doc values in columnar mode rather than spilling to the
-     * fallback field, so it keeps its position in the array (alongside a null) instead of being reordered relative to the shorter values.
+     * fallback field, so it keeps its position in the array (alongside a null that an older index keeps) instead of being reordered
+     * relative to the shorter values.
      */
     public void testColumnarArrayOrderWithValueExceedMaxTermLength() throws IOException {
-        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        DocumentMapper mapper = createMapperService(
-            settings,
-            mapping(b -> b.startObject("field").field("type", "text").field("doc_values", true).endObject())
-        ).documentMapper();
-
         String shortValue = randomAlphanumericOfLength(4);
         String longValue = randomAlphanumericOfLength(40000); // exceeds IndexWriter.MAX_TERM_LENGTH (32766)
-        assertThat(
-            syntheticSource(mapper, b -> b.array("field", longValue, null, shortValue)),
-            containsString("\"field\":[\"" + longValue + "\",null,\"" + shortValue + "\"]")
-        );
+        for (IndexVersion version : columnarNullVersions()) {
+            DocumentMapper mapper = columnarTextMapper(version);
+            String nullElement = version.equals(IndexVersion.current()) ? "" : "null,";
+            assertThat(
+                syntheticSource(mapper, b -> b.array("field", longValue, null, shortValue)),
+                containsString("\"field\":[\"" + longValue + "\"," + nullElement + "\"" + shortValue + "\"]")
+            );
+        }
     }
 
     public void testDocValuesEnabledWithoutIndexing() throws IOException {

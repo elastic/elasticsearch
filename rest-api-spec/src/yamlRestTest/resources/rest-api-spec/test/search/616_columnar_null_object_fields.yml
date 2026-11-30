@@ -46,9 +46,9 @@ setup:
 
 ---
 exists matches only objects with a non-null keyword value:
-  - skip:
-      awaits_fix: "https://github.com/elastic/elasticsearch/issues/165909"
-      reason: "exists matches documents that hold only nulls"
+  - requires:
+      cluster_features: [ "mapper.columnar.null_elements_dropped" ]
+      reason: "a null element is dropped, so exists matches only objects with a value"
 
   - do:
       search:

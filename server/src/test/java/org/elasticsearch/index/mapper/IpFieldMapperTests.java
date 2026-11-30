@@ -746,20 +746,33 @@ public class IpFieldMapperTests extends MapperTestCase {
 
     public void testColumnarArrayOrderRoundTrip() throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        DocumentMapper mapper = createMapperService(settings, mapping(b -> b.startObject("field").field("type", "ip").endObject()))
-            .documentMapper();
+        for (IndexVersion version : List.of(
+            IndexVersion.current(),
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS)
+        )) {
+            DocumentMapper mapper = createMapperService(
+                version,
+                settings,
+                mapping(b -> b.startObject("field").field("type", "ip").endObject())
+            ).documentMapper();
 
-        // Arrival order differs from the binary-sorted order (10.0.0.1 < 172.16.5.4 < 192.168.1.10); duplicate and null must survive.
-        String result = syntheticSource(mapper, b -> {
-            b.startArray("field");
-            b.value("192.168.1.10");
-            b.value("10.0.0.1");
-            b.nullValue();
-            b.value("172.16.5.4");
-            b.value("192.168.1.10");
-            b.endArray();
-        });
-        assertThat(result, containsString("\"field\":[\"192.168.1.10\",\"10.0.0.1\",null,\"172.16.5.4\",\"192.168.1.10\"]"));
+            // Arrival order differs from the binary-sorted order (10.0.0.1 < 172.16.5.4 < 192.168.1.10); the duplicate must survive. So
+            // does the null, in an index created before the new version, which drops it.
+            String result = syntheticSource(mapper, b -> {
+                b.startArray("field");
+                b.value("192.168.1.10");
+                b.value("10.0.0.1");
+                b.nullValue();
+                b.value("172.16.5.4");
+                b.value("192.168.1.10");
+                b.endArray();
+            });
+            String nullElement = version.equals(IndexVersion.current()) ? "" : "null,";
+            assertThat(
+                result,
+                containsString("\"field\":[\"192.168.1.10\",\"10.0.0.1\"," + nullElement + "\"172.16.5.4\",\"192.168.1.10\"]")
+            );
+        }
     }
 
     @Override

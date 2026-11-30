@@ -80,6 +80,7 @@ import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.BinaryDocValuesSyntheticFieldLoaderLayer;
 import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.CompositeSyntheticFieldLoader;
 import org.elasticsearch.index.mapper.CustomDocValuesField;
 import org.elasticsearch.index.mapper.DocumentParserContext;
@@ -1488,7 +1489,7 @@ public class WildcardFieldMapper extends FieldMapper {
             } else {
                 createFields(value, parseDoc, fields);
             }
-        } else if (fieldType().usesArrayOrderBinaryDocValues() && MultiValuedBinaryDocValuesField.keepsNullSlot(context, indexMode)) {
+        } else if (fieldType().usesArrayOrderBinaryDocValues() && ColumnarNullPolicy.keepsNullSlot(context)) {
             // In-order path: preserve the null's position. A value that tripped ignore_above (value != null) records no slot,
             // matching the legacy sort-and-dedup path where ignored values are simply dropped. A null that is not an element of
             // the field's own array has no position to preserve and is the field being absent; see keepsNullSlot.
@@ -1593,6 +1594,7 @@ public class WildcardFieldMapper extends FieldMapper {
             int lastValueLength = 0;
             boolean hasNonNull = false;
             final boolean strictColumnar = indexMode.isStrictColumnar();
+            final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(indexMode, indexVersionCreated);
 
             while (true) {
                 final int nextDoc = cursor.nextDoc();
@@ -1625,8 +1627,10 @@ public class WildcardFieldMapper extends FieldMapper {
                     if (nullValueBytes != null) {
                         binaryValue = nullValueBytes;
                     } else {
-                        pos = MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.appendSlot(docBlob, pos, null);
-                        docSlotCount++;
+                        if (dropsNulls == false) {
+                            pos = MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.appendSlot(docBlob, pos, null);
+                            docSlotCount++;
+                        }
                         continue;
                     }
                 }

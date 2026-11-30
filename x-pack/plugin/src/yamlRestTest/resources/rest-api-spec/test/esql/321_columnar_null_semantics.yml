@@ -52,9 +52,9 @@ setup:
 
 ---
 IS NOT NULL keeps only documents with a non-null keyword value when it is pushed down:
-  - skip:
-      awaits_fix: "https://github.com/elastic/elasticsearch/issues/165909"
-      reason: "IS NOT NULL on a string is pushed down to exists, which matches documents that hold only nulls"
+  - requires:
+      cluster_features: [ "mapper.columnar.null_elements_dropped" ]
+      reason: "a null element is dropped, so the pushed down exists matches only documents with a value"
 
   - do:
       esql.query:
@@ -92,9 +92,9 @@ IS NOT NULL keeps only documents with a non-null long value when it is evaluated
 
 ---
 IS NOT NULL returns the same rows pushed down and evaluated on a keyword field:
-  - skip:
-      awaits_fix: "https://github.com/elastic/elasticsearch/issues/165909"
-      reason: "the pushed down IS NOT NULL also matches documents that hold only nulls, which the evaluated predicate does not"
+  - requires:
+      cluster_features: [ "mapper.columnar.null_elements_dropped" ]
+      reason: "a null element is dropped, so the pushed down and the evaluated IS NOT NULL agree"
 
   - do:
       esql.query:

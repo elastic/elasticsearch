@@ -150,9 +150,9 @@ exists in the default index mode matches only documents with a non-null value:
 
 ---
 exists hits, size 0 total and count agree on a keyword field after a merge:
-  - skip:
-      awaits_fix: "https://github.com/elastic/elasticsearch/issues/165521"
-      reason: "the exists total takes the term count and is lower than the hits on a merged segment without deletions"
+  - requires:
+      cluster_features: [ "mapper.columnar.null_elements_dropped" ]
+      reason: "a document that holds only nulls has no value and no term, so the exists total agrees with the hits"
 
   - do:
       index:
@@ -226,9 +226,9 @@ exists hits, size 0 total and count agree on a keyword field after a merge:
 
 ---
 exists matches only documents with a non-null value on a keyword field after a merge:
-  - skip:
-      awaits_fix: "https://github.com/elastic/elasticsearch/issues/165909"
-      reason: "string exists matches documents that hold only nulls"
+  - requires:
+      cluster_features: [ "mapper.columnar.null_elements_dropped" ]
+      reason: "a null element is dropped, so a document that holds only nulls has no value"
 
   - do:
       delete:
@@ -268,9 +268,9 @@ exists matches only documents with a non-null value on a keyword field after a m
 
 ---
 exists and the missing aggregation count each document once on an indexed keyword field:
-  - skip:
-      awaits_fix: "https://github.com/elastic/elasticsearch/issues/165909"
-      reason: "string exists matches documents that hold only nulls, while the missing aggregation counts them as missing"
+  - requires:
+      cluster_features: [ "mapper.columnar.null_elements_dropped" ]
+      reason: "a null element is dropped, so exists and the missing aggregation agree"
 
   - do:
       search:

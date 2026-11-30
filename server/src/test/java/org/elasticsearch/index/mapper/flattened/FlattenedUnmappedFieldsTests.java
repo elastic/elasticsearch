@@ -64,6 +64,11 @@ public class FlattenedUnmappedFieldsTests extends MapperServiceTestCase {
         return createMapperService(settings, dynamicFlattenedMapping(mapping));
     }
 
+    /** Like {@link #columnarService(CheckedConsumer)}, for an index created at {@code version}. */
+    private MapperService columnarService(IndexVersion version, CheckedConsumer<XContentBuilder, IOException> mapping) throws IOException {
+        return createMapperService(version, columnarSettings(), dynamicFlattenedMapping(mapping));
+    }
+
     /** A strict columnar index whose root sets {@code dynamic: flattened}, with {@code mapping} as further root parameters. */
     private MapperService columnarServiceTop(CheckedConsumer<XContentBuilder, IOException> mapping) throws IOException {
         return createMapperService(columnarSettings(), topMapping(b -> {
@@ -390,13 +395,28 @@ public class FlattenedUnmappedFieldsTests extends MapperServiceTestCase {
         assertTrue(hasKeyedSlot(doc, outer + "." + FlattenedFieldMapper.UNMAPPED_SINK_NAME + "\0" + value));
     }
 
-    /** Arrays keep document order, duplicates and nulls; the sink stores keywords, so numbers and booleans come back as strings. */
+    /** Arrays keep document order and duplicates but not nulls; the sink stores keywords, so numbers and booleans come back as strings. */
     public void testSyntheticSourceKeepsAbsorbedArraysAndStringifiesValues() throws IOException {
         DocumentMapper mapper = columnarService(b -> {}).documentMapper();
         long n = randomLongBetween(0, 1000);
 
         // Keys are written in sorted order: the sink's blob keeps slots in document order across keys, so the harness's re-index of the
         // (key-sorted) synthetic source only reproduces the same blob when the input order is already sorted.
+        String source = syntheticSource(mapper, b -> {
+            b.array("flags", true, false, true);
+            b.nullField("nothing");
+            b.startArray("nums").value(n).value(n).nullValue().value(n + 1).endArray();
+        });
+
+        assertEquals("{\"flags\":[\"true\",\"false\",\"true\"],\"nums\":[\"" + n + "\",\"" + n + "\",\"" + (n + 1) + "\"]}", source);
+    }
+
+    /** An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} also keeps the nulls, in their place. */
+    public void testLegacySyntheticSourceKeepsAbsorbedNulls() throws IOException {
+        DocumentMapper mapper = columnarService(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS), b -> {})
+            .documentMapper();
+        long n = randomLongBetween(0, 1000);
+
         String source = syntheticSource(mapper, b -> {
             b.array("flags", true, false, true);
             b.nullField("nothing");

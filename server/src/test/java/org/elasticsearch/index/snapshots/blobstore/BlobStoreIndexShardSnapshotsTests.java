@@ -29,20 +29,15 @@ import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.UnaryOperator;
 
 import static org.elasticsearch.index.store.StoreFileMetadata.UNAVAILABLE_WRITER_UUID;
-import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.hasSize;
 
 public class BlobStoreIndexShardSnapshotsTests extends ESTestCase {
 
@@ -142,16 +137,9 @@ public class BlobStoreIndexShardSnapshotsTests extends ESTestCase {
         expectThrows(ArithmeticException.class, huge::retainedBlobBytes);
     }
 
-    public void testFromXContentDeduplicatesFileNames() throws IOException {
+    public void testFromXContentWithFilesBeforeOrAfterSnapshots() throws IOException {
         // whether the to-be-parsed `BlobStoreIndexShardSnapshots` have `files` or `snapshots` first
         final boolean filesFirst = randomBoolean();
-
-        // every file name given to the deduplicator
-        final List<String> names = new ArrayList<>();
-        // the distinct names that the deduplicator returned (note that we use an `IdentityHashMap`)
-        final Set<String> distinctNames = Collections.newSetFromMap(new IdentityHashMap<>());
-
-        final UnaryOperator<String> deduplicator = BlobStoreIndexShardSnapshots.newFileNameDeduplicator();
 
         final BlobStoreIndexShardSnapshots parsed;
         try (XContentBuilder builder = XContentFactory.smileBuilder()) {
@@ -174,20 +162,10 @@ public class BlobStoreIndexShardSnapshotsTests extends ESTestCase {
             builder.endObject();
 
             try (var parser = createParser(builder)) {
-                parsed = BlobStoreIndexShardSnapshots.fromXContent(parser, name -> {
-                    names.add(name);
-                    final String deduplicated = deduplicator.apply(name);
-                    distinctNames.add(deduplicated);
-                    return deduplicated;
-                });
+                parsed = BlobStoreIndexShardSnapshots.fromXContent(parser);
             }
         }
 
-        // `files` table: __a, __b, `snapshots` object: snap-1: __a, __b; snap-2: __a
-        assertThat(names, containsInAnyOrder("__a", "__b", "__a", "__b", "__a"));
-        assertThat(distinctNames, hasSize(2));
-
-        // verify the parsing was also correct
         assertThat(parsed.snapshots().stream().map(SnapshotFiles::snapshot).toList(), equalTo(List.of("snap-1", "snap-2")));
         assertThat(parsed.snapshots().get(0).indexFiles().stream().map(FileInfo::name).toList(), equalTo(List.of("__a", "__b")));
         assertThat(parsed.snapshots().get(1).indexFiles().stream().map(FileInfo::name).toList(), equalTo(List.of("__a")));

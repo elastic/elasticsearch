@@ -41,6 +41,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -198,6 +199,38 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
         assertThat(levels(), equalTo(expected));
     }
 
+    /**
+     * Listeners built with the production constructor, as one is built for each shard, must draw on one node-wide limit.
+     * The limit is static, so other tests in the same JVM may already have used some of it. The test therefore uses up
+     * the current window of the controlled clock first, and then moves to a new window, which always has the full limit.
+     */
+    public void testListenersBuiltForDifferentShardsShareOneWarnLimit() {
+        LongSupplier originalNanoTimeSupplier = IndexingFailuresDiagnosticListener.nanoTimeSupplier;
+        IndexingFailuresDiagnosticListener.nanoTimeSupplier = clock::get;
+        try {
+            Loggers.setLevel(LOGGER, Level.WARN);
+            List<IndexingFailuresDiagnosticListener> shardListeners = List.of(
+                new IndexingFailuresDiagnosticListener(mockShard()),
+                new IndexingFailuresDiagnosticListener(mockShard())
+            );
+            FailurePath[] paths = FailurePath.values();
+            for (int i = 0; i <= MAX_WARNINGS_PER_WINDOW; i++) {
+                logFailure(shardListeners.get(0), randomFrom(paths), randomRealError());
+            }
+            clock.addAndGet(WARN_WINDOW.nanos() * randomLongBetween(1, 100));
+            appender.events.clear();
+
+            int failures = MAX_WARNINGS_PER_WINDOW + randomIntBetween(1, 10);
+            for (int i = 0; i < failures; i++) {
+                logFailure(shardListeners.get(i % shardListeners.size()), randomFrom(paths), randomRealError());
+            }
+
+            assertThat(levels(), equalTo(Collections.nCopies(MAX_WARNINGS_PER_WINDOW, Level.WARN)));
+        } finally {
+            IndexingFailuresDiagnosticListener.nanoTimeSupplier = originalNanoTimeSupplier;
+        }
+    }
+
     private void logFailure(IndexingFailuresDiagnosticListener listener, FailurePath path, Exception failure) {
         switch (path) {
             case INDEX_RESULT -> listener.postIndex(SHARD_ID, singleDocIndex(), failedResult(failure));
@@ -207,16 +240,20 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
         }
     }
 
+    private IndexingFailuresDiagnosticListener listener(WindowedRateLimiter limiter) {
+        return new IndexingFailuresDiagnosticListener(mockShard(), limiter);
+    }
+
     /**
      * The shard is mocked because a real {@link IndexShard} needs a full node environment, and the listener only reads
      * its routing entry, primary term and index settings.
      */
-    private IndexingFailuresDiagnosticListener listener(WindowedRateLimiter limiter) {
+    private IndexShard mockShard() {
         var shard = mock(IndexShard.class);
         when(shard.routingEntry()).thenReturn(shardRouting);
         when(shard.getOperationPrimaryTerm()).thenReturn(1L);
         when(shard.indexSettings()).thenReturn(INDEX_SETTINGS);
-        return new IndexingFailuresDiagnosticListener(shard, limiter);
+        return shard;
     }
 
     private WindowedRateLimiter newLimiter() {

@@ -21,6 +21,7 @@ import org.elasticsearch.index.engine.VersionConflictEngineException;
 
 import java.util.List;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 
 import static org.elasticsearch.core.Strings.format;
 
@@ -33,7 +34,14 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
 
     private static final Logger LOGGER = LogManager.getLogger(IndexingFailuresDiagnosticListener.class);
 
-    private static final WindowedRateLimiter SHARED_WARN_LIMITER = new WindowedRateLimiter(5, TimeValue.ONE_HOUR);
+    // Visible for testing, so that tests can control the clock of the node-wide limiter
+    static volatile LongSupplier nanoTimeSupplier = System::nanoTime;
+
+    private static final WindowedRateLimiter SHARED_WARN_LIMITER = new WindowedRateLimiter(
+        5,
+        TimeValue.ONE_HOUR,
+        () -> nanoTimeSupplier.getAsLong()
+    );
 
     private final IndexShard indexShard;
     private final WindowedRateLimiter warnLimiter;

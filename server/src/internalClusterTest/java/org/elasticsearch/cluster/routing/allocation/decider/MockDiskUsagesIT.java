@@ -229,9 +229,11 @@ public class MockDiskUsagesIT extends ESIntegTestCase {
             try {
                 prepareIndex("test").setId("3").setSource("foo", "bar").setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
             } catch (ClusterBlockException e) {
+                // the monitor may have skipped the refresh that reported the freed space, so request another
+                ClusterInfoServiceUtils.refresh(clusterInfoService);
                 throw new AssertionError("retrying", e);
             }
-        }, 20, TimeUnit.SECONDS);
+        });
         assertSearchHits(prepareSearch("test"), "1", "3");
     }
 

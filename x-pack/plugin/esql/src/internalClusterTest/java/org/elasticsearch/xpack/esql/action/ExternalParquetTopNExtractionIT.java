@@ -274,7 +274,7 @@ public class ExternalParquetTopNExtractionIT extends AbstractExternalDataSourceI
     public void testSortLimitUnsupportedDeferredListOfStructs() throws Exception {
         assumeFalse(
             "a list of structures is hidden where datasets describe nested columns",
-            EsqlCapabilities.Cap.NESTED_EXPAND_DATASET.isEnabled()
+            EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled()
         );
         String schema = """
             message test {

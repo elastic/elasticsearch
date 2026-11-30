@@ -53,7 +53,6 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
-import org.elasticsearch.index.mapper.Mapper;
 import org.elasticsearch.index.mapper.SeqNoFieldMapper;
 import org.elasticsearch.index.mapper.ShardBatchMapper;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
@@ -3941,18 +3940,20 @@ public class BatchBulkIT extends ESIntegTestCase {
     }
 
     public void testKeywordNormalizerBatchMatchesRowPath() throws IOException {
-        assertKeywordNormalizerBatchMatchesRowPath(IndexVersion.current());
+        assertKeywordNormalizerBatchMatchesRowPath(IndexVersion.current(), false);
     }
 
     // Strictly columnar indices make ignore_above inert from IGNORE_ABOVE_NO_OP_IN_COLUMNAR, so this runs on the last version before it.
     public void testKeywordNormalizerWithIgnoreAboveBatchMatchesRowPath() throws IOException {
-        assertKeywordNormalizerBatchMatchesRowPath(IndexVersionUtils.getPreviousVersion(IndexVersions.IGNORE_ABOVE_NO_OP_IN_COLUMNAR));
+        assertKeywordNormalizerBatchMatchesRowPath(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.IGNORE_ABOVE_NO_OP_IN_COLUMNAR),
+            true
+        );
     }
 
-    private void assertKeywordNormalizerBatchMatchesRowPath(IndexVersion indexVersion) throws IOException {
+    private void assertKeywordNormalizerBatchMatchesRowPath(IndexVersion indexVersion, boolean ignoreAboveActive) throws IOException {
         final String batched = "test-keyword-normalizer-batched";
         final String sequential = "test-keyword-normalizer-sequential";
-        final boolean ignoreAboveActive = Mapper.IgnoreAbove.isNoOp(IndexMode.COLUMNAR, indexVersion) == false;
 
         createKeywordNormalizerIndex(batched, indexVersion);
         createKeywordNormalizerIndex(sequential, indexVersion);

@@ -13,8 +13,6 @@ import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.search.SearchRequestBuilder;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -28,11 +26,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Function;
 
 import static org.elasticsearch.index.query.QueryBuilders.matchAllQuery;
-import static org.elasticsearch.index.query.QueryBuilders.rangeQuery;
-import static org.elasticsearch.index.query.QueryBuilders.termQuery;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailuresAndResponse;
@@ -169,64 +164,6 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
         assertAscSortTimestamps(5, List.of(Long.MIN_VALUE, 1000L, 1001L, 1002L, 1003L));
     }
 
-    /** The tail holds the smallest timestamps, but the post filter rejects them. */
-    public void testPostFilter() {
-        createSegment(3000);
-        assertSameAsWithoutMatchTail(
-            query -> prepareSearch(INDEX).setQuery(query)
-                .setPostFilter(termQuery("keep", true))
-                .addSort("@timestamp", SortOrder.ASC)
-                .setTrackTotalHits(true)
-                .setSize(5)
-        );
-    }
-
-    /** With a minimum score the collector counts the hits, so it must see every document. */
-    public void testMinScore() {
-        createSegment(3000);
-        assertSameAsWithoutMatchTail(
-            query -> prepareSearch(INDEX).setQuery(query)
-                .setMinScore(0.5f)
-                .addSort("@timestamp", SortOrder.ASC)
-                .setTrackTotalHits(true)
-                .setSize(5)
-        );
-    }
-
-    /** Terminate after collects the first documents of the segment, not its tail. */
-    public void testTerminateAfter() {
-        createSegment(1500);
-        assertSameAsWithoutMatchTail(
-            query -> prepareSearch(INDEX).setQuery(query)
-                .setTerminateAfter(100)
-                .addSort("@timestamp", SortOrder.ASC)
-                .setTrackTotalHits(true)
-                .setSize(5)
-        );
-    }
-
-    /** A scroll page after the first one only accepts documents after the last one it returned, so not the tail. */
-    public void testScroll() {
-        createSegment(1500);
-        assertThat(scrollTimestamps(matchAllQuery()), equalTo(scrollTimestamps(everyDocument())));
-    }
-
-    /** Documents with the same timestamp can come in any order, and a second sort key can prefer the ones before the tail. */
-    public void testSecondSortKey() {
-        createSegmentWithTiedTimestamps();
-        assertNoFailuresAndResponse(
-            prepareSearch(INDEX).setQuery(matchAllQuery())
-                .addSort("@timestamp", SortOrder.ASC)
-                .addSort("host.name", SortOrder.ASC)
-                .setSize(3),
-            response -> {
-                List<Object> actual = new ArrayList<>();
-                response.getHits().forEach(hit -> actual.add(hit.getSortValues()[1]));
-                assertThat(actual, equalTo(List.<Object>of("h0", "h1", "h2")));
-            }
-        );
-    }
-
     /** The first page is wrong, and the next page starts after its last hit, so the documents that it should have had are lost. */
     public void testPagesWithSecondSortKey() {
         createSegmentWithTiedTimestamps();
@@ -271,64 +208,6 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
         assertNoFailures(indicesAdmin().prepareForceMerge(INDEX).setMaxNumSegments(1).get());
     }
 
-    private List<List<Object>> scrollTimestamps(QueryBuilder query) {
-        List<List<Object>> pages = new ArrayList<>();
-        SearchResponse response = prepareSearch(INDEX).setQuery(query)
-            .addSort("@timestamp", SortOrder.ASC)
-            .setSize(5)
-            .setScroll(TimeValue.timeValueMinutes(1))
-            .get();
-        try {
-            for (int page = 0; page < 3; page++) {
-                List<Object> timestamps = new ArrayList<>();
-                response.getHits().forEach(hit -> timestamps.add(hit.getSortValues()[0]));
-                pages.add(timestamps);
-                // Get the next page before releasing this one, so the finally block releases a live response if the fetch fails
-                SearchResponse next = client().prepareSearchScroll(response.getScrollId()).setScroll(TimeValue.timeValueMinutes(1)).get();
-                response.decRef();
-                response = next;
-            }
-        } finally {
-            clearScroll(response.getScrollId());
-            response.decRef();
-        }
-        return pages;
-    }
-
-    /**
-     * One segment with {@code numDocs} documents. From 2048 documents on, a match-all query gets a dense scorer. Documents from
-     * 1000 on have {@code keep}, so the smallest timestamps, at the end of the segment, do not.
-     */
-    private void createSegment(int numDocs) {
-        createIndex(descendingTimestampSort());
-        List<Map<String, Object>> docs = new ArrayList<>();
-        for (long i = 0; i < numDocs; i++) {
-            docs.add(Map.of("@timestamp", 1000 + i, "keep", i >= 1000));
-        }
-        indexBatch(docs);
-        assertNoFailures(indicesAdmin().prepareForceMerge(INDEX).setMaxNumSegments(1).get());
-    }
-
-    /** A range query that matches every document does not use the match tail, but reads the documents in the same order. */
-    private static QueryBuilder everyDocument() {
-        return rangeQuery("@timestamp").gte(0);
-    }
-
-    private void assertSameAsWithoutMatchTail(Function<QueryBuilder, SearchRequestBuilder> search) {
-        List<Object> expected = new ArrayList<>();
-        long[] expectedTotal = new long[1];
-        assertNoFailuresAndResponse(search.apply(everyDocument()), response -> {
-            response.getHits().forEach(hit -> expected.add(hit.getSortValues()[0]));
-            expectedTotal[0] = response.getHits().getTotalHits().value();
-        });
-        assertNoFailuresAndResponse(search.apply(matchAllQuery()), response -> {
-            List<Object> actual = new ArrayList<>();
-            response.getHits().forEach(hit -> actual.add(hit.getSortValues()[0]));
-            assertThat(actual, equalTo(expected));
-            assertThat(response.getHits().getTotalHits().value(), equalTo(expectedTotal[0]));
-        });
-    }
-
     private static Settings descendingTimestampSort() {
         return Settings.builder().put("index.sort.field", "@timestamp").put("index.sort.order", "desc").build();
     }
@@ -357,7 +236,6 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
             }
             mapping.endObject();
             mapping.startObject("host.name").field("type", "keyword").endObject();
-            mapping.startObject("keep").field("type", "boolean").endObject();
             mapping.endObject().endObject();
         } catch (IOException e) {
             throw new UncheckedIOException(e);

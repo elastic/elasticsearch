@@ -4978,7 +4978,7 @@ public class EsqlCapabilities {
          * {@code DESCRIBE} reports the {@code original_types} and {@code suggested_cast} of an unsupported column, as the
          * columns of the response do.
          */
-        DESCRIBE_ORIGINAL_TYPES,
+        COLUMN_METADATA_DESCRIBE_ORIGINAL_TYPES,
 
         /**
          * Under {@code unmapped_fields="LOAD_ALL"}, a {@code FROM} subquery branch, or a {@code FORK} branch, that lacks a column which

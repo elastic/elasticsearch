@@ -113,6 +113,7 @@ id:keyword | items.sku:keyword | events.start:integer
 
 expandThroughAnAlias
 required_capability: nested_expand
+required_capability: nested_collection_column
 
 FROM nested_orders
 | EVAL o = items
@@ -130,6 +131,7 @@ id:keyword | o.sku:keyword | o.qty:long
 
 expandThroughARenamedAlias
 required_capability: nested_expand
+required_capability: nested_collection_column
 
 FROM nested_orders
 | EVAL o = items
@@ -147,6 +149,7 @@ id:keyword | p.sku:keyword
 
 expandAfterFork
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: fork_v9
 
 FROM nested_orders
@@ -164,6 +167,7 @@ id:keyword | items.sku:keyword | _fork:keyword
 
 expandAfterSubqueries
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: subquery_in_from_command
 
 FROM (FROM nested_orders | WHERE id == "1"), (FROM nested_orders | WHERE id == "3")
@@ -180,6 +184,7 @@ id:keyword | items.sku:keyword
 
 expandThroughARename
 required_capability: nested_expand
+required_capability: nested_collection_column
 
 FROM nested_orders
 | RENAME items AS i
@@ -197,6 +202,7 @@ id:keyword | i.sku:keyword | i.qty:long
 
 expandThroughAnAliasOfTheSameName
 required_capability: nested_expand
+required_capability: nested_collection_column
 
 FROM nested_orders
 | EVAL items = items
@@ -214,6 +220,7 @@ id:keyword | items.sku:keyword
 
 expandThroughAnAliasOfAnAlias
 required_capability: nested_expand
+required_capability: nested_collection_column
 
 FROM nested_orders
 | EVAL o = items
@@ -232,6 +239,7 @@ id:keyword | p.sku:keyword
 
 expandAfterFORKThroughAnAlias
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: fork_v9
 
 FROM nested_orders
@@ -250,6 +258,7 @@ id:keyword | o.sku:keyword | _fork:keyword
 
 expandAfterAnIndexAndASubquery
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: subquery_in_from_command
 
 FROM nested_orders, (FROM nested_orders | WHERE id == "1")
@@ -269,6 +278,7 @@ id:keyword | items.sku:keyword
 
 expandAfterASubqueryAndASubquery
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: subquery_in_from_command
 
 FROM (FROM nested_orders | WHERE id == "1"), (FROM nested_orders)
@@ -288,6 +298,7 @@ id:keyword | items.sku:keyword
 
 expandAfterKeepingTheAlias
 required_capability: nested_expand
+required_capability: nested_collection_column
 
 FROM nested_orders
 | EVAL o = items
@@ -306,6 +317,7 @@ id:keyword | o.sku:keyword
 
 expandAfterAFilterAfterFork
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: fork_v9
 
 FROM nested_orders
@@ -324,6 +336,7 @@ id:keyword | items.sku:keyword | _fork:keyword
 
 expandAfterAnEvalAfterSubqueries
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: subquery_in_from_command
 
 FROM (FROM nested_orders | WHERE id == "1"), (FROM nested_orders | WHERE id == "3")
@@ -341,6 +354,7 @@ id:keyword | z:integer | items.sku:keyword
 
 aliasOfACollectionIsNotAColumnOfAFork
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: fn_nested_any
 required_capability: fork_v9
 
@@ -358,6 +372,7 @@ id:keyword | _fork:keyword | big:boolean
 
 aliasOfACollectionIsNotAColumnOfSubqueries
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: fn_nested_any
 required_capability: subquery_in_from_command
 
@@ -373,6 +388,7 @@ id:keyword | big:boolean
 
 expandThroughARenameWhenUnmappedFieldsAreNullified
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: optional_fields_nullify_tech_preview
 
 SET unmapped_fields="nullify"\;
@@ -392,6 +408,7 @@ id:keyword | i.sku:keyword | i.qty:long
 
 expandAfterARenameBeforeAForkWhenUnmappedFieldsAreNullified
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: optional_fields_nullify_tech_preview
 required_capability: fork_v9
 
@@ -412,6 +429,7 @@ id:keyword | _fork:keyword | i.sku:keyword
 
 keptCollectionColumnInsideForkBranches
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: fn_nested_any
 required_capability: fork_v9
 
@@ -430,6 +448,7 @@ id:keyword | big:boolean | _fork:keyword
 
 keptCollectionColumnInsideForkBranchesWhenUnmappedFieldsAreNullified
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: fn_nested_any
 required_capability: fork_v9
 required_capability: optional_fields_nullify_tech_preview
@@ -450,6 +469,7 @@ id:keyword | big:boolean | _fork:keyword
 
 valueColumnOfAForkBranchKeepsTheNameOfACollectionColumnOfAnother
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: fn_nested_any
 required_capability: fork_v9
 
@@ -467,6 +487,7 @@ id:keyword | o:integer | big:boolean | _fork:keyword
 
 expandAfterSubqueriesNestedInASubqueryBehindAFilter
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: subquery_in_from_command
 
 FROM (FROM (FROM nested_orders | WHERE id == "1"), (FROM nested_orders | WHERE id == "3") | WHERE id != "x"), (FROM nested_orders | WHERE id == "2")
@@ -484,6 +505,7 @@ id:keyword | items.sku:keyword
 
 anyAfterSubqueriesNestedInASubqueryBehindAFilter
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: fn_nested_any
 required_capability: subquery_in_from_command
 
@@ -500,6 +522,7 @@ id:keyword
 
 expandThroughARenameWhenUnmappedFieldsAreLoaded
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: optional_fields_v5
 
 SET unmapped_fields="load"\;
@@ -519,6 +542,7 @@ id:keyword | i.sku:keyword | i.qty:long
 
 keptCollectionColumnBesideAWildcardWhenUnmappedFieldsAreLoaded
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: optional_fields_v5
 
 SET unmapped_fields="load"\;
@@ -540,6 +564,7 @@ id:keyword | z:keyword | o.sku:keyword
 
 droppedCollectionColumnWhenUnmappedFieldsAreLoaded
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: optional_fields_v5
 
 SET unmapped_fields="load"\;
@@ -561,6 +586,7 @@ null      | null
 
 anyMixedWithAColumnOfOneSubqueryAfterSubqueries
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: fn_nested_any
 required_capability: subquery_in_from_command
 
@@ -577,6 +603,7 @@ id:keyword
 
 evalOfNestedAnyAfterAnEarlierEvalOfTheSameNameAfterFork
 required_capability: nested_expand
+required_capability: nested_collection_column
 required_capability: fn_nested_any
 required_capability: fork_v9
 
@@ -595,6 +622,7 @@ id:keyword | hit:boolean | _fork:keyword
 
 expandThroughAnAliasAfterALaterColumnOfTheCollectionsName
 required_capability: nested_expand
+required_capability: nested_collection_column
 
 FROM nested_orders
 | EVAL o = items

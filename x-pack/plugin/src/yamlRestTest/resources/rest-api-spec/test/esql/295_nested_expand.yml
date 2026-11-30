@@ -560,8 +560,8 @@ setup:
         - method: POST
           path: /_query
           parameters: []
-          capabilities: [flattened_keys, fn_nested_any]
-      reason: "flattened keys are behind a feature flag"
+          capabilities: [flattened_keys, fn_nested_any, nested_collection_column]
+      reason: "flattened keys are behind a feature flag, and a nested collection column is not known to older nodes"
   - do:
       indices.create:
         index: ne_flattened_alias
@@ -1590,6 +1590,14 @@ setup:
 
 ---
 "A nested collection is a column that EVAL can name and NESTED_EXPAND can read":
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_collection_column]
+      reason: "a nested collection column is not known to older nodes"
   - do:
       allowed_warnings_regex:
         - "No limit defined, adding default limit of \\[.*\\]"
@@ -1606,6 +1614,14 @@ setup:
 
 ---
 "A column that names a nested collection is not a value":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_collection_column]
+      reason: "a nested collection column is not known to older nodes"
   - do:
       catch: /is a nested collection \[items\]/
       esql.query:

@@ -22,17 +22,15 @@ import org.elasticsearch.transport.TransportService;
 
 import java.util.List;
 
-/// Notifies all the search shards of a shard, including relocation targets, that a merge blob was uploaded, so they can prefetch it
-/// before the merge is published.
-public class TransportNewMergeBlobNotificationAction extends TransportBroadcastUnpromotableAction<
-    NewMergeBlobNotificationRequest,
-    ActionResponse.Empty> {
+/// Asks all the search shards of a shard, including initializing and relocation targets, to prefetch an uploaded merge blob before the
+/// merge is published.
+public class TransportPrefetchMergeBlobAction extends TransportBroadcastUnpromotableAction<PrefetchMergeBlobRequest, ActionResponse.Empty> {
 
-    public static final String NAME = "internal:admin/stateless/search/new/merge_blob";
+    public static final String NAME = "internal:admin/stateless/search/prefetch/merge_blob";
     public static final ActionType<ActionResponse.Empty> TYPE = new ActionType<>(NAME);
 
     @Inject
-    public TransportNewMergeBlobNotificationAction(
+    public TransportPrefetchMergeBlobAction(
         ClusterService clusterService,
         TransportService transportService,
         ShardStateAction shardStateAction,
@@ -44,17 +42,13 @@ public class TransportNewMergeBlobNotificationAction extends TransportBroadcastU
             transportService,
             shardStateAction,
             actionFilters,
-            NewMergeBlobNotificationRequest::new,
+            PrefetchMergeBlobRequest::new,
             EsExecutors.DIRECT_EXECUTOR_SERVICE
         );
     }
 
     @Override
-    protected void unpromotableShardOperation(
-        Task task,
-        NewMergeBlobNotificationRequest request,
-        ActionListener<ActionResponse.Empty> listener
-    ) {
+    protected void unpromotableShardOperation(Task task, PrefetchMergeBlobRequest request, ActionListener<ActionResponse.Empty> listener) {
         listener.onResponse(ActionResponse.Empty.INSTANCE);
     }
 

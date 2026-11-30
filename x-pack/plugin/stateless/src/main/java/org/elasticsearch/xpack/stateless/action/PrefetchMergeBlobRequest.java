@@ -22,18 +22,19 @@ import java.util.Objects;
 
 import static org.elasticsearch.action.ValidateActions.addValidationError;
 
-/// A request sent from an indexing shard to all its search shards, including relocation targets, once a large merged segment is uploaded
-/// as a [MergeBlob] and before the merge is published, so that the search shards can prefetch the merge blob.
+/// A request sent from an indexing shard to all its search shards, including initializing and relocation targets, once a large merged
+/// segment is uploaded as a [MergeBlob] on the object store and before the merge is published in a commit, so that the search shards can
+/// prefetch the merge blob and minimize cache misses once the merge is published.
 ///
 /// Merges which are small are uploaded within a BCC, don't get a merge blob, and do not send this request.
-public class NewMergeBlobNotificationRequest extends BroadcastUnpromotableRequest {
+public class PrefetchMergeBlobRequest extends BroadcastUnpromotableRequest {
 
     private final MergeBlob mergeBlob;
     private final long mergeBlobLengthBytes;
     /// Merged segment timestamp range, if it has one, for informing warming ratio and cache entry timestamp values used for cache pinning.
     private @Nullable final TimestampFieldValueRange timestampFieldValueRange;
 
-    public NewMergeBlobNotificationRequest(
+    public PrefetchMergeBlobRequest(
         final IndexShardRoutingTable indexShardRoutingTable,
         final MergeBlob mergeBlob,
         final long mergeBlobLengthBytes,
@@ -45,8 +46,9 @@ public class NewMergeBlobNotificationRequest extends BroadcastUnpromotableReques
         this.timestampFieldValueRange = timestampFieldValueRange;
     }
 
-    public NewMergeBlobNotificationRequest(final StreamInput in) throws IOException {
+    public PrefetchMergeBlobRequest(final StreamInput in) throws IOException {
         super(in);
+        // TODO(merge-blobs) Change this to BlobFileWithLength once it is not BCC specific
         mergeBlob = Blob.readFrom(in, MergeBlob.class);
         mergeBlobLengthBytes = in.readVLong();
         timestampFieldValueRange = in.readOptionalWriteable(TimestampFieldValueRange::new);
@@ -87,7 +89,7 @@ public class NewMergeBlobNotificationRequest extends BroadcastUnpromotableReques
 
     @Override
     public String toString() {
-        return "NewMergeBlobNotificationRequest{"
+        return "PrefetchMergeBlobRequest{"
             + "shardId="
             + shardId
             + ", mergeBlob="

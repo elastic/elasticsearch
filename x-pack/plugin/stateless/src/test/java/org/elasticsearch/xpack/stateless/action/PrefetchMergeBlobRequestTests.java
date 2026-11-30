@@ -30,7 +30,7 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
-public class NewMergeBlobNotificationRequestTests extends AbstractWireSerializingTestCase<NewMergeBlobNotificationRequestTests.Wrapper> {
+public class PrefetchMergeBlobRequestTests extends AbstractWireSerializingTestCase<PrefetchMergeBlobRequestTests.Wrapper> {
 
     @Override
     protected Writeable.Reader<Wrapper> instanceReader() {
@@ -39,7 +39,7 @@ public class NewMergeBlobNotificationRequestTests extends AbstractWireSerializin
 
     @Override
     protected Wrapper createTestInstance() {
-        final var request = new NewMergeBlobNotificationRequest(
+        final var request = new PrefetchMergeBlobRequest(
             indexShardRoutingTable(randomShardId()),
             randomMergeBlob(),
             randomMergeBlobLengthBytes(),
@@ -54,25 +54,25 @@ public class NewMergeBlobNotificationRequestTests extends AbstractWireSerializin
         final var request = instance.request;
         final var shardRoutingTable = indexShardRoutingTable(request.shardId());
         return new Wrapper(switch (between(0, 3)) {
-            case 0 -> new NewMergeBlobNotificationRequest(
+            case 0 -> new PrefetchMergeBlobRequest(
                 indexShardRoutingTable(randomValueOtherThan(request.shardId(), StatelessCompoundCommitTestUtils::randomShardId)),
                 request.getMergeBlob(),
                 request.getMergeBlobLengthBytes(),
                 request.getTimestampFieldValueRange()
             );
-            case 1 -> new NewMergeBlobNotificationRequest(
+            case 1 -> new PrefetchMergeBlobRequest(
                 shardRoutingTable,
                 randomValueOtherThan(request.getMergeBlob(), MergeBlobTests::randomMergeBlob),
                 request.getMergeBlobLengthBytes(),
                 request.getTimestampFieldValueRange()
             );
-            case 2 -> new NewMergeBlobNotificationRequest(
+            case 2 -> new PrefetchMergeBlobRequest(
                 shardRoutingTable,
                 request.getMergeBlob(),
-                randomValueOtherThan(request.getMergeBlobLengthBytes(), NewMergeBlobNotificationRequestTests::randomMergeBlobLengthBytes),
+                randomValueOtherThan(request.getMergeBlobLengthBytes(), PrefetchMergeBlobRequestTests::randomMergeBlobLengthBytes),
                 request.getTimestampFieldValueRange()
             );
-            case 3 -> new NewMergeBlobNotificationRequest(
+            case 3 -> new PrefetchMergeBlobRequest(
                 shardRoutingTable,
                 request.getMergeBlob(),
                 request.getMergeBlobLengthBytes(),
@@ -87,7 +87,7 @@ public class NewMergeBlobNotificationRequestTests extends AbstractWireSerializin
 
     public void testValidationFailsOnNonPositiveLength() {
         final long mergeBlobLengthBytes = randomLongBetween(Long.MIN_VALUE, 0L);
-        final var request = new NewMergeBlobNotificationRequest(
+        final var request = new PrefetchMergeBlobRequest(
             indexShardRoutingTable(randomShardId()),
             randomMergeBlob(),
             mergeBlobLengthBytes,
@@ -105,16 +105,16 @@ public class NewMergeBlobNotificationRequestTests extends AbstractWireSerializin
         assertThat(createTestInstance().request.failShardOnError(), is(false));
     }
 
-    /// Wraps a [NewMergeBlobNotificationRequest] to add the equality checks the request does not have.
+    /// Wraps a [PrefetchMergeBlobRequest] to add the equality checks the request does not have.
     static final class Wrapper implements Writeable {
-        private final NewMergeBlobNotificationRequest request;
+        private final PrefetchMergeBlobRequest request;
 
-        Wrapper(NewMergeBlobNotificationRequest request) {
+        Wrapper(PrefetchMergeBlobRequest request) {
             this.request = request;
         }
 
         Wrapper(StreamInput in) throws IOException {
-            this.request = new NewMergeBlobNotificationRequest(in);
+            this.request = new PrefetchMergeBlobRequest(in);
         }
 
         @Override

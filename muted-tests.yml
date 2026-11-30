@@ -705,10 +705,6 @@ tests:
   - :x-pack:plugin:ml:internalClusterTest
   method: testNodeChurnDuringRealtimeShouldRecoverAndKeepDatafeedStarted
   issue: https://github.com/elastic/elasticsearch/issues/166780
-- class: org.elasticsearch.xpack.esql.expression.function.aggregate.TopTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  issue: https://github.com/elastic/elasticsearch/issues/167247
 - class: org.elasticsearch.xpack.runtimefields.test.mapped.CoreWithMappedRuntimeFieldsIT
   tasks:
   - :x-pack:qa:runtime-fields:core-with-mapped:yamlRestTest

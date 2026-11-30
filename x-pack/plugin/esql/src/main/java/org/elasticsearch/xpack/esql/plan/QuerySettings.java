@@ -310,6 +310,22 @@ public final class QuerySettings {
         .build();
 
     @Param(
+        name = "mv_null_elements",
+        type = { "boolean" },
+        since = "9.7+",
+        description = "When enabled, multivalues may hold null elements, such as `[1, null, 3]`, and keep them in their position. "
+            + "When disabled, nothing in the query can produce one, so existing queries and data behave as before. "
+            + "Defaults to `false`."
+    )
+    // Snapshot builds only for now, so it has no cluster setting and no request body field yet: both are public contracts.
+    public static final QuerySettingDef<Boolean> MV_NULL_ELEMENTS = QuerySettingDef.bool("mv_null_elements")
+        .withDefault(false)
+        .withPreview()
+        .withSnapshotOnly()
+        .withTelemetryLabels(List.of("false", "true"), value -> Boolean.toString(Boolean.TRUE.equals(value)))
+        .build();
+
+    @Param(
         name = "exemplars",
         type = { "boolean", "map_param" },
         since = "9.7+",
@@ -357,6 +373,7 @@ public final class QuerySettings {
         PROJECT_ROUTING,
         TIME_ZONE,
         TIME_SERIES_REDUCE_PER_INDEX,
+        MV_NULL_ELEMENTS,
         UNMAPPED_FIELDS
     );
 

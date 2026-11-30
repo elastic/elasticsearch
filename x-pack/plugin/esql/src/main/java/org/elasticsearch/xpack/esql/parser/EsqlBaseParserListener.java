@@ -1553,6 +1553,36 @@ public interface EsqlBaseParserListener extends ParseTreeListener {
    */
   void exitStringArrayLiteral(EsqlBaseParser.StringArrayLiteralContext ctx);
   /**
+   * Enter a parse tree produced by {@link EsqlBaseParser#numericArrayElement}.
+   * @param ctx the parse tree
+   */
+  void enterNumericArrayElement(EsqlBaseParser.NumericArrayElementContext ctx);
+  /**
+   * Exit a parse tree produced by {@link EsqlBaseParser#numericArrayElement}.
+   * @param ctx the parse tree
+   */
+  void exitNumericArrayElement(EsqlBaseParser.NumericArrayElementContext ctx);
+  /**
+   * Enter a parse tree produced by {@link EsqlBaseParser#booleanArrayElement}.
+   * @param ctx the parse tree
+   */
+  void enterBooleanArrayElement(EsqlBaseParser.BooleanArrayElementContext ctx);
+  /**
+   * Exit a parse tree produced by {@link EsqlBaseParser#booleanArrayElement}.
+   * @param ctx the parse tree
+   */
+  void exitBooleanArrayElement(EsqlBaseParser.BooleanArrayElementContext ctx);
+  /**
+   * Enter a parse tree produced by {@link EsqlBaseParser#stringArrayElement}.
+   * @param ctx the parse tree
+   */
+  void enterStringArrayElement(EsqlBaseParser.StringArrayElementContext ctx);
+  /**
+   * Exit a parse tree produced by {@link EsqlBaseParser#stringArrayElement}.
+   * @param ctx the parse tree
+   */
+  void exitStringArrayElement(EsqlBaseParser.StringArrayElementContext ctx);
+  /**
    * Enter a parse tree produced by {@link EsqlBaseParser#booleanValue}.
    * @param ctx the parse tree
    */

@@ -9,11 +9,13 @@ package org.elasticsearch.xpack.esql.analysis;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.core.enrich.EnrichPolicy;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
@@ -36,6 +38,7 @@ import org.elasticsearch.xpack.esql.expression.function.vector.VectorSimilarityM
 import org.elasticsearch.xpack.esql.index.EsIndexGenerator;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
+import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -6107,6 +6110,25 @@ public class VerifierTests extends AnalyzerTestCase {
                 "FROM test | HIGHLIGHT \"search\" ON first_name",
                 containsString("HIGHLIGHT is not supported on every participating node")
             );
+    }
+
+    public void testNullElementsRequireSetting() {
+        defaultAnalyzer().error(
+            "ROW x = [1, null, 3]",
+            containsString("null elements in multivalues require [SET mv_null_elements = true]")
+        );
+    }
+
+    public void testNullElementsRejectedOnOlderTransportVersion() {
+        defaultAnalyzer().configuration(EsqlTestUtils.TEST_CFG.withSetting(QuerySettings.MV_NULL_ELEMENTS, true))
+            .minimumTransportVersion(TransportVersionUtils.randomVersionNotSupporting(Block.ESQL_MV_NULL_ELEMENTS))
+            .error("ROW x = [1, null, 3]", containsString("null elements in multivalues are not supported on every participating node"));
+    }
+
+    public void testNullElementsAllowedWithSetting() {
+        defaultAnalyzer().configuration(EsqlTestUtils.TEST_CFG.withSetting(QuerySettings.MV_NULL_ELEMENTS, true))
+            .minimumTransportVersion(TransportVersion.current())
+            .query("ROW x = [1, null, 3]");
     }
 
     public void testDenseVectorRejectedOnOlderTransportVersion() {

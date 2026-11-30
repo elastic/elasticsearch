@@ -86,9 +86,26 @@ constant
     | booleanValue                                                                      #booleanLiteral
     | parameter                                                                         #inputParameter
     | string                                                                            #stringLiteral
-    | OPENING_BRACKET numericValue (COMMA numericValue)* CLOSING_BRACKET                #numericArrayLiteral
-    | OPENING_BRACKET booleanValue (COMMA booleanValue)* CLOSING_BRACKET                #booleanArrayLiteral
-    | OPENING_BRACKET string (COMMA string)* CLOSING_BRACKET                            #stringArrayLiteral
+    | OPENING_BRACKET numericArrayElement (COMMA numericArrayElement)* CLOSING_BRACKET  #numericArrayLiteral
+    | OPENING_BRACKET booleanArrayElement (COMMA booleanArrayElement)* CLOSING_BRACKET  #booleanArrayLiteral
+    | OPENING_BRACKET stringArrayElement (COMMA stringArrayElement)* CLOSING_BRACKET    #stringArrayLiteral
+    ;
+
+// An element of a multivalue literal may be null; the verifier refuses one unless the mv_null_elements setting is on.
+// The builder rejects a literal whose elements are all null, which has no type.
+numericArrayElement
+    : numericValue
+    | NULL
+    ;
+
+booleanArrayElement
+    : booleanValue
+    | NULL
+    ;
+
+stringArrayElement
+    : string
+    | NULL
     ;
 
 booleanValue

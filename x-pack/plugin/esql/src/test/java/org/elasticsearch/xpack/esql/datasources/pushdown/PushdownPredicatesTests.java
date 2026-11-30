@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.expression.MultivalueLiteralWithNulls;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvGreater;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
@@ -102,9 +103,10 @@ public class PushdownPredicatesTests extends ESTestCase {
         assertTrue(PushdownPredicates.isMvIntersects(new MvIntersects(SRC, field("host", DataType.KEYWORD), list("a", "b")), SUPPORTED));
     }
 
-    public void testMvIntersectsDeclinesAllNullList() {
-        Literal allNull = new Literal(SRC, Arrays.asList(null, null), DataType.KEYWORD);
-        assertFalse(PushdownPredicates.isMvIntersects(new MvIntersects(SRC, field("host", DataType.KEYWORD), allNull), SUPPORTED));
+    public void testMvIntersectsDeclinesListWithNullElements() {
+        // A list holding a null is not a Literal but a MultivalueLiteralWithNulls, which is no constant to push.
+        MultivalueLiteralWithNulls withNull = new MultivalueLiteralWithNulls(SRC, Arrays.asList(null, "a"), DataType.KEYWORD);
+        assertFalse(PushdownPredicates.isMvIntersects(new MvIntersects(SRC, field("host", DataType.KEYWORD), withNull), SUPPORTED));
     }
 
     public void testMvIntersectsDeclinesToLowerWrappedField() {

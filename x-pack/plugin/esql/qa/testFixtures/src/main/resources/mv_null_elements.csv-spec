@@ -1,0 +1,102 @@
+// Multivalues holding null elements, written as [1, null, 3], with the mv_null_elements setting on. Snapshot builds only.
+
+rowKeepsNullElements
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [1, null, 3]
+;
+
+x:integer
+[1, null, 3]
+;
+
+rowKeepsNullElementsInStrings
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW s = ["a", null, "b"]
+;
+
+s:keyword
+[a, null, b]
+;
+
+passThroughCommandsKeepNullElements
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [1, null, 3], y = 2
+| EVAL z = x
+| WHERE y > 1
+| KEEP z
+| LIMIT 10
+;
+
+z:integer
+[1, null, 3]
+;
+
+isNullIsFalseForRowWithNullElement
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [1, null]
+| EVAL n = x IS NULL, nn = x IS NOT NULL
+| KEEP n, nn
+;
+
+n:boolean | nn:boolean
+false     | true
+;
+
+// A null element is an element: [-5, null] is a multivalue, which a single-value function rejects as for [-5, 7].
+singleValueFunctionRejectsMultivalue
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [-5, null]
+| EVAL a = ABS(x)
+| KEEP a
+;
+warning:Line 3:12: evaluation of [ABS(x)] failed, treating result as null. Only first 20 failures recorded.
+warning:Line 3:12: java.lang.IllegalArgumentException: single-value function encountered multi-value
+
+a:integer
+null
+;
+
+coalesceKeepsNullElements
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [1, null]
+| EVAL c = COALESCE(x, [9])
+| KEEP c
+;
+
+c:integer
+[1, null]
+;
+
+mvExpandNullElementIsNullRow
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [1, null, 3]
+| MV_EXPAND x
+;
+
+x:integer
+1
+null
+3
+;
+
+// SORT does not yet carry null elements in the columns it sorts along: it reads them as values. Parked until it does.
+sortCarriesNullElements-Ignore
+required_capability: mv_null_elements
+SET mv_null_elements=true\;
+ROW x = [1, null, 3], y = [2, 1]
+| MV_EXPAND y
+| SORT y
+| KEEP x, y
+;
+
+x:integer       | y:integer
+[1, null, 3]    | 1
+[1, null, 3]    | 2
+;

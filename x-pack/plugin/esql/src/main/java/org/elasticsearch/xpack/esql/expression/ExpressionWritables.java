@@ -183,6 +183,7 @@ public class ExpressionWritables {
         entries.add(UnmappedFieldsAttribute.EXPRESSION_ENTRY);
         entries.add(UnsupportedAttribute.EXPRESSION_ENTRY);
         entries.add(Order.ENTRY);
+        entries.add(MultivalueLiteralWithNulls.ENTRY);
         return entries;
     }
 

@@ -651,12 +651,17 @@ public final class CsvTestUtils {
                         }
                         // split on commas but ignoring escaped commas
                         String[] multiValues = value.substring(1, value.length() - 1).split(COMMA_ESCAPING_REGEX);
-                        if (multiValues.length == 1) {
+                        if (multiValues.length == 1 && multiValues[0].trim().equalsIgnoreCase(NULL_VALUE) == false) {
                             rowValues.add(columnTypes.get(i).convert(multiValues[0].replace(ESCAPED_COMMA_SEQUENCE, ",")));
                             continue;
                         }
                         List<Object> listOfMvValues = new ArrayList<>();
                         for (String mvValue : multiValues) {
+                            if (mvValue.trim().equalsIgnoreCase(NULL_VALUE)) {
+                                // A null element inside a multivalue, as in [1, null, 3].
+                                listOfMvValues.add(null);
+                                continue;
+                            }
                             try {
                                 listOfMvValues.add(columnTypes.get(i).convert(mvValue.trim().replace(ESCAPED_COMMA_SEQUENCE, ",")));
                             } catch (IllegalArgumentException e) {

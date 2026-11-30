@@ -4,26 +4,29 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-google-drive.html
 ---
 
-# Elastic Google Drive connector reference [es-connectors-google-drive]
+# Elastic Google Drive content crawler reference [es-connectors-google-drive]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 
-The *Elastic Google Drive connector* is a [connector](/reference/search-connectors/index.md) for [Google Drive](https://www.google.com/drive). This connector is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
+The *Elastic Google Drive content crawler* is a [content crawler](/reference/search-connectors/index.md) for [Google Drive](https://www.google.com/drive). This content crawler is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
 
-View the [**source code** for this connector](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/google_drive) (branch *main*, compatible with Elastic *9.0*).
+View the [**source code** for this content crawler](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/google_drive) (branch *main*, compatible with Elastic *9.0*).
 
-## **Self-managed connector** [es-connectors-google-drive-connector-client-reference]
+## **Self-managed content crawler** [es-connectors-google-drive-connector-client-reference]
 
 ### Availability and prerequisites [es-connectors-google-drive-client-availability-and-prerequisites]
 
-This connector is available as a self-managed connector. To use this connector, satisfy all [self-managed connector requirements](/reference/search-connectors/self-managed-connectors.md).
+This content crawler is available as a self-managed content crawler. To use this content crawler, satisfy all [self-managed content crawler requirements](/reference/search-connectors/self-managed-connectors.md).
 
 
 ### Usage [es-connectors-google-drive-client-usage]
 
-To use this connector as a **self-managed connector**, see [*Self-managed connectors*](/reference/search-connectors/self-managed-connectors.md) For additional usage operations, see [*Connectors UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
+To use this content crawler as a **self-managed content crawler**, see [*Self-managed content crawlers*](/reference/search-connectors/self-managed-connectors.md) For additional usage operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 
-### Connector authentication prerequisites [es-connectors-google-drive-client-connector-authentication-prerequisites]
+### Content crawler authentication prerequisites [es-connectors-google-drive-client-connector-authentication-prerequisites]
 
 Before syncing any data from Google Drive, you need to create a [service account](https://cloud.google.com/iam/docs/service-account-overview) with appropriate access to Google Drive API.
 
@@ -70,7 +73,7 @@ This step is **required** when **Use domain-wide delegation for data sync** or *
     * `https://www.googleapis.com/auth/drive.readonly`
     * `https://www.googleapis.com/auth/drive.metadata.readonly`
 
-    This step allows the connector to:
+    This step allows the content crawler to:
 
     * access user data and their group memberships in a Google Workspace organization
     * access Google Drive data in drives associated to Google Workspace members
@@ -97,7 +100,7 @@ The following configuration fields are required:
 :   Required when domain-wide delegation for data sync is enabled. Provide the Google Workspace user email for discovery and syncing of shared drives. Only the shared drives this user has access to will be synced.
 
 `use_document_level_security`
-:   Toggle to enable [document level security (DLS](/reference/search-connectors/document-level-security.md). DLS is supported for the Google Drive connector. When enabled:
+:   Toggle to enable [document level security (DLS](/reference/search-connectors/document-level-security.md). DLS is supported for the Google Drive content crawler. When enabled:
 
     * Full syncs will fetch access control lists for each document and store them in the `_allow_access_control` field.
     * Access control syncs will fetch users' access control lists and store them in a separate index.
@@ -115,7 +118,7 @@ The following configuration fields are required:
 
 ### Deployment using Docker [es-connectors-google-drive-client-deployment-using-docker]
 
-You can deploy the Google Drive connector as a self-managed connector using Docker. Follow these instructions.
+You can deploy the Google Drive content crawler as a self-managed content crawler using Docker. Follow these instructions.
 
 ::::{dropdown} Step 1: Download sample configuration file
 Download the sample configuration file. You can either download it manually or run the following command:
@@ -130,14 +133,14 @@ Remember to update the `--output` argument value if your directory name is diffe
 ::::
 
 
-::::{dropdown} Step 2: Update the configuration file for your self-managed connector
+::::{dropdown} Step 2: Update the configuration file for your self-managed content crawler
 Update the configuration file with the following settings to match your environment:
 
 * `elasticsearch.host`
 * `elasticsearch.api_key`
 * `connectors`
 
-If you’re running the connector service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
+If you’re running the content crawler service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
 
 ```yaml
 # When connecting to your cloud deployment you should edit the host value
@@ -159,7 +162,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Connector Service using the following command:
+Run the Docker image with the Content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::
@@ -172,7 +175,7 @@ Refer to [`DOCKER.md`](https://github.com/elastic/connectors/tree/main/docs/DOCK
 Find all available Docker images in the [official registry](https://www.docker.elastic.co/r/integrations/elastic-connectors).
 
 ::::{tip}
-We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the connectors service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
+We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the content crawler service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
 
 ::::
 
@@ -180,7 +183,7 @@ We also have a quickstart self-managed option using Docker Compose, so you can s
 
 ### Documents and syncs [es-connectors-google-drive-client-documents-and-syncs]
 
-The connector will fetch all files and folders the service account has access to.
+The content crawler will fetch all files and folders the service account has access to.
 
 It will attempt to extract the content from Google Suite documents (Google Docs, Google Sheets and Google Slides) and regular files.
 
@@ -194,24 +197,24 @@ It will attempt to extract the content from Google Suite documents (Google Docs,
 
 #### Sync types [es-connectors-google-drive-client-sync-types]
 
-[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all connectors.
+[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all content crawlers.
 
-This connector also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
+This content crawler also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
 
 
 ### Sync rules [es-connectors-google-drive-client-sync-rules]
 
-[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all connectors and are available by default.
+[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all content crawlers and are available by default.
 
-Advanced sync rules are not available for this connector in the present version. Currently filtering is controlled via ingest pipelines.
+Advanced sync rules are not available for this content crawler in the present version. Currently filtering is controlled via ingest pipelines.
 
 
 ### Document level security [es-connectors-google-drive-client-document-level-security]
 
-Document level security (DLS) enables you to restrict access to documents based on a user’s permissions. Refer to [configuration](#es-connectors-google-drive-client-configuration) on this page for how to enable DLS for this connector.
+Document level security (DLS) enables you to restrict access to documents based on a user’s permissions. Refer to [configuration](#es-connectors-google-drive-client-configuration) on this page for how to enable DLS for this content crawler.
 
 ::::{note}
-Refer to [DLS in Search Applications](/reference/search-connectors/es-dls-e2e-guide.md) to learn how to ingest data from a connector with DLS enabled, when building a search application. The example uses SharePoint Online as the data source, but the same steps apply to every connector.
+Refer to [DLS in Search Applications](/reference/search-connectors/es-dls-e2e-guide.md) to learn how to ingest data from a content crawler with DLS enabled, when building a search application. The example uses SharePoint Online as the data source, but the same steps apply to every content crawler.
 
 ::::
 
@@ -224,9 +227,9 @@ See [Content extraction](/reference/search-connectors/es-connectors-content-extr
 
 ### End-to-end testing [es-connectors-google-drive-client-end-to-end-testing]
 
-The connector framework enables operators to run functional tests against a real data source. Refer to [Connector testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
+The connector framework enables operators to run functional tests against a real data source. Refer to [Content crawler testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
 
-To perform E2E testing for the Google Drive connector, run the following command:
+To perform E2E testing for the Google Drive content crawler, run the following command:
 
 ```shell
 make ftest NAME=google_drive
@@ -241,7 +244,7 @@ make ftest NAME=google_drive DATA_SIZE=small
 
 ### Known issues [es-connectors-google-drive-client-known-issues]
 
-There are currently no known issues for this connector.
+There are currently no known issues for this content crawler.
 
 
 ### Troubleshooting [es-connectors-google-drive-client-troubleshooting]

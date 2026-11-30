@@ -4,30 +4,33 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-mongodb.html
 ---
 
-# Elastic MongoDB connector reference [es-connectors-mongodb]
+# Elastic MongoDB content crawler reference [es-connectors-mongodb]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 
-The *Elastic MongoDB connector* is a [connector](/reference/search-connectors/index.md) for [MongoDB](https://www.mongodb.com) data sources. This connector is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
+The *Elastic MongoDB content crawler* is a [content crawler](/reference/search-connectors/index.md) for [MongoDB](https://www.mongodb.com) data sources. This content crawler is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
 
-View the [**source code** for this connector](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/mongo) (branch *main*, compatible with Elastic *9.0*).
+View the [**source code** for this content crawler](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/mongo) (branch *main*, compatible with Elastic *9.0*).
 
-## **Self-managed connector** [es-connectors-mongodb-connector-client-reference]
+## **Self-managed content crawler** [es-connectors-mongodb-connector-client-reference]
 
 ### Availability and prerequisites [es-connectors-mongodb-client-prerequisites]
 
-This connector is also available as a **self-managed connector** from the **Elastic connector framework**. To use this connector as a self-managed connector, satisfy all [self-managed connector requirements](/reference/search-connectors/self-managed-connectors.md).
+This content crawler is also available as a **self-managed content crawler** from the **Elastic connector framework**. To use this content crawler as a self-managed content crawler, satisfy all [self-managed content crawler requirements](/reference/search-connectors/self-managed-connectors.md).
 
 
 ### Compatibility [es-connectors-mongodb-client-compatibility]
 
-This connector is compatible with **MongoDB Atlas** and **MongoDB 3.6 and later**.
+This content crawler is compatible with **MongoDB Atlas** and **MongoDB 3.6 and later**.
 
 The data source and your Elastic deployment must be able to communicate with each other over a network.
 
 
 ### Configuration [es-connectors-mongodb-client-configuration]
 
-The following configuration fields are required to set up the connector:
+The following configuration fields are required to set up the content crawler:
 
 `host`
 :   The URI of the MongoDB host. Examples:
@@ -37,13 +40,13 @@ The following configuration fields are required to set up the connector:
 
 
 `user`
-:   The MongoDB username the connector will use.
+:   The MongoDB username the content crawler will use.
 
-    The user must have access to the configured database and collection. You may want to create a dedicated, read-only user for each connector.
+    The user must have access to the configured database and collection. You may want to create a dedicated, read-only user for each content crawler.
 
 
 `password`
-:   The MongoDB password the connector will use.
+:   The MongoDB password the content crawler will use.
 
 ::::{note}
 Anonymous authentication is supported for *testing purposes only*, but should not be used in production. Omit the username and password, to use default values.
@@ -101,20 +104,20 @@ The `DATETIME_AUTO` option can produce mixed types for the same field (date stri
 
 
 
-### Create a MongoDB connector [es-connectors-mongodb-create-connector-client]
+### Create a MongoDB content crawler [es-connectors-mongodb-create-connector-client]
 
 
 #### Use the UI [es-connectors-mongodb-client-create-use-the-ui]
 
-To create a new MongoDB connector:
+To create a new MongoDB content crawler:
 
-1. In the Kibana UI, search for "connectors" using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects) and choose the "Elasticsearch" connectors.
-2. Follow the instructions to create a new  **MongoDB** self-managed connector.
+1. In the {{kib}} UI, find **{{content-crawlers-app}}** using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler**.
+2. Follow the instructions to create a new  **MongoDB** self-managed content crawler.
 
 
 #### Use the API [es-connectors-mongodb-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed MongoDB self-managed connector.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed MongoDB self-managed content crawler.
 
 For example:
 
@@ -128,14 +131,14 @@ PUT _connector/my-mongodb-connector
 ```
 % TEST[skip:can’t test in isolation]
 
-:::::{dropdown} You’ll also need to create an API key for the connector to use.
+:::::{dropdown} You’ll also need to create an API key for the content crawler to use.
 ::::{note}
 The user needs the cluster privileges `manage_api_key`, `manage_connector` and `write_connector_secrets` to generate API keys programmatically.
 
 ::::
 
 
-To create an API key for the connector:
+To create an API key for the content crawler:
 
 1. Run the following command, replacing values where indicated. Note the `encoded` return values from the response:
 
@@ -177,7 +180,7 @@ Refer to the [{{es}} API documentation](https://www.elastic.co/docs/api/doc/elas
 
 ### Usage [es-connectors-mongodb-client-usage]
 
-To use this connector as a **self-managed connector**, see [*Self-managed connectors*](/reference/search-connectors/self-managed-connectors.md) For additional usage operations, see [*Connectors UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
+To use this content crawler as a **self-managed content crawler**, see [*Self-managed content crawlers*](/reference/search-connectors/self-managed-connectors.md) For additional usage operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 
 ### Known issues [es-connectors-mongodb-client-known-issues]
@@ -185,7 +188,7 @@ To use this connector as a **self-managed connector**, see [*Self-managed connec
 
 #### SSL must be enabled for MongoDB Atlas [es-connectors-mongodb-client-known-issues-ssl-tls-812]
 
-* A bug introduced in **8.12.0** causes the connector to fail to sync Mongo **Atlas** urls (`mongo+srv`) unless SSL/TLS is enabled.
+* A bug introduced in **8.12.0** causes the content crawler to fail to sync Mongo **Atlas** urls (`mongo+srv`) unless SSL/TLS is enabled.
 
 
 #### Expressions and variables in aggregation pipelines [es-connectors-mongodb-client-known-issues-expressions-and-variables-in-aggregation-pipelines]
@@ -243,7 +246,7 @@ Correct (usage of [$$NOW](https://www.mongodb.com/docs/manual/reference/aggregat
 
 #### Connecting with self-signed or custom CA TLS Cert [es-connectors-mongodb-client-known-issues-tls-with-invalid-cert]
 
-Currently, the MongoDB connector does not support working with self-signed or custom CA certs when connecting to your self-managed MongoDB host.
+Currently, the MongoDB content crawler does not support working with self-signed or custom CA certs when connecting to your self-managed MongoDB host.
 
 ::::{warning}
 The following workaround should not be used in production.
@@ -262,15 +265,15 @@ The full host in this example will look like this:
 
 #### Docker image errors out for versions 8.12.0 and 8.12.1 [es-connectors-mongodb-known-issues-docker-image-fails]
 
-A bug introduced in **8.12.0** causes the Connectors docker image to error out if run using MongoDB as its source. The command line will output the error `cannot import name 'coroutine' from 'asyncio'`. *** This issue is fixed in versions *8.12.2** and **8.13.0**. ** This bug does not affect Elastic managed connectors.
+A bug introduced in **8.12.0** causes the Content crawlers docker image to error out if run using MongoDB as its source. The command line will output the error `cannot import name 'coroutine' from 'asyncio'`. *** This issue is fixed in versions *8.12.2** and **8.13.0**. ** This bug does not affect Elastic managed content crawlers.
 
 #### UUIDs are not correctly deserialized, causing problems with ingesting documents into Elasticsearch
 
 MongoDB has special handling of UUID type: there is a legacy and a modern approach. You can read [official docs](https://pymongo.readthedocs.io/en/stable/examples/uuid.html) about the details.
 
-With connector framework version 9.0.3, we improved how standard UUIDs are handled. Now, the MongoDB connector can correctly deserialize UUIDs into valid Elasticsearch values. However, for legacy UUIDs or older connector versions, you might need to adjust the connection string to specify the UUID representation.
+With connector framework version 9.0.3, we improved how standard UUIDs are handled. Now, the MongoDB content crawler can correctly deserialize UUIDs into valid Elasticsearch values. However, for legacy UUIDs or older content crawler versions, you might need to adjust the connection string to specify the UUID representation.
 
-For example, if you are using the modern UUID representation, adding the `uuidRepresentation=standard` query parameter to the MongoDB connection URI in the `host` Rich Configurable Field will allow the connector to properly handle UUIDs. With this change, the full `host` Rich Configurable Field value could look like this:`mongodb+srv://my_username:my_password@cluster0.mongodb.net/mydb?w=majority&uuidRepresentation=standard`
+For example, if you are using the modern UUID representation, adding the `uuidRepresentation=standard` query parameter to the MongoDB connection URI in the `host` Rich Configurable Field will allow the content crawler to properly handle UUIDs. With this change, the full `host` Rich Configurable Field value could look like this:`mongodb+srv://my_username:my_password@cluster0.mongodb.net/mydb?w=majority&uuidRepresentation=standard`
 
 If you’re using a legacy UUID representation, you should adjust the connection URI accordingly. For example:
 
@@ -280,7 +283,7 @@ If you’re using a legacy UUID representation, you should adjust the connection
 
 You can find a full explanation in the [official docs](https://pymongo.readthedocs.io/en/stable/examples/uuid.html#configuring-a-uuid-representation).
 
-See [Known issues](/release-notes/known-issues.md) for any issues affecting all connectors.
+See [Known issues](/release-notes/known-issues.md) for any issues affecting all content crawlers.
 
 ### Troubleshooting [es-connectors-mongodb-client-troubleshooting]
 
@@ -294,7 +297,7 @@ See [Security](/reference/search-connectors/es-connectors-security.md).
 
 ### Deployment using Docker [es-connectors-mongodb-client-docker]
 
-You can deploy the MongoDB connector as a self-managed connector using Docker. Follow these instructions.
+You can deploy the MongoDB content crawler as a self-managed content crawler using Docker. Follow these instructions.
 
 ::::{dropdown} Step 1: Download sample configuration file
 Download the sample configuration file. You can either download it manually or run the following command:
@@ -309,14 +312,14 @@ Remember to update the `--output` argument value if your directory name is diffe
 ::::
 
 
-::::{dropdown} Step 2: Update the configuration file for your self-managed connector
+::::{dropdown} Step 2: Update the configuration file for your self-managed content crawler
 Update the configuration file with the following settings to match your environment:
 
 * `elasticsearch.host`
 * `elasticsearch.api_key`
 * `connectors`
 
-If you’re running the connector service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
+If you’re running the content crawler service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
 
 ```yaml
 # When connecting to your cloud deployment you should edit the host value
@@ -338,7 +341,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Connector Service using the following command:
+Run the Docker image with the Content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::
@@ -351,7 +354,7 @@ Refer to [`DOCKER.md`](https://github.com/elastic/connectors/tree/main/docs/DOCK
 Find all available Docker images in the [official registry](https://www.docker.elastic.co/r/integrations/elastic-connectors).
 
 ::::{tip}
-We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the connectors service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
+We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the content crawler service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
 
 ::::
 
@@ -359,12 +362,12 @@ We also have a quickstart self-managed option using Docker Compose, so you can s
 
 ### Documents and syncs [es-connectors-mongodb-client-syncs]
 
-The following describes the default syncing behavior for this connector. Use [sync rules](/reference/search-connectors/es-sync-rules.md) and [ingest pipelines](docs-content://solutions/search/ingest-for-search.md) to customize syncing for specific indices.
+The following describes the default syncing behavior for this content crawler. Use [sync rules](/reference/search-connectors/es-sync-rules.md) and [ingest pipelines](docs-content://solutions/search/ingest-for-search.md) to customize syncing for specific indices.
 
 All documents in the configured MongoDB database and collection are extracted and transformed into documents in your Elasticsearch index.
 
-* The connector creates one **Elasticsearch document** for each MongoDB document in the configured database and collection.
-* For each document, the connector transforms each MongoDB field into an **Elasticsearch field**.
+* The content crawler creates one **Elasticsearch document** for each MongoDB document in the configured database and collection.
+* For each document, the content crawler transforms each MongoDB field into an **Elasticsearch field**.
 * For each field, Elasticsearch [dynamically determines the **data type**^](docs-content://manage-data/data-store/mapping/dynamic-mapping.md).
 
 This results in Elasticsearch documents that closely match the original MongoDB documents.
@@ -390,9 +393,9 @@ This is recursive, because embedded documents can themselves contain embedded do
 
 ### Sync rules [es-connectors-mongodb-client-sync-rules]
 
-The following sections describe [Sync rules](/reference/search-connectors/es-sync-rules.md) for this connector.
+The following sections describe [Sync rules](/reference/search-connectors/es-sync-rules.md) for this content crawler.
 
-[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all connectors and are available by default.
+[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all content crawlers and are available by default.
 
 [Advanced rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-advanced) for MongoDB can be used to express either `find` queries or aggregation pipelines. They can also be used to tune options available when issuing these queries/pipelines.
 
@@ -507,12 +510,12 @@ Where the available options are:
 
 ### Migrating from the Ruby connector framework [es-connectors-mongodb-client-migration-from-ruby]
 
-As part of the 8.8.0 release the MongoDB connector was moved from the [Ruby connectors framework](https://github.com/elastic/connectors/tree/main) to the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
+As part of the 8.8.0 release the MongoDB content crawler was moved from the [Ruby connectors framework](https://github.com/elastic/connectors/tree/main) to the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
 
 This change introduces minor formatting modifications to data ingested from MongoDB:
 
 1. Nested object id field name has changed from "_id" to "id". For example, if you had a field "customer._id", this will now be named "customer.id".
 2. Date format has changed from `YYYY-MM-DD'T'HH:mm:ss.fff'Z'` to `YYYY-MM-DD'T'HH:mm:ss`
 
-If your MongoDB connector stopped working after migrating from 8.7.x to 8.8.x, read the workaround outlined in [Known issues](/release-notes/known-issues.md). If that does not work, we recommend deleting the search index attached to this connector and re-creating a MongoDB connector from scratch.
+If your MongoDB content crawler stopped working after migrating from 8.7.x to 8.8.x, read the workaround outlined in [Known issues](/release-notes/known-issues.md). If that does not work, we recommend deleting the search index attached to this content crawler and re-creating a MongoDB content crawler from scratch.
 

@@ -4,38 +4,41 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-onedrive.html
 ---
 
-# Elastic OneDrive connector reference [es-connectors-onedrive]
+# Elastic OneDrive content crawler reference [es-connectors-onedrive]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 
-The *Elastic OneDrive connector* is a [connector](/reference/search-connectors/index.md) for OneDrive. This connector is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
+The *Elastic OneDrive content crawler* is a [content crawler](/reference/search-connectors/index.md) for OneDrive. This content crawler is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
 
-View the [**source code** for this connector](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/onedrive) (branch *main*, compatible with Elastic *9.0*).
+View the [**source code** for this content crawler](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/onedrive) (branch *main*, compatible with Elastic *9.0*).
 
-## **Self-managed connector** [es-connectors-onedrive-connector-client-reference]
+## **Self-managed content crawler** [es-connectors-onedrive-connector-client-reference]
 
 ### Availability and prerequisites [es-connectors-onedrive-client-availability-prerequisites]
 
-This connector is available as a self-managed connector.
+This content crawler is available as a self-managed content crawler.
 
-This self-managed connector is compatible with Elastic versions **8.10.0+**.
+This self-managed content crawler is compatible with Elastic versions **8.10.0+**.
 
-To use this connector, satisfy all [self-managed connector requirements](/reference/search-connectors/self-managed-connectors.md).
+To use this content crawler, satisfy all [self-managed content crawler requirements](/reference/search-connectors/self-managed-connectors.md).
 
 
-### Create a OneDrive connector [es-connectors-onedrive-create-connector-client]
+### Create a OneDrive content crawler [es-connectors-onedrive-create-connector-client]
 
 
 #### Use the UI [es-connectors-onedrive-client-create-use-the-ui]
 
-To create a new OneDrive connector:
+To create a new OneDrive content crawler:
 
-1. In the Kibana UI, search for "connectors" using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects) and choose the "Elasticsearch" connectors.
-2. Follow the instructions to create a new  **OneDrive** self-managed connector.
+1. In the {{kib}} UI, find **{{content-crawlers-app}}** using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler**.
+2. Follow the instructions to create a new  **OneDrive** self-managed content crawler.
 
 
 #### Use the API [es-connectors-onedrive-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed OneDrive self-managed connector.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed OneDrive self-managed content crawler.
 
 For example:
 
@@ -49,14 +52,14 @@ PUT _connector/my-onedrive-connector
 ```
 % TEST[skip:can’t test in isolation]
 
-:::::{dropdown} You’ll also need to create an API key for the connector to use.
+:::::{dropdown} You’ll also need to create an API key for the content crawler to use.
 ::::{note}
 The user needs the cluster privileges `manage_api_key`, `manage_connector` and `write_connector_secrets` to generate API keys programmatically.
 
 ::::
 
 
-To create an API key for the connector:
+To create an API key for the content crawler:
 
 1. Run the following command, replacing values where indicated. Note the `encoded` return values from the response:
 
@@ -98,7 +101,7 @@ Refer to the [{{es}} API documentation](https://www.elastic.co/docs/api/doc/elas
 
 ### Usage [es-connectors-onedrive-client-usage]
 
-For additional operations, see [*Connectors UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
+For additional operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 
 #### Connecting to OneDrive [es-connectors-onedrive-client-usage-connection]
@@ -123,9 +126,9 @@ Follow these steps:
 
 ### Deployment using Docker [es-connectors-onedrive-client-docker]
 
-Self-managed connectors are run on your own infrastructure.
+Self-managed content crawlers are run on your own infrastructure.
 
-You can deploy the OneDrive connector as a self-managed connector using Docker. Follow these instructions.
+You can deploy the OneDrive content crawler as a self-managed content crawler using Docker. Follow these instructions.
 
 ::::{dropdown} Step 1: Download sample configuration file
 Download the sample configuration file. You can either download it manually or run the following command:
@@ -140,14 +143,14 @@ Remember to update the `--output` argument value if your directory name is diffe
 ::::
 
 
-::::{dropdown} Step 2: Update the configuration file for your self-managed connector
+::::{dropdown} Step 2: Update the configuration file for your self-managed content crawler
 Update the configuration file with the following settings to match your environment:
 
 * `elasticsearch.host`
 * `elasticsearch.api_key`
 * `connectors`
 
-If you’re running the connector service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
+If you’re running the content crawler service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
 
 ```yaml
 # When connecting to your cloud deployment you should edit the host value
@@ -169,7 +172,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Connector Service using the following command:
+Run the Docker image with the Content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::
@@ -182,7 +185,7 @@ Refer to [`DOCKER.md`](https://github.com/elastic/connectors/tree/main/docs/DOCK
 Find all available Docker images in the [official registry](https://www.docker.elastic.co/r/integrations/elastic-connectors).
 
 ::::{tip}
-We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the connectors service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
+We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the content crawler service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
 
 ::::
 
@@ -220,7 +223,7 @@ The following configuration fields are **required**:
     * Access control syncs will fetch users' access control lists and store them in a separate index.
 
         ::::{warning}
-        Enabling DLS for your connector will cause a significant performance degradation, as the API calls to the data source required for this functionality are rate limited. This impacts the speed at which your content can be retrieved.
+        Enabling DLS for your content crawler will cause a significant performance degradation, as the API calls to the data source required for this functionality are rate limited. This impacts the speed at which your content can be retrieved.
 
         ::::
 
@@ -236,7 +239,7 @@ Refer to [Content extraction](/reference/search-connectors/es-connectors-content
 
 ### Documents and syncs [es-connectors-onedrive-client-documents-syncs]
 
-The connector syncs the following objects and entities:
+The content crawler syncs the following objects and entities:
 
 * **Files**
 
@@ -254,14 +257,14 @@ The connector syncs the following objects and entities:
 
 #### Sync types [es-connectors-onedrive-client-sync-types]
 
-[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all connectors.
+[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all content crawlers.
 
-This connector also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
+This content crawler also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
 
 
 ### Document level security [es-connectors-onedrive-client-dls]
 
-Document level security (DLS) enables you to restrict access to documents based on a user’s permissions. This feature is available by default for the OneDrive connector. See [Configuration](#es-connectors-onedrive-client-usage-configuration) for how to enable DLS for this connector.
+Document level security (DLS) enables you to restrict access to documents based on a user’s permissions. This feature is available by default for the OneDrive content crawler. See [Configuration](#es-connectors-onedrive-client-usage-configuration) for how to enable DLS for this content crawler.
 
 Refer to [document level security](/reference/search-connectors/document-level-security.md) for more details about this feature.
 
@@ -274,12 +277,12 @@ Refer to [DLS in Search Applications](/reference/search-connectors/es-dls-e2e-gu
 
 ### Sync rules [es-connectors-onedrive-client-documents-sync-rules]
 
-*Basic* sync rules are identical for all connectors and are available by default. For more information read [Types of sync rule](/reference/search-connectors/es-sync-rules.md#es-sync-rules-types).
+*Basic* sync rules are identical for all content crawlers and are available by default. For more information read [Types of sync rule](/reference/search-connectors/es-sync-rules.md#es-sync-rules-types).
 
 
 #### Advanced sync rules [es-connectors-onedrive-client-sync-rules-advanced]
 
-This connector supports [advanced sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-advanced) for remote filtering. These rules cover complex query-and-filter scenarios that cannot be expressed with basic sync rules. Advanced sync rules are defined through a source-specific DSL JSON snippet.
+This content crawler supports [advanced sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-advanced) for remote filtering. These rules cover complex query-and-filter scenarios that cannot be expressed with basic sync rules. Advanced sync rules are defined through a source-specific DSL JSON snippet.
 
 ::::{note}
 A [full sync](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) is required for advanced sync rules to take effect.
@@ -287,7 +290,7 @@ A [full sync](/reference/search-connectors/content-syncs.md#es-connectors-sync-t
 ::::
 
 
-Here are a few examples of advanced sync rules for this connector.
+Here are a few examples of advanced sync rules for this content crawler.
 
 $$$es-connectors-onedrive-client-sync-rules-advanced-examples-1$$$
 **Example 1**
@@ -390,14 +393,14 @@ This example contains two rules. The first rule indexes all files owned by `user
 See [Content extraction](/reference/search-connectors/es-connectors-content-extraction.md).
 
 
-### Self-managed connector operations [es-connectors-onedrive-client-connector-client-operations]
+### Self-managed content crawler operations [es-connectors-onedrive-client-connector-client-operations]
 
 
 ### End-to-end testing [es-connectors-onedrive-client-testing]
 
-The connector framework enables operators to run functional tests against a real data source. Refer to [Connector testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
+The connector framework enables operators to run functional tests against a real data source. Refer to [Content crawler testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
 
-To perform E2E testing for the GitHub connector, run the following command:
+To perform E2E testing for the GitHub content crawler, run the following command:
 
 ```shell
 $ make ftest NAME=onedrive
@@ -414,10 +417,10 @@ make ftest NAME=onedrive DATA_SIZE=small
 
 * **Enabling document-level security impacts performance.**
 
-    Enabling DLS for your connector will cause a significant performance degradation, as the API calls to the data source required for this functionality are rate limited. This impacts the speed at which your content can be retrieved.
+    Enabling DLS for your content crawler will cause a significant performance degradation, as the API calls to the data source required for this functionality are rate limited. This impacts the speed at which your content can be retrieved.
 
 
-Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues for all connectors.
+Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues for all content crawlers.
 
 
 ### Troubleshooting [es-connectors-onedrive-client-troubleshooting]

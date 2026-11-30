@@ -4,35 +4,38 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-mysql.html
 ---
 
-# Elastic MySQL connector reference [es-connectors-mysql]
+# Elastic MySQL content crawler reference [es-connectors-mysql]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 
-The *Elastic MySQL connector* is a [connector](/reference/search-connectors/index.md) for [MySQL](https://www.mysql.com) data sources. This connector is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
+The *Elastic MySQL content crawler* is a [content crawler](/reference/search-connectors/index.md) for [MySQL](https://www.mysql.com) data sources. This content crawler is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
 
-View the [**source code** for this connector](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/mysql) (branch *main*, compatible with Elastic *9.0*).
+View the [**source code** for this content crawler](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/mysql) (branch *main*, compatible with Elastic *9.0*).
 
-## **Self-managed connector** [es-connectors-mysql-connector-client-reference]
+## **Self-managed content crawler** [es-connectors-mysql-connector-client-reference]
 
 ### Availability and prerequisites [es-connectors-mysql-client-prerequisites]
 
-This connector is available as a **self-managed managed connector** in Elastic versions **8.5.0 and later**. To use this connector as a self-managed connector, satisfy all [self-managed connector requirements](/reference/search-connectors/self-managed-connectors.md).
+This content crawler is available as a **self-managed managed content crawler** in Elastic versions **8.5.0 and later**. To use this content crawler as a self-managed content crawler, satisfy all [self-managed content crawler requirements](/reference/search-connectors/self-managed-connectors.md).
 
-This connector has no additional prerequisites beyond the shared requirements, linked above.
+This content crawler has no additional prerequisites beyond the shared requirements, linked above.
 
-### Create a MySQL connector [es-connectors-mysql-create-connector-client]
+### Create a MySQL content crawler [es-connectors-mysql-create-connector-client]
 
 
 #### Use the UI [es-connectors-mysql-client-create-use-the-ui]
 
-To create a new MySQL connector:
+To create a new MySQL content crawler:
 
-1. In the Kibana UI, search for "connectors" using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects) and choose the "Elasticsearch" connectors.
-2. Follow the instructions to create a new  **MySQL** self-managed connector.
+1. In the {{kib}} UI, find **{{content-crawlers-app}}** using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler**.
+2. Follow the instructions to create a new  **MySQL** self-managed content crawler.
 
 
 #### Use the API [es-connectors-mysql-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed MySQL self-managed connector.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed MySQL self-managed content crawler.
 
 For example:
 
@@ -46,14 +49,14 @@ PUT _connector/my-mysql-connector
 ```
 % TEST[skip:can’t test in isolation]
 
-:::::{dropdown} You’ll also need to create an API key for the connector to use.
+:::::{dropdown} You’ll also need to create an API key for the content crawler to use.
 ::::{note}
 The user needs the cluster privileges `manage_api_key`, `manage_connector` and `write_connector_secrets` to generate API keys programmatically.
 
 ::::
 
 
-To create an API key for the connector:
+To create an API key for the content crawler:
 
 1. Run the following command, replacing values where indicated. Note the `encoded` return values from the response:
 
@@ -95,23 +98,23 @@ Refer to the [{{es}} API documentation](https://www.elastic.co/docs/api/doc/elas
 
 ### Usage [es-connectors-mysql-client-usage]
 
-To use this connector as a **self-managed connector**, see [*Self-managed connectors*](/reference/search-connectors/self-managed-connectors.md).
+To use this content crawler as a **self-managed content crawler**, see [*Self-managed content crawlers*](/reference/search-connectors/self-managed-connectors.md).
 
-For additional operations, see [*Connectors UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
+For additional operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 
 ### Compatibility [es-connectors-mysql-client-compatibility]
 
-This connector is compatible with **MySQL 5.6 and later**.
+This content crawler is compatible with **MySQL 5.6 and later**.
 
-The connector is also compatible with **MariaDB** databases compatible with the above.
+The content crawler is also compatible with **MariaDB** databases compatible with the above.
 
 The data source and your Elastic deployment must be able to communicate with each other over a network.
 
 
 ### Configuration [es-connectors-mysql-client-configuration]
 
-Each time you create an index to be managed by this connector, you will create a new connector configuration. You will need some or all of the following information about the data source.
+Each time you create an index to be managed by this content crawler, you will create a new content crawler configuration. You will need some or all of the following information about the data source.
 
 Host
 :   The IP address or domain name of the MySQL host, excluding port. Examples:
@@ -128,13 +131,13 @@ Port
 
 
 Username
-:   The MySQL username the connector will use.
+:   The MySQL username the content crawler will use.
 
-    The user must have access to the configured database. You may want to create a dedicated, read-only user for each connector.
+    The user must have access to the configured database. You may want to create a dedicated, read-only user for each content crawler.
 
 
 Password
-:   The MySQL password the connector will use.
+:   The MySQL password the content crawler will use.
 
 Database
 :   The MySQL database to sync. The database must be accessible using the configured username and password.
@@ -194,11 +197,11 @@ SSL Certificate
 
 ### Known issues [es-connectors-mysql-client-known-issues]
 
-This connector has the following known issues:
+This content crawler has the following known issues:
 
-* **Upgrading from a tech preview connector (8.7 or earlier) to 8.8 will cause the MySQL connector configuration to be invalid.**
+* **Upgrading from a tech preview content crawler (8.7 or earlier) to 8.8 will cause the MySQL content crawler configuration to be invalid.**
 
-    MySQL connectors prior to 8.8 can be missing some configuration fields that are required for the connector to run. If you would like to continue using your MySQL connector after upgrading from 8.7 or earlier, run the script below to fix your connector’s configuration. This will populate the configuration with the missing fields. The auxiliary information needed for the configuration will then be automatically added by by the self-managed connector.
+    MySQL content crawlers prior to 8.8 can be missing some configuration fields that are required for the content crawler to run. If you would like to continue using your MySQL content crawler after upgrading from 8.7 or earlier, run the script below to fix your content crawler’s configuration. This will populate the configuration with the missing fields. The auxiliary information needed for the configuration will then be automatically added by by the self-managed content crawler.
 
     ```console
     POST /.elastic-connectors/_update/connector_id
@@ -236,17 +239,17 @@ This connector has the following known issues:
     After upgrading, you must re-create your sync rules.
 
 
-See [Known issues](/release-notes/known-issues.md) for any issues affecting all connectors.
+See [Known issues](/release-notes/known-issues.md) for any issues affecting all content crawlers.
 
 
 ### Documents and syncs [es-connectors-mysql-client-syncs]
 
-The following describes the default syncing behavior for this connector. Use [sync rules](/reference/search-connectors/es-sync-rules.md) and [ingest pipelines](docs-content://solutions/search/ingest-for-search.md) to customize syncing for specific indices.
+The following describes the default syncing behavior for this content crawler. Use [sync rules](/reference/search-connectors/es-sync-rules.md) and [ingest pipelines](docs-content://solutions/search/ingest-for-search.md) to customize syncing for specific indices.
 
-All records in the MySQL database included in your connector configuration are extracted and transformed into documents in your Elasticsearch index.
+All records in the MySQL database included in your content crawler configuration are extracted and transformed into documents in your Elasticsearch index.
 
-* For each row in your MySQL database table, the connector creates one **Elasticsearch document**.
-* For each column, the connector transforms the column into an **Elasticsearch field**.
+* For each row in your MySQL database table, the content crawler creates one **Elasticsearch document**.
+* For each column, the content crawler transforms the column into an **Elasticsearch field**.
 * Elasticsearch [dynamically maps^](docs-content://manage-data/data-store/mapping/dynamic-mapping.md) MySQL data types to **Elasticsearch data types**.
 * Tables with no primary key defined are skipped.
 * Field values that represent other records are replaced with the primary key for that record (composite primary keys are joined with `_`).
@@ -264,7 +267,7 @@ For each MySQL row discovered:
 
 ### Deployment using Docker [es-connectors-mysql-client-docker]
 
-You can deploy the MySQL connector as a self-managed connector using Docker. Follow these instructions.
+You can deploy the MySQL content crawler as a self-managed content crawler using Docker. Follow these instructions.
 
 ::::{dropdown} Step 1: Download sample configuration file
 Download the sample configuration file. You can either download it manually or run the following command:
@@ -279,14 +282,14 @@ Remember to update the `--output` argument value if your directory name is diffe
 ::::
 
 
-::::{dropdown} Step 2: Update the configuration file for your self-managed connector
+::::{dropdown} Step 2: Update the configuration file for your self-managed content crawler
 Update the configuration file with the following settings to match your environment:
 
 * `elasticsearch.host`
 * `elasticsearch.api_key`
 * `connectors`
 
-If you’re running the connector service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
+If you’re running the content crawler service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
 
 ```yaml
 # When connecting to your cloud deployment you should edit the host value
@@ -308,7 +311,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Connector Service using the following command:
+Run the Docker image with the Content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::
@@ -321,7 +324,7 @@ Refer to [`DOCKER.md`](https://github.com/elastic/connectors/tree/main/docs/DOCK
 Find all available Docker images in the [official registry](https://www.docker.elastic.co/r/integrations/elastic-connectors).
 
 ::::{tip}
-We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the connectors service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
+We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the content crawler service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
 
 ::::
 
@@ -329,9 +332,9 @@ We also have a quickstart self-managed option using Docker Compose, so you can s
 
 ### Sync rules [es-connectors-mysql-client-sync-rules]
 
-The following sections describe [Sync rules](/reference/search-connectors/es-sync-rules.md) for this connector.
+The following sections describe [Sync rules](/reference/search-connectors/es-sync-rules.md) for this content crawler.
 
-[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all connectors and are available by default.
+[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all content crawlers and are available by default.
 
 [Advanced rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-advanced) for MySQL can be used to pass arbitrary SQL statements to a MySQL instance.
 

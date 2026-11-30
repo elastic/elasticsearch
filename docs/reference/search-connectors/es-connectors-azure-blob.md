@@ -4,41 +4,44 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-azure-blob.html
 ---
 
-# Elastic Azure Blob Storage connector reference [es-connectors-azure-blob]
+# Elastic Azure Blob Storage content crawler reference [es-connectors-azure-blob]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 
-The *Elastic Azure Blob Storage connector* is a [connector](/reference/search-connectors/index.md) for [Azure Blob Storage](https://azure.microsoft.com/en-us/services/storage/blobs/).
+The *Elastic Azure Blob Storage content crawler* is a [content crawler](/reference/search-connectors/index.md) for [Azure Blob Storage](https://azure.microsoft.com/en-us/services/storage/blobs/).
 
-This connector is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
+This content crawler is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
 
-View the [**source code** for this connector](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/azure_blob_storage) (branch *main*, compatible with Elastic *9.0*).
+View the [**source code** for this content crawler](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/azure_blob_storage) (branch *main*, compatible with Elastic *9.0*).
 
-## **Self-managed connector** [es-connectors-azure-blob-connector-client-reference]
+## **Self-managed content crawler** [es-connectors-azure-blob-connector-client-reference]
 
 ### Availability and prerequisites [es-connectors-azure-blob-client-availability-prerequisites]
 
-This connector is available as a self-managed connector. This self-managed connector is compatible with Elastic versions **8.6.0+**. To use this connector, satisfy all [self-managed connector requirements](/reference/search-connectors/self-managed-connectors.md).
+This content crawler is available as a self-managed content crawler. This self-managed content crawler is compatible with Elastic versions **8.6.0+**. To use this content crawler, satisfy all [self-managed content crawler requirements](/reference/search-connectors/self-managed-connectors.md).
 
 
 ### Compatibility [es-connectors-azure-blob-client-compatability]
 
-This connector has not been tested with Azure Government. Therefore we cannot guarantee that it will work with Azure Government endpoints. For more information on Azure Government compared to Global Azure, refer to the [official Microsoft documentation](https://learn.microsoft.com/en-us/azure/azure-government/compare-azure-government-global-azure).
+This content crawler has not been tested with Azure Government. Therefore we cannot guarantee that it will work with Azure Government endpoints. For more information on Azure Government compared to Global Azure, refer to the [official Microsoft documentation](https://learn.microsoft.com/en-us/azure/azure-government/compare-azure-government-global-azure).
 
 
-### Create Azure Blob Storage connector [es-connectors-azure_blob_storage-create-connector-client]
+### Create Azure Blob Storage content crawler [es-connectors-azure_blob_storage-create-connector-client]
 
 
 #### Use the UI [es-connectors-azure_blob_storage-client-create-use-the-ui]
 
-To create a new Azure Blob Storage connector:
+To create a new Azure Blob Storage content crawler:
 
-1. In the Kibana UI, search for "connectors" using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects) and choose the "Elasticsearch" connectors.
-2. Follow the instructions to create a new  **Azure Blob Storage** self-managed connector.
+1. In the {{kib}} UI, find **{{content-crawlers-app}}** using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler**.
+2. Follow the instructions to create a new  **Azure Blob Storage** self-managed content crawler.
 
 
 #### Use the API [es-connectors-azure_blob_storage-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Azure Blob Storage self-managed connector.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Azure Blob Storage self-managed content crawler.
 
 For example:
 
@@ -52,14 +55,14 @@ PUT _connector/my-azure_blob_storage-connector
 ```
 % TEST[skip:can’t test in isolation]
 
-:::::{dropdown} You’ll also need to create an API key for the connector to use.
+:::::{dropdown} You’ll also need to create an API key for the content crawler to use.
 ::::{note}
 The user needs the cluster privileges `manage_api_key`, `manage_connector` and `write_connector_secrets` to generate API keys programmatically.
 
 ::::
 
 
-To create an API key for the connector:
+To create an API key for the content crawler:
 
 1. Run the following command, replacing values where indicated. Note the `encoded` return values from the response:
 
@@ -101,7 +104,7 @@ Refer to the [{{es}} API documentation](https://www.elastic.co/docs/api/doc/elas
 
 ### Usage [es-connectors-azure-blob-client-usage]
 
-To use this connector as a **self-managed connector**, see [*Self-managed connectors*](/reference/search-connectors/self-managed-connectors.md) For additional usage operations, see [*Connectors UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
+To use this content crawler as a **self-managed content crawler**, see [*Self-managed content crawlers*](/reference/search-connectors/self-managed-connectors.md) For additional usage operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 
 ### Configuration [es-connectors-azure-blob-client-configuration]
@@ -109,7 +112,7 @@ To use this connector as a **self-managed connector**, see [*Self-managed connec
 
 
 
-The following configuration fields are required to set up the connector:
+The following configuration fields are required to set up the content crawler:
 
 `account_name`
 :   Name of Azure Blob Storage account.
@@ -135,7 +138,7 @@ The following configuration fields are required to set up the connector:
 
 ### Deployment using Docker [es-connectors-azure-blob-client-docker]
 
-You can deploy the Azure Blob Storage connector as a self-managed connector using Docker. Follow these instructions.
+You can deploy the Azure Blob Storage content crawler as a self-managed content crawler using Docker. Follow these instructions.
 
 ::::{dropdown} Step 1: Download sample configuration file
 Download the sample configuration file. You can either download it manually or run the following command:
@@ -150,14 +153,14 @@ Remember to update the `--output` argument value if your directory name is diffe
 ::::
 
 
-::::{dropdown} Step 2: Update the configuration file for your self-managed connector
+::::{dropdown} Step 2: Update the configuration file for your self-managed content crawler
 Update the configuration file with the following settings to match your environment:
 
 * `elasticsearch.host`
 * `elasticsearch.api_key`
 * `connectors`
 
-If you’re running the connector service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
+If you’re running the content crawler service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
 
 ```yaml
 # When connecting to your cloud deployment you should edit the host value
@@ -179,7 +182,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Connector Service using the following command:
+Run the Docker image with the Content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::
@@ -192,7 +195,7 @@ Refer to [`DOCKER.md`](https://github.com/elastic/connectors/tree/main/docs/DOCK
 Find all available Docker images in the [official registry](https://www.docker.elastic.co/r/integrations/elastic-connectors).
 
 ::::{tip}
-We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the connectors service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
+We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the content crawler service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
 
 ::::
 
@@ -200,7 +203,7 @@ We also have a quickstart self-managed option using Docker Compose, so you can s
 
 ### Documents and syncs [es-connectors-azure-blob-client-documents-syncs]
 
-The connector will fetch all data available in the container.
+The content crawler will fetch all data available in the container.
 
 ::::{note}
 * Content from files bigger than 10 MB won’t be extracted by default. You can use the [self-managed local extraction service](/reference/search-connectors/es-connectors-content-extraction.md#es-connectors-content-extraction-local) to handle larger binary files.
@@ -212,16 +215,16 @@ The connector will fetch all data available in the container.
 
 #### Sync types [es-connectors-azure-blob-client-sync-types]
 
-[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all connectors.
+[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all content crawlers.
 
-This connector also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
+This content crawler also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
 
 
 ### Sync rules [es-connectors-azure-blob-client-sync-rules]
 
-[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all connectors and are available by default.
+[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all content crawlers and are available by default.
 
-Advanced sync rules are not available for this connector in the present version. Currently filtering is controlled via ingest pipelines.
+Advanced sync rules are not available for this content crawler in the present version. Currently filtering is controlled via ingest pipelines.
 
 
 ### Content extraction [es-connectors-azure-blob-client-content-extraction]
@@ -231,9 +234,9 @@ See [Content extraction](/reference/search-connectors/es-connectors-content-extr
 
 ### End-to-end testing [es-connectors-azure-blob-client-testing]
 
-The connector framework enables operators to run functional tests against a real data source. Refer to [Connector testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
+The connector framework enables operators to run functional tests against a real data source. Refer to [Content crawler testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
 
-To perform E2E testing for the Azure Blob Storage connector, run the following command:
+To perform E2E testing for the Azure Blob Storage content crawler, run the following command:
 
 ```shell
 $ make ftest NAME=azure_blob_storage
@@ -248,7 +251,7 @@ make ftest NAME=azure_blob_storage DATA_SIZE=small
 
 ### Known issues [es-connectors-azure-blob-client-known-issues]
 
-This connector has the following known issues:
+This content crawler has the following known issues:
 
 * **`lease data` and `tier` fields are not updated in Elasticsearch indices**
 

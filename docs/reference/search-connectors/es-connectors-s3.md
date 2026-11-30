@@ -4,31 +4,34 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-s3.html
 ---
 
-# Elastic S3 connector reference [es-connectors-s3]
+# Elastic S3 content crawler reference [es-connectors-s3]
 
-The *Elastic S3 connector* is a [connector](/reference/search-connectors/index.md) for [Amazon S3](https://aws.amazon.com/s3/) data sources.
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
-## **Self-managed connector reference** [es-connectors-s3-connector-client-reference]
+The *Elastic S3 content crawler* is a [content crawler](/reference/search-connectors/index.md) for [Amazon S3](https://aws.amazon.com/s3/) data sources.
+
+## **Self-managed content crawler reference** [es-connectors-s3-connector-client-reference]
 
 ### Availability and prerequisites [es-connectors-s3-client-prerequisites]
 
-This connector is available as a self-managed connector. This self-managed connector is compatible with Elastic versions **8.6.0+**. To use this connector, satisfy all [self-managed connector requirements](/reference/search-connectors/self-managed-connectors.md).
+This content crawler is available as a self-managed content crawler. This self-managed content crawler is compatible with Elastic versions **8.6.0+**. To use this content crawler, satisfy all [self-managed content crawler requirements](/reference/search-connectors/self-managed-connectors.md).
 
 
-### Create a Amazon S3 connector [es-connectors-s3-create-connector-client]
+### Create a Amazon S3 content crawler [es-connectors-s3-create-connector-client]
 
 
 #### Use the UI [es-connectors-s3-client-create-use-the-ui]
 
-To create a new Amazon S3 connector:
+To create a new Amazon S3 content crawler:
 
-1. In the Kibana UI, search for "connectors" using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects) and choose the "Elasticsearch" connectors.
-2. Follow the instructions to create a new  **Amazon S3** self-managed connector.
+1. In the {{kib}} UI, find **{{content-crawlers-app}}** using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler**.
+2. Follow the instructions to create a new  **Amazon S3** self-managed content crawler.
 
 
 #### Use the API [es-connectors-s3-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Amazon S3 self-managed connector.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Amazon S3 self-managed content crawler.
 
 For example:
 
@@ -42,14 +45,14 @@ PUT _connector/my-s3-connector
 ```
 % TEST[skip:can’t test in isolation]
 
-:::::{dropdown} You’ll also need to create an API key for the connector to use.
+:::::{dropdown} You’ll also need to create an API key for the content crawler to use.
 ::::{note}
 The user needs the cluster privileges `manage_api_key`, `manage_connector` and `write_connector_secrets` to generate API keys programmatically.
 
 ::::
 
 
-To create an API key for the connector:
+To create an API key for the content crawler:
 
 1. Run the following command, replacing values where indicated. Note the `encoded` return values from the response:
 
@@ -91,16 +94,16 @@ Refer to the [{{es}} API documentation](https://www.elastic.co/docs/api/doc/elas
 
 ### Usage [es-connectors-s3-client-usage]
 
-To use this connector as a **self-managed connector**, see [*Self-managed connectors*](/reference/search-connectors/self-managed-connectors.md).
+To use this content crawler as a **self-managed content crawler**, see [*Self-managed content crawlers*](/reference/search-connectors/self-managed-connectors.md).
 
-For additional operations, see [*Connectors UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
+For additional operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 S3 users will also need to [Create an IAM identity](#es-connectors-s3-client-usage-create-iam)
 
 
 #### Create an IAM identity [es-connectors-s3-client-usage-create-iam]
 
-Users need to create an IAM identity to use this connector as a **self-managed connector**. Refer to [the AWS documentation](https://docs.aws.amazon.com/IAM/latest/UserGuide/getting-set-up.html).
+Users need to create an IAM identity to use this content crawler as a **self-managed content crawler**. Refer to [the AWS documentation](https://docs.aws.amazon.com/IAM/latest/UserGuide/getting-set-up.html).
 
 The [policy](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies.html) associated with the IAM identity must have the following **AWS permissions**:
 
@@ -112,7 +115,7 @@ The [policy](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies.ht
 
 ### Compatibility [es-connectors-s3-client-compatibility]
 
-Currently the connector does not support S3-compatible vendors.
+Currently the content crawler does not support S3-compatible vendors.
 
 
 ### Configuration [es-connectors-s3-client-configuration]
@@ -120,7 +123,7 @@ Currently the connector does not support S3-compatible vendors.
 
 
 
-The following configuration fields are required to **set up** the connector:
+The following configuration fields are required to **set up** the content crawler:
 
 `buckets`
 :   List of S3 bucket names. `*` will fetch data from all buckets. Examples:
@@ -157,7 +160,7 @@ This field is ignored when using advanced sync rules.
 
 ### Deployment using Docker [es-connectors-s3-client-docker]
 
-You can deploy the Amazon S3 connector as a self-managed connector using Docker. Follow these instructions.
+You can deploy the Amazon S3 content crawler as a self-managed content crawler using Docker. Follow these instructions.
 
 ::::{dropdown} Step 1: Download sample configuration file
 Download the sample configuration file. You can either download it manually or run the following command:
@@ -172,14 +175,14 @@ Remember to update the `--output` argument value if your directory name is diffe
 ::::
 
 
-::::{dropdown} Step 2: Update the configuration file for your self-managed connector
+::::{dropdown} Step 2: Update the configuration file for your self-managed content crawler
 Update the configuration file with the following settings to match your environment:
 
 * `elasticsearch.host`
 * `elasticsearch.api_key`
 * `connectors`
 
-If you’re running the connector service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
+If you’re running the content crawler service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
 
 ```yaml
 # When connecting to your cloud deployment you should edit the host value
@@ -201,7 +204,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Connector Service using the following command:
+Run the Docker image with the Content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::
@@ -214,7 +217,7 @@ Refer to [`DOCKER.md`](https://github.com/elastic/connectors/tree/main/docs/DOCK
 Find all available Docker images in the [official registry](https://www.docker.elastic.co/r/integrations/elastic-connectors).
 
 ::::{tip}
-We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the connectors service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
+We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the content crawler service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
 
 ::::
 
@@ -232,7 +235,7 @@ We also have a quickstart self-managed option using Docker Compose, so you can s
 
 ### Sync rules [es-connectors-s3-client-sync-rules]
 
-[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all connectors and are available by default.
+[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all content crawlers and are available by default.
 
 
 #### Advanced sync rules [es-connectors-s3-client-sync-rules-advanced]
@@ -249,7 +252,7 @@ Use advanced sync rules to filter data to be fetched from Amazon S3 buckets. The
 
 1. `bucket`: S3 bucket the rule applies to.
 2. `extension` (optional): Lists which file types to sync. Defaults to syncing all types.
-3. `prefix` (optional): String of prefix characters. The connector will fetch file and folder data that matches the string. Defaults to `""` (syncs all bucket objects).
+3. `prefix` (optional): String of prefix characters. The content crawler will fetch file and folder data that matches the string. Defaults to `""` (syncs all bucket objects).
 
 $$$es-connectors-s3-client-sync-rules-advanced-examples$$$
 **Advanced sync rules examples**
@@ -304,9 +307,9 @@ See [Content extraction](/reference/search-connectors/es-connectors-content-extr
 
 ### End-to-end testing [es-connectors-s3-client-testing]
 
-The connector framework enables operators to run functional tests against a real data source. Refer to [Connector testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
+The connector framework enables operators to run functional tests against a real data source. Refer to [Content crawler testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
 
-To execute a functional test for the Amazon S3 **self-managed connector**, run the following command:
+To execute a functional test for the Amazon S3 **self-managed content crawler**, run the following command:
 
 ```shell
 make ftest NAME=s3
@@ -321,9 +324,9 @@ make ftest NAME=s3 DATA_SIZE=small
 
 ### Known issues [es-connectors-s3-client-known-issues]
 
-There are no known issues for this connector.
+There are no known issues for this content crawler.
 
-See [Known issues](/release-notes/known-issues.md) for any issues affecting all connectors.
+See [Known issues](/release-notes/known-issues.md) for any issues affecting all content crawlers.
 
 
 ### Troubleshooting [es-connectors-s3-client-troubleshooting]
@@ -338,6 +341,6 @@ See [Security](/reference/search-connectors/es-connectors-security.md).
 
 ### Framework and source [es-connectors-s3-client-source]
 
-This connector is built with the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
+This content crawler is built with the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
 
-View the [source code for this connector](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/s3) (branch *main*, compatible with Elastic *9.0*).
+View the [source code for this content crawler](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/s3) (branch *main*, compatible with Elastic *9.0*).

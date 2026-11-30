@@ -4,18 +4,21 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-jira.html
 ---
 
-# Elastic Jira connector reference [es-connectors-jira]
+# Elastic Jira content crawler reference [es-connectors-jira]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 
-The *Elastic Jira connector* is a [connector](/reference/search-connectors/index.md) for [Atlassian Jira](https://www.atlassian.com/software/jira). This connector is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
+The *Elastic Jira content crawler* is a [content crawler](/reference/search-connectors/index.md) for [Atlassian Jira](https://www.atlassian.com/software/jira). This content crawler is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
 
-View the [**source code** for this connector](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/atlassian/jira) (branch *main*, compatible with Elastic *9.0*).
+View the [**source code** for this content crawler](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/atlassian/jira) (branch *main*, compatible with Elastic *9.0*).
 
-## **Self-managed connector** [es-connectors-jira-connector-client-reference]
+## **Self-managed content crawler** [es-connectors-jira-connector-client-reference]
 
 ### Availability and prerequisites [es-connectors-jira-client-availability-prerequisites]
 
-This connector is available as a self-managed connector. This self-managed connector is compatible with Elastic versions **8.7.0+**.
+This content crawler is available as a self-managed content crawler. This self-managed content crawler is compatible with Elastic versions **8.7.0+**.
 
 ::::{note}
 Jira Data Center support was added in 8.13.0 in technical preview and is subject to change. The design and code is less mature than official GA features and is being provided as-is with no warranties. Technical preview features are not subject to the support SLA of official GA features.
@@ -23,23 +26,23 @@ Jira Data Center support was added in 8.13.0 in technical preview and is subject
 ::::
 
 
-To use this connector, satisfy all [self-managed connector requirements](/reference/search-connectors/self-managed-connectors.md).
+To use this content crawler, satisfy all [self-managed content crawler requirements](/reference/search-connectors/self-managed-connectors.md).
 
 
-### Create a Jira connector [es-connectors-jira-create-connector-client]
+### Create a Jira content crawler [es-connectors-jira-create-connector-client]
 
 
 #### Use the UI [es-connectors-jira-client-create-use-the-ui]
 
-To create a new Jira connector:
+To create a new Jira content crawler:
 
-1. In the Kibana UI, search for "connectors" using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects) and choose the "Elasticsearch" connectors.
-2. Follow the instructions to create a new  **Jira** self-managed connector.
+1. In the {{kib}} UI, find **{{content-crawlers-app}}** using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler**.
+2. Follow the instructions to create a new  **Jira** self-managed content crawler.
 
 
 #### Use the API [es-connectors-jira-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Jira self-managed connector.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Jira self-managed content crawler.
 
 For example:
 
@@ -53,14 +56,14 @@ PUT _connector/my-jira-connector
 ```
 % TEST[skip:can’t test in isolation]
 
-:::::{dropdown} You’ll also need to create an API key for the connector to use.
+:::::{dropdown} You’ll also need to create an API key for the content crawler to use.
 ::::{note}
 The user needs the cluster privileges `manage_api_key`, `manage_connector` and `write_connector_secrets` to generate API keys programmatically.
 
 ::::
 
 
-To create an API key for the connector:
+To create an API key for the content crawler:
 
 1. Run the following command, replacing values where indicated. Note the `encoded` return values from the response:
 
@@ -102,7 +105,7 @@ Refer to the [{{es}} API documentation](https://www.elastic.co/docs/api/doc/elas
 
 ### Usage [es-connectors-jira-client-usage]
 
-To use this connector as a **self-managed connector**, see [*Self-managed connectors*](/reference/search-connectors/self-managed-connectors.md) For additional usage operations, see [*Connectors UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
+To use this content crawler as a **self-managed content crawler**, see [*Self-managed content crawlers*](/reference/search-connectors/self-managed-connectors.md) For additional usage operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 
 ### Compatibility [es-connectors-jira-client-compatability]
@@ -115,7 +118,7 @@ To use this connector as a **self-managed connector**, see [*Self-managed connec
 
 
 
-The following configuration fields are required to set up the connector:
+The following configuration fields are required to set up the content crawler:
 
 `data_source`
 :   Dropdown to determine the Jira platform type: `Jira Cloud`, `Jira Server`, or `Jira Data Center`. Default value is `Jira Cloud`.
@@ -152,7 +155,7 @@ The following configuration fields are required to set up the connector:
 
 
 `projects`
-:   Comma-separated list of [Project Keys](https://support.atlassian.com/jira-software-cloud/docs/what-is-an-issue/#Workingwithissues-Projectkeys) to fetch data from Jira server or cloud. If the value is `*` the connector will fetch data from all projects present in the configured projects. Default value is `*`. Examples:
+:   Comma-separated list of [Project Keys](https://support.atlassian.com/jira-software-cloud/docs/what-is-an-issue/#Workingwithissues-Projectkeys) to fetch data from Jira server or cloud. If the value is `*` the content crawler will fetch data from all projects present in the configured projects. Default value is `*`. Examples:
 
     * `EC`, `TP`
     * `*`
@@ -199,7 +202,7 @@ The following configuration fields are required to set up the connector:
 
 ### Deployment using Docker [es-connectors-jira-client-docker]
 
-You can deploy the Jira connector as a self-managed connector using Docker. Follow these instructions.
+You can deploy the Jira content crawler as a self-managed content crawler using Docker. Follow these instructions.
 
 ::::{dropdown} Step 1: Download sample configuration file
 Download the sample configuration file. You can either download it manually or run the following command:
@@ -214,14 +217,14 @@ Remember to update the `--output` argument value if your directory name is diffe
 ::::
 
 
-::::{dropdown} Step 2: Update the configuration file for your self-managed connector
+::::{dropdown} Step 2: Update the configuration file for your self-managed content crawler
 Update the configuration file with the following settings to match your environment:
 
 * `elasticsearch.host`
 * `elasticsearch.api_key`
 * `connectors`
 
-If you’re running the connector service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
+If you’re running the content crawler service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
 
 ```yaml
 # When connecting to your cloud deployment you should edit the host value
@@ -243,7 +246,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Connector Service using the following command:
+Run the Docker image with the Content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::
@@ -256,7 +259,7 @@ Refer to [`DOCKER.md`](https://github.com/elastic/connectors/tree/main/docs/DOCK
 Find all available Docker images in the [official registry](https://www.docker.elastic.co/r/integrations/elastic-connectors).
 
 ::::{tip}
-We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the connectors service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
+We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the content crawler service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
 
 ::::
 
@@ -264,7 +267,7 @@ We also have a quickstart self-managed option using Docker Compose, so you can s
 
 ### Documents and syncs [es-connectors-jira-client-documents-syncs]
 
-The connector syncs the following objects and entities:
+The content crawler syncs the following objects and entities:
 
 * **Projects**
 
@@ -289,16 +292,16 @@ The connector syncs the following objects and entities:
 
 #### Sync types [es-connectors-jira-client-sync-types]
 
-[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all connectors.
+[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all content crawlers.
 
-This connector also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
+This content crawler also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
 
 
 ### Sync rules [es-connectors-jira-client-sync-rules]
 
-[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all connectors and are available by default.
+[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all content crawlers and are available by default.
 
-This connector supports [advanced sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-advanced) for remote filtering. These rules cover complex query-and-filter scenarios that cannot be expressed with basic sync rules. Advanced sync rules are defined through a source-specific DSL JSON snippet.
+This content crawler supports [advanced sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-advanced) for remote filtering. These rules cover complex query-and-filter scenarios that cannot be expressed with basic sync rules. Advanced sync rules are defined through a source-specific DSL JSON snippet.
 
 
 #### Advanced sync rules example [es-connectors-jira-client-sync-rules-examples]
@@ -342,22 +345,22 @@ This connector supports [advanced sync rules](/reference/search-connectors/es-sy
 
 ### Document level security [es-connectors-jira-client-document-level-security]
 
-Document level security (DLS) enables you to restrict access to documents based on a user’s permissions. Refer to [configuration](#es-connectors-jira-client-configuration) on this page for how to enable DLS for this connector.
+Document level security (DLS) enables you to restrict access to documents based on a user’s permissions. Refer to [configuration](#es-connectors-jira-client-configuration) on this page for how to enable DLS for this content crawler.
 
 ::::{warning}
-Enabling DLS for your connector will cause a significant performance degradation, as the API calls to the data source required for this functionality are rate limited. This impacts the speed at which your content can be retrieved.
+Enabling DLS for your content crawler will cause a significant performance degradation, as the API calls to the data source required for this functionality are rate limited. This impacts the speed at which your content can be retrieved.
 
 ::::
 
 
 ::::{warning}
-When the `data_source` is set to Confluence Data Center or Server, the connector will only fetch 1000 users for access control syncs, due a [limitation in the API used](https://auth0.com/docs/manage-users/user-search/retrieve-users-with-get-users-endpoint#limitations).
+When the `data_source` is set to Confluence Data Center or Server, the content crawler will only fetch 1000 users for access control syncs, due a [limitation in the API used](https://auth0.com/docs/manage-users/user-search/retrieve-users-with-get-users-endpoint#limitations).
 
 ::::
 
 
 ::::{note}
-Refer to [DLS in Search Applications](/reference/search-connectors/es-dls-e2e-guide.md) to learn how to ingest data from a connector with DLS enabled, when building a search application. The example uses SharePoint Online as the data source, but the same steps apply to every connector.
+Refer to [DLS in Search Applications](/reference/search-connectors/es-dls-e2e-guide.md) to learn how to ingest data from a content crawler with DLS enabled, when building a search application. The example uses SharePoint Online as the data source, but the same steps apply to every content crawler.
 
 ::::
 
@@ -368,14 +371,14 @@ Refer to [DLS in Search Applications](/reference/search-connectors/es-dls-e2e-gu
 See [Content extraction](/reference/search-connectors/es-connectors-content-extraction.md).
 
 
-### Self-managed connector operations [es-connectors-jira-client-connector-client-operations]
+### Self-managed content crawler operations [es-connectors-jira-client-connector-client-operations]
 
 
 ### End-to-end testing [es-connectors-jira-client-testing]
 
-The connector framework enables operators to run functional tests against a real data source. Refer to [Connector testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
+The connector framework enables operators to run functional tests against a real data source. Refer to [Content crawler testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
 
-To perform E2E testing for the Jira connector, run the following command:
+To perform E2E testing for the Jira content crawler, run the following command:
 
 ```shell
 $ make ftest NAME=jira
@@ -392,10 +395,10 @@ make ftest NAME=jira DATA_SIZE=small
 
 * **Enabling document-level security impacts performance.**
 
-    Enabling DLS for your connector will cause a significant performance degradation, as the API calls to the data source required for this functionality are rate limited. This impacts the speed at which your content can be retrieved.
+    Enabling DLS for your content crawler will cause a significant performance degradation, as the API calls to the data source required for this functionality are rate limited. This impacts the speed at which your content can be retrieved.
 
 
-Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues for all connectors.
+Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues for all content crawlers.
 
 
 ### Troubleshooting [es-connectors-jira-client-troubleshooting]

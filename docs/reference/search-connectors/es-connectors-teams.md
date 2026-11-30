@@ -7,43 +7,46 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-teams.html
 ---
 
-# Elastic Microsoft Teams connector reference [es-connectors-teams]
+# Elastic Microsoft Teams content crawler reference [es-connectors-teams]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 
-The Microsoft Teams connector is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
+The Microsoft Teams content crawler is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
 
-View the [source code for this connector](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/microsoft_teams) (branch *main*, compatible with Elastic *9.6*).
+View the [source code for this content crawler](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/microsoft_teams) (branch *main*, compatible with Elastic *9.6*).
 
-## **Self-managed connector reference** [es-connectors-teams-connector-client-reference]
+## **Self-managed content crawler reference** [es-connectors-teams-connector-client-reference]
 
 ### Availability and prerequisites [es-connectors-microsoft-teams-availability-and-prerequisites]
 
-This connector is available as a self-managed connector.
+This content crawler is available as a self-managed content crawler.
 
-This self-managed connector is compatible with Elastic versions **9.6.0+**.
+This self-managed content crawler is compatible with Elastic versions **9.6.0+**.
 
-To use this connector, satisfy all [self-managed connector prerequisites](/reference/search-connectors/self-managed-connectors.md).
+To use this content crawler, satisfy all [self-managed content crawler prerequisites](/reference/search-connectors/self-managed-connectors.md).
 
 ::::{note}
-This connector is in **technical preview** and is subject to change. The design and code is less mature than official GA features and is being provided as-is with no warranties. Technical preview features are not subject to the support SLA of official GA features.
+This content crawler is in **technical preview** and is subject to change. The design and code is less mature than official GA features and is being provided as-is with no warranties. Technical preview features are not subject to the support SLA of official GA features.
 
 ::::
 
 
-### Create a Microsoft Teams connector [es-connectors-teams-client-create-connector-client]
+### Create a Microsoft Teams content crawler [es-connectors-teams-client-create-connector-client]
 
 
 #### Use the UI [es-connectors-microsoft_teams-client-create-use-the-ui]
 
-To create a new Microsoft Teams connector:
+To create a new Microsoft Teams content crawler:
 
-1. In the Kibana UI, search for "connectors" using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects) and choose the "Elasticsearch" connectors.
-2. Follow the instructions to create a new **Microsoft Teams** self-managed connector.
+1. In the {{kib}} UI, find **{{content-crawlers-app}}** using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler**.
+2. Follow the instructions to create a new **Microsoft Teams** self-managed content crawler.
 
 
 #### Use the API [es-connectors-microsoft_teams-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Microsoft Teams self-managed connector.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Microsoft Teams self-managed content crawler.
 
 For example:
 
@@ -57,14 +60,14 @@ PUT _connector/my-microsoft_teams-connector
 ```
 % TEST[skip:can’t test in isolation]
 
-:::::{dropdown} You’ll also need to create an API key for the connector to use.
+:::::{dropdown} You’ll also need to create an API key for the content crawler to use.
 ::::{note}
 The user needs the cluster privileges `manage_api_key`, `manage_connector` and `write_connector_secrets` to generate API keys programmatically.
 
 ::::
 
 
-To create an API key for the connector:
+To create an API key for the content crawler:
 
 1. Run the following command, replacing values where indicated. Note the `encoded` return values from the response:
 
@@ -106,16 +109,16 @@ Refer to the [{{es}} API documentation](https://www.elastic.co/docs/api/doc/elas
 
 ### Usage [es-connectors-microsoft-teams-usage]
 
-To use this connector as a **self-managed connector**, use the **Microsoft Teams** tile from the connectors list **Customized connector** workflow.
+To use this content crawler as a **self-managed content crawler**, use the **Microsoft Teams** tile from the content crawlers list **Customized content crawler** workflow.
 
-For additional operations, see [*Connectors UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
+For additional operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 
 ### Connecting to Microsoft Teams [es-connectors-microsoft-teams-connecting-to-microsoft-teams]
 
-The connector connects to Microsoft Teams using application credentials (client secret or certificate), the same approach as SharePoint Online and Outlook. You do not need to install a Teams app in every team or chat.
+The content crawler connects to Microsoft Teams using application credentials (client secret or certificate), the same approach as SharePoint Online and Outlook. You do not need to install a Teams app in every team or chat.
 
-When [document level security (DLS)](/reference/search-connectors/document-level-security.md) is enabled, search results are restricted to users who belong to the relevant team, channel, or chat. The connector application itself can read content according to the permissions you grant below.
+When [document level security (DLS)](/reference/search-connectors/document-level-security.md) is enabled, search results are restricted to users who belong to the relevant team, channel, or chat. The content crawler application itself can read content according to the permissions you grant below.
 
 To connect to Microsoft Teams, [register an application in Microsoft Entra ID](https://learn.microsoft.com/en-us/azure/active-directory/develop/howto-create-service-principal-portal) and grant it the required Microsoft Graph application permissions. Follow these steps:
 
@@ -138,7 +141,7 @@ To connect to Microsoft Teams, [register an application in Microsoft Entra ID](h
 5. Click **Grant admin consent** to approve the permissions. This step requires administrative privileges. If you are not an admin, request that an admin grant consent via the Entra admin center.
 
 ::::{warning}
-The connector requires **application** permissions. It does not support delegated permissions (scopes) or username/password authentication.
+The content crawler requires **application** permissions. It does not support delegated permissions (scopes) or username/password authentication.
 
 ::::
 
@@ -204,7 +207,7 @@ The following configuration fields are available:
 
 #### Deployment using Docker [es-connectors-microsoft-teams-client-docker]
 
-You can deploy the Microsoft Teams connector as a self-managed connector using Docker. Follow these instructions.
+You can deploy the Microsoft Teams content crawler as a self-managed content crawler using Docker. Follow these instructions.
 
 ::::{dropdown} Step 1: Download sample configuration file
 Download the sample configuration file. You can either download it manually or run the following command:
@@ -219,14 +222,14 @@ Remember to update the `--output` argument value if your directory name is diffe
 ::::
 
 
-::::{dropdown} Step 2: Update the configuration file for your self-managed connector
+::::{dropdown} Step 2: Update the configuration file for your self-managed content crawler
 Update the configuration file with the following settings to match your environment:
 
 * `elasticsearch.host`
 * `elasticsearch.api_key`
 * `connectors`
 
-If you’re running the connector service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
+If you’re running the content crawler service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
 
 ```yaml
 # When connecting to your cloud deployment you should edit the host value
@@ -248,7 +251,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Connector Service using the following command:
+Run the Docker image with the Content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::
@@ -261,7 +264,7 @@ Refer to [`DOCKER.md`](https://github.com/elastic/connectors/tree/main/docs/DOCK
 Find all available Docker images in the [official registry](https://www.docker.elastic.co/r/integrations/elastic-connectors).
 
 ::::{tip}
-We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the connectors service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
+We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the content crawler service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
 
 ::::
 
@@ -274,7 +277,7 @@ Refer to [Content extraction](/reference/search-connectors/es-connectors-content
 
 ### Documents and syncs [es-connectors-microsoft-teams-documents-and-syncs]
 
-The connector syncs the following content from Microsoft Teams:
+The content crawler syncs the following content from Microsoft Teams:
 
 * **Teams**
 * **Channels**
@@ -288,47 +291,47 @@ Private and shared channels are included. Each file is indexed once, even when i
 ::::{note}
 * Content from files bigger than 10 MB won’t be extracted by default. Use the [self-managed local extraction service](/reference/search-connectors/es-connectors-content-extraction.md#es-connectors-content-extraction-local) to handle larger binary files.
 * Permissions are not synced by default. Enable [document-level security (DLS)](/reference/search-connectors/document-level-security.md) to sync permissions. Otherwise, **all documents** indexed to an Elastic deployment will be visible to **all users with access** to that Elastic Deployment.
-* If the connector is missing required permissions, the sync fails rather than indexing an incomplete set of content.
+* If the content crawler is missing required permissions, the sync fails rather than indexing an incomplete set of content.
 
 ::::
 
 
-#### Upgrading from earlier connector versions [es-connectors-microsoft-teams-upgrade]
+#### Upgrading from earlier content crawler versions [es-connectors-microsoft-teams-upgrade]
 
 ::::{important}
-Applies when upgrading to **9.6.0+** from a Microsoft Teams connector that used username/password or delegated Graph authentication.
+Applies when upgrading to **9.6.0+** from a Microsoft Teams content crawler that used username/password or delegated Graph authentication.
 
-If you already have a legacy Microsoft Teams connector or index, **prefer deleting the old connector and index** and creating a new connector with a fresh index. That avoids leftover documents from the previous connector (calendars, tabs, meeting recordings, and other content types that are no longer synced).
+If you already have a legacy Microsoft Teams content crawler or index, **prefer deleting the old content crawler and index** and creating a new content crawler with a fresh index. That avoids leftover documents from the previous content crawler (calendars, tabs, meeting recordings, and other content types that are no longer synced).
 
-If you upgrade in place, the first successful full sync removes documents the new connector no longer produces, including:
+If you upgrade in place, the first successful full sync removes documents the new content crawler no longer produces, including:
 
 * calendars
 * channel and chat tabs
 * meeting recordings
 * legacy team member records (replaced by user profiles)
 
-After upgrading, reconfigure the connector for application-only authentication (client secret or certificate). Username and password fields are no longer supported.
+After upgrading, reconfigure the content crawler for application-only authentication (client secret or certificate). Username and password fields are no longer supported.
 
-Calendars, meeting recordings, and tabs are no longer synced by this connector. Use the [Outlook connector](/reference/search-connectors/es-connectors-outlook.md) for calendars and the [SharePoint Online connector](/reference/search-connectors/es-connectors-sharepoint-online.md) for SharePoint-hosted meeting recordings.
+Calendars, meeting recordings, and tabs are no longer synced by this content crawler. Use the [Outlook content crawler](/reference/search-connectors/es-connectors-outlook.md) for calendars and the [SharePoint Online content crawler](/reference/search-connectors/es-connectors-sharepoint-online.md) for SharePoint-hosted meeting recordings.
 
 ::::
 
 
 #### Sync types [es-connectors-microsoft-teams-sync-types]
 
-[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all connectors.
+[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all content crawlers.
 
-This connector does not support [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
+This content crawler does not support [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
 
 
 ### Document level security [es-connectors-microsoft-teams-document-level-security]
 
-Document level security (DLS) enables you to restrict access to documents based on a user's permissions. Refer to [configuration](#es-connectors-microsoft-teams-configuration) on this page for how to enable DLS for this connector.
+Document level security (DLS) enables you to restrict access to documents based on a user's permissions. Refer to [configuration](#es-connectors-microsoft-teams-configuration) on this page for how to enable DLS for this content crawler.
 
 When DLS is enabled, users only see Teams, channels, chats, messages, and files they have access to in Microsoft Teams. User profile documents from your directory are not restricted by DLS.
 
 ::::{tip}
-Refer to [DLS in Search Applications](/reference/search-connectors/es-dls-e2e-guide.md) to learn how to ingest data from a connector with DLS enabled, when building a search application. The example uses SharePoint Online as the data source, but the same steps apply to every connector.
+Refer to [DLS in Search Applications](/reference/search-connectors/es-dls-e2e-guide.md) to learn how to ingest data from a content crawler with DLS enabled, when building a search application. The example uses SharePoint Online as the data source, but the same steps apply to every content crawler.
 
 ::::
 
@@ -336,19 +339,19 @@ Refer to [DLS in Search Applications](/reference/search-connectors/es-dls-e2e-gu
 
 ### Sync rules [es-connectors-microsoft-teams-sync-rules]
 
-[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all connectors and are available by default.
+[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all content crawlers and are available by default.
 
 
 ### Advanced Sync Rules [es-connectors-microsoft-teams-advanced-sync-rules]
 
-Advanced sync rules are not available for this connector in the present version.
+Advanced sync rules are not available for this content crawler in the present version.
 
 
 ### End-to-end Testing [es-connectors-microsoft-teams-end-to-end-testing]
 
-The connector framework enables operators to run functional tests against a real data source. Refer to [Connector testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
+The connector framework enables operators to run functional tests against a real data source. Refer to [Content crawler testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
 
-To perform E2E testing for the Teams connector, run the following command:
+To perform E2E testing for the Teams content crawler, run the following command:
 
 ```shell
 $ make ftest NAME=microsoft_teams
@@ -365,7 +368,7 @@ make ftest NAME=microsoft_teams DATA_SIZE=small
 
 * Messages in one-on-one chats for *Chat with Self* users are not fetched via Graph APIs. Therefore, these messages won’t be indexed into Elasticsearch.
 
-Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues for all connectors.
+Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues for all content crawlers.
 
 
 ### Troubleshooting [es-connectors-microsoft-teams-troubleshooting]

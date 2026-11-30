@@ -4,38 +4,41 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-dropbox.html
 ---
 
-# Elastic Dropbox connector reference [es-connectors-dropbox]
+# Elastic Dropbox content crawler reference [es-connectors-dropbox]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 
-The *Elastic Dropbox connector* is a [connector](/reference/search-connectors/index.md) for [Dropbox](https://www.dropbox.com). This connector is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
+The *Elastic Dropbox content crawler* is a [content crawler](/reference/search-connectors/index.md) for [Dropbox](https://www.dropbox.com). This content crawler is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
 
-View the [**source code** for this connector](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/dropbox) (branch *main*, compatible with Elastic *9.0*).
+View the [**source code** for this content crawler](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/dropbox) (branch *main*, compatible with Elastic *9.0*).
 
-## **Self-managed connector** [es-connectors-dropbox-connector-client-reference]
+## **Self-managed content crawler** [es-connectors-dropbox-connector-client-reference]
 
 ### Availability and prerequisites [es-connectors-dropbox-client-availability-and-prerequisites]
 
-This connector is available as a self-managed connector.
+This content crawler is available as a self-managed content crawler.
 
-This self-managed connector is compatible with Elastic versions **8.9.0**+.
+This self-managed content crawler is compatible with Elastic versions **8.9.0**+.
 
-To use this connector, satisfy all [self-managed connector requirements](/reference/search-connectors/self-managed-connectors.md#es-build-connector-prerequisites).
+To use this content crawler, satisfy all [self-managed content crawler requirements](/reference/search-connectors/self-managed-connectors.md#es-build-connector-prerequisites).
 
 
-### Create a Dropbox connector [es-connectors-dropbox-create-connector-client]
+### Create a Dropbox content crawler [es-connectors-dropbox-create-connector-client]
 
 
 #### Use the UI [es-connectors-dropbox-client-create-use-the-ui]
 
-To create a new Dropbox connector:
+To create a new Dropbox content crawler:
 
-1. In the Kibana UI, search for "connectors" using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects) and choose the "Elasticsearch" connectors.
-2. Follow the instructions to create a new  **Dropbox** self-managed connector.
+1. In the {{kib}} UI, find **{{content-crawlers-app}}** using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler**.
+2. Follow the instructions to create a new  **Dropbox** self-managed content crawler.
 
 
 #### Use the API [es-connectors-dropbox-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Dropbox self-managed connector.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Dropbox self-managed content crawler.
 
 For example:
 
@@ -49,14 +52,14 @@ PUT _connector/my-dropbox-connector
 ```
 % TEST[skip:can’t test in isolation]
 
-:::::{dropdown} You’ll also need to create an API key for the connector to use.
+:::::{dropdown} You’ll also need to create an API key for the content crawler to use.
 ::::{note}
 The user needs the cluster privileges `manage_api_key`, `manage_connector` and `write_connector_secrets` to generate API keys programmatically.
 
 ::::
 
 
-To create an API key for the connector:
+To create an API key for the content crawler:
 
 1. Run the following command, replacing values where indicated. Note the `encoded` return values from the response:
 
@@ -98,12 +101,12 @@ Refer to the [{{es}} API documentation](https://www.elastic.co/docs/api/doc/elas
 
 ### Usage [es-connectors-dropbox-client-usage]
 
-Before you can configure your connector, you’ll need to:
+Before you can configure your content crawler, you’ll need to:
 
 * [Create a Dropbox OAuth app](#es-connectors-dropbox-client-create-dropbox-oauth-app)
 * [Generate a refresh token](#es-connectors-dropbox-client-refresh-token)
 
-To use this connector as a **self-managed connector**, see [*Self-managed connectors*](/reference/search-connectors/self-managed-connectors.md) Once set up, for additional usage operations, see [*Connectors UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
+To use this content crawler as a **self-managed content crawler**, see [*Self-managed content crawlers*](/reference/search-connectors/self-managed-connectors.md) Once set up, for additional usage operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 
 ### Dropbox API Authorization [es-connectors-dropbox-client-dropbox-api-authorization]
@@ -125,7 +128,7 @@ You’ll need to create an OAuth app in the Dropbox platform by following these 
     * `team_data.content.read`
     * `members.read`
 
-2. Once the app is created, make note of the **app key** and **app secret** values which you’ll need to configure the Dropbox connector on your Elastic deployment.
+2. Once the app is created, make note of the **app key** and **app secret** values which you’ll need to configure the Dropbox content crawler on your Elastic deployment.
 
 
 #### Generate a refresh Token [es-connectors-dropbox-client-refresh-token]
@@ -143,7 +146,7 @@ To generate a refresh token, follow these steps:
     ```
     % NOTCONSOLE
 
-    Store the refresh token from the response to be used in the connector configuration.
+    Store the refresh token from the response to be used in the content crawler configuration.
 
     Make sure the response has a list of the following scopes:
 
@@ -163,7 +166,7 @@ To generate a refresh token, follow these steps:
 
 
 
-The following configuration fields are required to set up the connector:
+The following configuration fields are required to set up the content crawler:
 
 `path`
 :   The folder path to fetch files/folders from Dropbox. Default value is `/`.
@@ -204,7 +207,7 @@ Enabling `Include groups and inherited users` will cause a significant performan
 
 ### Deployment using Docker [es-connectors-dropbox-client-docker]
 
-You can deploy the Dropbox connector as a self-managed connector using Docker. Follow these instructions.
+You can deploy the Dropbox content crawler as a self-managed content crawler using Docker. Follow these instructions.
 
 ::::{dropdown} Step 1: Download sample configuration file
 Download the sample configuration file. You can either download it manually or run the following command:
@@ -219,14 +222,14 @@ Remember to update the `--output` argument value if your directory name is diffe
 ::::
 
 
-::::{dropdown} Step 2: Update the configuration file for your self-managed connector
+::::{dropdown} Step 2: Update the configuration file for your self-managed content crawler
 Update the configuration file with the following settings to match your environment:
 
 * `elasticsearch.host`
 * `elasticsearch.api_key`
 * `connectors`
 
-If you’re running the connector service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
+If you’re running the content crawler service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
 
 ```yaml
 # When connecting to your cloud deployment you should edit the host value
@@ -249,7 +252,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Connector Service using the following command:
+Run the Docker image with the Content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::
@@ -262,7 +265,7 @@ Refer to [`DOCKER.md`](https://github.com/elastic/connectors/tree/main/docs/DOCK
 Find all available Docker images in the [official registry](https://www.docker.elastic.co/r/integrations/elastic-connectors).
 
 ::::{tip}
-We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the connectors service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
+We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the content crawler service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
 
 ::::
 
@@ -270,7 +273,7 @@ We also have a quickstart self-managed option using Docker Compose, so you can s
 
 ### Documents and syncs [es-connectors-dropbox-client-documents-and-syncs]
 
-The connector syncs the following objects and entities:
+The content crawler syncs the following objects and entities:
 
 * **Files**
 
@@ -279,14 +282,14 @@ The connector syncs the following objects and entities:
 * **Folders**
 
 ::::{note}
-Due to a Dropbox issue, metadata updates to Paper files from Dropbox Paper are not immediately reflected in the Dropbox UI. This delays the availability of updated results for the connector. Once the metadata changes are visible in the Dropbox UI, the updates are available.
+Due to a Dropbox issue, metadata updates to Paper files from Dropbox Paper are not immediately reflected in the Dropbox UI. This delays the availability of updated results for the content crawler. Once the metadata changes are visible in the Dropbox UI, the updates are available.
 
 ::::
 
 
 ::::{note}
 * Content from files bigger than 10 MB won’t be extracted by default. You can use the [self-managed local extraction service](/reference/search-connectors/es-connectors-content-extraction.md#es-connectors-content-extraction-local) to handle larger binary files.
-* Currently, the connector doesn’t retrieve files from shared Team folders.
+* Currently, the content crawler doesn’t retrieve files from shared Team folders.
 * Permissions are not synced by default. If [document level security (DLS)](/reference/search-connectors/document-level-security.md) is not enabled **all documents** indexed to an Elastic deployment will be visible to **all users with access** to that Elastic Deployment.
 
 ::::
@@ -295,14 +298,14 @@ Due to a Dropbox issue, metadata updates to Paper files from Dropbox Paper are n
 
 #### Sync types [es-connectors-dropbox-client-sync-types]
 
-[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all connectors.
+[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all content crawlers.
 
-This connector also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
+This content crawler also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
 
 
 ### Sync rules [es-connectors-dropbox-client-sync-rules]
 
-[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all connectors and are available by default.
+[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all content crawlers and are available by default.
 
 
 #### Advanced sync rules [es-connectors-dropbox-client-sync-rules-advanced]
@@ -313,7 +316,7 @@ A [full sync](/reference/search-connectors/content-syncs.md#es-connectors-sync-t
 ::::
 
 
-The following section describes [advanced sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-advanced) for this connector.
+The following section describes [advanced sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-advanced) for this content crawler.
 
 Advanced sync rules for Dropbox allow you to sync Dropbox files based on a query that matches strings in the filename. You can optionally filter the results of the query by `file_extensions` or `file_categories`. When both are provided, priority is given to `file_categories`. We have some examples below for illustration.
 
@@ -380,9 +383,9 @@ $$$es-connectors-dropbox-client-sync-rules-advanced-limitations$$$
 
 ### End-to-end Testing [es-connectors-dropbox-client-end-to-end-testing]
 
-The connector framework enables operators to run functional tests against a real data source. Refer to [Connector testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
+The connector framework enables operators to run functional tests against a real data source. Refer to [Content crawler testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
 
-To perform E2E testing for the Dropbox connector, run the following command:
+To perform E2E testing for the Dropbox content crawler, run the following command:
 
 ```shell
 $ make ftest NAME=dropbox
@@ -396,17 +399,17 @@ make ftest NAME=dropbox DATA_SIZE=small
 
 ### Known issues [es-connectors-dropbox-client-known-issues]
 
-Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues for all connectors.
+Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues for all content crawlers.
 
 
 ### Troubleshooting [es-connectors-dropbox-client-troubleshooting]
 
-See [Troubleshooting](/reference/search-connectors/es-connectors-troubleshooting.md) for a list of troubleshooting tips for all connectors.
+See [Troubleshooting](/reference/search-connectors/es-connectors-troubleshooting.md) for a list of troubleshooting tips for all content crawlers.
 
 
 ### Security [es-connectors-dropbox-client-security]
 
-See [Security](/reference/search-connectors/es-connectors-security.md) for a list of security tips for all connectors.
+See [Security](/reference/search-connectors/es-connectors-security.md) for a list of security tips for all content crawlers.
 
 
 ### Content extraction [es-connectors-dropbox-client-content-extraction]

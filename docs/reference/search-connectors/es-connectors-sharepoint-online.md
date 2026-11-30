@@ -4,34 +4,37 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-sharepoint-online.html
 ---
 
-# Elastic SharePoint Online connector reference [es-connectors-sharepoint-online]
+# Elastic SharePoint Online content crawler reference [es-connectors-sharepoint-online]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 
 ::::{tip}
-Looking for the SharePoint **Server** connector? See [SharePoint Server reference](/reference/search-connectors/es-connectors-sharepoint.md).
+Looking for the SharePoint **Server** content crawler? See [SharePoint Server reference](/reference/search-connectors/es-connectors-sharepoint.md).
 
 ::::
 
 
-The *Elastic SharePoint Online connector* is a [connector](/reference/search-connectors/index.md) for [Microsoft SharePoint Online](https://www.microsoft.com/en-ww/microsoft-365/sharepoint/).
+The *Elastic SharePoint Online content crawler* is a [content crawler](/reference/search-connectors/index.md) for [Microsoft SharePoint Online](https://www.microsoft.com/en-ww/microsoft-365/sharepoint/).
 
-This connector is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
+This content crawler is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
 
-View the [**source code** for this connector](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/sharepoint/sharepoint_online) (branch *main*, compatible with Elastic *9.0*).
+View the [**source code** for this content crawler](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/sharepoint/sharepoint_online) (branch *main*, compatible with Elastic *9.0*).
 
-## **Self-managed connector** [es-connectors-sharepoint-online-connector-client-reference]
+## **Self-managed content crawler** [es-connectors-sharepoint-online-connector-client-reference]
 
 ### Availability and prerequisites [es-connectors-sharepoint-online-client-availability-prerequisites]
 
-This connector is available as a self-managed connector. To use this connector, satisfy all [self-managed connector requirements](/reference/search-connectors/self-managed-connectors.md).
+This content crawler is available as a self-managed content crawler. To use this content crawler, satisfy all [self-managed content crawler requirements](/reference/search-connectors/self-managed-connectors.md).
 
 ::::{note}
-This connector requires a subscription. View the requirements for this feature under the **Elastic Search** section of the [Elastic Stack subscriptions](https://www.elastic.co/subscriptions) page.
+This content crawler requires a subscription. View the requirements for this feature under the **Elastic Search** section of the [Elastic Stack subscriptions](https://www.elastic.co/subscriptions) page.
 ::::
 
 ### Usage [es-connectors-sharepoint-online-client-usage]
 
-To use this connector as a **self-managed connector**, see [*Self-managed connectors*](/reference/search-connectors/self-managed-connectors.md) For additional operations, see [*Connectors UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
+To use this content crawler as a **self-managed content crawler**, see [*Self-managed content crawlers*](/reference/search-connectors/self-managed-connectors.md) For additional operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 
 ### SharePoint prerequisites [es-connectors-sharepoint-online-client-sharepoint-prerequisites]
@@ -39,7 +42,7 @@ To use this connector as a **self-managed connector**, see [*Self-managed connec
 
 #### Create SharePoint OAuth app [es-connectors-sharepoint-online-client-oauth-app-create]
 
-Before you can configure the connector, you must create an **OAuth App** in the SharePoint Online platform. Your connector will authenticate to SharePoint as the registered OAuth application/client. You’ll collect values (`client ID`, `tenant ID`, and `client secret`) during this process that you’ll need for the [configuration step](#es-connectors-sharepoint-online-client-configuration) in Kibana.
+Before you can configure the content crawler, you must create an **OAuth App** in the SharePoint Online platform. Your content crawler will authenticate to SharePoint as the registered OAuth application/client. You’ll collect values (`client ID`, `tenant ID`, and `client secret`) during this process that you’ll need for the [configuration step](#es-connectors-sharepoint-online-client-configuration) in Kibana.
 
 To get started, first log in to SharePoint Online and access your administrative dashboard. Ensure you are logged in as the Azure Portal **service account**.
 
@@ -72,20 +75,20 @@ Follow these steps:
         ```
 
         ::::{note}
-        If the `Comma-separated list of sites` configuration is set to `*` or if a user enables the toggle button `Enumerate all sites`, the connector requires `Sites.Read.All` permission.
+        If the `Comma-separated list of sites` configuration is set to `*` or if a user enables the toggle button `Enumerate all sites`, the content crawler requires `Sites.Read.All` permission.
         ::::
 
 * **Grant admin consent**, using the `Grant Admin Consent` link from the permissions screen.
 * Save the tenant name (i.e. Domain name) of Azure platform.
 
 ::::{warning}
-The connector requires application permissions.  It does not support delegated permissions (scopes).
+The content crawler requires application permissions.  It does not support delegated permissions (scopes).
 
 ::::
 
 
 ::::{note}
-The connector uses the [Graph API](https://learn.microsoft.com/en-us/sharepoint/dev/apis/sharepoint-rest-graph) (stable [v1.0 API](https://learn.microsoft.com/en-us/graph/api/overview?view=graph-rest-1.0#other-api-versions)) where possible to fetch data from Sharepoint Online. When entities are not available via the Graph API the connector falls back to using the Sharepoint [REST API](https://learn.microsoft.com/en-us/sharepoint/dev/sp-add-ins/get-to-know-the-sharepoint-rest-service).
+The content crawler uses the [Graph API](https://learn.microsoft.com/en-us/sharepoint/dev/apis/sharepoint-rest-graph) (stable [v1.0 API](https://learn.microsoft.com/en-us/graph/api/overview?view=graph-rest-1.0#other-api-versions)) where possible to fetch data from Sharepoint Online. When entities are not available via the Graph API the content crawler falls back to using the Sharepoint [REST API](https://learn.microsoft.com/en-us/sharepoint/dev/sp-add-ins/get-to-know-the-sharepoint-rest-service).
 
 ::::
 
@@ -132,7 +135,7 @@ Refer to the following documentation for setting [SharePoint permissions](https:
 To configure `Sites.Selected` permissions, follow these steps in the Microsoft Entra ID (formerly Azure Active Directory) portal. These permissions enable precise access control to specific SharePoint sites.
 
 1. Sign in to the [Microsoft Entra ID (formerly Azure Active Directory) portal](https://portal.azure.com/).
-2. Navigate to **App registrations** and locate the application created for the connector.
+2. Navigate to **App registrations** and locate the application created for the content crawler.
 3. Under **API permissions**, click **Add permission**.
 4. Select **Microsoft Graph** > **Application permissions**, then add `Sites.Selected`.
 5. Click **Grant admin consent** to approve the permission.
@@ -173,7 +176,7 @@ To assign access to specific SharePoint sites using `Sites.Selected`:
 
 
 ::::{note}
-When using the `Comma-separated list of sites` configuration field, ensure the sites specified match those granted `Sites.Selected` permission in SharePoint. If the `Comma-separated list of sites` field is set to `*` or the `Enumerate all sites` toggle is enabled, the connector will attempt to access all sites. This requires broader permissions, which are not supported with `Sites.Selected`.
+When using the `Comma-separated list of sites` configuration field, ensure the sites specified match those granted `Sites.Selected` permission in SharePoint. If the `Comma-separated list of sites` field is set to `*` or the `Enumerate all sites` toggle is enabled, the content crawler will attempt to access all sites. This requires broader permissions, which are not supported with `Sites.Selected`.
 
 ::::
 
@@ -196,12 +199,12 @@ Due to the way the Graph API is designed, these permissions are "all or nothing"
 
 ### Compatibility [es-connectors-sharepoint-online-client-compatability]
 
-This connector is compatible with SharePoint Online.
+This content crawler is compatible with SharePoint Online.
 
 
 ### Configuration [es-connectors-sharepoint-online-client-configuration]
 
-Use the following configuration fields to set up the connector:
+Use the following configuration fields to set up the content crawler:
 
 `tenant_id`
 :   The tenant id for the Azure account hosting the Sharepoint Online instance.
@@ -213,7 +216,7 @@ Use the following configuration fields to set up the connector:
 :   The client id to authenticate with SharePoint Online.
 
 `auth_method`
-:   Authentication method to use to connector to Sharepoint Online and Rest APIs. `secret` is deprecated and `certificate` is recommended.
+:   Authentication method to use to content crawler to Sharepoint Online and Rest APIs. `secret` is deprecated and `certificate` is recommended.
 
 `secret_value`
 :   The secret value to authenticate with SharePoint Online, if auth_method: `secret` is chosen.
@@ -273,7 +276,7 @@ Use the following configuration fields to set up the connector:
 
 ### Deployment using Docker [es-connectors-sharepoint-online-client-docker]
 
-You can deploy the SharePoint Online connector as a self-managed connector using Docker. Follow these instructions.
+You can deploy the SharePoint Online content crawler as a self-managed content crawler using Docker. Follow these instructions.
 
 ::::{dropdown} Step 1: Download sample configuration file
 Download the sample configuration file. You can either download it manually or run the following command:
@@ -288,14 +291,14 @@ Remember to update the `--output` argument value if your directory name is diffe
 ::::
 
 
-::::{dropdown} Step 2: Update the configuration file for your self-managed connector
+::::{dropdown} Step 2: Update the configuration file for your self-managed content crawler
 Update the configuration file with the following settings to match your environment:
 
 * `elasticsearch.host`
 * `elasticsearch.api_key`
 * `connectors`
 
-If you’re running the connector service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
+If you’re running the content crawler service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
 
 ```yaml
 # When connecting to your cloud deployment you should edit the host value
@@ -317,7 +320,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Connector Service using the following command:
+Run the Docker image with the Content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::
@@ -330,7 +333,7 @@ Refer to [`DOCKER.md`](https://github.com/elastic/connectors/tree/main/docs/DOCK
 Find all available Docker images in the [official registry](https://www.docker.elastic.co/r/integrations/elastic-connectors).
 
 ::::{tip}
-We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the connectors service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
+We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the content crawler service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
 
 ::::
 
@@ -338,7 +341,7 @@ We also have a quickstart self-managed option using Docker Compose, so you can s
 
 ### Documents and syncs [es-connectors-sharepoint-online-client-documents-syncs]
 
-The connector syncs the following SharePoint object types:
+The content crawler syncs the following SharePoint object types:
 
 * **Sites** (and subsites)
 * **Lists**
@@ -365,12 +368,12 @@ We recommend setting `isHtmlString` to **True** for all Web Parts that need to b
 
 #### Limitations [es-connectors-sharepoint-online-client-documents-syncs-limitations]
 
-* The connector does not currently sync content from Teams-connected sites.
+* The content crawler does not currently sync content from Teams-connected sites.
 
 
 ### Sync rules [es-connectors-sharepoint-online-client-sync-rules]
 
-*Basic* sync rules are identical for all connectors and are available by default. For more information read [Types of sync rule](/reference/search-connectors/es-sync-rules.md#es-sync-rules-types).
+*Basic* sync rules are identical for all content crawlers and are available by default. For more information read [Types of sync rule](/reference/search-connectors/es-sync-rules.md#es-sync-rules-types).
 
 
 #### Advanced sync rules [es-connectors-sharepoint-online-client-sync-rules-advanced]
@@ -381,9 +384,9 @@ A [full sync](/reference/search-connectors/content-syncs.md#es-connectors-sync-t
 ::::
 
 
-The following section describes **advanced sync rules** for this connector. Advanced sync rules are defined through a source-specific DSL JSON snippet.
+The following section describes **advanced sync rules** for this content crawler. Advanced sync rules are defined through a source-specific DSL JSON snippet.
 
-[Advanced rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-advanced) for the Sharepoint Online connector enable you to avoid extracting and syncing older data that might no longer be relevant for search.
+[Advanced rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-advanced) for the Sharepoint Online content crawler enable you to avoid extracting and syncing older data that might no longer be relevant for search.
 
 Example:
 
@@ -511,9 +514,9 @@ POST INDEX_NAME/_update_by_query?conflicts=proceed
 
 ### Document-level security [es-connectors-sharepoint-online-client-dls]
 
-Document-level security (DLS) enables you to restrict access to documents based on a user’s permissions. This feature is available by default for this connector.
+Document-level security (DLS) enables you to restrict access to documents based on a user’s permissions. This feature is available by default for this content crawler.
 
-Refer to [configuration](#es-connectors-sharepoint-online-client-configuration) on this page for how to enable DLS for this connector.
+Refer to [configuration](#es-connectors-sharepoint-online-client-configuration) on this page for how to enable DLS for this content crawler.
 
 When **Expand site group members** is disabled, content documents store compact `site_group:<site_id>:<group_id>` tokens instead of every site group member. Direct user, Entra group, and site user permissions are unchanged on the document. Access control syncs enrich identity documents with site group memberships so DLS term overlap still resolves access.
 
@@ -536,7 +539,7 @@ See [Content extraction](/reference/search-connectors/es-connectors-content-extr
 
 #### Local content extraction (for large files) [es-connectors-sharepoint-online-client-content-extraction-local]
 
-The SharePoint Online self-managed connector supports large file content extraction (> **100MB**). This requires:
+The SharePoint Online self-managed content crawler supports large file content extraction (> **100MB**). This requires:
 
 * A self-managed deployment of the Elastic Text Extraction Service.
 * Text extraction to be *disabled* in the default ingest pipeline settings.
@@ -546,9 +549,9 @@ Refer to [local content extraction](/reference/search-connectors/es-connectors-c
 
 ### End-to-end testing [es-connectors-sharepoint-online-client-testing]
 
-The connector framework enables operators to run functional tests against a real data source. Refer to [Connector testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
+The connector framework enables operators to run functional tests against a real data source. Refer to [Content crawler testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
 
-To perform E2E testing for the SharePoint Online connector, run the following command:
+To perform E2E testing for the SharePoint Online content crawler, run the following command:
 
 ```shell
 $ make ftest NAME=sharepoint_online
@@ -571,7 +574,7 @@ make ftest NAME=sharepoint_online DATA_SIZE=small
 
     * **Syncing a large number of files**
 
-        The connector will fail to download files from folders that contain more than 5000 files. The List View Threshold (default 5000) is a limit that prevents operations with a high performance impact on the SharePoint Online environment.
+        The content crawler will fail to download files from folders that contain more than 5000 files. The List View Threshold (default 5000) is a limit that prevents operations with a high performance impact on the SharePoint Online environment.
 
         **Workaround:** Reduce batch size to avoid this issue.
 
@@ -601,7 +604,7 @@ make ftest NAME=sharepoint_online DATA_SIZE=small
     Expected permissions for `destinations.html` should be `Access: Spanish Employees`, but will be `Access: All`, because permissions will be assumed from Subsite Travel, rather than folder "/es".
 
 
-Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues for all connectors.
+Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues for all content crawlers.
 
 
 ### Troubleshooting [es-connectors-sharepoint-online-client-troubleshooting]

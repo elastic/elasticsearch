@@ -4,36 +4,39 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-outlook.html
 ---
 
-# Elastic Outlook connector reference [es-connectors-outlook]
+# Elastic Outlook content crawler reference [es-connectors-outlook]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 
-The Elastic Outlook connector is built with the Elastic connector framework and is available as a self-managed [self-managed connector](/reference/search-connectors/self-managed-connectors.md).
+The Elastic Outlook content crawler is built with the Elastic connector framework and is available as a self-managed [self-managed content crawler](/reference/search-connectors/self-managed-connectors.md).
 
 ::::{note}
-The `outlook_server` data source (on-premises Exchange Server) is deprecated. Use the [Exchange Server connector](/reference/search-connectors/es-connectors-exchange-server.md) instead.
+The `outlook_server` data source (on-premises Exchange Server) is deprecated. Use the [Exchange Server content crawler](/reference/search-connectors/es-connectors-exchange-server.md) instead.
 ::::
 
-## **Self-managed connector reference** [es-connectors-outlook-connector-client-reference]
+## **Self-managed content crawler reference** [es-connectors-outlook-connector-client-reference]
 
 ### Availability and prerequisites [es-connectors-outlook-client-availability-and-prerequisites]
 
-This connector is available as a self-managed connector. To use this connector, satisfy all [self-managed connector prerequisites](/reference/search-connectors/self-managed-connectors.md).
+This content crawler is available as a self-managed content crawler. To use this content crawler, satisfy all [self-managed content crawler prerequisites](/reference/search-connectors/self-managed-connectors.md).
 
 
-### Create a Outlook connector [es-connectors-outlook-create-connector-client]
+### Create a Outlook content crawler [es-connectors-outlook-create-connector-client]
 
 
 #### Use the UI [es-connectors-outlook-client-create-use-the-ui]
 
-To create a new Outlook connector:
+To create a new Outlook content crawler:
 
-1. In the Kibana UI, search for "connectors" using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects) and choose the "Elasticsearch" connectors.
-2. Follow the instructions to create a new  **Outlook** self-managed connector.
+1. In the {{kib}} UI, find **{{content-crawlers-app}}** using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler**.
+2. Follow the instructions to create a new  **Outlook** self-managed content crawler.
 
 
 #### Use the API [es-connectors-outlook-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Outlook self-managed connector.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Outlook self-managed content crawler.
 
 For example:
 
@@ -47,14 +50,14 @@ PUT _connector/my-outlook-connector
 ```
 % TEST[skip:can’t test in isolation]
 
-:::::{dropdown} You’ll also need to create an API key for the connector to use.
+:::::{dropdown} You’ll also need to create an API key for the content crawler to use.
 ::::{note}
 The user needs the cluster privileges `manage_api_key`, `manage_connector` and `write_connector_secrets` to generate API keys programmatically.
 
 ::::
 
 
-To create an API key for the connector:
+To create an API key for the content crawler:
 
 1. Run the following command, replacing values where indicated. Note the `encoded` return values from the response:
 
@@ -96,24 +99,24 @@ Refer to the [{{es}} API documentation](https://www.elastic.co/docs/api/doc/elas
 
 ### Usage [es-connectors-outlook-client-usage]
 
-To use this connector as a **self-managed connector**, use the **Outlook** tile from the connectors list OR **Customized connector** workflow.
+To use this content crawler as a **self-managed content crawler**, use the **Outlook** tile from the content crawlers list OR **Customized content crawler** workflow.
 
-For additional operations, see [*Connectors UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
+For additional operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 
 ### Connecting to Outlook [es-connectors-outlook-client-connecting-to-outlook]
 
-Outlook connector supports both cloud (Office365 Outlook) and on-premises (Exchange Server) platforms.
+Outlook content crawler supports both cloud (Office365 Outlook) and on-premises (Exchange Server) platforms.
 
 
 #### Connect to Exchange Server [es-connectors-outlook-client-connect-to-exchange-server]
 
-In order to connect to Exchange server, the connector fetches Active Directory users with the help of `ldap3` python library.
+In order to connect to Exchange server, the content crawler fetches Active Directory users with the help of `ldap3` python library.
 
 
 #### Connect to Office365 Outlook (Outlook Cloud) [es-connectors-outlook-client-connect-to-office365-outlook-outlook-cloud]
 
-To integrate with the Outlook connector using Azure, follow these steps to create and configure an Azure application:
+To integrate with the Outlook content crawler using Azure, follow these steps to create and configure an Azure application:
 
 1. Navigate to the [Azure Portal](https://portal.azure.com/) and log in using your credentials.
 2. Click on **App registrations** to register a new application.
@@ -129,7 +132,7 @@ To integrate with the Outlook connector using Azure, follow these steps to creat
         * Add the `User.Read.All` application permission.
 
 
-You can now use the Client ID, Tenant ID, and Client Secret you’ve noted to configure the Outlook connector.
+You can now use the Client ID, Tenant ID, and Client Secret you’ve noted to configure the Outlook content crawler.
 
 
 ### Configuration [es-connectors-outlook-client-configuration]
@@ -153,7 +156,7 @@ You can now use the Client ID, Tenant ID, and Client Secret you’ve noted to co
 :   (required if data source is outlook_server) IP address to fetch users from Exchange Active Directory to fetch data. Example: `127.0.0.1`
 
 `auth_method` {applies_to}`stack: ga 9.7`
-:   (optional, `outlook_server` only) `ntlm` (default) or `kerberos`. Kerberos is available for self-managed connectors only and is required when the connector service runs in FIPS mode. Refer to the [Exchange Server connector](/reference/search-connectors/es-connectors-exchange-server.md#es-connectors-exchange-server-client-kerberos) for requirements.
+:   (optional, `outlook_server` only) `ntlm` (default) or `kerberos`. Kerberos is available for self-managed content crawlers only and is required when the content crawler service runs in FIPS mode. Refer to the [Exchange Server content crawler](/reference/search-connectors/es-connectors-exchange-server.md#es-connectors-exchange-server-client-kerberos) for requirements.
 
 `username`
 :   (required if data source is outlook_server and `auth_method` is `ntlm`) Username to authenticate with Exchange server.
@@ -200,7 +203,7 @@ You can now use the Client ID, Tenant ID, and Client Secret you’ve noted to co
 
 ### Deployment using Docker [es-connectors-outlook-client-client-docker]
 
-You can deploy the Outlook connector as a self-managed connector using Docker. Follow these instructions.
+You can deploy the Outlook content crawler as a self-managed content crawler using Docker. Follow these instructions.
 
 ::::{dropdown} Step 1: Download sample configuration file
 Download the sample configuration file. You can either download it manually or run the following command:
@@ -215,14 +218,14 @@ Remember to update the `--output` argument value if your directory name is diffe
 ::::
 
 
-::::{dropdown} Step 2: Update the configuration file for your self-managed connector
+::::{dropdown} Step 2: Update the configuration file for your self-managed content crawler
 Update the configuration file with the following settings to match your environment:
 
 * `elasticsearch.host`
 * `elasticsearch.api_key`
 * `connectors`
 
-If you’re running the connector service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
+If you’re running the content crawler service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
 
 ```yaml
 # When connecting to your cloud deployment you should edit the host value
@@ -244,7 +247,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Connector Service using the following command:
+Run the Docker image with the Content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::
@@ -257,7 +260,7 @@ Refer to [`DOCKER.md`](https://github.com/elastic/connectors/tree/main/docs/DOCK
 Find all available Docker images in the [official registry](https://www.docker.elastic.co/r/integrations/elastic-connectors).
 
 ::::{tip}
-We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the connectors service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
+We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the content crawler service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
 
 ::::
 
@@ -270,7 +273,7 @@ Refer to [Content extraction](/reference/search-connectors/es-connectors-content
 
 ### Documents and syncs [es-connectors-outlook-client-documents-and-syncs]
 
-The connector syncs the following objects and entities:
+The content crawler syncs the following objects and entities:
 
 * **Mails**
 
@@ -293,8 +296,8 @@ The connector syncs the following objects and entities:
 ::::{note}
 * Content from files bigger than 10 MB won’t be extracted by default. You can use the [self-managed local extraction service](/reference/search-connectors/es-connectors-content-extraction.md#es-connectors-content-extraction-local) to handle larger binary files.
 * Permissions are not synced. **All documents** indexed to an Elastic deployment will be visible to **all users with access** to that Elastic Deployment.
-* For Outlook Cloud (Office 365), the connector only discovers mailboxes belonging to **enabled** directory users (`accountEnabled = true`) that have an email address. **Shared mailboxes are not synced by default**, because their backing Entra ID account has sign-in disabled. To sync a shared mailbox, enable sign-in for its account in Entra ID (this may require assigning a license).
-* For Outlook Server (on-premises Exchange), mailbox discovery uses **Active Directory** (LDAP), not Microsoft Graph or `accountEnabled`. The connector considers AD `user` objects that match its LDAP search filters and have a valid **`mail`** attribute, then opens each mailbox through **Exchange Web Services (EWS)**. AD accounts without `mail`, and SMTP addresses with **no mailbox** on Exchange (including many **service accounts**), are **skipped** during sync. **Shared mailboxes** are synced only when their AD user is discovered and Exchange exposes a mailbox for that address.
+* For Outlook Cloud (Office 365), the content crawler only discovers mailboxes belonging to **enabled** directory users (`accountEnabled = true`) that have an email address. **Shared mailboxes are not synced by default**, because their backing Entra ID account has sign-in disabled. To sync a shared mailbox, enable sign-in for its account in Entra ID (this may require assigning a license).
+* For Outlook Server (on-premises Exchange), mailbox discovery uses **Active Directory** (LDAP), not Microsoft Graph or `accountEnabled`. The content crawler considers AD `user` objects that match its LDAP search filters and have a valid **`mail`** attribute, then opens each mailbox through **Exchange Web Services (EWS)**. AD accounts without `mail`, and SMTP addresses with **no mailbox** on Exchange (including many **service accounts**), are **skipped** during sync. **Shared mailboxes** are synced only when their AD user is discovered and Exchange exposes a mailbox for that address.
 
 ::::
 
@@ -302,17 +305,17 @@ The connector syncs the following objects and entities:
 
 #### Sync types [es-connectors-outlook-client-sync-types]
 
-[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all connectors.
+[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all content crawlers.
 
-This connector also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
+This content crawler also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
 
 
 ### Document level security [es-connectors-outlook-client-document-level-security]
 
-Document level security (DLS) enables you to restrict access to documents based on a user’s permissions. Refer to [configuration](#es-connectors-outlook-client-configuration) on this page for how to enable DLS for this connector.
+Document level security (DLS) enables you to restrict access to documents based on a user’s permissions. Refer to [configuration](#es-connectors-outlook-client-configuration) on this page for how to enable DLS for this content crawler.
 
 ::::{note}
-Refer to [DLS in Search Applications](/reference/search-connectors/es-dls-e2e-guide.md) to learn how to ingest data from a connector with DLS enabled, when building a search application. The example uses SharePoint Online as the data source, but the same steps apply to every connector.
+Refer to [DLS in Search Applications](/reference/search-connectors/es-dls-e2e-guide.md) to learn how to ingest data from a content crawler with DLS enabled, when building a search application. The example uses SharePoint Online as the data source, but the same steps apply to every content crawler.
 
 ::::
 
@@ -320,25 +323,25 @@ Refer to [DLS in Search Applications](/reference/search-connectors/es-dls-e2e-gu
 
 ### Sync rules [es-connectors-outlook-client-sync-rules]
 
-[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all connectors and are available by default.
+[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all content crawlers and are available by default.
 
 
 ### Advanced Sync Rules [es-connectors-outlook-client-advanced-sync-rules]
 
-Advanced sync rules are not available for this connector in the present version.
+Advanced sync rules are not available for this content crawler in the present version.
 
 
-### Connector Client operations [es-connectors-outlook-client-connector-client-operations]
+### Content crawler Client operations [es-connectors-outlook-client-connector-client-operations]
 
 
 #### End-to-end Testing [es-connectors-outlook-client-end-to-end-testing]
 
-**Note:** End-to-end testing is not available in the current version of the connector.
+**Note:** End-to-end testing is not available in the current version of the content crawler.
 
 
 #### Known issues [es-connectors-outlook-client-known-issues]
 
-There are currently no known issues for this connector. Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues for all connectors.
+There are currently no known issues for this content crawler. Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues for all content crawlers.
 
 
 ### Troubleshooting [es-connectors-outlook-client-troubleshooting]
@@ -353,7 +356,7 @@ See [Security](/reference/search-connectors/es-connectors-security.md).
 
 ### Framework and source [es-connectors-outlook-client-source]
 
-This connector is included in the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
+This content crawler is included in the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
 
-View the [source code for this connector](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/outlook) (branch *main*, compatible with Elastic *9.0*).
+View the [source code for this content crawler](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/outlook) (branch *main*, compatible with Elastic *9.0*).
 

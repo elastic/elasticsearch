@@ -4,35 +4,38 @@ applies_to:
 navigation_title: "Exchange Server"
 ---
 
-# Elastic Exchange Server connector reference [es-connectors-exchange-server]
+# Elastic Exchange Server content crawler reference [es-connectors-exchange-server]
 
-The Elastic Exchange Server connector is built with the Elastic connector framework and is available as a [self-managed connector](/reference/search-connectors/self-managed-connectors.md). It syncs mail, contacts, calendar events, tasks, and attachments from on-premises Microsoft Exchange Server.
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
+
+The Elastic Exchange Server content crawler is built with the Elastic connector framework and is available as a [self-managed content crawler](/reference/search-connectors/self-managed-connectors.md). It syncs mail, contacts, calendar events, tasks, and attachments from on-premises Microsoft Exchange Server.
 
 ::::{note}
-This connector is the on-premises (server) mode of the [Outlook connector](/reference/search-connectors/es-connectors-outlook.md), available as its own connector. The `outlook_server` data source of the Outlook connector is deprecated. Use the Exchange Server connector for on-premises Exchange.
+This content crawler is the on-premises (server) mode of the [Outlook content crawler](/reference/search-connectors/es-connectors-outlook.md), available as its own content crawler. The `outlook_server` data source of the Outlook content crawler is deprecated. Use the Exchange Server content crawler for on-premises Exchange.
 ::::
 
-## **Self-managed connector reference** [es-connectors-exchange-server-connector-client-reference]
+## **Self-managed content crawler reference** [es-connectors-exchange-server-connector-client-reference]
 
 ### Availability and prerequisites [es-connectors-exchange-server-client-availability-and-prerequisites]
 
-This connector is available as a self-managed connector. To use this connector, satisfy all [self-managed connector prerequisites](/reference/search-connectors/self-managed-connectors.md).
+This content crawler is available as a self-managed content crawler. To use this content crawler, satisfy all [self-managed content crawler prerequisites](/reference/search-connectors/self-managed-connectors.md).
 
 
-### Create an Exchange Server connector [es-connectors-exchange-server-create-connector-client]
+### Create an Exchange Server content crawler [es-connectors-exchange-server-create-connector-client]
 
 
 #### Use the UI [es-connectors-exchange-server-client-create-use-the-ui]
 
-To create a new Exchange Server connector:
+To create a new Exchange Server content crawler:
 
-1. In the Kibana UI, search for "connectors" using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects) and choose the "Elasticsearch" connectors.
-2. Follow the instructions to create a new  **Exchange Server** self-managed connector.
+1. In the {{kib}} UI, find **{{content-crawlers-app}}** using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler**.
+2. Follow the instructions to create a new  **Exchange Server** self-managed content crawler.
 
 
 #### Use the API [es-connectors-exchange-server-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Exchange Server connector.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Exchange Server content crawler.
 
 For example:
 
@@ -46,14 +49,14 @@ PUT _connector/my-exchange-server-connector
 ```
 % TEST[skip:can’t test in isolation]
 
-:::::{dropdown} You’ll also need to create an API key for the connector to use.
+:::::{dropdown} You’ll also need to create an API key for the content crawler to use.
 ::::{note}
 The user needs the cluster privileges `manage_api_key`, `manage_connector` and `write_connector_secrets` to generate API keys programmatically.
 
 ::::
 
 
-To create an API key for the connector:
+To create an API key for the content crawler:
 
 1. Run the following command, replacing values where indicated. Note the `encoded` return values from the response:
 
@@ -95,16 +98,16 @@ Refer to the [{{es}} API documentation](https://www.elastic.co/docs/api/doc/elas
 
 ### Usage [es-connectors-exchange-server-client-usage]
 
-To use this connector as a **self-managed connector**, use the **Exchange Server** tile from the connectors list OR **Customized connector** workflow.
+To use this content crawler as a **self-managed content crawler**, use the **Exchange Server** tile from the content crawlers list OR **Customized content crawler** workflow.
 
-For additional operations, see [*Connectors UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
+For additional operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 
 ### Connecting to Exchange Server [es-connectors-exchange-server-client-connecting-to-exchange-server]
 
-To connect to Exchange Server, the connector fetches Active Directory users with the help of the `ldap3` Python library, then reads each mailbox through Exchange Web Services (EWS).
+To connect to Exchange Server, the content crawler fetches Active Directory users with the help of the `ldap3` Python library, then reads each mailbox through Exchange Web Services (EWS).
 
-The connector supports two authentication methods: NTLM and Kerberos.
+The content crawler supports two authentication methods: NTLM and Kerberos.
 
 
 #### NTLM [es-connectors-exchange-server-client-ntlm]
@@ -112,28 +115,28 @@ The connector supports two authentication methods: NTLM and Kerberos.
 With `auth_method: ntlm` (default), the service account you configure in `username` and `password` needs:
 
 * Permission to read user objects from Active Directory.
-* The Exchange `ApplicationImpersonation` role for the mailboxes you want to sync. The connector opens each mailbox with impersonation, so valid credentials alone are not enough.
+* The Exchange `ApplicationImpersonation` role for the mailboxes you want to sync. The content crawler opens each mailbox with impersonation, so valid credentials alone are not enough.
 
 
 #### Kerberos [es-connectors-exchange-server-client-kerberos]
 
-With `auth_method: kerberos`, the connector uses GSSAPI for LDAP and EWS. {applies_to}`stack: ga 9.7` Username and password are not used. The service account still needs the same Active Directory and Exchange permissions.
+With `auth_method: kerberos`, the content crawler uses GSSAPI for LDAP and EWS. {applies_to}`stack: ga 9.7` Username and password are not used. The service account still needs the same Active Directory and Exchange permissions.
 
-Kerberos is available for self-managed connectors only. The host that runs the connector service must provide:
+Kerberos is available for self-managed content crawlers only. The host that runs the content crawler service must provide:
 
 * The optional Kerberos dependencies: `pip install 'elasticsearch-connectors[kerberos]'`. Building `gssapi` might require krb5 development packages, for example `libkrb5-dev` on Debian or `krb5-dev` on Alpine.
 * A working `krb5.conf` and a reachable Kerberos key distribution center (KDC).
-* A valid Kerberos ticket for the service account, for example by setting `KRB5CCNAME`. The connector does not obtain or renew tickets.
+* A valid Kerberos ticket for the service account, for example by setting `KRB5CCNAME`. The content crawler does not obtain or renew tickets.
 * Host names (FQDNs) in `exchange_server` and `active_directory_server`, not IP addresses, so that service principal names can be resolved.
 
-The standard connector Docker image does not include the Kerberos packages. To run Kerberos in a container, use the FIPS image from the [connectors repository](https://github.com/elastic/connectors/blob/main/Dockerfile.fips) or build a custom image that installs the `[kerberos]` extra, and make the ticket cache and `krb5.conf` available to the container.
+The standard content crawler Docker image does not include the Kerberos packages. To run Kerberos in a container, use the FIPS image from the [connectors repository](https://github.com/elastic/connectors/blob/main/Dockerfile.fips) or build a custom image that installs the `[kerberos]` extra, and make the ticket cache and `krb5.conf` available to the container.
 
 
 ### FIPS mode [es-connectors-exchange-server-client-fips]
 
-When FIPS mode is enabled in the [connector service](https://github.com/elastic/connectors/blob/main/docs/FIPS.md), `auth_method: ntlm` is rejected because NTLM relies on non-FIPS algorithms. Configure `auth_method: kerberos` and ensure a valid Kerberos ticket is available for the connector process.
+When FIPS mode is enabled in the [content crawler service](https://github.com/elastic/connectors/blob/main/docs/FIPS.md), `auth_method: ntlm` is rejected because NTLM relies on non-FIPS algorithms. Configure `auth_method: kerberos` and ensure a valid Kerberos ticket is available for the content crawler process.
 
-The deprecated `outlook_server` mode of the [Outlook connector](/reference/search-connectors/es-connectors-outlook.md) supports the same `auth_method` setting.
+The deprecated `outlook_server` mode of the [Outlook content crawler](/reference/search-connectors/es-connectors-outlook.md) supports the same `auth_method` setting.
 
 
 ### Configuration [es-connectors-exchange-server-client-configuration]
@@ -145,7 +148,7 @@ The deprecated `outlook_server` mode of the [Outlook connector](/reference/searc
 :   (required) IP address of the Active Directory server used to fetch users. Example: `127.0.0.1`
 
 `auth_method` {applies_to}`stack: ga 9.7`
-:   Authentication method for LDAP user lookup and EWS. Supported values: `ntlm` (default) or `kerberos`. Use `kerberos` when running the connector service in FIPS mode. Kerberos is available for self-managed connectors only. Refer to [Kerberos](#es-connectors-exchange-server-client-kerberos) for requirements.
+:   Authentication method for LDAP user lookup and EWS. Supported values: `ntlm` (default) or `kerberos`. Use `kerberos` when running the content crawler service in FIPS mode. Kerberos is available for self-managed content crawlers only. Refer to [Kerberos](#es-connectors-exchange-server-client-kerberos) for requirements.
 
 `username`
 :   (required when `auth_method` is `ntlm`) Username to authenticate with Exchange Server.
@@ -189,7 +192,7 @@ The deprecated `outlook_server` mode of the [Outlook connector](/reference/searc
 
 ### Deployment using Docker [es-connectors-exchange-server-client-client-docker]
 
-You can deploy the Exchange Server connector as a self-managed connector using Docker. Follow these instructions.
+You can deploy the Exchange Server content crawler as a self-managed content crawler using Docker. Follow these instructions.
 
 ::::{dropdown} Step 1: Download sample configuration file
 Download the sample configuration file. You can either download it manually or run the following command:
@@ -204,14 +207,14 @@ Remember to update the `--output` argument value if your directory name is diffe
 ::::
 
 
-::::{dropdown} Step 2: Update the configuration file for your self-managed connector
+::::{dropdown} Step 2: Update the configuration file for your self-managed content crawler
 Update the configuration file with the following settings to match your environment:
 
 * `elasticsearch.host`
 * `elasticsearch.api_key`
 * `connectors`
 
-If you’re running the connector service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
+If you’re running the content crawler service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
 
 ```yaml
 # When connecting to your cloud deployment you should edit the host value
@@ -233,7 +236,7 @@ Note: You can change other default configurations by uncommenting specific setti
 
 
 ::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Connector Service using the following command:
+Run the Docker image with the Content crawler service using the following command:
 
 ```sh subs=true
 docker run \
@@ -254,7 +257,7 @@ Refer to [`DOCKER.md`](https://github.com/elastic/connectors/tree/main/docs/DOCK
 Find all available Docker images in the [official registry](https://www.docker.elastic.co/r/integrations/elastic-connectors).
 
 ::::{tip}
-We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the connectors service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
+We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the content crawler service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
 
 ::::
 
@@ -267,7 +270,7 @@ Refer to [Content extraction](/reference/search-connectors/es-connectors-content
 
 ### Documents and syncs [es-connectors-exchange-server-client-documents-and-syncs]
 
-The connector syncs the following objects and entities:
+The content crawler syncs the following objects and entities:
 
 * **Mails**
 
@@ -290,7 +293,7 @@ The connector syncs the following objects and entities:
 ::::{note}
 * Content from files bigger than 10 MB won’t be extracted by default. You can use the [self-managed local extraction service](/reference/search-connectors/es-connectors-content-extraction.md#es-connectors-content-extraction-local) to handle larger binary files.
 * Permissions are not synced unless document level security is enabled. When it is not enabled, **all documents** indexed to an Elastic deployment will be visible to **all users with access** to that Elastic Deployment.
-* Mailbox discovery uses **Active Directory** (LDAP), not Microsoft Graph. The connector considers AD `user` objects that match its LDAP search filters and have a valid **`mail`** attribute, then opens each mailbox through **Exchange Web Services (EWS)**. AD accounts without `mail`, and SMTP addresses with **no mailbox** on Exchange (including many **service accounts**), are **skipped** during sync. **Shared mailboxes** are synced only when their AD user is discovered and Exchange exposes a mailbox for that address.
+* Mailbox discovery uses **Active Directory** (LDAP), not Microsoft Graph. The content crawler considers AD `user` objects that match its LDAP search filters and have a valid **`mail`** attribute, then opens each mailbox through **Exchange Web Services (EWS)**. AD accounts without `mail`, and SMTP addresses with **no mailbox** on Exchange (including many **service accounts**), are **skipped** during sync. **Shared mailboxes** are synced only when their AD user is discovered and Exchange exposes a mailbox for that address.
 
 ::::
 
@@ -298,17 +301,17 @@ The connector syncs the following objects and entities:
 
 #### Sync types [es-connectors-exchange-server-client-sync-types]
 
-[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all connectors.
+[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all content crawlers.
 
-This connector also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
+This content crawler also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
 
 
 ### Document level security [es-connectors-exchange-server-client-document-level-security]
 
-Document level security (DLS) enables you to restrict access to documents based on a user’s permissions. Refer to [configuration](#es-connectors-exchange-server-client-configuration) on this page for how to enable DLS for this connector.
+Document level security (DLS) enables you to restrict access to documents based on a user’s permissions. Refer to [configuration](#es-connectors-exchange-server-client-configuration) on this page for how to enable DLS for this content crawler.
 
 ::::{note}
-Refer to [DLS in Search Applications](/reference/search-connectors/es-dls-e2e-guide.md) to learn how to ingest data from a connector with DLS enabled, when building a search application. The example uses SharePoint Online as the data source, but the same steps apply to every connector.
+Refer to [DLS in Search Applications](/reference/search-connectors/es-dls-e2e-guide.md) to learn how to ingest data from a content crawler with DLS enabled, when building a search application. The example uses SharePoint Online as the data source, but the same steps apply to every content crawler.
 
 ::::
 
@@ -316,25 +319,25 @@ Refer to [DLS in Search Applications](/reference/search-connectors/es-dls-e2e-gu
 
 ### Sync rules [es-connectors-exchange-server-client-sync-rules]
 
-[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all connectors and are available by default.
+[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all content crawlers and are available by default.
 
 
 ### Advanced Sync Rules [es-connectors-exchange-server-client-advanced-sync-rules]
 
-Advanced sync rules are not available for this connector in the present version.
+Advanced sync rules are not available for this content crawler in the present version.
 
 
-### Connector Client operations [es-connectors-exchange-server-client-connector-client-operations]
+### Content crawler Client operations [es-connectors-exchange-server-client-connector-client-operations]
 
 
 #### End-to-end Testing [es-connectors-exchange-server-client-end-to-end-testing]
 
-**Note:** End-to-end testing is not available in the current version of the connector.
+**Note:** End-to-end testing is not available in the current version of the content crawler.
 
 
 #### Known issues [es-connectors-exchange-server-client-known-issues]
 
-Refer to [Known issues](/reference/search-connectors/es-connectors-known-issues.md) for a list of known issues for all connectors. Known issues listed for the Outlook connector that relate to Exchange Server (on-premises) can also affect this connector.
+Refer to [Known issues](/reference/search-connectors/es-connectors-known-issues.md) for a list of known issues for all content crawlers. Known issues listed for the Outlook content crawler that relate to Exchange Server (on-premises) can also affect this content crawler.
 
 
 ### Troubleshooting [es-connectors-exchange-server-client-troubleshooting]
@@ -349,7 +352,7 @@ See [Security](/reference/search-connectors/es-connectors-security.md).
 
 ### Framework and source [es-connectors-exchange-server-client-source]
 
-This connector is included in the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
+This content crawler is included in the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
 
-View the [source code for this connector](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/exchange_server) (branch *main*, compatible with Elastic *9.6*).
+View the [source code for this content crawler](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/exchange_server) (branch *main*, compatible with Elastic *9.6*).
 

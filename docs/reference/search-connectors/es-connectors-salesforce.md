@@ -4,40 +4,43 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-salesforce.html
 ---
 
-# Elastic Salesforce connector reference [es-connectors-salesforce]
+# Elastic Salesforce content crawler reference [es-connectors-salesforce]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 
-The *Elastic Salesforce connector* is a [connector](/reference/search-connectors/index.md) for [Salesforce](https://www.salesforce.com/) data sources.
+The *Elastic Salesforce content crawler* is a [content crawler](/reference/search-connectors/index.md) for [Salesforce](https://www.salesforce.com/) data sources.
 
-## **Self-managed connector reference** [es-connectors-salesforce-connector-client-reference]
+## **Self-managed content crawler reference** [es-connectors-salesforce-connector-client-reference]
 
 ### Availability and prerequisites [es-connectors-salesforce-client-availability-prerequisites]
 
-This connector is available as a self-managed connector. This self-managed connector is compatible with Elastic versions **8.10.0+**. To use this connector, satisfy all [self-managed connector requirements](/reference/search-connectors/self-managed-connectors.md).
+This content crawler is available as a self-managed content crawler. This self-managed content crawler is compatible with Elastic versions **8.10.0+**. To use this content crawler, satisfy all [self-managed content crawler requirements](/reference/search-connectors/self-managed-connectors.md).
 
 
 ### Compatibility [es-connectors-salesforce-client-compatability]
 
-This connector is compatible with the following:
+This content crawler is compatible with the following:
 
 * Salesforce
 * Salesforce Sandbox
 
 
-### Create a Salesforce connector [es-connectors-salesforce-create-connector-client]
+### Create a Salesforce content crawler [es-connectors-salesforce-create-connector-client]
 
 
 #### Use the UI [es-connectors-salesforce-client-create-use-the-ui]
 
-To create a new Salesforce connector:
+To create a new Salesforce content crawler:
 
-1. In the Kibana UI, search for "connectors" using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects) and choose the "Elasticsearch" connectors.
-2. Follow the instructions to create a new  **Salesforce** self-managed connector.
+1. In the {{kib}} UI, find **{{content-crawlers-app}}** using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler**.
+2. Follow the instructions to create a new  **Salesforce** self-managed content crawler.
 
 
 #### Use the API [es-connectors-salesforce-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Salesforce self-managed connector.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Salesforce self-managed content crawler.
 
 For example:
 
@@ -51,14 +54,14 @@ PUT _connector/my-salesforce-connector
 ```
 % TEST[skip:can’t test in isolation]
 
-:::::{dropdown} You’ll also need to create an API key for the connector to use.
+:::::{dropdown} You’ll also need to create an API key for the content crawler to use.
 ::::{note}
 The user needs the cluster privileges `manage_api_key`, `manage_connector` and `write_connector_secrets` to generate API keys programmatically.
 
 ::::
 
 
-To create an API key for the connector:
+To create an API key for the content crawler:
 
 1. Run the following command, replacing values where indicated. Note the `encoded` return values from the response:
 
@@ -100,9 +103,9 @@ Refer to the [{{es}} API documentation](https://www.elastic.co/docs/api/doc/elas
 
 ### Usage [es-connectors-salesforce-client-usage]
 
-To use this connector as a **self-managed connector**, use the **Connector** workflow in the Kibana UI.
+To use this content crawler as a **self-managed content crawler**, use the **Content crawler** workflow in the Kibana UI.
 
-For additional operations, see [connectors usage](/reference/search-connectors/connectors-ui-in-kibana.md).
+For additional operations, see [content crawlers usage](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 ::::{note}
 You need to create an Salesforce connected app with OAuth2.0 enabled to authenticate with Salesforce.
@@ -113,7 +116,7 @@ You need to create an Salesforce connected app with OAuth2.0 enabled to authenti
 
 #### Create a Salesforce connected app [es-connectors-salesforce-client-connected-app]
 
-The Salesforce connector authenticates with Salesforce through a **connected app**. Follow the official Salesforce documentation for [Configuring a Connected App for the OAuth 2.0 Client Credentials Flow](https://help.salesforce.com/s/articleView?id=sf.connected_app_client_credentials_setup.htm).
+The Salesforce content crawler authenticates with Salesforce through a **connected app**. Follow the official Salesforce documentation for [Configuring a Connected App for the OAuth 2.0 Client Credentials Flow](https://help.salesforce.com/s/articleView?id=sf.connected_app_client_credentials_setup.htm).
 
 When creating the connected app, in the section titled **API (Enable OAuth Settings)** ensure the following settings are *enabled*:
 
@@ -134,7 +137,7 @@ All other options should be disabled. Finally, in the section **Selected OAuth S
 
 ### Salesforce admin requirements [es-connectors-client-salesforce-admin-prerequisites]
 
-By default, the Salesforce connector requires global administrator permissions to access Salesforce data. Expand the section below to learn how to create a custom Salesforce user with minimal permissions.
+By default, the Salesforce content crawler requires global administrator permissions to access Salesforce data. Expand the section below to learn how to create a custom Salesforce user with minimal permissions.
 
 ::::{dropdown} Create a custom Salesforce user with minimal permissions
 By creating a custom profile with sufficient permissions from the Setup menu, you can remove the system administrator role requirement for fetching data from Salesforce.
@@ -170,7 +173,7 @@ To create a new profile:
 6. Go to **Users ⇒ Profiles** and assign the newly created profile to the user.
 7. Go to **Connected apps**, select your app and then select **Edit policies**. Assign the client credentials flow to the user with the custom profile in Salesforce.
 
-    Now, the connector can be configured for this user profile to fetch all object records, without needing the system administration role.
+    Now, the content crawler can be configured for this user profile to fetch all object records, without needing the system administration role.
 
 
 ::::
@@ -179,9 +182,9 @@ To create a new profile:
 
 ### Deployment using Docker [es-connectors-salesforce-client-docker]
 
-Self-managed connectors are run on your own infrastructure.
+Self-managed content crawlers are run on your own infrastructure.
 
-You can deploy the Salesforce connector as a self-managed connector using Docker. Follow these instructions.
+You can deploy the Salesforce content crawler as a self-managed content crawler using Docker. Follow these instructions.
 
 ::::{dropdown} Step 1: Download sample configuration file
 Download the sample configuration file. You can either download it manually or run the following command:
@@ -196,14 +199,14 @@ Remember to update the `--output` argument value if your directory name is diffe
 ::::
 
 
-::::{dropdown} Step 2: Update the configuration file for your self-managed connector
+::::{dropdown} Step 2: Update the configuration file for your self-managed content crawler
 Update the configuration file with the following settings to match your environment:
 
 * `elasticsearch.host`
 * `elasticsearch.api_key`
 * `connectors`
 
-If you’re running the connector service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
+If you’re running the content crawler service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
 
 ```yaml
 # When connecting to your cloud deployment you should edit the host value
@@ -225,7 +228,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Connector Service using the following command:
+Run the Docker image with the Content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::
@@ -238,7 +241,7 @@ Refer to [`DOCKER.md`](https://github.com/elastic/connectors/tree/main/docs/DOCK
 Find all available Docker images in the [official registry](https://www.docker.elastic.co/r/integrations/elastic-connectors).
 
 ::::{tip}
-We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the connectors service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
+We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the content crawler service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
 
 ::::
 
@@ -246,7 +249,7 @@ We also have a quickstart self-managed option using Docker Compose, so you can s
 
 ### Configuration [es-connectors-salesforce-client-configuration]
 
-The following settings are required to set up this connector:
+The following settings are required to set up this content crawler:
 
 `domain`(required)
 :   The domain for your Salesforce account. This is the subdomain that appears in your Salesforce URL. For example, if your Salesforce URL is `foo.my.salesforce.com`, then your domain would be `foo`. If you are using Salesforce Sandbox, your URL will contain an extra subdomain and will look similar to `foo.sandbox.my.salesforce.com`. In this case, your domain would be `foo.sandbox`.
@@ -281,7 +284,7 @@ Your Client ID and Client Secret should now be visible at the top of the page.
 
 ### Document level security (DLS) [es-connectors-salesforce-client-dls]
 
-[Document level security (DLS)](/reference/search-connectors/document-level-security.md) enables you to restrict access to documents based on a user'­s permissions. This feature is available by default for the Salesforce connector and supports both **standard and custom objects**.
+[Document level security (DLS)](/reference/search-connectors/document-level-security.md) enables you to restrict access to documents based on a user'­s permissions. This feature is available by default for the Salesforce content crawler and supports both **standard and custom objects**.
 
 ::::{important}
 Salesforce DLS is applied per **object type**, not per record. Every user with `Read` permission on an object type (such as `Case`) can access **all** synced records of that type, even if Salesforce record-level sharing hides specific records from them. Files (Content Documents) are granted to the users and entities linked through `ContentDocumentLink`. Refer to [known issues](#es-connectors-salesforce-client-known-issues).
@@ -324,7 +327,7 @@ Once the permissions are set, assign the Profiles, Permission Set or Permission 
 
 ### Sync rules [es-connectors-salesforce-client-sync-rules]
 
-*Basic* sync rules are identical for all connectors and are available by default.
+*Basic* sync rules are identical for all content crawlers and are available by default.
 
 For more information read [sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-types).
 
@@ -337,7 +340,7 @@ A [full sync](/reference/search-connectors/content-syncs.md#es-connectors-sync-t
 ::::
 
 
-The following section describes **advanced sync rules** for this connector. Advanced sync rules enable filtering of data in Salesforce *before* indexing into Elasticsearch.
+The following section describes **advanced sync rules** for this content crawler. Advanced sync rules enable filtering of data in Salesforce *before* indexing into Elasticsearch.
 
 They take the following parameters:
 
@@ -421,7 +424,7 @@ $$$es-connectors-salesforce-client-sync-rules-advanced-fetch-standard-custom-fie
 ```
 % NOTCONSOLE
 
-**Example**: Fetch documents with all custom fields for Connector object.
+**Example**: Fetch documents with all custom fields for Content crawler object.
 
 ```js
 [
@@ -448,7 +451,7 @@ $$$es-connectors-salesforce-client-sync-rules-advanced-fetch-standard-custom-fie
 
 ### Documents and syncs [es-connectors-salesforce-client-documents-syncs]
 
-The connector syncs the following Salesforce objects:
+The content crawler syncs the following Salesforce objects:
 
 * **Accounts**
 * **Campaigns**
@@ -458,7 +461,7 @@ The connector syncs the following Salesforce objects:
 * **Leads**
 * **Opportunities**
 
-The connector will not ingest any objects that it does not have permissions to query.
+The content crawler will not ingest any objects that it does not have permissions to query.
 
 ::::{note}
 * Content from files bigger than 10 MB won’t be extracted by default. Use the [self-managed local extraction service](/reference/search-connectors/es-connectors-content-extraction.md#es-connectors-content-extraction-local) to handle larger binary files.
@@ -470,19 +473,19 @@ The connector will not ingest any objects that it does not have permissions to q
 
 #### Sync types [es-connectors-salesforce-client-sync-types]
 
-[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all connectors.
+[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all content crawlers.
 
-This connector also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
+This content crawler also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
 
 
 ### Content Extraction [es-connectors-salesforce-client-content-extraction]
 
-The connector will retrieve Content Documents from your Salesforce source if they meet the following criteria:
+The content crawler will retrieve Content Documents from your Salesforce source if they meet the following criteria:
 
 * Are attached to one or more objects that are synced
 * Are of a file type that can be extracted
 
-This means that the connector will not ingest any Content Documents you have that are *not* attached to a supported Salesforce object. See [documents and syncs](#es-connectors-salesforce-client-documents-syncs) for a list of supported object types.
+This means that the content crawler will not ingest any Content Documents you have that are *not* attached to a supported Salesforce object. See [documents and syncs](#es-connectors-salesforce-client-documents-syncs) for a list of supported object types.
 
 If a single Content Document is attached to multiple supported objects, only one Elastic document will be created for it. This document will retain links to every object that it was connected to in the `related_ids` field.
 
@@ -497,17 +500,17 @@ See [content extraction](/reference/search-connectors/es-connectors-content-extr
 
 * **Only first 500 nested entities are ingested**
 
-    Some of the entities that Salesforce connector fetches are nested - they are ingested along the parent objects using a `JOIN` query. Examples of such entities are `EmailMessages`, `CaseComments` and `FeedComments`. When Salesforce connector fetches these entities it sets a limit to fetch only first 500 entities per parent object. The only possible workaround for it now is to fork the Connectors repository and modify the code in Salesforce connector to increase these limits.
+    Some of the entities that Salesforce content crawler fetches are nested - they are ingested along the parent objects using a `JOIN` query. Examples of such entities are `EmailMessages`, `CaseComments` and `FeedComments`. When Salesforce content crawler fetches these entities it sets a limit to fetch only first 500 entities per parent object. The only possible workaround for it now is to fork the Content crawlers repository and modify the code in Salesforce content crawler to increase these limits.
 
-Refer to [connector known issues](/release-notes/known-issues.md) for a list of known issues for all connectors.
+Refer to [content crawler known issues](/release-notes/known-issues.md) for a list of known issues for all content crawlers.
 
 ### Security [es-connectors-salesforce-client-security]
 
-See [connectors security](/reference/search-connectors/es-connectors-security.md).
+See [content crawlers security](/reference/search-connectors/es-connectors-security.md).
 
 
 ### Framework and source [es-connectors-salesforce-client-source]
 
-This connector is built with the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
+This content crawler is built with the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
 
-View the [source code for this connector](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/salesforce) (branch *main*, compatible with Elastic *9.0*).
+View the [source code for this content crawler](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/salesforce) (branch *main*, compatible with Elastic *9.0*).

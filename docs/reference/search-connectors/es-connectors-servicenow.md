@@ -4,36 +4,39 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-servicenow.html
 ---
 
-# Elastic ServiceNow connector reference [es-connectors-servicenow]
+# Elastic ServiceNow content crawler reference [es-connectors-servicenow]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 
-The *Elastic ServiceNow connector* is a [connector](/reference/search-connectors/index.md) for [ServiceNow](https://www.servicenow.com).
+The *Elastic ServiceNow content crawler* is a [content crawler](/reference/search-connectors/index.md) for [ServiceNow](https://www.servicenow.com).
 
-This connector is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
+This content crawler is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
 
-View the [**source code** for this connector](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/servicenow) (branch *main*, compatible with Elastic *9.0*).
+View the [**source code** for this content crawler](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/servicenow) (branch *main*, compatible with Elastic *9.0*).
 
-## **Self-managed connector** [es-connectors-servicenow-connector-client-reference]
+## **Self-managed content crawler** [es-connectors-servicenow-connector-client-reference]
 
 ### Availability and prerequisites [es-connectors-servicenow-client-availability-prerequisites]
 
-The ServiceNow connector was introduced in Elastic version 8.9.0. This connector is available as a self-managed connector. To use this connector as a self-managed connector, satisfy all [self-managed connector requirements](/reference/search-connectors/self-managed-connectors.md).
+The ServiceNow content crawler was introduced in Elastic version 8.9.0. This content crawler is available as a self-managed content crawler. To use this content crawler as a self-managed content crawler, satisfy all [self-managed content crawler requirements](/reference/search-connectors/self-managed-connectors.md).
 
 
-### Create a ServiceNow connector [es-connectors-servicenow-create-connector-client]
+### Create a ServiceNow content crawler [es-connectors-servicenow-create-connector-client]
 
 
 #### Use the UI [es-connectors-servicenow-client-create-use-the-ui]
 
-To create a new ServiceNow connector:
+To create a new ServiceNow content crawler:
 
-1. In the Kibana UI, search for "connectors" using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects) and choose the "Elasticsearch" connectors.
-2. Follow the instructions to create a new  **ServiceNow** self-managed connector.
+1. In the {{kib}} UI, find **{{content-crawlers-app}}** using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler**.
+2. Follow the instructions to create a new  **ServiceNow** self-managed content crawler.
 
 
 #### Use the API [es-connectors-servicenow-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed ServiceNow self-managed connector.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed ServiceNow self-managed content crawler.
 
 For example:
 
@@ -47,14 +50,14 @@ PUT _connector/my-servicenow-connector
 ```
 % TEST[skip:can’t test in isolation]
 
-:::::{dropdown} You’ll also need to create an API key for the connector to use.
+:::::{dropdown} You’ll also need to create an API key for the content crawler to use.
 ::::{note}
 The user needs the cluster privileges `manage_api_key`, `manage_connector` and `write_connector_secrets` to generate API keys programmatically.
 
 ::::
 
 
-To create an API key for the connector:
+To create an API key for the content crawler:
 
 1. Run the following command, replacing values where indicated. Note the `encoded` return values from the response:
 
@@ -96,14 +99,14 @@ Refer to the [{{es}} API documentation](https://www.elastic.co/docs/api/doc/elas
 
 ### Usage [es-connectors-servicenow-client-usage]
 
-To use this connector as a **self-managed connector**, use the **Customized connector** workflow.
+To use this content crawler as a **self-managed content crawler**, use the **Customized content crawler** workflow.
 
 For additional operations, see [Usage](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 
 ### Compatibility [es-connectors-servicenow-client-compatibility]
 
-The ServiceNow connector is compatible with the following versions of ServiceNow:
+The ServiceNow content crawler is compatible with the following versions of ServiceNow:
 
 * ServiceNow "Tokyo"
 * ServiceNow "San Diego"
@@ -116,7 +119,7 @@ The ServiceNow connector is compatible with the following versions of ServiceNow
 
 ### Configuration [es-connectors-servicenow-client-configuration]
 
-The following configuration fields are required to set up the connector:
+The following configuration fields are required to set up the content crawler:
 
 `url`
 :   The host url of the ServiceNow instance.
@@ -128,7 +131,7 @@ The following configuration fields are required to set up the connector:
 :   The password of the account used for ServiceNow.
 
 `services`
-:   Comma-separated list of services to fetch data from ServiceNow. If the value is `*`, the connector will fetch data from the list of basic services provided by ServiceNow:
+:   Comma-separated list of services to fetch data from ServiceNow. If the value is `*`, the content crawler will fetch data from the list of basic services provided by ServiceNow:
 
     * [User](https://www.servicenow.com/docs/bundle/vancouver-platform-administration/page/administer/roles/concept/user.html)
     * [Incident](https://www.servicenow.com/docs/bundle/vancouver-it-service-management/page/product/incident-management/concept/c_IncidentManagement.html)
@@ -166,7 +169,7 @@ The following configuration fields are required to set up the connector:
 
 ### Documents and syncs [es-connectors-servicenow-client-documents-syncs]
 
-All services and records the user has access to will be indexed according to the configurations provided. The connector syncs the following ServiceNow object types:
+All services and records the user has access to will be indexed according to the configurations provided. The content crawler syncs the following ServiceNow object types:
 
 * Records
 * Attachments
@@ -181,16 +184,16 @@ All services and records the user has access to will be indexed according to the
 
 #### Sync types [es-connectors-servicenow-client-sync-types]
 
-[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all connectors.
+[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all content crawlers.
 
-This connector also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
+This content crawler also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
 
 
 ### Document level security [es-connectors-servicenow-client-dls]
 
 [Document level security (DLS)](/reference/search-connectors/document-level-security.md) ensures identities and permissions set in ServiceNow are maintained in Elasticsearch. This enables you to restrict and personalize read-access users and groups have to documents in this index. Access control syncs ensure this metadata is kept up to date in your Elasticsearch documents.
 
-The ServiceNow connector supports roles for access control lists (ACLs) to enable document level security in {{es}}. For default services, connectors use the following roles to find users who have access to documents.
+The ServiceNow content crawler supports roles for access control lists (ACLs) to enable document level security in {{es}}. For default services, content crawlers use the following roles to find users who have access to documents.
 
 | Service | Roles |
 | --- | --- |
@@ -200,23 +203,23 @@ The ServiceNow connector supports roles for access control lists (ACLs) to enabl
 | Knowledge | `admin`, `knowledge`, `knowledge_manager`, `knowledge_admin` |
 | Change request | `admin`, `sn_change_read`, `itil` |
 
-For services other than these defaults, the connector iterates over access controls with `read` operations and finds the respective roles for those services.
+For services other than these defaults, the content crawler iterates over access controls with `read` operations and finds the respective roles for those services.
 
 When **Expand role members** is disabled, content documents store compact `role_id:` tokens instead of individual user identifiers. Access control syncs enrich identity documents with role memberships from `sys_user_has_role` so DLS term overlap still resolves access. Tables with no read ACL entries or with a `public` read role omit `_allow_access_control`, making documents world-readable through DLS.
 
 :::{important}
-The ServiceNow connector applies access control at the service (table) level. This means documents within a given ServiceNow table share the same access control settings. Users with permission to a table can access all documents from that table in Elasticsearch.
+The ServiceNow content crawler applies access control at the service (table) level. This means documents within a given ServiceNow table share the same access control settings. Users with permission to a table can access all documents from that table in Elasticsearch.
 :::
 
 ::::{note}
-The ServiceNow connector does not support scripted and conditional permissions.
+The ServiceNow content crawler does not support scripted and conditional permissions.
 ::::
 
 
 
 ### Deployment using Docker [es-connectors-servicenow-client-docker]
 
-You can deploy the ServiceNow connector as a self-managed connector using Docker. Follow these instructions.
+You can deploy the ServiceNow content crawler as a self-managed content crawler using Docker. Follow these instructions.
 
 ::::{dropdown} Step 1: Download sample configuration file
 Download the sample configuration file. You can either download it manually or run the following command:
@@ -231,14 +234,14 @@ Remember to update the `--output` argument value if your directory name is diffe
 ::::
 
 
-::::{dropdown} Step 2: Update the configuration file for your self-managed connector
+::::{dropdown} Step 2: Update the configuration file for your self-managed content crawler
 Update the configuration file with the following settings to match your environment:
 
 * `elasticsearch.host`
 * `elasticsearch.api_key`
 * `connectors`
 
-If you’re running the connector service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
+If you’re running the content crawler service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
 
 ```yaml
 # When connecting to your cloud deployment you should edit the host value
@@ -260,7 +263,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Connector Service using the following command:
+Run the Docker image with the Content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::
@@ -273,7 +276,7 @@ Refer to [`DOCKER.md`](https://github.com/elastic/connectors/tree/main/docs/DOCK
 Find all available Docker images in the [official registry](https://www.docker.elastic.co/r/integrations/elastic-connectors).
 
 ::::{tip}
-We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the connectors service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
+We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the content crawler service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
 
 ::::
 
@@ -281,7 +284,7 @@ We also have a quickstart self-managed option using Docker Compose, so you can s
 
 ### Sync rules [es-connectors-servicenow-client-sync-rules]
 
-[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all connectors and are available by default.
+[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all content crawlers and are available by default.
 
 
 #### Advanced sync rules [es-connectors-servicenow-client-sync-rules-advanced]
@@ -294,7 +297,7 @@ A [full sync](/reference/search-connectors/content-syncs.md#es-connectors-sync-t
 
 Advanced sync rules are defined through a source-specific DSL JSON snippet.
 
-The following sections provide examples of advanced sync rules for this connector.
+The following sections provide examples of advanced sync rules for this content crawler.
 
 $$$es-connectors-servicenow-client-sync-rules-number-incident-service$$$
 **Indexing document based on incident number for Incident service**
@@ -338,9 +341,9 @@ $$$es-connectors-servicenow-client-sync-rules-author-administrator-knowledge-ser
 
 ### End-to-end Testing [es-connectors-servicenow-client-connector-client-operations-testing]
 
-The connector framework enables operators to run functional tests against a real data source. Refer to [Connector testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
+The connector framework enables operators to run functional tests against a real data source. Refer to [Content crawler testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
 
-To perform E2E testing for the ServiceNow connector, run the following command:
+To perform E2E testing for the ServiceNow content crawler, run the following command:
 
 ```shell
 $ make ftest NAME=servicenow
@@ -353,7 +356,7 @@ Users do not need to have a running Elasticsearch instance or a ServiceNow sourc
 
 ### Known issues [es-connectors-servicenow-client-known-issues]
 
-There are no known issues for this connector. Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues that impact all connectors.
+There are no known issues for this content crawler. Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues that impact all content crawlers.
 
 
 ### Troubleshooting [es-connectors-servicenow-client-troubleshooting]

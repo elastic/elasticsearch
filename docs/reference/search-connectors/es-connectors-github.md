@@ -4,38 +4,41 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-github.html
 ---
 
-# Elastic GitHub connector reference [es-connectors-github]
+# Elastic GitHub content crawler reference [es-connectors-github]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 
-The *Elastic GitHub connector* is a [connector](/reference/search-connectors/index.md) for [GitHub](https://www.github.com). This connector is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
+The *Elastic GitHub content crawler* is a [content crawler](/reference/search-connectors/index.md) for [GitHub](https://www.github.com). This content crawler is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
 
-View the [**source code** for this connector](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/github) (branch *main*, compatible with Elastic *9.0*).
+View the [**source code** for this content crawler](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/github) (branch *main*, compatible with Elastic *9.0*).
 
-## **Self-managed connector** [es-connectors-github-connector-client-reference]
+## **Self-managed content crawler** [es-connectors-github-connector-client-reference]
 
 ### Availability and prerequisites [es-connectors-github-client-availability-prerequisites]
 
-This connector is available as a self-managed connector.
+This content crawler is available as a self-managed content crawler.
 
-This self-managed connector is compatible with Elastic versions **8.10.0+**.
+This self-managed content crawler is compatible with Elastic versions **8.10.0+**.
 
-To use this connector, satisfy all [self-managed connector requirements](/reference/search-connectors/self-managed-connectors.md).
+To use this content crawler, satisfy all [self-managed content crawler requirements](/reference/search-connectors/self-managed-connectors.md).
 
 
-### Create a GitHub connector [es-connectors-github-create-connector-client]
+### Create a GitHub content crawler [es-connectors-github-create-connector-client]
 
 
 #### Use the UI [es-connectors-github-client-create-use-the-ui]
 
-To create a new GitHub connector:
+To create a new GitHub content crawler:
 
-1. In the Kibana UI, search for "connectors" using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects) and choose the "Elasticsearch" connectors.
-2. Follow the instructions to create a new  **GitHub** self-managed connector.
+1. In the {{kib}} UI, find **{{content-crawlers-app}}** using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler**.
+2. Follow the instructions to create a new  **GitHub** self-managed content crawler.
 
 
 #### Use the API [es-connectors-github-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed GitHub self-managed connector.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed GitHub self-managed content crawler.
 
 For example:
 
@@ -49,14 +52,14 @@ PUT _connector/my-github-connector
 ```
 % TEST[skip:can’t test in isolation]
 
-:::::{dropdown} You’ll also need to create an API key for the connector to use.
+:::::{dropdown} You’ll also need to create an API key for the content crawler to use.
 ::::{note}
 The user needs the cluster privileges `manage_api_key`, `manage_connector` and `write_connector_secrets` to generate API keys programmatically.
 
 ::::
 
 
-To create an API key for the connector:
+To create an API key for the content crawler:
 
 1. Run the following command, replacing values where indicated. Note the `encoded` return values from the response:
 
@@ -98,7 +101,7 @@ Refer to the [{{es}} API documentation](https://www.elastic.co/docs/api/doc/elas
 
 ### Usage [es-connectors-github-client-usage]
 
-To use this connector as a **self-managed connector**, see [*Self-managed connectors*](/reference/search-connectors/self-managed-connectors.md) For additional usage operations, see [*Connectors UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
+To use this content crawler as a **self-managed content crawler**, see [*Self-managed content crawlers*](/reference/search-connectors/self-managed-connectors.md) For additional usage operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 
 #### GitHub personal access token [es-connectors-github-client-personal-access-token]
@@ -169,7 +172,7 @@ The following configuration fields are required:
 :   Private key generated for the GitHub App. This field is only available when `Authentication method` is set to `GitHub App`.
 
 `repositories`
-:   Comma-separated list of repositories to fetch data from GitHub instance. If the value is `*` the connector will fetch data from all repositories present in the configured user’s account.
+:   Comma-separated list of repositories to fetch data from GitHub instance. If the value is `*` the content crawler will fetch data from all repositories present in the configured user’s account.
 
     Default value is `*`.
 
@@ -227,7 +230,7 @@ This field can be bypassed by advanced sync rules.
 
 ### Deployment using Docker [es-connectors-github-client-docker]
 
-You can deploy the GitHub connector as a self-managed connector using Docker. Follow these instructions.
+You can deploy the GitHub content crawler as a self-managed content crawler using Docker. Follow these instructions.
 
 ::::{dropdown} Step 1: Download sample configuration file
 Download the sample configuration file. You can either download it manually or run the following command:
@@ -242,14 +245,14 @@ Remember to update the `--output` argument value if your directory name is diffe
 ::::
 
 
-::::{dropdown} Step 2: Update the configuration file for your self-managed connector
+::::{dropdown} Step 2: Update the configuration file for your self-managed content crawler
 Update the configuration file with the following settings to match your environment:
 
 * `elasticsearch.host`
 * `elasticsearch.api_key`
 * `connectors`
 
-If you’re running the connector service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
+If you’re running the content crawler service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
 
 ```yaml
 # When connecting to your cloud deployment you should edit the host value
@@ -271,7 +274,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Connector Service using the following command:
+Run the Docker image with the Content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::
@@ -284,7 +287,7 @@ Refer to [`DOCKER.md`](https://github.com/elastic/connectors/tree/main/docs/DOCK
 Find all available Docker images in the [official registry](https://www.docker.elastic.co/r/integrations/elastic-connectors).
 
 ::::{tip}
-We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the connectors service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
+We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the content crawler service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
 
 ::::
 
@@ -292,7 +295,7 @@ We also have a quickstart self-managed option using Docker Compose, so you can s
 
 ### Documents and syncs [es-connectors-github-client-documents-syncs]
 
-The connector syncs the following objects and entities:
+The content crawler syncs the following objects and entities:
 
 * **Repositories**
 * **Pull Requests**
@@ -315,14 +318,14 @@ Only the following file extensions are ingested:
 
 #### Sync types [es-connectors-github-client-sync-types]
 
-[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all connectors.
+[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all content crawlers.
 
-This connector also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
+This content crawler also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
 
 
 ### Sync rules [es-connectors-github-client-sync-rules]
 
-*Basic* sync rules are identical for all connectors and are available by default. For more information read [Types of sync rule](/reference/search-connectors/es-sync-rules.md#es-sync-rules-types).
+*Basic* sync rules are identical for all content crawlers and are available by default. For more information read [Types of sync rule](/reference/search-connectors/es-sync-rules.md#es-sync-rules-types).
 
 
 #### Advanced sync rules [es-connectors-github-client-sync-rules-advanced]
@@ -333,9 +336,9 @@ A [full sync](/reference/search-connectors/content-syncs.md#es-connectors-sync-t
 ::::
 
 
-The following section describes **advanced sync rules** for this connector. Advanced sync rules are defined through a source-specific DSL JSON snippet.
+The following section describes **advanced sync rules** for this content crawler. Advanced sync rules are defined through a source-specific DSL JSON snippet.
 
-The following sections provide examples of advanced sync rules for this connector.
+The following sections provide examples of advanced sync rules for this content crawler.
 
 $$$es-connectors-github-client-sync-rules-advanced-branch$$$
 **Indexing document and files based on branch name configured via branch key**
@@ -438,14 +441,14 @@ If `GitHub App` is selected as the authentication method, the  "OWNER/" portion 
 See [Content extraction](/reference/search-connectors/es-connectors-content-extraction.md).
 
 
-### Self-managed connector operations [es-connectors-github-client-connector-client-operations]
+### Self-managed content crawler operations [es-connectors-github-client-connector-client-operations]
 
 
 ### End-to-end testing [es-connectors-github-client-testing]
 
-The connector framework enables operators to run functional tests against a real data source. Refer to [Connector testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
+The connector framework enables operators to run functional tests against a real data source. Refer to [Content crawler testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
 
-To perform E2E testing for the GitHub connector, run the following command:
+To perform E2E testing for the GitHub content crawler, run the following command:
 
 ```shell
 $ make ftest NAME=github
@@ -460,7 +463,7 @@ make ftest NAME=github DATA_SIZE=small
 
 ### Known issues [es-connectors-github-client-known-issues]
 
-There are currently no known issues for this connector. Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues for all connectors.
+There are currently no known issues for this content crawler. Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues for all content crawlers.
 
 
 ### Troubleshooting [es-connectors-github-client-troubleshooting]

@@ -4,31 +4,34 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-network-drive.html
 ---
 
-# Elastic network drive connector reference [es-connectors-network-drive]
+# Elastic network drive content crawler reference [es-connectors-network-drive]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 
-The *Elastic network drive connector* is a [connector](/reference/search-connectors/index.md) for network drive data sources. This connector is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
+The *Elastic network drive content crawler* is a [content crawler](/reference/search-connectors/index.md) for network drive data sources. This content crawler is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
 
-View the [**source code** for this connector](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/network_drive) (branch *main*, compatible with Elastic *9.0*).
+View the [**source code** for this content crawler](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/network_drive) (branch *main*, compatible with Elastic *9.0*).
 
-## **Self-managed connector** [es-connectors-network-drive-connector-client-reference]
+## **Self-managed content crawler** [es-connectors-network-drive-connector-client-reference]
 
 ### Availability and prerequisites [es-connectors-network-drive-client-prerequisites]
 
-This connector is available as a self-managed connector. This self-managed connector is compatible with Elastic versions **8.6.0+**.
+This content crawler is available as a self-managed content crawler. This self-managed content crawler is compatible with Elastic versions **8.6.0+**.
 
-To use this connector, satisfy all [self-managed connector requirements](/reference/search-connectors/self-managed-connectors.md).
+To use this content crawler, satisfy all [self-managed content crawler requirements](/reference/search-connectors/self-managed-connectors.md).
 
 
 ### Usage [es-connectors-network-drive-client-usage]
 
-To use this connector as a **self-managed connector**, see [*Self-managed connectors*](/reference/search-connectors/self-managed-connectors.md)For additional usage operations, see [*Connectors UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
+To use this content crawler as a **self-managed content crawler**, see [*Self-managed content crawlers*](/reference/search-connectors/self-managed-connectors.md)For additional usage operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 
 ### Configuration [es-connectors-network-drive-client-configuration]
 
 
-The following configuration fields are required to set up the connector:
+The following configuration fields are required to set up the content crawler:
 
 `username`
 :   The username of the account for the network drive. The user must have at least **read** permissions for the folder path provided.
@@ -43,7 +46,7 @@ The following configuration fields are required to set up the connector:
 :   The server port where the network drive service is available. Default value is `445`.
 
 `drive_path`
-:   * The network drive path the connector will crawl to fetch files. This is the name of the folder shared via SMB. The connector uses the Python [`smbprotocol`](https://github.com/jborean93/smbprotocol) library which supports both **SMB v2** and **v3**.
+:   * The network drive path the content crawler will crawl to fetch files. This is the name of the folder shared via SMB. The content crawler uses the Python [`smbprotocol`](https://github.com/jborean93/smbprotocol) library which supports both **SMB v2** and **v3**.
 * Accepts only one path— parent folders can be specified to widen the scope.
 * The drive path should use **forward slashes** as path separators. Example:
 
@@ -95,7 +98,7 @@ The following configuration fields are required to set up the connector:
 
 ### Deployment using Docker [es-connectors-network-drive-client-docker]
 
-You can deploy the Network drive connector as a self-managed connector using Docker. Follow these instructions.
+You can deploy the Network drive content crawler as a self-managed content crawler using Docker. Follow these instructions.
 
 ::::{dropdown} Step 1: Download sample configuration file
 Download the sample configuration file. You can either download it manually or run the following command:
@@ -110,14 +113,14 @@ Remember to update the `--output` argument value if your directory name is diffe
 ::::
 
 
-::::{dropdown} Step 2: Update the configuration file for your self-managed connector
+::::{dropdown} Step 2: Update the configuration file for your self-managed content crawler
 Update the configuration file with the following settings to match your environment:
 
 * `elasticsearch.host`
 * `elasticsearch.api_key`
 * `connectors`
 
-If you’re running the connector service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
+If you’re running the content crawler service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
 
 ```yaml
 # When connecting to your cloud deployment you should edit the host value
@@ -139,7 +142,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Connector Service using the following command:
+Run the Docker image with the Content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::
@@ -152,7 +155,7 @@ Refer to [`DOCKER.md`](https://github.com/elastic/connectors/tree/main/docs/DOCK
 Find all available Docker images in the [official registry](https://www.docker.elastic.co/r/integrations/elastic-connectors).
 
 ::::{tip}
-We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the connectors service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
+We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the content crawler service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
 
 ::::
 
@@ -160,7 +163,7 @@ We also have a quickstart self-managed option using Docker Compose, so you can s
 
 ### Documents and syncs [es-connectors-network-drive-client-documents-syncs]
 
-The connector syncs folders as separate documents in Elasticsearch. The following fields will be added for the document type `folder`:
+The content crawler syncs folders as separate documents in Elasticsearch. The following fields will be added for the document type `folder`:
 
 * `create_time`
 * `title`
@@ -179,9 +182,9 @@ The connector syncs folders as separate documents in Elasticsearch. The followin
 
 #### Sync types [es-connectors-network-drive-client-sync-types]
 
-[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all connectors.
+[Full syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) are supported by default for all content crawlers.
 
-This connector also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
+This content crawler also supports [incremental syncs](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-incremental).
 
 
 ### Document level security [es-connectors-network-drive-client-dls]
@@ -197,13 +200,13 @@ Document Level Security (DLS) enables you to restrict access to documents based 
 
 #### Availability [es-connectors-network-drive-client-dls-availability]
 
-* The Network Drive self-managed connector offers DLS support for both Windows and Linux network drives.
-* To fetch users and groups in a Windows network drive, account credentials added in the connector configuration should have access to the Powershell of the Windows Server where the network drive is hosted.
+* The Network Drive self-managed content crawler offers DLS support for both Windows and Linux network drives.
+* To fetch users and groups in a Windows network drive, account credentials added in the content crawler configuration should have access to the Powershell of the Windows Server where the network drive is hosted.
 
 
 ### Sync rules [es-connectors-network-drive-client-sync-rules]
 
-[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all connectors and are available by default.
+[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all content crawlers and are available by default.
 
 
 #### Advanced sync rules [es-connectors-network-drive-client-sync-rules-advanced]
@@ -214,13 +217,13 @@ A [full sync](/reference/search-connectors/content-syncs.md#es-connectors-sync-t
 ::::
 
 
-Advanced sync rules are defined through a source-specific DSL JSON snippet. Advanced sync rules for this connector use **glob patterns**.
+Advanced sync rules are defined through a source-specific DSL JSON snippet. Advanced sync rules for this content crawler use **glob patterns**.
 
 1. Each rule must contains a glob pattern. This pattern is then matched against all the available folder paths inside the configured drive path.
-2. The pattern must begin with the `drive_path` field configured in the connector.
+2. The pattern must begin with the `drive_path` field configured in the content crawler.
 3. If the pattern matches any available folder paths, the contents directly within those folders will be fetched.
 
-The following sections provide examples of advanced sync rules for this connector.
+The following sections provide examples of advanced sync rules for this content crawler.
 
 $$$es-connectors-network-drive-client-indexing-files-and-folders-recursively-within-folders$$$
 **Indexing files and folders recursively within folders**
@@ -281,9 +284,9 @@ See [Content extraction](/reference/search-connectors/es-connectors-content-extr
 
 ### End-to-end tests [es-connectors-network-drive-client-tests]
 
-The connector framework enables operators to run functional tests against a real data source. Refer to [Connector testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
+The connector framework enables operators to run functional tests against a real data source. Refer to [Content crawler testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
 
-To execute a functional test for the Network Drive self-managed connector, run the following command:
+To execute a functional test for the Network Drive self-managed content crawler, run the following command:
 
 ```shell
 $ make ftest NAME=network_drive
@@ -298,9 +301,9 @@ make ftest NAME=network_drive DATA_SIZE=small
 
 ### Known issues [es-connectors-network-drive-client-known-issues]
 
-There are no known issues for this connector.
+There are no known issues for this content crawler.
 
-See [Known issues](/release-notes/known-issues.md) for any issues affecting all connectors.
+See [Known issues](/release-notes/known-issues.md) for any issues affecting all content crawlers.
 
 
 ### Troubleshooting [es-connectors-network-drive-client-troubleshooting]

@@ -4,23 +4,26 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-redis.html
 ---
 
-# Redis connector reference [es-connectors-redis]
+# Redis content crawler reference [es-connectors-redis]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 
-The Redis connector is built with the Elastic connectors Python framework and is available as a self-managed [self-managed connector](/reference/search-connectors/self-managed-connectors.md). View the [**source code** for this connector](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/redis) (branch *main*, compatible with Elastic *9.0*).
+The Redis content crawler is built with the Elastic connectors Python framework and is available as a self-managed [self-managed content crawler](/reference/search-connectors/self-managed-connectors.md). View the [**source code** for this content crawler](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/redis) (branch *main*, compatible with Elastic *9.0*).
 
 
 ## Availability and prerequisites [es-connectors-redis-connector-availability-and-prerequisites]
 
-This connector was introduced in Elastic **8.13.0**, available as a **self-managed** self-managed connector.
+This content crawler was introduced in Elastic **8.13.0**, available as a **self-managed** self-managed content crawler.
 
-To use this connector, satisfy all [self-managed connector prerequisites](/reference/search-connectors/self-managed-connectors.md). Importantly, you must deploy the connectors service on your own infrastructure. You have two deployment options:
+To use this content crawler, satisfy all [self-managed content crawler prerequisites](/reference/search-connectors/self-managed-connectors.md). Importantly, you must deploy the content crawler service on your own infrastructure. You have two deployment options:
 
-* [Run connectors service from source](/reference/search-connectors/es-connectors-run-from-source.md). Use this option if you’re comfortable working with Python and want to iterate quickly locally.
-* [Run connectors service in Docker](/reference/search-connectors/es-connectors-run-from-docker.md). Use this option if you want to deploy the connectors to a server, or use a container orchestration platform.
+* [Run content crawler service from source](/reference/search-connectors/es-connectors-run-from-source.md). Use this option if you’re comfortable working with Python and want to iterate quickly locally.
+* [Run content crawler service in Docker](/reference/search-connectors/es-connectors-run-from-docker.md). Use this option if you want to deploy the content crawlers to a server, or use a container orchestration platform.
 
 ::::{note}
-This connector is in **technical preview** and is subject to change. The design and code is less mature than official GA features and is being provided as-is with no warranties. Technical preview features are not subject to the support SLA of official GA features.
+This content crawler is in **technical preview** and is subject to change. The design and code is less mature than official GA features and is being provided as-is with no warranties. Technical preview features are not subject to the support SLA of official GA features.
 
 ::::
 
@@ -28,14 +31,14 @@ This connector is in **technical preview** and is subject to change. The design 
 
 ## Usage [es-connectors-redis-connector-usage]
 
-To set up this connector in the UI, select the **Redis** tile when creating a new connector under **Search → Connectors**.
+To set up this content crawler in the UI, select the **Redis** tile when creating a new content crawler using the global search field.
 
-For additional operations, see [*Connectors UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
+For additional operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 
 ## Deploy with Docker [es-connectors-redis-connector-docker]
 
-You can deploy the Redis connector as a self-managed connector using Docker. Follow these instructions.
+You can deploy the Redis content crawler as a self-managed content crawler using Docker. Follow these instructions.
 
 ::::{dropdown} Step 1: Download sample configuration file
 Download the sample configuration file. You can either download it manually or run the following command:
@@ -50,14 +53,14 @@ Remember to update the `--output` argument value if your directory name is diffe
 ::::
 
 
-::::{dropdown} Step 2: Update the configuration file for your self-managed connector
+::::{dropdown} Step 2: Update the configuration file for your self-managed content crawler
 Update the configuration file with the following settings to match your environment:
 
 * `elasticsearch.host`
 * `elasticsearch.api_key`
 * `connectors`
 
-If you’re running the connector service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
+If you’re running the content crawler service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
 
 ```yaml
 # When connecting to your cloud deployment you should edit the host value
@@ -79,7 +82,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Connector Service using the following command:
+Run the Docker image with the Content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::
@@ -92,7 +95,7 @@ Refer to [`DOCKER.md`](https://github.com/elastic/connectors/tree/main/docs/DOCK
 Find all available Docker images in the [official registry](https://www.docker.elastic.co/r/integrations/elastic-connectors).
 
 ::::{tip}
-We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the connectors service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
+We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the content crawler service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
 
 ::::
 
@@ -152,7 +155,7 @@ We also have a quickstart self-managed option using Docker Compose, so you can s
 
 ## Documents and syncs [es-connectors-redis-connector-documents-and-syncs]
 
-The connector syncs the following objects and entities:
+The content crawler syncs the following objects and entities:
 
 * KEYS and VALUES of every database index
 
@@ -165,7 +168,7 @@ The connector syncs the following objects and entities:
 
 ## Sync rules [es-connectors-redis-connector-sync-rules]
 
-[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all connectors and are available by default.
+[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all content crawlers and are available by default.
 
 
 ## Advanced Sync Rules [es-connectors-redis-connector-advanced-sync-rules]
@@ -305,16 +308,16 @@ Provide at least one of the following: `key_pattern` or `type`, or both.
 % NOTCONSOLE
 
 
-## Connector Client operations [es-connectors-redis-connector-connector-client-operations]
+## Content crawler Client operations [es-connectors-redis-connector-connector-client-operations]
 
 
 ### End-to-end Testing [es-connectors-redis-connector-end-to-end-testing]
 
 The connector framework enables operators to run functional tests against a real data source, using Docker Compose. You don’t need a running Elasticsearch instance or Redis source to run this test.
 
-Refer to [Connector testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
+Refer to [Content crawler testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
 
-To perform E2E testing for the Redis connector, run the following command:
+To perform E2E testing for the Redis content crawler, run the following command:
 
 ```shell
 $ make ftest NAME=redis
@@ -333,7 +336,7 @@ By default, `DATA_SIZE=MEDIUM`.
 
 * The last modified time is unavailable when retrieving keys/values from the Redis database. As a result, **all objects** are indexed each time an advanced sync rule query is executed.
 
-Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues for all connectors.
+Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues for all content crawlers.
 
 
 ## Troubleshooting [es-connectors-redis-connector-troubleshooting]

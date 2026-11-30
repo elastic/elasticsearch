@@ -4,24 +4,27 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-notion.html
 ---
 
-# Elastic Notion Connector reference [es-connectors-notion]
+# Elastic Notion Content crawler reference [es-connectors-notion]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 
-The Notion connector is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main). View the [**source code** for this connector](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/notion) (branch *main*, compatible with Elastic *9.0*).
+The Notion content crawler is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main). View the [**source code** for this content crawler](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/notion) (branch *main*, compatible with Elastic *9.0*).
 
-## **Self-managed connector reference** [es-connectors-notion-connector-client-reference]
+## **Self-managed content crawler reference** [es-connectors-notion-connector-client-reference]
 
 ### Availability and prerequisites [es-connectors-notion-client-connector-availability-and-prerequisites]
 
-This connector was introduced in Elastic **8.13.0**, available as a **self-managed** self-managed connector.
+This content crawler was introduced in Elastic **8.13.0**, available as a **self-managed** self-managed content crawler.
 
-To use this connector, satisfy all [self-managed connector prerequisites](/reference/search-connectors/self-managed-connectors.md). Importantly, you must deploy the connectors service on your own infrastructure. You have two deployment options:
+To use this content crawler, satisfy all [self-managed content crawler prerequisites](/reference/search-connectors/self-managed-connectors.md). Importantly, you must deploy the content crawler service on your own infrastructure. You have two deployment options:
 
-* [Run connectors service from source](/reference/search-connectors/es-connectors-run-from-source.md). Use this option if you’re comfortable working with Python and want to iterate quickly locally.
-* [Run connectors service in Docker](/reference/search-connectors/es-connectors-run-from-docker.md). Use this option if you want to deploy the connectors to a server, or use a container orchestration platform.
+* [Run content crawler service from source](/reference/search-connectors/es-connectors-run-from-source.md). Use this option if you’re comfortable working with Python and want to iterate quickly locally.
+* [Run content crawler service in Docker](/reference/search-connectors/es-connectors-run-from-docker.md). Use this option if you want to deploy the content crawlers to a server, or use a container orchestration platform.
 
 ::::{note}
-This connector is in **beta** and is subject to change. The design and code is less mature than official GA features and is being provided as-is with no warranties. Beta features are not subject to the support SLA of official GA features.
+This content crawler is in **beta** and is subject to change. The design and code is less mature than official GA features and is being provided as-is with no warranties. Beta features are not subject to the support SLA of official GA features.
 
 ::::
 
@@ -29,25 +32,25 @@ This connector is in **beta** and is subject to change. The design and code is l
 
 ### Usage [es-connectors-notion-client-connector-usage]
 
-To use this connector in the UI, select the **Notion** tile when creating a new connector under **Search → Connectors**.
+To use this content crawler in the UI, select the **Notion** tile when creating a new content crawler using the global search field.
 
-For additional operations, see [*Connectors UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
+For additional operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 
-### Create a Notion connector [es-connectors-notion-create-connector-client]
+### Create a Notion content crawler [es-connectors-notion-create-connector-client]
 
 
 #### Use the UI [es-connectors-notion-client-create-use-the-ui]
 
-To create a new Notion connector:
+To create a new Notion content crawler:
 
-1. In the Kibana UI, search for "connectors" using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects) and choose the "Elasticsearch" connectors.
-2. Follow the instructions to create a new  **Notion** self-managed connector.
+1. In the {{kib}} UI, find **{{content-crawlers-app}}** using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler**.
+2. Follow the instructions to create a new  **Notion** self-managed content crawler.
 
 
 #### Use the API [es-connectors-notion-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Notion self-managed connector.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Notion self-managed content crawler.
 
 For example:
 
@@ -61,14 +64,14 @@ PUT _connector/my-notion-connector
 ```
 % TEST[skip:can’t test in isolation]
 
-:::::{dropdown} You’ll also need to create an API key for the connector to use.
+:::::{dropdown} You’ll also need to create an API key for the content crawler to use.
 ::::{note}
 The user needs the cluster privileges `manage_api_key`, `manage_connector` and `write_connector_secrets` to generate API keys programmatically.
 
 ::::
 
 
-To create an API key for the connector:
+To create an API key for the content crawler:
 
 1. Run the following command, replacing values where indicated. Note the `encoded` return values from the response:
 
@@ -118,7 +121,7 @@ To connect to Notion, the user needs to [create an internal integration](https:/
 
 ### Deploy with Docker [es-connectors-notion-client-connector-docker]
 
-You can deploy the Notion connector as a self-managed connector using Docker. Follow these instructions.
+You can deploy the Notion content crawler as a self-managed content crawler using Docker. Follow these instructions.
 
 ::::{dropdown} Step 1: Download sample configuration file
 Download the sample configuration file. You can either download it manually or run the following command:
@@ -133,14 +136,14 @@ Remember to update the `--output` argument value if your directory name is diffe
 ::::
 
 
-::::{dropdown} Step 2: Update the configuration file for your self-managed connector
+::::{dropdown} Step 2: Update the configuration file for your self-managed content crawler
 Update the configuration file with the following settings to match your environment:
 
 * `elasticsearch.host`
 * `elasticsearch.api_key`
 * `connectors`
 
-If you’re running the connector service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
+If you’re running the content crawler service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
 
 ```yaml
 # When connecting to your cloud deployment you should edit the host value
@@ -162,7 +165,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Connector Service using the following command:
+Run the Docker image with the Content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::
@@ -175,7 +178,7 @@ Refer to [`DOCKER.md`](https://github.com/elastic/connectors/tree/main/docs/DOCK
 Find all available Docker images in the [official registry](https://www.docker.elastic.co/r/integrations/elastic-connectors).
 
 ::::{tip}
-We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the connectors service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
+We also have a quickstart self-managed option using Docker Compose, so you can spin up all required services at once: Elasticsearch, Kibana, and the content crawler service. Refer to this [README](https://github.com/elastic/connectors/tree/main/scripts/stack#readme) in the `elastic/connectors` repo for more information.
 
 ::::
 
@@ -192,14 +195,14 @@ Note the following configuration fields:
 
 
 `Databases`(required)
-:   Comma-separated list of database names to be fetched by the connector. If the value is `*`, connector will fetch all the databases available in the workspace. Example:
+:   Comma-separated list of database names to be fetched by the content crawler. If the value is `*`, content crawler will fetch all the databases available in the workspace. Example:
 
     * `database1, database2`
     * `*`
 
 
 `Pages`(required)
-:   Comma-separated list of page names to be fetched by the connector. If the value is `*`, connector will fetch all the pages available in the workspace. Examples:
+:   Comma-separated list of page names to be fetched by the content crawler. If the value is `*`, content crawler will fetch all the pages available in the workspace. Examples:
 
     * `*`
     * `Page1, Page2`
@@ -209,7 +212,7 @@ Note the following configuration fields:
 :   Toggle to enable fetching and indexing of comments from the Notion workspace for the configured pages, databases and the corresponding child blocks. Default value is `False`.
 
 ::::{note}
-Enabling comment indexing could impact connector performance due to increased network calls. Therefore, by default this value is `False`.
+Enabling comment indexing could impact content crawler performance due to increased network calls. Therefore, by default this value is `False`.
 
 ::::
 
@@ -222,7 +225,7 @@ Refer to [content extraction](/reference/search-connectors/es-connectors-content
 
 ### Documents and syncs [es-connectors-notion-client-connector-documents-and-syncs]
 
-The connector syncs the following objects and entities:
+The content crawler syncs the following objects and entities:
 
 * **Pages**
 
@@ -256,7 +259,7 @@ The connector syncs the following objects and entities:
 
 ### Sync rules [es-connectors-notion-client-connector-sync-rules]
 
-[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all connectors and are available by default.
+[Basic sync rules](/reference/search-connectors/es-sync-rules.md#es-sync-rules-basic) are identical for all content crawlers and are available by default.
 
 
 ### Advanced sync rules [es-connectors-notion-client-connector-advanced-sync-rules]
@@ -267,7 +270,7 @@ A [full sync](/reference/search-connectors/content-syncs.md#es-connectors-sync-t
 ::::
 
 
-The following section describes **advanced sync rules** for this connector, to filter data in Notion *before* indexing into {{es}}. Advanced sync rules are defined through a source-specific DSL JSON snippet.
+The following section describes **advanced sync rules** for this content crawler, to filter data in Notion *before* indexing into {{es}}. Advanced sync rules are defined through a source-specific DSL JSON snippet.
 
 Advanced sync rules for Notion take the following parameters:
 
@@ -448,16 +451,16 @@ In this example the `filter` object syntax for `database_query_filters` is defin
 
 
 
-### Connector Client operations [es-connectors-notion-client-connector-connector-client-operations]
+### Content crawler Client operations [es-connectors-notion-client-connector-connector-client-operations]
 
 
 #### End-to-end Testing [es-connectors-notion-client-connector-end-to-end-testing]
 
 The connector framework enables operators to run functional tests against a real data source, using Docker Compose. You don’t need a running Elasticsearch instance or Notion source to run this test.
 
-Refer to [Connector testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
+Refer to [Content crawler testing](/reference/search-connectors/self-managed-connectors.md#es-build-connector-testing) for more details.
 
-To perform E2E testing for the Notion connector, run the following command:
+To perform E2E testing for the Notion content crawler, run the following command:
 
 ```shell
 $ make ftest NAME=notion
@@ -476,7 +479,7 @@ By default, `DATA_SIZE=MEDIUM`.
 
 * **Updates to new pages may not be reflected immediately in the Notion API.**
 
-    This could lead to these pages not being indexed by the connector, if a sync is initiated immediately after their addition. To ensure all pages are indexed, initiate syncs a few minutes after adding pages to Notion.
+    This could lead to these pages not being indexed by the content crawler, if a sync is initiated immediately after their addition. To ensure all pages are indexed, initiate syncs a few minutes after adding pages to Notion.
 
 * **Notion’s Public API does not support linked databases.**
 
@@ -487,7 +490,7 @@ By default, `DATA_SIZE=MEDIUM`.
     Notion’s schema for `properties` is not consistent, and can lead to `document_parsing_exceptions` if indexed to Elasticsearch as an object. For this reason, the `properties` object is instead serialized as a JSON string, and stored under the `details` field. If you need to search a sub-object from `properties`, you may need to post-process the `details` field in an ingest pipeline to extract your desired subfield(s).
 
 
-Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues for all connectors.
+Refer to [Known issues](/release-notes/known-issues.md) for a list of known issues for all content crawlers.
 
 
 ### Troubleshooting [es-connectors-notion-client-connector-troubleshooting]

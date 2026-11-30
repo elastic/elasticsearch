@@ -255,14 +255,13 @@ public abstract class TransportTasksAction<
         }
 
         void charge(long bytes) {
-            if (bytes == 0 || refs.tryIncRef() == false) {
+            if (bytes == 0 || refs.hasReferences() == false) {
                 return;
             }
-            try {
-                breaker.addEstimateBytesAndMaybeBreak(bytes, NODE_RESPONSE_BREAKER_LABEL);
-                charged.addAndGet(bytes);
-            } finally {
-                refs.decRef();
+            breaker.addEstimateBytesAndMaybeBreak(bytes, NODE_RESPONSE_BREAKER_LABEL);
+            charged.addAndGet(bytes);
+            if (refs.hasReferences() == false) {
+                release();
             }
         }
 
@@ -288,7 +287,10 @@ public abstract class TransportTasksAction<
         }
 
         private void release() {
-            breaker.addWithoutBreaking(-charged.get());
+            final long bytes = charged.getAndSet(0);
+            if (bytes != 0) {
+                breaker.addWithoutBreaking(-bytes);
+            }
         }
     }
 

@@ -16,6 +16,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
@@ -25,22 +26,28 @@ public class NodeReplyChargeTests extends ESTestCase {
     public void testCancellationBetweenAdmissionAndPublishingRollsTheChargeBack() throws Exception {
         final CountDownLatch admitted = new CountDownLatch(1);
         final CountDownLatch resume = new CountDownLatch(1);
+        final AtomicBoolean pause = new AtomicBoolean();
         final LimitedBreaker breaker = new LimitedBreaker("test", ByteSizeValue.ofKb(1)) {
             @Override
             public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
                 super.addEstimateBytesAndMaybeBreak(bytes, label);
-                admitted.countDown();
-                safeAwait(resume);
+                if (pause.get()) {
+                    admitted.countDown();
+                    safeAwait(resume);
+                }
             }
         };
         final TransportTasksAction.NodeReplyCharge charge = new TransportTasksAction.NodeReplyCharge(breaker);
+        charge.charge(50);
+        pause.set(true);
         final Thread charging = new Thread(() -> charge.charge(100));
         charging.start();
         try {
             safeAwait(admitted);
-            assertThat(breaker.getUsed(), equalTo(100L));
+            assertThat(breaker.getUsed(), equalTo(150L));
 
             charge.close();
+            assertThat(breaker.getUsed(), equalTo(100L));
         } finally {
             resume.countDown();
             charging.join();

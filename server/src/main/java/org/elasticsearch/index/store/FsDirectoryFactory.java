@@ -300,7 +300,11 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
                 ensureCanRead(name);
                 try {
                     Log.debug("Opening {} with direct IO", name);
-                    return contextSpecific(name, context, mergeDirectIODelegate.openInput(name, context));
+                    // searches don't share it
+                    return ContextSpecificIndexInput.wrap(
+                        mergeDirectIODelegate.openInput(name, context),
+                        HybridDirectory::isSequentialMerge
+                    );
                 } catch (FileSystemException | UnsupportedOperationException e) {
                     Log.debug(() -> Strings.format("Could not open %s with direct IO", name), e);
                     directIOException = e;
@@ -318,8 +322,9 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
                     // listed in listAll() from the other. We on the other hand don't want to list files from both dirs
                     // and intersect for perf reasons.
                     IndexInput in = delegate.openInput(name, confineTempStoredFieldsIndex(name, context));
-                    // after a failed direct open, the input is mmap's like any other
-                    return directIOException == null ? contextSpecific(name, context, in) : in;
+                    return mergesOpenTheirOwn(name, context, in)
+                        ? ContextSpecificIndexInput.wrap(in, other -> isSequentialMerge(other) == false)
+                        : in;
                 } else {
                     return super.openInput(name, context);
                 }
@@ -495,30 +500,24 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
         static final Set<String> NO_MMAP_FILE_SUFFIXES = Set.of("fdt", "disi", "address-data", "block-addresses", "block-doc-ranges");
 
         /**
-         * Wraps {@code in} when merges may need an input of their own: to use direct I/O, which the mapping can turn on later,
-         * or sequential advice when searches use the default one, which mmap considers efficient for any read. Preloaded files
-         * get no advice.
+         * Whether merges open their own input rather than share {@code in}, which searches use: for direct I/O, or for sequential
+         * advice when {@code in} has the default one, which mmap considers efficient for any read. Preloaded files get no advice.
          */
-        private IndexInput contextSpecific(String name, IOContext context, IndexInput in) {
-            if (isRawVectorFile(name) == false) {
-                return in;
+        private boolean mergesOpenTheirOwn(String name, IOContext context, IndexInput in) {
+            if (context.context() == IOContext.Context.MERGE || isRawVectorFile(name) == false) {
+                return false;
             }
-            if (FsDirectoryFactory.vectorIndexOptions(mappingLookup, context) == null) {
-                return in;
+            DenseVectorIndexOptions options = FsDirectoryFactory.vectorIndexOptions(mappingLookup, context);
+            if (options == null) {
+                return false;
             }
-            boolean defaultAdvice = MMapDirectory.supportsMadvise()
-                && context.context() != IOContext.Context.MERGE
+            if (mergeDirectIODelegate != null && options.isOnDiskMerge()) {
+                return true;
+            }
+            return MMapDirectory.supportsMadvise()
                 && context.hints().contains(NoReuseHint.INSTANCE)
                 && preload.test(name, context) == false
                 && isEfficientForAnyRead(in);
-            if (mergeDirectIODelegate == null && defaultAdvice == false) {
-                return in;
-            }
-            boolean direct = useDirectIO(name, context);
-            return ContextSpecificIndexInput.wrap(
-                in,
-                other -> useDirectIO(name, other) == direct && (defaultAdvice && isMergeStream(other)) == false
-            );
         }
 
         /** Asks the input rather than the mapping, which can change while the file is opened. */
@@ -527,11 +526,8 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
                 && in.isEfficientFor(IOContext.DEFAULT.withHints(DataAccessHint.SEQUENTIAL, NoReuseHint.INSTANCE));
         }
 
-        /** Whether a merge streams a file that is not reused. */
-        private static boolean isMergeStream(IOContext context) {
-            return context.context() == IOContext.Context.MERGE
-                && context.hints().contains(DataAccessHint.SEQUENTIAL)
-                && context.hints().contains(NoReuseHint.INSTANCE);
+        private static boolean isSequentialMerge(IOContext context) {
+            return context.context() == IOContext.Context.MERGE && context.hints().contains(DataAccessHint.SEQUENTIAL);
         }
 
         /**
@@ -539,13 +535,12 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
          * files must also not be reused.
          */
         private boolean useDirectIO(String name, IOContext context) {
-            if (mergeDirectIODelegate == null
-                || context.context() != IOContext.Context.MERGE
-                || context.hints().contains(DataAccessHint.SEQUENTIAL) == false) {
+            if (mergeDirectIODelegate == null || isSequentialMerge(context) == false) {
                 return false;
             }
             // the raw vectors: the field's file, or the copy a merge keeps while it runs
-            if (isRawVectorFile(name) == false && (isTemporaryVectorFile(name, context) && isMergeStream(context)) == false) {
+            if (isRawVectorFile(name) == false
+                && (isTemporaryVectorFile(name, context) && context.hints().contains(NoReuseHint.INSTANCE)) == false) {
                 return false;
             }
             DenseVectorIndexOptions options = FsDirectoryFactory.vectorIndexOptions(mappingLookup, context);

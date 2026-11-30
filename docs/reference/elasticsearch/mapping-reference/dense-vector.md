@@ -623,7 +623,7 @@ $$$dense-vector-index-options$$$
     {applies_to}`stack: preview 9.6, ga 9.7+` Can be changed with a mapping update, which applies to segments opened after the change: new and merged segments, and every segment once the shard is reopened. Merges have their own option, `on_disk_merge`, below.
 
 `on_disk_merge` {applies_to}`stack: preview 9.6, ga 9.7` {applies_to}`serverless: unavailable`
-:   (Optional, boolean) When `true`, merges use direct I/O for the raw vector data when possible. Can be changed with a mapping update, which applies to later merges. Defaults to `false`.
+:   (Optional, boolean) When `true`, merges use direct I/O for the raw vector data when possible. Can be changed with a mapping update, which may only apply to segments opened after the change. Defaults to `false`.
 
 `auto_calibrate` {applies_to}`stack: ga 9.5`
 :   (Optional, boolean or string) Only applicable to `bbq_disk`.

@@ -467,6 +467,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
                 out.writeBytes(new byte[1 << 16], 1 << 16);
             }
             try (IndexInput in = dir.openInput("_0.vec", randomAccess().union(NoReuseHint.INSTANCE, field))) {
+                assertEquals("only wrapped if needed", onDiskRescore == false, in instanceof ContextSpecificIndexInput);
                 assertEquals(onDiskRescore == false, in.isEfficientFor(sequentialAccess().union(NoReuseHint.INSTANCE, field)));
                 assertFalse(
                     in.isEfficientFor(
@@ -530,17 +531,17 @@ public class FsDirectoryFactoryTests extends ESTestCase {
         }
     }
 
-    /** Turning {@code on_disk_merge} on applies to the next merge, even for inputs that mmap considers efficient for any read. */
-    public void testOnDiskMergeAppliesToInputsAlreadyOpened() throws IOException {
+    /** {@code on_disk_merge} applies to inputs opened after it changes: open ones are shared with merges, or not, as before. */
+    public void testOnDiskMergeAppliesToInputsOpenedAfterwards() throws IOException {
         VectorFieldHint field = new VectorFieldHint("vector");
         // vectors kept to rescore, preloaded
-        assertOnDiskMergeAppliesToOpenInput(
+        assertOnDiskMergeAppliesToInputsOpenedAfterwards(
             true,
             randomAccess().union(NoReuseHint.INSTANCE, field),
             new IOContext.FileOpenHint[] { DataAccessHint.SEQUENTIAL, NoReuseHint.INSTANCE, field }
         );
         // vectors walked by a graph
-        assertOnDiskMergeAppliesToOpenInput(
+        assertOnDiskMergeAppliesToInputsOpenedAfterwards(
             false,
             randomAccess().union(field),
             new IOContext.FileOpenHint[] { DataAccessHint.SEQUENTIAL, field }
@@ -557,7 +558,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
         }
     }
 
-    private void assertOnDiskMergeAppliesToOpenInput(boolean preload, IOContext search, IOContext.FileOpenHint[] mergeHints)
+    private void assertOnDiskMergeAppliesToInputsOpenedAfterwards(boolean preload, IOContext search, IOContext.FileOpenHint[] mergeHints)
         throws IOException {
         boolean onDiskRescore = randomBoolean();
         AtomicReference<MappingLookup> mapping = new AtomicReference<>(vectorField(onDiskRescore, false));
@@ -577,9 +578,21 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             try (IndexInput in = dir.openInput("_0.vec", search)) {
                 assertTrue("merges share the input", in.isEfficientFor(merge));
                 mapping.set(vectorField(onDiskRescore, true));
-                assertFalse("merges use direct I/O", in.isEfficientFor(merge));
-                mapping.set(vectorField(onDiskRescore, false));
-                assertTrue("merges share the input again", in.isEfficientFor(merge));
+                assertTrue("merges still share the open input", in.isEfficientFor(merge));
+                try (IndexInput reopened = dir.openInput("_0.vec", search); IndexInput merged = dir.openInput("_0.vec", merge)) {
+                    assertFalse("merges open their own input", reopened.isEfficientFor(merge));
+                    assertTrue("searches share theirs", reopened.isEfficientFor(search));
+                    assertTrue(merged.isEfficientFor(merge));
+                    // opening falls back to mmap where the file system doesn't support direct I/O
+                    if (FilterIndexInput.unwrap(merged).getClass().getSimpleName().contains("DirectIOIndexInput")) {
+                        assertFalse("searches don't use direct I/O", merged.isEfficientFor(search));
+                    }
+                    mapping.set(vectorField(onDiskRescore, false));
+                    assertFalse("merges still open their own input", reopened.isEfficientFor(merge));
+                    try (IndexInput mergedAfter = dir.openInput("_0.vec", merge)) {
+                        assertFalse("without direct I/O", mergedAfter instanceof ContextSpecificIndexInput);
+                    }
+                }
             }
         }
     }

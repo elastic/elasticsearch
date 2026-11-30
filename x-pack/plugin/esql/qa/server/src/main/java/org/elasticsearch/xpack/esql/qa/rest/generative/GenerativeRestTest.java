@@ -1179,10 +1179,14 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
                 return newSchema.stream().map(col -> new Column(col.name(), col.type(), col.originalTypes(), false)).toList();
             }
             case FillNullGenerator.FILL_NULL -> {
-                // FILLNULL turns each filled column into a reference attribute. The all-fields form may fill any
-                // column, so conservatively clear the flag for all of them; the targeted form only touches its targets.
+                // FILLNULL turns each filled column into a reference attribute. The all-fields form fills every column
+                // except the internals and those whose name starts with an underscore (FillNull#leftAloneByAllFields),
+                // so conservatively clear the flag for all but the underscore columns, whose flag is left as it was; the
+                // targeted form only touches its targets.
                 if (Boolean.TRUE.equals(command.context().get(FillNullGenerator.ALL_FIELDS))) {
-                    return newSchema.stream().map(col -> new Column(col.name(), col.type(), col.originalTypes(), false)).toList();
+                    return newSchema.stream()
+                        .map(col -> col.name().startsWith("_") ? col : new Column(col.name(), col.type(), col.originalTypes(), false))
+                        .toList();
                 }
                 Object filled = command.context().get(FillNullGenerator.FILLED_FIELDS);
                 if (filled instanceof List<?> list) {

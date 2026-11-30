@@ -143,7 +143,8 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
                         if (alwaysMatchTailQuery == false || segmentSortedByDescTimestamp(context) == false
                         // documents without a value sort last, so they can fill the end of the segment
                             || allDocsHaveValue(context.reader(), fieldname) == false
-                        // the segment order uses one value of a multi-valued document, the sort can use another
+                        // The segment order uses one value of a multi-valued document, the sort can use another. The data stream
+                        // timestamp mapper rejects new multi-valued documents, but older documents in the index can have many values.
                             || isSingleValued(context) == false) {
                             return super.buildCompetitiveDISIBuilder(context);
                         }

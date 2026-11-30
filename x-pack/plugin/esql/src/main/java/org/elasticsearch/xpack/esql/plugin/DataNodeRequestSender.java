@@ -54,7 +54,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
@@ -567,11 +566,16 @@ abstract class DataNodeRequestSender {
     /**
      * Selects the next nodes to send requests to. Limits to at most one outstanding request per node.
      * If there is already a request in-flight to a node, another request will not be sent to the same node
-     * until the first request completes. Instead, the next node in the remaining nodes will be tried.
+     * until the first request completes. Instead, another node in the remaining nodes will be tried.
+     * <p>
+     * The remaining nodes of each shard come ranked by adaptive replica selection, which puts a node it has no statistics for
+     * before all others. ES|QL responses don't update those statistics, so taking the first node would send such a node every
+     * shard it holds a copy of, in every query from this coordinator. {@link ShardCopySelector} spreads the shards over their
+     * nodes instead, and the ranking breaks ties.
      */
     private List<NodeRequest> selectNodeRequests(TargetShards targetShards) {
         assert sendingLock.isHeldByCurrentThread();
-        final Map<DiscoveryNode, List<DataNodeRequest.Shard>> nodeToShardMetadata = new LinkedHashMap<>();
+        final List<TargetShard> shards = new ArrayList<>();
         final Iterator<ShardId> shardsIt = pendingShardIds.iterator();
 
         while (shardsIt.hasNext()) {
@@ -581,49 +585,41 @@ abstract class DataNodeRequestSender {
                 shardsIt.remove();
                 continue;
             }
-            TargetShard shard = targetShards.getShard(shardId);
-            Iterator<DiscoveryNode> nodesIt = shard.remainingNodes.iterator();
-            while (nodesIt.hasNext()) {
-                DiscoveryNode node = nodesIt.next();
-                List<DataNodeRequest.Shard> pendingRequest = nodeToShardMetadata.get(node);
-                if (pendingRequest != null) {
-                    pendingRequest.add(new DataNodeRequest.Shard(shard.shardId, shard.splitShardCountSummary));
-                    nodesIt.remove();
-                    shardsIt.remove();
-                    break;
-                }
+            shards.add(targetShards.getShard(shardId));
+        }
+        final int maxRequests = concurrentRequests == null ? Integer.MAX_VALUE : concurrentRequests.availablePermits();
+        // a shard left out waits for a request of this query to complete
+        final Map<DiscoveryNode, List<TargetShard>> shardsByNode = ShardCopySelector.select(
+            shards,
+            shard -> shard.remainingNodes.stream().filter(this::runsNoRequest).toList(),
+            maxRequests
+        );
 
-                if (concurrentRequests == null || concurrentRequests.tryAcquire()) {
-                    if (nodePermits.computeIfAbsent(node, n -> new Semaphore(1)).tryAcquire()) {
-                        pendingRequest = new ArrayList<>();
-                        pendingRequest.add(new DataNodeRequest.Shard(shard.shardId, shard.splitShardCountSummary));
-                        nodeToShardMetadata.put(node, pendingRequest);
-
-                        nodesIt.remove();
-                        shardsIt.remove();
-
-                        break;
-                    } else if (concurrentRequests != null) {
-                        concurrentRequests.release();
-                    }
+        final Set<ShardId> selected = new HashSet<>();
+        final List<NodeRequest> nodeRequests = new ArrayList<>(shardsByNode.size());
+        for (var entry : shardsByNode.entrySet()) {
+            final DiscoveryNode node = entry.getKey();
+            // only this method acquires permits, under the sending lock, so the permits it saw free still are
+            boolean acquired = nodePermits.get(node).tryAcquire() && (concurrentRequests == null || concurrentRequests.tryAcquire());
+            assert acquired : "the permits to start a request to [" + node + "] were free a moment ago";
+            final List<DataNodeRequest.Shard> requestShards = new ArrayList<>(entry.getValue().size());
+            final Map<Index, AliasFilter> aliasFilters = new HashMap<>();
+            for (TargetShard shard : entry.getValue()) {
+                shard.remainingNodes.remove(node);
+                selected.add(shard.shardId);
+                requestShards.add(new DataNodeRequest.Shard(shard.shardId, shard.splitShardCountSummary));
+                if (shard.aliasFilter != null) {
+                    aliasFilters.put(shard.shardId.getIndex(), shard.aliasFilter);
                 }
             }
+            nodeRequests.add(new NodeRequest(node, requestShards, aliasFilters));
         }
-
-        final List<NodeRequest> nodeRequests = new ArrayList<>(nodeToShardMetadata.size());
-        for (var entry : nodeToShardMetadata.entrySet()) {
-            var node = entry.getKey();
-            var shards = entry.getValue();
-            Map<Index, AliasFilter> aliasFilters = new HashMap<>();
-            for (DataNodeRequest.Shard shard : shards) {
-                var aliasFilter = targetShards.getShard(shard.shardId()).aliasFilter;
-                if (aliasFilter != null) {
-                    aliasFilters.put(shard.shardId().getIndex(), aliasFilter);
-                }
-            }
-            nodeRequests.add(new NodeRequest(node, shards, aliasFilters));
-        }
+        pendingShardIds.removeIf(selected::contains);
         return nodeRequests;
+    }
+
+    private boolean runsNoRequest(DiscoveryNode node) {
+        return nodePermits.computeIfAbsent(node, n -> new Semaphore(1)).availablePermits() > 0;
     }
 
     /**

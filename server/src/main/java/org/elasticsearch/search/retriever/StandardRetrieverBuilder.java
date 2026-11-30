@@ -220,7 +220,11 @@ public final class StandardRetrieverBuilder extends RetrieverBuilder implements 
         }
 
         if (sortBuilders != null) {
-            builder.field(SORT_FIELD.getPreferredName(), sortBuilders);
+            builder.startArray(SORT_FIELD.getPreferredName());
+            for (SortBuilder<?> sort : sortBuilders) {
+                sort.toXContent(builder, params);
+            }
+            builder.endArray();
         }
 
         if (collapseBuilder != null) {

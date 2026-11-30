@@ -13,10 +13,14 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.index.mapper.vectors.DecodedVector;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.search.aggregations.AggregationBuilders;
+import org.elasticsearch.search.aggregations.bucket.terms.SignificantTermsAggregationBuilder;
+import org.elasticsearch.search.aggregations.bucket.terms.SignificantTextAggregationBuilder;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.fetch.subphase.highlight.HighlightBuilder;
 import org.elasticsearch.search.retriever.KnnRetrieverBuilder;
 import org.elasticsearch.search.retriever.StandardRetrieverBuilder;
+import org.elasticsearch.search.sort.NestedSortBuilder;
+import org.elasticsearch.search.sort.SortBuilders;
 import org.elasticsearch.search.vectors.KnnSearchBuilder;
 import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
 import org.elasticsearch.search.vectors.VectorData;
@@ -90,6 +94,24 @@ public class SearchCaptureContextTests extends ESTestCase {
         var knn = new KnnVectorQueryBuilder("field", VECTOR, 5, 10, null, null, null);
         var source = new SearchSourceBuilder().highlighter(new HighlightBuilder().field("f").highlightQuery(knn));
         assertBase64Vector(captureContext(source).getQuery(BASE64_PARAMS));
+    }
+
+    public void testFieldSortNestedFilterKnnIsBase64Encoded() {
+        var knn = new KnnVectorQueryBuilder("field", VECTOR, 5, 10, null, null, null);
+        var sort = SortBuilders.fieldSort("nested.f").setNestedSort(new NestedSortBuilder("nested").setFilter(knn));
+        assertBase64Vector(captureContext(new SearchSourceBuilder().sort(sort)).getQuery(BASE64_PARAMS));
+    }
+
+    public void testSignificantTermsBackgroundFilterKnnIsBase64Encoded() {
+        var knn = new KnnVectorQueryBuilder("field", VECTOR, 5, 10, null, null, null);
+        var agg = new SignificantTermsAggregationBuilder("agg").field("f").backgroundFilter(knn);
+        assertBase64Vector(captureContext(new SearchSourceBuilder().aggregation(agg)).getQuery(BASE64_PARAMS));
+    }
+
+    public void testSignificantTextBackgroundFilterKnnIsBase64Encoded() {
+        var knn = new KnnVectorQueryBuilder("field", VECTOR, 5, 10, null, null, null);
+        var agg = new SignificantTextAggregationBuilder("agg", "f").backgroundFilter(knn);
+        assertBase64Vector(captureContext(new SearchSourceBuilder().aggregation(agg)).getQuery(BASE64_PARAMS));
     }
 
     public void testNonVectorQueryIsUnaffected() {

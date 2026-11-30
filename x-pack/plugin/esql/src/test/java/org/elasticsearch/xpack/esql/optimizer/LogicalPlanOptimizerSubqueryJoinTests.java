@@ -23,12 +23,6 @@ import static org.hamcrest.Matchers.containsString;
  */
 public class LogicalPlanOptimizerSubqueryJoinTests extends AbstractLogicalPlanOptimizerTests {
 
-    private static final String JOIN_LANGUAGES = """
-        FROM test
-        | EVAL language_code = languages
-        | LEFT OUTER JOIN (FROM languages) ON language_code
-        """;
-
     private static final String PAYLOAD_TYPE_ERROR =
         "LEFT OUTER JOIN cannot return column [m] of type [AGGREGATE_METRIC_DOUBLE]; remove it from the subquery with KEEP or DROP";
 
@@ -84,7 +78,11 @@ public class LogicalPlanOptimizerSubqueryJoinTests extends AbstractLogicalPlanOp
      * The optimizer replaces the join with a hash join, which is the only join on a subquery the mapper can plan.
      */
     public void testMapperRejectsJoinThatWasNotReplaced() {
-        LogicalPlan plan = analyzer().addEmployees("test").addLanguages().query(JOIN_LANGUAGES);
+        LogicalPlan plan = analyzer().addEmployees("test").addLanguages().query("""
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            """);
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> new Mapper().map(new Versioned<>(plan, minimumVersion)));
         assertThat(e.getMessage(), containsString("JOIN on a subquery must be replaced with a hash join before mapping"));
     }

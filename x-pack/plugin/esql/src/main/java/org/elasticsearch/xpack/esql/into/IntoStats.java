@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.into;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -28,6 +29,7 @@ import java.util.List;
  * overwrote ({@code collisions: replace}), how many it left out because their {@code _id} already existed ({@code collisions: keep}),
  * and how many it refused under {@code keep_going}, with the reasons for a sample of those refusals, at most
  * {@link #MAX_FAILURE_DETAILS}.
+ * Every row that was sent is counted in exactly one of created, updated, left out and refused, so {@code total} is their sum.
  * The counts are exact. The details are a bounded sample, not the first refusals of the query: each writer keeps its first
  * reasons and a merge keeps the first ones of the stats it is given first, so a writer that reports later can lose all of its
  * details, even if its rows were refused before those of the writer that reported first.
@@ -40,6 +42,21 @@ public record IntoStats(long total, long created, long updated, long versionConf
     public static final IntoStats EMPTY = builder().build();
 
     public IntoStats {
+        // Every row that was sent ends in exactly one of these, so a result type that is counted in one place and not in the other
+        // would otherwise go unnoticed
+        if (total != created + updated + versionConflicts + failures) {
+            throw new IllegalStateException(
+                Strings.format(
+                    "every row must be counted once, but total [%d] is not created [%d] + updated [%d] + version_conflicts [%d]"
+                        + " + failures [%d]",
+                    total,
+                    created,
+                    updated,
+                    versionConflicts,
+                    failures
+                )
+            );
+        }
         failureDetails = List.copyOf(
             failureDetails.size() > MAX_FAILURE_DETAILS ? failureDetails.subList(0, MAX_FAILURE_DETAILS) : failureDetails
         );

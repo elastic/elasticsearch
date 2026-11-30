@@ -65,15 +65,15 @@ import java.util.concurrent.atomic.AtomicReference;
  * run continues. A bulk request that fails as a whole always fails the run, as does a row whose failure is transient
  * (too many requests or service unavailable), because that row was not refused by the destination and dropping it would
  * silently lose data. A row whose {@code _id} already exists is handled by the {@linkplain IntoOptions#collisions() collisions
- * policy} and is never a refusal: {@code keep} counts it as a version conflict, and any other policy fails the run, even
- * when {@code keep_going} is set.
+ * policy} and is never a refusal: {@code abort} fails the run, even when {@code keep_going} is set, {@code keep} leaves the
+ * document and counts a version conflict, and {@code replace} overwrites it and counts an update.
  */
 public final class IntoPageWriter {
 
     private static final int MAX_FAILURE_DETAIL_LENGTH = 1024;
     /**
-     * Tells the user who hits a collision that the option exists, as they would not otherwise find out. Replace is qualified because
-     * the analyzer rejects it on a data stream, which also has collisions.
+     * Tells the user who hits a collision that the option exists, as they would not otherwise find out. It is qualified because the
+     * analyzer rejects both policies on a data stream, which also has collisions.
      */
     private static final String COLLISIONS_HINT = "; to handle documents that already exist, use \""
         + IntoOptions.Option.COLLISIONS.optionName()
@@ -83,7 +83,7 @@ public final class IntoPageWriter {
         + IntoOptions.Option.COLLISIONS.optionName()
         + "\": \""
         + IntoOptions.Collisions.REPLACE.optionValue()
-        + "\" (not supported on a data stream)";
+        + "\" (neither is supported on a data stream)";
     /** What is shown of the values of a multi-valued {@code _id}, which can be many and large, and is only there to point at the row. */
     private static final int MAX_ID_PREVIEW_BYTES = 256;
     private static final int MAX_ID_PREVIEW_VALUES = 10;
@@ -490,14 +490,14 @@ public final class IntoPageWriter {
                         "INTO [{}] failed: {}",
                         RestStatus.BAD_REQUEST,
                         sink.destination,
-                        invalidIdReason(problem, ids, row, scratch)
+                        problem.reason(ids, row, scratch)
                     );
                 sink.failure.compareAndSet(null, failed);
                 throw failed;
             }
             refused++;
             if (reasons.size() < IntoStats.MAX_FAILURE_DETAILS) {
-                reasons.add(invalidIdReason(problem, ids, row, scratch));
+                reasons.add(problem.reason(ids, row, scratch));
             }
         }
         if (refused == 0) {
@@ -526,18 +526,19 @@ public final class IntoPageWriter {
     private enum IdProblem {
         EMPTY,
         TOO_LONG,
-        MULTI_VALUED
-    }
+        MULTI_VALUED;
 
-    private static String invalidIdReason(IdProblem problem, BytesRefBlock ids, int row, BytesRef scratch) {
-        return switch (problem) {
-            case EMPTY -> EMPTY_ID_REASON;
-            case TOO_LONG -> "_id is too long, must be no longer than "
-                + IndexRequest.MAX_DOCUMENT_ID_LENGTH_IN_BYTES
-                + " bytes but was: "
-                + ids.getBytesRef(ids.getFirstValueIndex(row), scratch).length;
-            case MULTI_VALUED -> "[" + IdFieldMapper.NAME + "] must be single-valued, found " + idValues(ids, row, scratch);
-        };
+        /** Why the destination cannot take the {@code _id} of row {@code row}, which has this problem. */
+        String reason(BytesRefBlock ids, int row, BytesRef scratch) {
+            return switch (this) {
+                case EMPTY -> EMPTY_ID_REASON;
+                case TOO_LONG -> "_id is too long, must be no longer than "
+                    + IndexRequest.MAX_DOCUMENT_ID_LENGTH_IN_BYTES
+                    + " bytes but was: "
+                    + ids.getBytesRef(ids.getFirstValueIndex(row), scratch).length;
+                case MULTI_VALUED -> "[" + IdFieldMapper.NAME + "] must be single-valued, found " + idValues(ids, row, scratch);
+            };
+        }
     }
 
     /**

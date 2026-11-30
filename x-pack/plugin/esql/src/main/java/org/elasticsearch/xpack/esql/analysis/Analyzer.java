@@ -381,7 +381,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 Limiter.ONCE,
                 new BindNestedAny(),
                 new HideNestedScopeFields(),
-                new RejectReplaceIntoDataStream(),
+                new RejectCollisionsPolicyIntoDataStream(),
                 new ResolveDescribe(),
                 new DetermineUnmappedFieldsToKeep(),
                 new ResolveImplicitTimeSeriesIdentityGrouping(),
@@ -569,8 +569,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         return plan;
     }
 
-    /** Rejects {@code collisions: replace} on a data stream, which is append-only and so would refuse every row. */
-    private static class RejectReplaceIntoDataStream extends ParameterizedAnalyzerRule<Into, AnalyzerContext> {
+    /**
+     * Rejects a collisions policy other than {@code abort} on a data stream. {@code replace} cannot write there, as the bulk refuses
+     * any request but a create, and {@code keep} only sees an existing id in the index that the write goes to, which a rollover changes.
+     */
+    private static class RejectCollisionsPolicyIntoDataStream extends ParameterizedAnalyzerRule<Into, AnalyzerContext> {
 
         public static final String MSG = "INTO collisions [{}] is not supported on data stream [{}]";
 
@@ -581,11 +584,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
         @Override
         protected LogicalPlan rule(Into into, AnalyzerContext context) {
-            if (into.options().collisions() != Collisions.REPLACE || context.projectMetadata() == null) {
+            Collisions collisions = into.options().collisions();
+            if (collisions == Collisions.ABORT || context.projectMetadata() == null) {
                 return into;
             }
             if (writesToDataStream(context.projectMetadata(), into.destination())) {
-                throw new VerificationException(List.of(Failure.fail(into, MSG, Collisions.REPLACE.optionValue(), into.destination())));
+                throw new VerificationException(List.of(Failure.fail(into, MSG, collisions.optionValue(), into.destination())));
             }
             return into;
         }

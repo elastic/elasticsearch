@@ -22,12 +22,16 @@ import static org.hamcrest.Matchers.equalTo;
 
 public class IntoStatsTests extends ComputeTestCase {
     public void testRoundTripThroughAPage() {
+        long created = randomNonNegativeInt();
+        long updated = randomNonNegativeInt();
+        long versionConflicts = randomNonNegativeInt();
+        long failures = randomNonNegativeInt();
         IntoStats original = IntoStats.builder()
-            .total(randomNonNegativeLong())
-            .created(randomNonNegativeLong())
-            .updated(randomNonNegativeLong())
-            .versionConflicts(randomNonNegativeLong())
-            .failures(randomNonNegativeLong())
+            .total(created + updated + versionConflicts + failures)
+            .created(created)
+            .updated(updated)
+            .versionConflicts(versionConflicts)
+            .failures(failures)
             .failureDetails(details("reason", between(0, IntoStats.MAX_FAILURE_DETAILS)))
             .build();
         assertThat(stats(original.toPage(blockFactory())), equalTo(original));
@@ -45,10 +49,22 @@ public class IntoStatsTests extends ComputeTestCase {
         assertThat(merged.failures(), equalTo(2L));
     }
 
+    /** A result that is counted in the total and in none of the others, or in more than one, is a bug, and is not reported. */
+    public void testEveryRowIsCountedOnce() {
+        expectThrows(
+            IllegalStateException.class,
+            equalTo(
+                "every row must be counted once, but total [3] is not created [1] + updated [0] + version_conflicts [0] + failures [0]"
+            ),
+            () -> IntoStats.builder().total(3).created(1).build()
+        );
+        expectThrows(IllegalStateException.class, () -> IntoStats.builder().total(1).created(1).failures(1).build());
+    }
+
     public void testMergeAddsEveryCounter() {
-        IntoStats first = IntoStats.builder().total(1).created(2).updated(3).versionConflicts(4).failures(5).build();
-        IntoStats second = IntoStats.builder().total(10).created(20).updated(30).versionConflicts(40).failures(50).build();
-        IntoStats sum = IntoStats.builder().total(11).created(22).updated(33).versionConflicts(44).failures(55).build();
+        IntoStats first = IntoStats.builder().total(14).created(2).updated(3).versionConflicts(4).failures(5).build();
+        IntoStats second = IntoStats.builder().total(140).created(20).updated(30).versionConflicts(40).failures(50).build();
+        IntoStats sum = IntoStats.builder().total(154).created(22).updated(33).versionConflicts(44).failures(55).build();
         assertThat(first.merge(second), equalTo(sum));
         assertThat(IntoStats.EMPTY.merge(first), equalTo(first));
     }

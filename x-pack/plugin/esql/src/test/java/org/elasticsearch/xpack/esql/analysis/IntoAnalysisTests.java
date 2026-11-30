@@ -138,30 +138,33 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         analyzer().addEmployees().error("FROM employees | EVAL _id = emp_no | KEEP _id | INTO dst", containsString(error));
     }
 
-    public void testReplaceIsRejectedOnDataStreams() {
+    /** Replace cannot write to a data stream, and keep only sees an existing id in the index that the write goes to. */
+    public void testAPolicyOtherThanAbortIsRejectedOnDataStreams() {
         TestAnalyzer analyzer = analyzer().projectMetadata(projectWithDataStream());
-        for (String destination : List.of("logs-ds", "logs-ds-alias", BACKING_INDEX, "auto-ds-new")) {
+        for (String policy : List.of("keep", "replace")) {
+            for (String destination : List.of("logs-ds", "logs-ds-alias", BACKING_INDEX, "auto-ds-new")) {
+                analyzer.error(
+                    "ROW a = 1 | INTO \"" + destination + "\" WITH {\"collisions\": \"" + policy + "\"}",
+                    containsString("INTO collisions [" + policy + "] is not supported on data stream [" + destination + "]")
+                );
+            }
+        }
+    }
+
+    public void testAPolicyOtherThanAbortIsRejectedOnDateMathDestinationMatchingADataStreamTemplate() {
+        TestAnalyzer analyzer = analyzer().projectMetadata(projectWithDataStream());
+        for (String policy : List.of("keep", "replace")) {
             analyzer.error(
-                "ROW a = 1 | INTO \"" + destination + "\" WITH {\"collisions\": \"replace\"}",
-                containsString("INTO collisions [replace] is not supported on data stream [" + destination + "]")
+                "ROW a = 1 | INTO \"<auto-ds-{now/d}>\" WITH {\"collisions\": \"" + policy + "\"}",
+                containsString("INTO collisions [" + policy + "] is not supported on data stream [<auto-ds-{now/d}>]")
             );
         }
     }
 
-    public void testReplaceIsRejectedOnDateMathDestinationMatchingADataStreamTemplate() {
+    public void testAbortIsAllowedOnDataStreams() {
         TestAnalyzer analyzer = analyzer().projectMetadata(projectWithDataStream());
-        analyzer.error(
-            "ROW a = 1 | INTO \"<auto-ds-{now/d}>\" WITH {\"collisions\": \"replace\"}",
-            containsString("INTO collisions [replace] is not supported on data stream [<auto-ds-{now/d}>]")
-        );
-    }
-
-    public void testKeepAndAbortAreAllowedOnDataStreams() {
-        TestAnalyzer analyzer = analyzer().projectMetadata(projectWithDataStream());
-        for (String collisions : List.of("keep", "abort")) {
-            analyzer.query("ROW a = 1 | INTO logs-ds WITH {\"collisions\": \"" + collisions + "\"}");
-            analyzer.query("ROW a = 1 | INTO auto-ds-new WITH {\"collisions\": \"" + collisions + "\"}");
-        }
+        analyzer.query("ROW a = 1 | INTO logs-ds WITH {\"collisions\": \"abort\"}");
+        analyzer.query("ROW a = 1 | INTO auto-ds-new WITH {\"collisions\": \"abort\"}");
     }
 
     private static final String BACKING_INDEX = ".ds-logs-ds-2026.01.01-000001";

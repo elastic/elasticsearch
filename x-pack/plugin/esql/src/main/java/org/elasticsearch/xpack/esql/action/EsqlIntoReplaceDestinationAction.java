@@ -18,6 +18,10 @@ import org.elasticsearch.transport.TransportService;
  * the security filter authorizes as {@code indices:data/write/index:op_type/index}, so {@code create_doc} does not allow them, and
  * the caller must be denied before anything is reported about the destination, as for any other write. The name copies
  * {@code AuthorizationService.IMPLIED_INDEX_ACTION}, which is private to the security plugin.
+ * <p>
+ * It is an action of its own, and not a mode in the request of {@link EsqlIntoDestinationAction}, because the security filter
+ * authorizes an action by its name, and only looks at the op type of the items of a bulk. A transport action has one name, which is
+ * fixed when it is registered.
  */
 public class EsqlIntoReplaceDestinationAction extends EsqlIntoDestinationAction {
     public static final String NAME = TransportIndexAction.NAME + ":op_type/index";

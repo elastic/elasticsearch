@@ -678,7 +678,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             return Collisions.parse(text)
                 .orElseThrow(() -> new ParsingException(value.source(), INTO_INVALID_COLLISIONS_MESSAGE, text, option, Collisions.NAMES));
         }
-        throw new ParsingException(value.source(), "Option [{}] must be a string literal, one of {}", option, Collisions.NAMES);
+        throw new ParsingException(value.source(), "Option [{}] must be one of {}", option, Collisions.NAMES);
     }
 
     @Override

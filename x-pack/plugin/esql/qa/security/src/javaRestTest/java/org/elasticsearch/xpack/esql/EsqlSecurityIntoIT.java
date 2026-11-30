@@ -59,6 +59,7 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
     private static final String EXISTING = "into-existing";
     private static final String READ_ONLY_USER = "into_read_only_user";
     private static final String CREATE_DOC_USER = "into_create_doc_user";
+    private static final String DATA_STREAM_ROWS = "ROW `@timestamp` = TO_DATETIME(\"2026-01-01T00:00:00Z\"), x = 1";
     private static final String CREATE_DOC_ELSEWHERE_USER = "into_create_doc_elsewhere_user";
 
     @ClassRule
@@ -270,6 +271,30 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
 
     /** A data stream is a destination too, and has to get through the filter, which leaves data streams out of a request that says so. */
     public void testWriterCanWriteToADataStream() throws IOException {
+        createDataStream();
+
+        Response response = intoDestination(CREATE_DOC_USER, DATA_STREAM_ROWS, "into-ds");
+        assertThat(response.getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_OK));
+        assertThat(countOf("into-ds"), equalTo(1));
+    }
+
+    /** A data stream is a destination like an index: a caller who may not write to it gets the denial of the filter, and writes nothing. */
+    public void testDataStreamDeniedWithoutWriteAccess() throws IOException {
+        createDataStream();
+
+        assertDeniedForDataStream(READ_ONLY_USER, "into_read_only");
+        assertDeniedForDataStream(CREATE_DOC_ELSEWHERE_USER, "into_create_doc_elsewhere");
+        assertThat(countOf("into-ds"), equalTo(0));
+    }
+
+    private static void assertDeniedForDataStream(String user, String role) throws IOException {
+        ResponseException e = expectThrows(ResponseException.class, () -> intoDestination(user, DATA_STREAM_ROWS, "into-ds"));
+        String body = EntityUtils.toString(e.getResponse().getEntity());
+        assertThat(body, e.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+        assertDeniedByTheFilter(body, user, role, "into-ds", EsqlIntoDestinationAction.NAME);
+    }
+
+    private static void createDataStream() throws IOException {
         Request template = new Request("PUT", "_index_template/into-ds-template");
         template.setJsonEntity("""
             {
@@ -282,10 +307,6 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
             }""");
         assertOK(adminClient().performRequest(template));
         assertOK(adminClient().performRequest(new Request("PUT", "_data_stream/into-ds")));
-
-        Response response = intoDestination(CREATE_DOC_USER, "ROW `@timestamp` = TO_DATETIME(\"2026-01-01T00:00:00Z\"), x = 1", "into-ds");
-        assertThat(response.getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_OK));
-        assertThat(countOf("into-ds"), equalTo(1));
     }
 
     public void testWriterCanWriteToAnAliasWithAWriteIndex() throws IOException {

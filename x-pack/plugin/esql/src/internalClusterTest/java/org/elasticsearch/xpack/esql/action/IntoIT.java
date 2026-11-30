@@ -684,7 +684,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
                     + DESTINATION
                     + "] failed: [a]: version conflict, document already exists (current version [1]); "
                     + "to handle documents that already exist, use \"collisions\": \"keep\", "
-                    + "or \"collisions\": \"replace\" (not supported on a data stream)"
+                    + "or \"collisions\": \"replace\" (neither is supported on a data stream)"
             ),
             () -> run(COLLIDING_ROWS + " | INTO " + DESTINATION + " WITH {\"collisions\": \"abort\"}").close()
         );
@@ -761,26 +761,32 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         assertReadBack(List.of());
     }
 
-    public void testReplaceOnAnExistingDataStreamIsRejected() {
+    public void testAPolicyOtherThanAbortOnAnExistingDataStreamIsRejected() {
         createDataStream();
-        expectThrows(
-            VerificationException.class,
-            containsString("INTO collisions [replace] is not supported on data stream [" + DATA_STREAM + "]"),
-            () -> run("ROW k = \"y\" | INTO " + DATA_STREAM + " WITH {\"collisions\": \"replace\"}").close()
-        );
+        for (Collisions collisions : List.of(Collisions.KEEP, Collisions.REPLACE)) {
+            String name = collisions.optionValue();
+            expectThrows(
+                VerificationException.class,
+                containsString("INTO collisions [" + name + "] is not supported on data stream [" + DATA_STREAM + "]"),
+                () -> run("ROW k = \"y\" | INTO " + DATA_STREAM + " WITH {\"collisions\": \"" + name + "\"}").close()
+            );
+        }
     }
 
-    public void testKeepOnADataStreamCountsConflicts() {
+    public void testAbortOnADataStreamFailsOnAConflict() {
         createDataStream();
         String query = "ROW @timestamp = TO_DATETIME(\"2026-01-01T00:00:00Z\"), _id = \"a\", k = \"x\" | INTO "
             + DATA_STREAM
-            + " WITH {\"collisions\": \"keep\"}";
+            + " WITH {\"collisions\": \"abort\"}";
         try (EsqlQueryResponse response = run(query)) {
             assertStats(response, IntoStats.builder().total(1).created(1).build());
         }
-        try (EsqlQueryResponse response = run(query)) {
-            assertStats(response, IntoStats.builder().total(1).created(0).versionConflicts(1).build());
-        }
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            containsString("version conflict, document already exists"),
+            () -> run(query).close()
+        );
+        assertThat(e.status(), equalTo(RestStatus.CONFLICT));
     }
 
     private void disableDestinationRefresh() {

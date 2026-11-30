@@ -96,6 +96,11 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
         this.alwaysMatchTailQuery = true;
     }
 
+    /** Whether the search reads only the tail of each segment, where it can. Visible for tests. */
+    public boolean isMatchTailQuery() {
+        return alwaysMatchTailQuery;
+    }
+
     private SortedNumericLongValues loadDocValues(LeafReaderContext context) {
         final LeafNumericFieldData data = indexFieldData.load(context);
         SortedNumericLongValues values;

@@ -1,0 +1,141 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.search;
+
+import org.apache.lucene.search.SortField;
+import org.elasticsearch.action.OriginalIndices;
+import org.elasticsearch.action.search.SearchRequest;
+import org.elasticsearch.action.search.SearchShardTask;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexService;
+import org.elasticsearch.index.fielddata.fieldcomparator.LongValuesComparatorSource;
+import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.index.shard.IndexShard;
+import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.search.SearchService.ResultsType;
+import org.elasticsearch.search.builder.SearchSourceBuilder;
+import org.elasticsearch.search.internal.AliasFilter;
+import org.elasticsearch.search.internal.ReaderContext;
+import org.elasticsearch.search.internal.SearchContext;
+import org.elasticsearch.search.internal.ShardSearchRequest;
+import org.elasticsearch.search.sort.SortBuilders;
+import org.elasticsearch.search.sort.SortOrder;
+import org.elasticsearch.test.ESSingleNodeTestCase;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
+
+import java.io.IOException;
+
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.mockito.Mockito.mock;
+
+/**
+ * Checks which searches read only the tail of each segment. The tail gives the same hits as a full read, so a test of hits cannot
+ * tell if a search uses it. These tests build a real search context and check the flag that the search sets on the sort.
+ */
+public class MatchTailSearchContextTests extends ESSingleNodeTestCase {
+
+    private static final String INDEX = "match_tail";
+
+    public void testMatchAllOnDataStreamTimestamp() throws IOException {
+        createIndex(true);
+        assertTrue(usesMatchTail(new SearchRequest().allowPartialSearchResults(true).source(source())));
+    }
+
+    public void testWithoutDataStreamTimestampMapper() throws IOException {
+        createIndex(false);
+        assertFalse(usesMatchTail(new SearchRequest().allowPartialSearchResults(true).source(source())));
+    }
+
+    public void testPostFilter() throws IOException {
+        createIndex(true);
+        assertFalse(
+            usesMatchTail(new SearchRequest().allowPartialSearchResults(true).source(source().postFilter(QueryBuilders.matchAllQuery())))
+        );
+    }
+
+    public void testMinScore() throws IOException {
+        createIndex(true);
+        assertFalse(usesMatchTail(new SearchRequest().allowPartialSearchResults(true).source(source().minScore(0.5f))));
+    }
+
+    public void testTerminateAfter() throws IOException {
+        createIndex(true);
+        assertFalse(usesMatchTail(new SearchRequest().allowPartialSearchResults(true).source(source().terminateAfter(100))));
+    }
+
+    public void testScroll() throws IOException {
+        createIndex(true);
+        assertFalse(
+            usesMatchTail(new SearchRequest().allowPartialSearchResults(true).source(source()).scroll(TimeValue.timeValueMinutes(1)))
+        );
+    }
+
+    /** A second sort key can prefer documents before the tail. A point in time search adds one. */
+    public void testSecondSortKey() throws IOException {
+        createIndex(true);
+        assertFalse(
+            usesMatchTail(new SearchRequest().allowPartialSearchResults(true).source(source().sort(SortBuilders.fieldSort("_doc"))))
+        );
+    }
+
+    private static SearchSourceBuilder source() {
+        return new SearchSourceBuilder().query(QueryBuilders.matchAllQuery()).sort("@timestamp", SortOrder.ASC).size(10);
+    }
+
+    private void createIndex(boolean dataStreamTimestamp) throws IOException {
+        XContentBuilder mapping = XContentFactory.jsonBuilder().startObject();
+        if (dataStreamTimestamp) {
+            mapping.startObject("_data_stream_timestamp").field("enabled", true).endObject();
+        }
+        mapping.startObject("properties").startObject("@timestamp").field("type", "date").endObject().endObject().endObject();
+        assertAcked(
+            indicesAdmin().prepareCreate(INDEX)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.number_of_shards", 1)
+                        .put("index.number_of_replicas", 0)
+                        .put("index.sort.field", "@timestamp")
+                        .put("index.sort.order", "desc")
+                )
+                .setMapping(mapping)
+        );
+    }
+
+    private boolean usesMatchTail(SearchRequest searchRequest) throws IOException {
+        SearchService service = getInstanceFromNode(SearchService.class);
+        IndexService indexService = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex(INDEX));
+        IndexShard indexShard = indexService.getShard(0);
+        ShardSearchRequest request = new ShardSearchRequest(
+            OriginalIndices.NONE,
+            searchRequest,
+            indexShard.shardId(),
+            0,
+            1,
+            AliasFilter.EMPTY,
+            1.0f,
+            -1,
+            null
+        );
+        // A scroll request needs the reader context that the service creates for it
+        ReaderContext reader = service.createOrGetReaderContext(request, null);
+        try (
+            SearchContext context = service.createContext(reader, request, mock(SearchShardTask.class), ResultsType.NONE, randomBoolean())
+        ) {
+            // The query phase rewrites the query, which is when the search marks the sort
+            context.rewrittenQuery();
+            SortField primarySort = context.sort().sort.getSort()[0];
+            return primarySort.getComparatorSource() instanceof LongValuesComparatorSource source && source.isMatchTailQuery();
+        } finally {
+            service.freeReaderContext(reader.id());
+        }
+    }
+}

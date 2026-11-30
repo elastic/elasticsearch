@@ -84,15 +84,6 @@ public class SearchRecoveryTimeoutCalculationService {
         Setting.Property.Dynamic
     );
 
-    /// Only shutdowns of search nodes that still hold shards shorten or skip the warming wait, since only their shards can relocate to
-    /// a search node. When disabled, any removal-type shutdown does.
-    public static final Setting<Boolean> OFFLINE_WARMING_IGNORE_NON_SEARCH_NODE_SHUTDOWNS_SETTING = Setting.boolSetting(
-        SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME + ".recovery_warming_ignore_non_search_node_shutdowns",
-        true,
-        Setting.Property.NodeScope,
-        Setting.Property.Dynamic
-    );
-
     /// When enabled, a shard relocating from a source that is not shutting down while a search node is shutting down shares the target's
     /// free relocation slots with the shards of the shutting-down node, which makes delaying them past their grace period less likely, see
     /// [RelocationOtherNodeShutdownTimeouts#timeout]. When disabled, or while a shutting-down search node still holds shards that the
@@ -112,7 +103,6 @@ public class SearchRecoveryTimeoutCalculationService {
     private volatile TimeValue searchRecoveryWarmingTotalTimeoutCap;
     private volatile boolean searchRecoveryWarmingTimeoutReevaluationEnabled;
     private volatile TimeValue searchRecoveryReevaluationAbortThreshold;
-    private volatile boolean ignoreNonSearchNodeShutdowns;
 
     public SearchRecoveryTimeoutCalculationService(
         StatelessSharedBlobCacheService cacheService,
@@ -161,10 +151,6 @@ public class SearchRecoveryTimeoutCalculationService {
         clusterSettings.initializeAndWatch(
             OFFLINE_WARMING_TIMEOUT_REEVALUATION_ABORT_THRESHOLD_SETTING,
             value -> this.searchRecoveryReevaluationAbortThreshold = value
-        );
-        clusterSettings.initializeAndWatch(
-            OFFLINE_WARMING_IGNORE_NON_SEARCH_NODE_SHUTDOWNS_SETTING,
-            value -> this.ignoreNonSearchNodeShutdowns = value
         );
     }
 
@@ -276,8 +262,8 @@ public class SearchRecoveryTimeoutCalculationService {
         return shardTable.getActiveSearchShardCount() > 0;
     }
 
-    /// Whether a search node still holding shards is shutting down for removal, i.e. may need this node's relocation slots. Any
-    /// removal-type shutdown of a node in the cluster when [#OFFLINE_WARMING_IGNORE_NON_SEARCH_NODE_SHUTDOWNS_SETTING] is disabled.
+    /// Whether a search node still holding shards is shutting down for removal, i.e. may need this node's relocation slots. Only
+    /// their shards can relocate to a search node, so shutdowns of other nodes are ignored.
     private boolean hasShuttingDownSearchNodeWithShards(ClusterState state) {
         for (Map.Entry<String, SingleNodeShutdownMetadata> entry : state.metadata().nodeShutdowns().getAll().entrySet()) {
             if (entry.getValue().getType().isRemovalType() == false) {
@@ -286,9 +272,6 @@ public class SearchRecoveryTimeoutCalculationService {
             final DiscoveryNode node = state.nodes().get(entry.getKey());
             if (node == null) {
                 continue;
-            }
-            if (ignoreNonSearchNodeShutdowns == false) {
-                return true;
             }
             if (node.hasRole(DiscoveryNodeRole.SEARCH_ROLE.roleName()) == false) {
                 continue;

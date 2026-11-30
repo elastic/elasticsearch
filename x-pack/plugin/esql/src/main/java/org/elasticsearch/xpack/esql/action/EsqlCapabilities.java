@@ -5073,6 +5073,14 @@ public class EsqlCapabilities {
         INTO_AUTHORIZES_DESTINATION(Build.current().isSnapshot()),
 
         /**
+         * {@code INTO} writes to a destination that does not exist when a composable index template matches its name, which the first
+         * write creates, and the caller is also authorized to create it. A destination that no template matches is still a 404, with
+         * a message that says so. Nodes without this answer 404 for a name that only a template matches, so a mixed cluster must not
+         * run tests of the new behavior.
+         */
+        INTO_TEMPLATE_DESTINATION(Build.current().isSnapshot()),
+
+        /**
          * Support for {@code ROW} under {@code unmapped_fields="LOAD_ALL"}, alone or as a branch of a subquery next to an index. A
          * {@code ROW} has no {@code _source}, so it adds no unmapped fields and its rows have a null {@code _unmapped_fields}. Only
          * meaningful when {@link #OPTIONAL_FIELDS_LOAD_ALL_V2} is available.

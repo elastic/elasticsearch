@@ -20,11 +20,13 @@ import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.TransportActions;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.MetadataIndexTemplateService;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.IsBlockedResult;
@@ -32,6 +34,7 @@ import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfBatchBuilder;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.MapperException;
 import org.elasticsearch.ingest.IngestService;
 import org.elasticsearch.rest.RestStatus;
@@ -301,16 +304,48 @@ public final class IntoPageWriter {
         private static boolean routesFromSource(ProjectMetadata project, String target) {
             IndexAbstraction abstraction = project.getIndicesLookup().get(target);
             if (abstraction == null) {
-                // Any matching template can create the index with source routing. Applying the template
-                // is what resolves that routing, so a match is rejected.
-                // TODO: the design allows a destination that a composable template matches, which the first bulk creates. Resolve the
-                // template's routing and pipeline here instead of rejecting every match.
-                return MetadataIndexTemplateService.findV2Template(project, target, false) != null
-                    || MetadataIndexTemplateService.findV1Templates(project, target, Boolean.FALSE).isEmpty() == false;
+                // The first bulk creates the destination from the template that matches it, which is the only thing that says how it
+                // will route. A composable template takes precedence over legacy ones, as it does when the index is created.
+                String template = MetadataIndexTemplateService.findV2Template(project, target, false);
+                if (template != null) {
+                    // TODO: the settings that the template resolves to are not all that the index gets. Setting providers add more when
+                    // it is created, such as the routing path that a time series data stream falls back to when a dimension is mapped by
+                    // a dynamic template. Planning accepts such a destination, and the first bulk fails with the error of the bulk.
+                    // Resolve what the providers add here, or refuse it, instead.
+                    return routesFromSource(IndexMetadata.builder(target).settings(createdBy(project, template)).build());
+                }
+                // Legacy templates are not resolved, so any match is refused.
+                return MetadataIndexTemplateService.findV1Templates(project, target, Boolean.FALSE).isEmpty() == false;
             }
             Index writeIndex = abstraction.getWriteIndex();
-            return writeIndex != null
-                && IndexRouting.fromIndexMetadata(project.getIndexSafe(writeIndex)) instanceof IndexRouting.ExtractFromSource;
+            return writeIndex != null && routesFromSource(project.getIndexSafe(writeIndex));
+        }
+
+        /**
+         * Whether the shard of a document is chosen from the fields of its source, which the batch cannot give the bulk. Time series
+         * indices with dimensions are the exception: the bulk routes them on their dimensions, from the columns of the batch.
+         */
+        private static boolean routesFromSource(IndexMetadata index) {
+            IndexRouting routing = IndexRouting.fromIndexMetadata(index);
+            // TODO: indices that only have a routing path (ForRoutingPath) are refused here since the bulk has no batch routing for them
+            // yet, it throws "Batch routing is not yet implemented for routing_path indices". Let them through once it does. That is every
+            // time series index that is not in a data stream, which is never given dimensions, and a data stream with an explicit routing
+            // path. Alternatively, write them with a bulk of plain documents, which routes from the source of each.
+            return routing instanceof IndexRouting.ExtractFromSource
+                && routing instanceof IndexRouting.ExtractFromSource.ForIndexDimensions == false;
+        }
+
+        /**
+         * The settings a destination gets from {@code template}, completed with the ones that index creation always supplies, so that
+         * they can be read as the metadata of the index that does not exist yet.
+         */
+        private static Settings createdBy(ProjectMetadata project, String template) {
+            return Settings.builder()
+                .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current())
+                .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+                .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                .put(MetadataIndexTemplateService.resolveSettings(project, template))
+                .build();
         }
     }
 

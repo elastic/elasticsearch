@@ -11,6 +11,7 @@ import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.metadata.AliasMetadata;
+import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.DataSourceReference;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.Dataset;
@@ -37,6 +38,7 @@ import java.util.concurrent.ExecutionException;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
@@ -49,6 +51,8 @@ public class EsqlSessionIntoAuthorizationTests extends ESTestCase {
     private static final String DATE_MATH_RESOLVED = "logs-2026.01.01";
 
     private final List<String> asked = new ArrayList<>();
+    /** The destinations that the authorizer was told the write would create. */
+    private final List<String> created = new ArrayList<>();
 
     @Before
     public void requiresIntoCommand() {
@@ -67,7 +71,7 @@ public class EsqlSessionIntoAuthorizationTests extends ESTestCase {
 
     /** Whether a destination exists is only for a caller who may write to it. */
     public void testDeniedCallerIsNotToldThatADestinationDoesNotExist() {
-        IntoDestinationAuthorizer denying = (destination, listener) -> listener.onFailure(
+        IntoDestinationAuthorizer denying = (destination, createsDestination, listener) -> listener.onFailure(
             new ElasticsearchSecurityException("denied", RestStatus.FORBIDDEN)
         );
         ElasticsearchSecurityException e = expectThrows(
@@ -138,14 +142,98 @@ public class EsqlSessionIntoAuthorizationTests extends ESTestCase {
         );
     }
 
+    public void testMissingDestinationThatATemplateMatchesIsAuthorizedToBeCreated() throws Exception {
+        authorize(grantingAuthorizer(), "ROW x = 1 | INTO logs-ip", true, projectWithTemplate("logs-*"));
+
+        assertThat(asked, contains("logs-ip"));
+        assertThat("the caller needs the privileges that create it", created, contains("logs-ip"));
+    }
+
+    public void testExistingDestinationIsNotAuthorizedToBeCreated() throws Exception {
+        authorize(grantingAuthorizer(), "ROW x = 1 | INTO " + EXISTING, true, projectWithTemplate(EXISTING + "*"));
+
+        assertThat(asked, contains(EXISTING));
+        assertThat(created, empty());
+    }
+
+    public void testMissingDestinationThatNoTemplateMatchesIsNotFoundAfterTheAuthorization() {
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> authorize(grantingAuthorizer(), "ROW x = 1 | INTO elsewhere", true, projectWithTemplate("logs-*"))
+        );
+        assertThat(e.status(), equalTo(RestStatus.NOT_FOUND));
+        assertThat(e.getMessage(), containsString("INTO destination [elsewhere] does not exist and no index template matches it"));
+        assertThat(created, empty());
+    }
+
+    /** A caller who may write but not create gets the denial of the creation, before anything is read. */
+    public void testCallerWhoMayNotCreateTheDestinationIsDenied() {
+        IntoDestinationAuthorizer denyingCreation = (destination, createsDestination, listener) -> {
+            if (createsDestination) {
+                listener.onFailure(new ElasticsearchSecurityException("may not create", RestStatus.FORBIDDEN));
+            } else {
+                listener.onResponse(null);
+            }
+        };
+        ElasticsearchSecurityException e = expectThrows(
+            ElasticsearchSecurityException.class,
+            () -> authorize(denyingCreation, "ROW x = 1 | INTO logs-ip", true, projectWithTemplate("logs-*"))
+        );
+        assertThat(e.status(), equalTo(RestStatus.FORBIDDEN));
+    }
+
+    /** The template is matched against the name that the date math resolves to, which is also the name that is authorized. */
+    public void testDateMathDestinationIsMatchedToATemplateByItsResolvedName() throws Exception {
+        LogicalPlan authorized = authorize(
+            grantingAuthorizer(),
+            "ROW x = 1 | INTO \"<logs-{2026.01.01||/d}>\"",
+            true,
+            projectWithTemplate("logs-*")
+        );
+
+        assertThat(created, contains(DATE_MATH_RESOLVED));
+        assertThat(authorized.collect(Into.class).getFirst().destination(), equalTo(DATE_MATH_RESOLVED));
+    }
+
+    /** An EXPLAIN never writes, so it creates nothing and needs no privilege for it. */
+    public void testExplainDoesNotAuthorizeTheCreation() throws Exception {
+        authorize(grantingAuthorizer(), "ROW x = 1 | INTO logs-ip", false, projectWithTemplate("logs-*"));
+
+        assertThat(asked, contains("logs-ip"));
+        assertThat(created, empty());
+    }
+
+    /** A view is not something a bulk creates or writes to, so a template that matches its name does not make it a destination. */
+    public void testViewThatATemplateMatchesIsStillNotADestination() {
+        ProjectMetadata project = ProjectMetadata.builder(projectWithTemplate("a-*"))
+            .putCustom(ViewMetadata.TYPE, new ViewMetadata(Map.of("a-view", new View("a-view", "FROM existing"))))
+            .build();
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> authorize(grantingAuthorizer(), "ROW x = 1 | INTO a-view", true, project)
+        );
+        assertThat(e.status(), equalTo(RestStatus.NOT_FOUND));
+        assertThat(created, empty());
+    }
+
+    private static ProjectMetadata projectWithTemplate(String pattern) {
+        return ProjectMetadata.builder(randomProjectIdOrDefault())
+            .put(index(EXISTING), false)
+            .put("a-template", ComposableIndexTemplate.builder().indexPatterns(List.of(pattern)).build())
+            .build();
+    }
+
     private void assertAnExistingDestination(ProjectMetadata project, String name) throws Exception {
         authorize(grantingAuthorizer(), "ROW x = 1 | INTO " + name, true, project);
         assertThat(asked, contains(name));
     }
 
     private IntoDestinationAuthorizer grantingAuthorizer() {
-        return (destination, listener) -> {
+        return (destination, createsDestination, listener) -> {
             asked.add(destination);
+            if (createsDestination) {
+                created.add(destination);
+            }
             listener.onResponse(null);
         };
     }

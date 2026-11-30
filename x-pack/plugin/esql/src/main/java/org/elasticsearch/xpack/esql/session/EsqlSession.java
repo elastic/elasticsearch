@@ -23,6 +23,7 @@ import org.elasticsearch.cluster.metadata.DatasetMapping;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.metadata.MetadataIndexTemplateService;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
@@ -3811,8 +3812,9 @@ public class EsqlSession {
      * allowed to write to each of them. Fails with the denial a bulk would give otherwise. Nothing about a destination is reported
      * before this, so a caller who may not write cannot tell whether it exists.
      * <p>
-     * A destination that does not exist is an error, since {@code INTO} does not create indices. Only a caller who was authorized is
-     * told so. An {@code EXPLAIN} never writes, so it does not need the destination to exist, and is only authorized.
+     * A destination that does not exist is an error, unless a composable index template matches it: the first bulk then creates it, and
+     * the caller is also authorized to create it. Only a caller who was authorized is told that it does not exist. An {@code EXPLAIN}
+     * never writes, so it does not need the destination to exist, creates nothing, and is only authorized to write.
      * <p>
      * Date math is resolved here, once, and the resolved name replaces the typed one in the plan. The authorization, the planning
      * checks and the writer, on whichever node it runs, then all see one name, instead of each resolving the expression again and
@@ -3836,12 +3838,18 @@ public class EsqlSession {
             into -> into.withDestination(IndexNameExpressionResolver.resolveDateMathExpression(into.destination()))
         );
         String target = resolved.collect(Into.class).getFirst().destination();
-        boolean exists = isWritableDestination(project.getIndicesLookup().get(target));
-        authorizer.authorize(target, listener.map(ignored -> {
-            // TODO: the design allows a destination that a composable template matches, which the first bulk creates. Let it through
-            // here once that is supported, and have the authorizer ask for the privileges that create it.
-            if (requireExisting && exists == false) {
-                throw new ElasticsearchStatusException("INTO destination [{}] does not exist", RestStatus.NOT_FOUND, target);
+        IndexAbstraction abstraction = project.getIndicesLookup().get(target);
+        boolean exists = isWritableDestination(abstraction);
+        // A view or a dataset is not created over, whatever template matches its name: it does not exist as a destination, and it is
+        // not for the caller to learn that it exists as something else.
+        boolean createdByTemplate = abstraction == null && MetadataIndexTemplateService.findV2Template(project, target, false) != null;
+        authorizer.authorize(target, requireExisting && createdByTemplate, listener.map(ignored -> {
+            if (requireExisting && exists == false && createdByTemplate == false) {
+                throw new ElasticsearchStatusException(
+                    "INTO destination [{}] does not exist and no index template matches it",
+                    RestStatus.NOT_FOUND,
+                    target
+                );
             }
             return resolved;
         }));

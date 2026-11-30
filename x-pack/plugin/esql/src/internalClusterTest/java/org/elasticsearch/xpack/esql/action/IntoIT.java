@@ -12,12 +12,16 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.admin.indices.alias.IndicesAliasesRequest;
+import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.TransportShardBulkAction;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
@@ -39,6 +43,7 @@ import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.hamcrest.Matcher;
 import org.junit.Before;
 
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
@@ -203,6 +208,96 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
             assertThat(plans, hasItem(containsString("IntoExec")));
         }
         assertFalse(indexExists(missing));
+    }
+
+    public void testMissingDestinationThatNoTemplateMatchesIsNotFound() {
+        String missing = "dest-into-no-template";
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> run("ROW k = \"x\" | INTO " + missing).close()
+        );
+        assertThat(e.status(), equalTo(RestStatus.NOT_FOUND));
+        assertThat(e.getMessage(), containsString("INTO destination [" + missing + "] does not exist and no index template matches it"));
+        assertFalse(indexExists(missing));
+    }
+
+    /** The first write creates the destination from the template, so it has the template's mapping rather than a dynamic one. */
+    public void testTemplateCreatesTheDestinationOnTheFirstWrite() {
+        putTemplate("tmpl-dest-*", "{\"properties\":{\"k\":{\"type\":\"keyword\"},\"l\":{\"type\":\"integer\"}}}");
+        String destination = "tmpl-dest-1";
+        assertFalse(indexExists(destination));
+
+        assertIntoTarget("ROW k = \"hello\", l = 42", destination, 1);
+
+        assertTrue(indexExists(destination));
+        refresh(destination);
+        try (EsqlQueryResponse response = run("FROM " + destination + " | KEEP k, l")) {
+            // A dynamic mapping would have made l a long
+            assertColumnTypes(response.columns(), List.of("keyword", "integer"));
+            assertThat(getValuesList(response), equalTo(List.of(List.of("hello", 42))));
+        }
+        // The destination exists now, so a second write goes to it and adds to it
+        assertIntoTarget("ROW k = \"again\", l = 43", destination, 1);
+        refresh(destination);
+        try (EsqlQueryResponse response = run("FROM " + destination + " | STATS c = COUNT(*)")) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(2L))));
+        }
+    }
+
+    public void testTemplateDestinationIsNotCreatedWhenNothingIsWritten() {
+        putTemplate("tmpl-empty-*", "{\"properties\":{\"k\":{\"type\":\"keyword\"}}}");
+        assertIntoTarget("ROW k = \"x\" | WHERE false", "tmpl-empty-1", 0);
+        assertFalse(indexExists("tmpl-empty-1"));
+    }
+
+    /** A template that says to run a pipeline is refused like an index that does, and nothing is created. */
+    public void testTemplateWithPipelineIsRejected() {
+        putTemplate(
+            "tmpl-pipeline-*",
+            Settings.builder().put(IndexSettings.DEFAULT_PIPELINE.getKey(), "my-pipeline"),
+            "{\"properties\":{\"k\":{\"type\":\"keyword\"}}}"
+        );
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> run("ROW k = \"x\" | INTO tmpl-pipeline-1").close()
+        );
+        assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(e.getMessage(), containsString("ingest pipelines"));
+        assertFalse(indexExists("tmpl-pipeline-1"));
+    }
+
+    /** An EXPLAIN never writes, so it does not create the destination that a template describes. */
+    public void testExplainIntoTemplateDestinationDoesNotCreateIt() {
+        putTemplate("tmpl-explain-*", "{\"properties\":{\"k\":{\"type\":\"keyword\"}}}");
+        try (EsqlQueryResponse response = run("EXPLAIN (ROW k = \"explained\" | INTO tmpl-explain-1)")) {
+            List<String> plans = getValuesList(response).stream().map(row -> (String) row.getLast()).toList();
+            assertThat(plans, hasItem(containsString("IntoExec")));
+        }
+        assertFalse(indexExists("tmpl-explain-1"));
+    }
+
+    private static void putTemplate(String pattern, String mappings) {
+        putTemplate(pattern, Settings.builder(), mappings);
+    }
+
+    /** A template for the pattern, which has to enable batch indexing like any destination of INTO. */
+    private static void putTemplate(String pattern, Settings.Builder settings, String mappings) {
+        try {
+            ComposableIndexTemplate.Builder template = ComposableIndexTemplate.builder()
+                .indexPatterns(List.of(pattern))
+                .template(
+                    Template.builder()
+                        .settings(settings.put(batchIndexingSettings().build()))
+                        .mappings(CompressedXContent.fromJSON(mappings))
+                );
+            TransportPutComposableIndexTemplateAction.Request request = new TransportPutComposableIndexTemplateAction.Request(
+                "template-" + pattern.replace("*", "")
+            );
+            request.indexTemplate(template.build());
+            assertAcked(client().execute(TransportPutComposableIndexTemplateAction.TYPE, request));
+        } catch (IOException e) {
+            throw new AssertionError(e);
+        }
     }
 
     public void testRefusedRowFailsTheQuery() {

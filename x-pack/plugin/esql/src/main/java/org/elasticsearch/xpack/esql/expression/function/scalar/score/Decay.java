@@ -164,8 +164,8 @@ public class Decay extends EsqlScalarFunction
 
             * numeric values and `cartesian_point` use numbers.
             * `geo_point` uses distance strings such as `"200km"` or `"5mi"`. The origin is a point such as `TO_GEOPOINT("POINT(lon lat)")`.
-            * `date` and `date_nanos` use time durations such as `12 hours`, or periods of days and weeks such as `7 days`.
-              Months and years have no fixed length and are rejected.
+            * `date` and `date_nanos` use time durations such as `12 hours`. {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga`
+              They also accept periods of days and weeks such as `7 days`. Months and years have no fixed length and are rejected.
 
             A `null` value scores `null`. A multivalued value scores `null` and adds a warning.
             To score the nearest of several values, `MV_EXPAND` the field and take the `MAX` of `DECAY` for each document.

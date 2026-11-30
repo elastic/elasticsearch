@@ -287,13 +287,15 @@ public class GenerativeRestTestTests extends ESTestCase {
             }
         };
         List<Column> previousSchema = List.of(
-            new Column("name", "keyword", List.of(), true),     // ordinary mapped column
-            new Column("_index", "keyword", List.of(), true),   // already-mapped underscore column (metadata)
-            new Column("_foo", "keyword", List.of(), false)     // derived underscore column (e.g. a rename), not mapped
+            new Column("name", "keyword", List.of(), true),              // ordinary mapped column
+            new Column("_mapped_keyword", "keyword", List.of(), true),   // mapped underscore column, not a metadata name
+            new Column("_index", "keyword", List.of(), true),            // already-mapped underscore column (metadata)
+            new Column("_foo", "keyword", List.of(), false)              // derived underscore column (e.g. a rename), unmapped
         );
         // The schema rebuilt from a query response marks every column mapped, so the flags must come from previousSchema.
         List<Column> responseSchema = List.of(
             new Column("name", "keyword", List.of(), true),
+            new Column("_mapped_keyword", "keyword", List.of(), true),
             new Column("_index", "keyword", List.of(), true),
             new Column("_foo", "keyword", List.of(), true)
         );
@@ -309,7 +311,8 @@ public class GenerativeRestTestTests extends ESTestCase {
             .collect(Collectors.toMap(Column::name, Column::indexMapped));
 
         assertFalse("ordinary filled column is cleared", mapped.get("name"));
-        assertTrue("already-mapped underscore column stays mapped", mapped.get("_index"));
+        assertTrue("mapped non-metadata underscore column stays mapped", mapped.get("_mapped_keyword"));
+        assertTrue("already-mapped underscore metadata column stays mapped", mapped.get("_index"));
         assertFalse("derived underscore column stays non-mapped", mapped.get("_foo"));
     }
 

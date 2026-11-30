@@ -4367,6 +4367,12 @@ public class EsqlCapabilities {
         FIX_PROMQL_DROP_STORED_METRIC_NAME(PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG),
 
         /**
+         * A PromQL {@code without} drops the metric name, as Prometheus does: a {@code __name__} the source stores and one a
+         * function derives.
+         */
+        FIX_PROMQL_WITHOUT_DROPS_METRIC_NAME(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
          * Support for the PromQL {@code sort} and {@code sort_desc} functions, which order an instant vector by sample value.
          */
         PROMQL_SORT(PROMQL_COMMAND_V0.isEnabled()),

@@ -197,11 +197,14 @@ public record TranslationContext(
     }
 
     /**
-     * The labels a {@code without (labels)} leaves out: the listed ones and, where the source stores it, the metric name,
-     * which Prometheus drops from every {@code without} grouping.
+     * The labels a {@code without (labels)} over {@code child} leaves out: the listed ones and the metric name, which
+     * Prometheus drops from every {@code without} grouping, where the child can hold one: the source stores it, or the child
+     * outputs a label of that name.
      */
-    public List<String> withoutLabels(List<String> labels) {
-        if (dropsMetricName() == false || labels.contains(LabelMatcher.NAME)) {
+    public List<String> withoutLabels(List<String> labels, LogicalPlan child) {
+        boolean holdsMetricName = cmd.storesMetricName()
+            || child.output().stream().anyMatch(attribute -> LabelMatcher.NAME.equals(mapFinite(attribute)));
+        if (holdsMetricName == false || labels.contains(LabelMatcher.NAME)) {
             return labels;
         }
         return Stream.concat(labels.stream(), Stream.of(LabelMatcher.NAME)).toList();

@@ -559,6 +559,24 @@ public class SearchSourceBuilderTests extends AbstractSearchTestCase {
         }
     }
 
+    public void testParseRescoreArrayWithNonObjectElements() throws IOException {
+        for (String rescore : List.of("[ 10, 20 ]", "[ [ 10 ] ]", "[ \"foo\", \"bar\" ]")) {
+            String restContent = Strings.format("""
+                {
+                    "query" : { "match_all": {} },
+                    "rescore": %s
+                }
+                """, rescore);
+            try (XContentParser parser = createParser(JsonXContent.jsonXContent, restContent)) {
+                ParsingException e = expectThrows(
+                    ParsingException.class,
+                    () -> new SearchSourceBuilder().parseXContent(parser, true, nf -> false)
+                );
+                assertThat(e.getMessage(), containsString("rescore"));
+            }
+        }
+    }
+
     public void testTimeoutWithUnits() throws IOException {
         final var timeout = randomTimeValue();
         final String query = Strings.format("""

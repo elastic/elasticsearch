@@ -5291,7 +5291,13 @@ public class CsvFormatReader implements SegmentableFormatReader {
                         return null;
                     }
                     rowStartBytes = trackOffsets ? toLongArray(lineStartBytes) : null;
-                    Page page = convertLinesToPage(lines);
+                    Page page;
+                    long batchBytes = reserveBatchBytes(estimateLinesBytes(lines));
+                    try {
+                        page = convertLinesToPage(lines);
+                    } finally {
+                        releaseBatchBytes(batchBytes);
+                    }
                     if (page != null || modeOrdinal == ErrorPolicy.Mode.FAIL_FAST.ordinal()) {
                         return page;
                     }
@@ -5385,12 +5391,53 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     }
 
                     rowStartBytes = trackOffsets ? toLongArray(rowStartBytesList) : null;
-                    Page page = convertRowsToPage(rows);
+                    Page page;
+                    long batchBytes = reserveBatchBytes(estimateRowsBytes(rows));
+                    try {
+                        page = convertRowsToPage(rows);
+                    } finally {
+                        releaseBatchBytes(batchBytes);
+                    }
                     if (page != null || modeOrdinal == ErrorPolicy.Mode.FAIL_FAST.ordinal()) {
                         return page;
                     }
                 }
             }
+        }
+
+        /**
+         * Charges a batch's row-oriented scratch (the rows or lines a non-direct path read, or the direct path's offset
+         * arrays) to the request breaker while the batch is converted into blocks. That scratch grows with the batch
+         * size, which the {@code page_size} pragma controls, so it is accounted like the blocks built from it. Returns the
+         * bytes reserved, to hand to {@link #releaseBatchBytes} in a {@code finally}.
+         */
+        private long reserveBatchBytes(long bytes) {
+            if (bytes > 0) {
+                blockFactory.breaker().addEstimateBytesAndMaybeBreak(bytes, "csv_batch_rows");
+            }
+            return bytes;
+        }
+
+        private void releaseBatchBytes(long bytes) {
+            if (bytes > 0) {
+                blockFactory.breaker().addWithoutBreaking(-bytes);
+            }
+        }
+
+        private static long estimateRowsBytes(List<String[]> rows) {
+            long bytes = 0;
+            for (String[] row : rows) {
+                bytes += estimateRowBytes(row);
+            }
+            return bytes;
+        }
+
+        private static long estimateLinesBytes(List<String> lines) {
+            long bytes = 0;
+            for (String line : lines) {
+                bytes += 40L + (long) line.length() * 2;
+            }
+            return bytes;
         }
 
         /** Copies a {@code List<Long>} accumulator to a primitive {@code long[]} for the per-batch row-offset array. */
@@ -6220,6 +6267,16 @@ public class CsvFormatReader implements SegmentableFormatReader {
          * @return the page, or {@code null} when no rows were accepted (end of stream or all rows dropped)
          */
         private Page convertDirectBatchToPage(int batchSize) throws IOException {
+            final boolean captureStripeOffsets = statsStripeSize > 0 && cacheableObject != null && stripeCaptureDisabled == false;
+            long offsetBytes = reserveBatchBytes(captureStripeOffsets ? (long) batchSize * (Long.BYTES + 1) : 0L);
+            try {
+                return convertDirectBatchToPage(batchSize, captureStripeOffsets);
+            } finally {
+                releaseBatchBytes(offsetBytes);
+            }
+        }
+
+        private Page convertDirectBatchToPage(int batchSize, boolean captureStripeOffsets) throws IOException {
             directBatchRecordsRead = 0;
             lastBatchAccumulatedStats = accumulateDirectStats;
             // Stripe capture on the direct path: record each data record's file-global byte start (the same
@@ -6227,7 +6284,6 @@ public class CsvFormatReader implements SegmentableFormatReader {
             // the bulk reader once nextRecord() commits byte accounting), then hand the SURVIVING rows' offsets to
             // captureBlockStats->accumulateStripes via rowStartBytes/acceptedRowStartBytes. The emit-time
             // byte-exactness tripwire safe-misses on any skew, so a misattribution never serves a wrong value.
-            final boolean captureStripeOffsets = statsStripeSize > 0 && cacheableObject != null && stripeCaptureDisabled == false;
             final long[] directOffsets = captureStripeOffsets ? new long[batchSize] : null;
             final boolean[] directSurvived = captureStripeOffsets ? new boolean[batchSize] : null;
             if (columnCount == 0) {

@@ -84,6 +84,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -852,6 +855,117 @@ public class CsvFormatReaderTests extends ESTestCase {
                 }
                 assertEquals(desc, List.of(batchSize, batchSize, totalRows - 2 * batchSize), pageSizes);
             }
+        }
+    }
+
+    /**
+     * The rows a non-direct batch holds while it becomes blocks are charged to the breaker, including columns the query
+     * does not project, and released once the page is built.
+     */
+    public void testBatchRowsChargedToBreakerAndReleasedOnSuccess() throws Exception {
+        LabelTrackingBreaker breaker = new LabelTrackingBreaker();
+        CsvFormatReader reader = new CsvFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build())
+            .withDirectBlockEnabled(false);
+        int rows = 3 * 100 + 7;
+        FormatReadContext ctx = FormatReadContext.builder()
+            .firstSplit(true)
+            .lastSplit(true)
+            .recordAligned(true)
+            .batchSize(100)
+            .projectedColumns(List.of("id"))
+            .build();
+        int read = 0;
+        try (CloseableIterator<Page> it = reader.read(createStorageObject(paddedCsv(rows, -1)), ctx)) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                read += page.getPositionCount();
+                page.releaseBlocks();
+            }
+        }
+        assertEquals(rows, read);
+        assertThat(breaker.labels, Matchers.hasItem("csv_batch_rows"));
+        // 100 rows, each with a 400-character unprojected column, are charged at well over 40,000 bytes.
+        assertThat(breaker.largestCharge("csv_batch_rows"), Matchers.greaterThan(40_000L));
+        assertEquals(0, breaker.getUsed());
+    }
+
+    /** A batch that fails while it is converted releases its row charge. */
+    public void testBatchRowsChargeReleasedOnFailure() throws Exception {
+        LabelTrackingBreaker breaker = new LabelTrackingBreaker();
+        CsvFormatReader reader = new CsvFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build())
+            .withDirectBlockEnabled(false);
+        FormatReadContext ctx = FormatReadContext.builder()
+            .firstSplit(true)
+            .lastSplit(true)
+            .recordAligned(true)
+            .batchSize(100)
+            .errorPolicy(ErrorPolicy.STRICT)
+            .build();
+        // Row 150 has a non-numeric id, in the second batch.
+        try (CloseableIterator<Page> it = reader.read(createStorageObject(paddedCsv(250, 150)), ctx)) {
+            expectThrows(RuntimeException.class, () -> {
+                while (it.hasNext()) {
+                    it.next().releaseBlocks();
+                }
+            });
+        }
+        assertThat(breaker.labels, Matchers.hasItem("csv_batch_rows"));
+        assertEquals(0, breaker.getUsed());
+    }
+
+    /** Closing the iterator after the first page leaves nothing charged. */
+    public void testBatchRowsChargeReleasedOnEarlyClose() throws Exception {
+        LabelTrackingBreaker breaker = new LabelTrackingBreaker();
+        CsvFormatReader reader = new CsvFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build())
+            .withDirectBlockEnabled(false);
+        FormatReadContext ctx = FormatReadContext.builder().firstSplit(true).lastSplit(true).recordAligned(true).batchSize(100).build();
+        try (CloseableIterator<Page> it = reader.read(createStorageObject(paddedCsv(1000, -1)), ctx)) {
+            assertTrue(it.hasNext());
+            it.next().releaseBlocks();
+        }
+        assertThat(breaker.labels, Matchers.hasItem("csv_batch_rows"));
+        assertEquals(0, breaker.getUsed());
+    }
+
+    /** A typed CSV of {@code rows} rows with an id and a 400-character pad column; row {@code badRow} has a non-numeric id. */
+    private static String paddedCsv(int rows, int badRow) {
+        String pad = "p".repeat(400);
+        StringBuilder csv = new StringBuilder("id:long,pad:keyword\n");
+        for (int i = 0; i < rows; i++) {
+            csv.append(i == badRow ? "not-a-number" : Integer.toString(i)).append(',').append(pad).append('\n');
+        }
+        return csv.toString();
+    }
+
+    /** Records every label charged and the largest single charge per label, and tracks bytes in use. */
+    private static final class LabelTrackingBreaker extends NoopCircuitBreaker {
+        private final AtomicLong used = new AtomicLong();
+        private final Set<String> labels = ConcurrentHashMap.newKeySet();
+        private final Map<String, Long> largest = new ConcurrentHashMap<>();
+
+        LabelTrackingBreaker() {
+            super(CircuitBreaker.REQUEST);
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+            labels.add(label);
+            largest.merge(label, bytes, Math::max);
+            used.addAndGet(bytes);
+        }
+
+        @Override
+        public void addWithoutBreaking(long bytes) {
+            used.addAndGet(bytes);
+        }
+
+        @Override
+        public long getUsed() {
+            return used.get();
+        }
+
+        long largestCharge(String label) {
+            return largest.getOrDefault(label, 0L);
         }
     }
 

@@ -16,10 +16,15 @@ import org.apache.lucene.document.column.ColumnBatch;
 import org.apache.lucene.document.column.ObjectTupleCursor;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.DocValuesType;
+import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.IndexableField;
+import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.MultiTerms;
+import org.apache.lucene.index.NumericDocValues;
+import org.apache.lucene.index.Terms;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
@@ -43,7 +48,6 @@ import org.elasticsearch.index.codec.PerFieldMapperCodec;
 import org.elasticsearch.index.codec.columnar.ColumnarDocValuesFormatSelector;
 import org.elasticsearch.index.engine.EngineTestCase;
 import org.elasticsearch.index.shard.IndexShard;
-import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.sourcebatch.MappedColumns;
 import org.elasticsearch.sourcebatch.SourceSchema;
 import org.elasticsearch.test.index.IndexVersionUtils;
@@ -56,6 +60,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -86,6 +91,13 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 public abstract class AbstractColumnarNullHandlingTestCase extends MapperServiceTestCase {
 
     protected static final String FIELD = "field";
+    private static final List<String> SINGLE_ALL_NULL_ARRAY = List.of("\"" + FIELD + "\":[null]");
+    private static final List<String> VALUELESS_FIELD_SHAPES = List.of(
+        "\"" + FIELD + "\":[null]",
+        "\"" + FIELD + "\":[null,null]",
+        "\"" + FIELD + "\":[]",
+        ""
+    );
 
     protected abstract String fieldTypeName();
 
@@ -105,10 +117,7 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
 
     /** A strictly columnar index. */
     protected static Settings columnarSettings() {
-        return Settings.builder()
-            .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
-            .put(RecoverySettings.INDICES_RECOVERY_SOURCE_ENABLED_SETTING.getKey(), false)
-            .build();
+        return Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
     }
 
     /**
@@ -453,7 +462,7 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
         final IndexSettings indexSettings = mapperService.getIndexSettings();
         assertTrue(
             "the field must take the batch path, otherwise this test proves nothing",
-            ((FieldMapper) mappingLookup.getMapper(FIELD)).supportsColumnarParse(indexSettings)
+            ((FieldMapper) mappingLookup.getMapper(FIELD)).supportsColumnarParse(indexSettings, Set.of())
         );
 
         final int docCount = sources.size();
@@ -473,7 +482,7 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
             )
         ) {
             final List<MetadataFieldMapper> metadata = Arrays.stream(mappingLookup.getMapping().getSortedMetadataMappers())
-                .filter(m -> m.supportsColumnarParse(indexSettings))
+                .filter(m -> m.supportsColumnarParse(indexSettings, Set.of()))
                 .toList();
             for (MetadataFieldMapper m : metadata) {
                 m.preColumnarParse(ctx);
@@ -504,9 +513,16 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
      * disagreement over the field's index options is raised here, by Lucene, as the batch is added.
      */
     private void addBatch(MapperService mapperService, MappedColumns columns, int expectedDocs) throws IOException {
-        final IndexWriterConfig iwc = new IndexWriterConfig(
-            IndexShard.buildIndexAnalyzer(mapperService, mapperService.getMapperMetrics().tokenCountingMetrics())
-        ).setCodec(
+        try (Directory dir = newDirectory(); IndexWriter iw = new IndexWriter(dir, batchIndexWriterConfig(mapperService))) {
+            iw.addBatch(columns.toColumnBatch());
+            try (DirectoryReader reader = DirectoryReader.open(iw)) {
+                assertEquals(expectedDocs, reader.numDocs());
+            }
+        }
+    }
+
+    private static IndexWriterConfig batchIndexWriterConfig(MapperService mapperService) {
+        return new IndexWriterConfig(IndexShard.buildIndexAnalyzer(mapperService)).setCodec(
             new PerFieldMapperCodec(
                 Lucene104Codec.Mode.BEST_SPEED,
                 ElasticsearchStoredFieldsFormat.Mode.LUCENE,
@@ -516,12 +532,132 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
                 null
             )
         );
-        try (Directory dir = newDirectory(); IndexWriter iw = new IndexWriter(dir, iwc)) {
-            iw.addBatch(columns.toColumnBatch());
+    }
+
+    private void assertBatchesIndex(IndexMode indexMode, boolean withCodec, List<List<String>> batches) throws IOException {
+        final MapperService mapperService = createMapperService(
+            columnarVersion(withCodec),
+            Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build(),
+            mapping(b -> {
+                b.startObject("@timestamp").field("type", "date").endObject();
+                b.startObject(FIELD).field("type", fieldTypeName()).field("index", true).endObject();
+            })
+        );
+        try (Directory dir = newDirectory(); IndexWriter iw = new IndexWriter(dir, batchIndexWriterConfig(mapperService))) {
+            for (List<String> batch : batches) {
+                final List<String> sources = batch.stream().map(AbstractColumnarNullHandlingTestCase::timestamped).toList();
+                withMappedColumns(mapperService, sources, columns -> iw.addBatch(columns.toColumnBatch()));
+            }
             try (DirectoryReader reader = DirectoryReader.open(iw)) {
-                assertEquals(expectedDocs, reader.numDocs());
+                assertEquals(batches.stream().mapToInt(List::size).sum(), reader.numDocs());
+                final Terms terms = MultiTerms.getTerms(reader, FIELD);
+                assertEquals("only the valued document has postings", 1, terms == null ? 0 : terms.getDocCount());
             }
         }
+    }
+
+    @AwaitsFix(bugUrl = "https://github.com/elastic/elasticsearch/issues/165909")
+    public void testNullOnlyArraysHaveNoDocValuesOrNormInColumnarDocument() throws IOException {
+        assertNullOnlyArraysHaveNoDocValuesOrNorm(IndexMode.COLUMNAR, IndexingStrategy.DOCUMENT);
+    }
+
+    @AwaitsFix(bugUrl = "https://github.com/elastic/elasticsearch/issues/165909")
+    public void testNullOnlyArraysHaveNoDocValuesOrNormInColumnarBatch() throws IOException {
+        assertNullOnlyArraysHaveNoDocValuesOrNorm(IndexMode.COLUMNAR, IndexingStrategy.BATCH);
+    }
+
+    @AwaitsFix(bugUrl = "https://github.com/elastic/elasticsearch/issues/165909")
+    public void testNullOnlyArraysHaveNoDocValuesOrNormInLogsdbColumnarDocument() throws IOException {
+        assertNullOnlyArraysHaveNoDocValuesOrNorm(IndexMode.LOGSDB_COLUMNAR, IndexingStrategy.DOCUMENT);
+    }
+
+    @AwaitsFix(bugUrl = "https://github.com/elastic/elasticsearch/issues/165909")
+    public void testNullOnlyArraysHaveNoDocValuesOrNormInLogsdbColumnarBatch() throws IOException {
+        assertNullOnlyArraysHaveNoDocValuesOrNorm(IndexMode.LOGSDB_COLUMNAR, IndexingStrategy.BATCH);
+    }
+
+    @AwaitsFix(bugUrl = "https://github.com/elastic/elasticsearch/issues/165909")
+    public void testNullOnlyArraysHaveNoDocValuesOrNormInVectordbColumnarDocument() throws IOException {
+        assertNullOnlyArraysHaveNoDocValuesOrNorm(IndexMode.VECTORDB_COLUMNAR, IndexingStrategy.DOCUMENT);
+    }
+
+    @AwaitsFix(bugUrl = "https://github.com/elastic/elasticsearch/issues/165909")
+    public void testNullOnlyArraysHaveNoDocValuesOrNormInVectordbColumnarBatch() throws IOException {
+        assertNullOnlyArraysHaveNoDocValuesOrNorm(IndexMode.VECTORDB_COLUMNAR, IndexingStrategy.BATCH);
+    }
+
+    private record DocValuesAndNorms(List<Integer> withDocValues, List<Integer> withNorm) {}
+
+    private void assertNullOnlyArraysHaveNoDocValuesOrNorm(IndexMode indexMode, IndexingStrategy strategy) throws IOException {
+        final MapperService mapperService = createMapperService(
+            IndexVersion.current(),
+            Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build(),
+            mapping(b -> {
+                b.startObject("@timestamp").field("type", "date").endObject();
+                b.startObject(FIELD).field("type", fieldTypeName()).field("index", true).endObject();
+            })
+        );
+        final List<String> shapes = new ArrayList<>(valuedBatch());
+        shapes.addAll(VALUELESS_FIELD_SHAPES);
+        final List<String> sources = shapes.stream().map(AbstractColumnarNullHandlingTestCase::timestamped).toList();
+
+        final DocValuesAndNorms indexed;
+        try (Directory dir = newDirectory(); IndexWriter iw = new IndexWriter(dir, batchIndexWriterConfig(mapperService))) {
+            final IndexingStrategy.Outcome outcome = strategy.index(mapperService, iw, sources, 0);
+            if (strategy == IndexingStrategy.BATCH) {
+                assertTrue("the documents must be indexed as a batch, but " + outcome.fallbackReason(), outcome.batched());
+            }
+            try (DirectoryReader reader = DirectoryReader.open(iw)) {
+                indexed = docValuesAndNorms(reader);
+            }
+        }
+
+        assertEquals("documents that have doc values, indexed with " + strategy, List.of(0), indexed.withDocValues());
+        final List<Integer> expectedWithNorm = mapperService.fieldType(FIELD).getTextSearchInfo().hasNorms() ? List.of(0) : List.of();
+        assertEquals("documents that have a norm, indexed with " + strategy, expectedWithNorm, indexed.withNorm());
+    }
+
+    private DocValuesAndNorms docValuesAndNorms(DirectoryReader reader) throws IOException {
+        final List<Integer> withDocValues = new ArrayList<>();
+        final List<Integer> withNorm = new ArrayList<>();
+        for (LeafReaderContext leaf : reader.leaves()) {
+            final DocIdSetIterator docValues = docValuesIterator(leaf);
+            if (docValues != null) {
+                for (int doc = docValues.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = docValues.nextDoc()) {
+                    withDocValues.add(leaf.docBase + doc);
+                }
+            }
+            final NumericDocValues norms = leaf.reader().getNormValues(FIELD);
+            if (norms != null) {
+                for (int doc = norms.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = norms.nextDoc()) {
+                    withNorm.add(leaf.docBase + doc);
+                }
+            }
+        }
+        return new DocValuesAndNorms(withDocValues, withNorm);
+    }
+
+    private static DocIdSetIterator docValuesIterator(LeafReaderContext leaf) throws IOException {
+        final FieldInfo fieldInfo = leaf.reader().getFieldInfos().fieldInfo(FIELD);
+        if (fieldInfo == null) {
+            return null;
+        }
+        return switch (fieldInfo.getDocValuesType()) {
+            case NONE -> null;
+            case NUMERIC -> leaf.reader().getNumericDocValues(FIELD);
+            case BINARY -> leaf.reader().getBinaryDocValues(FIELD);
+            case SORTED -> leaf.reader().getSortedDocValues(FIELD);
+            case SORTED_NUMERIC -> leaf.reader().getSortedNumericDocValues(FIELD);
+            case SORTED_SET -> leaf.reader().getSortedSetDocValues(FIELD);
+        };
+    }
+
+    private static String timestamped(String field) {
+        return "{\"@timestamp\":1735689600000" + (field.isEmpty() ? "" : "," + field) + "}";
+    }
+
+    private List<String> valuedBatch() {
+        return List.of("\"" + FIELD + "\":\"" + sampleValue() + "\"");
     }
 
     /** Maps a valued document alongside {@code other} through the batch path and indexes both. */
@@ -568,6 +704,70 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
 
     public void testBatchAbsentFieldIndexesAlongsideValue() throws IOException {
         addBatchAlongsideValue("{}");
+    }
+
+    public void testColumnarSingleAllNullArrayBatchAfterValuedBatch() throws IOException {
+        assertBatchesIndex(IndexMode.COLUMNAR, true, List.of(valuedBatch(), SINGLE_ALL_NULL_ARRAY));
+    }
+
+    public void testColumnarSingleAllNullArrayBatchBeforeValuedBatch() throws IOException {
+        assertBatchesIndex(IndexMode.COLUMNAR, true, List.of(SINGLE_ALL_NULL_ARRAY, valuedBatch()));
+    }
+
+    public void testColumnarValuelessFieldShapesBatchAfterValuedBatch() throws IOException {
+        assertBatchesIndex(IndexMode.COLUMNAR, true, List.of(valuedBatch(), VALUELESS_FIELD_SHAPES));
+    }
+
+    public void testColumnarValuelessFieldShapesBatchBeforeValuedBatch() throws IOException {
+        assertBatchesIndex(IndexMode.COLUMNAR, true, List.of(VALUELESS_FIELD_SHAPES, valuedBatch()));
+    }
+
+    public void testColumnarWithoutColumnarCodecSingleAllNullArrayBatchAfterValuedBatch() throws IOException {
+        assertBatchesIndex(IndexMode.COLUMNAR, false, List.of(valuedBatch(), SINGLE_ALL_NULL_ARRAY));
+    }
+
+    public void testColumnarWithoutColumnarCodecSingleAllNullArrayBatchBeforeValuedBatch() throws IOException {
+        assertBatchesIndex(IndexMode.COLUMNAR, false, List.of(SINGLE_ALL_NULL_ARRAY, valuedBatch()));
+    }
+
+    public void testColumnarWithoutColumnarCodecValuelessFieldShapesBatchAfterValuedBatch() throws IOException {
+        assertBatchesIndex(IndexMode.COLUMNAR, false, List.of(valuedBatch(), VALUELESS_FIELD_SHAPES));
+    }
+
+    public void testColumnarWithoutColumnarCodecValuelessFieldShapesBatchBeforeValuedBatch() throws IOException {
+        assertBatchesIndex(IndexMode.COLUMNAR, false, List.of(VALUELESS_FIELD_SHAPES, valuedBatch()));
+    }
+
+    public void testLogsdbColumnarSingleAllNullArrayBatchAfterValuedBatch() throws IOException {
+        assertBatchesIndex(IndexMode.LOGSDB_COLUMNAR, true, List.of(valuedBatch(), SINGLE_ALL_NULL_ARRAY));
+    }
+
+    public void testLogsdbColumnarSingleAllNullArrayBatchBeforeValuedBatch() throws IOException {
+        assertBatchesIndex(IndexMode.LOGSDB_COLUMNAR, true, List.of(SINGLE_ALL_NULL_ARRAY, valuedBatch()));
+    }
+
+    public void testLogsdbColumnarValuelessFieldShapesBatchAfterValuedBatch() throws IOException {
+        assertBatchesIndex(IndexMode.LOGSDB_COLUMNAR, true, List.of(valuedBatch(), VALUELESS_FIELD_SHAPES));
+    }
+
+    public void testLogsdbColumnarValuelessFieldShapesBatchBeforeValuedBatch() throws IOException {
+        assertBatchesIndex(IndexMode.LOGSDB_COLUMNAR, true, List.of(VALUELESS_FIELD_SHAPES, valuedBatch()));
+    }
+
+    public void testLogsdbColumnarWithoutColumnarCodecSingleAllNullArrayBatchAfterValuedBatch() throws IOException {
+        assertBatchesIndex(IndexMode.LOGSDB_COLUMNAR, false, List.of(valuedBatch(), SINGLE_ALL_NULL_ARRAY));
+    }
+
+    public void testLogsdbColumnarWithoutColumnarCodecSingleAllNullArrayBatchBeforeValuedBatch() throws IOException {
+        assertBatchesIndex(IndexMode.LOGSDB_COLUMNAR, false, List.of(SINGLE_ALL_NULL_ARRAY, valuedBatch()));
+    }
+
+    public void testLogsdbColumnarWithoutColumnarCodecValuelessFieldShapesBatchAfterValuedBatch() throws IOException {
+        assertBatchesIndex(IndexMode.LOGSDB_COLUMNAR, false, List.of(valuedBatch(), VALUELESS_FIELD_SHAPES));
+    }
+
+    public void testLogsdbColumnarWithoutColumnarCodecValuelessFieldShapesBatchBeforeValuedBatch() throws IOException {
+        assertBatchesIndex(IndexMode.LOGSDB_COLUMNAR, false, List.of(VALUELESS_FIELD_SHAPES, valuedBatch()));
     }
 
     /** A bare null reaches no column at all, so the document does not carry the field. */

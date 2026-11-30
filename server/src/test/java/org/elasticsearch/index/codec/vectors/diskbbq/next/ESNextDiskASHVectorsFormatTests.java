@@ -65,7 +65,10 @@ import org.elasticsearch.search.vectors.ESAcceptDocs;
 import org.elasticsearch.search.vectors.ESAcceptDocs.SliceAcceptDocs;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
@@ -79,8 +82,8 @@ import static org.elasticsearch.test.ESTestCase.randomIntBetween;
 import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.arrayWithSize;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
@@ -496,6 +499,10 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
     /**
      * Segments with fewer than twice as many vectors as projected dimensions use the seeded random projection: they store
      * only its seed, and share its id, and the query projection searches use, with every other such segment.
+     * <p>
+     * Searches project queries through a projection read back from the segment, which for a seeded segment is generated
+     * again from its seed. Each segment is queried with one of its own documents' vectors, which is found among the top hits
+     * only if queries are projected as the documents were.
      */
     public void testSmallSegmentsShareTheSeededProjection() throws IOException {
         int dims = 64;
@@ -513,15 +520,17 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
                 docsPerSegment[s] = randomIntBetween(1, 2 * nDims - 1);
             }
             docsPerSegment[smallSegments] = randomIntBetween(2 * nDims, 4 * nDims);
+            List<float[][]> vectorsPerSegment = new ArrayList<>();
             try (IndexWriter w = new IndexWriter(dir, iwc)) {
                 for (int docs : docsPerSegment) {
+                    float[][] vectors = new float[docs][];
                     for (int i = 0; i < docs; i++) {
+                        vectors[i] = VectorTestUtils.randomFloatVector(dims);
                         Document doc = new Document();
-                        doc.add(
-                            new KnnFloatVectorField("f", VectorTestUtils.randomFloatVector(dims), VectorSimilarityFunction.DOT_PRODUCT)
-                        );
+                        doc.add(new KnnFloatVectorField("f", vectors[i], VectorSimilarityFunction.EUCLIDEAN));
                         w.addDocument(doc);
                     }
+                    vectorsPerSegment.add(vectors);
                     w.commit();
                 }
             }
@@ -540,15 +549,22 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
                     if (small) {
                         seededIds.add(matrix.id());
                     }
-                    // searches work on both kinds of segment
+                    // the segment's documents are its commit's, in order
+                    float[][] vectors = vectorsPerSegment.get(ctx.ord);
+                    assertThat(leafReader.maxDoc(), equalTo(vectors.length));
+                    int target = randomIntBetween(0, vectors.length - 1);
                     TopDocs topDocs = leafReader.searchNearestVectors(
                         "f",
-                        VectorTestUtils.randomFloatVector(dims),
-                        5,
+                        vectors[target],
+                        10,
                         AcceptDocs.fromLiveDocs(leafReader.getLiveDocs(), leafReader.maxDoc()),
                         Integer.MAX_VALUE
                     );
-                    assertThat(topDocs.scoreDocs.length, greaterThan(0));
+                    assertThat(
+                        "a document is among the nearest hits of its own vector",
+                        Arrays.stream(topDocs.scoreDocs).mapToInt(scoreDoc -> scoreDoc.doc).boxed().toList(),
+                        hasItem(target)
+                    );
                 }
                 assertThat("the small segments share the seeded projection", seededIds, hasSize(1));
             }

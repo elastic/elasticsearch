@@ -21,6 +21,7 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.equalTo;
@@ -142,16 +143,19 @@ public class AshProjectionMatrixTests extends ESTestCase {
         int nDims = randomIntBetween(2, originalDim);
         AshProjectionMatrix pm = matrix(AshUtils.randomGaussians(random(), originalDim * nDims), originalDim, nDims);
 
-        // the reader never holds more than a row of the float W^T, which this input checks
+        // the reader never holds more than a row of the float W^T, which this input checks, and reads all of W^T through it
+        AtomicLong floatsRead = new AtomicLong();
         IndexInput rowByRow = new FilterIndexInput("row by row", serialize(pm)) {
             @Override
             public void readFloats(float[] dst, int offset, int len) throws IOException {
                 assertThat("read at most a row of W^T at a time", len, lessThanOrEqualTo(originalDim));
                 assertThat("into a buffer of a row", dst.length, lessThanOrEqualTo(originalDim));
+                floatsRead.addAndGet(len);
                 in.readFloats(dst, offset, len);
             }
         };
         AshQueryProjection read = AshProjectionMatrix.readQueryProjection(rowByRow);
+        assertThat("all of W^T was read through readFloats", floatsRead.get(), equalTo((long) originalDim * nDims));
         AshQueryProjection expected = AshQueryProjection.quantize(pm.id(), pm.wT(), originalDim, nDims);
         assertThat(read.id(), equalTo(pm.id()));
         assertThat(read.originalDim(), equalTo(originalDim));

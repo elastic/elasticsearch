@@ -143,8 +143,8 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
                         if (alwaysMatchTailQuery == false || segmentSortedByDescTimestamp(context) == false
                         // Documents without a value sort last, so they can fill the end of the segment
                             || allDocsHaveValue(context.reader(), fieldname) == false
-                        // The segment order uses one value of a multi-valued document, the sort can use another. The timestamp mapper 
-                        // rejects new multi-valued documents, but an index migrated into a data stream can have mulitple values.
+                        // The segment order uses one value of a multi-valued document, the sort can use another. The timestamp mapper
+                        // rejects new multi-valued documents, but an index migrated into a data stream can have multiple values.
                             || isSingleValued(context) == false) {
                             return super.buildCompetitiveDISIBuilder(context);
                         }
@@ -153,9 +153,9 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
                         return new CompetitiveDISIBuilder(this) {
                             @Override
                             protected void setScorer(Scorable scorer) throws IOException {
-                                // The tail holds the smallest values of the segment, so it does not need a full queue. Set it before
-                                // scoring starts: a dense match-all scorer can collect the whole segment in one call, so an update
-                                // during collection comes too late. The collector must not need to count hits.
+                                // Jump to the tail now, not after the queue is full. A dense match-all scorer collects the whole segment in
+                                // one call, so an update made during collection comes too late. The collector must not need to
+                                // see every hit.
                                 doUpdateCompetitiveIterator();
                             }
 

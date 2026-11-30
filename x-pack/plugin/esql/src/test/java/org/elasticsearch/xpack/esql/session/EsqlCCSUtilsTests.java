@@ -929,6 +929,24 @@ public class EsqlCCSUtilsTests extends ESTestCase {
         assertThat(EsqlCCSUtils.concreteIndexRequested("missing,remote:missing,-missing,remote:-missing"), equalTo(false));
     }
 
+    /**
+     * A wildcard only reaches hidden indices when it starts with a dot, as in index resolution, so {@code -*} does not
+     * cancel {@code .hidden}. An exact exclusion always does.
+     */
+    public void testConcreteIndexRequestedWithHiddenIndices() {
+        assertThat(EsqlCCSUtils.concreteIndexRequested(".hidden,-*"), equalTo(true));
+        assertThat(EsqlCCSUtils.concreteIndexRequested(".hidden-index-1,-*-index-1"), equalTo(true));
+        assertThat(EsqlCCSUtils.concreteIndexRequested(".hidden,-hid*"), equalTo(true));
+        assertThat(EsqlCCSUtils.concreteIndexRequested("remote:.hidden,remote:-*"), equalTo(true));
+        assertThat(EsqlCCSUtils.concreteIndexRequested(".hidden,-.*"), equalTo(false));
+        assertThat(EsqlCCSUtils.concreteIndexRequested(".hidden-index-1,-.hidden-*"), equalTo(false));
+        assertThat(EsqlCCSUtils.concreteIndexRequested(".hidden,-.hidden"), equalTo(false));
+        assertThat(EsqlCCSUtils.concreteIndexRequested("remote:.hidden,remote:-.*"), equalTo(false));
+        // only the hidden name survives the wildcard, the visible one is cancelled by it
+        assertThat(EsqlCCSUtils.concreteIndexRequested("visible,.hidden,-*"), equalTo(true));
+        assertThat(EsqlCCSUtils.concreteIndexRequested("visible,.hidden,-*,-.hidden"), equalTo(false));
+    }
+
     public void testConcreteIndexRequestedWithManyExclusions() {
         int count = between(100, 2000);
         List<String> parts = new ArrayList<>();

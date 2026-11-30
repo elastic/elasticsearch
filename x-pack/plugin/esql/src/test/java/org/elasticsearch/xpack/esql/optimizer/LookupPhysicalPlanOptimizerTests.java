@@ -61,6 +61,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_SEARCH_STATS;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.emptyInferenceResolution;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.loadMapping;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.singleValue;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.testAnalyzerContext;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.defaultLookupResolution;
@@ -267,7 +268,7 @@ public class LookupPhysicalPlanOptimizerTests extends MapperServiceTestCase {
 
     private static void assertNoBulkLookup(PhysicalPlan plan) {
         assertThat(plan.anyMatch(p -> p instanceof BulkLookupMvFilterExec), is(false));
-        ParameterizedQueryExec paramQuery = as(plan.collect(ParameterizedQueryExec.class).getFirst(), ParameterizedQueryExec.class);
+        ParameterizedQueryExec paramQuery = singleValue(plan.collect(ParameterizedQueryExec.class));
         assertNull(paramQuery.bulkLookupLeft());
         assertNull(paramQuery.bulkLookupRight());
     }

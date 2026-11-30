@@ -32,6 +32,7 @@ import org.elasticsearch.exponentialhistogram.ExponentialHistogramUtils;
 import org.elasticsearch.exponentialhistogram.ExponentialHistogramXContent;
 import org.elasticsearch.exponentialhistogram.ZeroBucket;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.FormattedDocValues;
 import org.elasticsearch.index.fielddata.IndexFieldData;
@@ -518,6 +519,9 @@ public class ExponentialHistogramFieldMapper extends FieldMapper {
 
     @Override
     public ParseResult parse(DocumentParserContext context) throws IOException {
+        if (context.indexSettings().getIndexVersionCreated().before(IndexVersions.EXPONENTIAL_HISTOGRAM_NO_DOT_EXPANSION)) {
+            return doParse(context);
+        }
         final boolean isWithinLeaf = context.path().isWithinLeafObject();
         try {
             // make sure that we don't expand dots in field names while parsing

@@ -30,6 +30,8 @@ import org.elasticsearch.exponentialhistogram.ExponentialHistogramTestUtils;
 import org.elasticsearch.exponentialhistogram.ExponentialHistogramUtils;
 import org.elasticsearch.exponentialhistogram.ReleasableExponentialHistogram;
 import org.elasticsearch.exponentialhistogram.ZeroBucket;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.fielddata.FormattedDocValues;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
@@ -40,6 +42,7 @@ import org.elasticsearch.index.mapper.MapperTestCase;
 import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SourceToParse;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
@@ -581,6 +584,17 @@ public class ExponentialHistogramFieldMapperTests extends MapperTestCase {
         );
         Exception e = expectThrows(DocumentParsingException.class, () -> mapper.parse(source));
         assertThat(e.getCause().getMessage(), containsString("unknown parameter [zero.count]"));
+    }
+
+    /**
+     * Indices created before {@link IndexVersions#EXPONENTIAL_HISTOGRAM_NO_DOT_EXPANSION} keep expanding dotted sub-field names,
+     * so {@code zero.count} is still accepted as {@code zero: {count: ...}} there.
+     */
+    public void testDottedSubFieldNameAcceptedOnOldIndices() throws Exception {
+        IndexVersion version = IndexVersionUtils.randomPreviousCompatibleWriteVersion(IndexVersions.EXPONENTIAL_HISTOGRAM_NO_DOT_EXPANSION);
+        DocumentMapper mapper = createDocumentMapper(version, fieldMapping(this::minimalMapping));
+        ParsedDocument doc = mapper.parse(source(b -> b.startObject("field").field("scale", 15).field("zero.count", 42).endObject()));
+        assertThat(docValueToParsedHistogram(doc, "field").zeroCount(), equalTo(42L));
     }
 
     @Override

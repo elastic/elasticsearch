@@ -155,11 +155,6 @@ tests:
   - :x-pack:plugin:sql:qa:mixed-node:v8.17.10#javaRestTest
   method: testNullsOrderWithMissingOrderSupportQueryingOldNode
   issue: https://github.com/elastic/elasticsearch/issues/165074
-- class: org.elasticsearch.http.netty4.Netty4HttpRequestSizeLimitIT
-  tasks:
-  - :modules:transport-netty4:pooledInternalClusterTest
-  method: testLimitsInFlightRequests
-  issue: https://github.com/elastic/elasticsearch/issues/165412
 - class: org.elasticsearch.xpack.esql.qa.mixed.FieldExtractorIT
   tasks:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v8.15.5#javaRestTest

@@ -14,6 +14,7 @@ import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.MultiTerms;
 import org.apache.lucene.index.PointValues;
 import org.apache.lucene.index.Terms;
+import org.apache.lucene.sandbox.document.HalfFloatPoint;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.util.NumericUtils;
 import org.elasticsearch.ElasticsearchParseException;
@@ -35,6 +36,7 @@ import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.NestedLookup;
 import org.elasticsearch.index.mapper.NestedObjectMapper;
 import org.elasticsearch.index.mapper.NumberFieldMapper.NumberFieldType;
+import org.elasticsearch.index.mapper.NumberFieldMapper.NumberType;
 import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -595,13 +597,7 @@ public final class FieldSortBuilder extends SortBuilder<FieldSortBuilder> {
         if (fieldType instanceof NumberFieldType numberFieldType) {
             Number minPoint = numberFieldType.parsePoint(minPackedValue);
             Number maxPoint = numberFieldType.parsePoint(PointValues.getMaxPackedValue(reader, fieldName));
-            return switch (IndexSortConfig.getSortFieldType(sortField)) {
-                case LONG -> new MinAndMax<>(minPoint.longValue(), maxPoint.longValue());
-                case INT -> new MinAndMax<>(minPoint.intValue(), maxPoint.intValue());
-                case DOUBLE -> new MinAndMax<>(minPoint.doubleValue(), maxPoint.doubleValue());
-                case FLOAT -> new MinAndMax<>(minPoint.floatValue(), maxPoint.floatValue());
-                default -> null;
-            };
+            return toSortType(sortField, minPoint, maxPoint);
         } else if (fieldType instanceof DateFieldType dateFieldType) {
             LongUnaryOperator converter = dateResolutionConverter(sortBuilder, dateFieldType);
             Long min = converter.applyAsLong(LongPoint.decodeDimension(minPackedValue, 0));
@@ -628,12 +624,37 @@ public final class FieldSortBuilder extends SortBuilder<FieldSortBuilder> {
             LongUnaryOperator dateConverter = dateResolutionConverter(sortBuilder, dateFieldType);
             return new MinAndMax<>(dateConverter.applyAsLong(min), dateConverter.applyAsLong(max));
         }
+        if (fieldType instanceof NumberFieldType numberFieldType) {
+            NumberType type = numberFieldType.numberType();
+            return toSortType(sortField, fromSortableLong(type, min), fromSortableLong(type, max));
+        }
         return switch (IndexSortConfig.getSortFieldType(sortField)) {
             case LONG -> new MinAndMax<>(min, max);
             case INT -> new MinAndMax<>((int) min, (int) max);
             case DOUBLE -> new MinAndMax<>(NumericUtils.sortableLongToDouble(min), NumericUtils.sortableLongToDouble(max));
             case FLOAT -> new MinAndMax<>(NumericUtils.sortableIntToFloat((int) min), NumericUtils.sortableIntToFloat((int) max));
             default -> null;
+        };
+    }
+
+    /** Converts bounds in the field's type to the type of the sort, which {@code numeric_type} can make a different one. */
+    private static MinAndMax<?> toSortType(SortField sortField, Number min, Number max) {
+        return switch (IndexSortConfig.getSortFieldType(sortField)) {
+            case LONG -> new MinAndMax<>(min.longValue(), max.longValue());
+            case INT -> new MinAndMax<>(min.intValue(), max.intValue());
+            case DOUBLE -> new MinAndMax<>(min.doubleValue(), max.doubleValue());
+            case FLOAT -> new MinAndMax<>(min.floatValue(), max.floatValue());
+            default -> null;
+        };
+    }
+
+    /** The inverse of {@link NumberType#toSortableLong}. */
+    private static Number fromSortableLong(NumberType type, long value) {
+        return switch (type) {
+            case HALF_FLOAT -> HalfFloatPoint.sortableShortToHalfFloat((short) value);
+            case FLOAT -> NumericUtils.sortableIntToFloat((int) value);
+            case DOUBLE -> NumericUtils.sortableLongToDouble(value);
+            case BYTE, SHORT, INTEGER, LONG -> value;
         };
     }
 

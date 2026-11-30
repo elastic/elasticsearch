@@ -214,7 +214,7 @@ public class ColumnarLongCodecTests extends ESSingleNodeTestCase {
     public void testShardSortBounds() throws IOException {
         final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
         createIndex(WITH_CODEC, settings(mode, true), "@timestamp", "type=date", FIELD, "type=long,index=false");
-        assertNull("no segment has the field", shardSortBounds(WITH_CODEC));
+        assertNull("no segment has the field", shardSortBounds(WITH_CODEC, null));
         long min = Long.MAX_VALUE;
         long max = Long.MIN_VALUE;
         for (int segment = between(1, 4); segment > 0; segment--) {
@@ -229,13 +229,17 @@ public class ColumnarLongCodecTests extends ESSingleNodeTestCase {
             }
             assertNoFailures(bulk.get());
         }
-        final MinAndMax<?> bounds = shardSortBounds(WITH_CODEC);
+        final MinAndMax<?> bounds = shardSortBounds(WITH_CODEC, null);
         assertNotNull(bounds);
         assertEquals(min, bounds.getMin());
         assertEquals(max, bounds.getMax());
+        final MinAndMax<?> doubleBounds = shardSortBounds(WITH_CODEC, "double");
+        assertNotNull(doubleBounds);
+        assertEquals((double) min, doubleBounds.getMin());
+        assertEquals((double) max, doubleBounds.getMax());
     }
 
-    private MinAndMax<?> shardSortBounds(String index) throws IOException {
+    private MinAndMax<?> shardSortBounds(String index, String numericType) throws IOException {
         final IndexService indexService = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex(index));
         try (Engine.Searcher searcher = indexService.getShard(0).acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
             final SearchExecutionContext context = indexService.newSearchExecutionContext(
@@ -248,7 +252,11 @@ public class ColumnarLongCodecTests extends ESSingleNodeTestCase {
                 null,
                 null
             );
-            return FieldSortBuilder.getMinMaxOrNull(context, new FieldSortBuilder(FIELD));
+            final FieldSortBuilder sort = new FieldSortBuilder(FIELD);
+            if (numericType != null) {
+                sort.setNumericType(numericType);
+            }
+            return FieldSortBuilder.getMinMaxOrNull(context, sort);
         }
     }
 

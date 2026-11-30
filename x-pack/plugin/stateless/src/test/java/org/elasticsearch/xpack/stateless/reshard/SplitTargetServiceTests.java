@@ -357,7 +357,7 @@ public class SplitTargetServiceTests extends ESTestCase {
         var stateMachine = sts.initializeSplitInCloneState(
             indexShard,
             dummySplitMetadata(),
-            TimeValue.timeValueMillis(5000),
+            TimeValue.timeValueMillis(5001),
             recoveryListener
         );
         stateMachine.run();
@@ -366,10 +366,11 @@ public class SplitTargetServiceTests extends ESTestCase {
         var recoveryListenerException = safeAwaitFailure(recoveryListener);
         assertEquals(clientException.getMessage(), recoveryListenerException.getMessage());
 
-        // We should've performed exactly 5 retries (so 6 requests total) because time advances by 1000 millis every time
-        // we check it and the threshold is 5000 (we compare using greater and not greater or equals).
-        // See `StartSplitRetryState#getRetryDelay`.
-        assertEquals(6, requests.get());
+        // Time advances by 1000 millis every time it is checked.
+        // But we check it two times, once in `resolveSourceShard` and once when handling `State.StartSplitFailed`.
+        // So we get to 6000 > 5001 after two retries meaning we send 3 requests total.
+        // This is also why we use 5001 - it is so that we fail the timeout check specifically in `State.StartSplitFailed`.
+        assertEquals(3, requests.get());
     }
 
     /// Once the state machine of a target shard has been cancelled (its shard closed, e.g. for a restore over the index), the retrying

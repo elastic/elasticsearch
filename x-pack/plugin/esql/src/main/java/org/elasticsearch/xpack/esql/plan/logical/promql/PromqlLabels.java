@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.plan.logical.promql;
 
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
@@ -49,10 +48,10 @@ public final class PromqlLabels {
 
     /**
      * {@code labels} without the metric name, for a node whose result drops it; unchanged where results keep it, see
-     * {@link EsqlCapabilities.Cap#FIX_PROMQL_DROP_STORED_METRIC_NAME}.
+     * {@link PromqlCommand#TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG}.
      */
     public static List<Attribute> withoutMetricName(List<Attribute> labels) {
-        if (EsqlCapabilities.Cap.FIX_PROMQL_DROP_STORED_METRIC_NAME.isEnabled() == false) {
+        if (PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG.isEnabled() == false) {
             return labels;
         }
         return labels.stream().filter(label -> LabelMatcher.NAME.equals(labelName(label)) == false).toList();

@@ -18,6 +18,7 @@ import org.elasticsearch.rest.action.admin.cluster.RestNodesCapabilitiesAction;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.FunctionDefinition;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceStatsFilteredOrNullAggWithEval;
+import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plugin.EsqlFeatures;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
@@ -2840,12 +2841,10 @@ public class EsqlCapabilities {
         FIX_PROMQL_OFFSET_PRECEDENCE(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
-         * PromQL reads and rewrites labels in {@code _timeseries} with the label container functions, which every node of the
-         * cluster must know: the shapes this admits, and the canonical {@code _timeseries} the command outputs. A cluster with a
-         * node that does not know them keeps rejecting those shapes. Snapshot only: a release build keeps translating as
-         * before. Gates test coverage of both.
+         * Gates the tests of PromQL plans that read and rewrite labels in {@code _timeseries} with the label container functions.
+         * Follows {@link PromqlCommand#TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG}, which the translation checks.
          */
-        PROMQL_TIMESERIES_METADATA_FUNCTIONS(Build.current().isSnapshot()),
+        PROMQL_TIMESERIES_METADATA_FUNCTIONS(PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG),
 
         /**
          * Support for the {@code TS_COLLAPSE} pipe command, which collapses PromQL results
@@ -4361,11 +4360,11 @@ public class EsqlCapabilities {
         PROMQL_LABEL_FUNCTIONS_V2(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
-         * PromQL value transforms, range functions other than {@code first_over_time}/{@code last_over_time}, and arithmetic
-         * drop a {@code __name__} stored as a label, as Prometheus does. Only with the label container functions: an
-         * {@code or} matches its branches on the labels without the name, which only they derive.
+         * Gates the tests of PromQL value transforms, range functions other than {@code first_over_time}/{@code last_over_time},
+         * and arithmetic dropping a {@code __name__} stored as a label, as Prometheus does. Only with the label container
+         * functions: an {@code or} matches its branches on the labels without the name, which only they derive.
          */
-        FIX_PROMQL_DROP_STORED_METRIC_NAME(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+        FIX_PROMQL_DROP_STORED_METRIC_NAME(PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG),
 
         /**
          * Support for the PromQL {@code sort} and {@code sort_desc} functions, which order an instant vector by sample value.

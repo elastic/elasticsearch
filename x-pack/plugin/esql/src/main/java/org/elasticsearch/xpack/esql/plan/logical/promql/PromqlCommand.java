@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.plan.logical.promql;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
 import org.elasticsearch.xpack.esql.common.Failures;
@@ -73,6 +74,15 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
     public static final String RANGE = "range";
     public static final String INDEX = "index";
     public static final String DEFAULT_PROMQL_INDEX_PATTERN = "metrics-*";
+
+    /**
+     * Lets PromQL plans read and rewrite labels in {@code _timeseries} with the label container functions. Off in a release
+     * build until they are ready to ship; see {@link #containerFunctions}.
+     */
+    public static final FeatureFlag TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG = new FeatureFlag(
+        "esql_promql_timeseries_metadata_functions"
+    );
+
     public static final Set<String> PROMQL_ALLOWED_PARAMS = Set.of(TIME, START, END, STEP, BUCKETS, SCRAPE_INTERVAL, INDEX);
 
     /** Synthetic column tagging each merge branch with its position, used for left-preferring dedup. */
@@ -407,11 +417,11 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
     }
 
     /**
-     * Whether a translation may use the label container functions: only in a snapshot build, and only when every node, as of
-     * {@code minimumVersion}, knows them.
+     * Whether a translation may use the label container functions: only with {@link #TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG},
+     * and only when every node, as of {@code minimumVersion}, knows them.
      */
     public static boolean containerFunctions(TransportVersion minimumVersion) {
-        return EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()
+        return TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG.isEnabled()
             && minimumVersion.supports(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
     }
 

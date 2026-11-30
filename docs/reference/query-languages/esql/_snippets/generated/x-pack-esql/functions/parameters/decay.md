@@ -3,7 +3,7 @@
 ## Parameters
 
 `value`
-:   The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning.
+:   The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error.
 
 `origin`
 :   Central point from which the distances are calculated. Must be a constant.

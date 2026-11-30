@@ -2487,8 +2487,10 @@ public class EvalBenchmark {
     private static Object run(Operation operation) {
         try (var operator = operator(operation)) {
             Page page = page(operation);
+            int n = page.getPositionCount();
+            int iters = Math.max(1, (1024 * BLOCK_LENGTH) / n);
             Page output = null;
-            for (int i = 0; i < 1024; i++) {
+            for (int i = 0; i < iters; i++) {
                 operator.addInput(page);
                 output = operator.getOutput();
             }

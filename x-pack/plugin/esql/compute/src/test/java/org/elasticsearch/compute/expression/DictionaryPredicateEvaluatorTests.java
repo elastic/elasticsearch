@@ -10,6 +10,10 @@ package org.elasticsearch.compute.expression;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.MockBigArrays;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
@@ -29,6 +33,7 @@ import org.elasticsearch.compute.test.TestWarningsSource;
 import org.elasticsearch.core.Releasables;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -225,6 +230,25 @@ public class DictionaryPredicateEvaluatorTests extends ComputeTestCase {
                 assertTrue(dict.hasReferences());
                 assertPerRowEquals(page, result, FOO);
             }
+        }
+    }
+
+    public void testWideCopyFallsBackWhenBreakerCannotAffordDuplicate() {
+        byte[] buf = new byte[8192];
+        Arrays.fill(buf, (byte) 'x');
+        BytesRef wide = new BytesRef(buf);
+        BlockFactory pages = blockFactory();
+        try (Page page = ordinalsPage(pages, 64, List.of(wide, FOO, BAR, BAZ), 4, false, false)) {
+            BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofKb(4)).withCircuitBreaking();
+            BlockFactory tight = BlockFactory.builder(bigArrays).build();
+            DriverContext ctx = new DriverContext(bigArrays, tight, null);
+            try (var eval = evaluator(ctx, FOO).get(ctx)) {
+                try (BooleanBlock result = (BooleanBlock) eval.eval(page)) {
+                    assertThat(((DictionaryPredicateEvaluator) eval).lastPath(), equalTo(Path.PER_ROW));
+                    assertPerRowEquals(page, result, FOO);
+                }
+            }
+            assertThat(tight.breaker().getUsed(), equalTo(0L));
         }
     }
 

@@ -10,6 +10,8 @@ package org.elasticsearch.compute.expression;
 import org.apache.lucene.internal.hppc.IntIntHashMap;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
@@ -173,7 +175,18 @@ public final class DictionaryPredicateEvaluator implements ExpressionEvaluator {
         IntVector ordsVector = ordsBlock.asVector();
         boolean hasNullOrds = ordsVector == null && ordsBlock.mayHaveNulls();
 
-        ReferencedOrds referenced = collectReferenced(n, k, ordsVector, ordsBlock);
+        ReferencedOrds referenced;
+        long scratch = collectScratchRamBytes(n, k);
+        boolean scratchCharged = false;
+        try {
+            driverContext.breaker().addEstimateBytesAndMaybeBreak(scratch, "dictionary-predicate-collect");
+            scratchCharged = true;
+            referenced = collectReferenced(n, k, ordsVector, ordsBlock);
+        } finally {
+            if (scratchCharged) {
+                driverContext.breaker().addWithoutBreaking(-scratch);
+            }
+        }
         if (referenced == null) {
             return null;
         }
@@ -188,12 +201,19 @@ public final class DictionaryPredicateEvaluator implements ExpressionEvaluator {
         }
 
         long lookupBytes = lookupRamBytes(n, k, d);
+        if (extraWouldBreak(lookupBytes + copyRamBytes(dict, referenced))) {
+            return null;
+        }
         boolean charged = false;
         BytesRefVector copy = null;
         try {
             driverContext.breaker().addEstimateBytesAndMaybeBreak(lookupBytes, "dictionary-predicate-ords");
             charged = true;
-            copy = copyReferenced(dict, referenced);
+            try {
+                copy = copyReferenced(dict, referenced);
+            } catch (CircuitBreakingException e) {
+                return null;
+            }
             try (Page dictPage = new Page(copy.asBlock())) {
                 copy = null;
                 Block raw;
@@ -228,6 +248,49 @@ public final class DictionaryPredicateEvaluator implements ExpressionEvaluator {
         return RamUsageEstimator.alignObjectSize(rowOrDict + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER) + RamUsageEstimator.alignObjectSize(
             (long) Integer.BYTES * d + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER
         ) + 2L * d;
+    }
+
+    /** Bitset or hash-map scratch allocated by {@link #collectReferenced} before the lookup charge. */
+    private static long collectScratchRamBytes(int n, int k) {
+        int maxD = n / 2;
+        long ordsArr = RamUsageEstimator.alignObjectSize((long) Integer.BYTES * maxD + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER);
+        if (k > 2L * n) {
+            long rowDense = RamUsageEstimator.alignObjectSize((long) Integer.BYTES * n + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER);
+            long need = Math.max(16L, (long) maxD * 4 / 3);
+            int cap = (int) Math.min(1L << 30, Long.highestOneBit(need - 1) << 1);
+            long mapArr = 2 * RamUsageEstimator.alignObjectSize((long) Integer.BYTES * cap + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER);
+            return rowDense + ordsArr + mapArr;
+        }
+        int words = (k + 63) >>> 6;
+        long bits = RamUsageEstimator.alignObjectSize((long) Long.BYTES * words + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER);
+        long ordToDense = RamUsageEstimator.alignObjectSize((long) Integer.BYTES * k + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER);
+        return bits + ordsArr + ordToDense;
+    }
+
+    private static long copyRamBytes(BytesRefVector dict, ReferencedOrds referenced) {
+        BytesRef scratch = new BytesRef();
+        long payload = 0;
+        int d = referenced.size();
+        for (int i = 0; i < d; i++) {
+            payload += dict.getBytesRef(referenced.ordAt(i), scratch).length;
+        }
+        return RamUsageEstimator.alignObjectSize((long) Integer.BYTES * d + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER) + RamUsageEstimator
+            .alignObjectSize(payload + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER);
+    }
+
+    private boolean extraWouldBreak(long extra) {
+        CircuitBreaker br = driverContext.breaker();
+        long limit = br.getLimit();
+        if (limit >= 0 && limit != Long.MAX_VALUE) {
+            return extra > limit - br.getUsed();
+        }
+        try {
+            br.addEstimateBytesAndMaybeBreak(extra, "dictionary-predicate-budget");
+            br.addWithoutBreaking(-extra);
+            return false;
+        } catch (CircuitBreakingException e) {
+            return true;
+        }
     }
 
     private BytesRefVector copyReferenced(BytesRefVector dict, ReferencedOrds referenced) {

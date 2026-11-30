@@ -13,6 +13,7 @@ import org.apache.lucene.util.BitSet;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.DocBlock;
 import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.Page;
@@ -71,6 +72,24 @@ public final class NestedChildren implements Releasable {
                 return new NestedChildren(context, shards, null, 0);
             }
             return new NestedChildren(context, shards, (ValuesSourceReaderOperator) reader.get(context), reader.fields().size());
+        }
+
+        /** The children of every row of a page, read from the documents of the {@link DocVector} at {@code docChannel}. */
+        public NestedChildSource.Factory overDocs(int docChannel) {
+            return context -> {
+                NestedChildren children = get(context);
+                return new NestedChildSource() {
+                    @Override
+                    public void read(Page parents, Consumer<Page> consumer) {
+                        children.read(((DocBlock) parents.getBlock(docChannel)).asVector(), p -> true, consumer);
+                    }
+
+                    @Override
+                    public void close() {
+                        children.close();
+                    }
+                };
+            };
         }
     }
 

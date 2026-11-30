@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.NestedCarrierField;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 
@@ -81,15 +82,27 @@ public final class NestedExpandExec extends UnaryExec {
         return paths;
     }
 
+    /**
+     * The element columns of this expansion's collection among {@code attributes}: what a dataset's scan carries for it,
+     * as an index's carries {@code _doc}. Empty over an index.
+     */
+    public List<Attribute> elementColumns(List<Attribute> attributes) {
+        return attributes.stream().filter(a -> NestedCarrierField.of(a) != null && NestedCarrierField.of(a).path().equals(path)).toList();
+    }
+
     @Override
     protected AttributeSet computeReferences() {
-        // The operator reads child documents through the parent _doc, which is not one of its output columns.
-        return NestedExpand.docAttributes(child().output());
+        // The operator reads the children through the parent _doc, or the element columns, neither of them an output column.
+        return NestedExpand.docAttributes(child().output()).combine(AttributeSet.of(elementColumns(child().output())));
     }
 
     @Override
     public List<Attribute> output() {
-        return mergeOutputAttributes(expanded, child().output());
+        List<Attribute> read = elementColumns(child().output());
+        List<Attribute> parents = read.isEmpty()
+            ? child().output()
+            : child().output().stream().filter(a -> read.contains(a) == false).toList();
+        return mergeOutputAttributes(expanded, parents);
     }
 
     @Override

@@ -8,8 +8,6 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.apache.lucene.util.ArrayUtil;
 import org.elasticsearch.compute.data.Block;
-import org.elasticsearch.compute.data.DocBlock;
-import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.Page;
@@ -31,9 +29,18 @@ import java.util.List;
 public final class NestedExpandOperator extends AbstractPageMappingOperator {
     static final String BREAKER_LABEL = "nested_expand";
 
-    public record Factory(int docChannel, @Nullable NestedChildren.Factory children, String path, List<DataType> types)
+    /**
+     * @param children       where the children come from; {@code null} when there are none, which gives every row one row
+     * @param parentChannels the input channels the output repeats per child, in order; {@code null} for all of them
+     */
+    public record Factory(@Nullable NestedChildSource.Factory children, @Nullable int[] parentChannels, String path, List<DataType> types)
         implements
             Operator.OperatorFactory {
+        /** Over an index: the children are the nested documents of the parents in the {@code DocVector} at {@code docChannel}. */
+        public Factory(int docChannel, @Nullable NestedChildren.Factory children, String path, List<DataType> types) {
+            this(children == null ? null : children.overDocs(docChannel), null, path, types);
+        }
+
         @Override
         public Operator get(DriverContext context) {
             return new NestedExpandOperator(context, this);
@@ -48,7 +55,7 @@ public final class NestedExpandOperator extends AbstractPageMappingOperator {
     private final DriverContext context;
     private final Factory factory;
     @Nullable
-    private final NestedChildren children;
+    private final NestedChildSource children;
 
     private NestedExpandOperator(DriverContext context, Factory factory) {
         this.context = context;
@@ -65,7 +72,7 @@ public final class NestedExpandOperator extends AbstractPageMappingOperator {
         }
     }
 
-    /** Copies each parent's child rows from the pages the index gives, with one null row for a parent without children. */
+    /** Copies each parent's child rows from the pages the source gives, with one null row for a parent without children. */
     private Page expand(Page page) {
         int columns = factory.types().size();
         Block.Builder[] built = new Block.Builder[columns];
@@ -104,8 +111,7 @@ public final class NestedExpandOperator extends AbstractPageMappingOperator {
                     .newBlockBuilder(page.getPositionCount(), context.blockFactory());
             }
             if (children != null) {
-                DocVector docs = ((DocBlock) page.getBlock(factory.docChannel())).asVector();
-                children.read(docs, p -> true, loaded -> {
+                children.read(page, loaded -> {
                     IntVector parentPositions = loaded.<IntBlock>getBlock(0).asVector();
                     int start = 0;
                     for (int c = 0; c < loaded.getPositionCount(); c++) {
@@ -152,7 +158,18 @@ public final class NestedExpandOperator extends AbstractPageMappingOperator {
     private Page output(Page page, int[] positions, int count, Block[] blocks) {
         Page parents = null;
         try {
-            parents = page.filter(true, positions, 0, count);
+            int[] channels = factory.parentChannels();
+            if (channels == null) {
+                parents = page.filter(true, positions, 0, count);
+            } else {
+                // Projected rather than rebuilt, so the page keeps its batch metadata
+                Page projected = page.projectBlocks(channels);
+                try {
+                    parents = projected.filter(true, positions, 0, count);
+                } finally {
+                    projected.releaseBlocks();
+                }
+            }
             Page result = parents.appendBlocks(blocks);
             parents = null;
             blocks = null;

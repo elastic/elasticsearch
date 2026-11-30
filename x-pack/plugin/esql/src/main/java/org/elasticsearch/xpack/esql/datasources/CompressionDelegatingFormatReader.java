@@ -176,6 +176,12 @@ final class CompressionDelegatingFormatReader implements FormatReader {
     }
 
     @Override
+    public FormatReader withNestedColumns(boolean nestedColumns) {
+        FormatReader configured = inner.withNestedColumns(nestedColumns);
+        return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
+    }
+
+    @Override
     public FormatReader withHeaderBindingByProvenance(boolean byProvenance) {
         FormatReader configured = inner.withHeaderBindingByProvenance(byProvenance);
         return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
@@ -198,6 +204,12 @@ final class CompressionDelegatingFormatReader implements FormatReader {
         // transparent: wrapping a reader that had opted into the pushdown would otherwise silently answer the
         // interface default and cost it every pushed filter.
         return inner.dropsRowsUnderPushedFilter();
+    }
+
+    @Override
+    public boolean supportsNestedRead() {
+        // The context reaches the wrapped reader unchanged, so its nested reads are honoured exactly when that reader's are
+        return inner.supportsNestedRead();
     }
 
     @Override

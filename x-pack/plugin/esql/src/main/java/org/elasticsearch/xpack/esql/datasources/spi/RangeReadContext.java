@@ -51,6 +51,7 @@ public final class RangeReadContext {
      */
     @Nullable
     private Object fileContext;
+    private final List<NestedRead> nestedReads;
 
     public RangeReadContext(
         List<String> projectedColumns,
@@ -151,6 +152,40 @@ public final class RangeReadContext {
         @Nullable SharedErrorBudget sharedErrorBudget,
         @Nullable FormatReadCounters readCounters
     ) {
+        this(
+            projectedColumns,
+            batchSize,
+            rangeStart,
+            rangeEnd,
+            resolvedAttributes,
+            errorPolicy,
+            informationalWarningSink,
+            rowLimit,
+            sharedErrorBudget,
+            readCounters,
+            List.of()
+        );
+    }
+
+    /**
+     * As the above, plus {@code nestedReads} — the collections to read beside the rows; see {@link #nestedReads()}.
+     *
+     * @throws IllegalArgumentException when two reads name the same collection
+     */
+    public RangeReadContext(
+        List<String> projectedColumns,
+        int batchSize,
+        long rangeStart,
+        long rangeEnd,
+        List<Attribute> resolvedAttributes,
+        ErrorPolicy errorPolicy,
+        @Nullable Consumer<String> informationalWarningSink,
+        int rowLimit,
+        @Nullable SharedErrorBudget sharedErrorBudget,
+        @Nullable FormatReadCounters readCounters,
+        List<NestedRead> nestedReads
+    ) {
+        this.nestedReads = FormatReadContext.checkNestedReads(nestedReads);
         this.projectedColumns = projectedColumns;
         this.batchSize = batchSize;
         this.rangeStart = rangeStart;
@@ -218,6 +253,11 @@ public final class RangeReadContext {
     @Nullable
     public FormatReadCounters readCounters() {
         return readCounters;
+    }
+
+    /** As {@link FormatReadContext#nestedReads()}: the collections to read beside the rows, empty for none. */
+    public List<NestedRead> nestedReads() {
+        return nestedReads;
     }
 
     @Nullable

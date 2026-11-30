@@ -52,6 +52,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.IndexedDecompressionCodec;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedRead;
 import org.elasticsearch.xpack.esql.datasources.spi.NodeByteBudget;
 import org.elasticsearch.xpack.esql.datasources.spi.NullSpliceRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
@@ -344,6 +345,12 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     private final boolean deferredExtraction;
 
     /**
+     * The collections every read reads beside the rows ({@code NESTED_EXPAND} over a dataset), empty for none. Their
+     * blocks follow {@link #attributes} on every page, and the wrappers above the reader carry them through as they are.
+     */
+    private final List<NestedRead> nestedReads;
+
+    /**
      * Per-driver source-extractor registries. Lazily created the first time
      * {@link #sourceExtractorsFor} is called for a given driver, so the registry is shared
      * between this factory's source operator and the {@link ExternalFieldExtractOperator}'s
@@ -391,7 +398,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         @Nullable Closeable onClose,
         int parallelism,
         boolean deferredExtraction,
-        ExternalSourceMetrics externalSourceMetrics
+        ExternalSourceMetrics externalSourceMetrics,
+        List<NestedRead> nestedReads
     ) {
         if (storageProvider == null) {
             throw new IllegalArgumentException("storageProvider cannot be null");
@@ -497,9 +505,16 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                     + "] does not implement ColumnExtractorAware"
             );
         }
+        if (nestedReads.isEmpty() == false && formatReader.supportsNestedRead() == false) {
+            throw new IllegalArgumentException(
+                "NESTED_EXPAND over a dataset is not supported for the [" + formatReader.formatName() + "] format"
+            );
+        }
+        this.nestedReads = nestedReads;
         // Batch-read reads multiple files in a single iterator and would not let us register
-        // one ColumnExtractor per file. Disable when deferred extraction is enabled.
+        // one ColumnExtractor per file. Disable when deferred extraction is enabled. It takes no nested reads either.
         this.batchReadCapable = deferredExtraction == false
+            && nestedReads.isEmpty()
             && formatReader instanceof RangeAwareFormatReader rr
             && rr.supportsBatchRead()
             && this.partitionColumnNames.isEmpty();
@@ -568,6 +583,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         private int parallelism = 1;
         private boolean deferredExtraction = false;
         private ExternalSourceMetrics externalSourceMetrics = ExternalSourceMetrics.NOOP;
+        private List<NestedRead> nestedReads = List.of();
 
         private Builder(
             StorageProvider storageProvider,
@@ -750,6 +766,12 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             return this;
         }
 
+        /** The collections every read reads beside the rows; refused at {@link #build} unless the reader supports them. */
+        public Builder nestedReads(List<NestedRead> nestedReads) {
+            this.nestedReads = List.copyOf(nestedReads);
+            return this;
+        }
+
         /** Node telemetry sink for object-store read metrics; defaults to {@link ExternalSourceMetrics#NOOP}. */
         public Builder externalSourceMetrics(ExternalSourceMetrics externalSourceMetrics) {
             this.externalSourceMetrics = externalSourceMetrics == null ? ExternalSourceMetrics.NOOP : externalSourceMetrics;
@@ -818,7 +840,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 onClose,
                 parallelism,
                 deferredExtraction,
-                externalSourceMetrics
+                externalSourceMetrics,
+                nestedReads
             );
         }
     }
@@ -1231,7 +1254,14 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         if (partitionColumnNames.isEmpty() || attributes.isEmpty()) {
             return pages;
         }
-        return new VirtualColumnIterator(pages, attributes, partitionColumnNames, partitionValuesForFile, producerFactory);
+        return new VirtualColumnIterator(
+            pages,
+            attributes,
+            partitionColumnNames,
+            partitionValuesForFile,
+            producerFactory,
+            NestedRead.blocks(nestedReads)
+        );
     }
 
     @Nullable
@@ -1435,6 +1465,11 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         return result;
     }
 
+    /** Whether the reader is asked for every column of {@link #queryDataSchema}; a {@code null} projection reads them all. */
+    private boolean projectionCoversQuery(@Nullable List<String> perFileCols) {
+        return perFileCols == null || new HashSet<>(perFileCols).containsAll(queryDataSchema.names());
+    }
+
     private CloseableIterator<Page> adaptSchema(
         CloseableIterator<Page> pages,
         ColumnMapping mapping,
@@ -1448,7 +1483,15 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         // all data columns deferred to _rowPosition): nothing to reshape, and the full-width mapping
         // would trip SchemaAdaptingIterator's size-vs-width guard. Treat it like identity and pass the
         // pages through (deferred extraction is handled in wrapWithEncoderIfNeeded).
-        if (mapping == null || queryDataSchema.isEmpty()) {
+        if (queryDataSchema.isEmpty()) {
+            return pages;
+        }
+        // No mapping is attached when the file is the query's only shape (one file, FFW, STRICT): its pages already have
+        // the query's columns, unless perFileQueryProjection left out a column the file does not have. Then the reader
+        // emits a narrower page than the operator's layout, and the adapter must null-fill the column as it does under UBN.
+        // The placeholder column of a relation with no columns of its own (Analyzer.NO_FIELDS, as a dataset whose every
+        // column is nested reads) is such a column: no file has it.
+        if (mapping == null && projectionCoversQuery(perFileCols)) {
             return pages;
         }
         // Name-driven realign: the mapping that arrived may still be unified-width, file-natural,
@@ -1489,7 +1532,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             rowPositionInputIndex,
             perFileColumnTypes,
             informationalWarningSink,
-            dropHelper
+            dropHelper,
+            NestedRead.blocks(nestedReads)
         );
     }
 
@@ -2657,7 +2701,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                     bufferedInformationalWarningSink(state.buffer),
                     sourceReaderRowLimit(),
                     splitBudget,
-                    state.formatCounters
+                    state.formatCounters,
+                    nestedReads
                 );
                 if (fileContext != null) {
                     rangeCtx.setFileContext(fileContext);
@@ -2752,6 +2797,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 adapterOwnsRowCount = pages != null;
                 if (pages == null) {
                     FormatReadContext ctx = FormatReadContext.builder()
+                        .nestedReads(nestedReads)
                         .projectedColumns(PhysicalNames.translateNames(readerCols, renames))
                         .batchSize(batchSize)
                         .rowLimit(FormatReader.NO_LIMIT)
@@ -3019,6 +3065,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             boolean adapterOwnsRowCount = pages != null;
             if (pages == null) {
                 FormatReadContext ctx = FormatReadContext.builder()
+                    .nestedReads(nestedReads)
                     .projectedColumns(PhysicalNames.translateNames(perFileCols, renames))
                     .batchSize(batchSize)
                     .rowLimit(sourceReaderRowLimit())
@@ -3129,6 +3176,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         buffer.setSplitsTotal(1);
         buffer.setCurrentSplit(1);
         FormatReadContext ctx = FormatReadContext.builder()
+            .nestedReads(nestedReads)
             .projectedColumns(PhysicalNames.translateNames(projectedColumns, renames))
             .batchSize(batchSize)
             .rowLimit(sourceReaderRowLimit())
@@ -3220,6 +3268,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                     );
                     if (opened == null) {
                         FormatReadContext ctx = FormatReadContext.builder()
+                            .nestedReads(nestedReads)
                             .projectedColumns(PhysicalNames.translateNames(projectedColumns, renames))
                             .batchSize(batchSize)
                             .rowLimit(sourceReaderRowLimit())
@@ -3595,7 +3644,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         DriverContext driverContext,
         @Nullable List<String> fileHeaderColumns
     ) throws IOException {
-        if (rowLimit != FormatReader.NO_LIMIT || parsingParallelism <= 1) {
+        // The parallel parsers take no nested reads; the reader reads such a file on its own
+        if (rowLimit != FormatReader.NO_LIMIT || parsingParallelism <= 1 || nestedReads.isEmpty() == false) {
             // LIMIT and p<=1 never enter SPPC, so they take no streaming floor / extra
             // NodeByteBudget charges. The single-thread reader owns its own buffers.
             return null;

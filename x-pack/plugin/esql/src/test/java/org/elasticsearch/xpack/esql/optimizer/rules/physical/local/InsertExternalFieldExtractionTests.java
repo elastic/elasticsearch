@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.NestedCarrierField;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
@@ -38,6 +39,7 @@ import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalFieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
+import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
 
@@ -95,6 +97,35 @@ public class InsertExternalFieldExtractionTests extends ESTestCase {
         // shape with no extract operator downstream, where deferred mode would create a
         // SourceExtractors registry nothing ever closes.
         assertTrue("narrowed source must carry the deferred-extraction flag", narrowed.deferredExtraction());
+    }
+
+    /**
+     * A scan carrying the element columns of a {@code NESTED_EXPAND}, above or below which a top-N sits, keeps its
+     * projection whole: narrowing it would drop them. The same plans without them are rewritten (positive control).
+     */
+    public void testNoOpWhenTheScanCarriesElementColumns() {
+        List<Attribute> schema = sixColumnSchema();
+        Attribute sortKey = schema.get(0);
+        Attribute elements = new FieldAttribute(
+            Source.EMPTY,
+            "$$items",
+            new NestedCarrierField("$$items", DataType.INTEGER, "items", null, NestedCarrierField.Role.ELEMENTS)
+        );
+        List<Attribute> withElements = new ArrayList<>(schema);
+        withElements.add(elements);
+        Attribute sku = refField("items.sku", DataType.KEYWORD);
+        for (boolean topNAbove : new boolean[] { true, false }) {
+            ExternalSourceExec plain = parquetSource(schema, null);
+            ExternalSourceExec carrying = parquetSource(withElements, null);
+            PhysicalPlan overPlain = topNAbove
+                ? topN(sortKey, 100, new NestedExpandExec(Source.EMPTY, plain, "items", List.of(sku), List.of("sku")))
+                : new NestedExpandExec(Source.EMPTY, topN(sortKey, 100, plain), "items", List.of(sku), List.of("sku"));
+            PhysicalPlan overCarrying = topNAbove
+                ? topN(sortKey, 100, new NestedExpandExec(Source.EMPTY, carrying, "items", List.of(sku), List.of("sku")))
+                : new NestedExpandExec(Source.EMPTY, topN(sortKey, 100, carrying), "items", List.of(sku), List.of("sku"));
+            assertTrue(applyRule(overPlain, columnExtractorAwareRegistry()).anyMatch(ExternalFieldExtractExec.class::isInstance));
+            assertEquals(overCarrying, applyRule(overCarrying, columnExtractorAwareRegistry()));
+        }
     }
 
     /**
@@ -561,8 +592,8 @@ public class InsertExternalFieldExtractionTests extends ESTestCase {
         return new LocalPhysicalOptimizerContext(null, null, null, FoldContext.small(), null, new ExternalOptimizerContext(registry));
     }
 
-    private static PhysicalPlan applyRule(TopNExec topN, FormatReaderRegistry registry) {
-        return new InsertExternalFieldExtraction().apply(topN, contextWith(registry));
+    private static PhysicalPlan applyRule(PhysicalPlan plan, FormatReaderRegistry registry) {
+        return new InsertExternalFieldExtraction().apply(plan, contextWith(registry));
     }
 
     /** Format-reader stub that <em>does</em> implement {@link ColumnExtractorAware}. */

@@ -14,10 +14,12 @@ import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
+import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 
 import java.util.HashSet;
@@ -60,6 +62,17 @@ public final class PhysicalVerifier extends PostOptimizationPhasePlanVerifier<Ph
                             + "This usually means this command is incompatible with some of the preceding commands.",
                         p.nodeName()
                     )
+                );
+            }
+
+            // NestedExpandOperator reads the children through an index's _doc or a dataset's element columns. A command
+            // between the scan and the expansion that the rule keeping them cannot see through leaves it with neither
+            if (isLocal
+                && p instanceof NestedExpandExec expand
+                && NestedExpand.docAttributes(expand.child().output()).isEmpty()
+                && expand.elementColumns(expand.child().output()).isEmpty()) {
+                failures.add(
+                    fail(expand, "[{}] cannot read the nested values of its rows through the commands before it", expand.nodeString())
                 );
             }
 

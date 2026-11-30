@@ -152,6 +152,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
+import org.elasticsearch.xpack.esql.core.type.NestedCarrierField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.AsyncConnectorSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
@@ -169,6 +170,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedRead;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.enrich.EnrichLookupOperator;
@@ -187,6 +189,7 @@ import org.elasticsearch.xpack.esql.expression.Foldables;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.ColumnNestedChildSource;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildren;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandOperator;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -2487,8 +2490,11 @@ public class LocalExecutionPlanner {
             throw DatasetConfigResolver.notRegistered(null);
         }
 
+        // The scan's own columns, then the element columns of each NESTED_EXPAND over it, which its reader emits after them
+        ScanColumns scan = ScanColumns.of(externalSource.output());
         Layout.Builder layout = new Layout.Builder();
-        layout.append(externalSource.output());
+        layout.append(scan.columns());
+        layout.append(scan.carriers());
 
         Integer estimatedRowSize = externalSource.estimatedRowSize();
         int pageSize = (estimatedRowSize != null && estimatedRowSize > 0)
@@ -2511,13 +2517,13 @@ public class LocalExecutionPlanner {
 
         StoragePath path = StoragePath.of(externalSource.sourcePath());
         List<String> projectedColumns = new ArrayList<>();
-        for (Attribute attr : externalSource.output()) {
+        for (Attribute attr : scan.columns()) {
             projectedColumns.add(attr.name());
         }
 
         // ProjectAwayColumns inserts a single synthetic attribute when all real columns are pruned.
         // Treat it the same as empty, so the decoder takes the row-count-only fast path.
-        if (projectedColumns.size() == 1 && ProjectAwayColumns.ALL_FIELDS_PROJECTED.equals(projectedColumns.getFirst())) {
+        if (projectsNoColumn(scan.columns())) {
             projectedColumns = List.of();
         }
 
@@ -2567,7 +2573,8 @@ public class LocalExecutionPlanner {
             .sourceType(externalSource.sourceType())
             .path(path)
             .projectedColumns(projectedColumns)
-            .attributes(externalSource.output())
+            .attributes(scan.columns())
+            .nestedReads(scan.reads())
             // Projection-independent, unlike attributes(): a read-configuration identity must not vary with what the query
             // selects, or a coordinator and a data node would derive different identities for the same read.
             .unifiedSchema(externalSource.unifiedSchema())
@@ -2598,6 +2605,58 @@ public class LocalExecutionPlanner {
         annotateDatasetLabel(externalSource, factory);
         context.driverParallelism(new DriverParallelism(DriverParallelism.Type.DATA_PARALLELISM, instanceCount));
         return PhysicalOperation.fromSource(factory, layout.build());
+    }
+
+    /** Whether a scan's own columns are only the sentinel {@link ProjectAwayColumns} leaves when it prunes them all. */
+    static boolean projectsNoColumn(List<Attribute> columns) {
+        return columns.size() == 1 && ProjectAwayColumns.ALL_FIELDS_PROJECTED.equals(columns.getFirst().name());
+    }
+
+    /**
+     * An external scan's output split into its own columns and the element columns ({@link NestedCarrierField}) of each
+     * {@code NESTED_EXPAND} over it, and the {@link NestedRead}s those ask the reader for. One split feeds the projection,
+     * the attributes, the reads and the layout, so they cannot disagree about which block is which.
+     *
+     * @param carriers per read, in read order, its element counts then a values and a counts column per leaf: the order of
+     *                 the blocks the reader emits after the columns
+     */
+    record ScanColumns(List<Attribute> columns, List<Attribute> carriers, List<NestedRead> reads) {
+        static ScanColumns of(List<Attribute> output) {
+            List<Attribute> columns = new ArrayList<>(output.size());
+            Map<String, List<Attribute>> byPath = new LinkedHashMap<>();
+            for (Attribute attribute : output) {
+                NestedCarrierField carrier = NestedCarrierField.of(attribute);
+                if (carrier != null) {
+                    byPath.computeIfAbsent(carrier.path(), path -> new ArrayList<>()).add(attribute);
+                } else {
+                    columns.add(attribute);
+                }
+            }
+            List<Attribute> carriers = new ArrayList<>();
+            List<NestedRead> reads = new ArrayList<>(byPath.size());
+            for (Map.Entry<String, List<Attribute>> read : byPath.entrySet()) {
+                List<Attribute> blocks = read.getValue();
+                List<NestedRead.Leaf> leaves = new ArrayList<>();
+                for (int b = 0; b < blocks.size(); b++) {
+                    NestedCarrierField carrier = NestedCarrierField.of(blocks.get(b));
+                    NestedCarrierField.Role expected = b == 0 ? NestedCarrierField.Role.ELEMENTS
+                        : b % 2 == 1 ? NestedCarrierField.Role.VALUES
+                        : NestedCarrierField.Role.COUNTS;
+                    if (carrier.role() != expected || (b % 2 == 0 && b > 0 && carrier.leaf().equals(leaves.getLast().name()) == false)) {
+                        throw new IllegalStateException("the element columns of [" + read.getKey() + "] are out of order: " + blocks);
+                    }
+                    if (carrier.role() == NestedCarrierField.Role.VALUES) {
+                        leaves.add(new NestedRead.Leaf(carrier.leaf(), blocks.get(b).dataType()));
+                    }
+                }
+                if (blocks.size() % 2 == 0) {
+                    throw new IllegalStateException("the element columns of [" + read.getKey() + "] are incomplete: " + blocks);
+                }
+                carriers.addAll(blocks);
+                reads.add(new NestedRead(read.getKey(), leaves));
+            }
+            return new ScanColumns(columns, carriers, reads);
+        }
     }
 
     private Executor attributedExecutor() {
@@ -3040,7 +3099,7 @@ public class LocalExecutionPlanner {
             }
         }
         if (docChannel < 0) {
-            throw new IllegalStateException("NESTED_EXPAND requires [_doc]");
+            return planDatasetNestedExpand(expand, source);
         }
         Layout.Builder layout = source.layout.builder();
         layout.append(expand.expanded());
@@ -3056,6 +3115,53 @@ public class LocalExecutionPlanner {
             configuration
         );
         return source.with(new NestedExpandOperator.Factory(docChannel, children, expand.path(), types), layout.build());
+    }
+
+    /**
+     * A {@code NESTED_EXPAND} over a dataset: the children are the element columns of {@code expand}'s collection that its
+     * scan carries, which the expansion reads and leaves out of its output. The element columns of any other collection
+     * repeat like any column, for an expansion of their own above this one.
+     */
+    private PhysicalOperation planDatasetNestedExpand(NestedExpandExec expand, PhysicalOperation source) {
+        int elements = -1;
+        Map<String, Integer> values = new HashMap<>();
+        Map<String, Integer> counts = new HashMap<>();
+        Set<Integer> carried = new HashSet<>();
+        for (Attribute attribute : expand.child().output()) {
+            NestedCarrierField carrier = NestedCarrierField.of(attribute);
+            if (carrier != null && carrier.path().equals(expand.path())) {
+                int channel = source.layout.get(attribute.id()).channel();
+                carried.add(channel);
+                switch (carrier.role()) {
+                    case ELEMENTS -> elements = channel;
+                    case VALUES -> values.put(carrier.leaf(), channel);
+                    case COUNTS -> counts.put(carrier.leaf(), channel);
+                }
+            }
+        }
+        if (elements < 0) {
+            throw new IllegalStateException("NESTED_EXPAND requires [_doc] or the element columns of [" + expand.path() + "]");
+        }
+        int[] valuesChannels = new int[expand.paths().size()];
+        int[] countsChannels = new int[expand.paths().size()];
+        for (int l = 0; l < valuesChannels.length; l++) {
+            String leaf = expand.paths().get(l);
+            if (values.containsKey(leaf) == false || counts.containsKey(leaf) == false) {
+                throw new IllegalStateException("no element columns for [" + expand.path() + "." + leaf + "]");
+            }
+            valuesChannels[l] = values.get(leaf);
+            countsChannels[l] = counts.get(leaf);
+        }
+        List<DataType> types = expand.expanded().stream().map(Attribute::dataType).toList();
+        int[] parentChannels = IntStream.range(0, source.layout.numberOfChannels()).filter(c -> carried.contains(c) == false).toArray();
+        List<Layout.ChannelSet> inverse = source.layout.inverse();
+        Layout.Builder layout = new Layout.Builder();
+        for (int channel : parentChannels) {
+            layout.append(inverse.get(channel));
+        }
+        layout.append(expand.expanded());
+        ColumnNestedChildSource.Factory children = new ColumnNestedChildSource.Factory(elements, valuesChannels, countsChannels, types);
+        return source.with(new NestedExpandOperator.Factory(children, parentChannels, expand.path(), types), layout.build());
     }
 
     private PhysicalOperation planTimeSeriesCollapse(TimeSeriesCollapseExec collapse, LocalExecutionPlannerContext context) {

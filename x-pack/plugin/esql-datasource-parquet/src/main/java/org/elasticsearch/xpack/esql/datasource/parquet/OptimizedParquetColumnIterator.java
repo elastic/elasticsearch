@@ -168,6 +168,18 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     @Nullable
     private final ColumnarRowDropHelper rowDropHelper;
     private final ColumnInfo[] columnInfos;
+    /**
+     * The element columns this read builds beside each batch's rows, or {@code null} when it has no nested reads. Kept
+     * apart from {@link #columnInfos}, which is index-parallel to {@link #attributes}: the element columns follow the
+     * columns in a batch's block array.
+     */
+    @Nullable
+    private final ParquetNestedColumns nested;
+    /**
+     * The rows the last late-materialized batch dropped for an element value that could not be converted, under
+     * {@code skip_row}: that path applies no row drops of its own, so it reports these for the error budget.
+     */
+    private int lateMaterializationNestedDrops;
     private final PreloadedRowGroupMetadata preloadedMetadata;
     private final StorageObject storageObject;
     private final ParquetStorageObjectAdapter adapter;
@@ -528,7 +540,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         @Nullable ParquetReaderCounters counters,
         ErrorPolicy errorPolicy,
         @Nullable Consumer<String> warningSink,
-        @Nullable SharedErrorBudget sharedErrorBudget
+        @Nullable SharedErrorBudget sharedErrorBudget,
+        @Nullable ParquetNestedColumns.Spec nestedSpec
     ) {
         this.errorPolicy = errorPolicy;
         this.warningSink = warningSink;
@@ -599,12 +612,23 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         // the trivially-passes check is gated by a single condition below.
         this.triviallyPassesPredicate = lateMaterialization ? triviallyPassesPredicate : null;
 
-        this.projectedColumnPaths = buildProjectedColumnPaths(columnInfos);
-        this.listColumnPaths = buildListColumnPaths(columnInfos);
+        this.nested = nestedSpec == null
+            ? null
+            : ParquetNestedColumns.of(
+                nestedSpec,
+                projectedSchema,
+                blockFactory,
+                path -> nullListElementWarnings().addOnce(ParquetColumnDecoding.nullListElementsMessage(path))
+            );
+        Set<String> leafPaths = this.nested == null ? Set.of() : leafColumnPaths(this.nested);
+        this.projectedColumnPaths = union(buildProjectedColumnPaths(columnInfos), leafPaths);
+        // Every element leaf is repeated, so its rows synchronize under page filtering only through an OffsetIndex
+        this.listColumnPaths = union(buildListColumnPaths(columnInfos), leafPaths);
         this.predicateColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, true);
         this.projectionOnlyColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, false);
         this.useTwoPhase = shouldUseTwoPhase(
             lateMaterialization,
+            this.nested != null,
             storageObject,
             columnInfos,
             reader.getRowGroups(),
@@ -1700,6 +1724,27 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return paths;
     }
 
+    /**
+     * The dotted paths of the element leaves {@code nested} decodes. None is a column the row reads too:
+     * {@code ParquetFormatReader.projectedSchema} refused that for both iterators before either was built.
+     */
+    private static Set<String> leafColumnPaths(ParquetNestedColumns nested) {
+        Set<String> paths = new HashSet<>();
+        for (ColumnDescriptor descriptor : nested.descriptors()) {
+            paths.add(String.join(".", descriptor.getPath()));
+        }
+        return paths;
+    }
+
+    private static Set<String> union(Set<String> a, Set<String> b) {
+        if (b.isEmpty()) {
+            return a;
+        }
+        Set<String> union = new HashSet<>(a);
+        union.addAll(b);
+        return union;
+    }
+
     private static Set<String> buildListColumnPaths(ColumnInfo[] columnInfos) {
         Set<String> paths = new HashSet<>();
         for (ColumnInfo info : columnInfos) {
@@ -1753,11 +1798,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * the fallback is the single-phase late-mat path, so the worst case is wasted CPU on the
      * unnecessary survivor-mask plumbing rather than incorrect results.), (d) no list columns
      * (their decode path needs a unified {@code ColumnReadStoreImpl} that we don't split between
-     * predicate and projection stores), and (e) the projected bytes must be dominated by
-     * projection-only columns rather than predicate columns.
+     * predicate and projection stores), (e) the projected bytes must be dominated by
+     * projection-only columns rather than predicate columns, and (f) no nested reads: two-phase
+     * builds no column-read store for the element leaves to decode from.
      */
     private static boolean shouldUseTwoPhase(
         boolean lateMaterialization,
+        boolean hasNestedReads,
         StorageObject storageObject,
         ColumnInfo[] columnInfos,
         List<BlockMetaData> rowGroups,
@@ -1767,6 +1814,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         String fileLocation
     ) {
         if (lateMaterialization == false) {
+            return false;
+        }
+        if (hasNestedReads) {
+            // Condition (f)
             return false;
         }
         if (projectionOnlyColumnPaths.isEmpty() || predicateColumnPaths.isEmpty()) {
@@ -3267,13 +3318,17 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 break;
             }
         }
-        if (hasListColumns) {
+        if (hasListColumns || nested != null) {
             ColumnReadStoreImpl store = new ColumnReadStoreImpl(
                 rowGroup,
                 new ParquetColumnDecoding.NoOpGroupConverter(projectedSchema),
                 projectedSchema,
                 createdBy
             );
+            // One store for the row's repeated columns and the elements: it hands out each column's one page reader once
+            if (nested != null) {
+                nested.bind(store, listCorruptionHandler, fileLocation, rowGroupOrdinal, rowsBeforeCurrentGroup);
+            }
             columnReaders = new ColumnReader[columnInfos.length];
             listColumnReaders = new ParquetColumnDecoding.ListColumnReader[columnInfos.length];
             for (int i = 0; i < columnInfos.length; i++) {
@@ -3888,6 +3943,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
     private Page emitReadyPage() {
         if (twoPhase != null) {
+            if (nested != null) {
+                throw new IllegalStateException("a read of nested columns cannot run on the two-phase path");
+            }
             // Captured before nextTwoPhaseBatch decrements rowsRemainingInGroup: the in-block index
             // of the first source row this batch is about to emit. Same shape as the standard /
             // late-mat paths, just computed in the two-phase branch where the source-row delta is
@@ -3905,10 +3963,31 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         int firstRowOfBatchInRG = (int) (reader.getRowGroups().get(rowGroupOrdinal).getRowCount() - rowsRemainingInGroup);
 
         boolean useLateMaterialization = lateMaterialization && currentRowGroupTriviallyPasses == false;
-        Page result = useLateMaterialization
-            ? nextWithLateMaterialization(rowsToRead, firstRowOfBatchInRG)
-            : nextStandard(rowsToRead, firstRowOfBatchInRG);
-        int droppedRows = useLateMaterialization == false && rowDropHelper != null ? rowDropHelper.failedCount() : 0;
+        Page result;
+        lateMaterializationNestedDrops = 0;
+        try {
+            if (nested != null) {
+                // Every row of the batch, whatever its filters keep: the leaves' readers advance with the row's columns
+                try {
+                    nested.decodeBatch(rowsToRead);
+                } catch (CircuitBreakingException e) {
+                    throw e;
+                } catch (Exception e) {
+                    throw ParquetReadFailures.wrap(e, nested.failureContext(rowGroupOrdinal, pageBatchIndexInRowGroup, fileLocation));
+                }
+            }
+            result = useLateMaterialization
+                ? nextWithLateMaterialization(rowsToRead, firstRowOfBatchInRG)
+                : nextStandard(rowsToRead, firstRowOfBatchInRG);
+        } catch (RuntimeException e) {
+            if (nested != null) {
+                nested.discardBatch();
+            }
+            throw e;
+        }
+        int droppedRows = useLateMaterialization
+            ? lateMaterializationNestedDrops
+            : (rowDropHelper != null ? rowDropHelper.failedCount() : 0);
         try {
             listCorruptionHandler.completeBatch(rowsToRead, droppedRows);
         } catch (RuntimeException e) {
@@ -4157,7 +4236,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     private Page nextStandard(int rowsToRead, int firstRowOfBatchInRG) {
-        Block[] blocks = new Block[attributes.size()];
+        Block[] blocks = new Block[attributes.size() + (nested == null ? 0 : nested.blocks())];
         int producedRows = -1;
         if (rowDropHelper != null) {
             rowDropHelper.beginBatch(rowsToRead);
@@ -4192,6 +4271,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             }
             if (producedRows < 0) {
                 producedRows = rowsToRead;
+            }
+            if (nested != null) {
+                // Built before the drops below, which narrow the element columns with the row's own
+                nested.finish(blocks, attributes.size(), rowDropHelper != null ? rowDropHelper::markFailed : null);
             }
             if (rowDropHelper != null && rowDropHelper.hasFailures()) {
                 // Compact all blocks to exclude failed rows. filterBlocks closes each original
@@ -4228,11 +4311,16 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (counters != null) {
             counters.addRowsEmitted(producedRows);
         }
-        return new Page(blocks);
+        return page(blocks, producedRows);
+    }
+
+    /** The batch's page: its blocks, less the pushed filter's own columns when it carries element columns. */
+    private Page page(Block[] blocks, int positions) {
+        return nested == null ? new Page(blocks) : nested.page(blocks, attributes.size(), positions);
     }
 
     private Page nextWithLateMaterialization(int rowsToRead, int firstRowOfBatchInRG) {
-        Block[] blocks = new Block[attributes.size()];
+        Block[] blocks = new Block[attributes.size() + (nested == null ? 0 : nested.blocks())];
         try {
             // Phase 1: decode predicate columns
             Map<String, Block> predicateBlockMap = new HashMap<>();
@@ -4318,11 +4406,14 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     blocks[col] = blockFactory.newConstantNullBlock(survivorCount);
                 }
             }
+            if (nested != null) {
+                survivorCount = finishNestedAfterLateMaterialization(blocks, rowsToRead, positions, survivorCount);
+            }
 
             if (counters != null) {
                 counters.addRowsEmitted(survivorCount);
             }
-            return new Page(blocks);
+            return page(blocks, survivorCount);
         } catch (CircuitBreakingException e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;
@@ -4447,7 +4538,46 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return blockFactory.newConstantNullBlock(rowsToRead);
     }
 
+    /**
+     * Builds the element columns of a late-materialized batch into {@code blocks}, whose columns already hold only the
+     * filter's survivors, and returns the rows the page keeps. The element columns are built for every row of the batch
+     * and narrowed to the survivors here. Under {@code skip_row}, a survivor with an element value that cannot be
+     * converted is dropped from every block, as the standard path's row drops would; this path has none of its own, so
+     * the drops are left in {@link #lateMaterializationNestedDrops} for the error budget.
+     */
+    private int finishNestedAfterLateMaterialization(Block[] blocks, int rowsToRead, @Nullable int[] positions, int survivorCount) {
+        int columns = attributes.size();
+        boolean[] failedRows = rowDropHelper != null ? new boolean[rowsToRead] : null;
+        nested.finish(blocks, columns, failedRows == null ? null : row -> failedRows[row] = true);
+        if (positions != null) {
+            for (int b = columns; b < blocks.length; b++) {
+                blocks[b] = PageColumnReader.filterBlock(blocks[b], positions, survivorCount, blockFactory);
+            }
+        }
+        if (failedRows == null) {
+            return survivorCount;
+        }
+        int[] kept = new int[survivorCount];
+        int keptCount = 0;
+        for (int p = 0; p < survivorCount; p++) {
+            if (failedRows[positions == null ? p : positions[p]] == false) {
+                kept[keptCount++] = p;
+            }
+        }
+        if (keptCount == survivorCount) {
+            return survivorCount;
+        }
+        for (int b = 0; b < blocks.length; b++) {
+            blocks[b] = PageColumnReader.filterBlock(blocks[b], kept, keptCount, blockFactory);
+        }
+        lateMaterializationNestedDrops = survivorCount - keptCount;
+        return keptCount;
+    }
+
     private void validateListColumnsExhausted() {
+        if (nested != null) {
+            nested.validateExhausted();
+        }
         if (listColumnReaders == null) {
             return;
         }
@@ -4533,6 +4663,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
     @Override
     public void close() throws IOException {
+        if (nested != null) {
+            // First, and it cannot throw: the batch in progress is released whatever the rest of the close does
+            nested.close();
+        }
         closed.set(true);
         ticketAbandoned.set(true);
         pendingTicket = null;

@@ -75,7 +75,7 @@ public class ExternalParquetCollectionsIT extends AbstractExternalDataSourceIT {
 
     @Before
     public void requireNestedExpandOverDatasets() {
-        assumeTrue("NESTED_EXPAND over datasets is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND_DATASET.isEnabled());
+        assumeTrue("NESTED_EXPAND over datasets is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
     }
 
     @Override

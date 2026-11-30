@@ -5055,8 +5055,8 @@ public class EsqlCapabilities {
         OPTIONAL_FIELDS_LOAD_ALL_ROW(OPTIONAL_FIELDS_LOAD_ALL_V2.isEnabled()),
 
         /**
-         * {@code NESTED_EXPAND} turns one parent row into one row per object of a mapped nested field.
-         * Snapshot-only until the command is advertised.
+         * {@code NESTED_EXPAND} turns one parent row into one row per object of a mapped nested field, or per element of a
+         * dataset's list of structures. Snapshot-only until the command is advertised.
          */
         NESTED_EXPAND(Build.current().isSnapshot()),
 

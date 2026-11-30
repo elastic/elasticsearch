@@ -1319,6 +1319,29 @@ public abstract class ESIntegTestCase extends ESTestCase {
         );
     }
 
+    /// Same as [bumpClusterStateVersion] but returns the cluster state version that was applied.
+    public static long bumpClusterStateVersionAndGet() {
+        return safeAwait(
+            l -> internalCluster().getCurrentMasterNodeInstance(ClusterService.class)
+                .submitUnbatchedStateUpdateTask("bump cluster state version", new ClusterStateUpdateTask() {
+                    @Override
+                    public ClusterState execute(ClusterState currentState) {
+                        return ClusterState.builder(currentState).build();
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        l.onFailure(e);
+                    }
+
+                    @Override
+                    public void clusterStateProcessed(ClusterState initialState, ClusterState newState) {
+                        l.onResponse(newState.getVersion());
+                    }
+                })
+        );
+    }
+
     public static String getNodeId(String nodeName) {
         return internalCluster().getInstance(ClusterService.class, nodeName).localNode().getId();
     }

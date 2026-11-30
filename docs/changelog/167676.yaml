@@ -1,5 +1,0 @@
-area: Aggregations
-issues: []
-pr: 167676
-summary: Keep terms with `shard_min_doc_count` from being dropped by concurrent collection
-type: bug

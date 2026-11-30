@@ -34,6 +34,8 @@ import java.util.stream.Collectors;
  */
 final class GlibcErgonomics {
 
+    static final String MALLOC_TOP_PAD_ = "MALLOC_TOP_PAD_";
+    static final String MALLOC_MMAP_MAX_ = "MALLOC_MMAP_MAX_";
     static final String MALLOC_ARENA_MAX = "MALLOC_ARENA_MAX";
     static final String MALLOC_ARENA_TEST = "MALLOC_ARENA_TEST";
     static final String MALLOC_MMAP_THRESHOLD = "MALLOC_MMAP_THRESHOLD_";

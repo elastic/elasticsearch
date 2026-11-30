@@ -97,9 +97,9 @@ class ServerCli extends EnvironmentAwareCommand {
         new GlibcEnvLimits(0, 32L * 1024 * 1024),
         GlibcErgonomics.MALLOC_TRIM_THRESHOLD,
         new GlibcEnvLimits(0, Long.MAX_VALUE),
-        "MALLOC_TOP_PAD_",
+        GlibcErgonomics.MALLOC_TOP_PAD_,
         new GlibcEnvLimits(0, Long.MAX_VALUE),
-        "MALLOC_MMAP_MAX_",
+        GlibcErgonomics.MALLOC_MMAP_MAX_,
         new GlibcEnvLimits(0, Integer.MAX_VALUE)
     );
 

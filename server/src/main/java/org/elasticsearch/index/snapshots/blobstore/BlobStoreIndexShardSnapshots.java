@@ -315,8 +315,7 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
         return fromXContent(parser, newFileNameDeduplicator());
     }
 
-    static BlobStoreIndexShardSnapshots fromXContent(XContentParser parser, UnaryOperator<String> fileNameDeduplicator)
-        throws IOException {
+    static BlobStoreIndexShardSnapshots fromXContent(XContentParser parser, UnaryOperator<String> fileNameDeduplicator) throws IOException {
         XContentParser.Token token = parser.currentToken();
         if (token == null) { // New parser
             token = parser.nextToken();

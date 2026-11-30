@@ -408,7 +408,7 @@ public final class DataSourceModule implements Closeable {
                     }
                     // The one place the build's capability reaches a reader: every reader core hands out derives from
                     // this one, and a reader does not consult the capabilities itself
-                    return real.create(s, bf).withNestedColumns(EsqlCapabilities.Cap.NESTED_EXPAND_DATASET.isEnabled());
+                    return real.create(s, bf).withNestedColumns(EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
                 };
                 formatReaderRegistry.registerLazy(format, delegating, settings, blockFactory);
                 for (String ext : spec.extensions()) {

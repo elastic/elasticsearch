@@ -6,6 +6,7 @@
  */
 
 apply plugin: 'elasticsearch.internal-es-plugin'
+apply plugin: 'elasticsearch.internal-yaml-rest-test'
 
 esplugin {
   name = 'x-pack-context-engine'
@@ -20,4 +21,25 @@ base {
 
 dependencies {
   compileOnly project(path: xpackModule('core'))
+  clusterModules project(':modules:data-streams')
+  // Required to support semantic_text fields in defined templates
+  clusterModules project(xpackModule('inference'))
+}
+
+restResources {
+  restApi {
+    include '_common', 'cluster', 'indices', 'index'
+  }
+}
+
+configurations {
+  basicRestSpecs {
+    attributes {
+      attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, ArtifactTypeDefinition.DIRECTORY_TYPE)
+    }
+  }
+}
+
+artifacts {
+  basicRestSpecs(new File(projectDir, "src/yamlRestTest/resources/rest-api-spec/test"))
 }

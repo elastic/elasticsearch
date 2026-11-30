@@ -679,19 +679,16 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         indexExistingDocument();
         ElasticsearchStatusException e = expectThrows(
             ElasticsearchStatusException.class,
-            () -> run(COLLIDING_ROWS + " | INTO " + DESTINATION + " WITH {\"collisions\": \"abort\"}").close()
-        );
-        assertThat(e.status(), equalTo(RestStatus.CONFLICT));
-        assertThat(
-            e.getMessage(),
             equalTo(
                 "INTO ["
                     + DESTINATION
                     + "] failed: [a]: version conflict, document already exists (current version [1]); "
                     + "to handle documents that already exist, use \"collisions\": \"keep\", "
                     + "or \"collisions\": \"replace\" (not supported on a data stream)"
-            )
+            ),
+            () -> run(COLLIDING_ROWS + " | INTO " + DESTINATION + " WITH {\"collisions\": \"abort\"}").close()
         );
+        assertThat(e.status(), equalTo(RestStatus.CONFLICT));
         assertReadBackWithIds("WHERE _id == \"a\" | KEEP k, l", List.of(List.of("old", 1L)));
     }
 
@@ -757,20 +754,20 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     public void testInvalidIdFailsTheQueryWithoutKeepGoing() {
         ElasticsearchStatusException e = expectThrows(
             ElasticsearchStatusException.class,
+            equalTo("INTO [" + DESTINATION + "] failed: if _id is specified it must not be empty"),
             () -> run(ROWS_WITH_INVALID_IDS + "| INTO " + DESTINATION + " WITH {\"keep_going\": false}").close()
         );
         assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
-        assertThat(e.getMessage(), equalTo("INTO [" + DESTINATION + "] failed: if _id is specified it must not be empty"));
         assertReadBack(List.of());
     }
 
     public void testReplaceOnAnExistingDataStreamIsRejected() {
         createDataStream();
-        VerificationException e = expectThrows(
+        expectThrows(
             VerificationException.class,
+            containsString("INTO collisions [replace] is not supported on data stream [" + DATA_STREAM + "]"),
             () -> run("ROW k = \"y\" | INTO " + DATA_STREAM + " WITH {\"collisions\": \"replace\"}").close()
         );
-        assertThat(e.getMessage(), containsString("INTO collisions [replace] is not supported on data stream [" + DATA_STREAM + "]"));
     }
 
     public void testKeepOnADataStreamCountsConflicts() {

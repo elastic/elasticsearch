@@ -554,9 +554,12 @@ public class IntoPageWriterTests extends ComputeTestCase {
             host.appendBytesRef(new BytesRef("h2"));
             page = new Page(id.build(), host.build());
         }
-        ElasticsearchStatusException e = expectThrows(ElasticsearchStatusException.class, () -> idWriter.consume(page));
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            containsString("must be single-valued, found [[a, b]]"),
+            () -> idWriter.consume(page)
+        );
         assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
-        assertThat(e.getMessage(), containsString("must be single-valued, found [[a, b]]"));
         assertThat(client.bulks, empty());
         assertThat(driverContext.breaker().getUsed(), equalTo(0L));
         assertThat(sink.failure(), sameInstance(e));

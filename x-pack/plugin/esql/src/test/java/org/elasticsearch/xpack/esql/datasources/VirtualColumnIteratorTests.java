@@ -230,6 +230,114 @@ public class VirtualColumnIteratorTests extends ESTestCase {
     }
 
     /**
+     * The element columns of a nested read after the data columns are carried after the output, not released as
+     * surplus, and the partition column takes its slot.
+     */
+    public void testTrailingBlocksFollowTheOutput() {
+        List<Attribute> fullOutput = List.of(partAttr("year", DataType.INTEGER), attr("emp_no", DataType.INTEGER));
+        VirtualColumnIterator it = new VirtualColumnIterator(
+            emptyDelegate(),
+            fullOutput,
+            Set.of("year"),
+            Map.of("year", 2024),
+            blockFactory,
+            2
+        );
+        Page dataPage = new Page(
+            blockFactory.newIntArrayVector(new int[] { 7, 8, 9 }, 3).asBlock(),
+            blockFactory.newIntArrayVector(new int[] { 2, 0, 1 }, 3).asBlock(),
+            blockFactory.newIntArrayVector(new int[] { 70, 80, 90 }, 3).asBlock()
+        );
+        Page result = it.inject(dataPage);
+        try {
+            assertEquals(4, result.getBlockCount());
+            assertEquals(2024, ((IntBlock) result.getBlock(0)).getInt(2));
+            assertEquals(9, ((IntBlock) result.getBlock(1)).getInt(2));
+            assertEquals(1, ((IntBlock) result.getBlock(2)).getInt(2));
+            assertEquals(90, ((IntBlock) result.getBlock(3)).getInt(2));
+            assertFalse(dataPage.getBlock(2).isReleased());
+        } finally {
+            result.releaseBlocks();
+        }
+    }
+
+    /**
+     * A record reference beside a nested read: the row position is a data column and keeps its slot, the record
+     * reference is built from it, and the element columns follow the whole output.
+     */
+    public void testTrailingBlocksBesideARecordReference() {
+        List<Attribute> fullOutput = List.of(
+            attr("emp_no", DataType.INTEGER),
+            attr(ColumnExtractor.ROW_POSITION_COLUMN, DataType.LONG),
+            partAttr(FileMetadataColumns.RECORD_REF, DataType.LONG)
+        );
+        VirtualColumnIterator it = new VirtualColumnIterator(
+            emptyDelegate(),
+            fullOutput,
+            Set.of(FileMetadataColumns.RECORD_REF),
+            Map.of(),
+            blockFactory,
+            1
+        );
+        Page dataPage = new Page(
+            blockFactory.newIntArrayVector(new int[] { 7, 8 }, 2).asBlock(),
+            blockFactory.newLongArrayVector(new long[] { 40L, 41L }, 2).asBlock(),
+            blockFactory.newIntArrayVector(new int[] { 3, 0 }, 2).asBlock()
+        );
+        Page result = it.inject(dataPage);
+        try {
+            assertEquals(4, result.getBlockCount());
+            assertEquals(8, ((IntBlock) result.getBlock(0)).getInt(1));
+            assertEquals(41L, ((LongBlock) result.getBlock(1)).getLong(1));
+            assertEquals(41L, ((LongBlock) result.getBlock(2)).getLong(1));
+            assertEquals(3, ((IntBlock) result.getBlock(3)).getInt(0));
+        } finally {
+            result.releaseBlocks();
+        }
+    }
+
+    /** Without partition columns a page of the data columns and the trailing blocks passes as it is. */
+    public void testTrailingBlocksWithoutPartitionColumns() {
+        List<Attribute> fullOutput = List.of(attr("emp_no", DataType.INTEGER));
+        VirtualColumnIterator it = new VirtualColumnIterator(emptyDelegate(), fullOutput, Set.of(), Map.of(), blockFactory, 2);
+        Page dataPage = new Page(
+            blockFactory.newIntArrayVector(new int[] { 7 }, 1).asBlock(),
+            blockFactory.newIntArrayVector(new int[] { 1 }, 1).asBlock(),
+            blockFactory.newIntArrayVector(new int[] { 70 }, 1).asBlock()
+        );
+        Page result = it.inject(dataPage);
+        try {
+            assertSame(dataPage, result);
+        } finally {
+            result.releaseBlocks();
+        }
+    }
+
+    /** A page that is not the data columns plus the trailing blocks is refused, and released, rather than trimmed. */
+    public void testTrailingBlocksRefuseAPageOfAnotherWidth() {
+        List<Attribute> fullOutput = List.of(partAttr("year", DataType.INTEGER), attr("emp_no", DataType.INTEGER));
+        for (int produced : new int[] { 2, 4 }) {
+            VirtualColumnIterator it = new VirtualColumnIterator(
+                emptyDelegate(),
+                fullOutput,
+                Set.of("year"),
+                Map.of("year", 2024),
+                blockFactory,
+                2
+            );
+            Block[] blocks = new Block[produced];
+            for (int b = 0; b < produced; b++) {
+                blocks[b] = blockFactory.newIntArrayVector(new int[] { b }, 1).asBlock();
+            }
+            IllegalStateException e = expectThrows(IllegalStateException.class, () -> it.inject(new Page(1, blocks)));
+            assertThat(e.getMessage(), equalTo("format reader produced " + produced + " blocks, projection expects 1 and 2 trailing"));
+            for (Block block : blocks) {
+                assertTrue(block.isReleased());
+            }
+        }
+    }
+
+    /**
      * Under deferred extraction the {@code _rowPosition} channel packs an extractor id above the file-local position.
      * {@code _file.record_ref} must answer the position alone, or the token would vary with how many extractors a
      * driver registered. Only Parquet packs anything there, so no end-to-end case reaches this.

@@ -480,7 +480,8 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
                     search.setJsonEntity("""
                         {"size":0,"track_total_hits":true}
                         """);
-                    final var response = ObjectPath.createFromResponse(client().performRequest(search));
+                    final var searchResponse = client().performRequest(search);
+                    final var response = ObjectPath.createFromResponse(searchResponse);
                     if (allShardsSucceeded(refresh) && allShardsSucceeded(response)) {
                         final long hits = ((Number) response.evaluate("hits.total.value")).longValue();
                         final long attemptedAfterSearch = attempted.getOrDefault(indexName, 0L);
@@ -502,7 +503,7 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
                             final var shards = new Request("GET", "/_cat/shards/" + indexName);
                             shards.addParameter("v", "true");
                             shards.addParameter("h", "shard,prirep,state,node");
-                            try (var singleNodeClient = buildSingleNodeClient()) {
+                            try (var singleNodeClient = buildSingleNodeClient(searchResponse.getHost())) {
                                 fail(message + "\nshards:\n" + catOutput(singleNodeClient, shards));
                             }
                         }
@@ -533,10 +534,8 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
             );
         }
 
-        /// Builds a client for a single random node with a short timeout, for best effort requests.
-        private RestClient buildSingleNodeClient() {
-            final var nodes = client().getNodes();
-            final var host = nodes.get(random.nextInt(nodes.size())).getHost();
+        /// Builds a client for a single node with a short timeout, for best effort requests.
+        private RestClient buildSingleNodeClient(HttpHost host) {
             final var settings = Settings.builder()
                 .put(restClientSettings())
                 .put(CLIENT_SOCKET_TIMEOUT, TimeValue.timeValueSeconds(5))

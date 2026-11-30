@@ -26,7 +26,7 @@ import java.util.function.LongSupplier;
 
 import static org.elasticsearch.core.Strings.format;
 
-public class IndexingFailuresDiagnosticListener implements IndexingOperationListener {
+public final class IndexingFailuresDiagnosticListener implements IndexingOperationListener {
 
     private static final Logger LOGGER = LogManager.getLogger(IndexingFailuresDiagnosticListener.class);
 

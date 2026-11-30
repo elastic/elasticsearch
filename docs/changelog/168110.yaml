@@ -1,0 +1,5 @@
+area: Authorization
+issues: []
+pr: 168110
+summary: Authorize rollover and resize aliases
+type: bug

@@ -325,8 +325,11 @@ public class DatasetRewriterTests extends ESTestCase {
     }
 
     /** A wildcard skips the datasets of a closed data source silently, as it skips a closed index: no warning, no error. */
-    /** The names come from the cluster state when the resolve action ran; a dataset created since is not in the query's snapshot. */
-    public void testDatasetCreatedAfterTheSnapshotIsLeftOut() {
+    /**
+     * The names come from the cluster state when the resolve action ran; a dataset created since is not in the query's snapshot.
+     * A wildcard skips it. A name the query gave fails, whether it is alone or next to a dataset that is in the snapshot.
+     */
+    public void testDatasetCreatedAfterTheSnapshotIsSkippedByAWildcardButNotWhenNamed() {
         DataSource parent = dataSource("s3_parent", Map.of());
         Dataset logsA = new Dataset("logs_a", new DataSourceReference("s3_parent"), "s3://a/", null, Map.of());
         Dataset logsB = new Dataset("logs_b", new DataSourceReference("s3_parent"), "s3://b/", null, Map.of());
@@ -347,10 +350,20 @@ public class DatasetRewriterTests extends ESTestCase {
 
         UnresolvedRelation named = relationOf("logs_b");
         DatasetRewriter.DatasetResolution namedResolution = resolve("logs_b", resolvedAgainst, Set.of("logs_b"));
-        assertSame(
-            named,
-            DatasetRewriter.rewrite(named, snapshot, Map.of(named, namedResolution), false, QueryPragmas.EMPTY, EsqlFlags.DEFAULTS)
+        VerificationException alone = expectThrows(
+            VerificationException.class,
+            () -> DatasetRewriter.rewrite(named, snapshot, Map.of(named, namedResolution), false, QueryPragmas.EMPTY, EsqlFlags.DEFAULTS)
         );
+        assertThat(alone.getMessage(), containsString("Unknown index [logs_b]"));
+
+        // Next to a dataset that is in the snapshot it must not answer with that one alone
+        UnresolvedRelation mixed = relationOf("logs_a,logs_b");
+        DatasetRewriter.DatasetResolution mixedResolution = resolve("logs_a,logs_b", resolvedAgainst, Set.of("logs_a", "logs_b"));
+        VerificationException next = expectThrows(
+            VerificationException.class,
+            () -> DatasetRewriter.rewrite(mixed, snapshot, Map.of(mixed, mixedResolution), false, QueryPragmas.EMPTY, EsqlFlags.DEFAULTS)
+        );
+        assertThat(next.getMessage(), containsString("Unknown index [logs_b]"));
     }
 
     public void testWildcardSkipsTheDatasetsOfAClosedDataSource() {

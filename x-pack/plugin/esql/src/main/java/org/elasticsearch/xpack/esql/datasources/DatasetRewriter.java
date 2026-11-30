@@ -420,8 +420,12 @@ public final class DatasetRewriter {
         List<String> datasetNames = new ArrayList<>();
         for (String name : resolution.resolvedExternalDatasets()) {
             if (datasets.get(name) == null) {
-                // Resolved from the cluster state at resolution time, but created after this query took its snapshot: not part of
-                // this query, as if it had been created a moment later.
+                // Resolved from the cluster state at resolution time, but created after this query took its snapshot. A wildcard
+                // skips it, as if it had been created a moment later. A name the query gave cannot be dropped silently: the
+                // other targets would answer alone, so it fails as an unknown index, like a lone FROM <name> does.
+                if (namedInRelation.contains(name)) {
+                    throw new VerificationException("Unknown index [" + name + "]");
+                }
                 continue;
             }
             if (isClosed(name, datasets, dataSources) == false) {

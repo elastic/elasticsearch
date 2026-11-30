@@ -89,7 +89,7 @@ bonus        | integer      | null          | computed       | null
 ;
 
 describeConflictingTypes
-required_capability: describe_original_types
+required_capability: column_metadata_describe_original_types
 required_capability: union_types
 
 FROM sample_data, sample_data_str
@@ -106,7 +106,7 @@ message        | keyword      | mapped         | null                   | null
 ;
 
 describePartiallyMappedFieldHasNoOriginalTypes
-required_capability: describe_original_types
+required_capability: column_metadata_describe_original_types
 required_capability: optional_fields_unmapped_load_null_fallback
 
 SET unmapped_fields="load"\;

@@ -12,13 +12,13 @@ required_capability: fix_promql_time_bucket_v2
 required_capability: promql_nested_aggregates
 required_capability: promql_without_grouping
 PROMQL index=k8s step=1h result=(sum without (pod, region) (avg_over_time(network.cost[1h])))
-| EVAL result = ROUND(result, 6), step = step, _timeseries = _timeseries
+| EVAL result = ROUND(result, 6)
 | SORT result;
 
-result:double | step:datetime            | _timeseries:keyword
-17.521234     | 2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}"
-18.032269     | 2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"
-20.769037     | 2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"
+step:datetime            | _timeseries:keyword         | result:double
+2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}" | 17.521234
+2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"    | 18.032269
+2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"      | 20.769037
 ;
 
 
@@ -29,13 +29,13 @@ required_capability: fix_promql_time_bucket_v2
 required_capability: promql_nested_aggregates
 required_capability: promql_without_grouping
 PROMQL index=k8s step=1h result=(sum(avg_over_time(network.cost[1h])) without (pod, region))
-| EVAL result = ROUND(result, 6), step = step, _timeseries = _timeseries
+| EVAL result = ROUND(result, 6)
 | SORT result;
 
-result:double | step:datetime            | _timeseries:keyword
-17.521234     | 2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}"
-18.032269     | 2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"
-20.769037     | 2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"
+step:datetime            | _timeseries:keyword         | result:double
+2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}" | 17.521234
+2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"    | 18.032269
+2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"      | 20.769037
 ;
 
 
@@ -46,13 +46,13 @@ required_capability: fix_promql_time_bucket_v2
 required_capability: promql_nested_aggregates
 required_capability: promql_without_grouping
 PROMQL index=k8s step=1h result=(sum without (pod, region,) (avg_over_time(network.cost[1h])))
-| EVAL result = ROUND(result, 6), step = step, _timeseries = _timeseries
+| EVAL result = ROUND(result, 6)
 | SORT result;
 
-result:double | step:datetime            | _timeseries:keyword
-17.521234     | 2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}"
-18.032269     | 2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"
-20.769037     | 2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"
+step:datetime            | _timeseries:keyword         | result:double
+2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}" | 17.521234
+2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"    | 18.032269
+2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"      | 20.769037
 ;
 
 
@@ -94,13 +94,13 @@ required_capability: fix_promql_time_bucket_v2
 required_capability: promql_nested_aggregates
 required_capability: promql_without_grouping
 PROMQL index=k8s step=1h result=(max without (pod, region) (avg_over_time(network.cost[1h])))
-| EVAL result = ROUND(result, 6), step = step, _timeseries = _timeseries
+| EVAL result = ROUND(result, 6)
 | SORT result;
 
-result:double | step:datetime            | _timeseries:keyword
-6.46875       | 2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}"
-7.262931      | 2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"
-8.375         | 2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"
+step:datetime            | _timeseries:keyword         | result:double
+2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}" | 6.46875
+2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"      | 7.262931
+2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"    | 8.375
 ;
 
 
@@ -111,13 +111,13 @@ required_capability: fix_promql_time_bucket_v2
 required_capability: promql_nested_aggregates
 required_capability: promql_without_grouping
 PROMQL index=k8s step=1h result=(min without (pod, region) (avg_over_time(network.cost[1h])))
-| EVAL result = ROUND(result, 6), step = step, _timeseries = _timeseries
+| EVAL result = ROUND(result, 6)
 | SORT result;
 
-result:double | step:datetime            | _timeseries:keyword
-4.070313      | 2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"
-5.182692      | 2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}"
-6.635417      | 2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"
+step:datetime            | _timeseries:keyword         | result:double
+2024-05-10T01:00:00.000Z | "{""cluster"":""prod""}"    | 4.070313
+2024-05-10T01:00:00.000Z | "{""cluster"":""staging""}" | 5.182692
+2024-05-10T01:00:00.000Z | "{""cluster"":""qa""}"      | 6.635417
 ;
 
 

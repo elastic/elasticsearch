@@ -12,13 +12,13 @@ required_capability: promql_without_grouping
 required_capability: fix_ts_block_loader_passthrough_aliasing
 required_capability: fix_promql_without_drops_metric_name
 PROMQL index=prometheus-k8s step=1h result=(sum without (pod, region) (avg_over_time(network.cost[1h])))
-| EVAL result = ROUND(result, 6), step = step, _timeseries = _timeseries
+| EVAL result = ROUND(result, 6)
 | SORT result;
 
-result:double | step:datetime            | _timeseries:keyword
-17.521234     | 2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""staging""}}"
-18.032269     | 2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""prod""}}"
-20.769037     | 2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""qa""}}"
+step:datetime            | _timeseries:keyword                      | result:double
+2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""staging""}}" | 17.521234
+2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""prod""}}"    | 18.032269
+2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""qa""}}"      | 20.769037
 ;
 
 // Postfix form of `without`; equivalent to prefix syntax.
@@ -30,13 +30,13 @@ required_capability: promql_without_grouping
 required_capability: fix_ts_block_loader_passthrough_aliasing
 required_capability: fix_promql_without_drops_metric_name
 PROMQL index=prometheus-k8s step=1h result=(sum(avg_over_time(network.cost[1h])) without (pod, region))
-| EVAL result = ROUND(result, 6), step = step, _timeseries = _timeseries
+| EVAL result = ROUND(result, 6)
 | SORT result;
 
-result:double | step:datetime            | _timeseries:keyword
-17.521234     | 2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""staging""}}"
-18.032269     | 2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""prod""}}"
-20.769037     | 2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""qa""}}"
+step:datetime            | _timeseries:keyword                      | result:double
+2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""staging""}}" | 17.521234
+2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""prod""}}"    | 18.032269
+2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""qa""}}"      | 20.769037
 ;
 
 // Accepts a trailing comma in the `without` label list.
@@ -48,13 +48,13 @@ required_capability: promql_without_grouping
 required_capability: fix_ts_block_loader_passthrough_aliasing
 required_capability: fix_promql_without_drops_metric_name
 PROMQL index=prometheus-k8s step=1h result=(sum without (pod, region,) (avg_over_time(network.cost[1h])))
-| EVAL result = ROUND(result, 6), step = step, _timeseries = _timeseries
+| EVAL result = ROUND(result, 6)
 | SORT result;
 
-result:double | step:datetime            | _timeseries:keyword
-17.521234     | 2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""staging""}}"
-18.032269     | 2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""prod""}}"
-20.769037     | 2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""qa""}}"
+step:datetime            | _timeseries:keyword                      | result:double
+2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""staging""}}" | 17.521234
+2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""prod""}}"    | 18.032269
+2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""qa""}}"      | 20.769037
 ;
 
 // Excludes a single label; preserves all others.
@@ -99,13 +99,13 @@ required_capability: promql_without_grouping
 required_capability: fix_ts_block_loader_passthrough_aliasing
 required_capability: fix_promql_without_drops_metric_name
 PROMQL index=prometheus-k8s step=1h result=(max without (pod, region) (avg_over_time(network.cost[1h])))
-| EVAL result = ROUND(result, 6), step = step, _timeseries = _timeseries
+| EVAL result = ROUND(result, 6)
 | SORT result;
 
-result:double | step:datetime            | _timeseries:keyword
-6.46875       | 2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""staging""}}"
-7.262931      | 2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""qa""}}"
-8.375         | 2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""prod""}}"
+step:datetime            | _timeseries:keyword                      | result:double
+2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""staging""}}" | 6.46875
+2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""qa""}}"      | 7.262931
+2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""prod""}}"    | 8.375
 ;
 
 // Basic aggregators with `without`: sum, max, min, count.
@@ -117,13 +117,13 @@ required_capability: promql_without_grouping
 required_capability: fix_ts_block_loader_passthrough_aliasing
 required_capability: fix_promql_without_drops_metric_name
 PROMQL index=prometheus-k8s step=1h result=(min without (pod, region) (avg_over_time(network.cost[1h])))
-| EVAL result = ROUND(result, 6), step = step, _timeseries = _timeseries
+| EVAL result = ROUND(result, 6)
 | SORT result;
 
-result:double | step:datetime            | _timeseries:keyword
-4.070313      | 2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""prod""}}"
-5.182692      | 2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""staging""}}"
-6.635417      | 2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""qa""}}"
+step:datetime            | _timeseries:keyword                      | result:double
+2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""prod""}}"    | 4.070313
+2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""staging""}}" | 5.182692
+2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""qa""}}"      | 6.635417
 ;
 
 // Basic aggregators with `without`: sum, max, min, count.

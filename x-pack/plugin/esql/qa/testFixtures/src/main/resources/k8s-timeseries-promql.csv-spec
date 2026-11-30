@@ -1025,11 +1025,11 @@ required_capability: promql_time
 required_capability: fix_promql_time_bucket_v2
 required_capability: fix_tstep_bucket_rounding
 PROMQL index=k8s step=1h start="2024-05-10T00:00:00.000Z" end="2024-05-10T01:00:00.000Z" result=(time() - sum(avg_over_time(network.cost[1h])))
-| EVAL result = ROUND(result, 6), step = step;
+| EVAL result = ROUND(result, 6);
 
 // time() at 01:00 = 1715302800; sum(avg_over_time) = 56.3225403... as before.
-result:double      | step:datetime
-1.71530274367746E9 | 2024-05-10T01:00:00.000Z
+step:datetime            | result:double
+2024-05-10T01:00:00.000Z | 1.71530274367746E9
 ;
 
 // A range query looks back one step, where Prometheus looks back five minutes (compatibility row 12): at 00:00 no
@@ -1040,19 +1040,19 @@ required_capability: fix_promql_time_bucket_v2
 required_capability: promql_time
 required_capability: fix_promql_drop_stored_metric_name
 PROMQL index=k8s step=1h start="2024-05-10T00:00:00.000Z" end="2024-05-10T01:00:00.000Z" result=(time() - network.cost)
-| EVAL result = ROUND(result, 6), step = step, _timeseries = _timeseries
+| EVAL result = ROUND(result, 6)
 | SORT _timeseries, step;
 
-result:double    | step:datetime            | _timeseries:keyword
-1.715302792125E9 | 2024-05-10T01:00:00.000Z | "{""cluster"":""prod"",""pod"":""one"",""region"":[""eu"",""us""]}"
-1.7153028E9      | 2024-05-10T01:00:00.000Z | "{""cluster"":""prod"",""pod"":""three"",""region"":[""eu"",""us""]}"
-1.71530278925E9  | 2024-05-10T01:00:00.000Z | "{""cluster"":""prod"",""pod"":""two"",""region"":[""eu"",""us""]}"
-1.71530279375E9  | 2024-05-10T01:00:00.000Z | "{""cluster"":""qa"",""pod"":""one""}"
-1.715302789125E9 | 2024-05-10T01:00:00.000Z | "{""cluster"":""qa"",""pod"":""three""}"
-1.715302790625E9 | 2024-05-10T01:00:00.000Z | "{""cluster"":""qa"",""pod"":""two""}"
-1.715302795375E9 | 2024-05-10T01:00:00.000Z | "{""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
-1.7153027905E9   | 2024-05-10T01:00:00.000Z | "{""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
-1.71530279825E9  | 2024-05-10T01:00:00.000Z | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+step:datetime            | _timeseries:keyword                                                   | result:double
+2024-05-10T01:00:00.000Z | "{""cluster"":""prod"",""pod"":""one"",""region"":[""eu"",""us""]}"   | 1.715302792125E9
+2024-05-10T01:00:00.000Z | "{""cluster"":""prod"",""pod"":""three"",""region"":[""eu"",""us""]}" | 1.7153028E9
+2024-05-10T01:00:00.000Z | "{""cluster"":""prod"",""pod"":""two"",""region"":[""eu"",""us""]}"   | 1.71530278925E9
+2024-05-10T01:00:00.000Z | "{""cluster"":""qa"",""pod"":""one""}"                                | 1.71530279375E9
+2024-05-10T01:00:00.000Z | "{""cluster"":""qa"",""pod"":""three""}"                              | 1.715302789125E9
+2024-05-10T01:00:00.000Z | "{""cluster"":""qa"",""pod"":""two""}"                                | 1.715302790625E9
+2024-05-10T01:00:00.000Z | "{""cluster"":""staging"",""pod"":""one"",""region"":""us""}"         | 1.715302795375E9
+2024-05-10T01:00:00.000Z | "{""cluster"":""staging"",""pod"":""three"",""region"":""us""}"       | 1.7153027905E9
+2024-05-10T01:00:00.000Z | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"         | 1.71530279825E9
 ;
 
 post_processing_stats_global

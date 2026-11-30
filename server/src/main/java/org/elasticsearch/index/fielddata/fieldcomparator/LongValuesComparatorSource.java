@@ -141,12 +141,9 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
                     @Override
                     protected XNumericComparator<Long>.CompetitiveDISIBuilder buildCompetitiveDISIBuilder(LeafReaderContext context)
                         throws IOException {
-                        if (alwaysMatchTailQuery == false || segmentSortedByDescTimestamp(context) == false
-                        // Documents without a value sort last, so they can fill the end of the segment
-                            || allDocsHaveValue(context.reader(), fieldname) == false
-                        // The segment order uses one value of a multi-valued document, the sort can use another. The timestamp mapper
-                        // rejects new multi-valued documents, but an index migrated into a data stream can have multiple values.
-                            || isSingleValued(context) == false) {
+                        if (alwaysMatchTailQuery == false
+                            || segmentSortedByDescTimestamp(context) == false
+                            || allDocsHaveExactlyOneValue(context, fieldname) == false) {
                             return super.buildCompetitiveDISIBuilder(context);
                         }
                         int maxDoc = context.reader().maxDoc();
@@ -269,10 +266,6 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
         };
     }
 
-    private boolean isSingleValued(LeafReaderContext context) {
-        return loadDocValues(context).isSingleton();
-    }
-
     private static boolean firstAndLastDocumentsHaveValue(SortedSetDocValues values, int maxDoc) throws IOException {
         return values.advanceExact(0) && values.advanceExact(maxDoc - 1);
     }
@@ -297,7 +290,21 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
         return false;
     }
 
-    // Whether every document of the segment has a value for the field, false if that can't be determined cheaply.
+    /**
+     * Whether every document of the segment has exactly one value for the field, false if that can't be determined cheaply.
+     * <p>
+     * The tail holds the best hits only then. Documents without a value sort last, so they can fill the end of the segment. And the
+     * segment order uses one value of a multi-valued document while the sort can use another. The data stream timestamp mapper rejects
+     * both for new documents, but an index that got the mapper later can have old documents with no value or with many.
+     */
+    private boolean allDocsHaveExactlyOneValue(LeafReaderContext context, String field) throws IOException {
+        LeafReader reader = context.reader();
+        if (allDocsHaveValue(reader, field) == false) {
+            return false;
+        }
+        return loadDocValues(context).isSingleton();
+    }
+
     private static boolean allDocsHaveValue(LeafReader reader, String field) throws IOException {
         DocValuesSkipper skipper = DocValuesSkippers.get(reader, field);
         if (skipper != null) {

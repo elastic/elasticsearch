@@ -371,3 +371,18 @@ result:double | step:datetime            | _timeseries:keyword
 20.25         | 2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""qa""}}"
 9.5           | 2024-05-10T01:00:00.000Z | "{""labels"":{""cluster"":""staging"",""region"":""us""}}"
 ;
+
+// A without drops a __name__ a function derives: count_values outputs only __name__, so every series falls in one group.
+sum_without_drops_derived_metric_name
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: promql_without_grouping
+required_capability: promql_count_values
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: fix_promql_without_drops_metric_name
+PROMQL index=prometheus-k8s step=1h start="2024-05-10T00:00:00.000Z" end="2024-05-10T01:00:00.000Z" result=(sum without (pod) (count_values("__name__", network.cost)))
+| SORT step;
+
+result:double | step:datetime
+9.0           | 2024-05-10T01:00:00.000Z
+;

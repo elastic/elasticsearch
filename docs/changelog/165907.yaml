@@ -1,20 +1,5 @@
 area: Search
-breaking:
-  area: Logging
-  details: >-
-    Float vectors in logged queries are no longer written as arrays of numbers. The new dynamic cluster setting
-    `elasticsearch.querylog.vector_format` controls how they are written: `elided` (the default) logs an empty array,
-    `base64` logs the big-endian float32 bytes of the vector as a base64 string, and `array` logs JSON numbers as before.
-    The setting applies to the vectors in the query DSL, including those in retrievers, collapse, highlight and top_hits.
-    ES|QL named parameters, ES|QL literal vectors and `script_score` params are logged as written.
-  impact: >-
-    Clusters with query logging enabled stop logging the contents of float query vectors after upgrading, without any
-    configuration change. Anything that reads or replays logged vectors must set `elasticsearch.querylog.vector_format`
-    to `array` to keep the previous output, or `base64` for a compact encoding. Replaying a `base64` logged vector
-    against a `byte` or `bit` field is not supported.
-  notable: false
-  title: Query logs no longer include float vector values by default
 issues: []
 pr: 165907
-summary: Add option to log float vectors as base64 or elide them completely
-type: breaking
+summary: Log float vectors as base64 encoded
+type: enhancement

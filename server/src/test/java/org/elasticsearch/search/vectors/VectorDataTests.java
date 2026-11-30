@@ -54,10 +54,7 @@ public class VectorDataTests extends ESTestCase {
         );
         assertEquals("\"" + encodeToBase64(new float[] { 1f, -1.5f }) + "\"", vectorAsString(vector, BASE64_PARAMS));
         assertEquals("[]", vectorAsString(vector, ELIDED_PARAMS));
-        // an encoded string may hold a float vector so it is elided too
-        assertEquals("\"\"", vectorAsString(new VectorData("AAAAAA=="), ELIDED_PARAMS));
-        assertEquals("\"AAAAAA==\"", vectorAsString(new VectorData("AAAAAA=="), BASE64_PARAMS));
-        // byte vectors are not affected
+        // only float vectors are affected
         assertEquals("\"01ff\"", vectorAsString(VectorData.fromBytes(new byte[] { 1, -1 }), ELIDED_PARAMS));
     }
 

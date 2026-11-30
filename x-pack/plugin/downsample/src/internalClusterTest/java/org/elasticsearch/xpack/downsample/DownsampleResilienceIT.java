@@ -69,6 +69,10 @@ import static org.hamcrest.Matchers.not;
  * The tests control the operation with {@link DownsampleDisruptionPlugin}, which parks or fails the actions it is made of, and
  * then assert that the downsample index is complete and identical to the result of a downsample of the same source that ran
  * without disruption.
+ * <p>
+ * Some disruptions make the downsample request fail. The API is designed to be retried in that case: a retry picks up the
+ * downsample index left behind by the failed attempt. The tests that expect a failure retry the request, the others require
+ * the original request to succeed.
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0, numClientNodes = 0)
 public class DownsampleResilienceIT extends DownsamplingIntegTestCase {

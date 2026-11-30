@@ -12,6 +12,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -23,6 +24,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Gre
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.CarryLoadedColumnsToSource;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsStatsQueryExec;
+import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
@@ -42,6 +44,7 @@ import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
@@ -287,6 +290,237 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
         assertThat(source(plan).residualFilter(), nullValue());
     }
 
+    public void testAnEvalOverFieldsMovesIntoTheSourceAsAComputedColumn() {
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | eval x = emp_no + salary | stats s = sum(x)");
+
+        assertFalse(plan.anyMatch(EvalExec.class::isInstance));
+        assertThat(computed(plan), contains("x"));
+        assertThat(source(plan).output().stream().map(Attribute::name).toList(), hasItem("x"));
+    }
+
+    public void testTheComputedColumnsComeAfterTheCarriedColumns() {
+        PhysicalPlan plan = withPass.plan(
+            "from test | where emp_no > salary | eval x = emp_no + salary | stats s = sum(x), m = max(emp_no), t = sum(salary)"
+        );
+
+        List<String> output = source(plan).output().stream().map(Attribute::name).toList();
+        assertThat(output.subList(output.size() - 3, output.size()), containsInAnyOrder("emp_no", "salary", "x"));
+        assertThat(output.get(output.size() - 1), is("x"));
+        assertThat(carried(plan), containsInAnyOrder("emp_no", "salary"));
+    }
+
+    public void testFieldsOnlyTheEvalReadsAreNotExtractedAfterTheSource() {
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | eval x = emp_no + salary | stats s = sum(x)");
+
+        assertThat(computed(plan), contains("x"));
+        assertThat(carried(plan), is(empty()));
+        assertFalse(plan.anyMatch(FieldExtractExec.class::isInstance));
+    }
+
+    public void testAFieldTheEvalReadsAndTheFilterDoesNotIsReadByTheSource() {
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | eval x = languages + 1 | stats s = sum(x)");
+
+        assertThat(computed(plan), contains("x"));
+        assertThat(extracted(plan), is(empty()));
+    }
+
+    public void testAFieldOnlyTheEvalReadsAndTheQueryKeepsIsCarriedByTheSource() {
+        PhysicalPlan plan = withPass.plan(
+            "from test | where emp_no > salary | eval x = languages + 1 | stats s = sum(x), m = max(languages)"
+        );
+
+        assertThat(computed(plan), contains("x"));
+        assertThat(carried(plan), contains("languages"));
+        assertThat(extracted(plan), is(empty()));
+    }
+
+    public void testSeveralAliasesOverFieldsMoveTogether() {
+        PhysicalPlan plan = withPass.plan(
+            "from test | where emp_no > salary | eval x = emp_no + 1, y = salary * 2 | stats sx = sum(x), sy = sum(y)"
+        );
+
+        assertFalse(plan.anyMatch(EvalExec.class::isInstance));
+        assertThat(computed(plan), contains("x", "y"));
+    }
+
+    public void testAnEvalWhoseAliasReadsAnotherAliasStaysInThePlan() {
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | eval x = emp_no + 1, y = x * 2 | stats sy = sum(y)");
+
+        assertTrue(plan.anyMatch(EvalExec.class::isInstance));
+        assertThat(computed(plan), is(empty()));
+    }
+
+    public void testAnEvalOverAFieldTheSourceCannotLoadStaysInThePlan() {
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | eval x = length(gender) | stats s = sum(x)");
+
+        assertTrue(plan.anyMatch(EvalExec.class::isInstance));
+        assertThat(computed(plan), is(empty()));
+    }
+
+    public void testAnEvalThatFieldExtractionRunsAsABlockLoaderFunctionIsNotComputedByTheSource() {
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | eval x = length(first_name) | stats s = sum(x)");
+
+        assertThat(computed(plan), is(empty()));
+    }
+
+    public void testAFilterFreeEvalMovesIntoTheSourceAndStartsAPass() {
+        PhysicalPlan plan = withPass.plan("from test | eval x = emp_no + salary | stats s = sum(x)");
+
+        assertFalse(plan.anyMatch(EvalExec.class::isInstance));
+        assertThat(computed(plan), contains("x"));
+        assertThat(source(plan).residualFilter(), nullValue());
+        assertTrue(source(plan).runsPass());
+    }
+
+    public void testAFilterFreeEvalWhoseFilterLuceneRunsMovesIntoTheSource() {
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > 10 | eval x = emp_no + 1 | stats s = sum(x)");
+
+        assertFalse(plan.anyMatch(EvalExec.class::isInstance));
+        assertThat(computed(plan), contains("x"));
+        assertThat(source(plan).residualFilter(), nullValue());
+    }
+
+    public void testAFieldOnlyAFilterFreeEvalAndTheStatsReadIsCarriedByTheSource() {
+        PhysicalPlan plan = withPass.plan("from test | eval x = languages + 1 | stats s = sum(x), m = max(languages)");
+
+        assertThat(computed(plan), contains("x"));
+        assertThat(carried(plan), contains("languages"));
+        assertThat(extracted(plan), is(empty()));
+    }
+
+    public void testAFilterFreeEvalBelowATopNMovesIntoTheSource() {
+        PhysicalPlan plan = withPass.plan("from test | eval x = emp_no + salary | sort x | limit 10 | keep x");
+
+        assertThat(computed(plan), contains("x"));
+        assertTrue(plan.anyMatch(TopNExec.class::isInstance));
+    }
+
+    public void testAFilterFreeEvalWithNeitherAStatsNorATopNFollowingItStaysAboveTheLimit() {
+        PhysicalPlan plan = withPass.plan("from test | eval x = emp_no + 1 | keep x");
+
+        assertTrue(plan.anyMatch(EvalExec.class::isInstance));
+        assertThat(computed(plan), is(empty()));
+        assertFalse(source(plan).runsPass());
+    }
+
+    public void testAFilterFreeEvalWhoseAliasReadsAnotherAliasStaysInThePlan() {
+        PhysicalPlan plan = withPass.plan("from test | eval x = emp_no + 1, y = x * 2 | stats sy = sum(y)");
+
+        assertTrue(plan.anyMatch(EvalExec.class::isInstance));
+        assertThat(computed(plan), is(empty()));
+        assertFalse(source(plan).runsPass());
+    }
+
+    public void testAFilterFreeEvalOverAFieldTheSourceCannotLoadStaysInThePlan() {
+        PhysicalPlan plan = withPass.plan("from test | eval x = length(gender) | stats s = sum(x)");
+
+        assertTrue(plan.anyMatch(EvalExec.class::isInstance));
+        assertFalse(source(plan).runsPass());
+    }
+
+    public void testAFilterFreeEvalAboveASortStaysInThePlan() {
+        PhysicalPlan plan = withPass.plan("from test | sort emp_no | limit 10 | eval x = salary + 1 | stats s = sum(x)");
+
+        assertTrue(plan.anyMatch(EvalExec.class::isInstance));
+        assertFalse(source(plan).runsPass());
+    }
+
+    public void testAFilterFreeEvalOverASourceThatScoresStaysInThePlan() {
+        PhysicalPlan plan = withPass.plan("from test metadata _score | eval x = emp_no + 1 | stats s = sum(x), m = max(_score)");
+
+        assertTrue(plan.anyMatch(EvalExec.class::isInstance));
+        assertFalse(source(plan).runsPass());
+    }
+
+    public void testWithoutThePragmaAFilterFreeEvalStaysInThePlan() {
+        PhysicalPlan plan = plannerOptimizer.plan("from test | eval x = emp_no + salary | stats s = sum(x)");
+
+        assertTrue(plan.anyMatch(EvalExec.class::isInstance));
+        assertFalse(source(plan).runsPass());
+    }
+
+    public void testAFilterOverAFilterFreeComputedColumnStaysAboveTheSource() {
+        PhysicalPlan plan = withPass.plan("from test | eval x = salary + 1 | where emp_no > x | stats s = sum(emp_no)");
+
+        assertThat(computed(plan), contains("x"));
+        assertTrue(plan.anyMatch(FilterExec.class::isInstance));
+        assertThat(source(plan).residualFilter(), nullValue());
+    }
+
+    public void testACountAboveAFilterFreeEvalKeepsTheNativeCount() {
+        PhysicalPlan plan = withPass.plan("from test | eval x = emp_no + 1 | stats c = count(*)");
+
+        List<EsStatsQueryExec> stats = plan.collect(EsStatsQueryExec.class);
+        assertThat(stats, hasSize(1));
+        assertThat(stats.get(0).residualFilter(), nullValue());
+        assertFalse(plan.anyMatch(EsQueryExec.class::isInstance));
+        assertFalse(plan.anyMatch(EvalExec.class::isInstance));
+    }
+
+    public void testACountBesideAnAggregateOverAFilterFreeEvalCountsInTheRowSource() {
+        PhysicalPlan plan = withPass.plan("from test | eval x = emp_no + 1 | stats c = count(*), s = sum(x)");
+
+        assertFalse(plan.anyMatch(EsStatsQueryExec.class::isInstance));
+        assertThat(computed(plan), contains("x"));
+    }
+
+    public void testWithoutThePragmaAnEvalStaysInThePlan() {
+        PhysicalPlan plan = plannerOptimizer.plan("from test | where emp_no > salary | eval x = emp_no + salary | stats s = sum(x)");
+
+        assertTrue(plan.anyMatch(EvalExec.class::isInstance));
+        assertThat(computed(plan), is(empty()));
+    }
+
+    public void testAnEvalAboveALimitStaysInThePlan() {
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | limit 10 | eval x = emp_no + salary | stats s = sum(x)");
+
+        assertThat(source(plan).limit(), notNullValue());
+        assertTrue(plan.anyMatch(EvalExec.class::isInstance));
+        assertThat(computed(plan), is(empty()));
+    }
+
+    public void testAnEvalAboveASortStaysInThePlan() {
+        PhysicalPlan plan = withPass.plan(
+            "from test | where emp_no > salary | sort emp_no | limit 10 | eval x = salary + 1 | stats s = sum(x)"
+        );
+
+        assertTrue(plan.anyMatch(EvalExec.class::isInstance));
+        assertThat(computed(plan), is(empty()));
+    }
+
+    public void testAFilterOverAComputedColumnStaysAboveTheSource() {
+        PhysicalPlan plan = withPass.plan(
+            "from test | where emp_no > salary | eval x = salary + 1 | where emp_no > x | stats s = sum(emp_no)"
+        );
+
+        assertThat(computed(plan), contains("x"));
+        assertTrue(plan.anyMatch(FilterExec.class::isInstance));
+        assertThat(source(plan).residualFilter().toString(), is("emp_no > salary"));
+    }
+
+    public void testAnEvalThatReadsAMetadataFieldStaysInThePlan() {
+        PhysicalPlan plan = withPass.plan(
+            "from test metadata _index | where emp_no > salary | eval x = concat(_index, \"a\") | stats m = max(x)"
+        );
+
+        assertTrue(plan.anyMatch(EvalExec.class::isInstance));
+        assertThat(computed(plan), is(empty()));
+    }
+
+    public void testAnEvalAfterAnAggregationStaysInThePlan() {
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | stats s = sum(salary) | eval x = s + 1");
+
+        assertTrue(plan.anyMatch(EvalExec.class::isInstance));
+        assertThat(computed(plan), is(empty()));
+    }
+
+    public void testAnEvalBelowATopNMovesIntoTheSource() {
+        PhysicalPlan plan = withPass.plan("from test | where emp_no > salary | eval x = emp_no + salary | sort x | limit 10 | keep x");
+
+        assertThat(computed(plan), contains("x"));
+        assertTrue(plan.anyMatch(TopNExec.class::isInstance));
+    }
+
     private static List<String> shape(PhysicalPlan plan) {
         List<String> classes = new ArrayList<>();
         plan.forEachDown(node -> classes.add(node.getClass().getSimpleName()));
@@ -315,6 +549,10 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
 
     private static List<String> carried(PhysicalPlan plan) {
         return source(plan).carriedColumns().stream().map(Attribute::name).toList();
+    }
+
+    private static List<String> computed(PhysicalPlan plan) {
+        return source(plan).computedColumns().stream().map(Alias::name).toList();
     }
 
     private static List<String> extracted(PhysicalPlan plan) {

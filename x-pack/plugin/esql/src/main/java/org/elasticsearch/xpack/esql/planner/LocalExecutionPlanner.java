@@ -899,7 +899,9 @@ public class LocalExecutionPlanner {
             statsQuery.limit()
         );
         if (statsQuery.residualFilter() != null && stat instanceof EsStatsQueryExec.BasicStat basic) {
-            luceneFactory.runPass(esProvider.passSource(basic.filter(statsQuery.query()), statsQuery.residualFilter(), List.of(), context));
+            luceneFactory.runPass(
+                esProvider.passSource(basic.filter(statsQuery.query()), statsQuery.residualFilter(), List.of(), List.of(), context)
+            );
         }
 
         Layout.Builder layout = new Layout.Builder();

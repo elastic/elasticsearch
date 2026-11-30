@@ -85,6 +85,7 @@ import org.elasticsearch.search.lookup.SearchLookup;
 import org.elasticsearch.search.lookup.SourceFilter;
 import org.elasticsearch.search.sort.SortAndFormats;
 import org.elasticsearch.search.sort.SortBuilder;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -593,18 +594,25 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
     private record PassExpression(ExpressionEvaluator.Factory evaluator, List<String> fields) {}
 
     private PassSource passSource(EsQueryExec esQueryExec, LocalExecutionPlannerContext context) {
-        return passSource(esQueryExec.query(), esQueryExec.residualFilter(), esQueryExec.carriedColumns(), context);
+        return passSource(
+            esQueryExec.query(),
+            esQueryExec.residualFilter(),
+            esQueryExec.carriedColumns(),
+            esQueryExec.computedColumns(),
+            context
+        );
     }
 
     /**
      * The pass a source stage runs over the docs its Lucene {@code queryBuilder} matches: it evaluates {@code residual}, if there is
-     * one, on each batch of docs and loads {@code carriedColumns} for the docs that pass. Every driver builds its own pass, with its
-     * own evaluators and column readers. A count source passes no carried columns.
+     * one, on each batch of docs, loads {@code carriedColumns} and evaluates {@code computedColumns} for the docs that pass. Every
+     * driver builds its own pass, with its own evaluators and column readers. A count source passes neither.
      */
     public PassSource passSource(
         @Nullable QueryBuilder queryBuilder,
         @Nullable Expression residual,
         List<FieldAttribute> carriedColumns,
+        List<Alias> computedColumns,
         LocalExecutionPlannerContext context
     ) {
         // One stage for each conjunct, the ones that read fewer fields first, so a field a later conjunct reads is loaded only for the docs
@@ -621,6 +629,11 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         for (Expression conjunct : conjuncts) {
             conjunctStages.add(passExpression(conjunct, readers, nullsFiltered, context));
         }
+        List<PassExpression> computed = new ArrayList<>();
+        for (Alias alias : computedColumns) {
+            computed.add(passExpression(alias.child(), readers, nullsFiltered, context));
+        }
+        List<ElementType> computedTypes = computedColumns.stream().map(alias -> PlannerUtils.toElementType(alias.dataType())).toList();
         List<String> carriedNames = new ArrayList<>(carriedColumns.size());
         for (FieldAttribute attribute : carriedColumns) {
             carriedNames.add(registerReader(attribute, readers, nullsFiltered));
@@ -635,7 +648,14 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 PassExpression conjunct = conjunctStages.get(i);
                 stages[i] = new ExpressionStage(conjunct.evaluator().get(driverContext), conjunct.fields());
             }
-            return new SourcePass(new AndStage(stages), reader, carriedNames, carriedTypes);
+            List<SourcePass.ComputedColumn> columns = new ArrayList<>(computed.size());
+            for (int i = 0; i < computed.size(); i++) {
+                PassExpression expression = computed.get(i);
+                columns.add(
+                    new SourcePass.ComputedColumn(expression.evaluator().get(driverContext), expression.fields(), computedTypes.get(i))
+                );
+            }
+            return new SourcePass(new AndStage(stages), reader, carriedNames, carriedTypes, columns);
         }, SOURCE_PASS_WINDOW_SIZE, residual == null ? "no residual filter" : residual.toString());
     }
 

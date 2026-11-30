@@ -274,11 +274,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testSourceRelocationAndTargetRestart
   issue: https://github.com/elastic/elasticsearch/issues/153173
-- class: org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingServiceIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testCacheIsWarmedBeforeSearchShardRecoveryWhenVBCCGetsUploaded
-  issue: https://github.com/elastic/elasticsearch/issues/153406
 - class: org.elasticsearch.xpack.transform.transforms.TransformIndexerStateTests
   tasks:
   - :x-pack:plugin:transform:test

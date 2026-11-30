@@ -5235,7 +5235,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                         case BINARY, FIXED_LEN_BYTE_ARRAY -> ParquetColumnDecoding.unscaledToBigInteger(cr.getBinary().getBytes());
                         default -> throw new IllegalArgumentException("Unexpected DECIMAL backing type: " + info.parquetType());
                     };
-                    values[i] = new java.math.BigDecimal(unscaled, scale).doubleValue();
+                    values[i] = ParquetColumnDecoding.decimalToDouble(unscaled, scale);
                 }
                 cr.consume();
             }

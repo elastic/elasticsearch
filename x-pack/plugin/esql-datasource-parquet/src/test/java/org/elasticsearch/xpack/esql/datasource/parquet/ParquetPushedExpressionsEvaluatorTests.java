@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPatt
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
+import org.elasticsearch.xpack.esql.expression.MultivalueLiteralWithNulls;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCompare;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvGreater;
@@ -2842,11 +2843,13 @@ public class ParquetPushedExpressionsEvaluatorTests extends ESTestCase {
         );
     }
 
-    public void testMvIntersectsMaskIgnoresANullInTheSet() {
-        Literal set = new Literal(Source.EMPTY, Arrays.asList(30L, 50L, null), DataType.LONG);
+    public void testMvIntersectsDeclinesASetWithNullElements() {
+        // A list holding a null is not a Literal but a MultivalueLiteralWithNulls, which the reader must decline.
+        Map<String, Block> blocks = tenNullThirtyFortyFifty();
+        MultivalueLiteralWithNulls set = new MultivalueLiteralWithNulls(Source.EMPTY, Arrays.asList(30L, 50L, null), DataType.LONG);
         Expression mv = new MvIntersects(Source.EMPTY, attr("x", DataType.LONG), set);
-        assertMask(mv, new int[] { 2, 4 });
-        assertMask(new Not(Source.EMPTY, mv), new int[] { 0, 1, 3 });
+        assertNull(new ParquetPushedExpressions(List.of(mv)).evaluateFilter(blocks, 5, new WordMask()));
+        assertNull(new ParquetPushedExpressions(List.of(new Not(Source.EMPTY, mv))).evaluateFilter(blocks, 5, new WordMask()));
     }
 
     public void testMvGreaterReadsIncludeBoundExactly() {

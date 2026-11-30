@@ -6,6 +6,7 @@
  */
 
 module org.elasticsearch.xpack.contextengine {
+    requires org.elasticsearch.base;
     requires org.elasticsearch.server;
     requires org.elasticsearch.xcontent;
     requires org.elasticsearch.xcore;

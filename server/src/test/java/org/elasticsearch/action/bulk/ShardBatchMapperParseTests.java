@@ -1139,7 +1139,7 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
                         Level.WARN,
                         "columnar batch mapping failed on .*",
                         UnsupportedOperationException.class,
-                        "mapColumnBatch: nullability=false field [f] has a null or absent value"
+                        "mapColumnBatch: nullability=false field [f] is absent from the ESCF schema"
                     )
                 );
             }
@@ -1181,9 +1181,135 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
                             Level.WARN,
                             "columnar batch mapping failed on .*",
                             UnsupportedOperationException.class,
-                            "mapColumnBatch: nullability=false field [f.raw] has a null or absent value"
+                            "mapColumnBatch: nullability=false field [f.raw] is absent from the ESCF schema"
                         )
                     );
+                }
+            }
+        } finally {
+            closeShards(shard);
+        }
+    }
+
+    public void testGroupKeysOnlyInDocsOfOtherShardStayColumnar() throws IOException {
+        final String mapping = """
+            {
+              "dynamic": "strict",
+              "properties": {
+                "loc": { "type": "geo_point" },
+                "g": { "type": "keyword" }
+              }
+            }""";
+        // the batch path takes only the lat and lon keys of a geo_point
+        assertOtherShardDocCausesNoFallback(mapping, doc("loc", Map.of("type", "Point", "coordinates", List.of(1.5, 2.5)), "g", "other"));
+    }
+
+    public void testUnmappedFieldOnlyInDocsOfOtherShardStaysColumnar() throws IOException {
+        final String mapping = """
+            {
+              "dynamic": "true",
+              "properties": {
+                "g": { "type": "keyword" }
+              }
+            }""";
+        assertOtherShardDocCausesNoFallback(mapping, doc("unmapped", randomLong(), "g", "other"));
+    }
+
+    // Asserts that the batch path refuses the leaves of otherShardDoc, and that a shard without such a document still takes that path.
+    private void assertOtherShardDocCausesNoFallback(String mapping, BytesReference otherShardDoc) throws IOException {
+        IndexShard shard = newShardWithMapping(mapping, COLUMNAR_SETTINGS);
+        try {
+            final BulkItemRequest[] items = new BulkItemRequest[randomIntBetween(1, 5)];
+            try (SourceBatch batch = encodeWithOtherShardDoc(items, otherShardDoc)) {
+                assertNull(
+                    "the batch path must refuse the schema with the leaves of the other shard",
+                    ShardBatchMapper.resolveMappers(batch.schema(), shard.mapperService().mappingLookup(), shard.indexSettings())
+                );
+                final EngineBatch result = mapBatchWithKindGate(shard, items, batch);
+                assertNotNull("leaves that only documents of another shard have must not cause columnar fallback", result);
+
+                final MappedColumns mc = result.columns();
+                mc.fillPrimaryTerm(1L);
+                for (int doc = 0; doc < items.length; doc++) {
+                    mc.setSeqNo(doc, doc);
+                    mc.setVersion(doc, 1L);
+                }
+                final MappedColumns.RowCursor cursor = mc.rowCursor();
+                for (int doc = 0; doc < items.length; doc++) {
+                    cursor.advance();
+                    final List<IndexableField> fields = cursor.fields();
+                    assertTrue("doc [" + doc + "]", fields.stream().anyMatch(fld -> "g".equals(fld.name())));
+                    assertTrue("doc [" + doc + "]", fields.stream().allMatch(fld -> "g".equals(fld.name()) || fld.name().startsWith("_")));
+                }
+            }
+        } finally {
+            closeShards(shard);
+        }
+    }
+
+    public void testChunkOfBatchWithFieldOnlyInDocsOfOtherShard() throws IOException {
+        final String mapping = """
+            {
+              "dynamic": "strict",
+              "properties": {
+                "f": { "type": "boolean" },
+                "g": { "type": "keyword", "multi_value": false }
+              }
+            }""";
+
+        IndexShard shard = newShardWithMapping(mapping, COLUMNAR_SETTINGS);
+        try (EscfEncoder encoder = new EscfEncoder()) {
+            // the other shard is first, so that the column of f is before the column of g
+            encoder.addDocument(doc("f", true, "g", "other"), XContentType.JSON, 1);
+            final BulkItemRequest[] items = new BulkItemRequest[randomIntBetween(3, 8)];
+            for (int doc = 0; doc < items.length; doc++) {
+                items[doc] = new BulkItemRequest(doc, indexRequest("doc" + doc));
+                encoder.addDocument(doc("g", "v" + doc), XContentType.JSON, 0);
+            }
+            try (SourceBatch batch = encoder.buildPartition(0)) {
+                assertEquals("f", batch.schema().getFullPath(0));
+                final BatchMapperResolution resolution = ShardBatchMapper.resolveMappers(
+                    batch,
+                    shard.mapperService().mappingLookup(),
+                    shard.indexSettings()
+                );
+                assertNotNull("the batch must resolve", resolution);
+                assertEquals(1, resolution.columnMappers().length);
+
+                final int from = randomIntBetween(1, items.length - 2);
+                final int to = randomIntBetween(from + 1, items.length);
+                final EngineBatch result = releaseAfterTest(
+                    ShardBatchMapper.mapColumnBatch(
+                        items,
+                        batch,
+                        shard,
+                        from,
+                        to,
+                        resolution,
+                        Engine.Operation.Origin.PRIMARY,
+                        recycler,
+                        DocumentParsingProvider.EMPTY_INSTANCE
+                    )
+                );
+                assertNotNull("the chunk must stay columnar", result);
+
+                final MappedColumns mc = result.columns();
+                assertEquals(to - from, mc.docCount());
+                mc.fillPrimaryTerm(1L);
+                for (int doc = 0; doc < mc.docCount(); doc++) {
+                    mc.setSeqNo(doc, doc);
+                    mc.setVersion(doc, 1L);
+                }
+                final MappedColumns.RowCursor cursor = mc.rowCursor();
+                for (int doc = 0; doc < mc.docCount(); doc++) {
+                    cursor.advance();
+                    final IndexableField dvField = cursor.fields()
+                        .stream()
+                        .filter(fld -> "g".equals(fld.name()) && fld.fieldType().docValuesType() == DocValuesType.BINARY)
+                        .findFirst()
+                        .orElse(null);
+                    assertNotNull("doc [" + doc + "]", dvField);
+                    assertEquals("doc [" + doc + "]", new BytesRef("v" + (from + doc)), dvField.binaryValue());
                 }
             }
         } finally {
@@ -1210,7 +1336,8 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
         }
     }
 
-    // As mapBatch, but resolves the mappers from the batch, as a shard does, so that the column kinds are checked.
+    // As mapBatch, but resolves the mappers from the batch, as a shard does, so that the columns without values are dropped and the
+    // column kinds are checked.
     private EngineBatch mapBatchWithKindGate(IndexShard shard, BulkItemRequest[] items, SourceBatch batch) {
         final BatchMapperResolution resolution = ShardBatchMapper.resolveMappers(
             batch,

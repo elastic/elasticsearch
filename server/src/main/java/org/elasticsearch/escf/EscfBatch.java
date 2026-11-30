@@ -177,6 +177,34 @@ public final class EscfBatch implements SourceBatch {
         return EscfColumnTransforms.allNullOrEmptyObject(columns[columnIndex]);
     }
 
+    /**
+     * Returns a view of this batch without the columns that have no value in any document, or this batch if it has no such column.
+     * The partitions of a bulk share one schema, so a partition has such a column for each field that only documents of other
+     * partitions have. The view has its own schema and shares the other columns with this batch, which must stay open. Do not
+     * close the view.
+     */
+    public EscfBatch filterEmptyColumns() {
+        assertOpen();
+        int kept = 0;
+        for (EscfColumn column : columns) {
+            if (column.hasPresentDoc()) {
+                kept++;
+            }
+        }
+        if (kept == columns.length) {
+            return this;
+        }
+        final EscfColumn[] keptColumns = new EscfColumn[kept];
+        kept = 0;
+        for (EscfColumn column : columns) {
+            if (column.hasPresentDoc()) {
+                keptColumns[kept++] = column;
+            }
+        }
+        // the bytes of this batch have the dropped columns, so the view does not share them
+        return new EscfBatch(schema.filterLeaves(leaf -> columns[leaf].hasPresentDoc()), docCount, keptColumns, null);
+    }
+
     @Override
     public SourceBatch slice(int from, int to) {
         assertOpen();

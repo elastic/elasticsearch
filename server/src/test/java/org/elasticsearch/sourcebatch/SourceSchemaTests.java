@@ -112,6 +112,52 @@ public class SourceSchemaTests extends ESTestCase {
         assertArrayEquals(new int[] { a, b }, chain);
     }
 
+    public void testFilterLeaves() {
+        SourceSchema schema = new SourceSchema();
+        int a = schema.appendNonLeaf("a", 0);
+        int b = schema.appendNonLeaf("b", a);
+        int c = schema.appendNonLeaf("c", 0);
+        schema.appendLeaf("top", 0);
+        schema.appendLeaf("x", a);
+        int abx = schema.appendLeaf("x", b);
+        schema.appendLeaf("x", c);
+        int last = schema.appendLeaf("last", 0);
+
+        SourceSchema filtered = schema.filterLeaves(leaf -> leaf == abx || leaf == last);
+        assertEquals(2, filtered.leafCount());
+        assertEquals("a.b.x", filtered.getFullPath(0));
+        assertEquals("last", filtered.getFullPath(1));
+        // root, a and b: c has no leaf left
+        assertEquals(3, filtered.nonLeafCount());
+        assertEquals(-1, filtered.findNonLeaf("c", 0));
+        int filteredB = filtered.findNonLeaf("b", filtered.findNonLeaf("a", 0));
+        assertEquals(0, filtered.findLeaf("x", filteredB));
+        assertEquals(1, filtered.findLeaf("last", 0));
+
+        // the source schema does not change
+        assertEquals(5, schema.leafCount());
+        assertEquals(4, schema.nonLeafCount());
+        assertEquals("c.x", schema.getFullPath(3));
+    }
+
+    public void testFilterLeavesKeepsAllOrNone() {
+        SourceSchema schema = new SourceSchema();
+        int a = schema.appendNonLeaf("a", 0);
+        schema.appendLeaf("top", 0);
+        schema.appendLeaf("x", a);
+
+        SourceSchema all = schema.filterLeaves(leaf -> true);
+        assertEquals(2, all.leafCount());
+        assertEquals(2, all.nonLeafCount());
+        assertEquals("top", all.getFullPath(0));
+        assertEquals("a.x", all.getFullPath(1));
+
+        SourceSchema none = schema.filterLeaves(leaf -> false);
+        assertEquals(0, none.leafCount());
+        assertEquals(1, none.nonLeafCount());
+        assertEquals(0, none.getNonLeafParent(0));
+    }
+
     public void testAppendLeafWithPredictionAgreesWithoutPrediction() {
         SourceSchema withPrediction = new SourceSchema();
         SourceSchema plain = new SourceSchema();

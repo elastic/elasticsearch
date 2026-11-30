@@ -19,6 +19,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.IntPredicate;
 
 /**
  * The field schema shared by every row in a {@link SourceBatch}, independent of the physical layout
@@ -206,6 +207,45 @@ public final class SourceSchema {
             sb.append('.');
         }
         sb.append(nonLeaves.getName(nonLeafIdx));
+    }
+
+    /**
+     * Returns a new schema with only the leaves that {@code keep} accepts, in the same order, and only the non-leaf fields above them.
+     */
+    public SourceSchema filterLeaves(IntPredicate keep) {
+        final int nonLeafCount = nonLeaves.count();
+        final boolean[] usedNonLeaves = new boolean[nonLeafCount];
+        usedNonLeaves[0] = true;
+        final List<String> leafNames = new ArrayList<>();
+        final int[] leafParents = new int[leaves.count()];
+        for (int leaf = 0; leaf < leaves.count(); leaf++) {
+            if (keep.test(leaf)) {
+                leafParents[leafNames.size()] = leaves.getParent(leaf);
+                leafNames.add(leaves.getName(leaf));
+                // the root is used, which ends the walk
+                for (int nonLeaf = leaves.getParent(leaf); usedNonLeaves[nonLeaf] == false; nonLeaf = nonLeaves.getParent(nonLeaf)) {
+                    usedNonLeaves[nonLeaf] = true;
+                }
+            }
+        }
+        final int[] newNonLeafIndexes = new int[nonLeafCount];
+        final List<String> nonLeafNames = new ArrayList<>();
+        for (int nonLeaf = 0; nonLeaf < nonLeafCount; nonLeaf++) {
+            if (usedNonLeaves[nonLeaf]) {
+                newNonLeafIndexes[nonLeaf] = nonLeafNames.size();
+                nonLeafNames.add(nonLeaves.getName(nonLeaf));
+            }
+        }
+        final int[] nonLeafParents = new int[nonLeafNames.size()];
+        for (int nonLeaf = 0; nonLeaf < nonLeafCount; nonLeaf++) {
+            if (usedNonLeaves[nonLeaf]) {
+                nonLeafParents[newNonLeafIndexes[nonLeaf]] = newNonLeafIndexes[nonLeaves.getParent(nonLeaf)];
+            }
+        }
+        for (int leaf = 0; leaf < leafNames.size(); leaf++) {
+            leafParents[leaf] = newNonLeafIndexes[leafParents[leaf]];
+        }
+        return new SourceSchema(nonLeafNames, nonLeafParents, leafNames, leafParents);
     }
 
     /**

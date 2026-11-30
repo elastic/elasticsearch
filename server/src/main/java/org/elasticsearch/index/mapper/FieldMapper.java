@@ -403,7 +403,8 @@ public abstract class FieldMapper extends Mapper {
      * output columns to {@code ctx} via {@link BatchMappingContext#addColumn}.
      *
      * @param ctx    the batch mapping context; receives output columns via {@code addColumn}
-     * @param source the Escf column holding the field's source values for the batch
+     * @param source the Escf column holding the field's source values for the batch. At least one document of the shard's batch has a
+     *               value in it, see {@link ShardBatchMapper#resolveMappers}. In one chunk of that batch, it can be that none has.
      */
     public final void mapColumnBatch(BatchMappingContext ctx, EscfColumn source) {
         if (shouldEnforceSingleValueBatch() && source.hasMultiValueDoc(nullCountsAsValueBatch())) {
@@ -438,14 +439,6 @@ public abstract class FieldMapper extends Mapper {
                     }
                 }
             }
-        }
-        // No document of this batch has the field, as when documents with it went to other shards. Nothing to map, as on the row path.
-        if (source.hasPresentDoc() == false) {
-            // A multi-field has no other caller, and can be nullability=false when this field is not.
-            for (FieldMapper subMapper : builderParams.multiFields) {
-                subMapper.mapColumnBatch(ctx, source);
-            }
-            return;
         }
         // Outside strict-columnar modes (which reject the setting), a non-default synthetic_source_keep makes the row path keep array
         // source as-is, either as positional offsets or in _ignored_source, neither of which the batch path writes.
@@ -546,7 +539,8 @@ public abstract class FieldMapper extends Mapper {
      * to {@code ctx} via {@link BatchMappingContext#addColumn}, exactly as for {@link #mapColumnBatch}.
      *
      * @param ctx          the batch mapping context; receives output columns via {@code addColumn}
-     * @param columns      the ESCF source columns owned by this mapper, in schema-leaf order
+     * @param columns      the ESCF source columns owned by this mapper, in schema-leaf order. As for {@link #mapColumnBatch}, each has
+     *                     a value in at least one document of the shard's batch
      * @param relativeKeys {@code relativeKeys[i]} is {@code columns[i]}'s schema path with this field's path and the separating dot
      *                     stripped — for {@code flattened} that is exactly the flattened key
      */

@@ -89,6 +89,7 @@ public class IntervalBuilderTests extends ESTestCase {
         CannedTokenStream ts = new CannedTokenStream();
         IntervalsSource source = BUILDER.analyzeText(new CachingTokenFilter(ts), 0, true);
         assertSame(IntervalBuilder.NO_INTERVALS, source);
+        assertEquals(Integer.MAX_VALUE, source.maxExtent());
     }
 
     public void testSimpleSynonyms() throws IOException {

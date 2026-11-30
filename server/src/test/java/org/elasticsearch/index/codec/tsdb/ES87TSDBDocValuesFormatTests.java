@@ -12,8 +12,10 @@ package org.elasticsearch.index.codec.tsdb;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.codecs.DocValuesConsumer;
+import org.apache.lucene.document.BinaryDocValuesField;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
+import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.SortedDocValuesField;
 import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.document.SortedSetDocValuesField;
@@ -23,6 +25,7 @@ import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SegmentWriteState;
 import org.apache.lucene.index.SortedDocValues;
@@ -50,6 +53,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.LongSupplier;
+import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -84,6 +88,131 @@ public class ES87TSDBDocValuesFormatTests extends BaseDocValuesFormatTestCase {
     @Override
     protected Codec getCodec() {
         return codec;
+    }
+
+    /**
+     * Lucene's randomized numeric and binary bulk fuzz tests sometimes update doc values, and Lucene flushes an update through
+     * {@code DocValuesFormat.forName("ES87TSDB")}, the read-only production format, rather than {@link TestES87TSDBDocValuesFormat}.
+     * These tests keep bulk-read coverage of the format without doc-value updates.
+     */
+    @Override
+    public void testRandomNumericBulkFuzz() {
+        assumeFalse("ES87TSDB no longer writes doc values, so doc-value updates cannot be flushed", true);
+    }
+
+    @Override
+    public void testRandomBinaryBulkFuzz() {
+        assumeFalse("ES87TSDB no longer writes doc values, so doc-value updates cannot be flushed", true);
+    }
+
+    public void testNumericBulkValuesWithoutUpdates() throws IOException {
+        assertNumericBulkValues(getCodec(), random().nextBoolean());
+    }
+
+    public void testBinaryBulkValuesWithoutUpdates() throws IOException {
+        for (boolean dense : new boolean[] { true, false }) {
+            for (boolean fixedLength : new boolean[] { true, false }) {
+                assertBinaryBulkValues(getCodec(), dense, fixedLength);
+            }
+        }
+    }
+
+    static void assertNumericBulkValues(Codec codec, boolean indexed) throws IOException {
+        int numDocs = atLeast(500);
+        Long[] expected = new Long[numDocs];
+        try (Directory directory = newDirectory()) {
+            IndexWriterConfig conf = newIndexWriterConfig(new MockAnalyzer(random())).setCodec(codec).setMergePolicy(newLogMergePolicy());
+            try (RandomIndexWriter writer = new RandomIndexWriter(random(), directory, conf)) {
+                for (int i = 0; i < numDocs; i++) {
+                    Document doc = new Document();
+                    if (rarely() == false) {
+                        expected[i] = random().nextBoolean() ? random().nextLong() : random().nextLong(100);
+                        doc.add(
+                            indexed
+                                ? NumericDocValuesField.indexedField("field", expected[i])
+                                : new NumericDocValuesField("field", expected[i])
+                        );
+                    }
+                    writer.addDocument(doc);
+                }
+                writer.forceMerge(1);
+            }
+            try (DirectoryReader reader = DirectoryReader.open(directory)) {
+                LeafReader leaf = reader.leaves().get(0).reader();
+                if (indexed) {
+                    assertNotNull("skipper was not written", leaf.getDocValuesSkipper("field"));
+                }
+                long defaultValue = random().nextLong();
+                long untouched = random().nextLong();
+                for (int round = 0; round < 5; round++) {
+                    boolean fullSegment = round == 0;
+                    int[] docs = fullSegment ? IntStream.range(0, numDocs).toArray() : randomSortedDocs(numDocs);
+                    int docsOffset = fullSegment ? 0 : random().nextInt(3);
+                    int valuesOffset = fullSegment ? 0 : random().nextInt(3);
+                    int size = docs.length - docsOffset;
+                    long[] actual = new long[valuesOffset + size + 2];
+                    Arrays.fill(actual, untouched);
+                    leaf.getNumericDocValues("field").longValues(size, docs, docsOffset, actual, valuesOffset, defaultValue);
+                    for (int i = 0; i < actual.length; i++) {
+                        int docIndex = i - valuesOffset;
+                        if (docIndex < 0 || docIndex >= size) {
+                            assertEquals("entry " + i + " outside the output range was modified", untouched, actual[i]);
+                        } else {
+                            Long value = expected[docs[docsOffset + docIndex]];
+                            assertEquals("doc " + docs[docsOffset + docIndex], value == null ? defaultValue : value, actual[i]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    static void assertBinaryBulkValues(Codec codec, boolean dense, boolean fixedLength) throws IOException {
+        int numDocs = atLeast(500);
+        int fixedLengthValue = random().nextInt(1, 20);
+        BytesRef[] expected = new BytesRef[numDocs];
+        try (Directory directory = newDirectory()) {
+            IndexWriterConfig conf = newIndexWriterConfig(new MockAnalyzer(random())).setCodec(codec).setMergePolicy(newLogMergePolicy());
+            try (RandomIndexWriter writer = new RandomIndexWriter(random(), directory, conf)) {
+                for (int i = 0; i < numDocs; i++) {
+                    Document doc = new Document();
+                    if (dense || rarely() == false) {
+                        int length = fixedLength ? fixedLengthValue : random().nextInt(0, 20);
+                        expected[i] = new BytesRef(TestUtil.randomSimpleString(random(), length, length));
+                        doc.add(new BinaryDocValuesField("field", expected[i]));
+                    }
+                    writer.addDocument(doc);
+                }
+                writer.forceMerge(1);
+            }
+            try (DirectoryReader reader = DirectoryReader.open(directory)) {
+                LeafReader leaf = reader.leaves().get(0).reader();
+                BytesRef untouched = new BytesRef("untouched");
+                for (int round = 0; round < 5; round++) {
+                    boolean fullSegment = round == 0;
+                    int[] docs = fullSegment ? IntStream.range(0, numDocs).toArray() : randomSortedDocs(numDocs);
+                    int docsOffset = fullSegment ? 0 : random().nextInt(3);
+                    int valuesOffset = fullSegment ? 0 : random().nextInt(3);
+                    int size = docs.length - docsOffset;
+                    BytesRef[] actual = new BytesRef[valuesOffset + size + 2];
+                    Arrays.fill(actual, untouched);
+                    leaf.getBinaryDocValues("field").binaryValues(size, docs, docsOffset, actual, valuesOffset);
+                    for (int i = 0; i < actual.length; i++) {
+                        int docIndex = i - valuesOffset;
+                        if (docIndex < 0 || docIndex >= size) {
+                            assertSame("entry " + i + " outside the output range was modified", untouched, actual[i]);
+                        } else {
+                            assertEquals("doc " + docs[docsOffset + docIndex], expected[docs[docsOffset + docIndex]], actual[i]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static int[] randomSortedDocs(int numDocs) {
+        int[] docs = random().ints(0, numDocs).distinct().limit(random().nextInt(10, numDocs / 2)).sorted().toArray();
+        return docs.length > 3 ? docs : new int[] { 0, 1, 2, 3 };
     }
 
     public void testSortedDocValuesSingleUniqueValue() throws IOException {

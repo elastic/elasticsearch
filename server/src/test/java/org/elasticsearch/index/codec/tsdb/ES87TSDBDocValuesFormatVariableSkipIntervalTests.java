@@ -47,6 +47,20 @@ public class ES87TSDBDocValuesFormatVariableSkipIntervalTests extends BaseDocVal
         return TestUtil.alwaysDocValuesFormat(new ES87TSDBDocValuesFormatTests.TestES87TSDBDocValuesFormat(random().nextInt(4, 16)));
     }
 
+    @Override
+    public void testRandomNumericBulkFuzz() {
+        assumeFalse("ES87TSDB no longer writes doc values, so doc-value updates cannot be flushed", true);
+    }
+
+    @Override
+    public void testRandomBinaryBulkFuzz() {
+        assumeFalse("ES87TSDB no longer writes doc values, so doc-value updates cannot be flushed", true);
+    }
+
+    public void testNumericBulkValuesWithoutUpdates() throws IOException {
+        ES87TSDBDocValuesFormatTests.assertNumericBulkValues(getCodec(), true);
+    }
+
     public void testSkipIndexIntervalSize() {
         IllegalArgumentException ex = expectThrows(
             IllegalArgumentException.class,

@@ -47,6 +47,7 @@ public class ClusterInfoSimulator {
     private final ShardAndIndexHeapUsage defaultShardHeapUsageForShardsWithoutMetrics;
     private final ShardMovementWriteLoadSimulator shardMovementWriteLoadSimulator;
     private final ShardMoveNodeCacheCommitmentSimulator shardMoveNodeCacheCommitmentSimulator;
+    private final NodeSearchLoadCalculator nodeSearchLoadCalculator;
 
     public ClusterInfoSimulator(RoutingAllocation allocation) {
         this.allocation = allocation;
@@ -58,6 +59,11 @@ public class ClusterInfoSimulator {
         this.defaultShardHeapUsageForShardsWithoutMetrics = allocation.clusterInfo().getDefaultShardHeapUsageForShardsWithoutMetrics();
         this.shardMovementWriteLoadSimulator = new ShardMovementWriteLoadSimulator(allocation);
         this.shardMoveNodeCacheCommitmentSimulator = new ShardMoveNodeCacheCommitmentSimulator(allocation.clusterInfo());
+        this.nodeSearchLoadCalculator = new NodeSearchLoadCalculator(
+            allocation.clusterInfo().getSearchCopyDemands(),
+            allocation.clusterInfo().getNodeSearchCapacities(),
+            allocation.metadata()
+        );
     }
 
     /**
@@ -307,7 +313,8 @@ public class ClusterInfoSimulator {
                 estimatedShardHeapUsages,
                 shardMovementWriteLoadSimulator.simulatedNodeUsageStatsForThreadPools(),
                 shardMoveNodeCacheCommitmentSimulator.getShardCacheRequirements(),
-                shardMoveNodeCacheCommitmentSimulator.getSimulatedNodeCacheSizeAndCommitments()
+                shardMoveNodeCacheCommitmentSimulator.getSimulatedNodeCacheSizeAndCommitments(),
+                nodeSearchLoadCalculator.calculate(allocation.routingNodes())
             );
     }
 

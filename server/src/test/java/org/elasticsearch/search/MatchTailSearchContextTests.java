@@ -20,6 +20,9 @@ import org.elasticsearch.index.fielddata.fieldcomparator.LongValuesComparatorSou
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.script.MockScriptEngine;
+import org.elasticsearch.script.MockScriptPlugin;
 import org.elasticsearch.search.SearchService.ResultsType;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.internal.AliasFilter;
@@ -33,6 +36,9 @@ import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 
 import java.io.IOException;
+import java.util.Collection;
+import java.util.Map;
+import java.util.function.Function;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.mockito.Mockito.mock;
@@ -85,6 +91,28 @@ public class MatchTailSearchContextTests extends ESSingleNodeTestCase {
         assertFalse(
             usesMatchTail(new SearchRequest().allowPartialSearchResults(true).source(source().sort(SortBuilders.fieldSort("_doc"))))
         );
+    }
+
+    /** A runtime field can shadow {@code @timestamp}, and its values are not in index sort order. */
+    public void testRuntimeTimestamp() throws IOException {
+        createIndex(true);
+        SearchSourceBuilder source = source().runtimeMappings(
+            Map.of("@timestamp", Map.of("type", "long", "script", Map.of("source", "emit", "lang", MockScriptEngine.NAME)))
+        );
+        assertFalse(usesMatchTail(new SearchRequest().allowPartialSearchResults(true).source(source)));
+    }
+
+    @Override
+    protected Collection<Class<? extends Plugin>> getPlugins() {
+        return pluginList(RuntimeScriptPlugin.class);
+    }
+
+    /** Declares the script of the runtime field. The mock engine of a long field script emits the same value for any script. */
+    public static class RuntimeScriptPlugin extends MockScriptPlugin {
+        @Override
+        protected Map<String, Function<Map<String, Object>, Object>> pluginScripts() {
+            return Map.of("emit", vars -> 1L);
+        }
     }
 
     private static SearchSourceBuilder source() {

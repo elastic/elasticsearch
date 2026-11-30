@@ -25,6 +25,7 @@ import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.NumericUtils;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.search.SearchType;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
@@ -41,6 +42,7 @@ import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.IndexNumericFieldData;
 import org.elasticsearch.index.fielddata.IndexOrdinalsFieldData;
 import org.elasticsearch.index.fielddata.fieldcomparator.LongValuesComparatorSource;
+import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.IdLoader;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperService;
@@ -882,6 +884,10 @@ final class DefaultSearchContext extends SearchContext {
         }
         // The data stream timestamp mapper makes sure that new documents have exactly one @timestamp value
         if (indexService.mapperService().mappingLookup().isDataStreamTimestampFieldEnabled() == false) {
+            return;
+        }
+        // A runtime field can shadow @timestamp. Its values are not in index sort order, so the sort must read the indexed field.
+        if (searchExecutionContext.getFieldType(DataStream.TIMESTAMP_FIELD_NAME) instanceof DateFieldMapper.DateFieldType == false) {
             return;
         }
         SortAndFormats sort = sort();

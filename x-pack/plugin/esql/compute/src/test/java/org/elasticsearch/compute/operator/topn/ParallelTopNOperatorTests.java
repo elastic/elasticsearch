@@ -59,7 +59,6 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.sameInstance;
 
 public class ParallelTopNOperatorTests extends TopNOperatorTests {
-
     private static final String ESQL_WORKER = "esql_worker";
 
     private TestThreadPool threadPool;

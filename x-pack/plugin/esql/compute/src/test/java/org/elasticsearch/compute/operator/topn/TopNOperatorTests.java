@@ -119,6 +119,12 @@ import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.number.OrderingComparison.lessThanOrEqualTo;
 
 public class TopNOperatorTests extends OperatorTestCase {
+    /** One encoder per input column, so a column beyond them has none. */
+    @Override
+    protected boolean acceptsExtraColumns() {
+        return false;
+    }
+
     protected final int pageSize = randomPageSize();
 
     /**

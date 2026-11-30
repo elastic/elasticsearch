@@ -50,6 +50,19 @@ $endif$
     @Override
     public void decodeValue(BytesRef values) {
         int count = TopNEncoder.DEFAULT_UNSORTABLE.decodeVInt(values);
+        if (count < 0) {
+            // a position holding null elements: a flag per slot, and the value of each slot that is not one
+            builder.beginPositionEntry();
+            for (int i = 0; i < -count; i++) {
+                if (TopNEncoder.DEFAULT_UNSORTABLE.decodeBoolean(values)) {
+                    builder.appendNullElement();
+                } else {
+                    builder.append$Type$(readValueFromValues(values));
+                }
+            }
+            builder.endPositionEntry();
+            return;
+        }
         switch (count) {
             case 0 -> {
                 builder.appendNull();

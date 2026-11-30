@@ -36,6 +36,8 @@ abstract class KeyExtractorForBytesRef implements KeyExtractor {
 
     private final TopNEncoder encoder;
     protected final BytesRef scratch = new BytesRef();
+    /** Holds the best value so far in {@link #writeKeySkippingNullElements}, as the unordered extractors' own scratch does. */
+    private final BytesRef bestScratch = new BytesRef();
     private final byte nul;
     private final byte nonNul;
 
@@ -52,6 +54,34 @@ abstract class KeyExtractorForBytesRef implements KeyExtractor {
 
     protected final void nul(BreakingBytesRefBuilder key) {
         key.append(nul);
+    }
+
+    /**
+     * Writes the smallest, or with {@code max} the largest, of the values at {@code position}, skipping its {@code null}
+     * elements as {@code MV_MIN} and {@code MV_MAX} do, or {@code null} when it holds only {@code null} elements. Only
+     * a block holding {@code null} elements comes here, and such a block is always unordered.
+     */
+    protected final void writeKeySkippingNullElements(BreakingBytesRefBuilder key, BytesRefBlock block, int position, boolean max) {
+        int start = block.getFirstValueIndex(position);
+        int end = start + block.getValueCount(position);
+        BytesRef best = null;
+        for (int i = start; i < end; i++) {
+            if (block.isNullElement(i)) {
+                continue;
+            }
+            BytesRef v = block.getBytesRef(i, scratch);
+            if (best == null || (max ? v.compareTo(best) > 0 : v.compareTo(best) < 0)) {
+                best = bestScratch;
+                best.bytes = v.bytes;
+                best.offset = v.offset;
+                best.length = v.length;
+            }
+        }
+        if (best == null) {
+            nul(key);
+        } else {
+            nonNul(key, best);
+        }
     }
 
     @Override
@@ -111,12 +141,15 @@ abstract class KeyExtractorForBytesRef implements KeyExtractor {
 
     static class MinFromUnorderedBlock extends KeyExtractorForBytesRef {
         private final BytesRefBlock block;
+        /** Whether {@link #block} may hold {@code null} elements, asked once: a block without them runs unchanged. */
+        private final boolean nullElements;
 
         private final BytesRef minScratch = new BytesRef();
 
         MinFromUnorderedBlock(TopNEncoder encoder, byte nul, byte nonNul, BytesRefBlock block) {
             super(encoder, nul, nonNul);
             this.block = block;
+            this.nullElements = block.mayHaveNullElements();
         }
 
         @Override
@@ -124,6 +157,10 @@ abstract class KeyExtractorForBytesRef implements KeyExtractor {
             int size = block.getValueCount(position);
             if (size == 0) {
                 nul(key);
+                return;
+            }
+            if (nullElements) {
+                writeKeySkippingNullElements(key, block, position, false);
                 return;
             }
             int start = block.getFirstValueIndex(position);
@@ -143,12 +180,15 @@ abstract class KeyExtractorForBytesRef implements KeyExtractor {
 
     static class MaxFromUnorderedBlock extends KeyExtractorForBytesRef {
         private final BytesRefBlock block;
+        /** Whether {@link #block} may hold {@code null} elements, asked once: a block without them runs unchanged. */
+        private final boolean nullElements;
 
         private final BytesRef maxScratch = new BytesRef();
 
         MaxFromUnorderedBlock(TopNEncoder encoder, byte nul, byte nonNul, BytesRefBlock block) {
             super(encoder, nul, nonNul);
             this.block = block;
+            this.nullElements = block.mayHaveNullElements();
         }
 
         @Override
@@ -156,6 +196,10 @@ abstract class KeyExtractorForBytesRef implements KeyExtractor {
             int size = block.getValueCount(position);
             if (size == 0) {
                 nul(key);
+                return;
+            }
+            if (nullElements) {
+                writeKeySkippingNullElements(key, block, position, true);
                 return;
             }
             int start = block.getFirstValueIndex(position);

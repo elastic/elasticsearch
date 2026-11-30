@@ -40,6 +40,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.Version;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -147,6 +148,15 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
     );
 
     /**
+     * Whether to count the bytes read from the store. Disabled by default on stateful nodes, where each read of an input is counted.
+     */
+    public static final Setting<Boolean> STORE_METRICS_ENABLED_SETTING = Setting.boolSetting(
+        "indices.store.metrics.enabled",
+        settings -> Boolean.toString(DiscoveryNode.isStateless(settings)),
+        Property.NodeScope
+    );
+
+    /**
      * A {@link org.apache.lucene.store.IOContext.FileOpenHint} that we will only read the Lucene file footer
      */
     public enum FileFooterOnly implements IOContext.FileOpenHint {
@@ -206,7 +216,9 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
     ) {
         super(shardId, indexSettings);
         ByteSizeDirectory byteSizeDirectory = byteSizeDirectory(directory, indexSettings, logger);
-        byteSizeDirectory = new StoreMetricsDirectory(byteSizeDirectory, metricHolder);
+        if (STORE_METRICS_ENABLED_SETTING.get(indexSettings.getNodeSettings())) {
+            byteSizeDirectory = new StoreMetricsDirectory(byteSizeDirectory, metricHolder);
+        }
         // Insert the layers holding per-shard state between byteSizeDirectory and StoreDirectory so that
         // store.directory() continues to return the same StoreDirectory external callers expect (its getDelegate() simply has
         // more layers underneath): the FieldInfo cache (when enabled), and the state a codec shares across segments.

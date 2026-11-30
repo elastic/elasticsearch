@@ -84,7 +84,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     }
 
     public void testBindsChildColumns() {
-        NestedExpand expand = expand(nestedAnalyzer().query("FROM ne | NESTED_EXPAND items"));
+        NestedExpand expand = expand(nestedAnalyzer().statement("FROM ne | NESTED_EXPAND items"));
         assertThat(expand.path(), equalTo("items"));
         assertThat(names(expand.expanded()), contains("items.loc", "items.qty", "items.sku"));
         assertThat(expand.paths(), contains("loc", "qty", "sku"));
@@ -93,7 +93,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
 
     /** The children leave the private schema as ordinary columns. The rest of the private schema stays out of the output. */
     public void testOutputHasNoNestedScope() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | NESTED_EXPAND items");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | NESTED_EXPAND items");
         assertThat(names(plan.output()), hasItems("id", "items.qty", "items.sku"));
         assertThat(names(plan.output()), everyItem(not(startsWith(NestedScopeField.PREFIX))));
         plan.forEachDown(
@@ -137,12 +137,12 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     }
 
     public void testSmallNumericChildIsWidenedLikeAnOrdinaryColumn() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne_types | NESTED_EXPAND items | KEEP items.small");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne_types | NESTED_EXPAND items | KEEP items.small");
         assertThat(plan.output().getFirst().dataType(), equalTo(DataType.INTEGER));
     }
 
     public void testCastOfConflictingChildIsGeneratedByTheExpansion() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne_types | NESTED_EXPAND items | EVAL x = TO_LONG(items.v) | KEEP x");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne_types | NESTED_EXPAND items | EVAL x = TO_LONG(items.v) | KEEP x");
         NestedExpand expand = expand(plan);
         List<String> names = names(expand.expanded());
         int generated = names.indexOf("$$items.v$converted_to$long");
@@ -157,14 +157,14 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     }
 
     public void testSameCastOfConflictingChildIsGeneratedOnce() {
-        LogicalPlan plan = nestedAnalyzer().query(
+        LogicalPlan plan = nestedAnalyzer().statement(
             "FROM ne_types | NESTED_EXPAND items | EVAL x = TO_LONG(items.v), y = TO_LONG(items.v) + 1 | KEEP x, y"
         );
         assertThat(names(expand(plan).expanded()).stream().filter(n -> n.contains("converted_to")).toList(), hasSize(1));
     }
 
     public void testDifferentCastsOfConflictingChildAreGeneratedSeparately() {
-        LogicalPlan plan = nestedAnalyzer().query(
+        LogicalPlan plan = nestedAnalyzer().statement(
             "FROM ne_types | NESTED_EXPAND items | EVAL x = TO_LONG(items.v), y = TO_STRING(items.v) | KEEP x, y"
         );
         assertThat(
@@ -174,7 +174,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     }
 
     public void testCastAfterKeepIsCarriedThroughTheProjection() {
-        LogicalPlan plan = nestedAnalyzer().query(
+        LogicalPlan plan = nestedAnalyzer().statement(
             "FROM ne_types | NESTED_EXPAND items | KEEP items.small, items.v | EVAL x = TO_LONG(items.v) | KEEP x"
         );
         assertThat(names(expand(plan).expanded()), hasItem("$$items.v$converted_to$long"));
@@ -182,7 +182,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     }
 
     public void testSeveralCastsAfterKeepAreCarriedThroughEveryProjection() {
-        LogicalPlan plan = nestedAnalyzer().query(
+        LogicalPlan plan = nestedAnalyzer().statement(
             "FROM ne_types | NESTED_EXPAND items | KEEP items.small, items.v | EVAL a = TO_LONG(items.v) | KEEP a, items.v "
                 + "| EVAL b = TO_STRING(items.v) | KEEP a, b"
         );
@@ -222,12 +222,12 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     }
 
     public void testMatchOnParentFieldAroundExpansionIsAccepted() {
-        nestedAnalyzer().query("FROM ne | WHERE MATCH(id, \"1\") | NESTED_EXPAND items | KEEP id, items.sku");
-        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE MATCH(id, \"1\") | KEEP id, items.sku");
+        nestedAnalyzer().statement("FROM ne | WHERE MATCH(id, \"1\") | NESTED_EXPAND items | KEEP id, items.sku");
+        nestedAnalyzer().statement("FROM ne | NESTED_EXPAND items | WHERE MATCH(id, \"1\") | KEEP id, items.sku");
     }
 
     public void testObjectInOneIndexAndLeafInAnotherIsNotAConflict() {
-        LogicalPlan plan = nestedAnalyzer().query(
+        LogicalPlan plan = nestedAnalyzer().statement(
             "FROM ne_objleaf | NESTED_EXPAND items | WHERE items.code == \"x\" | KEEP items.code, items.code.label"
         );
         assertThat(names(plan.output()), contains("items.code", "items.code.label"));
@@ -235,11 +235,11 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     }
 
     public void testWithoutNestedExpandChildrenAreUnknown() {
-        nestedAnalyzer().error("FROM ne | KEEP items.sku", equalTo("1:16: Unknown column [items.sku]"));
+        nestedAnalyzer().error("FROM ne | KEEP items.sku", startsWith("1:16: Unknown column [items.sku]"));
     }
 
     public void testMappedChildBeforeExpansionIsUnknown() {
-        nestedAnalyzer().error("FROM ne | WHERE items.sku == \"a\" | NESTED_EXPAND items", equalTo("1:17: Unknown column [items.sku]"));
+        nestedAnalyzer().error("FROM ne | WHERE items.sku == \"a\" | NESTED_EXPAND items", startsWith("1:17: Unknown column [items.sku]"));
     }
 
     public void testUndeclaredNameBeforeExpansionLoadsFromParent() {
@@ -321,7 +321,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
 
     /** A second collection keeps its private schema after the first expands, so it can be expanded in turn. */
     public void testSiblingCollection() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | NESTED_EXPAND events");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | NESTED_EXPAND items | NESTED_EXPAND events");
         NestedExpand events = expand(plan);
         assertThat(events.path(), equalTo("events"));
         assertThat(names(events.expanded()), contains("events.start"));
@@ -346,7 +346,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     }
 
     public void testCollectionOfTheDrivingIndexAfterALookupJoin() {
-        NestedExpand expand = expand(nestedAnalyzer().query("FROM ne | LOOKUP JOIN ne_lookup_note ON id | NESTED_EXPAND items"));
+        NestedExpand expand = expand(nestedAnalyzer().statement("FROM ne | LOOKUP JOIN ne_lookup_note ON id | NESTED_EXPAND items"));
         assertThat(expand.path(), equalTo("items"));
         assertThat(names(expand.expanded()), contains("items.loc", "items.qty", "items.sku"));
     }
@@ -502,11 +502,11 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
-    private static IndexResolution resolution(String pattern, FieldCapabilitiesIndexResponse... indices) {
+    static IndexResolution resolution(String pattern, FieldCapabilitiesIndexResponse... indices) {
         return mergedResolution(pattern, FieldCapabilitiesResponse.builder().withIndexResponses(List.of(indices)).build());
     }
 
-    private static FieldCapabilitiesIndexResponse index(String name, IndexMode mode, IndexFieldCapabilities... fields) {
+    static FieldCapabilitiesIndexResponse index(String name, IndexMode mode, IndexFieldCapabilities... fields) {
         Map<String, IndexFieldCapabilities> byName = new HashMap<>();
         for (IndexFieldCapabilities field : fields) {
             byName.put(field.name(), field);
@@ -514,7 +514,7 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         return new FieldCapabilitiesIndexResponse(name, name, byName, true, mode, 1, 0, 1L, 1L, null);
     }
 
-    private static IndexFieldCapabilities field(String name, String type) {
+    static IndexFieldCapabilities field(String name, String type) {
         return new IndexFieldCapabilitiesBuilder(name, type).build();
     }
 

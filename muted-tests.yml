@@ -201,11 +201,6 @@ tests:
   - :x-pack:plugin:transform:qa:multi-node-tests:javaRestTest
   method: testTransformLifecycleInALoop
   issue: https://github.com/elastic/elasticsearch/issues/155844
-- class: org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingServiceIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testCacheIsWarmedBeforeSearchShardRecoveryWhenVBCCGetsUploaded
-  issue: https://github.com/elastic/elasticsearch/issues/153406
 - class: org.elasticsearch.client.RestClientSingleHostIntegTests
   tasks:
   - :client:rest:test
@@ -773,3 +768,23 @@ tests:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
   method: testMLFeatureReset
   issue: https://github.com/elastic/elasticsearch/issues/167823
+- class: org.elasticsearch.xpack.slm.SLMSnapshotBlockingIntegTests
+  tasks:
+  - :x-pack:plugin:slm:internalClusterTest
+  method: testSLMRetentionAfterRestore
+  issue: https://github.com/elastic/elasticsearch/issues/167959
+- class: org.elasticsearch.xpack.esql.CsvIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:prometheus-k8s-delta.delta_all_value_types_promql}
+  issue: https://github.com/elastic/elasticsearch/issues/167961
+- class: org.elasticsearch.xpack.esql.datasources.ExternalFieldExtractOperatorTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testSimpleLargeInput
+  issue: https://github.com/elastic/elasticsearch/issues/167981
+- class: org.elasticsearch.xpack.test.rest.XPackRestIT
+  tasks:
+  - :x-pack:plugin:yamlRestTest
+  method: test {yaml=terms_enum/10_basic/Test security}
+  issue: https://github.com/elastic/elasticsearch/issues/167988

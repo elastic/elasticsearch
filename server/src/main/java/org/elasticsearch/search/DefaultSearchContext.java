@@ -888,6 +888,11 @@ final class DefaultSearchContext extends SearchContext {
         if (sort == null) {
             return;
         }
+        // Documents with the same timestamp come in any order, so a second sort key can prefer documents before the tail. A point
+        // in time search adds one, _shard_doc.
+        if (sort.sort.getSort().length != 1) {
+            return;
+        }
         SortField primarySort = sort.sort.getSort()[0];
         if (primarySort.getReverse() || Objects.equals(primarySort.getField(), "@timestamp") == false) {
             return;

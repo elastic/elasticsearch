@@ -65,13 +65,13 @@ public final class AshProjectionMatrix {
             this.id = id;
         }
 
-        private static Kind fromId(byte id, IndexInput in) throws CorruptIndexException {
+        private static Kind fromId(byte id) {
             for (Kind kind : values()) {
                 if (kind.id == id) {
                     return kind;
                 }
             }
-            throw new CorruptIndexException("unknown ASH projection matrix kind [" + id + "]", in);
+            throw new IllegalArgumentException("unknown ASH projection matrix kind [" + id + "]");
         }
     }
 
@@ -248,7 +248,12 @@ public final class AshProjectionMatrix {
     public static Header readHeader(IndexInput in) throws IOException {
         int originalDim = in.readInt();
         int nDims = in.readInt();
-        Kind kind = Kind.fromId(in.readByte(), in);
+        Kind kind;
+        try {
+            kind = Kind.fromId(in.readByte());
+        } catch (IllegalArgumentException e) {
+            throw new CorruptIndexException(e.getMessage(), in, e);
+        }
         UUID id = new UUID(in.readLong(), in.readLong());
         int trainingSampleSize = in.readInt();
         return new Header(originalDim, nDims, kind, id, trainingSampleSize);

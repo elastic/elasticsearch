@@ -111,6 +111,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -135,10 +136,12 @@ import static org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService.O
 import static org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService.ObjectStoreType.AZURE;
 import static org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService.ObjectStoreType.FS;
 import static org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService.ObjectStoreType.GCS;
+import static org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService.ObjectStoreType.MOCK;
 import static org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService.ObjectStoreType.S3;
 import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -332,11 +335,11 @@ public class ObjectStoreServiceTests extends ESTestCase {
     }
 
     /**
-     * The service passes briefly through {@link Lifecycle.State#STOPPED} on its way to {@code CLOSED}. Enqueueing an upload during that
-     * window must be treated the same as enqueueing after close: the liveness check considers the service not running and notifies the
-     * listener rather than letting the upload proceed against a service that is shutting down.
+     * On node shutdown the service is stopped before the shards are closed, and closing shards may still depend on uploads completing.
+     * So uploads must still go through while the service is {@link Lifecycle.State#STOPPED}; it only rejects them once closed, after
+     * waiting for the in-flight ones.
      */
-    public void testEnqueueWhileStoppedNotifiesListener() throws IOException {
+    public void testEnqueueWhileStoppedStillUploads() throws IOException {
         try (var testHarness = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry())) {
             final var objectStoreService = testHarness.objectStoreService;
 
@@ -345,9 +348,7 @@ public class ObjectStoreServiceTests extends ESTestCase {
 
             final var future = new PlainActionFuture<Void>();
             objectStoreService.uploadTranslogFile("translog-1", new BytesArray(new byte[] { 1, 2, 3 }), () -> false, () -> {}, future);
-
-            final var e = expectThrows(IllegalStateException.class, future::actionGet);
-            assertThat(e.getMessage(), startsWith("Object store service is not running"));
+            future.actionGet();
         }
     }
 
@@ -972,7 +973,12 @@ public class ObjectStoreServiceTests extends ESTestCase {
             var destinationShardId = new ShardId(sourceShardId.getIndex(), node1.shardId.getId() + 1);
 
             var task = new CancellableTask(0, "test", "test", "test", TaskId.EMPTY_TASK_ID, Map.of());
-            objectStoreService.copyShard(task, sourceShardId, destinationShardId, primaryTerm);
+            objectStoreService.copyShard(
+                task,
+                sourceShardId,
+                destinationShardId,
+                new PrimaryTermAndGeneration(primaryTerm, Long.MAX_VALUE)
+            );
 
             // Shards should now have the same data, let's read from destination shard.
             var dir = SearchDirectory.unwrapDirectory(node2.searchStore.directory());
@@ -1069,7 +1075,12 @@ public class ObjectStoreServiceTests extends ESTestCase {
             var destinationShardId = new ShardId(sourceShardId.getIndex(), node.shardId.getId() + 1);
             assertThrows(
                 TaskCancelledException.class,
-                () -> objectStoreService.copyShard(task, sourceShardId, destinationShardId, primaryTerm)
+                () -> objectStoreService.copyShard(
+                    task,
+                    sourceShardId,
+                    destinationShardId,
+                    new PrimaryTermAndGeneration(primaryTerm, Long.MAX_VALUE)
+                )
             );
             // Some threads might have already passed the cancellation check at the time of cancel
             if (blobCopyCount.get() > blobsToCopyBeforeCancel + numCopyThreads) {
@@ -1077,6 +1088,89 @@ public class ObjectStoreServiceTests extends ESTestCase {
             }
 
             releaseCopyThreads.ifPresent(CountDownLatch::countDown);
+        }
+    }
+
+    public void testCopyShardSkipsCommitsUploadedAfterLatestCommitToCopy() throws IOException {
+        final var primaryTerm = randomLongBetween(1, 42);
+        final var commitCount = between(3, 8);
+        final var copiedBlobs = new ConcurrentLinkedQueue<String>();
+        final var task = new CancellableTask(0, "test", "test", "test", TaskId.EMPTY_TASK_ID, Map.of());
+
+        var node = new FakeStatelessNode(
+            this::newEnvironment,
+            this::newNodeEnvironment,
+            xContentRegistry(),
+            primaryTerm,
+            TestProjectResolvers.allProjects()
+        ) {
+            @Override
+            protected Settings nodeSettings() {
+                return Settings.builder()
+                    .put(super.nodeSettings())
+                    // the wait on commitCloseLatch below assumes every commit is released immediately, not true when delayed.
+                    .put(StatelessCommitService.STATELESS_UPLOAD_MAX_AMOUNT_COMMITS.getKey(), 1)
+                    .build();
+            }
+
+            @Override
+            public BlobContainer wrapBlobContainer(BlobPath path, BlobContainer innerContainer) {
+                return new FilterBlobContainer(innerContainer) {
+
+                    @Override
+                    protected BlobContainer wrapChild(BlobContainer child) {
+                        return child;
+                    }
+
+                    @Override
+                    public void copyBlob(
+                        OperationPurpose purpose,
+                        BlobContainer sourceBlobContainer,
+                        String sourceBlobName,
+                        String blobName,
+                        long blobSize,
+                        @Nullable Executor executor
+                    ) throws IOException {
+                        copiedBlobs.add(blobName);
+                    }
+                };
+            }
+        };
+
+        try (node) {
+            var commitCloseLatch = new CountDownLatch(commitCount);
+            var commits = node.generateIndexCommits(commitCount, randomBoolean(), false, ignored -> commitCloseLatch.countDown());
+            for (var indexCommit : commits) {
+                node.commitService.onCommitCreation(indexCommit);
+            }
+            safeAwait(commitCloseLatch);
+
+            var uploadedBlobs = node.objectStoreService.getProjectBlobContainer(node.shardId, primaryTerm)
+                .listBlobs(OperationPurpose.INDICES)
+                .keySet()
+                .stream()
+                .sorted(Comparator.comparingLong(BccBlob::parseGenerationFromBlobName))
+                .toList();
+            assertThat(uploadedBlobs.size(), greaterThan(1));
+            var latestToCopyIndex = randomIntBetween(0, uploadedBlobs.size() - 2);
+            var latestCommitToCopy = new PrimaryTermAndGeneration(
+                primaryTerm,
+                BccBlob.parseGenerationFromBlobName(uploadedBlobs.get(latestToCopyIndex))
+            );
+
+            // Test commits with newer terms aren't copied
+            final var newerTermContainer = node.objectStoreService.getProjectBlobContainer(node.shardId, primaryTerm + 1);
+            newerTermContainer.writeBlob(
+                OperationPurpose.INDICES,
+                BccBlob.blobNameFromGeneration(latestCommitToCopy.generation() - 1),
+                randomBytesReference(between(1, 100)),
+                true
+            );
+
+            var destinationShardId = new ShardId(node.shardId.getIndex(), node.shardId.getId() + 1);
+            node.objectStoreService.copyShard(task, node.shardId, destinationShardId, latestCommitToCopy);
+
+            assertThat(new ArrayList<>(copiedBlobs), containsInAnyOrder(uploadedBlobs.subList(0, latestToCopyIndex + 1).toArray()));
         }
     }
 
@@ -1151,7 +1245,12 @@ public class ObjectStoreServiceTests extends ESTestCase {
 
             var failure = assertThrows(
                 Exception.class,
-                () -> objectStoreService.copyShard(task, sourceShardId, destinationShardId, primaryTerm)
+                () -> objectStoreService.copyShard(
+                    task,
+                    sourceShardId,
+                    destinationShardId,
+                    new PrimaryTermAndGeneration(primaryTerm, Long.MAX_VALUE)
+                )
             );
             assertThat(failure, instanceOf(throwIOE ? IOException.class : RuntimeException.class));
             assertThat(failure.getMessage(), equalTo("Fail copy"));
@@ -1744,6 +1843,50 @@ public class ObjectStoreServiceTests extends ESTestCase {
             assertThat(objectStoreUploads.getFirst().attributes().get(BccUploadMetrics.BCC_UPLOAD_SUCCESS_ATTRIBUTE_KEY), equalTo(true));
             assertThat(objectStoreUploads.getFirst().attributes().get(BccUploadMetrics.BCC_SIZE_ATTRIBUTE_KEY), notNullValue());
         }
+    }
+
+    public void testConnectionPoolSettings() {
+        var config = new StatelessThreadPools.ThreadPoolConfig(10, 0, 10, 0, 10, 0, 10, 0, 10, 0, 10, 10, 0, 10, 0, 10);
+        // This is what the `config` above should produce plus buffer added inside `connectionPoolSettings`.
+        int expected = 6 * 10 + 6;
+
+        var s3Settings = Settings.builder()
+            .put(ObjectStoreService.TYPE_SETTING.getKey(), S3)
+            .put(ObjectStoreService.CLIENT_SETTING.getKey(), "my_client")
+            .put(ObjectStoreService.BUCKET_SETTING.getKey(), "bucket")
+            .build();
+        var s3ConnectionPoolsSettings = ObjectStoreService.connectionPoolSettings(s3Settings, config);
+        assertEquals(Integer.toString(expected), s3ConnectionPoolsSettings.get("s3.client.my_client.max_connections"));
+
+        var azureSettings = Settings.builder()
+            .put(ObjectStoreService.TYPE_SETTING.getKey(), AZURE)
+            .put(ObjectStoreService.CLIENT_SETTING.getKey(), "my_client")
+            .put(ObjectStoreService.BUCKET_SETTING.getKey(), "bucket")
+            .build();
+        var azureConnectionPoolsSettings = ObjectStoreService.connectionPoolSettings(azureSettings, config);
+        assertEquals(Integer.toString(expected), azureConnectionPoolsSettings.get("azure.client.my_client.max_connections"));
+
+        var gcsSettings = Settings.builder()
+            .put(ObjectStoreService.TYPE_SETTING.getKey(), GCS)
+            .put(ObjectStoreService.CLIENT_SETTING.getKey(), "my_client")
+            .put(ObjectStoreService.BUCKET_SETTING.getKey(), "bucket")
+            .build();
+        var gcsConnectionPoolsSettings = ObjectStoreService.connectionPoolSettings(gcsSettings, config);
+        assertTrue(gcsConnectionPoolsSettings.isEmpty());
+
+        var fsSettings = Settings.builder()
+            .put(ObjectStoreService.TYPE_SETTING.getKey(), FS)
+            .put(ObjectStoreService.BUCKET_SETTING.getKey(), "bucket")
+            .build();
+        var fsConnectionPoolsSettings = ObjectStoreService.connectionPoolSettings(fsSettings, config);
+        assertTrue(fsConnectionPoolsSettings.isEmpty());
+
+        var mockSettings = Settings.builder()
+            .put(ObjectStoreService.TYPE_SETTING.getKey(), MOCK)
+            .put(ObjectStoreService.BUCKET_SETTING.getKey(), "bucket")
+            .build();
+        var mockConnectionPoolsSettings = ObjectStoreService.connectionPoolSettings(mockSettings, config);
+        assertTrue(mockConnectionPoolsSettings.isEmpty());
     }
 
     public void testListBlobsIgnoresMergeBlobsWithoutWarning() throws Exception {

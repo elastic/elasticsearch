@@ -654,7 +654,7 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
 
     @Override
     protected Expression build(Source source, List<Expression> args) {
-        return new Decay(source, args.get(0), args.get(1), args.get(2), args.get(3) != null ? args.get(3) : null);
+        return new Decay(source, args.get(0), args.get(1), args.get(2), args.size() > 3 ? args.get(3) : null);
     }
 
     @Override
@@ -1419,6 +1419,7 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
 
     /**
      * Numeric values, origins and scales mix freely, a cartesian scale can be any numeric type, and dates mix with date_nanos.
+     * Every combination is also called without options, and so are geo points with either string type as the scale.
      */
     private static List<TestCaseSupplier> mixedTypesAtScaleTestCases() {
         List<DataType> numericTypes = List.of(DataType.INTEGER, DataType.LONG, DataType.UNSIGNED_LONG, DataType.DOUBLE);
@@ -1426,33 +1427,31 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
         for (DataType valueType : numericTypes) {
             for (DataType originType : numericTypes) {
                 for (DataType scaleType : numericTypes) {
-                    suppliers.add(
-                        atScale(
-                            "linear",
-                            valueType,
-                            numeric(valueType, 20),
-                            originType,
-                            numeric(originType, 10),
-                            scaleType,
-                            numeric(scaleType, 10)
-                        )
-                    );
+                    Object value = numeric(valueType, 20);
+                    Object origin = numeric(originType, 10);
+                    Object scale = numeric(scaleType, 10);
+                    suppliers.add(atScale("linear", valueType, value, originType, origin, scaleType, scale));
+                    suppliers.add(atScaleWithoutOptions(valueType, value, originType, origin, scaleType, scale));
                 }
             }
         }
         BytesRef cartesianValue = CARTESIAN.wktToWkb("POINT (20 0)");
         BytesRef cartesianOrigin = CARTESIAN.wktToWkb("POINT (10 0)");
         for (DataType scaleType : numericTypes) {
+            Object scale = numeric(scaleType, 10);
             suppliers.add(
-                atScale(
-                    "linear",
-                    DataType.CARTESIAN_POINT,
-                    cartesianValue,
-                    DataType.CARTESIAN_POINT,
-                    cartesianOrigin,
-                    scaleType,
-                    numeric(scaleType, 10)
-                )
+                atScale("linear", DataType.CARTESIAN_POINT, cartesianValue, DataType.CARTESIAN_POINT, cartesianOrigin, scaleType, scale)
+            );
+            suppliers.add(
+                atScaleWithoutOptions(DataType.CARTESIAN_POINT, cartesianValue, DataType.CARTESIAN_POINT, cartesianOrigin, scaleType, scale)
+            );
+        }
+        BytesRef geoValue = GEO.wktToWkb("POINT (1 0)");
+        BytesRef geoOrigin = GEO.wktToWkb("POINT (0 0)");
+        String oneDegreeAtEquator = GeoDistance.ARC.calculate(0, 0, 0, 1, DistanceUnit.METERS) + "m";
+        for (DataType scaleType : List.of(DataType.KEYWORD, DataType.TEXT)) {
+            suppliers.add(
+                atScaleWithoutOptions(DataType.GEO_POINT, geoValue, DataType.GEO_POINT, geoOrigin, scaleType, oneDegreeAtEquator)
             );
         }
         long origin = LocalDateTime.of(2023, 1, 1, 0, 0, 0).atZone(ZoneOffset.UTC).toInstant().toEpochMilli();
@@ -1466,9 +1465,42 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
                     atScale("linear", valueType, typedValue, originType, typedOrigin, DataType.TIME_DURATION, Duration.ofDays(1))
                 );
                 suppliers.add(atScale("linear", valueType, typedValue, originType, typedOrigin, DataType.DATE_PERIOD, Period.ofDays(1)));
+                suppliers.add(
+                    atScaleWithoutOptions(valueType, typedValue, originType, typedOrigin, DataType.TIME_DURATION, Duration.ofDays(1))
+                );
+                suppliers.add(
+                    atScaleWithoutOptions(valueType, typedValue, originType, typedOrigin, DataType.DATE_PERIOD, Period.ofDays(1))
+                );
             }
         }
         return suppliers;
+    }
+
+    /**
+     * Without options the curve is {@code linear} with a {@code decay} of 0.5, so a value at {@code scale} from the origin scores 0.5.
+     */
+    private static TestCaseSupplier atScaleWithoutOptions(
+        DataType valueType,
+        Object value,
+        DataType originType,
+        Object origin,
+        DataType scaleType,
+        Object scale
+    ) {
+        return new TestCaseSupplier(
+            "default at scale for " + valueType.typeName() + ", " + originType.typeName() + ", " + scaleType.typeName(),
+            List.of(valueType, originType, scaleType),
+            () -> new TestCaseSupplier.TestCase(
+                List.of(
+                    new TestCaseSupplier.TypedData(value, valueType, "value"),
+                    new TestCaseSupplier.TypedData(origin, originType, "origin").forceLiteral(),
+                    new TestCaseSupplier.TypedData(scale, scaleType, "scale").forceLiteral()
+                ),
+                startsWith("Decay"),
+                DataType.DOUBLE,
+                closeTo(0.5, 1e-12)
+            )
+        );
     }
 
     private static Object numeric(DataType type, int value) {

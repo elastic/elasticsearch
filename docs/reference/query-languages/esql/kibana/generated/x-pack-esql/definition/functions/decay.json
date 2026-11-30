@@ -29,6 +29,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "cartesian_point",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "cartesian_point",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -36,6 +66,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "cartesian_point",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "cartesian_point",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -103,6 +163,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "cartesian_point",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "cartesian_point",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -110,6 +200,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "cartesian_point",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "cartesian_point",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -177,6 +297,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "date",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "date",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "date_period",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -184,6 +334,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "date",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "date",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "time_duration",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -251,6 +431,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "date",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "date_nanos",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "date_period",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -258,6 +468,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "date",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "date_nanos",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "time_duration",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -325,6 +565,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "date_nanos",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "date",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "date_period",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -332,6 +602,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "date_nanos",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "date",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "time_duration",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -399,6 +699,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "date_nanos",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "date_nanos",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "date_period",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -406,6 +736,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "date_nanos",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "date_nanos",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "time_duration",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -473,6 +833,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "double",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -510,6 +900,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "double",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -517,6 +937,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "double",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -584,6 +1034,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "double",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -591,6 +1071,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "double",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -658,6 +1168,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "double",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -665,6 +1205,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "double",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -732,6 +1302,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "double",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -739,6 +1339,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "double",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -806,6 +1436,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "double",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -813,6 +1473,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "double",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -880,6 +1570,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "double",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -887,6 +1607,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "double",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -954,6 +1704,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "double",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -991,6 +1771,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "double",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -998,6 +1808,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "double",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -1065,6 +1905,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "geo_point",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "geo_point",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "keyword",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -1072,6 +1942,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "geo_point",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "geo_point",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "text",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -1139,6 +2039,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -1146,6 +2076,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -1213,6 +2173,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -1220,6 +2210,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -1287,6 +2307,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -1294,6 +2344,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -1361,6 +2441,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -1368,6 +2478,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -1435,6 +2575,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -1442,6 +2612,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -1509,6 +2709,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -1516,6 +2746,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -1583,6 +2843,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -1590,6 +2880,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -1657,6 +2977,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -1664,6 +3014,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -1731,6 +3111,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -1738,6 +3148,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -1805,6 +3245,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -1812,6 +3282,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -1879,6 +3379,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -1886,6 +3416,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -1953,6 +3513,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -1960,6 +3550,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -2027,6 +3647,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -2034,6 +3684,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -2101,6 +3781,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -2108,6 +3818,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -2175,6 +3915,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -2182,6 +3952,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -2249,6 +4049,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -2256,6 +4086,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -2323,6 +4183,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -2330,6 +4220,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -2397,6 +4317,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -2404,6 +4354,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -2471,6 +4451,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -2478,6 +4488,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -2545,6 +4585,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -2552,6 +4622,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -2619,6 +4719,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -2626,6 +4756,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -2693,6 +4853,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -2700,6 +4890,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -2767,6 +4987,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "double",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -2774,6 +5024,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "integer",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,
@@ -2841,6 +5121,36 @@
           "hint" : {
             "kind" : "constant"
           }
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         },
         {
           "name" : "options",
@@ -2848,6 +5158,36 @@
           "mapParams" : "{name='offset', values=[], description='Distance from the origin within which the score is 1. Must not be negative. Defaults to 0.', type=[double, integer, long, unsigned_long, time_duration, date_period, keyword, text]}, {name='decay', values=[], description='Score at a distance of `scale` beyond `offset`. Must be greater than 0 and less than 1. Defaults to 0.5.', type=[double]}, {name='type', values=[], description='Decay function to use: `linear`, `exp`, or `gauss`. Defaults to `linear`.', type=[keyword]}",
           "optional" : true,
           "description" : "(Optional) Additional options such as `decay`, `offset` and `type`."
+        }
+      ],
+      "variadic" : false,
+      "returnType" : "double"
+    },
+    {
+      "params" : [
+        {
+          "name" : "value",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "The value to score. A `null` value scores `null`, and a multivalued value scores `null` with a warning. An untyped `null` literal causes an error."
+        },
+        {
+          "name" : "origin",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Central point from which the distances are calculated. Must be a constant.",
+          "hint" : {
+            "kind" : "constant"
+          }
+        },
+        {
+          "name" : "scale",
+          "type" : "unsigned_long",
+          "optional" : false,
+          "description" : "Distance beyond `offset` at which the score equals `decay`. Must be a constant greater than 0.",
+          "hint" : {
+            "kind" : "constant"
+          }
         }
       ],
       "variadic" : false,

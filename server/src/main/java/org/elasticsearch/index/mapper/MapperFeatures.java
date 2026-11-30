@@ -158,6 +158,9 @@ public class MapperFeatures implements FeatureSpecification {
         "mapper.keyword.doc_values_case_insensitive_regexp"
     );
     public static final NodeFeature COLUMNAR_REJECTS_RUNTIME_DYNAMIC = new NodeFeature("mapper.columnar_rejects_runtime_dynamic");
+    public static final NodeFeature COLUMNAR_REJECTS_ENABLED_FALSE_ON_OBJECTS = new NodeFeature(
+        "mapper.columnar.rejects_enabled_false_on_objects"
+    );
     public static final NodeFeature COLUMNAR_ACCEPTS_SUBOBJECTS_FALSE = new NodeFeature("mapper.columnar.accepts_subobjects_false");
     public static final NodeFeature COLUMNAR_REJECTS_UNREACHABLE_DOTTED_FIELD = new NodeFeature(
         "mapper.columnar.rejects_unreachable_dotted_field"
@@ -310,6 +313,7 @@ public class MapperFeatures implements FeatureSpecification {
             KEYWORD_DV_CASE_INSENSITIVE_REGEXP,
             COLUMNAR_MAINTAIN_ARRAY_ORDER,
             COLUMNAR_REJECTS_RUNTIME_DYNAMIC,
+            COLUMNAR_REJECTS_ENABLED_FALSE_ON_OBJECTS,
             COLUMNAR_ACCEPTS_SUBOBJECTS_FALSE,
             COLUMNAR_REJECTS_UNREACHABLE_DOTTED_FIELD,
             KEYWORD_COLUMNAR_DEFAULT_HIGH_CARDINALITY,

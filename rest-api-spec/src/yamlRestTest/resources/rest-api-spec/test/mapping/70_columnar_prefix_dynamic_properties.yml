@@ -591,6 +591,10 @@ setup:
 
 ---
 "columnar: explicitly declared field under enabled:false is rejected":
+  - requires:
+      cluster_features: [ "mapper.columnar.rejects_enabled_false_on_objects" ]
+      reason: "Older versions accepted enabled:false on columnar objects"
+
   - do:
       catch: bad_request
       indices.create:
@@ -628,6 +632,10 @@ setup:
 
 ---
 "logsdb_columnar: explicitly declared field under enabled:false is rejected":
+  - requires:
+      cluster_features: [ "mapper.columnar.rejects_enabled_false_on_objects" ]
+      reason: "Older versions accepted enabled:false on columnar objects"
+
   - do:
       catch: bad_request
       indices.create:

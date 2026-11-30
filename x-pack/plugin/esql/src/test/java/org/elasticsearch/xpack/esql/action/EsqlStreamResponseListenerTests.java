@@ -917,7 +917,9 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             streamMetrics
         );
         listener.resultStreamListener()
-            .onResponse(new EsqlStreamQueryAction.ResultStream(simpleColumns(), publisher, null, ZoneOffset.UTC, null, () -> false));
+            .onResponse(
+                new EsqlStreamQueryAction.ResultStream(simpleColumns(), publisher, null, ZoneOffset.UTC, null, () -> false, Set::of)
+            );
 
         producer.finish();
         publisher.completeWithFooter(0L, List.of(), false);
@@ -943,7 +945,9 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             streamMetrics
         );
         listener.resultStreamListener()
-            .onResponse(new EsqlStreamQueryAction.ResultStream(simpleColumns(), publisher, null, ZoneOffset.UTC, null, () -> false));
+            .onResponse(
+                new EsqlStreamQueryAction.ResultStream(simpleColumns(), publisher, null, ZoneOffset.UTC, null, () -> false, Set::of)
+            );
 
         producer.addPage(buildLargePage(2, 1));
 

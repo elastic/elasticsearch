@@ -70,6 +70,7 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.same;
@@ -217,9 +218,9 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
         DatafeedConfig datafeed = newEsqlDatafeed().setHeaders(Map.of("h", "v")).setProjectRouting("_alias:prod-*").build();
         List<String> remote = List.of("east:logs-*");
         doAnswer(invocation -> {
-            invocation.<ActionListener<List<String>>>getArgument(8).onResponse(remote);
+            invocation.<ActionListener<List<String>>>getArgument(9).onResponse(remote);
             return null;
-        }).when(validator).validateAtStart(any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        }).when(validator).validateAtStart(any(), any(), any(), any(), any(), any(), anyBoolean(), any(), any(), any(), any());
 
         StartDatafeedAction.DatafeedParams params = new StartDatafeedAction.DatafeedParams("esql-datafeed", 0L);
         PlainActionFuture<List<String>> future = new PlainActionFuture<>();
@@ -243,6 +244,7 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
             isNull(),
             eq("time"),
             isNull(),
+            eq(false),
             eq(newJob().getAnalysisConfig().getBucketSpan()),
             isNull(),
             any(),
@@ -254,9 +256,9 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
         EsqlDatafeedQueryValidator validator = mock(EsqlDatafeedQueryValidator.class);
         DatafeedConfig datafeed = newEsqlDatafeed().build();
         doAnswer(invocation -> {
-            invocation.<ActionListener<List<String>>>getArgument(8).onFailure(new IllegalStateException("boom"));
+            invocation.<ActionListener<List<String>>>getArgument(9).onFailure(new IllegalStateException("boom"));
             return null;
-        }).when(validator).validateAtStart(any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        }).when(validator).validateAtStart(any(), any(), any(), any(), any(), any(), anyBoolean(), any(), any(), any(), any());
 
         StartDatafeedAction.DatafeedParams params = new StartDatafeedAction.DatafeedParams("esql-datafeed", 0L);
         PlainActionFuture<List<String>> future = new PlainActionFuture<>();
@@ -324,9 +326,9 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
             RestStatus.BAD_REQUEST
         );
         doAnswer(invocation -> {
-            invocation.<ActionListener<List<String>>>getArgument(8).onFailure(probeFailure);
+            invocation.<ActionListener<List<String>>>getArgument(9).onFailure(probeFailure);
             return null;
-        }).when(validator).validateAtStart(any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        }).when(validator).validateAtStart(any(), any(), any(), any(), any(), any(), anyBoolean(), any(), any(), any(), any());
         DatafeedConfigProvider datafeedConfigProvider = mock(DatafeedConfigProvider.class);
         doAnswer(invocation -> {
             invocation.<ActionListener<DatafeedConfig.Builder>>getArgument(2)

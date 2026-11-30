@@ -35,6 +35,7 @@ setup:
           {
             "analysis_config": {
               "bucket_span": "1h",
+              "summary_count_field_name": "c",
               "detectors": [{"function": "count"}]
             },
             "data_description": {
@@ -113,6 +114,7 @@ setup:
           {
             "analysis_config": {
               "bucket_span": "1h",
+              "summary_count_field_name": "c",
               "detectors": [{"function": "count"}]
             },
             "data_description": {
@@ -254,6 +256,37 @@ setup:
           }
   - match: { datafeed_id: "esql-feed-raw" }
   - match: { delayed_data_check_config.enabled: true }
+
+---
+"Test put aggregated ES|QL datafeed for a job without a summary count field":
+  - do:
+      headers:
+        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
+      ml.put_job:
+        job_id: esql-feed-agg-job
+        body: >
+          {
+            "analysis_config": {
+              "bucket_span": "1h",
+              "detectors": [{"function": "mean", "field_name": "avg_bytes"}]
+            },
+            "data_description": {
+              "time_field": "@timestamp"
+            }
+          }
+  - do:
+      catch: bad_request
+      headers:
+        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
+      ml.put_datafeed:
+        datafeed_id: esql-feed-agg
+        body: >
+          {
+            "job_id": "esql-feed-agg-job",
+            "esql_query": "FROM esql-feed-data | STATS avg_bytes = AVG(bytes) BY @timestamp = BUCKET(@timestamp, 1 hour)",
+            "delayed_data_check_config": {"enabled": false}
+          }
+  - match: { error.reason: "/bucketed.*summary_count_field_name/" }
 
 ---
 "Test put ES|QL datafeed with a time column truncated by EVAL without STATS":

@@ -430,6 +430,7 @@ public class TransportStartDatafeedAction extends TransportMasterNodeAction<Star
             effectiveDatafeed.getProjectRouting(),
             job.getDataDescription().getTimeField(),
             EsqlDatafeedQueryValidator.requiredSummaryCountField(effectiveDatafeed, job),
+            EsqlDatafeedQueryValidator.jobHasSummaryCountField(job),
             job.getAnalysisConfig().getBucketSpan(),
             effectiveDatafeed.getFrequency(),
             ActionListener.wrap(remoteSources -> {

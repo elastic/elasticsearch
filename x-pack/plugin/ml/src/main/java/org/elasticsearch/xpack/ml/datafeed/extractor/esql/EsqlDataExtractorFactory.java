@@ -64,6 +64,7 @@ public record EsqlDataExtractorFactory(
                     response,
                     timeField,
                     summaryCountField,
+                    EsqlDatafeedQueryValidator.jobHasSummaryCountField(job),
                     job.getAnalysisConfig().getBucketSpan(),
                     datafeed.getFrequency(),
                     datafeed.getId()

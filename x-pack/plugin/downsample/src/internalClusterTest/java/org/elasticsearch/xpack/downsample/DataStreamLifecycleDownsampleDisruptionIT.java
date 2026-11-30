@@ -119,7 +119,7 @@ public class DataStreamLifecycleDownsampleDisruptionIT extends DownsamplingInteg
         DownsampleDisruptionPlugin.stopParking();
         downsampleReference(sourceIndex, config, referenceIndex);
         DownsampleDisruptionPlugin.parkAll(DownsampleDisruptionPlugin.downsamplingShardTask(sourceIndex));
-        if (failoverPoint == MasterFailoverPoint.REFRESH_TARGET || failoverPoint == MasterFailoverPoint.FLUSH_TARGET){
+        if (failoverPoint == MasterFailoverPoint.REFRESH_TARGET || failoverPoint == MasterFailoverPoint.FLUSH_TARGET) {
             final String action = failoverPoint == MasterFailoverPoint.REFRESH_TARGET ? RefreshAction.NAME : FlushAction.NAME;
             DownsampleDisruptionPlugin.park(1, DownsampleDisruptionPlugin.actionOnIndex(action, targetIndex));
             DownsampleDisruptionPlugin.releaseParked();
@@ -191,8 +191,12 @@ public class DataStreamLifecycleDownsampleDisruptionIT extends DownsamplingInteg
      *
      * @return the name of the first backing index, the one the data stream lifecycle downsamples after {@link #rollover()}
      */
-    private String setupAndLoadDataStream(int shards, int replicas, DownsampleConfig config, DataStreamLifecycle.DownsamplingRound secondRound)
-        throws Exception {
+    private String setupAndLoadDataStream(
+        int shards,
+        int replicas,
+        DownsampleConfig config,
+        DataStreamLifecycle.DownsamplingRound secondRound
+    ) throws Exception {
         final List<DataStreamLifecycle.DownsamplingRound> rounds = new ArrayList<>();
         rounds.add(new DataStreamLifecycle.DownsamplingRound(TimeValue.timeValueMillis(0), config.getFixedInterval()));
         if (secondRound != null) {

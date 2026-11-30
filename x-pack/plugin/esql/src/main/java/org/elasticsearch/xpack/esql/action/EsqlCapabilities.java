@@ -1232,6 +1232,11 @@ public class EsqlCapabilities {
         JOIN_LOOKUP_V12,
 
         /**
+         * {@code LEFT OUTER JOIN} on a subquery, as in {@code FROM a | LEFT OUTER JOIN (FROM b | ...) ON key}.
+         */
+        JOIN_ON_SUBQUERY(Build.current().isSnapshot()),
+
+        /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
          */
         LOOKUP_JOIN_TEXT(JOIN_LOOKUP_V12.isEnabled()),
@@ -4975,6 +4980,12 @@ public class EsqlCapabilities {
         COLUMN_METADATA_DESCRIBE_COLUMNS,
 
         /**
+         * {@code DESCRIBE} reports the {@code original_types} and {@code suggested_cast} of an unsupported column, as the
+         * columns of the response do.
+         */
+        COLUMN_METADATA_DESCRIBE_ORIGINAL_TYPES,
+
+        /**
          * Under {@code unmapped_fields="LOAD_ALL"}, a {@code FROM} subquery branch, or a {@code FORK} branch, that lacks a column which
          * a sibling branch has, with one type in every branch that has it, reads that column from its own {@code _source}, cast to
          * that type, instead of null-filling it. It makes no difference how the sibling got the column: a mapping, an {@code EVAL}, a
@@ -5039,6 +5050,21 @@ public class EsqlCapabilities {
          * The {@code INTO} command, which writes a query's rows into an index and returns a summary row of total and created counts.
          */
         INTO_COMMAND(Build.current().isSnapshot()),
+
+        /**
+         * Does the usage information for ESQL count datasource/dataset close and open operations
+         * ({@code datasources.config.datasources.changes.by_op.opened}, {@code .closed} and the same under
+         * {@code datasources.config.datasets}), and have a failure category for queries refused because a dataset is closed
+         * ({@code datasources.queries.failures.by_error_type.closed})? Only operations that change the state are counted.
+         */
+        USAGE_CONTAINS_DATASOURCE_OPEN_CLOSE,
+
+        /**
+         * {@code INTO} authorizes its destination before planning, and a destination that does not exist is a 404 instead of being
+         * created. Nodes without this create the destination on the first write, so a mixed cluster must not run tests of the new
+         * behavior.
+         */
+        INTO_AUTHORIZES_DESTINATION(Build.current().isSnapshot()),
 
         /**
          * Support for {@code ROW} under {@code unmapped_fields="LOAD_ALL"}, alone or as a branch of a subquery next to an index. A
@@ -5129,6 +5155,16 @@ public class EsqlCapabilities {
          * {@code [long] in [l1, l2, l3] and [2] other indices}.
          */
         PARTIALLY_UNMAPPED_CONFLICT_INDEX_COUNT,
+
+        /**
+         * Conversions of a union type (a field mapped to different types across indices) keep and validate their other arguments.
+         * {@code TO_LONG(x, base)} and {@code TO_INTEGER(x, base)} on a field mapped as keyword and text keep the base, instead of
+         * failing. The options of {@code TO_IP(x, {...})} are validated, including when {@code x} is converted first, as in
+         * {@code x::keyword}. An argument that is invalid for one of the types, or a base that isn't a constant, is a verification
+         * error. Older nodes failed with an internal server error, silently dropped these arguments, or reported invalid options
+         * without the position of the call.
+         */
+        UNION_TYPES_CONVERSION_WITH_BASE,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

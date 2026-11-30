@@ -97,9 +97,9 @@ import static org.hamcrest.Matchers.greaterThan;
 
 /**
  * Integration test that sends identical OTLP metric payloads to two data streams: one using the traditional
- * doc-mode (XContent) indexing path and one using the ESCF (columnar batch) path. The two streams are
- * distinguished solely by the per-index {@code index.batch_indexing} setting baked into their
- * respective index templates; the cluster-level {@code indices.batch_indexing} setting is enabled at startup.
+ * doc-mode (XContent) indexing path and one using the ESCF (columnar batch) path. The cluster-level
+ * {@code indices.batch_indexing} setting is enabled at startup, and the exports to the doc-mode stream are sent with
+ * {@code xpack.metrics.batch_indexing.enabled} turned off, which makes the OTLP endpoint fall back to the XContent path.
  * Verifies that both streams produce byte-for-byte equivalent documents when sorted by {@code @timestamp} and
  * {@code _tsid}.
  *
@@ -139,10 +139,8 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
     private static final String ESCF_DATASET = "escf";
     private static final String DOCMODE_STREAM = "metrics-docmode.otel-default";
     private static final String ESCF_STREAM = "metrics-escf.otel-default";
-    // Selected by the data_stream.namespace attribute, these streams have a single shard, see testConflictingMetricTypes.
-    private static final String CONFLICT_NAMESPACE = "conflict";
-    private static final String DOCMODE_CONFLICT_STREAM = "metrics-docmode.otel-" + CONFLICT_NAMESPACE;
-    private static final String ESCF_CONFLICT_STREAM = "metrics-escf.otel-" + CONFLICT_NAMESPACE;
+    /** The hook of the managed {@code metrics-otel@template} that the test adjusts the backing indices of both streams with. */
+    private static final String CUSTOM_COMPONENT_TEMPLATE = "metrics-otel@custom";
 
     private static final String SCOPE_NAME = "io.opentelemetry.escf.comparison.test";
     private static final String SCOPE_VERSION = "1.0.0";
@@ -174,6 +172,7 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
     private static volatile boolean classSetupDone = false;
 
     private static final String HISTOGRAM_FIELD_TYPE_SETTING = "xpack.otel_data.histogram_field_type";
+    private static final String METRICS_BATCH_INDEXING_SETTING = "xpack.metrics.batch_indexing.enabled";
     /** The value of {@link #HISTOGRAM_FIELD_TYPE_SETTING} for the current iteration, randomised in {@link #setup()}. */
     private static String histogramFieldType;
 
@@ -195,19 +194,10 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
             sdkExporter = null;
         }
         try {
-            client().performRequest(new Request("DELETE", "_index_template/metrics-docmode.otel-template"));
+            client().performRequest(new Request("DELETE", "_component_template/" + CUSTOM_COMPONENT_TEMPLATE));
         } catch (Exception ignored) {}
         try {
-            client().performRequest(new Request("DELETE", "_index_template/metrics-escf.otel-template"));
-        } catch (Exception ignored) {}
-        try {
-            client().performRequest(new Request("DELETE", "_index_template/metrics-docmode.otel-conflict-template"));
-        } catch (Exception ignored) {}
-        try {
-            client().performRequest(new Request("DELETE", "_index_template/metrics-escf.otel-conflict-template"));
-        } catch (Exception ignored) {}
-        try {
-            updateClusterSettings(Settings.builder().putNull(HISTOGRAM_FIELD_TYPE_SETTING).build());
+            updateClusterSettings(Settings.builder().putNull(HISTOGRAM_FIELD_TYPE_SETTING).putNull(METRICS_BATCH_INDEXING_SETTING).build());
         } catch (Exception ignored) {}
         deleteDataStreams();
     }
@@ -221,16 +211,6 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
         if (classSetupDone == false) {
             // Wait for OTel managed templates to be installed by the plugin.
             assertBusy(() -> assertOK(client().performRequest(new Request("GET", "_index_template/metrics-otel@template"))));
-
-            // Install a doc-mode template at priority 200 (above metrics-otel@template's 120).
-            installTemplate("metrics-docmode.otel-template", "metrics-docmode.otel-*", 200, 3, false);
-
-            // Install the ESCF template — same but with index.batch_indexing: true.
-            installTemplate("metrics-escf.otel-template", "metrics-escf.otel-*", 200, 3, true);
-
-            // Single-shard variants for the conflict streams, taking precedence over the two above.
-            installTemplate("metrics-docmode.otel-conflict-template", DOCMODE_CONFLICT_STREAM, 201, 1, false);
-            installTemplate("metrics-escf.otel-conflict-template", ESCF_CONFLICT_STREAM, 201, 1, true);
 
             // Build the exporter once. Security is disabled so no auth header is needed.
             String firstHost = cluster.getHttpAddresses().split(",")[0].trim();
@@ -250,7 +230,7 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
     }
 
     private static void deleteDataStreams() {
-        for (String ds : List.of(DOCMODE_STREAM, ESCF_STREAM, DOCMODE_CONFLICT_STREAM, ESCF_CONFLICT_STREAM)) {
+        for (String ds : List.of(DOCMODE_STREAM, ESCF_STREAM)) {
             try {
                 client().performRequest(new Request("DELETE", "_data_stream/" + ds));
                 logger.info("Deleted data stream [{}]", ds);
@@ -288,19 +268,19 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
         List<MetricSpec> specs = List.of(randomMetricSpec(metricName, true), randomMetricSpec(metricName, true));
         boolean singleExport = randomBoolean();
         List<AttributeShape> shapes = List.copyOf(EnumSet.allOf(AttributeShape.class));
-        List<KeyValue> resourceAttributes = new ArrayList<>(randomAttributes(randomAttributeSchema("test.resource", shapes)));
-        resourceAttributes.add(stringAttribute("data_stream.namespace", CONFLICT_NAMESPACE));
+        List<KeyValue> resourceAttributes = randomAttributes(randomAttributeSchema("test.resource", shapes));
         List<KeyValue> scopeAttributes = randomAttributes(randomAttributeSchema("test.scope", shapes));
         List<KeyValue> dataPointAttributes = randomAttributes(randomAttributeSchema("test.datapoint", shapes));
         long firstTimestamp = TimeUnit.MILLISECONDS.toNanos(System.currentTimeMillis()) - TimeUnit.MINUTES.toNanos(2);
         logger.info("conflicting metric types {}, single export [{}]", specs, singleExport);
 
-        createDataStream(DOCMODE_CONFLICT_STREAM);
-        createDataStream(ESCF_CONFLICT_STREAM);
+        createDataStreams(1);
         Map<String, List<ExportResult>> results = new HashMap<>();
         int escfBatchesBefore = 0;
         for (String dataset : List.of(DOCMODE_DATASET, ESCF_DATASET)) {
-            if (dataset.equals(ESCF_DATASET)) {
+            boolean escf = dataset.equals(ESCF_DATASET);
+            setMetricsBatchIndexing(escf);
+            if (escf) {
                 escfBatchesBefore = countEscfBatches();
             }
             List<ResourceMetrics> resourceMetrics = new ArrayList<>(specs.size());
@@ -330,7 +310,7 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
         assertThat("OTLP responses must match", escfResults, equalTo(docmodeResults));
 
         refreshAll();
-        assertStreamsMatch(DOCMODE_CONFLICT_STREAM, ESCF_CONFLICT_STREAM);
+        assertStreamsMatch(DOCMODE_STREAM, ESCF_STREAM);
     }
 
     /**
@@ -363,11 +343,15 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
         }
 
         // The ESCF path only applies to an existing data stream, so both are created before the first export.
-        createDataStream(DOCMODE_STREAM);
-        createDataStream(ESCF_STREAM);
-        // The doc-mode template sets index.batch_indexing to false, so its exports take the
-        // XContent path even though indices.batch_indexing is enabled cluster-wide.
-        populate(sender, DOCMODE_DATASET, workload, timestamps, numTimestampsPerMsg, numSplits);
+        createDataStreams(3);
+        // The doc-mode exports take the XContent path because batch indexing is turned off for metrics,
+        // even though indices.batch_indexing is enabled cluster-wide.
+        setMetricsBatchIndexing(false);
+        try {
+            populate(sender, DOCMODE_DATASET, workload, timestamps, numTimestampsPerMsg, numSplits);
+        } finally {
+            setMetricsBatchIndexing(true);
+        }
         int escfBatchesBefore = countEscfBatches();
         int escfExports = populate(sender, ESCF_DATASET, workload, timestamps, numTimestampsPerMsg, numSplits);
         assertThat(
@@ -726,8 +710,37 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
         return exports;
     }
 
-    private static void createDataStream(String name) throws IOException {
-        assertOK(client().performRequest(new Request("PUT", "_data_stream/" + name)));
+    /**
+     * Creates both streams from the managed {@code metrics-otel@template}, adjusted through its {@code metrics-otel@custom} hook,
+     * so that the test runs against the real templates. The component template is put again for every test, since the number of
+     * shards differs between tests and only applies to backing indices created afterwards:
+     * <ul>
+     *   <li>No replicas, refresh and ILM are disabled, the latter to prevent a lazy rollover during the test window (which would
+     *       switch the write index and cause past timestamps to be rejected as out-of-range for the new index).</li>
+     *   <li>{@code index.batch_indexing} is off, so that the doc-mode exports are not converted into a batch by {@code _bulk} and
+     *       take the sequential path. This doesn't affect the ESCF exports: the OTLP endpoint builds their batches itself.</li>
+     * </ul>
+     */
+    private static void createDataStreams(int numberOfShards) throws IOException {
+        Request template = new Request("PUT", "_component_template/" + CUSTOM_COMPONENT_TEMPLATE);
+        template.setJsonEntity("""
+            {
+              "template": {
+                "settings": {
+                  "index.number_of_shards": $NUMBER_OF_SHARDS,
+                  "index.number_of_replicas": 0,
+                  "index.refresh_interval": "-1",
+                  "index.translog.durability": "async",
+                  "index.lifecycle.name": null,
+                  "index.requests.cache.enable": false,
+                  "index.batch_indexing": false
+                }
+              }
+            }""".replace("$NUMBER_OF_SHARDS", Integer.toString(numberOfShards)));
+        assertOK(client().performRequest(template));
+        for (String name : List.of(DOCMODE_STREAM, ESCF_STREAM)) {
+            assertOK(client().performRequest(new Request("PUT", "_data_stream/" + name)));
+        }
     }
 
     /**
@@ -1195,69 +1208,13 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
         }
     }
 
-    private static void refreshAll() throws IOException {
-        assertOK(client().performRequest(new Request("POST", "metrics-*.otel-*/_refresh")));
+    /** Turns batch indexing for the OTLP endpoint on or off, so that exports take the ESCF or the doc-mode path. */
+    private static void setMetricsBatchIndexing(boolean enabled) throws IOException {
+        updateClusterSettings(Settings.builder().put(METRICS_BATCH_INDEXING_SETTING, enabled).build());
     }
 
-    /**
-     * Installs an index template that overrides {@code metrics-otel@template} (priority 120) for the given
-     * pattern. Uses the same {@code composed_of} list as the managed OTel template so field mappings are identical.
-     *
-     * @param priority      must exceed 120, and differ from that of any other template with an overlapping pattern.
-     * @param batchIndexing the explicit {@code index.batch_indexing} value of the template, so that backing indices opt in to or
-     *                      out of the ESCF columnar path regardless of its TSDB default.
-     */
-    private static void installTemplate(String name, String pattern, int priority, int numberOfShards, boolean batchIndexing)
-        throws IOException {
-        // Disable ILM to prevent lazy rollover during the test window (which would switch the
-        // write index and cause past timestamps to be rejected as out-of-range for the new index).
-        String batchIndexingSetting = """
-            ,
-                  "index.batch_indexing": $VALUE""".replace("$VALUE", Boolean.toString(batchIndexing));
-        Request request = new Request("PUT", "_index_template/" + name);
-        request.setJsonEntity(
-            """
-                {
-                  "index_patterns": ["$PATTERN"],
-                  "priority": $PRIORITY,
-                  "data_stream": {},
-                  "composed_of": [
-                    "metrics@tsdb-settings",
-                    "otel@mappings",
-                    "otel@settings",
-                    "metrics-otel@mappings",
-                    "semconv-resource-to-ecs@mappings",
-                    "metrics@custom",
-                    "metrics-otel@custom",
-                    "ecs-tsdb@mappings"
-                  ],
-                  "ignore_missing_component_templates": ["metrics@custom", "metrics-otel@custom"],
-                  "template": {
-                    "settings": {
-                      "index.mode": "time_series",
-                      "index.number_of_shards": $NUMBER_OF_SHARDS,
-                      "index.number_of_replicas": 0,
-                      "index.refresh_interval": "-1",
-                      "index.translog.durability": "async",
-                      "index.lifecycle.name": null,
-                      "index.requests.cache.enable": false$BATCH_INDEXING_SETTING
-                    },
-                    "mappings": {
-                      "properties": {
-                        "data_stream.type": {
-                          "type": "constant_keyword",
-                          "value": "metrics"
-                        }
-                      }
-                    }
-                  }
-                }
-                """.replace("$PATTERN", pattern)
-                .replace("$PRIORITY", Integer.toString(priority))
-                .replace("$NUMBER_OF_SHARDS", Integer.toString(numberOfShards))
-                .replace("$BATCH_INDEXING_SETTING", batchIndexingSetting)
-        );
-        assertOK(client().performRequest(request));
+    private static void refreshAll() throws IOException {
+        assertOK(client().performRequest(new Request("POST", "metrics-*.otel-*/_refresh")));
     }
 
     /**

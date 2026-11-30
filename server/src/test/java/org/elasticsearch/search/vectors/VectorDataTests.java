@@ -35,6 +35,8 @@ import java.util.Map;
 import static org.hamcrest.Matchers.containsString;
 
 public class VectorDataTests extends ESTestCase {
+    private static final float DELTA = 1e-5f;
+
     private static final ToXContent.Params BASE64_PARAMS = new ToXContent.MapParams(
         Map.of(VectorData.TOXCONTENT_FLOAT_VECTOR_FORMAT, "base64")
     );
@@ -56,7 +58,10 @@ public class VectorDataTests extends ESTestCase {
         assertEquals("\"01ff\"", vectorAsString(VectorData.fromBytes(new byte[] { 1, -1 }), ELIDED_PARAMS));
     }
 
-    private static final float DELTA = 1e-5f;
+    public void testUnknownFloatFormat() {
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> VectorData.FloatFormat.fromString("bogus"));
+        assertThat(e.getMessage(), containsString("[array, base64, elided]"));
+    }
 
     public void testBase64XContentRoundTrip() throws IOException {
         float[] values = new float[] { 0f, -0f, 1f, -1.5f, Float.MIN_VALUE, Float.MAX_VALUE, randomFloat() };

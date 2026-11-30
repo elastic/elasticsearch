@@ -84,12 +84,14 @@ public class QueryLogger<Context extends QueryCaptureContext> extends QuerySink<
 
     /**
      * How float vectors in logged queries are written: {@code elided} (an empty array, so the vector contents are not
-     * logged, the default), {@code array} (JSON numbers) or {@code base64} (compact).
+     * logged, the default), {@code array} (JSON numbers) or {@code base64} (compact: the big-endian float32
+     * bytes of the vector, base64 encoded). Only the float vectors of the query DSL are covered; ES|QL named parameters, ES|QL literal
+     * vectors and {@code script_score} params are logged as written.
      */
-    public static final Setting<FloatFormat> QUERY_LOGGER_VECTOR_FORMAT = Setting.enumSetting(
-        FloatFormat.class,
+    public static final Setting<FloatFormat> QUERY_LOGGER_VECTOR_FORMAT = new Setting<>(
         QUERY_LOGGER_SETTINGS_PREFIX + "vector_format",
-        DEFAULT_FLOAT_FORMAT,
+        DEFAULT_FLOAT_FORMAT.paramValue(),
+        FloatFormat::fromString,
         Setting.Property.Dynamic,
         Setting.Property.NodeScope
     );

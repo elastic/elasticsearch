@@ -52,7 +52,18 @@ public record VectorData(float[] floatVector, byte[] byteVector, String stringVe
         }
 
         public static FloatFormat fromString(String value) {
-            return valueOf(value.toUpperCase(Locale.ROOT));
+            try {
+                return valueOf(value.toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException(
+                    "unknown float vector format [" + value + "], expected one of " + Arrays.toString(paramValues()),
+                    e
+                );
+            }
+        }
+
+        private static String[] paramValues() {
+            return Arrays.stream(values()).map(FloatFormat::paramValue).toArray(String[]::new);
         }
     }
 
@@ -289,4 +300,5 @@ public record VectorData(float[] floatVector, byte[] byteVector, String stringVe
         DecodedVector decoded = DecodedVector.decode(encoded, elementType, dims);
         return decoded.isByteVector() ? VectorData.fromBytes(decoded.bytes()) : VectorData.fromFloats(decoded.toFloatArray());
     }
+
 }

@@ -187,7 +187,11 @@ public class StatelessSnapshotShardContextFactoryTests extends ESTestCase {
         final var retryableException = randomFrom(
             new ShardNotFoundException(testHarness.shardId()),
             new IndexNotFoundException(testHarness.shardId().getIndex()),
-            new IllegalIndexShardStateException(testHarness.shardId(), IndexShardState.CLOSED, "shard not in expected state"),
+            new IllegalIndexShardStateException(
+                testHarness.shardId(),
+                randomFrom(IndexShardState.CLOSED, IndexShardState.CREATED, IndexShardState.RECOVERING, IndexShardState.POST_RECOVERY),
+                "shard not in expected state"
+            ),
             new NoShardAvailableActionException(testHarness.shardId(), "no shard available"),
             new UnavailableShardsException(testHarness.shardId(), "no shard available"),
             new AlreadyClosedException("already closed")

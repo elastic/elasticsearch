@@ -27,6 +27,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.MergePolicyConfig;
 import org.elasticsearch.index.engine.EngineConfig;
 import org.elasticsearch.index.engine.EngineFactory;
+import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.snapshots.blobstore.BlobStoreIndexShardSnapshot;
 import org.elasticsearch.index.snapshots.blobstore.SnapshotFiles;
@@ -67,6 +68,7 @@ import org.elasticsearch.xpack.stateless.engine.RefreshManagerService;
 import org.elasticsearch.xpack.stateless.engine.translog.TranslogReplicator;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
+import org.elasticsearch.xpack.stateless.recovery.TransportStatelessPrimaryRelocationAction;
 import org.elasticsearch.xpack.stateless.reshard.ReshardIndexService;
 import org.elasticsearch.xpack.stateless.snapshots.StatelessSnapshotSettings.StatelessSnapshotEnabledStatus;
 
@@ -454,6 +456,109 @@ public class StatelessSnapshotIT extends AbstractStatelessPluginIntegTestCase {
         for (SnapshotsCommitService commitService : internalCluster().getInstances(SnapshotsCommitService.class)) {
             assertBusy(() -> assertFalse(commitService.hasTrackingForShard(indices.shardIdA())));
             assertBusy(() -> assertFalse(commitService.hasTrackingForShard(indices.shardIdB())));
+        }
+    }
+
+    public void testRelocationBackToSnapshottingNodeBeforeCommitAcquire() throws Exception {
+        final var settings = Settings.builder()
+            .put(STATELESS_SNAPSHOT_ENABLED_SETTING.getKey(), "enabled")
+            .put(RELOCATION_DURING_SNAPSHOT_ENABLED_SETTING.getKey(), true)
+            .put(ObjectStoreService.TYPE_SETTING.getKey(), ObjectStoreService.ObjectStoreType.MOCK)
+            .put("thread_pool.snapshot.max", 1)
+            .build();
+        final var node0 = startMasterAndIndexNode(settings);
+        final var node1 = startMasterAndIndexNode(settings);
+        ensureStableCluster(2);
+        final var repoName = randomIdentifier();
+        createRepository(repoName, "fs");
+
+        final var indexName = randomIndexName();
+        createIndex(indexName, indexSettings(1, 0).put("index.routing.allocation.exclude._name", node1).build());
+        ensureGreen(indexName);
+        indexAndMaybeFlush(indexName);
+        final var shardId = new ShardId(resolveIndex(indexName), 0);
+
+        setNodeRepositoryStrategy(node0, new AssertNoMissingBlobStrategy());
+
+        // Block the single SNAPSHOT thread on node0 so the shard snapshot task stays queued.
+        final var snapshotThreadBarrier = new CyclicBarrier(2);
+        internalCluster().getInstance(ThreadPool.class, node0).executor(ThreadPool.Names.SNAPSHOT).execute(() -> {
+            safeAwait(snapshotThreadBarrier);
+            safeAwait(snapshotThreadBarrier);
+        });
+        safeAwait(snapshotThreadBarrier);
+
+        final var returnRelocationStarted = new CountDownLatch(1);
+        final var unblockReturnRelocation = new CountDownLatch(1);
+        final var retriedOnNode1 = new CountDownLatch(1);
+        final var node1Transport = MockTransportService.getInstance(node1);
+        boolean snapshotThreadUnblocked = false;
+        try {
+            // Start the snapshot while the primary is on node0 so master assigns the shard snapshot to node0.
+            final String snapshotName = randomSnapshotName();
+            final var snapshotFuture = clusterAdmin().prepareCreateSnapshot(TEST_REQUEST_TIMEOUT, repoName, snapshotName)
+                .setIndices(indexName)
+                .setWaitForCompletion(true)
+                .execute();
+            awaitSnapshotShardAssignedToNode(snapshotName, indexName, getNodeId(node0));
+
+            // Relocate the shard away to node1 while node0's SNAPSHOT thread is still blocked.
+            updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", node0));
+            ensureGreen(indexName);
+            assertThat(internalCluster().nodesInclude(indexName), equalTo(Set.of(node1)));
+
+            // Stall the return relocation (node1 -> node0) so node0 holds a recovering target shard while
+            // node1 still holds the active primary.
+            node1Transport.addRequestHandlingBehavior(
+                TransportStatelessPrimaryRelocationAction.START_RELOCATION_ACTION_NAME,
+                (handler, request, channel, task) -> {
+                    returnRelocationStarted.countDown();
+                    safeAwait(unblockReturnRelocation);
+                    handler.messageReceived(request, channel, task);
+                }
+            );
+            node1Transport.addRequestHandlingBehavior(
+                TransportGetShardSnapshotCommitInfoAction.SHARD_ACTION_NAME,
+                (handler, request, channel, task) -> {
+                    assertThat(((GetShardSnapshotCommitInfoRequest) request).shardId(), equalTo(shardId));
+                    retriedOnNode1.countDown();
+                    handler.messageReceived(request, channel, task);
+                }
+            );
+
+            // Start relocating the shard back to node0 and wait until node0 has created the recovering target shard.
+            updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", node1));
+            safeAwait(returnRelocationStarted);
+            final var localTargetShard = internalCluster().getInstance(IndicesService.class, node0)
+                .indexServiceSafe(shardId.getIndex())
+                .getShard(shardId.id());
+            assertThat(localTargetShard.state(), is(IndexShardState.RECOVERING));
+
+            // Unblock node0's SNAPSHOT thread. Local commit acquisition hits the recovering target shard and must
+            // treat it as shard-not-available, falling back to TransportGetShardSnapshotCommitInfoAction on node1.
+            safeAwait(snapshotThreadBarrier);
+            snapshotThreadUnblocked = true;
+
+            safeAwait(retriedOnNode1);
+            unblockReturnRelocation.countDown();
+
+            final var snapshotInfo = safeGet(snapshotFuture).getSnapshotInfo();
+            assertThat(snapshotInfo.state(), equalTo(SnapshotState.SUCCESS));
+            assertThat(snapshotInfo.successfulShards(), equalTo(1));
+            assertThat(snapshotInfo.failedShards(), equalTo(0));
+
+            ensureGreen(indexName);
+            assertThat(internalCluster().nodesInclude(indexName), equalTo(Set.of(node0)));
+
+            for (SnapshotsCommitService commitService : internalCluster().getInstances(SnapshotsCommitService.class)) {
+                assertBusy(() -> assertFalse(commitService.hasTrackingForShard(shardId)));
+            }
+        } finally {
+            unblockReturnRelocation.countDown();
+            if (snapshotThreadUnblocked == false) {
+                safeAwait(snapshotThreadBarrier);
+            }
+            node1Transport.clearAllRules();
         }
     }
 

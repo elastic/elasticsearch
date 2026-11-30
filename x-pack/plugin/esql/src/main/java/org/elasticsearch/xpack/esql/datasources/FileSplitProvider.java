@@ -2501,7 +2501,6 @@ public class FileSplitProvider implements SplitProvider {
         long stride = firstStride(planned);
         return ExternalLimitSplits.demandCuts(
             context.rowLimit(),
-            ExternalLimitSplits.DEFAULT_PAGE_SIZE_ROWS,
             context.taskConcurrency(),
             planned.size(),
             stride > 0 ? stride : DEFAULT_TARGET_SPLIT_SIZE,
@@ -2553,14 +2552,7 @@ public class FileSplitProvider implements SplitProvider {
         if (positionCount <= 0) {
             return 0;
         }
-        int cuts = ExternalLimitSplits.demandCuts(
-            rowLimit,
-            ExternalLimitSplits.DEFAULT_PAGE_SIZE_ROWS,
-            taskConcurrency,
-            fileCount,
-            strideBytes,
-            ExternalLimitSplits.DEFAULT_ROW_BYTES
-        );
+        int cuts = ExternalLimitSplits.demandCuts(rowLimit, taskConcurrency, fileCount, strideBytes, ExternalLimitSplits.DEFAULT_ROW_BYTES);
         if (cuts == Integer.MAX_VALUE) {
             return positionCount;
         }
@@ -2577,14 +2569,7 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     int provenBoundaryCap(int rowLimit, long strideBytes, int taskConcurrency, int fileCount) {
-        int cuts = ExternalLimitSplits.demandCuts(
-            rowLimit,
-            ExternalLimitSplits.DEFAULT_PAGE_SIZE_ROWS,
-            taskConcurrency,
-            fileCount,
-            strideBytes,
-            ExternalLimitSplits.DEFAULT_ROW_BYTES
-        );
+        int cuts = ExternalLimitSplits.demandCuts(rowLimit, taskConcurrency, fileCount, strideBytes, ExternalLimitSplits.DEFAULT_ROW_BYTES);
         if (cuts == Integer.MAX_VALUE) {
             return Integer.MAX_VALUE;
         }

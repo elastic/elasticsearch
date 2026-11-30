@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
+import org.elasticsearch.xpack.esql.datasources.ExternalLimitSplits;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSliceQueue;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
@@ -294,7 +295,7 @@ public record SourceOperatorContext(
         private StoragePath path;
         private List<String> projectedColumns;
         private List<Attribute> attributes;
-        private int batchSize = 1000;
+        private int batchSize = ExternalLimitSplits.DEFAULT_PAGE_SIZE_ROWS;
         private int maxBufferSize = 10;
         private int rowLimit = FormatReader.NO_LIMIT;
         private Executor executor;

@@ -156,9 +156,11 @@ import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.AsyncConnectorSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.DatasetConfigResolver;
+import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.DeferredExtractionCapable;
 import org.elasticsearch.xpack.esql.datasources.ExternalFieldExtractOperator;
 import org.elasticsearch.xpack.esql.datasources.ExternalLimitSplits;
+import org.elasticsearch.xpack.esql.datasources.ExternalMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.ExternalSliceQueue;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.Federation;
@@ -169,7 +171,9 @@ import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.enrich.EnrichLookupOperator;
 import org.elasticsearch.xpack.esql.enrich.EnrichLookupService;
@@ -277,6 +281,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -307,18 +312,52 @@ import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.stringToIn
 public class LocalExecutionPlanner {
 
     /**
-     * Default rows per page for external file sources when {@link ExternalSourceExec#estimatedRowSize()} is unknown
-     * or non-positive. Used by {@link #planExternalSource} as the batch size passed to format readers (including NDJSON).
+     * Default rows per page for external sources when no {@code page_size} pragma is set, and the upper bound when a
+     * row-size estimate is available (see {@link #externalSourcePageSize}). Used by {@link #planExternalSource} as the
+     * batch size passed to format readers. See {@link ExternalLimitSplits#DEFAULT_PAGE_SIZE_ROWS} for why it is 4,096.
      */
     public static final int DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS = ExternalLimitSplits.DEFAULT_PAGE_SIZE_ROWS;
 
     /**
-     * Minimum pages of work each pushed-LIMIT driver must have. One page per driver
-     * guarantees idle drivers under first-byte latency skew: the shared limiter admits
-     * exactly {@code N / pageSize} pages, so a driver that delivers a second page leaves
-     * a sibling with nothing. Eval saw no idle drivers at 5 or more pages per driver.
+     * Bytes a default external-source page may hold, by the reader's per-row width. Wide rows get fewer rows per page so
+     * a 4,096-row default does not turn 8 KiB rows into 32 MiB pages (pages are what exchange and source buffers count).
+     * Same order as Trino's 1 MB page builder and ClickHouse's {@code preferred_block_size_bytes}.
      */
-    static final int MIN_PAGES_PER_LIMIT_DRIVER = ExternalLimitSplits.MIN_PAGES_PER_LIMIT_DRIVER;
+    static final int EXTERNAL_SOURCE_PAGE_BYTES_BUDGET = Math.toIntExact(ByteSizeValue.ofMb(1).getBytes());
+
+    /**
+     * Floor of the width bound: the 1,000 rows external readers used to emit, so a wide or unmeasured row is never put
+     * into smaller pages than before the default grew.
+     */
+    static final int MIN_WIDTH_BOUND_PAGE_SIZE_ROWS = 1000;
+
+    /**
+     * Cap on the {@code page_size} pragma for external sources. Some readers keep per-batch scratch outside the breaker
+     * that grows with the batch size (ORC's row batch, NDJSON record offsets), so an unbounded pragma would make that
+     * untracked memory unbounded too.
+     */
+    static final int MAX_EXTERNAL_SOURCE_PAGE_SIZE_ROWS = 262_144;
+
+    /**
+     * Types whose blocks hold one fixed-size primitive per value, so {@link DataType#estimatedSize()} is their width and no
+     * statistics are needed. Anything else (strings, IPs, vectors, histograms, ...) needs a measured width.
+     */
+    private static final Set<DataType> FIXED_WIDTH_TYPES = EnumSet.of(
+        DataType.BOOLEAN,
+        DataType.INTEGER,
+        DataType.LONG,
+        DataType.UNSIGNED_LONG,
+        DataType.DOUBLE,
+        DataType.DATETIME,
+        DataType.DATE_NANOS,
+        DataType.COUNTER_INTEGER,
+        DataType.COUNTER_LONG,
+        DataType.COUNTER_DOUBLE,
+        DataType.NULL
+    );
+
+    /** Minimum rows of work each pushed-LIMIT driver must have; see {@link ExternalLimitSplits#MIN_ROWS_PER_LIMIT_DRIVER}. */
+    static final int MIN_ROWS_PER_LIMIT_DRIVER = ExternalLimitSplits.MIN_ROWS_PER_LIMIT_DRIVER;
 
     private static final Logger logger = LogManager.getLogger(LocalExecutionPlanner.class);
 
@@ -2490,7 +2529,11 @@ public class LocalExecutionPlanner {
         Layout.Builder layout = new Layout.Builder();
         layout.append(externalSource.output());
 
-        int pageSize = externalSourcePageSize(context.queryPragmas().pageSize(), externalSource.estimatedRowSize());
+        int pageSize = externalSourcePageSize(
+            context.queryPragmas().pageSize(),
+            externalSource.estimatedRowSize(),
+            externalReaderRowBytes(externalSource)
+        );
 
         if (operatorFactoryRegistry == null) {
             throw new IllegalStateException("OperatorFactoryRegistry is required for external sources");
@@ -2539,7 +2582,7 @@ public class LocalExecutionPlanner {
             sliceQueue = new ExternalSliceQueue(externalSource.splits());
         }
         if (splitCount > 1) {
-            instanceCount = limitDriverCount(pushedLimit, pageSize, splitCount, context.queryPragmas().taskConcurrency(context.settings()));
+            instanceCount = limitDriverCount(pushedLimit, splitCount, context.queryPragmas().taskConcurrency(context.settings()));
         }
         instanceCount = capInstanceCountByCoveringSplits(instanceCount, pushedLimit, externalSource.splits(), externalSource.config());
         int effectiveBufferSize = externalSourceBufferSize(pushedLimit, instanceCount, pageSize);
@@ -2568,7 +2611,7 @@ public class LocalExecutionPlanner {
             // Projection-independent, unlike attributes(): a read-configuration identity must not vary with what the query
             // selects, or a coordinator and a data node would derive different identities for the same read.
             .unifiedSchema(externalSource.unifiedSchema())
-            .batchSize(pageSize)
+            .batchSize(externalReaderBatchSize(pageSize, pushedLimit, externalSource.pushedFilter() != null))
             .maxBufferSize(effectiveBufferSize)
             .rowLimit(pushedLimit)
             .executor(attributedExecutor())
@@ -2920,29 +2963,164 @@ public class LocalExecutionPlanner {
     }
 
     /**
-     * Rows per page for an external source: the batch size handed to the format reader, and the page size the
-     * driver count and buffer sizing are derived from. An explicit {@code page_size} pragma wins, as it does for
-     * Lucene sources (see {@link LocalExecutionPlannerContext#pageSize}); otherwise the size targets
-     * {@link SourceOperator#TARGET_PAGE_SIZE} bytes from the estimated row size, falling back to
-     * {@link #DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS} when no estimate is available.
+     * Rows per page for an external source: the page size the driver count and buffer sizing are derived from, and,
+     * capped by a pushed LIMIT (see {@link #externalReaderBatchSize}), the batch size handed to the format reader.
+     * <ul>
+     *   <li>An explicit {@code page_size} pragma wins, as it does for Lucene sources (see
+     *       {@link LocalExecutionPlannerContext#pageSize}), capped at {@link #MAX_EXTERNAL_SOURCE_PAGE_SIZE_ROWS}.</li>
+     *   <li>Otherwise {@link #DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS}, bounded by the reader's row width
+     *       ({@code readerRowBytes}, see {@link #externalReaderRowBytes}): {@link #EXTERNAL_SOURCE_PAGE_BYTES_BUDGET} divided
+     *       by the width, linearly, between {@link #MIN_WIDTH_BOUND_PAGE_SIZE_ROWS} and the default. An unknown width
+     *       ({@code null}) means some projected column is variable-width with nothing measuring it, and gets the floor.</li>
+     *   <li>The plan's {@code estimatedRowSize} can lower that further, to stay within {@link SourceOperator#TARGET_PAGE_SIZE}
+     *       bytes, but never below {@link SourceOperator#MIN_TARGET_PAGE_SIZE}. On an {@link ExternalSourceExec} that
+     *       estimate counts only bytes added by operators above the source (such as {@code EVAL} outputs, including any
+     *       above the exchange on the coordinator), not the reader's own columns, so it bites only when those add more
+     *       than 64 bytes per row. That behaviour predates the 4,096-row default; it used to raise pages up to 32k rows
+     *       for narrow {@code EVAL}s and is now capped at the default.</li>
+     * </ul>
      */
-    static int externalSourcePageSize(int pragmaPageSize, Integer estimatedRowSize) {
+    static int externalSourcePageSize(int pragmaPageSize, @Nullable Integer estimatedRowSize, @Nullable Long readerRowBytes) {
         if (pragmaPageSize > 0) {
-            return pragmaPageSize;
+            return Math.min(pragmaPageSize, MAX_EXTERNAL_SOURCE_PAGE_SIZE_ROWS);
+        }
+        int pageSize = MIN_WIDTH_BOUND_PAGE_SIZE_ROWS;
+        if (readerRowBytes != null) {
+            long byWidth = EXTERNAL_SOURCE_PAGE_BYTES_BUDGET / Math.max(1L, readerRowBytes);
+            pageSize = Math.clamp(byWidth, MIN_WIDTH_BOUND_PAGE_SIZE_ROWS, DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS);
         }
         if (estimatedRowSize != null && estimatedRowSize > 0) {
-            return Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize);
+            int byEstimate = SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize;
+            pageSize = Math.min(pageSize, Math.max(byEstimate, SourceOperator.MIN_TARGET_PAGE_SIZE));
         }
-        return DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS;
+        return pageSize;
     }
 
     /**
-     * Driver count for an external source. Pushed LIMIT needs {@link #MIN_PAGES_PER_LIMIT_DRIVER}
-     * pages of work per driver so first-byte skew cannot leave a sibling idle. Covering-split
-     * and buffer sizing run after this. No change for {@code N <= pageSize}, no limit, or
-     * filtered LIMIT (no pushed limit). {@code taskConcurrency} still caps the result.
+     * Rows the format reader decodes per batch: the page size, but no more than a pushed LIMIT. Not every reader stops at
+     * the limit inside a batch (CSV decodes whole batches, ORC allocates its row batch up front), so without this a
+     * {@code LIMIT 10} would decode a full page. A LIMIT pushed together with a filter ({@code filtered}) is not applied:
+     * the reader may have to decode many batches to find N matches, and small batches would only add per-batch cost.
+     * The page size itself stays unclamped for driver and buffer sizing, as {@code LuceneSourceOperator} does with its
+     * limit.
      */
-    static int limitDriverCount(int pushedLimit, int pageSize, int splitCount, int taskConcurrency) {
+    static int externalReaderBatchSize(int pageSize, int pushedLimit, boolean filtered) {
+        if (pushedLimit == FormatReader.NO_LIMIT || filtered) {
+            return pageSize;
+        }
+        return Math.min(pageSize, Math.max(1, pushedLimit));
+    }
+
+    /**
+     * The reader's bytes per row for the columns {@code exec} reads, or {@code null} when unknown. Uses only what the plan
+     * already carries: per-column statistics of every split that has them (falling back to the listing's), the schema
+     * sample width for inferred text schemas, and fixed widths for fixed-width types. Partition and per-file metadata
+     * columns are constant per file and the synthetic all-pruned column reads nothing, so none of them count.
+     */
+    @Nullable
+    static Long externalReaderRowBytes(ExternalSourceExec exec) {
+        List<SplitStats> stats = new ArrayList<>();
+        for (ExternalSplit split : exec.splits()) {
+            SplitStats splitStats = split.splitStats();
+            if (splitStats != null) {
+                stats.add(splitStats);
+            }
+        }
+        if (stats.isEmpty()) {
+            SplitStats listing = exec.sourceMetadataStats();
+            if (listing != null) {
+                stats.add(listing);
+            }
+        }
+        Set<String> constantColumns = new HashSet<>(exec.partitionColumnNames());
+        constantColumns.addAll(ExternalMetadataColumns.metadataNames(exec.output()));
+        constantColumns.add(ProjectAwayColumns.ALL_FIELDS_PROJECTED);
+        List<Attribute> columns = new ArrayList<>();
+        for (Attribute attribute : exec.output()) {
+            if (constantColumns.contains(attribute.name()) == false) {
+                columns.add(attribute);
+            }
+        }
+        DeclaredReadSpec declaredReadSpec = exec.declaredReadSpec();
+        boolean declared = declaredReadSpec != null && declaredReadSpec.isEmpty() == false;
+        Map<String, String> renames = declaredReadSpec == null ? Map.of() : declaredReadSpec.renames();
+        Map<String, Object> sourceMetadata = exec.sourceMetadata();
+        long sampleBytes = declared ? 0 : longValue(sourceMetadata, SourceMetadata.SAMPLE_BYTES_KEY);
+        long sampleRows = declared ? 0 : longValue(sourceMetadata, SourceMetadata.SAMPLE_ROWS_KEY);
+        return externalReaderRowBytes(columns, stats, renames, sampleBytes, sampleRows);
+    }
+
+    /**
+     * Bytes per row for {@code columns}, or {@code null} when unknown.
+     * <ol>
+     *   <li>A fixed-width type counts its fixed width. Statistics are not used for these: Parquet records encoded sizes,
+     *       which for delta, bit-packed or RLE numbers can be a fraction of the decoded block.</li>
+     *   <li>A variable-width column counts the widest of its per-split widths (uncompressed size over row count), looked
+     *       up by its name and, failing that, by the physical name {@code renames} maps it to. For Parquet that is the
+     *       encoded column-chunk size, so dictionary-encoded columns count compactly.</li>
+     *   <li>If a variable-width column has no statistics: the schema sample width, {@code sampleBytes / sampleRows},
+     *       which covers the whole row and overstates the block bytes (CSV samples count Java string overhead, NDJSON
+     *       samples count raw JSON text with keys). Zero when the schema was declared rather than sampled.</li>
+     *   <li>Otherwise unknown.</li>
+     * </ol>
+     */
+    @Nullable
+    static Long externalReaderRowBytes(
+        List<Attribute> columns,
+        List<? extends SplitStats> stats,
+        Map<String, String> renames,
+        long sampleBytes,
+        long sampleRows
+    ) {
+        long width = 0;
+        for (Attribute column : columns) {
+            if (FIXED_WIDTH_TYPES.contains(column.dataType())) {
+                width += column.dataType().estimatedSize();
+                continue;
+            }
+            long columnBytes = widestColumnBytesPerRow(column.name(), stats, renames);
+            if (columnBytes >= 0) {
+                width += columnBytes;
+            } else if (sampleBytes > 0 && sampleRows > 0) {
+                return Math.ceilDiv(sampleBytes, sampleRows);
+            } else {
+                return null;
+            }
+        }
+        return width;
+    }
+
+    /** The widest per-row size of {@code name} over {@code stats}, or {@code -1} when none of them knows it. */
+    private static long widestColumnBytesPerRow(String name, List<? extends SplitStats> stats, Map<String, String> renames) {
+        String physical = renames.getOrDefault(name, name);
+        long widest = -1;
+        for (SplitStats splitStats : stats) {
+            long rowCount = splitStats.rowCount();
+            if (rowCount <= 0) {
+                continue;
+            }
+            long bytes = splitStats.columnSizeBytes(name);
+            if (bytes < 0 && physical.equals(name) == false) {
+                bytes = splitStats.columnSizeBytes(physical);
+            }
+            if (bytes >= 0) {
+                widest = Math.max(widest, Math.ceilDiv(bytes, rowCount));
+            }
+        }
+        return widest;
+    }
+
+    private static long longValue(@Nullable Map<String, Object> map, String key) {
+        return map != null && map.get(key) instanceof Number number ? number.longValue() : 0L;
+    }
+
+    /**
+     * Driver count for an external source. Pushed LIMIT needs {@link #MIN_ROWS_PER_LIMIT_DRIVER}
+     * rows of work per driver so first-byte skew cannot leave a sibling idle. Covering-split
+     * and buffer sizing run after this. No change for no limit, or filtered LIMIT (no pushed
+     * limit). {@code taskConcurrency} still caps the result.
+     */
+    static int limitDriverCount(int pushedLimit, int splitCount, int taskConcurrency) {
         if (splitCount <= 1) {
             return 1;
         }
@@ -2950,7 +3128,7 @@ public class LocalExecutionPlanner {
         if (pushedLimit == FormatReader.NO_LIMIT) {
             return capped;
         }
-        return Math.min(ExternalLimitSplits.driverCount(pushedLimit, pageSize, taskConcurrency), capped);
+        return Math.min(ExternalLimitSplits.driverCount(pushedLimit, taskConcurrency), capped);
     }
 
     /**

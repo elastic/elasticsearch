@@ -20,8 +20,10 @@ import org.elasticsearch.index.fielddata.SortedNumericDoubleValues;
 import org.elasticsearch.index.fielddata.SortedNumericLongValues;
 import org.elasticsearch.index.mapper.vectors.DenseVectorScriptDocValues;
 import org.elasticsearch.painless.lookup.PainlessLookupBuilder;
+import org.elasticsearch.painless.spi.PainlessTestScript;
 import org.elasticsearch.painless.spi.Whitelist;
 import org.elasticsearch.painless.spi.WhitelistLoader;
+import org.elasticsearch.script.ScriptContext;
 import org.elasticsearch.script.field.BinaryDocValuesField;
 import org.elasticsearch.script.field.DoubleDocValuesField;
 import org.elasticsearch.script.field.GeoPointDocValuesField;
@@ -29,6 +31,7 @@ import org.elasticsearch.script.field.HalfFloatDocValuesField;
 import org.elasticsearch.script.field.IpDocValuesField;
 import org.elasticsearch.script.field.KeywordDocValuesField;
 import org.elasticsearch.script.field.LongDocValuesField;
+import org.elasticsearch.script.field.WriteField;
 import org.elasticsearch.script.field.vectors.BinaryDenseVector;
 import org.elasticsearch.script.field.vectors.DenseVector;
 import org.elasticsearch.script.field.vectors.KnnDenseVector;
@@ -52,6 +55,15 @@ public class AllocationEsFieldTests extends AllocationTestCase {
 
     /** Reading the five-char term {@code hello}, its byte copy sized at three bytes per char. */
     private static final long KEYWORD_HELLO_BYTES = 32L + 32L + (32L + 2L * 5L);
+
+    /** {@code WriteField} is only in the write context whitelists, so the test context also loads the update one. */
+    @Override
+    protected Map<ScriptContext<?>, List<Whitelist>> scriptContexts() {
+        Map<ScriptContext<?>, List<Whitelist>> contexts = super.scriptContexts();
+        contexts.get(PainlessTestScript.CONTEXT)
+            .add(WhitelistLoader.loadFromResourceFiles(PainlessPlugin.class, "org.elasticsearch.script.update.txt"));
+        return contexts;
+    }
 
     public void testGeoPointConstructorCharged() {
         assertEquals(32L, allocatedBytes("new GeoPoint(1.0, 2.0); return \"x\";"));
@@ -368,6 +380,106 @@ public class AllocationEsFieldTests extends AllocationTestCase {
         );
         assertEquals(point, allocatedBytes("double d = params.field.arcDistance(0, 0); return null;", params));
         assertEquals(point, allocatedBytes("double d = params.field.geohashDistance('u0'); return null;", params));
+    }
+
+    public void testWriteFieldDocChargedFromIndexAndSize() {
+        long wrapper = AllocationEstimators.NESTED_DOCUMENT_BYTES;
+        long list = AllocationEstimators.NESTED_DOCUMENT_LIST_BYTES;
+        // One empty map plus one list add for every new slot.
+        long slot = AllocationEstimators.hashMapShellBytes() + 40L;
+        Map<String, Object> root = new HashMap<>();
+        WriteField field = new WriteField("a", () -> root);
+
+        // Missing field: index 0 stores the one map as is, a higher index builds a list up to it.
+        assertEquals(wrapper + slot, AllocationEstimators.writeFieldDocBytes(field, 0));
+        assertEquals(wrapper + list + 6 * slot, AllocationEstimators.writeFieldDocBytes(field, 5));
+
+        // A single map is wrapped in a list first.
+        root.put("a", new HashMap<>());
+        assertEquals(wrapper + list, AllocationEstimators.writeFieldDocBytes(field, 0));
+        assertEquals(wrapper + list + 3 * slot, AllocationEstimators.writeFieldDocBytes(field, 3));
+
+        // A list is only charged for the slots past its end.
+        root.put("a", new ArrayList<>(List.of(new HashMap<>(), new HashMap<>(), new HashMap<>())));
+        assertEquals(wrapper, AllocationEstimators.writeFieldDocBytes(field, 2));
+        assertEquals(wrapper + 7 * slot, AllocationEstimators.writeFieldDocBytes(field, 9));
+
+        // Values the call itself rejects must not throw or overflow.
+        assertEquals(wrapper, AllocationEstimators.writeFieldDocBytes(field, -5));
+        assertEquals(wrapper + (Integer.MAX_VALUE - 2L) * slot, AllocationEstimators.writeFieldDocBytes(field, Integer.MAX_VALUE));
+        assertEquals(wrapper + slot, AllocationEstimators.writeFieldDocBytes(null, 0));
+    }
+
+    public void testWriteFieldDocChargedInScript() {
+        Map<String, Object> root = new HashMap<>();
+        WriteField field = new WriteField("a", () -> root);
+        Map<String, Object> params = Map.of("field", field);
+
+        long grow = AllocationEstimators.writeFieldDocBytes(field, 5);
+        assertEquals(grow, allocatedBytes("params.field.doc(5); return null;", params));
+        assertEquals(6, field.size());
+
+        // The typed call charges the same way, now from a list of six.
+        long growMore = AllocationEstimators.writeFieldDocBytes(field, 9);
+        String typed = "org.elasticsearch.script.field.WriteField f = params.field; f.doc(9); return null;";
+        assertEquals(growMore, allocatedBytes(typed, params));
+        assertEquals(10, field.size());
+
+        // No argument adds one document at the end.
+        long append = AllocationEstimators.writeFieldDocBytes(field);
+        assertEquals(AllocationEstimators.NESTED_DOCUMENT_BYTES + AllocationEstimators.hashMapShellBytes() + 40L, append);
+        assertEquals(append, allocatedBytes("params.field.doc(); return null;", params));
+        assertEquals(11, field.size());
+    }
+
+    public void testWriteFieldDocWithNoArgumentChargedFromSize() {
+        long wrapper = AllocationEstimators.NESTED_DOCUMENT_BYTES;
+        long slot = AllocationEstimators.hashMapShellBytes() + 40L;
+        Map<String, Object> root = new HashMap<>();
+        WriteField field = new WriteField("a", () -> root);
+
+        // Missing field: the one map is stored as is.
+        assertEquals(wrapper + slot, AllocationEstimators.writeFieldDocBytes(field));
+        // A single map is wrapped in a list before the new one is added.
+        root.put("a", new HashMap<>());
+        assertEquals(wrapper + slot + AllocationEstimators.NESTED_DOCUMENT_LIST_BYTES, AllocationEstimators.writeFieldDocBytes(field));
+        assertEquals(wrapper + slot, AllocationEstimators.writeFieldDocBytes((WriteField) null));
+        assertTripsLimit("params.field.doc(); return null;", "100b", Map.of("field", field));
+        assertEquals(1, field.size());
+    }
+
+    public void testWriteFieldDocChargesTheMissingPath() {
+        long wrapper = AllocationEstimators.NESTED_DOCUMENT_BYTES;
+        long slot = AllocationEstimators.hashMapShellBytes() + 40L;
+        Map<String, Object> root = new HashMap<>();
+
+        // No dots, no parents to make.
+        assertEquals(0, AllocationEstimators.missingPathBytes(new WriteField("a", () -> root)));
+        assertEquals(0, AllocationEstimators.missingPathBytes(null));
+
+        // a.b.c: three names of five chars in all, read twice, a three-slot array, and a map for each of the two dots.
+        WriteField field = new WriteField("a.b.c", () -> root);
+        long names = 3 * AllocSizes.STRING_CONCAT_RESULT_OVERHEAD + 2 * 5;
+        long path = 2 * names + AllocSizes.arrayBytes(3, AllocSizes.REFERENCE_SIZE) + 2 * AllocationEstimators.PATH_SEGMENT_MAP_BYTES;
+        assertEquals(path, AllocationEstimators.missingPathBytes(field));
+        assertEquals(wrapper + slot + path, AllocationEstimators.writeFieldDocBytes(field));
+        assertEquals(wrapper + slot + path, allocatedBytes("params.field.doc(0); return null;", Map.of("field", field)));
+
+        // The field now has a value, so the path costs nothing more.
+        assertEquals(1, field.size());
+        assertEquals(0, AllocationEstimators.missingPathBytes(field));
+
+        // Parents that exist are still charged while the field itself is missing.
+        assertEquals(path, AllocationEstimators.missingPathBytes(new WriteField("a.b.d", () -> root)));
+    }
+
+    public void testWriteFieldDocTripsLimitBeforeBuilding() {
+        Map<String, Object> root = new HashMap<>();
+        Map<String, Object> params = Map.of("field", new WriteField("a", () -> root));
+        assertTripsLimit("params.field.doc(100000000); return null;", "1mb", params);
+        assertTripsLimit("org.elasticsearch.script.field.WriteField f = params.field; f.doc(100000000); return null;", "1mb", params);
+        // The charge comes first, so the field was never created.
+        assertTrue(root.isEmpty());
     }
 
     public void testContextWhitelistsWithAnnotationsLoad() {

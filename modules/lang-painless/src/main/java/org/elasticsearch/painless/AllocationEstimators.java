@@ -20,6 +20,7 @@ import org.elasticsearch.script.field.HalfFloatDocValuesField;
 import org.elasticsearch.script.field.IPAddress;
 import org.elasticsearch.script.field.IpDocValuesField;
 import org.elasticsearch.script.field.SourceMapField;
+import org.elasticsearch.script.field.WriteField;
 import org.elasticsearch.script.field.vectors.BinaryDenseVector;
 import org.elasticsearch.script.field.vectors.DenseVector;
 import org.elasticsearch.script.field.vectors.RankVectors;
@@ -141,6 +142,60 @@ public final class AllocationEstimators {
      */
     public static long iteratorBytes(SourceMapField receiver) {
         return AllocSizes.ITERATOR_BYTES;
+    }
+
+    /** A {@code NestedDocument}: header plus references to its field and its map. */
+    static final long NESTED_DOCUMENT_BYTES = AllocSizes.pad8(AllocSizes.OBJECT_HEADER + 2L * AllocSizes.REFERENCE_SIZE);
+
+    /** The four-slot list {@code WriteField} wraps a single nested document in. */
+    static final long NESTED_DOCUMENT_LIST_BYTES = ARRAY_LIST_SHELL_BYTES + AllocSizes.arrayBytes(4, AllocSizes.REFERENCE_SIZE);
+
+    /** A parent map made for a missing path segment: the map, its eight-slot table, and the entry that holds it. */
+    static final long PATH_SEGMENT_MAP_BYTES = hashMapShellBytes() + AllocSizes.arrayBytes(8, AllocSizes.REFERENCE_SIZE) + 80;
+
+    /**
+     * Cost of the parent maps a {@code WriteField} makes when it first writes to a missing field. The path is read as
+     * segments twice, once to look and once to build, and each dot can add one map. Which parents already exist is not
+     * readable from here, so every dot is charged. A field that has a value costs nothing.
+     */
+    static long missingPathBytes(SourceMapField receiver) {
+        String path = receiver == null || receiver.size() != 0 ? null : receiver.getName();
+        if (path == null) {
+            return 0;
+        }
+        long dots = 0;
+        for (int i = 0; i < path.length(); ++i) {
+            if (path.charAt(i) == '.') {
+                ++dots;
+            }
+        }
+        if (dots == 0) {
+            return 0;
+        }
+        long segments = dots + 1;
+        long names = AllocSizes.addSat(AllocSizes.mulSat(segments, AllocSizes.STRING_CONCAT_RESULT_OVERHEAD), 2L * path.length());
+        long bytes = AllocSizes.addSat(AllocSizes.mulSat(2, names), AllocSizes.arrayBytes(segments, AllocSizes.REFERENCE_SIZE));
+        return AllocSizes.addSat(bytes, AllocSizes.mulSat(dots, PATH_SEGMENT_MAP_BYTES));
+    }
+
+    /**
+     * Cost of {@code WriteField.doc(index)}. An index past the end adds one empty map for every missing slot up to it, so
+     * the count comes from the index and the field's current size. An index in range only makes the returned wrapper. A
+     * missing field also pays for its path.
+     */
+    public static long writeFieldDocBytes(WriteField receiver, int index) {
+        long size = receiver == null ? 0 : receiver.size();
+        long added = Math.max(0L, index + 1L - size);
+        long bytes = AllocSizes.addSat(NESTED_DOCUMENT_BYTES, AllocSizes.mulSat(added, hashMapShellBytes() + LIST_ADD_BYTES));
+        bytes = AllocSizes.addSat(bytes, missingPathBytes(receiver));
+        // A field with no list yet gets one, unless it is missing and takes the single document as is.
+        boolean makesList = size == 1 || (size == 0 && index > 0);
+        return makesList ? AllocSizes.addSat(bytes, NESTED_DOCUMENT_LIST_BYTES) : bytes;
+    }
+
+    /** Cost of {@code WriteField.doc()}: one new document at the end, so the same as {@code doc(size)}. */
+    public static long writeFieldDocBytes(WriteField receiver) {
+        return writeFieldDocBytes(receiver, receiver == null ? 0 : receiver.size());
     }
 
     /** Cost of {@code BaseStream.iterator()}: the adapter over the stream's spliterator. */

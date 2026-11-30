@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.inference.queries;
 
 import org.apache.lucene.util.SetOnce;
+import org.apache.lucene.util.VectorUtil;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.OriginalIndices;
@@ -35,11 +36,15 @@ import org.elasticsearch.inference.InferenceResults;
 import org.elasticsearch.inference.InferenceServiceResults;
 import org.elasticsearch.inference.InferenceStringGroup;
 import org.elasticsearch.inference.InputType;
+import org.elasticsearch.inference.ModelConfigurations;
+import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.xpack.core.inference.action.EmbeddingAction;
 import org.elasticsearch.xpack.core.inference.action.GetInferenceFieldsInternalAction;
 import org.elasticsearch.xpack.core.inference.action.GetInferenceModelAction;
 import org.elasticsearch.xpack.core.inference.action.InferenceAction;
+import org.elasticsearch.xpack.core.inference.results.EmbeddingFloatResults;
+import org.elasticsearch.xpack.core.inference.results.GenericDenseEmbeddingFloatResults;
 import org.elasticsearch.xpack.core.ml.inference.results.ErrorInferenceResults;
 import org.elasticsearch.xpack.core.ml.inference.results.MlDenseEmbeddingResults;
 import org.elasticsearch.xpack.core.ml.inference.results.TextExpansionResults;
@@ -239,6 +244,72 @@ public final class InferenceQueryUtils {
                     + GET_INFERENCE_FIELDS_ACTION_AS_INDICES_ACTION_TV.toReleaseVersion()
                     + "."
                     + remedy
+            );
+        }
+    }
+
+    /**
+     * Combines the embeddings returned for a single query input (e.g. one per PDF page) into one by averaging them,
+     * re-normalizing to unit length for {@code dot_product}. Single-entry results are returned as is. Errors are
+     * returned wrapped in {@code ErrorInferenceResults}.
+     */
+    public static InferenceResults combineQueryEmbeddings(
+        InferenceServiceResults inferenceServiceResults,
+        @Nullable SimilarityMeasure similarity,
+        String inferenceId
+    ) {
+        List<? extends InferenceResults> resultsList = inferenceServiceResults.transformToCoordinationFormat();
+        if (resultsList.isEmpty()) {
+            return new ErrorInferenceResults(
+                new IllegalArgumentException("No query inference results retrieved for inference ID [" + inferenceId + "]")
+            );
+        } else if (resultsList.size() == 1) {
+            return resultsList.getFirst();
+        }
+
+        if (inferenceServiceResults instanceof EmbeddingFloatResults == false) {
+            return new ErrorInferenceResults(
+                new IllegalArgumentException(
+                    resultsList.size()
+                        + " embeddings were returned for a single query input by inference ID ["
+                        + inferenceId
+                        + "]. Combining multiple embeddings is only supported for dense float embeddings."
+                )
+            );
+        }
+
+        List<EmbeddingFloatResults.Embedding> embeddings = ((EmbeddingFloatResults) inferenceServiceResults).embeddings();
+        int dimensions = embeddings.getFirst().values().length;
+        for (EmbeddingFloatResults.Embedding embedding : embeddings) {
+            // merge() sizes its result from the first operand and does not validate the other
+            if (embedding.values().length != dimensions) {
+                return new ErrorInferenceResults(
+                    new IllegalStateException(
+                        "Embeddings returned by inference ID ["
+                            + inferenceId
+                            + "] have differing dimensions ["
+                            + dimensions
+                            + "] and ["
+                            + embedding.values().length
+                            + "]"
+                    )
+                );
+            }
+        }
+
+        try {
+            EmbeddingFloatResults.Embedding merged = embeddings.stream().reduce(EmbeddingFloatResults.Embedding::merge).orElseThrow();
+            if (similarity == SimilarityMeasure.DOT_PRODUCT) {
+                // Normalizes in place (merge() returns a fresh array); a zero vector is left as is
+                VectorUtil.l2normalize(merged.values(), false);
+            }
+            return new GenericDenseEmbeddingFloatResults(List.of(merged)).transformToCoordinationFormat().getFirst();
+        } catch (Exception e) {
+            return new ErrorInferenceResults(
+                new IllegalStateException(
+                    "Failed to combine [" + embeddings.size() + "] embeddings returned by inference ID [" + inferenceId + "]",
+                    e
+                )
             );
         }
     }
@@ -525,30 +596,10 @@ public final class InferenceQueryUtils {
 
     private static InferenceResults validateAndConvertInferenceResults(
         InferenceServiceResults inferenceServiceResults,
+        @Nullable SimilarityMeasure similarity,
         String inferenceId
     ) {
-        return validateAndConvertInferenceResults(inferenceServiceResults.transformToCoordinationFormat(), inferenceId);
-    }
-
-    private static InferenceResults validateAndConvertInferenceResults(
-        List<? extends InferenceResults> inferenceResultsList,
-        String inferenceId
-    ) {
-        if (inferenceResultsList.isEmpty()) {
-            return new ErrorInferenceResults(
-                new IllegalArgumentException("No query inference results retrieved for inference ID [" + inferenceId + "]")
-            );
-        } else if (inferenceResultsList.size() > 1) {
-            // We don't chunk queries, so there should always be one inference result.
-            // Thus, if we receive more than one inference result, it is a server-side error.
-            return new ErrorInferenceResults(
-                new IllegalStateException(
-                    inferenceResultsList.size() + " query inference results retrieved for inference ID [" + inferenceId + "]"
-                )
-            );
-        }
-
-        InferenceResults inferenceResults = inferenceResultsList.getFirst();
+        InferenceResults inferenceResults = combineQueryEmbeddings(inferenceServiceResults, similarity, inferenceId);
         if (inferenceResults instanceof TextExpansionResults == false
             && inferenceResults instanceof MlDenseEmbeddingResults == false
             && inferenceResults instanceof ErrorInferenceResults == false
@@ -659,13 +710,13 @@ public final class InferenceQueryUtils {
 
         @Override
         protected void execute(Client client, ActionListener<Map<FullyQualifiedInferenceId, InferenceResults>> listener) {
-            GroupedActionListener<Tuple<String, TaskType>> getModelGrouped = new GroupedActionListener<>(
+            GroupedActionListener<Tuple<String, ModelConfigurations>> getModelGrouped = new GroupedActionListener<>(
                 inferenceIds.size(),
                 listener.delegateFailureAndWrap((l, modelResponses) -> {
                     GroupedActionListener<Tuple<FullyQualifiedInferenceId, InferenceResults>> inferenceGrouped =
                         createLocalInferenceGroupedActionListener(l, modelResponses.size());
-                    for (Tuple<String, TaskType> idAndTaskType : modelResponses) {
-                        executeInferenceRequest(idAndTaskType.v1(), idAndTaskType.v2(), client, inferenceGrouped);
+                    for (Tuple<String, ModelConfigurations> idAndModel : modelResponses) {
+                        executeInferenceRequest(idAndModel.v1(), idAndModel.v2(), client, inferenceGrouped);
                     }
                 })
             );
@@ -683,8 +734,7 @@ public final class InferenceQueryUtils {
                                 endpoints.size() + " inference endpoints found for inference ID [" + inferenceId + "]"
                             );
                         }
-                        TaskType taskType = endpoints.getFirst().getTaskType();
-                        l.onResponse(Tuple.tuple(inferenceId, taskType));
+                        l.onResponse(Tuple.tuple(inferenceId, endpoints.getFirst()));
                     })
                 );
             }
@@ -704,7 +754,7 @@ public final class InferenceQueryUtils {
 
         private void executeInferenceRequest(
             String inferenceId,
-            TaskType taskType,
+            ModelConfigurations endpoint,
             Client client,
             GroupedActionListener<Tuple<FullyQualifiedInferenceId, InferenceResults>> gal
         ) {
@@ -713,12 +763,13 @@ public final class InferenceQueryUtils {
             ActionListener<InferenceAction.Response> responseListener = gal.delegateFailureAndWrap((l, response) -> {
                 InferenceResults inferenceResults = validateAndConvertInferenceResults(
                     response.getResults(),
+                    endpoint.getServiceSettings().similarity(),
                     fullyQualifiedInferenceId.inferenceId()
                 );
                 l.onResponse(Tuple.tuple(fullyQualifiedInferenceId, inferenceResults));
             });
 
-            executeInferenceForTaskType(client, input, inferenceId, taskType, TIMEOUT_NOT_DETERMINED, responseListener);
+            executeInferenceForTaskType(client, input, inferenceId, endpoint.getTaskType(), TIMEOUT_NOT_DETERMINED, responseListener);
         }
     }
 

@@ -17,9 +17,11 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.inference.EmbeddingRequest;
 import org.elasticsearch.inference.InferenceResults;
+import org.elasticsearch.inference.InferenceServiceResults;
 import org.elasticsearch.inference.InferenceString;
 import org.elasticsearch.inference.InferenceStringGroup;
 import org.elasticsearch.inference.InputType;
+import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.search.vectors.QueryVectorBuilder;
 import org.elasticsearch.xcontent.ConstructingObjectParser;
@@ -28,8 +30,12 @@ import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xpack.core.inference.action.EmbeddingAction;
+import org.elasticsearch.xpack.core.inference.action.GetInferenceModelAction;
 import org.elasticsearch.xpack.core.inference.action.InferenceAction;
+import org.elasticsearch.xpack.core.inference.results.EmbeddingFloatResults;
+import org.elasticsearch.xpack.core.ml.inference.results.ErrorInferenceResults;
 import org.elasticsearch.xpack.core.ml.inference.results.MlDenseEmbeddingResults;
+import org.elasticsearch.xpack.inference.queries.InferenceQueryUtils;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -126,31 +132,66 @@ public class EmbeddingQueryVectorBuilder implements QueryVectorBuilder {
             INFERENCE_ORIGIN,
             EmbeddingAction.INSTANCE,
             request,
-            listener.delegateFailureAndWrap(EmbeddingQueryVectorBuilder::handleEmbeddingResponse)
+            listener.delegateFailureAndWrap((l, response) -> handleEmbeddingResponse(client, l, response))
         );
     }
 
-    private static void handleEmbeddingResponse(ActionListener<float[]> listener, InferenceAction.Response response) {
-        List<? extends InferenceResults> inferenceResults = response.getResults().transformToCoordinationFormat();
+    private void handleEmbeddingResponse(Client client, ActionListener<float[]> listener, InferenceAction.Response response) {
+        InferenceServiceResults results = response.getResults();
+        List<? extends InferenceResults> inferenceResults = results.transformToCoordinationFormat();
         if (inferenceResults.isEmpty()) {
             listener.onFailure(new IllegalStateException("the query embedding response contains no results"));
         } else if (inferenceResults.size() > 1) {
-            listener.onFailure(new IllegalStateException("the query embedding response contains " + inferenceResults.size() + " results"));
-        } else {
-            InferenceResults inferenceResult = inferenceResults.getFirst();
-            if (inferenceResult instanceof MlDenseEmbeddingResults mlDenseEmbeddingResults) {
-                listener.onResponse(mlDenseEmbeddingResults.getInferenceAsFloat());
-            } else {
+            // Multiple embeddings for one input (e.g. one per PDF page) are averaged; the similarity is needed to know whether to
+            // re-normalize, so it is only looked up in this case.
+            if (results instanceof EmbeddingFloatResults == false) {
                 listener.onFailure(
-                    new IllegalStateException(
-                        "expected inference results to be of type ["
-                            + MlDenseEmbeddingResults.NAME
-                            + "], received ["
-                            + inferenceResult.getWriteableName()
-                            + "]"
+                    new IllegalArgumentException(
+                        inferenceResults.size()
+                            + " embeddings were returned for a single query input. Combining multiple embeddings is only supported for"
+                            + " float embeddings."
                     )
                 );
+                return;
             }
+
+            executeAsyncWithOrigin(
+                client,
+                INFERENCE_ORIGIN,
+                GetInferenceModelAction.INSTANCE,
+                new GetInferenceModelAction.Request(inferenceId, TaskType.ANY),
+                listener.delegateFailureAndWrap((l, modelResponse) -> {
+                    var endpoints = modelResponse.getEndpoints();
+                    if (endpoints.size() != 1) {
+                        throw new IllegalStateException(
+                            endpoints.size() + " inference endpoints found for inference ID [" + inferenceId + "]"
+                        );
+                    }
+
+                    SimilarityMeasure similarity = endpoints.getFirst().getServiceSettings().similarity();
+                    handleSingleResult(l, InferenceQueryUtils.combineQueryEmbeddings(results, similarity, inferenceId));
+                })
+            );
+        } else {
+            handleSingleResult(listener, inferenceResults.getFirst());
+        }
+    }
+
+    private static void handleSingleResult(ActionListener<float[]> listener, InferenceResults inferenceResult) {
+        if (inferenceResult instanceof MlDenseEmbeddingResults mlDenseEmbeddingResults) {
+            listener.onResponse(mlDenseEmbeddingResults.getInferenceAsFloat());
+        } else if (inferenceResult instanceof ErrorInferenceResults errorResults) {
+            listener.onFailure(errorResults.getException());
+        } else {
+            listener.onFailure(
+                new IllegalStateException(
+                    "expected inference results to be of type ["
+                        + MlDenseEmbeddingResults.NAME
+                        + "], received ["
+                        + inferenceResult.getWriteableName()
+                        + "]"
+                )
+            );
         }
     }
 

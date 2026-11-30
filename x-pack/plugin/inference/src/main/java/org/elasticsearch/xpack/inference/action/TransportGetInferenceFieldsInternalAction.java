@@ -24,8 +24,8 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.inference.InferenceResults;
-import org.elasticsearch.inference.InferenceServiceResults;
 import org.elasticsearch.inference.InferenceStringGroup;
+import org.elasticsearch.inference.ModelConfigurations;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.tasks.Task;
@@ -34,7 +34,6 @@ import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.core.inference.action.GetInferenceFieldsInternalAction;
 import org.elasticsearch.xpack.core.inference.action.GetInferenceModelAction;
 import org.elasticsearch.xpack.core.inference.action.InferenceAction;
-import org.elasticsearch.xpack.core.ml.inference.results.ErrorInferenceResults;
 import org.elasticsearch.xpack.inference.queries.InferenceQueryUtils;
 
 import java.util.Arrays;
@@ -189,46 +188,27 @@ public class TransportGetInferenceFieldsInternalAction extends HandledTransportA
                             endpoints.size() + " inference endpoints found for inference ID [" + inferenceId + "]"
                         );
                     }
-                    TaskType taskType = endpoints.getFirst().getTaskType();
-                    executeInferenceForTaskType(input, inferenceId, taskType, l);
+                    executeInferenceForEndpoint(input, inferenceId, endpoints.getFirst(), l);
                 })
             );
         }
     }
 
-    private void executeInferenceForTaskType(
+    private void executeInferenceForEndpoint(
         InferenceStringGroup input,
         String inferenceId,
-        TaskType taskType,
+        ModelConfigurations endpoint,
         ActionListener<Tuple<String, InferenceResults>> listener
     ) {
         ActionListener<InferenceAction.Response> responseListener = listener.delegateFailureAndWrap((l, r) -> {
-            InferenceResults inferenceResults = validateAndConvertInferenceResults(r.getResults(), inferenceId);
+            InferenceResults inferenceResults = InferenceQueryUtils.combineQueryEmbeddings(
+                r.getResults(),
+                endpoint.getServiceSettings().similarity(),
+                inferenceId
+            );
             l.onResponse(Tuple.tuple(inferenceId, inferenceResults));
         });
 
-        InferenceQueryUtils.executeInferenceForTaskType(client, input, inferenceId, taskType, null, responseListener);
-    }
-
-    private static InferenceResults validateAndConvertInferenceResults(
-        InferenceServiceResults inferenceServiceResults,
-        String inferenceId
-    ) {
-        List<? extends InferenceResults> inferenceResultsList = inferenceServiceResults.transformToCoordinationFormat();
-        if (inferenceResultsList.isEmpty()) {
-            return new ErrorInferenceResults(
-                new IllegalArgumentException("No inference results retrieved for inference ID [" + inferenceId + "]")
-            );
-        } else if (inferenceResultsList.size() > 1) {
-            // We don't chunk queries, so there should always be one inference result.
-            // Thus, if we receive more than one inference result, it is a server-side error.
-            return new ErrorInferenceResults(
-                new IllegalStateException(
-                    inferenceResultsList.size() + " inference results retrieved for inference ID [" + inferenceId + "]"
-                )
-            );
-        }
-
-        return inferenceResultsList.getFirst();
+        InferenceQueryUtils.executeInferenceForTaskType(client, input, inferenceId, endpoint.getTaskType(), null, responseListener);
     }
 }

@@ -1060,6 +1060,24 @@ public class DefaultSearchContextTests extends MapperServiceTestCase {
         }, segments);
     }
 
+    /**
+     * Counting the distinct terms copies them, so long terms are added up as many terms are: the two segments hold the same terms,
+     * and the count that reading them would give is half the one returned.
+     */
+    public void testGetFieldCardinalityColumnarAddsUpLongTerms() throws IOException {
+        int distinct = 20;
+        int termLength = 2 * DefaultSearchContext.MAX_COLUMNAR_BYTES_TO_UNION / distinct;
+        String[] docs = new String[2000];
+        for (int i = 0; i < docs.length; i++) {
+            docs[i] = "term-" + (i % distinct) + "-" + "x".repeat(termLength);
+        }
+        withColumnarSegments(reader -> {
+            assertEquals(2, reader.leaves().size());
+            assertEquals(2, fullDictionaries(reader));
+            assertEquals(2 * distinct, DefaultSearchContext.getFieldCardinality(columnarFieldData(), reader));
+        }, docs, docs);
+    }
+
     /** Values that are not read from a column, as those of a segment that is not written by the columnar codec. */
     public void testGetFieldCardinalityColumnarFieldOutsideAColumn() throws IOException {
         try (BaseDirectoryWrapper dir = newDirectory()) {

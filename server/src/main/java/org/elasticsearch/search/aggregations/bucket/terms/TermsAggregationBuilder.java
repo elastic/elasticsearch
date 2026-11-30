@@ -165,6 +165,11 @@ public class TermsAggregationBuilder extends ValuesSourceAggregationBuilder<Term
      * with the given cardinality should be executed concurrency.
      */
     public static boolean supportsParallelCollection(long cardinality, BucketOrder order, BucketCountThresholds bucketCountThresholds) {
+        if (bucketCountThresholds.getShardMinDocCount() > 1) {
+            // each slice drops the terms it counts fewer times than this before the slices are merged, which loses a term that
+            // meets the threshold across the shard but in no single slice
+            return false;
+        }
         if (cardinality != -1) {
             if (InternalOrder.isKeyOrder(order)) {
                 return cardinality <= KEY_ORDER_CONCURRENCY_THRESHOLD;

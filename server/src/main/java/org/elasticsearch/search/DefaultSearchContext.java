@@ -375,7 +375,8 @@ final class DefaultSearchContext extends SearchContext {
         } else if (indexFieldData instanceof BytesBinaryIndexFieldData) {
             try {
                 return columnarCardinality(indexFieldData, directoryReader);
-            } catch (IOException ioe) {
+            } catch (IOException | UncheckedIOException e) {
+                // The cardinality only decides how to collect. A column that cannot be read fails the query that reads it, not this.
                 return -1L;
             }
         }
@@ -386,9 +387,13 @@ final class DefaultSearchContext extends SearchContext {
     /** The dictionaries of this many terms in total are read to count the distinct terms among them. */
     private static final int MAX_COLUMNAR_TERMS_TO_UNION = 1024;
 
+    /** The distinct terms are counted while their copies fit in this many bytes, as the copies are not accounted for anywhere. */
+    static final int MAX_COLUMNAR_BYTES_TO_UNION = 64 * 1024;
+
     /**
      * An upper bound on the distinct values of a field kept as ColumNAR string columns, from the dictionaries of its segments, or
-     * {@code -1} when a segment does not name all its values in a dictionary. Few terms are read and counted; more are added up.
+     * {@code -1} when a segment does not name all its values in a dictionary. Few short terms are read and counted; more, or longer
+     * ones, are added up.
      */
     private static long columnarCardinality(IndexFieldData<?> indexFieldData, DirectoryReader directoryReader) throws IOException {
         List<StringColumnSource> dictionaries = new ArrayList<>();
@@ -421,10 +426,19 @@ final class DefaultSearchContext extends SearchContext {
         }
         Set<BytesRef> terms = new HashSet<>();
         BytesRef scratch = new BytesRef();
+        long bytes = 0;
         for (StringColumnSource source : dictionaries) {
             int size = source.reader().dictionarySize();
             for (int ordinal = 0; ordinal < size; ordinal++) {
-                terms.add(BytesRef.deepCopyOf(source.termAt(ordinal, scratch)));
+                BytesRef term = source.termAt(ordinal, scratch);
+                if (terms.contains(term)) {
+                    continue;
+                }
+                bytes += term.length;
+                if (bytes > MAX_COLUMNAR_BYTES_TO_UNION) {
+                    return total;
+                }
+                terms.add(BytesRef.deepCopyOf(term));
             }
         }
         return terms.size();

@@ -221,5 +221,17 @@ public class TermsTests extends BaseAggregationTestCase<TermsAggregationBuilder>
             terms.minDocCount(0);
             assertFalse(terms.supportsParallelCollection(field -> randomIntBetween(1, 100)));
         }
+        {
+            // a slice applies shard_min_doc_count to its own counts, so a threshold that can drop a term rules slices out
+            TermsAggregationBuilder terms = new TermsAggregationBuilder("terms");
+            terms.minDocCount(randomIntBetween(10, 100));
+            terms.shardMinDocCount(randomIntBetween(2, 10));
+            assertFalse(terms.supportsParallelCollection(field -> 0));
+        }
+        {
+            TermsAggregationBuilder terms = new TermsAggregationBuilder("terms");
+            terms.shardMinDocCount(randomIntBetween(0, 1));
+            assertTrue(terms.supportsParallelCollection(field -> 0));
+        }
     }
 }

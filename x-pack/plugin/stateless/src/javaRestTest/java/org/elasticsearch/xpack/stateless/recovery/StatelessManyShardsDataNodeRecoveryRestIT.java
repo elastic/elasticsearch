@@ -479,14 +479,23 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
                         final long hits = ((Number) response.evaluate("hits.total.value")).longValue();
                         final long attemptedAfterSearch = attempted.getOrDefault(indexName, 0L);
                         if (hits < ackedBeforeRefresh || hits > attemptedAfterSearch) {
+                            // Each shard has a single searchable copy, so the routing shows which copies served the search
+                            // (a relocating copy shows both its source and target). This is a snapshot taken after the search, so
+                            // the routing may have changed in between, but it should be accurate in most cases. The node logs show
+                            // when a search copy starts recovering on a node, so a move in between can be spotted there.
+                            final var shards = new Request("GET", "/_cat/shards/" + indexName);
+                            shards.addParameter("v", "true");
+                            shards.addParameter("h", "shard,prirep,state,node");
                             final var message = Strings.format(
-                                "unexpected hit count for [%s]: got [%d], expected between [%d] and [%d]: refresh %s, search %s",
+                                "unexpected hit count for [%s]: got [%d], expected between [%d] and [%d]: refresh %s, search %s\n"
+                                    + "shards:\n%s",
                                 indexName,
                                 hits,
                                 ackedBeforeRefresh,
                                 attemptedAfterSearch,
                                 refresh.evaluate("_shards"),
-                                response.evaluate("_shards")
+                                response.evaluate("_shards"),
+                                catOutput(shards)
                             );
                             logger.error("--> {}", message);
                             fail(message);

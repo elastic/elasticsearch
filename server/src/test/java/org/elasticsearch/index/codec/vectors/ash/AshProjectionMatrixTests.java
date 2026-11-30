@@ -10,18 +10,15 @@
 package org.elasticsearch.index.codec.vectors.ash;
 
 import org.apache.lucene.index.CorruptIndexException;
-import org.apache.lucene.store.ByteBuffersDataInput;
 import org.apache.lucene.store.ByteBuffersDataOutput;
-import org.apache.lucene.store.ByteBuffersIndexInput;
 import org.apache.lucene.store.ByteBuffersIndexOutput;
+import org.apache.lucene.store.IndexInput;
+import org.elasticsearch.common.lucene.store.ByteArrayIndexInput;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
 import org.elasticsearch.simdvec.ESVectorUtil;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.util.List;
 import java.util.UUID;
 
 import static org.hamcrest.Matchers.closeTo;
@@ -197,46 +194,36 @@ public class AshProjectionMatrixTests extends ESTestCase {
     /**
      * Segments store only the seed of a seeded projection, so its generation is part of the format: this pins the
      * projection generated from a fixed seed, and fails if generation changes, which requires a new format version. The
-     * entries are pinned within a tolerance, as vectorized arithmetic can round differently on different machines, far
-     * below what a change to the algorithm would move them by. The id is pure arithmetic on the shape and seed, so it is
-     * pinned exactly. The projection has more rows than {@link AshUtils#orthonormalizeRows} orthonormalizes in a block,
-     * and entries are pinned from rows of both blocks, so that the rows projected off an earlier block are pinned too.
+     * expected values have to be written down rather than computed, or the test would compare the generator with itself.
+     * <p>
+     * Rather than pin entries, it pins a checksum of each block of rows that {@link AshUtils#orthonormalizeRows}
+     * orthonormalizes together, so that every entry counts, including those of rows projected off an earlier block. Each
+     * entry is weighted by its column, so that entries moving between columns change the checksum too. Checksums are
+     * pinned within a tolerance, as vectorized arithmetic can round differently on different machines, far below what a
+     * change to the algorithm would move them by. The id is pure arithmetic on the shape and seed, so it is pinned exactly.
      */
     public void testSeededProjectionIsPinned() {
         int originalDim = 256;
         int nDims = 160;
-        assertThat(nDims, greaterThan(AshUtils.ORTHONORMALIZE_BLOCK));
+        assertThat("rows in two blocks", nDims, greaterThan(AshUtils.ORTHONORMALIZE_BLOCK));
         AshProjectionMatrix seeded = seeded(originalDim, nDims, 42L);
         assertThat(seeded.id(), equalTo(UUID.fromString("b05ce603-1141-3c55-a436-335a3ebb859b")));
-        float[] wT = seeded.wT();
-        int[] entries = {
-            0,
-            1,
-            255,
-            256,
-            5 * originalDim + 7,
-            100 * originalDim + 40,
-            127 * originalDim + 255,
-            // the second block
-            128 * originalDim,
-            128 * originalDim + 3,
-            140 * originalDim + 100,
-            159 * originalDim + 255 };
-        double[] expected = {
-            0.066907406,
-            0.053870667,
-            0.08122442,
-            -0.025851158,
-            0.0443821,
-            0.03149061,
-            -0.006914098,
-            -0.056652173,
-            -0.042639498,
-            -0.046136588,
-            0.044607837 };
-        for (int i = 0; i < entries.length; i++) {
-            assertThat("entry " + entries[i], (double) wT[entries[i]], closeTo(expected[i], 1e-5));
+        double[] checksums = blockChecksums(seeded.wT(), originalDim, nDims);
+        assertThat(checksums.length, equalTo(2));
+        assertThat("first block", checksums[0], closeTo(773.16648, 1e-2));
+        assertThat("second block", checksums[1], closeTo(463.92379, 1e-2));
+    }
+
+    /** Sums each block of rows of W^T, each entry weighted by its column plus one. */
+    private static double[] blockChecksums(float[] wT, int originalDim, int nDims) {
+        int block = AshUtils.ORTHONORMALIZE_BLOCK;
+        double[] checksums = new double[(nDims + block - 1) / block];
+        for (int row = 0; row < nDims; row++) {
+            for (int col = 0; col < originalDim; col++) {
+                checksums[row / block] += (col + 1) * (double) wT[row * originalDim + col];
+            }
         }
+        return checksums;
     }
 
     public void testRejectsUnknownKind() throws IOException {
@@ -270,7 +257,7 @@ public class AshProjectionMatrixTests extends ESTestCase {
             UUID.randomUUID(),
             randomIntBetween(0, 1000)
         );
-        ByteBuffersIndexInput in = serialize(pm);
+        IndexInput in = serialize(pm);
         AshProjectionMatrix.Header header = AshProjectionMatrix.readHeader(in);
         assertThat(
             header,
@@ -297,7 +284,7 @@ public class AshProjectionMatrixTests extends ESTestCase {
         return AshProjectionMatrix.read(serialize(pm));
     }
 
-    private static ByteBuffersIndexInput serialize(AshProjectionMatrix pm) throws IOException {
+    private static IndexInput serialize(AshProjectionMatrix pm) throws IOException {
         return input(bytes(pm));
     }
 
@@ -309,7 +296,7 @@ public class AshProjectionMatrixTests extends ESTestCase {
         return dataOut.toArrayCopy();
     }
 
-    private static ByteBuffersIndexInput input(byte[] bytes) {
-        return new ByteBuffersIndexInput(new ByteBuffersDataInput(List.of(ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN))), "test");
+    private static IndexInput input(byte[] bytes) {
+        return new ByteArrayIndexInput("test", bytes);
     }
 }

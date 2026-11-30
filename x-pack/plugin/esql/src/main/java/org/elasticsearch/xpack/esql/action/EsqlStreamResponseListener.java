@@ -52,6 +52,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -133,6 +134,17 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
      */
     private final AtomicReference<StreamMetrics.Termination> termination = new AtomicReference<>();
     private final AtomicBoolean metricsRecorded = new AtomicBoolean(false);
+
+    private static final int SEND_IDLE = 0;
+    private static final int SEND_IN_PROGRESS = 1;
+    private static final int SEND_RELEASED_IN_PROGRESS = 2;
+    /**
+     * Whether a deferred send ({@link #sendDeferred}) is in progress, and whether the response was released during it. When a send
+     * fails, {@code DefaultRestChannel} closes the response inside {@code sendResponse}, which runs {@link #release()} before
+     * {@link #onDeferredSendFailure} can set the failure outcome. So while a send is in progress {@link #release()} does not record
+     * the metrics, it only notes the release, and {@link #sendDeferred} records them once the send has ended and the outcome is final.
+     */
+    private final AtomicInteger deferredSendState = new AtomicInteger(SEND_IDLE);
     /**
      * Milliseconds after {@link #startNanos} at which the first chunk with a row was encoded (before the HTTP write), or {@code -1}
      * while none has been.
@@ -198,7 +210,8 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
 
     /**
      * Records that encoding a chunk failed on the server. The connection is closed right after, so the client gets a body with no
-     * valid last line: the response failed, whatever was decided before. This overwrites an outcome that was already set (for
+     * valid last line: the response failed, whatever was decided before (see {@link StreamMetrics.Termination#FAILED}, which
+     * covers this truncated case). This overwrites an outcome that was already set (for
      * example {@code COMPLETED}, set when the success footer was published but not yet encoded), where the other paths only set
      * it if none was set. Without it a failure here would be recorded as a client that went away, or as a success.
      */
@@ -420,7 +433,9 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     }
 
     private void release() {
-        recordMetrics();
+        if (deferredSendState.compareAndSet(SEND_IN_PROGRESS, SEND_RELEASED_IN_PROGRESS) == false) {
+            recordMetrics();
+        }
         Flow.Subscription subscription = subscriber.subscription;
         try {
             if (subscription != null && writer == null) {
@@ -475,9 +490,14 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 if (error instanceof ElasticsearchException ese) {
                     response.copyHeaders(ese);
                 }
+                deferredSendState.set(SEND_IN_PROGRESS);
                 channel.sendResponse(response);
             } catch (Exception e) {
                 onDeferredSendFailure(status, e);
+            } finally {
+                if (deferredSendState.getAndSet(SEND_IDLE) == SEND_RELEASED_IN_PROGRESS) {
+                    recordMetrics();
+                }
             }
         }
     }
@@ -486,7 +506,8 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
      * Handles a failed send of the first part. This overwrites the outcome with {@code set}, where most paths only set it if none
      * was set: {@code onComplete}, {@code finishAtLimit} and {@code onError} decide the outcome before they send, but when the
      * send fails an error response replaces whatever they decided, so the response must not be recorded as completed or as ended
-     * at a limit.
+     * at a limit. This takes effect because the metrics are not recorded while the send is in progress, see
+     * {@link #deferredSendState}.
      */
     private void onDeferredSendFailure(RestStatus status, Exception e) {
         logger.warn("failed to send streaming response", e);

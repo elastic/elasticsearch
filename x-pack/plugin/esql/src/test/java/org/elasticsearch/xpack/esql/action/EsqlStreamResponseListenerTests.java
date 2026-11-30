@@ -956,6 +956,28 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         assertResponseRecorded(StreamMetrics.Termination.FAILED, true, false, 0);
     }
 
+    /** The first page's send fails: the response is a failure, not a client that went away. */
+    public void testMetricsForAFailedSendOfTheFirstPage() {
+        PageStreamPublisher publisher = new PageStreamPublisher();
+        PageStreamPublisher.Producer producer = publisher.registerProducer();
+        ThrowingOkChannel channel = new ThrowingOkChannel();
+        EsqlStreamResponseListener listener = newResponseListener(channel);
+        listener.resultStreamListener()
+            .onResponse(
+                new EsqlStreamQueryAction.ResultStream(simpleColumns(), publisher, null, ZoneOffset.UTC, null, () -> false, Set::of)
+            );
+
+        producer.addPage(buildSimplePage(1, "first"));
+
+        assertThat(channel.okAttempts, equalTo(1));
+        assertThat(channel.errorResponses, equalTo(1));
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, false, false, 0);
+    }
+
+    /**
+     * Fails every 200 OK write. Like {@code DefaultRestChannel}, it closes the response before it throws, which runs the listener's
+     * release inside {@code sendResponse}, before the listener has seen the exception.
+     */
     private static class ThrowingOkChannel extends AbstractRestChannel {
         int okAttempts;
         int errorResponses;
@@ -968,6 +990,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         public void sendResponse(RestResponse response) {
             if (response.status() == RestStatus.OK) {
                 okAttempts++;
+                response.close();
                 throw new RuntimeException("simulated channel failure on 200 OK write");
             } else {
                 errorResponses++;

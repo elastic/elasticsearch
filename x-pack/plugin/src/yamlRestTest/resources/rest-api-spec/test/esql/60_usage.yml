@@ -965,3 +965,77 @@ took:
   - exists: esql.datasources.config.datasets.changes.by_op.opened
   - exists: esql.datasources.config.datasets.changes.by_op.closed
   - exists: esql.datasources.queries.failures.by_error_type.closed
+
+---
+"Queries by source command":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ usage_source_commands ]
+      reason: "source_commands splits queries.rest by what the query reads"
+
+  - do: { xpack.usage: { } }
+  - length: { esql.queries: 3 }
+  - set: { esql.queries.rest.total: rest_total }
+  - set: { esql.source_commands.from.total: from_total }
+  - set: { esql.source_commands.from.failed: from_failed }
+  - set: { esql.source_commands.ts.total: ts_total }
+  - set: { esql.source_commands.ts.failed: ts_failed }
+  - set: { esql.source_commands.promql.total: promql_total }
+  - set: { esql.source_commands.promql.failed: promql_failed }
+  - set: { esql.source_commands.external.total: external_total }
+  - set: { esql.source_commands.external.failed: external_failed }
+  - set: { esql.source_commands.mixed.total: mixed_total }
+  - set: { esql.source_commands.mixed.failed: mixed_failed }
+  - set: { esql.source_commands.other.total: other_total }
+  - set: { esql.source_commands.other.failed: other_failed }
+  - set: { esql.source_commands.unknown.total: unknown_total }
+  - set: { esql.source_commands.unknown.failed: unknown_failed }
+
+  - do:
+      esql.query:
+        body:
+          query: 'FROM test | LIMIT 1'
+
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM test | STATS m = MAX(does_not_exist)'
+
+  - do:
+      esql.query:
+        body:
+          query: 'TS test-ts | LIMIT 1'
+
+  - do:
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'ROW a = | LIMIT 1'
+
+  - do: { xpack.usage: { } }
+  - length: { esql.queries: 3 }
+  - gt: { esql.queries.rest.total: $rest_total }
+  - gt: { esql.source_commands.from.total: $from_total }
+  - gt: { esql.source_commands.from.failed: $from_failed }
+  - gt: { esql.source_commands.ts.total: $ts_total }
+  - match: { esql.source_commands.ts.failed: $ts_failed }
+  - match: { esql.source_commands.promql.total: $promql_total }
+  - match: { esql.source_commands.promql.failed: $promql_failed }
+  - match: { esql.source_commands.external.total: $external_total }
+  - match: { esql.source_commands.external.failed: $external_failed }
+  - match: { esql.source_commands.mixed.total: $mixed_total }
+  - match: { esql.source_commands.mixed.failed: $mixed_failed }
+  - gt: { esql.source_commands.other.total: $other_total }
+  - match: { esql.source_commands.other.failed: $other_failed }
+  - gt: { esql.source_commands.unknown.total: $unknown_total }
+  - gt: { esql.source_commands.unknown.failed: $unknown_failed }

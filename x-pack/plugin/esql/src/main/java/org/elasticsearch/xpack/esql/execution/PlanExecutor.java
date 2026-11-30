@@ -453,6 +453,7 @@ public class PlanExecutor {
         long begin,
         String client
     ) {
+        metrics.incSourceCommandSucceeded(planTelemetry.sourceCommand());
         planTelemetryManager.publish(planTelemetry, true);
         recordQuery(request, planTelemetry, executionInfo, QueryMetricsListener.Outcome.SUCCESS);
         boolean partial = result != null && result.inner().completionInfo().partial();
@@ -491,6 +492,7 @@ public class PlanExecutor {
         // them would alter dashboards outside the datasource telemetry. The external-source metrics split by client from the
         // X-elastic-product-origin header with their own labels (see clientOf), so the two families can differ for the same query.
         metrics.failed(restOrigin);
+        metrics.incSourceCommandFailed(planTelemetry.sourceCommand());
         planTelemetryManager.publish(planTelemetry, false);
         recordQuery(request, planTelemetry, executionInfo, outcomeOf(ex));
         recordExternalSourceQuery(

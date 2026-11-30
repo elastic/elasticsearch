@@ -46,6 +46,7 @@ public class Metrics {
 
     protected static final String QUERIES_PREFIX = "queries.";
     protected static final String REST_ORIGINS_PREFIX = "rest_origins.";
+    protected static final String SOURCE_COMMANDS_PREFIX = "source_commands.";
     protected static final String FEATURES_PREFIX = "features.";
     protected static final String SETTINGS_PREFIX = "settings.";
     protected static final String RESOLVED_SETTINGS_PREFIX = "resolved_settings.";
@@ -57,6 +58,7 @@ public class Metrics {
     // map that holds total/failed counters for each client type (rest, kibana)
     private final Map<QueryMetric, Map<OperationType, CounterMetric>> opsByTypeMetrics;
     private final Map<RestOrigin, Map<OperationType, CounterMetric>> restOriginMetrics;
+    private final Map<QuerySourceCommand, Map<OperationType, CounterMetric>> sourceCommandMetrics;
     // map that holds one counter per esql query "feature" (eval, sort, limit, where....)
     private final Map<FeatureMetric, CounterMetric> featuresMetrics;
     // map that holds one counter per esql query setting (unmapped_fields, time_zone, etc.)
@@ -96,6 +98,7 @@ public class Metrics {
         this.classToFunctionName = initClassToFunctionType();
         opsByTypeMetrics = initOperationMetrics(QueryMetric.values());
         restOriginMetrics = initOperationMetrics(RestOrigin.values());
+        sourceCommandMetrics = initOperationMetrics(QuerySourceCommand.values());
 
         Map<FeatureMetric, CounterMetric> fMap = Maps.newLinkedHashMapWithExpectedSize(FeatureMetric.values().length);
         for (FeatureMetric featureMetric : FeatureMetric.values()) {
@@ -184,6 +187,21 @@ public class Metrics {
         this.restOriginMetrics.get(origin).get(op).inc();
     }
 
+    /**
+     * Counts a succeeded query under the source command it reads.
+     */
+    public void incSourceCommandSucceeded(QuerySourceCommand sourceCommand) {
+        sourceCommandMetrics.get(sourceCommand).get(OperationType.TOTAL).inc();
+    }
+
+    /**
+     * Counts a failed query under the source command it reads.
+     */
+    public void incSourceCommandFailed(QuerySourceCommand sourceCommand) {
+        sourceCommandMetrics.get(sourceCommand).get(OperationType.TOTAL).inc();
+        sourceCommandMetrics.get(sourceCommand).get(OperationType.FAILED).inc();
+    }
+
     public void inc(FeatureMetric metric) {
         this.featuresMetrics.get(metric).inc();
     }
@@ -257,6 +275,13 @@ public class Metrics {
         for (Entry<RestOrigin, Map<OperationType, CounterMetric>> entry : restOriginMetrics.entrySet()) {
             for (OperationType type : OperationType.values()) {
                 counters.inc(REST_ORIGINS_PREFIX + entry.getKey() + "." + type, entry.getValue().get(type).count());
+            }
+        }
+
+        for (Entry<QuerySourceCommand, Map<OperationType, CounterMetric>> entry : sourceCommandMetrics.entrySet()) {
+            String sourceCommand = entry.getKey().name().toLowerCase(Locale.ROOT);
+            for (OperationType type : OperationType.values()) {
+                counters.inc(SOURCE_COMMANDS_PREFIX + sourceCommand + "." + type, entry.getValue().get(type).count());
             }
         }
 

@@ -33,8 +33,10 @@ import java.io.IOException;
  */
 public interface Operator extends Releasable {
     /**
-     * Target number of bytes in a page. By default we'll try and size pages
-     * so that they contain this many bytes.
+     * Target number of bytes in a page or block that operators build or
+     * buffer themselves, such as split lookup results, emitted hash keys and
+     * external source buffers. The planner's generic default positions per
+     * page come from {@link #TARGET_PLANNED_PAGE_BYTES} instead.
      */
     int TARGET_PAGE_SIZE = Math.toIntExact(ByteSizeValue.ofKb(256).getBytes());
 
@@ -45,6 +47,26 @@ public interface Operator extends Releasable {
      * smaller blocks without under normal circumstances.
      */
     int MIN_TARGET_PAGE_SIZE = 32;
+
+    /**
+     * Estimated bytes per page the planner divides by the estimated row size
+     * to choose the default positions per page of sources, aggregations,
+     * TopN and the other operators it sizes. It's larger than
+     * {@link #TARGET_PAGE_SIZE} because per-page overhead dominates pages of
+     * a few thousand narrow rows. It's only an estimate: nothing enforces it
+     * on the pages actually built.
+     */
+    int TARGET_PLANNED_PAGE_BYTES = Math.toIntExact(ByteSizeValue.ofMb(1).getBytes());
+
+    /**
+     * The maximum number of positions to target when sizing pages from
+     * {@link #TARGET_PLANNED_PAGE_BYTES} and an estimated row size. Without it a
+     * narrow row estimate (a lone doc id, a couple of longs) produces pages
+     * of 64k or more positions. At this size a single-valued {@code long} or
+     * {@code double} vector is exactly 256kb, the largest array the
+     * driver-local array pool recycles.
+     */
+    int MAX_TARGET_PAGE_SIZE = 32 * 1024;
 
     /**
      * whether the given operator can accept more input pages

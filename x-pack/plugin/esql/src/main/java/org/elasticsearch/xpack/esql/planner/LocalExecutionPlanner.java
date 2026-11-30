@@ -3425,8 +3425,22 @@ public class LocalExecutionPlanner {
             if (timeSeries && node instanceof EsQueryExec) {
                 return TimeSeriesSourceOperator.pageSize(estimatedRowSize, plannerSettings.valuesLoadingJumboSize().getBytes());
             } else {
-                return Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize);
+                return defaultPageSize(estimatedRowSize);
             }
+        }
+
+        /**
+         * Positions per page for a row of {@code estimatedRowSize} bytes when no {@code page_size} pragma is set: as many
+         * rows as fit in {@link SourceOperator#TARGET_PLANNED_PAGE_BYTES}, but never fewer than
+         * {@link SourceOperator#MIN_TARGET_PAGE_SIZE}, below which per-page overhead dominates, nor more than
+         * {@link SourceOperator#MAX_TARGET_PAGE_SIZE}, which a narrow row estimate would otherwise far exceed.
+         */
+        static int defaultPageSize(int estimatedRowSize) {
+            return Math.clamp(
+                SourceOperator.TARGET_PLANNED_PAGE_BYTES / estimatedRowSize,
+                SourceOperator.MIN_TARGET_PAGE_SIZE,
+                SourceOperator.MAX_TARGET_PAGE_SIZE
+            );
         }
     }
 

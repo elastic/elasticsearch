@@ -289,6 +289,50 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(factory.limit(), equalTo(Integer.MAX_VALUE));
     }
 
+    /**
+     * Rows narrower than {@code TARGET_PLANNED_PAGE_BYTES / MAX_TARGET_PAGE_SIZE} bytes, like a scan that only carries doc ids,
+     * would fit far more than {@link SourceOperator#MAX_TARGET_PAGE_SIZE} rows in the byte budget, so they're capped.
+     */
+    public void testLuceneSourceOperatorNarrowRowSizeIsCapped() throws IOException {
+        int estimatedRowSize = between(1, SourceOperator.TARGET_PLANNED_PAGE_BYTES / SourceOperator.MAX_TARGET_PAGE_SIZE);
+        assertThat(planLuceneSource(planner(), estimatedRowSize).maxPageSize(), equalTo(SourceOperator.MAX_TARGET_PAGE_SIZE));
+    }
+
+    /**
+     * The {@code page_size} pragma replaces the computed default outright, so it may go above the cap.
+     */
+    public void testPageSizePragmaOverridesMaxTargetPageSize() throws IOException {
+        int pageSize = between(SourceOperator.MAX_TARGET_PAGE_SIZE + 1, 4 * SourceOperator.MAX_TARGET_PAGE_SIZE);
+        QueryPragmas pageSizePragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), pageSize).build());
+        LocalExecutionPlanner planner = planner(null, Settings.EMPTY, pageSizePragmas);
+        assertThat(planLuceneSource(planner, randomEstimatedRowSize(estimatedRowSizeIsHuge)).maxPageSize(), equalTo(pageSize));
+    }
+
+    /**
+     * Between the floor and the cap the page holds as many whole rows as fit in {@link SourceOperator#TARGET_PLANNED_PAGE_BYTES},
+     * with no rounding to a power of two.
+     */
+    public void testDefaultPageSizeFillsPlannedPageBytes() {
+        int estimatedRowSize = between(
+            SourceOperator.TARGET_PLANNED_PAGE_BYTES / SourceOperator.MAX_TARGET_PAGE_SIZE + 1,
+            SourceOperator.TARGET_PLANNED_PAGE_BYTES / SourceOperator.MIN_TARGET_PAGE_SIZE - 1
+        );
+        assertThat(
+            LocalExecutionPlanner.LocalExecutionPlannerContext.defaultPageSize(estimatedRowSize),
+            equalTo(SourceOperator.TARGET_PLANNED_PAGE_BYTES / estimatedRowSize)
+        );
+    }
+
+    public void testDefaultPageSizeAtBoundaries() {
+        assertThat(LocalExecutionPlanner.LocalExecutionPlannerContext.defaultPageSize(4), equalTo(32_768));
+        assertThat(LocalExecutionPlanner.LocalExecutionPlannerContext.defaultPageSize(32), equalTo(32_768));
+        assertThat(LocalExecutionPlanner.LocalExecutionPlannerContext.defaultPageSize(33), equalTo(31_775));
+        assertThat(LocalExecutionPlanner.LocalExecutionPlannerContext.defaultPageSize(62), equalTo(16_912));
+        assertThat(LocalExecutionPlanner.LocalExecutionPlannerContext.defaultPageSize(1028), equalTo(1_020));
+        assertThat(LocalExecutionPlanner.LocalExecutionPlannerContext.defaultPageSize(32_768), equalTo(32));
+        assertThat(LocalExecutionPlanner.LocalExecutionPlannerContext.defaultPageSize(32_769), equalTo(32));
+    }
+
     public void testLuceneTopNSourceOperator() throws IOException {
         int estimatedRowSize = randomEstimatedRowSize(estimatedRowSizeIsHuge);
         FieldAttribute sortField = new FieldAttribute(
@@ -1371,7 +1415,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     }
 
     private int randomEstimatedRowSize(boolean huge) {
-        int hugeBoundary = SourceOperator.TARGET_PAGE_SIZE / SourceOperator.MIN_TARGET_PAGE_SIZE;
+        int hugeBoundary = SourceOperator.TARGET_PLANNED_PAGE_BYTES / SourceOperator.MIN_TARGET_PAGE_SIZE;
         return huge ? between(hugeBoundary, Integer.MAX_VALUE) : between(1, hugeBoundary);
     }
 
@@ -1379,7 +1423,31 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         if (estimatedRowSizeIsHuge) {
             return equalTo(SourceOperator.MIN_TARGET_PAGE_SIZE);
         }
-        return equalTo(SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize);
+        return equalTo(Math.min(SourceOperator.MAX_TARGET_PAGE_SIZE, SourceOperator.TARGET_PLANNED_PAGE_BYTES / estimatedRowSize));
+    }
+
+    /**
+     * Plans a bare unsorted {@link EsQueryExec} and returns the {@link LuceneSourceOperator.Factory} the planner built for it.
+     */
+    private LuceneSourceOperator.Factory planLuceneSource(LocalExecutionPlanner planner, int estimatedRowSize) {
+        LocalExecutionPlanner.LocalExecutionPlan plan = planner.plan(
+            "test",
+            FoldContext.small(),
+            PlannerSettings.DEFAULTS,
+            new EsQueryExec(
+                Source.EMPTY,
+                EsIndexGenerator.esIndex("test").name(),
+                IndexMode.STANDARD,
+                List.of(),
+                null,
+                null,
+                estimatedRowSize,
+                List.of(new EsQueryExec.QueryBuilderAndTags(null, List.of()))
+            ),
+            EmptyIndexedByShardId.instance(),
+            randomBoolean()
+        );
+        return (LuceneSourceOperator.Factory) plan.driverFactories.get(0).driverSupplier().physicalOperation().sourceOperatorFactory;
     }
 
     /**

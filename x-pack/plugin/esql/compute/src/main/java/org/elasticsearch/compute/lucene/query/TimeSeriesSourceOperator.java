@@ -25,7 +25,7 @@ import java.util.function.LongSupplier;
  * such as slice index and future max timestamp, to allow downstream operators to optimize processing.
  */
 public final class TimeSeriesSourceOperator extends LuceneSourceOperator {
-    private static final int MAX_TARGET_PAGE_SIZE = 2048;
+    private static final int MAX_TIME_SERIES_PAGE_SIZE = 2048;
     private static final int CHUNK_SIZE = 128;
 
     public static final class Factory extends LuceneSourceOperator.Factory {
@@ -122,7 +122,7 @@ public final class TimeSeriesSourceOperator extends LuceneSourceOperator {
     public static int pageSize(long estimateRowSizeInBytes, long maxPageSizeInBytes) {
         long chunkSizeInBytes = CHUNK_SIZE * estimateRowSizeInBytes;
         long numChunks = Math.ceilDiv(maxPageSizeInBytes, chunkSizeInBytes);
-        long pageSize = Math.clamp(numChunks * CHUNK_SIZE, CHUNK_SIZE, MAX_TARGET_PAGE_SIZE);
+        long pageSize = Math.clamp(numChunks * CHUNK_SIZE, CHUNK_SIZE, MAX_TIME_SERIES_PAGE_SIZE);
         return Math.toIntExact(pageSize);
     }
 

@@ -55,13 +55,22 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoTi
 public abstract class TestCluster {
 
     /**
-     * How long to wait for a wipe to complete. Deleting indices waits for every node to acknowledge the deletion for up to
+     * How long to wait for {@link #wipeIndices} to complete. Deleting indices waits for every node to acknowledge the deletion for up to
      * {@link AcknowledgedRequest#DEFAULT_ACK_TIMEOUT}, which on a slow machine can exceed {@link ESTestCase#SAFE_AWAIT_TIMEOUT}. Waiting
      * at least as long as the ack timeout means that a node which is slow to apply the deletion is reported as an unacked response
      * rather than as a wipe which did not complete in time.
      */
-    private static final TimeValue WIPE_TIMEOUT = TimeValue.timeValueMillis(
+    private static final TimeValue WIPE_INDICES_TIMEOUT = TimeValue.timeValueMillis(
         AcknowledgedRequest.DEFAULT_ACK_TIMEOUT.millis() + ESTestCase.SAFE_AWAIT_TIMEOUT.millis()
+    );
+
+    /**
+     * How long to wait for {@link #wipe} to complete. Like {@link #WIPE_INDICES_TIMEOUT}, but {@link #wipe} runs up to three cluster state
+     * updates in sequence (deleting data streams, then indices or composable index templates, then repositories or component templates),
+     * each of which may wait for up to {@link AcknowledgedRequest#DEFAULT_ACK_TIMEOUT} for every node to apply it.
+     */
+    private static final TimeValue WIPE_TIMEOUT = TimeValue.timeValueMillis(
+        3 * AcknowledgedRequest.DEFAULT_ACK_TIMEOUT.millis() + ESTestCase.SAFE_AWAIT_TIMEOUT.millis()
     );
 
     protected final Logger logger = LogManager.getLogger(getClass());
@@ -257,7 +266,7 @@ public abstract class TestCluster {
      * all indices are removed.
      */
     public void wipeIndices(String... indices) {
-        safeAwait(SubscribableListener.newForked((ActionListener<Void> l) -> wipeIndicesAsync(indices, l)), WIPE_TIMEOUT);
+        safeAwait(SubscribableListener.newForked((ActionListener<Void> l) -> wipeIndicesAsync(indices, l)), WIPE_INDICES_TIMEOUT);
     }
 
     private void wipeIndicesAsync(String[] indices, ActionListener<Void> listener) {

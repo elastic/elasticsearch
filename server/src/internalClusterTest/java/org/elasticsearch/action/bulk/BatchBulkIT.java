@@ -51,6 +51,9 @@ import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.escf.EscfRowBuffer;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.mapper.Mapper;
 import org.elasticsearch.index.mapper.SeqNoFieldMapper;
 import org.elasticsearch.index.mapper.ShardBatchMapper;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
@@ -75,6 +78,7 @@ import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
@@ -142,6 +146,12 @@ public class BatchBulkIT extends ESIntegTestCase {
             MapperExtrasPlugin.class,
             MockTransportService.TestPlugin.class
         );
+    }
+
+    // Tests of behaviour that depends on the index version set index.version.created.
+    @Override
+    protected boolean forbidPrivateIndexSettings() {
+        return false;
     }
 
     /** Always installs {@link NodeMocksPlugin}, so every run checks for leaked and double-released pages. */
@@ -3931,11 +3941,21 @@ public class BatchBulkIT extends ESIntegTestCase {
     }
 
     public void testKeywordNormalizerBatchMatchesRowPath() throws IOException {
+        assertKeywordNormalizerBatchMatchesRowPath(IndexVersion.current());
+    }
+
+    // Strictly columnar indices make ignore_above inert from IGNORE_ABOVE_NO_OP_IN_COLUMNAR, so this runs on the last version before it.
+    public void testKeywordNormalizerWithIgnoreAboveBatchMatchesRowPath() throws IOException {
+        assertKeywordNormalizerBatchMatchesRowPath(IndexVersionUtils.getPreviousVersion(IndexVersions.IGNORE_ABOVE_NO_OP_IN_COLUMNAR));
+    }
+
+    private void assertKeywordNormalizerBatchMatchesRowPath(IndexVersion indexVersion) throws IOException {
         final String batched = "test-keyword-normalizer-batched";
         final String sequential = "test-keyword-normalizer-sequential";
+        final boolean ignoreAboveActive = Mapper.IgnoreAbove.isNoOp(IndexMode.COLUMNAR, indexVersion) == false;
 
-        createKeywordNormalizerIndex(batched);
-        createKeywordNormalizerIndex(sequential);
+        createKeywordNormalizerIndex(batched, indexVersion);
+        createKeywordNormalizerIndex(sequential, indexVersion);
 
         final int numDocs = 200;
         final Map<String, String> sources = new LinkedHashMap<>();
@@ -3956,8 +3976,10 @@ public class BatchBulkIT extends ESIntegTestCase {
                 tagOneDocs += i % 4 == 1 ? 1 : 0;
             }
         }
-        // Longer than ignore_above on the field and on its sub-field.
-        sources.put("doc-long", "{\"name\":\"" + "LongName".repeat(200) + "\"}");
+        // Longer than ignore_above on the fields and on the sub-field, so all three ignore their value where ignore_above is active.
+        final String longName = "LongName".repeat(200);
+        final String longTag = "LongTag".repeat(200);
+        sources.put("doc-long", "{\"name\":\"" + longName + "\",\"tag\":\"" + longTag + "\"}");
         final String coordinatingNode = findCoordinatingNode();
 
         final Logger indexerLogger = LogManager.getLogger(ShardBatchIndexer.class);
@@ -4014,9 +4036,23 @@ public class BatchBulkIT extends ESIntegTestCase {
             assertHitCount(prepareSearch(index).setQuery(QueryBuilders.termQuery("name", "Cmd-0.EXE")).setSize(0), cmdZeroDocs);
             assertHitCount(prepareSearch(index).setQuery(QueryBuilders.termQuery("name", "cmd-0.exe")).setSize(0), 0);
             assertHitCount(prepareSearch(index).setQuery(QueryBuilders.termQuery("tag", "tag-1")).setSize(0), tagOneDocs);
+            // An ignored value is not indexed, and its field is recorded in _ignored.
+            final long longDocs = ignoreAboveActive ? 0 : 1;
+            final long ignoredDocs = ignoreAboveActive ? 1 : 0;
+            assertHitCount(prepareSearch(index).setQuery(QueryBuilders.termQuery("name", longName)).setSize(0), longDocs);
+            assertHitCount(
+                prepareSearch(index).setQuery(QueryBuilders.termQuery("name.caseless", longName.toLowerCase(Locale.ROOT))).setSize(0),
+                longDocs
+            );
+            assertHitCount(
+                prepareSearch(index).setQuery(QueryBuilders.termQuery("tag", longTag.toLowerCase(Locale.ROOT))).setSize(0),
+                longDocs
+            );
+            for (String field : List.of("name", "name.caseless", "tag")) {
+                assertHitCount(prepareSearch(index).setQuery(QueryBuilders.termQuery("_ignored", field)).setSize(0), ignoredDocs);
+            }
         }
         assertSameHits(batched, sequential, QueryBuilders.termQuery("name.caseless", "svchost.exe"), "caseless term in an array");
-        assertSameHits(batched, sequential, QueryBuilders.termQuery("name.caseless", "longname".repeat(200)), "caseless long term");
         assertSameHits(batched, sequential, QueryBuilders.termQuery("tag", "alpha"), "tag term in an array");
         assertSameHits(batched, sequential, QueryBuilders.existsQuery("name.caseless"), "caseless exists");
         assertSameHits(batched, sequential, QueryBuilders.existsQuery("tag"), "tag exists");
@@ -4057,11 +4093,17 @@ public class BatchBulkIT extends ESIntegTestCase {
                 fromBatch[i].getResponse().getSourceAsMap(),
                 equalTo(fromRow[i].getResponse().getSourceAsMap())
             );
+            if (id.equals("doc-long")) {
+                final Map<String, Object> source = fromBatch[i].getResponse().getSourceAsMap();
+                assertThat(source.get("name"), equalTo(longName));
+                // An ignored value comes back as it was sent. An indexed one comes back from the normalized doc values.
+                assertThat(source.get("tag"), equalTo(ignoreAboveActive ? longTag : longTag.toLowerCase(Locale.ROOT)));
+            }
         }
     }
 
     // The shape of process.name in the Elastic Endpoint mappings, and a field that has a normalizer of its own.
-    private void createKeywordNormalizerIndex(String index) throws IOException {
+    private void createKeywordNormalizerIndex(String index, IndexVersion indexVersion) throws IOException {
         XContentBuilder mapping = JsonXContent.contentBuilder();
         mapping.startObject();
         {
@@ -4082,7 +4124,11 @@ public class BatchBulkIT extends ESIntegTestCase {
                         mapping.endObject();
                     }
                     mapping.endObject();
-                    mapping.startObject("tag").field("type", "keyword").field("normalizer", "lowercase").endObject();
+                    mapping.startObject("tag")
+                        .field("type", "keyword")
+                        .field("normalizer", "lowercase")
+                        .field("ignore_above", 1024)
+                        .endObject();
                     mapping.startObject("other").field("type", "keyword").endObject();
                 }
                 mapping.endObject();
@@ -4098,6 +4144,7 @@ public class BatchBulkIT extends ESIntegTestCase {
                         .put("index.number_of_shards", 1)
                         .put("index.number_of_replicas", 0)
                         .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+                        .put(IndexMetadata.SETTING_VERSION_CREATED, indexVersion)
                 )
                 .setMapping(mapping)
         );

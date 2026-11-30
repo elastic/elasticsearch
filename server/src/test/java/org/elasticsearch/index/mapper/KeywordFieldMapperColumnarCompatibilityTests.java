@@ -9,6 +9,11 @@
 
 package org.elasticsearch.index.mapper;
 
+import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.Tokenizer;
+import org.apache.lucene.analysis.core.KeywordTokenizer;
+import org.apache.lucene.analysis.miscellaneous.ASCIIFoldingFilter;
+import org.apache.lucene.analysis.miscellaneous.TrimFilter;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexWriter;
@@ -79,6 +84,19 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
     // A normalizer with a name other than "lowercase" keeps the original value for synthetic source by default.
     private static final String CUSTOM_NORMALIZER = "custom_lowercase";
 
+    // Changes the length of a value in both directions: white space is trimmed, and "ß" becomes "ss".
+    private static final String TRIM_AND_FOLD_NORMALIZER = "trim_and_fold";
+
+    private static Analyzer trimAndFoldNormalizer() {
+        return new Analyzer() {
+            @Override
+            protected TokenStreamComponents createComponents(String fieldName) {
+                final Tokenizer tokenizer = new KeywordTokenizer();
+                return new TokenStreamComponents(tokenizer, new ASCIIFoldingFilter(new TrimFilter(tokenizer)));
+            }
+        };
+    }
+
     @Override
     protected IndexAnalyzers createIndexAnalyzers(IndexSettings indexSettings) {
         return IndexAnalyzers.of(
@@ -87,7 +105,9 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
                 "lowercase",
                 new NamedAnalyzer("lowercase", AnalyzerScope.INDEX, new LowercaseNormalizer()),
                 CUSTOM_NORMALIZER,
-                new NamedAnalyzer(CUSTOM_NORMALIZER, AnalyzerScope.INDEX, new LowercaseNormalizer())
+                new NamedAnalyzer(CUSTOM_NORMALIZER, AnalyzerScope.INDEX, new LowercaseNormalizer()),
+                TRIM_AND_FOLD_NORMALIZER,
+                new NamedAnalyzer(TRIM_AND_FOLD_NORMALIZER, AnalyzerScope.INDEX, trimAndFoldNormalizer())
             )
         );
     }
@@ -890,9 +910,11 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
 
     public void testNormalizerWithIgnoreAbove() throws IOException {
         final boolean multiValue = randomBoolean();
-        // ignore_above reads the raw value, and the copy kept for synthetic source is the raw value too.
-        assertColumnarMatchesXContent(mapping(b -> {
-            b.startObject(FIELD).field("type", "keyword").field("normalizer", "lowercase").field("ignore_above", 5);
+        // ignore_above reads the raw value, and the copy kept for synthetic source is the raw value too. Strictly columnar indices
+        // make ignore_above inert from IGNORE_ABOVE_NO_OP_IN_COLUMNAR, so this runs on the last version before it.
+        assertColumnarMatchesXContent(IndexVersionUtils.getPreviousVersion(IndexVersions.IGNORE_ABOVE_NO_OP_IN_COLUMNAR), mapping(b -> {
+            b.startObject(FIELD).field("type", "keyword").field("normalizer", TRIM_AND_FOLD_NORMALIZER);
+            b.field("normalizer_skip_store_original_value", true).field("ignore_above", 5);
             b.field("multi_value", multiValue);
             b.endObject();
         }),
@@ -900,9 +922,10 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
             batch(
                 "normalizer with ignore_above multi_value=" + multiValue,
                 1L,
-                doc("d1", 1L, "{\"f\":\"TooLongValue\"}"),
-                doc("d2", 2L, "{\"f\":\"Short\"}"),
-                doc("d3", 3L, "{}")
+                doc("d1", 1L, "{\"f\":\"  ab  \"}"),    // above the limit, below it when normalized: ignored
+                doc("d2", 2L, "{\"f\":\"ßßß\"}"),       // below the limit, above it when normalized: indexed
+                doc("d3", 3L, "{\"f\":\"Short\"}"),
+                doc("d4", 4L, "{}")
             )
         );
     }
@@ -1345,6 +1368,34 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
                     ST_TSID,
                     2L,
                     "{\"f\":\"host-a\",\"tag\":[\"Dup\",\"DUP\",\"other\"],\"@timestamp\":" + (ST_TS_A + 1000L) + "}"
+                ),
+                doc(tsdbId(ST_TS_A + 2000L), ST_ROUTING, ST_TSID, 3L, "{\"f\":\"host-a\",\"@timestamp\":" + (ST_TS_A + 2000L) + "}")
+            )
+        );
+    }
+
+    public void testTsdbNormalizerWithIgnoreAbove() throws IOException {
+        // ignore_above is active in TSDB at the current version. It reads the raw value, and the fallback keeps the raw value too.
+        assertColumnarMatchesXContent(mapping(b -> {
+            b.startObject("@timestamp").field("type", "date").endObject();
+            b.startObject(FIELD).field("type", "keyword").field("time_series_dimension", true).endObject();
+            b.startObject("tag").field("type", "keyword").field("normalizer", TRIM_AND_FOLD_NORMALIZER);
+            b.field("normalizer_skip_store_original_value", true).field("ignore_above", 5);
+            b.endObject();
+        }),
+            tsdbDimensionSettings(),
+            batch(
+                "TSDB keyword normalizer with ignore_above",
+                1L,
+                // above the limit, below it when normalized: ignored
+                doc(tsdbId(ST_TS_A), ST_ROUTING, ST_TSID, 1L, "{\"f\":\"host-a\",\"tag\":\"  ab  \",\"@timestamp\":" + ST_TS_A + "}"),
+                // "ßßß" is below the limit, above it when normalized: indexed
+                doc(
+                    tsdbId(ST_TS_A + 1000L),
+                    ST_ROUTING,
+                    ST_TSID,
+                    2L,
+                    "{\"f\":\"host-a\",\"tag\":[\"ßßß\",\"  ab  \",\"ok\"],\"@timestamp\":" + (ST_TS_A + 1000L) + "}"
                 ),
                 doc(tsdbId(ST_TS_A + 2000L), ST_ROUTING, ST_TSID, 3L, "{\"f\":\"host-a\",\"@timestamp\":" + (ST_TS_A + 2000L) + "}")
             )

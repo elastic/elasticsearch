@@ -16,7 +16,6 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
-import org.elasticsearch.xpack.esql.core.expression.TimeSeriesMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
@@ -220,8 +219,6 @@ public final class NestedReference {
     /** The path of the nested object a mapped column is the parent of, or {@code null} if it is no such column. */
     @Nullable
     public static String path(Expression expression) {
-        return expression instanceof FieldAttribute field
-            && field instanceof TimeSeriesMetadataAttribute == false
-            && field.dataType() == DataType.TIME_SERIES_METADATA_DATA_TYPE ? field.name() : null;
+        return expression instanceof FieldAttribute field && field.dataType() == DataType.NESTED ? field.name() : null;
     }
 }

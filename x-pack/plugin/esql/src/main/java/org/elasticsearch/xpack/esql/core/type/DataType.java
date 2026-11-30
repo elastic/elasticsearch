@@ -435,6 +435,12 @@ public enum DataType implements Writeable {
     TIME_SERIES_METADATA_DATA_TYPE(
         builder().typeName("_tsmd").estimatedSize(1024).underConstruction(TransportVersion.fromName("tsmd_data_type"))
     ),
+    /**
+     * The parent of a mapped {@code nested} object, as a column. It stands for the nested documents of a row and holds no value, so
+     * {@code NESTED_EXPAND} and {@code NESTED_ANY} read the collection through it and nothing else may read it. It never reaches a
+     * response. Where a plan still carries it to execution, it is a column of nulls.
+     */
+    NESTED(builder().esType("nested").estimatedSize(0).underConstruction(TransportVersion.fromName("esql_nested_data_type"))),
     PARTIAL_AGG(
         builder().esType("partial_agg")
             .estimatedSize(1024)
@@ -844,7 +850,8 @@ public enum DataType implements Writeable {
         HALF_FLOAT,
         PARTIAL_AGG,
         DOC_DATA_TYPE,
-        TIME_SERIES_METADATA_DATA_TYPE
+        TIME_SERIES_METADATA_DATA_TYPE,
+        NESTED
     );
 
     /**
@@ -863,7 +870,7 @@ public enum DataType implements Writeable {
      * value inside the plan.
      */
     public static boolean isRepresentableInExpression(DataType t) {
-        return (isRepresentableInOutput(t) || t == TIME_SERIES_METADATA_DATA_TYPE)
+        return (isRepresentableInOutput(t) || t == TIME_SERIES_METADATA_DATA_TYPE || t == NESTED)
             && t.isCounter() == false
             && t != SOURCE
             && t != UNSUPPORTED;
@@ -907,6 +914,7 @@ public enum DataType implements Writeable {
 
     public static boolean isSortable(DataType t) {
         return false == (t == TIME_SERIES_METADATA_DATA_TYPE
+            || t == NESTED
             || t == SOURCE
             || isCounter(t)
             || isSpatialOrGrid(t)

@@ -1711,6 +1711,7 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
             DataType.DOC_DATA_TYPE,     // internal _doc type
             DataType.TSID_DATA_TYPE,    // internal _tsid type
             DataType.TIME_SERIES_METADATA_DATA_TYPE, // internal _timeseries type
+            DataType.NESTED,            // internal type of the parent of a nested object, which has no value
             DataType.SOURCE,            // internal _source type
             DataType.DATE_PERIOD,       // ESQL-internal, not an ES mapping type
             DataType.TIME_DURATION,     // ESQL-internal, not an ES mapping type

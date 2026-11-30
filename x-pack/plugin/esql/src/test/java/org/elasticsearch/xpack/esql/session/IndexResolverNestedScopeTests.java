@@ -42,7 +42,7 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         assertThat(mapping, hasKey(NestedScopeField.NAMESPACE));
         assertThat(mapping.get(NestedScopeField.NAMESPACE).getProperties().get("items"), instanceOf(NestedScopeField.class));
         assertThat(mapping, hasKey("id"));
-        assertThat(mapping.get("items").getDataType(), equalTo(DataType.TIME_SERIES_METADATA_DATA_TYPE));
+        assertThat(mapping.get("items").getDataType(), equalTo(DataType.NESTED));
         assertThat(mapping.get("items").getProperties(), aMapWithSize(0));
     }
 
@@ -53,7 +53,7 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
             index("b", field("id", "keyword")),
             index("c", field("id", "keyword"), field("items", "nested"), field("items.sku", "keyword"))
         );
-        assertThat(mapping.get("items").getDataType(), equalTo(DataType.TIME_SERIES_METADATA_DATA_TYPE));
+        assertThat(mapping.get("items").getDataType(), equalTo(DataType.NESTED));
     }
 
     public void testNameThatIsNestedInSomeIndicesIsTheValueOfTheOthers() {

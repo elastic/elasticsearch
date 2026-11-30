@@ -79,9 +79,9 @@ import java.util.function.Consumer;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATETIME;
 import static org.elasticsearch.xpack.esql.core.type.DataType.FLATTENED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
+import static org.elasticsearch.xpack.esql.core.type.DataType.NESTED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.OBJECT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.TEXT;
-import static org.elasticsearch.xpack.esql.core.type.DataType.TIME_SERIES_METADATA_DATA_TYPE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
 
 public class IndexResolver {
@@ -889,6 +889,10 @@ public class IndexResolver {
         if (type == FLATTENED && fieldsInfo.flattenedDataTypeEnabled() == false) {
             return false;
         }
+        if (type == NESTED) {
+            // Only a query with a command that reads nested objects asks for them, and those commands are snapshot-only.
+            return fieldsInfo.nestedScope() && type.supportedVersion().supportedOn(fieldsInfo.minTransportVersion(), true);
+        }
         if (type.supportedVersion().supportedOn(fieldsInfo.minTransportVersion(), fieldsInfo.currentBuildIsSnapshot())) {
             return true;
         }
@@ -917,10 +921,6 @@ public class IndexResolver {
         boolean inNestedScope
     ) {
         IndexFieldCapabilities first = fcs.get(0);
-        if (inNestedScope == false && fcs.stream().allMatch(IndexResolver::isNested)) {
-            // The parent of a nested object is a column that stands for the nested documents of a row and holds no value
-            return new EsField(name, TIME_SERIES_METADATA_DATA_TYPE, new HashMap<>(), false, isAlias, EsField.TimeSeriesFieldType.NONE);
-        }
         List<IndexFieldCapabilities> rest = fcs.subList(1, fcs.size());
         DataType type = resolvedType(first, fieldsInfo);
         boolean aggregatable = first.isAggregatable();

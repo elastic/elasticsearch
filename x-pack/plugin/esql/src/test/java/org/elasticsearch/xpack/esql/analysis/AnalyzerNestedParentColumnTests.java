@@ -60,7 +60,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         LogicalPlan plan = nestedAnalyzer().statement("FROM ne | NESTED_EXPAND items");
         EsRelation relation = onlyRelation(plan);
         FieldAttribute parent = (FieldAttribute) relation.output().stream().filter(a -> a.name().equals("items")).findFirst().orElseThrow();
-        assertThat(parent.dataType(), equalTo(DataType.TIME_SERIES_METADATA_DATA_TYPE));
+        assertThat(parent.dataType(), equalTo(DataType.NESTED));
         assertThat(parent.synthetic(), is(false));
     }
 
@@ -73,11 +73,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
                 "FROM ne | EVAL o = items | KEEP *"
             )) {
                 LogicalPlan plan = nestedAnalyzer().statement(mode + query);
-                assertThat(
-                    mode + query,
-                    plan.output().stream().filter(a -> a.dataType() == DataType.TIME_SERIES_METADATA_DATA_TYPE).toList(),
-                    hasSize(0)
-                );
+                assertThat(mode + query, plan.output().stream().filter(a -> a.dataType() == DataType.NESTED).toList(), hasSize(0));
             }
         }
     }
@@ -101,7 +97,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     }
 
     public void testAnAliasOfTheParentIsNotAValue() {
-        nestedAnalyzer().error("FROM ne | EVAL o = items | EVAL s = TO_STRING(o)", containsString("found value [o] type [_tsmd]"));
+        nestedAnalyzer().error("FROM ne | EVAL o = items | EVAL s = TO_STRING(o)", containsString("found value [o] type [nested]"));
         nestedAnalyzer().error("FROM ne | RENAME items AS i | WHERE i IS NOT NULL", containsString(COLUMN_ERROR));
     }
 
@@ -144,7 +140,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         EsRelation relation = onlyRelation(nestedAnalyzer().statement("FROM ne_partial | NESTED_EXPAND items"));
         assertThat(
             relation.output().stream().filter(a -> a.name().equals("items")).map(Attribute::dataType).toList(),
-            equalTo(List.of(DataType.TIME_SERIES_METADATA_DATA_TYPE))
+            equalTo(List.of(DataType.NESTED))
         );
     }
 

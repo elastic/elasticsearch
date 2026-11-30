@@ -205,7 +205,7 @@ public class AnalyzerNestedCollectionColumnTests extends AnalyzerTestCase {
     public void testAFunctionOfACollectionColumnRejectsItsType() {
         nestedAnalyzer().error(
             "FROM ne | EVAL o = items | KEEP id, o | EVAL x = TO_STRING(o)",
-            containsString("found value [o] type [_tsmd]")
+            containsString("found value [o] type [nested]")
         );
     }
 

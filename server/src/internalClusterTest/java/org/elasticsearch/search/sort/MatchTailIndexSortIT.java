@@ -303,9 +303,10 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
                 List<Object> timestamps = new ArrayList<>();
                 response.getHits().forEach(hit -> timestamps.add(hit.getSortValues()[0]));
                 pages.add(timestamps);
-                String scrollId = response.getScrollId();
+                // Get the next page before releasing this one, so the finally block releases a live response if the fetch fails
+                SearchResponse next = client().prepareSearchScroll(response.getScrollId()).setScroll(TimeValue.timeValueMinutes(1)).get();
                 response.decRef();
-                response = client().prepareSearchScroll(scrollId).setScroll(TimeValue.timeValueMinutes(1)).get();
+                response = next;
             }
         } finally {
             clearScroll(response.getScrollId());

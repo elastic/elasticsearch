@@ -70,6 +70,7 @@ import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.EsqlSession.PlanRunner;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.session.Result;
+import org.elasticsearch.xpack.esql.session.Versioned;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 
 import java.time.ZoneId;
@@ -401,7 +402,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             externalSourceConcurrency(),
             (CancellableTask) task,
             coordination.breaker(),
-            ActionListener.wrap(versionedResult -> {
+            ActionListener.wrap(completed -> {
+                Versioned<Result> versionedResult = TransportEsqlQueryAction.withPeakMemory(completed, coordination);
                 Result result = versionedResult.inner();
                 finalWork.set(result.completionInfo());
                 try {
@@ -482,7 +484,11 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             }, ex -> {
                 computeDone.set(true);
                 transportEsqlQueryAction.recordCCSTelemetry(task, executionInfo, request, ex);
-                DriverCompletionInfo workDone = TransportEsqlQueryAction.workDoneBeforeFailure(executionInfo, finalWork.get());
+                DriverCompletionInfo workDone = TransportEsqlQueryAction.workDoneBeforeFailure(
+                    executionInfo,
+                    finalWork.get(),
+                    coordination
+                );
                 transportEsqlQueryAction.collectMetricsOnce(metricsCollected, executionInfo, workDone, PlanExecutor.outcomeOf(ex));
                 PageStreamPublisher.StreamFooter footer = failureFooter(
                     ex,

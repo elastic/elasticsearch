@@ -153,6 +153,33 @@ public record DriverCompletionInfo(
     }
 
     /**
+     * Returns a copy whose peak memory is at least {@code peakMemoryBytes}.
+     */
+    public DriverCompletionInfo withPeakMemory(long peakMemoryBytes) {
+        if (peakMemoryBytes <= this.peakMemoryBytes) {
+            return this;
+        }
+        return new DriverCompletionInfo(
+            documentsFound,
+            valuesLoaded,
+            rowsEmitted,
+            bytesRead,
+            readNanos,
+            readCpuNanos,
+            cpuNanos,
+            driverNanos,
+            searchLoad,
+            peakMemoryBytes,
+            driverProfiles,
+            planProfiles,
+            capturedSourceMetadata,
+            partial,
+            approximationApplied,
+            warnings
+        );
+    }
+
+    /**
      * Returns a copy whose drivers and plans are labelled as belonging to {@code phase} of the query, for a query that runs in several.
      * See {@link ProfileLabels}.
      */

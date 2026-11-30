@@ -84,6 +84,7 @@ import static org.elasticsearch.cluster.node.DiscoveryNodeRole.DATA_HOT_NODE_ROL
 import static org.elasticsearch.cluster.node.DiscoveryNodeRole.DATA_WARM_NODE_ROLE;
 import static org.elasticsearch.core.TimeValue.timeValueNanos;
 import static org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.NodeRequest;
+import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -309,6 +310,55 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         assertThat(response.successfulShards, equalTo(1));
         assertThat(response.failedShards, equalTo(0));
         assertThat(sent.size(), equalTo(2));
+    }
+
+    /**
+     * A request that failed adds its peak memory to the query, but not its documents: its shard is retried on another node, which
+     * counts them.
+     */
+    public void testFailedRequestAddsOnlyItsPeakMemory() {
+        var targetShards = List.of(targetShard(shard1, node1, node2));
+        var threadContext = threadPool.getThreadContext();
+        var response = safeGet(sendRequests(false, -1, targetShards, (node, shardIds, aliasFilters, listener) -> {
+            if (Objects.equals(node1, node)) {
+                runWithDelay(() -> {
+                    ActionListener<DataNodeComputeResponse> failing = DataNodeComputeHandler.reportingFailedPeakMemory(
+                        threadContext,
+                        listener,
+                        ActionListener.wrap(listener::onResponse, e -> listener.onFailure(e, false))
+                    );
+                    FailedComputeUsageHeader.write(threadContext, usage(3, 100));
+                    failing.onFailure(new RuntimeException("test request level non fatal failure"));
+                    assertThat("the usage doesn't reach the client", threadContext.getResponseHeaders(), anEmptyMap());
+                });
+            } else {
+                runWithDelay(() -> listener.onResponse(new DataNodeComputeResponse(usage(5, 10), Map.of())));
+            }
+        }));
+        assertThat(response.successfulShards, equalTo(1));
+        assertThat(response.getCompletionInfo().documentsFound(), equalTo(5L));
+        assertThat(response.getCompletionInfo().peakMemoryBytes(), equalTo(100L));
+    }
+
+    private static DriverCompletionInfo usage(long documentsFound, long peakMemoryBytes) {
+        return new DriverCompletionInfo(
+            documentsFound,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SearchLoadMetrics.EMPTY,
+            peakMemoryBytes,
+            List.of(),
+            List.of(),
+            Map.of(),
+            false,
+            false,
+            Set.of()
+        );
     }
 
     public void testNonFatalFailedOnAllNodes() {

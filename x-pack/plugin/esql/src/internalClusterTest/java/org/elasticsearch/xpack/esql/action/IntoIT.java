@@ -59,6 +59,7 @@ import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
@@ -492,6 +493,31 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> run(request).close());
         assertThat(e.getMessage(), equalTo("Accessing failing field"));
         assertReadBack(List.of());
+    }
+
+    /**
+     * A shard that fails an INTO fails the request of its data node, which sends its peak memory in a response header. Only the data
+     * node builds the long string, for the filter that runs before the field that fails is loaded.
+     */
+    public void testFailureOnADataNodeReportsItsPeakMemory() {
+        assertAcked(indicesAdmin().prepareCreate(FAILING_SOURCE).setSettings(indexSettings(1, 0)).setMapping("""
+            {
+              "runtime": {
+                "fail_me": { "type": "long", "script": { "source": "", "lang": "failing_field" } }
+              },
+              "properties": { "k": { "type": "keyword" } }
+            }
+            """));
+        indexRandom(true, client().prepareIndex(FAILING_SOURCE).setSource("k", "boom"));
+        EsqlQueryRequest request = syncEsqlQueryRequest(
+            "FROM " + FAILING_SOURCE + " | WHERE LENGTH(REPEAT(k, 200000)) == 800000 | EVAL l = fail_me | KEEP k, l | INTO " + DESTINATION
+        );
+        Exception e = expectThrows(
+            Exception.class,
+            () -> internalCluster().coordOnlyNodeClient().execute(EsqlQueryAction.INSTANCE, request).actionGet(30, TimeUnit.SECONDS)
+        );
+        assertThat(e.getMessage(), equalTo("Accessing failing field"));
+        assertThat(request.failedPeakMemoryBytes(), greaterThanOrEqualTo(800_000L));
     }
 
     public void testShardFailureAfterBulkIsNotRetried() {

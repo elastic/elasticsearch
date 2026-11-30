@@ -12,6 +12,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.AbstractExternalDataSourceIT;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
@@ -148,6 +149,20 @@ public class ExternalFailedQueryMeteringIT extends AbstractExternalDataSourceIT 
         assertThat("the work of the sub-plan that completed is not counted twice", bytesRead, lessThan(2 * subPlanBytes));
     }
 
+    /**
+     * The planning of an external query charges the query's breaker, so its peak memory is reported when the query fails before any
+     * compute runs.
+     */
+    public void testPlanningFailureReportsItsPeakMemory() throws Exception {
+        String coordinator = startClusterWithDataNodes();
+        Path root = writeFilesWithMalformedRows();
+        String dataset = registerDataset("planning_ds", StoragePath.fileUri(root) + "/*.csv", Map.of("format", "csv"));
+
+        EsqlQueryRequest failing = request("FROM " + dataset + " | WHERE missing > 1");
+        expectThrows(VerificationException.class, () -> client(coordinator).execute(EsqlQueryAction.INSTANCE, failing).actionGet(TIMEOUT));
+        assertThat(failing.failedPeakMemoryBytes(), greaterThan(0L));
+    }
+
     private String startClusterWithDataNodes() {
         internalCluster().startMasterOnlyNode();
         internalCluster().startDataOnlyNodes(2);
@@ -158,10 +173,14 @@ public class ExternalFailedQueryMeteringIT extends AbstractExternalDataSourceIT 
 
     /** Runs {@code query} on {@code node}, reading the external source remotely whichever data node gets the files. */
     private EsqlQueryResponse runOn(String node, String query) {
+        return client(node).execute(EsqlQueryAction.INSTANCE, request(query)).actionGet(TIMEOUT);
+    }
+
+    private static EsqlQueryRequest request(String query) {
         EsqlQueryRequest request = syncEsqlQueryRequest(query);
         request.pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "round_robin").build()));
         request.acceptedPragmaRisks(true);
-        return client(node).execute(EsqlQueryAction.INSTANCE, request).actionGet(TIMEOUT);
+        return request;
     }
 
     /** CSV files whose header declares an integer column and which have a row that is not an integer. */

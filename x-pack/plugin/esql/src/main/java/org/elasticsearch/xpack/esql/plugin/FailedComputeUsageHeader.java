@@ -48,6 +48,8 @@ final class FailedComputeUsageHeader {
     static final int FIELDS = 8;
     /** The search load counters of {@link DriverCompletionInfo}: see {@link #write} and {@link #take}. */
     static final int SEARCH_LOAD_FIELDS = 3;
+    /** The peak memory of {@link DriverCompletionInfo}: see {@link #write} and {@link #take}. */
+    static final int PEAK_MEMORY_FIELDS = 1;
 
     private FailedComputeUsageHeader() {}
 
@@ -92,13 +94,13 @@ final class FailedComputeUsageHeader {
     static DriverCompletionInfo take(ThreadContext threadContext) {
         long[] sum = take(threadContext, NAME, FIELDS, Long::sum);
         long[] searchLoad = take(threadContext, SEARCH_LOAD_NAME, SEARCH_LOAD_FIELDS, Long::sum);
-        long[] peakMemory = take(threadContext, PEAK_MEMORY_NAME, 1, Math::max);
+        long[] peakMemory = take(threadContext, PEAK_MEMORY_NAME, PEAK_MEMORY_FIELDS, Math::max);
         if (sum == null && searchLoad == null && peakMemory == null) {
             return DriverCompletionInfo.EMPTY;
         }
         sum = sum == null ? new long[FIELDS] : sum;
         searchLoad = searchLoad == null ? new long[SEARCH_LOAD_FIELDS] : searchLoad;
-        peakMemory = peakMemory == null ? new long[1] : peakMemory;
+        peakMemory = peakMemory == null ? new long[PEAK_MEMORY_FIELDS] : peakMemory;
         return new DriverCompletionInfo(
             sum[0],
             sum[1],

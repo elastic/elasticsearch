@@ -2429,13 +2429,14 @@ public class ComputeService {
                 }
             }));
         } catch (Exception e) {
+            // no driver ran, but building them may have charged the query's breaker
+            long peakMemoryBytes = computePart.peakMemoryBytes();
             computePart.close();
             if (context.description().equals(DATA_DESCRIPTION)) {
                 Releasables.close(context.searchContexts().iterable());
             }
             LOGGER.debug("Error in ComputeService.runCompute for : " + context.description());
-            // no driver ran, but building them may have charged the query's breaker
-            failWithUsage(listener, e, List.of(), 0L, context.queryLoad(), computePart.peakMemoryBytes(), false);
+            failWithUsage(listener, e, List.of(), 0L, context.queryLoad(), peakMemoryBytes, false);
         }
     }
 

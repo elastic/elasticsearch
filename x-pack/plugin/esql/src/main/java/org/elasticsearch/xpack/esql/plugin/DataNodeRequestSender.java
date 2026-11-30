@@ -405,6 +405,11 @@ abstract class DataNodeRequestSender {
             }
 
             @Override
+            public void onFailedPeakMemory(long peakMemoryBytes) {
+                computeListener.acquireCompute().onResponse(DriverCompletionInfo.EMPTY.withPeakMemory(peakMemoryBytes));
+            }
+
+            @Override
             public void onSkip() {
                 skippedShards.incrementAndGet();
                 if (rootTask.isCancelled()) {
@@ -445,6 +450,12 @@ abstract class DataNodeRequestSender {
          * @param nodeFailure what the failure of the request, as the transport delivered it, said about the node
          */
         void onFailure(Exception e, boolean receivedData, NodeFailure nodeFailure);
+
+        /**
+         * Reports the peak memory of a request that failed, before its {@link #onFailure}. Its other usage isn't reported, as its
+         * shards may be retried and their documents would count twice.
+         */
+        default void onFailedPeakMemory(long peakMemoryBytes) {}
 
         void onSkip();
     }

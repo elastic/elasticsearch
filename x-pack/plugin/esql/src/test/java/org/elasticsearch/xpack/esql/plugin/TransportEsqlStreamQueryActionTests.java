@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.common.logging.HeaderWarning;
@@ -17,7 +18,9 @@ import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.RemoteClusterService;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
@@ -50,11 +53,13 @@ import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.session.Result;
+import org.elasticsearch.xpack.esql.session.Versioned;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.elasticsearch.xpack.esql.plugin.TransportEsqlQueryAction.workDoneBeforeFailure;
 import static org.hamcrest.Matchers.equalTo;
 
 public class TransportEsqlStreamQueryActionTests extends ESTestCase {
@@ -850,15 +855,37 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
 
     /**
      * A query that failed has done what the computes that failed and the sub-plans that completed before them did; if its final
-     * compute completed, its completion info is everything it did, as it includes the intermediate computes.
+     * compute completed, its completion info is everything it did, as it includes the intermediate computes. Its peak memory is at
+     * least the one of its coordination.
      */
     public void testWorkDoneBeforeFailure() {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
-        assertThat(TransportEsqlQueryAction.workDoneBeforeFailure(executionInfo, null).bytesRead(), equalTo(0L));
+        QueryScheduler.QueryPart coordination = new QueryScheduler(System::nanoTime).part(new TaskId("node", 1), 1);
+        assertThat(workDoneBeforeFailure(executionInfo, null, coordination), equalTo(DriverCompletionInfo.EMPTY));
+        coordination.breaker().addWithoutBreaking(50, "test");
+        coordination.breaker().addWithoutBreaking(-50, "test");
+        assertThat(workDoneBeforeFailure(executionInfo, null, coordination).peakMemoryBytes(), equalTo(50L));
         executionInfo.addFailedWork(usageWithBytesRead(1));
         executionInfo.addFailedWork(usageWithBytesRead(10));
 
-        assertThat(TransportEsqlQueryAction.workDoneBeforeFailure(executionInfo, null).bytesRead(), equalTo(11L));
-        assertThat(TransportEsqlQueryAction.workDoneBeforeFailure(executionInfo, usageWithBytesRead(100)).bytesRead(), equalTo(100L));
+        assertThat(workDoneBeforeFailure(executionInfo, null, coordination).bytesRead(), equalTo(11L));
+        DriverCompletionInfo work = workDoneBeforeFailure(executionInfo, usageWithBytesRead(100), coordination);
+        assertThat(work.bytesRead(), equalTo(100L));
+        assertThat(work.peakMemoryBytes(), equalTo(50L));
+    }
+
+    /**
+     * A query that succeeds without a compute, such as one stopped during its planning, reports the peak memory of its coordination.
+     */
+    public void testResultWithoutComputeReportsThePeakOfItsCoordination() {
+        QueryScheduler.QueryPart coordination = new QueryScheduler(System::nanoTime).part(new TaskId("node", 1), 1);
+        coordination.breaker().addWithoutBreaking(50, "test");
+        coordination.breaker().addWithoutBreaking(-50, "test");
+        Result result = new Result(List.of(), List.of(), Map.of(), EsqlTestUtils.TEST_CFG, DriverCompletionInfo.EMPTY, null, null);
+        Versioned<Result> reported = TransportEsqlQueryAction.withPeakMemory(
+            new Versioned<>(result, TransportVersion.current()),
+            coordination
+        );
+        assertThat(reported.inner().completionInfo().peakMemoryBytes(), equalTo(50L));
     }
 }

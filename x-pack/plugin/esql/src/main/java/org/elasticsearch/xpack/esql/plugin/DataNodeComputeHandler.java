@@ -331,7 +331,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                                 requestSent,
                                 new ActionListenerResponseHandler<>(
                                     classifyingDataRequestFailure(
-                                        dataNodeListener,
+                                        reportingFailedPeakMemory(threadContext, nodeListener, dataNodeListener),
                                         computeNodeFailure,
                                         configuration.allowPartialResults()
                                     ),
@@ -765,6 +765,24 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         return listener.delegateResponse((l, e) -> {
             computeNodeFailure.set(DataNodeRequestSender.classifyDataRequestFailure(e, allowPartialResults));
             l.onFailure(e);
+        });
+    }
+
+    /**
+     * Takes the usage of a failed data node request off the thread context, where its response header put it, so that it never
+     * reaches the client, and reports its peak memory to {@code nodeListener} before {@code listener} fails.
+     */
+    static <T> ActionListener<T> reportingFailedPeakMemory(
+        ThreadContext threadContext,
+        DataNodeRequestSender.NodeListener nodeListener,
+        ActionListener<T> listener
+    ) {
+        return listener.delegateResponse((l, e) -> {
+            try {
+                nodeListener.onFailedPeakMemory(FailedComputeUsageHeader.take(threadContext).peakMemoryBytes());
+            } finally {
+                l.onFailure(e);
+            }
         });
     }
 

@@ -11,6 +11,7 @@ package org.elasticsearch.columnar.string;
 
 import org.apache.lucene.store.DataInput;
 import org.apache.lucene.store.DataOutput;
+import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.numeric.LongBlocks;
 import org.elasticsearch.columnar.substrate.MonotonicWriter;
 
@@ -42,18 +43,27 @@ public record SlotAddressing(LongBlocks.Metadata counts, MonotonicWriter.Table b
         return (numDocsWithField + blockSize - 1L) / blockSize;
     }
 
-    void writeTo(DataOutput out) throws IOException {
+    /** Bytes the addressing occupies on disk, or {@link FormatVersion#UNKNOWN_LENGTH} when they are not recorded. */
+    long diskBytes() {
+        if (counts == null) {
+            return 0;
+        }
+        final long countBytes = counts.diskBytes();
+        return countBytes < 0 ? FormatVersion.UNKNOWN_LENGTH : countBytes + bases.dataLength();
+    }
+
+    void writeTo(DataOutput out, FormatVersion formatVersion) throws IOException {
         out.writeByte((byte) (someDocumentHoldsSeveral ? 1 : 0));
-        counts.writeTo(out);
+        counts.writeTo(out, formatVersion);
         out.writeVLong(bases.dataOffset());
         out.writeVLong(bases.dataLength());
         out.writeVInt(bases.meta().length);
         out.writeBytes(bases.meta(), 0, bases.meta().length);
     }
 
-    static SlotAddressing readFrom(DataInput in) throws IOException {
+    static SlotAddressing readFrom(DataInput in, FormatVersion formatVersion) throws IOException {
         final boolean someDocumentHoldsSeveral = in.readByte() != 0;
-        final LongBlocks.Metadata counts = LongBlocks.Metadata.readFrom(in);
+        final LongBlocks.Metadata counts = LongBlocks.Metadata.readFrom(in, formatVersion);
         final long dataOffset = in.readVLong();
         final long dataLength = in.readVLong();
         final byte[] meta = new byte[in.readVInt()];

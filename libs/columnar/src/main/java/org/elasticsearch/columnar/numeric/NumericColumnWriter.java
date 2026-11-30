@@ -131,6 +131,7 @@ public final class NumericColumnWriter {
             written.terminalId(),
             written.transformIds(),
             written.valuesOffset(),
+            written.valuesLength(),
             written.blockOffsets().dataOffset(),
             written.blockOffsets().dataLength(),
             written.blockOffsets().meta(),

@@ -16,6 +16,7 @@ import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.ByteArrayOutputStream;
@@ -28,6 +29,7 @@ import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
@@ -327,8 +329,11 @@ public class ChunkedBytesTests extends ESTestCase {
             final ChunkIndexMetadata written = writeStream(dir, ChunkCodec.ZSTD, 4096, values, offsets);
             final byte[] buffer = new byte[1024];
             final ByteArrayDataOutput out = new ByteArrayDataOutput(buffer);
-            written.writeTo(out);
-            final ChunkIndexMetadata read = ChunkIndexMetadata.readFrom(new ByteArrayDataInput(buffer, 0, out.getPosition()));
+            written.writeTo(out, FormatVersion.CURRENT);
+            final ChunkIndexMetadata read = ChunkIndexMetadata.readFrom(
+                new ByteArrayDataInput(buffer, 0, out.getPosition()),
+                FormatVersion.CURRENT
+            );
             assertMetadataEquals(written, read);
             assertTrue("a non-empty column has chunks", read.numChunks() > 0);
             assertReads(dir, read, values, offsets, "reopened from serialized metadata");
@@ -339,10 +344,35 @@ public class ChunkedBytesTests extends ESTestCase {
     public void testEmptyMetadataRoundTrips() throws IOException {
         final byte[] buffer = new byte[64];
         final ByteArrayDataOutput out = new ByteArrayDataOutput(buffer);
-        ChunkIndexMetadata.empty().writeTo(out);
-        final ChunkIndexMetadata read = ChunkIndexMetadata.readFrom(new ByteArrayDataInput(buffer, 0, out.getPosition()));
+        ChunkIndexMetadata.empty().writeTo(out, FormatVersion.CURRENT);
+        final ChunkIndexMetadata read = ChunkIndexMetadata.readFrom(
+            new ByteArrayDataInput(buffer, 0, out.getPosition()),
+            FormatVersion.CURRENT
+        );
         assertMetadataEquals(ChunkIndexMetadata.empty(), read);
         assertEquals(0, read.numChunks());
+    }
+
+    /** Metadata written before the data length was recorded reads back without one, and so reports no disk size. */
+    public void testMetadataWrittenBeforeDataLengthHasNoDiskSize() throws IOException {
+        final List<byte[]> values = new ArrayList<>();
+        for (int i = 0; i < 3000; i++) {
+            values.add(bytes("value-" + i));
+        }
+        try (Directory dir = newDirectory()) {
+            final ChunkIndexMetadata written = writeStream(dir, ChunkCodec.ZSTD, 4096, values, new long[values.size() + 1]);
+            assertThat(written.diskBytes(), greaterThan(written.dataLength()));
+            final byte[] buffer = new byte[1024];
+            final ByteArrayDataOutput out = new ByteArrayDataOutput(buffer);
+            written.writeTo(out, FormatVersion.VERSION_SKIP_INDEX_PLAIN);
+            final ChunkIndexMetadata read = ChunkIndexMetadata.readFrom(
+                new ByteArrayDataInput(buffer, 0, out.getPosition()),
+                FormatVersion.VERSION_SKIP_INDEX_PLAIN
+            );
+            assertEquals(FormatVersion.UNKNOWN_LENGTH, read.dataLength());
+            assertEquals(FormatVersion.UNKNOWN_LENGTH, read.diskBytes());
+            assertEquals(written.numChunks(), read.numChunks());
+        }
     }
 
     /** {@link ChunkIndexMetadata} holds {@code byte[]} table metadata, which a record compares by identity. */
@@ -351,6 +381,7 @@ public class ChunkedBytesTests extends ESTestCase {
         assertEquals("chunk count", expected.numChunks(), actual.numChunks());
         assertEquals("uncompressed length", expected.uncompressedLength(), actual.uncompressedLength());
         assertEquals("data offset", expected.dataOffset(), actual.dataOffset());
+        assertEquals("data length", expected.dataLength(), actual.dataLength());
         assertEquals("starts offset", expected.startsDataOffset(), actual.startsDataOffset());
         assertEquals("starts length", expected.startsDataLength(), actual.startsDataLength());
         assertArrayEquals("starts metadata", expected.startsMeta(), actual.startsMeta());

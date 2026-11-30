@@ -15,6 +15,7 @@ import org.elasticsearch.columnar.ColumnMetadata;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
 import org.elasticsearch.columnar.substrate.ColumnIteratorMetadata;
+import org.elasticsearch.lucene.store.DocValuesDiskUsage;
 
 import java.io.IOException;
 
@@ -42,6 +43,7 @@ public record NumericColumnMetadata(
     byte terminalId,
     byte[] transformIds,
     long valuesOffset,
+    long valuesLength,
     long blockOffsetsDataOffset,
     long blockOffsetsDataLength,
     byte[] blockOffsetsMeta,
@@ -117,6 +119,7 @@ public record NumericColumnMetadata(
             0,
             0,
             0,
+            0,
             NONE,
             0,
             0,
@@ -136,6 +139,7 @@ public record NumericColumnMetadata(
             terminalId,
             transformIds,
             valuesOffset,
+            valuesLength,
             blockOffsetsDataOffset,
             blockOffsetsDataLength,
             blockOffsetsMeta,
@@ -147,11 +151,36 @@ public record NumericColumnMetadata(
     }
 
     /**
+     * Size of the values, block offsets and value addresses in bytes, or
+     * {@link FormatVersion#UNKNOWN_LENGTH} if not recorded.
+     */
+    public long diskBytes() {
+        if (numDocsWithField == 0) {
+            return 0;
+        }
+        return valuesLength < 0 ? FormatVersion.UNKNOWN_LENGTH : valuesLength + blockOffsetsDataLength + valueAddressesDataLength;
+    }
+
+    /**
      * True when the column tables where each document's values begin. A caller that reads the column by
      * value address does not need that table, and asks for none however many values a document has.
      */
     public boolean hasValueAddresses() {
         return valueAddressesMeta != null && valueAddressesMeta.length > 0;
+    }
+
+    @Override
+    public boolean visitDiskUsage(DocValuesDiskUsage.Visitor visitor) {
+        final long valueBytes = diskBytes();
+        if (valueBytes < 0) {
+            return false;
+        }
+        visitor.docValuesData("presence", iterator.diskBytes());
+        visitor.docValuesData("values", valueBytes);
+        if (skipper != null) {
+            visitor.docValuesSkipperData(skipper.dataLength());
+        }
+        return true;
     }
 
     @Override
@@ -168,6 +197,9 @@ public record NumericColumnMetadata(
         out.writeVInt(transformIds.length);
         out.writeBytes(transformIds, 0, transformIds.length);
         out.writeVLong(valuesOffset);
+        if (formatVersion.onOrAfter(FormatVersion.VERSION_VALUES_LENGTH)) {
+            out.writeVLong(valuesLength);
+        }
         writeTable(out, blockOffsetsDataOffset, blockOffsetsDataLength, blockOffsetsMeta);
         writePresence(out, hasValueAddresses());
         if (hasValueAddresses()) {
@@ -208,6 +240,7 @@ public record NumericColumnMetadata(
         byte terminalId = in.readByte();
         byte[] transformIds = readBytes(in);
         long valuesOffset = in.readVLong();
+        long valuesLength = formatVersion.onOrAfter(FormatVersion.VERSION_VALUES_LENGTH) ? in.readVLong() : FormatVersion.UNKNOWN_LENGTH;
         long blockOffsetsDataOffset = in.readVLong();
         long blockOffsetsDataLength = in.readVLong();
         byte[] blockOffsetsMeta = readBytes(in);
@@ -229,6 +262,7 @@ public record NumericColumnMetadata(
             terminalId,
             transformIds,
             valuesOffset,
+            valuesLength,
             blockOffsetsDataOffset,
             blockOffsetsDataLength,
             blockOffsetsMeta,

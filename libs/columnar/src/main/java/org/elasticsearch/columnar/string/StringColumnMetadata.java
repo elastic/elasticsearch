@@ -17,6 +17,7 @@ import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.substrate.ColumnIteratorMetadata;
 import org.elasticsearch.columnar.substrate.MonotonicWriter;
+import org.elasticsearch.lucene.store.DocValuesDiskUsage;
 
 import java.io.IOException;
 
@@ -268,7 +269,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
 
         @Override
         public void writeBody(DataOutput out, FormatVersion formatVersion) throws IOException {
-            values.writeTo(out);
+            values.writeTo(out, formatVersion);
             out.writeByte((byte) (valuesWorthNaming ? 1 : 0));
             if (formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)) {
                 if (skipper == null) {
@@ -364,9 +365,9 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         @Override
         public void writeBody(DataOutput out, FormatVersion formatVersion) throws IOException {
             out.writeVInt(dictionarySize);
-            dictionary.writeTo(out);
+            dictionary.writeTo(out, formatVersion);
             ordinals.writeTo(out, formatVersion);
-            escapes.writeTo(out);
+            escapes.writeTo(out, formatVersion);
             if (escapes.numValues() > 0) {
                 out.writeVInt(escapeRankBlockSize);
                 writeTable(out, escapeRanks);
@@ -448,6 +449,57 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
     }
 
     @Override
+    default boolean visitDiskUsage(DocValuesDiskUsage.Visitor visitor) {
+        if (numDocsWithField() == 0) {
+            return true;
+        }
+        final long presence = iterator().diskBytes();
+        final long slotAddressing = hasValueAddresses() ? addressing().diskBytes() : 0;
+        final long summaryBytes = summary() == null
+            ? 0
+            : sum(summary().terms() == null ? 0 : summary().terms().diskBytes(), summary().countsLength());
+        final long valueBytes;
+        final long skipperBytes;
+        switch (this) {
+            case Plain plain -> {
+                valueBytes = plain.values().diskBytes();
+                skipperBytes = plain.skipper() == null ? 0 : plain.skipper().payloadLength();
+            }
+            case Dictionary dictionary -> {
+                valueBytes = sum(
+                    dictionary.dictionary().diskBytes(),
+                    dictionary.ordinals().diskBytes(),
+                    dictionary.ordinals().iterator().diskBytes(),
+                    dictionary.escapes() == null ? 0 : dictionary.escapes().diskBytes(),
+                    dictionary.escapeRanks().dataLength()
+                );
+                skipperBytes = dictionary.ordinals().skipper() == null ? 0 : dictionary.ordinals().skipper().dataLength();
+            }
+        }
+        if (sum(presence, slotAddressing, summaryBytes, valueBytes) < 0) {
+            return false;
+        }
+        visitor.docValuesData("presence", presence);
+        visitor.docValuesData("addressing", slotAddressing);
+        visitor.docValuesData("values", valueBytes);
+        visitor.docValuesData("summary", summaryBytes);
+        visitor.docValuesSkipperData(skipperBytes);
+        return true;
+    }
+
+    /** The total of {@code parts}, or {@link FormatVersion#UNKNOWN_LENGTH} if the length of any part is unknown. */
+    private static long sum(long... parts) {
+        long total = 0;
+        for (long part : parts) {
+            if (part < 0) {
+                return FormatVersion.UNKNOWN_LENGTH;
+            }
+            total += part;
+        }
+        return total;
+    }
+
+    @Override
     default void writeTo(DataOutput out, FormatVersion formatVersion) throws IOException {
         iterator().writeTo(out);
         out.writeVInt(numDocsWithField());
@@ -466,7 +518,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         // recorded is not shared, so that goes in the body.
         out.writeByte((byte) (hasValueAddresses() ? 1 : 0));
         if (hasValueAddresses()) {
-            addressing().writeTo(out);
+            addressing().writeTo(out, formatVersion);
         }
         out.writeByte(layout().id());
         writeBody(out, formatVersion);
@@ -476,7 +528,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             // A dictionary column's summary terms are its dictionary, so only the counts are written.
             out.writeByte((byte) (summary.terms() == null ? 0 : 1));
             if (summary.terms() != null) {
-                summary.terms().writeTo(out);
+                summary.terms().writeTo(out, formatVersion);
             }
             out.writeVLong(summary.countsOffset());
             out.writeVLong(summary.countsLength());
@@ -510,11 +562,11 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         int minLength = in.readVInt() - 1;
         int maxLength = in.readVInt() - 1;
         boolean valuesSorted = in.readByte() == SORTED;
-        SlotAddressing addressing = in.readByte() != 0 ? SlotAddressing.readFrom(in) : SlotAddressing.NONE;
+        SlotAddressing addressing = in.readByte() != 0 ? SlotAddressing.readFrom(in, formatVersion) : SlotAddressing.NONE;
         StringColumnLayout layout = StringColumnLayout.fromId(in.readByte());
         final StringColumnMetadata column = switch (layout) {
             case PLAIN -> {
-                final PlainValues.Metadata values = PlainValues.Metadata.readFrom(in);
+                final PlainValues.Metadata values = PlainValues.Metadata.readFrom(in, formatVersion);
                 final boolean valuesWorthNaming = in.readByte() != 0;
                 final Plain.Skipper skipper = formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)
                     ? Plain.Skipper.readOptionally(in, values.numValues())
@@ -535,9 +587,9 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             }
             case DICTIONARY -> {
                 final int dictionarySize = in.readVInt();
-                final ValueStream.Metadata dictionary = ValueStream.Metadata.readFrom(in);
+                final ValueStream.Metadata dictionary = ValueStream.Metadata.readFrom(in, formatVersion);
                 final NumericColumnMetadata ordinals = NumericColumnMetadata.readFrom(in, maxDoc, formatVersion);
-                final ValueStream.Metadata escapes = ValueStream.Metadata.readFrom(in);
+                final ValueStream.Metadata escapes = ValueStream.Metadata.readFrom(in, formatVersion);
                 final int escapeRankBlockSize = escapes.numValues() > 0 ? in.readVInt() : 0;
                 final MonotonicWriter.Table escapeRanks = escapes.numValues() > 0 ? readTable(in) : MonotonicWriter.Table.NONE;
                 yield dictionary(
@@ -562,7 +614,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         if (in.readByte() == 0) {
             return column;
         }
-        final ValueStream.Metadata summaryTerms = in.readByte() == 0 ? null : ValueStream.Metadata.readFrom(in);
+        final ValueStream.Metadata summaryTerms = in.readByte() == 0 ? null : ValueStream.Metadata.readFrom(in, formatVersion);
         final long countsOffset = in.readVLong();
         final long countsLength = in.readVLong();
         final long summaryValues = in.readVLong();

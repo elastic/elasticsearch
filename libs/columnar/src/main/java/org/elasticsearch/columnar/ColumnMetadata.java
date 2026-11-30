@@ -12,6 +12,7 @@ package org.elasticsearch.columnar;
 import org.apache.lucene.store.DataOutput;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.string.StringColumnMetadata;
+import org.elasticsearch.lucene.store.DocValuesDiskUsage;
 
 import java.io.IOException;
 
@@ -29,4 +30,12 @@ public sealed interface ColumnMetadata permits NumericColumnMetadata, StringColu
      * implementation reads it back from a file of that version.
      */
     void writeTo(DataOutput out, FormatVersion formatVersion) throws IOException;
+
+    /**
+     * Reports the on-disk size of this column to {@code visitor}, apart from the column's entry in the metadata file.
+     *
+     * @return {@code false}, without calling the visitor, if the metadata does not record the length of every part, as
+     *         when it was written in a format version before {@link FormatVersion#VERSION_VALUES_LENGTH}
+     */
+    boolean visitDiskUsage(DocValuesDiskUsage.Visitor visitor);
 }

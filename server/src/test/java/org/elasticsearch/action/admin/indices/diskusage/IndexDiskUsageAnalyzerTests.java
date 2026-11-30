@@ -66,7 +66,12 @@ import org.apache.lucene.tests.geo.GeoTestUtil;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.util.BitSetIterator;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.FixedBitSet;
+import org.elasticsearch.columnar.ColumNARDocValuesFormat;
+import org.elasticsearch.columnar.ColumnarFieldType;
+import org.elasticsearch.columnar.numeric.NumericBinaryPayload;
+import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
@@ -506,6 +511,59 @@ public class IndexDiskUsageAnalyzerTests extends ESTestCase {
         }
     }
 
+    /**
+     * A ColumNAR column reports its size from its metadata, so the analyzed sizes of its fields must add up to the format's
+     * files, apart from the headers and footers that belong to no field. A field of another format shares the segment.
+     */
+    public void testColumnarDocValuesSizesComeFromMetadata() throws Exception {
+        final DocValuesFormat columnarFormat = new ColumNARDocValuesFormat(
+            field -> field.name.startsWith("columnar_string") ? ColumnarFieldType.STRING : ColumnarFieldType.LONG
+        );
+        final DocValuesFormat luceneFormat = new Lucene90DocValuesFormat();
+        final String luceneField = "lucene_ndv";
+        final Codec codec = new Elasticsearch93Lucene104Codec() {
+            @Override
+            public DocValuesFormat getDocValuesFormatForField(String field) {
+                return field.startsWith("columnar_") ? columnarFormat : luceneFormat;
+            }
+        };
+        final FieldType binary = new FieldType();
+        binary.setDocValuesType(DocValuesType.BINARY);
+        binary.freeze();
+        final BytesRefBuilder numericBuilder = new BytesRefBuilder();
+        final StringBinaryPayload.Builder stringBuilder = new StringBinaryPayload.Builder();
+        try (Directory dir = createNewDirectory()) {
+            final IndexWriterConfig config = new IndexWriterConfig().setCommitOnClose(true).setUseCompoundFile(false).setCodec(codec);
+            try (IndexWriter writer = new IndexWriter(dir, config)) {
+                for (int i = between(100, 1000); i > 0; i--) {
+                    final Document doc = new Document();
+                    final long[] values = { randomLong(), randomLong() };
+                    doc.add(
+                        new Field("columnar_long", BytesRef.deepCopyOf(NumericBinaryPayload.encode(values, 2, numericBuilder)), binary)
+                    );
+                    final List<BytesRef> terms = List.of(new BytesRef(randomFrom("a", "b", "c")), new BytesRef(randomAlphaOfLength(20)));
+                    doc.add(new Field("columnar_string", BytesRef.deepCopyOf(stringBuilder.encode(terms)), binary));
+                    doc.add(new NumericDocValuesField(luceneField, randomLong()));
+                    writer.addDocument(doc);
+                }
+            }
+            final IndexDiskUsageStats stats = IndexDiskUsageAnalyzer.analyze(testShardId(), lastCommit(dir), () -> {});
+
+            final long luceneAnalyzedBytes = stats.getFields().get(luceneField).getDocValuesBytes();
+            assertThat(luceneAnalyzedBytes, greaterThan(0L));
+            assertThat(luceneAnalyzedBytes, lessThanOrEqualTo(formatFileBytes(dir, luceneFormat, "dvd", "dvm")));
+
+            long columnarBytes = 0;
+            for (var field : stats.getFields().entrySet()) {
+                if (field.getKey().startsWith("columnar_")) {
+                    assertThat(field.getKey(), field.getValue().getDocValuesBytes(), greaterThan(0L));
+                    columnarBytes += field.getValue().getDocValuesBytes() + field.getValue().getDocValuesSkipperBytes();
+                }
+            }
+            assertUnattributedBytes(formatFileBytes(dir, columnarFormat, "cnd", "cnm", "cns", "cna", "cnl", "cnn"), columnarBytes, 1024);
+        }
+    }
+
     private static long formatFileBytes(Directory dir, DocValuesFormat format, String... extensions) throws IOException {
         long bytes = 0;
         for (String file : dir.listAll()) {
@@ -518,8 +576,12 @@ public class IndexDiskUsageAnalyzerTests extends ESTestCase {
 
     /** Headers, footers and end markers belong to no field, so the files hold slightly more than the fields report. */
     private static void assertUnattributedBytes(long fileBytes, long analyzedBytes) {
+        assertUnattributedBytes(fileBytes, analyzedBytes, 512);
+    }
+
+    private static void assertUnattributedBytes(long fileBytes, long analyzedBytes, long maxUnattributedBytes) {
         assertThat(fileBytes - analyzedBytes, greaterThanOrEqualTo(0L));
-        assertThat(fileBytes - analyzedBytes, lessThan(512L));
+        assertThat(fileBytes - analyzedBytes, lessThan(maxUnattributedBytes));
     }
 
     private void assertSkipperBytesReportedSeparately(int numDocs) throws Exception {

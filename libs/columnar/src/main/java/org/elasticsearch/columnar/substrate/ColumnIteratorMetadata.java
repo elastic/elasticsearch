@@ -53,6 +53,11 @@ public record ColumnIteratorMetadata(
         return offset >= 0;
     }
 
+    /** Bytes the presence occupies in the addressing file: nothing is written for an empty or dense column. */
+    public long diskBytes() {
+        return isSparse() ? length : 0;
+    }
+
     static ColumnIteratorMetadata empty(int maxDoc) {
         return new ColumnIteratorMetadata(OFFSET_EMPTY, 0L, (short) -1, (byte) -1, 0, maxDoc);
     }

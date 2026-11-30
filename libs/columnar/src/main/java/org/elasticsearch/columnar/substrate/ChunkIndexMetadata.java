@@ -11,6 +11,7 @@ package org.elasticsearch.columnar.substrate;
 
 import org.apache.lucene.store.DataInput;
 import org.apache.lucene.store.DataOutput;
+import org.elasticsearch.columnar.FormatVersion;
 
 import java.io.IOException;
 
@@ -23,6 +24,7 @@ public record ChunkIndexMetadata(
     int numChunks,
     long uncompressedLength,
     long dataOffset,
+    long dataLength,
     long startsDataOffset,
     long startsDataLength,
     byte[] startsMeta,
@@ -38,6 +40,7 @@ public record ChunkIndexMetadata(
             chunks.numChunks(),
             chunks.uncompressedLength(),
             chunks.dataOffset(),
+            chunks.dataLength(),
             chunks.starts().dataOffset(),
             chunks.starts().dataLength(),
             chunks.starts().meta(),
@@ -48,10 +51,10 @@ public record ChunkIndexMetadata(
     }
 
     public static ChunkIndexMetadata empty() {
-        return new ChunkIndexMetadata(ChunkCodec.IDENTITY.id(), 0, 0, 0, 0, 0, NONE, 0, 0, NONE);
+        return new ChunkIndexMetadata(ChunkCodec.IDENTITY.id(), 0, 0, 0, 0, 0, 0, NONE, 0, 0, NONE);
     }
 
-    public void writeTo(DataOutput out) throws IOException {
+    public void writeTo(DataOutput out, FormatVersion formatVersion) throws IOException {
         out.writeByte(codecId);
         out.writeVInt(numChunks);
         if (numChunks == 0) {
@@ -59,11 +62,14 @@ public record ChunkIndexMetadata(
         }
         out.writeVLong(uncompressedLength);
         out.writeVLong(dataOffset);
+        if (formatVersion.onOrAfter(FormatVersion.VERSION_VALUES_LENGTH)) {
+            out.writeVLong(dataLength);
+        }
         writeTable(out, startsDataOffset, startsDataLength, startsMeta);
         writeTable(out, fileOffsetsDataOffset, fileOffsetsDataLength, fileOffsetsMeta);
     }
 
-    public static ChunkIndexMetadata readFrom(DataInput in) throws IOException {
+    public static ChunkIndexMetadata readFrom(DataInput in, FormatVersion formatVersion) throws IOException {
         final byte codecId = in.readByte();
         final int numChunks = in.readVInt();
         if (numChunks == 0) {
@@ -71,6 +77,9 @@ public record ChunkIndexMetadata(
         }
         final long uncompressedLength = in.readVLong();
         final long dataOffset = in.readVLong();
+        final long dataLength = formatVersion.onOrAfter(FormatVersion.VERSION_VALUES_LENGTH)
+            ? in.readVLong()
+            : FormatVersion.UNKNOWN_LENGTH;
         final long startsOffset = in.readVLong();
         final long startsLength = in.readVLong();
         final byte[] startsMeta = readBytes(in);
@@ -82,6 +91,7 @@ public record ChunkIndexMetadata(
             numChunks,
             uncompressedLength,
             dataOffset,
+            dataLength,
             startsOffset,
             startsLength,
             startsMeta,
@@ -89,6 +99,14 @@ public record ChunkIndexMetadata(
             offsetsLength,
             offsetsMeta
         );
+    }
+
+    /** Bytes the stream occupies in the data and navigation files, or {@link FormatVersion#UNKNOWN_LENGTH} when they are not recorded. */
+    public long diskBytes() {
+        if (numChunks == 0) {
+            return 0;
+        }
+        return dataLength < 0 ? FormatVersion.UNKNOWN_LENGTH : dataLength + startsDataLength + fileOffsetsDataLength;
     }
 
     /** Opens the byte stream this describes: the chunks in the data, located by the index in the navigation. */

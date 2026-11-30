@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168044
+summary: "[Telemetry] Count queries by source command"
+type: enhancement

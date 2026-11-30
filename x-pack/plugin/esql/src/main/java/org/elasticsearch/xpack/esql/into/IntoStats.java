@@ -25,11 +25,12 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * The one-row result of an {@code INTO} command: how many rows were sent, how many the destination created, how many it
+ * The one-row result of an {@code INTO} command: how many input rows it handled, how many of them the destination created, how many it
  * overwrote ({@code collisions: replace}), how many it left out because their {@code _id} already existed ({@code collisions: keep}),
  * and how many it refused under {@code keep_going}, with the reasons for a sample of those refusals, at most
- * {@link #MAX_FAILURE_DETAILS}.
- * Every row that was sent is counted in exactly one of created, updated, left out and refused, so {@code total} is their sum.
+ * {@link #MAX_FAILURE_DETAILS}. A row whose {@code _id} is not valid is refused before anything is sent, so {@code total} can be above
+ * zero when the destination received no rows.
+ * Every input row is counted in exactly one of created, updated, left out and refused, so {@code total} is their sum.
  * The counts are exact. The details are a bounded sample, not the first refusals of the query: each writer keeps its first
  * reasons and a merge keeps the first ones of the stats it is given first, so a writer that reports later can lose all of its
  * details, even if its rows were refused before those of the writer that reported first.

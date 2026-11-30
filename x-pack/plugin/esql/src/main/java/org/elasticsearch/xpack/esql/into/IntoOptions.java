@@ -46,7 +46,7 @@ public record IntoOptions(boolean refresh, boolean keepGoing, Collisions collisi
     }
 
     public enum Collisions {
-        /** Fails on the first collision. */
+        /** Fails on the first collision. As for {@code keep}, a collision is only detected in the index that the write goes to. */
         ABORT,
         /**
          * Leaves the existing document, counted in {@code version_conflicts}. A conflict is only detected in the index that the write

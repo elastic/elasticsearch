@@ -14,13 +14,10 @@ import org.apache.lucene.util.DocIdSetBuilder;
 import org.elasticsearch.lucene.search.cost.DocIdSetBuilderCostEstimator;
 import org.elasticsearch.test.ESTestCase;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongConsumer;
 
-import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -31,60 +28,65 @@ public class ChargingConstantScoreWeightTests extends ESTestCase {
     public void testChargeCoversTheBoundAfterEveryGrow() {
         int maxDoc = between(1, 1 << 20);
         long dense = denseBytes(maxDoc);
-        List<Long> charges = new ArrayList<>();
-        LongConsumer charger = new ChargingConstantScoreWeight.BuilderCharger(charges::add, maxDoc);
+        AtomicLong charged = new AtomicLong();
+        LongConsumer charger = new ChargingConstantScoreWeight.BuilderCharger(bytes -> {
+            assertThat(bytes, greaterThan(0L));
+            charged.addAndGet(bytes);
+        }, maxDoc);
         long grown = 0;
         for (int i = between(1, 1000); i > 0; i--) {
             int numDocs = between(1, Math.max(1, maxDoc >>> between(4, 12)));
             charger.accept(numDocs);
             grown += numDocs;
-            long charged = sum(charges);
-            assertThat(charged, greaterThanOrEqualTo(new DocIdSetBuilderCostEstimator(grown, maxDoc).estimate()));
-            assertThat(charged, lessThanOrEqualTo(dense));
+            assertThat(charged.get(), greaterThanOrEqualTo(new DocIdSetBuilderCostEstimator(grown, maxDoc).estimate()));
+            assertThat(charged.get(), lessThanOrEqualTo(dense));
         }
-        assertThat(charges, everyItem(greaterThan(0L)));
     }
 
     /**
-     * Growing one document at a time until the set is dense, the charge at least doubles each time the breaker is consulted, so it is
-     * consulted a logarithmic number of times rather than once per grow.
+     * Growing in small steps until the set is dense, each charge at least doubles what was charged before, unless it reaches the dense
+     * size, so the breaker is consulted a logarithmic number of times rather than once per grow. The steps are small next to the
+     * builder's upgrade threshold, {@code maxDoc >>> 7}, so most grows add far less than was already charged.
      */
     public void testChargesInDoublingSteps() {
         int maxDoc = between(1 << 12, 1 << 24);
         long dense = denseBytes(maxDoc);
-        List<Long> charges = new ArrayList<>();
-        LongConsumer charger = new ChargingConstantScoreWeight.BuilderCharger(charges::add, maxDoc);
-        // The builder upgrades to a bit set once it is grown past maxDoc >>> 7.
-        for (int grown = 0; grown <= maxDoc >>> 7; grown++) {
-            charger.accept(1);
+        AtomicLong charged = new AtomicLong();
+        LongConsumer charger = new ChargingConstantScoreWeight.BuilderCharger(bytes -> {
+            long before = charged.getAndAdd(bytes);
+            long after = before + bytes;
+            assertTrue("charged " + before + " then " + after, after >= 2 * before || after == dense);
+        }, maxDoc);
+        int threshold = maxDoc >>> 7;
+        long grown = 0;
+        while (grown <= threshold) {
+            int numDocs = between(1, Math.max(1, threshold >>> 6));
+            charger.accept(numDocs);
+            grown += numDocs;
         }
-        assertThat(sum(charges), equalTo(dense));
-        int doublings = 63 - Long.numberOfLeadingZeros(dense / charges.getFirst());
-        assertThat(charges.size(), lessThanOrEqualTo(doublings + 2));
+        assertThat(charged.get(), equalTo(dense));
     }
 
     public void testChargesNothingMoreOnceDense() {
         int maxDoc = between(1, 1 << 20);
-        List<Long> charges = new ArrayList<>();
-        LongConsumer charger = new ChargingConstantScoreWeight.BuilderCharger(charges::add, maxDoc);
+        AtomicLong charged = new AtomicLong();
+        LongConsumer charger = new ChargingConstantScoreWeight.BuilderCharger(charged::addAndGet, maxDoc);
         charger.accept(maxDoc);
-        assertThat(charges, equalTo(List.of(denseBytes(maxDoc))));
+        assertThat(charged.get(), equalTo(denseBytes(maxDoc)));
         charger.accept(between(1, maxDoc));
-        assertThat(charges, equalTo(List.of(denseBytes(maxDoc))));
+        assertThat(charged.get(), equalTo(denseBytes(maxDoc)));
     }
 
     public void testEmptyLeafChargesNothing() {
-        List<Long> charges = new ArrayList<>();
-        new ChargingConstantScoreWeight.BuilderCharger(charges::add, 0).accept(between(1, 100));
-        assertThat(charges, empty());
+        new ChargingConstantScoreWeight.BuilderCharger(bytes -> fail("an empty leaf charged " + bytes), 0).accept(between(1, 100));
     }
 
     /** What a real builder holds after each grow fits in what was charged for it. */
     public void testChargeCoversARealBuilder() {
         int maxDoc = between(1, 1 << 16);
         DocIdSetBuilder builder = new DocIdSetBuilder(maxDoc);
-        List<Long> charges = new ArrayList<>();
-        LongConsumer charger = new ChargingConstantScoreWeight.BuilderCharger(charges::add, maxDoc);
+        AtomicLong charged = new AtomicLong();
+        LongConsumer charger = new ChargingConstantScoreWeight.BuilderCharger(charged::addAndGet, maxDoc);
         for (int i = between(1, 200); i > 0; i--) {
             int numDocs = between(1, Math.max(1, maxDoc >>> between(3, 10)));
             charger.accept(numDocs);
@@ -92,15 +94,11 @@ public class ChargingConstantScoreWeightTests extends ESTestCase {
             for (int doc = 0; doc < numDocs; doc++) {
                 adder.add(randomInt(maxDoc - 1));
             }
-            assertThat(RamUsageTester.ramUsed(builder), lessThanOrEqualTo(sum(charges)));
+            assertThat(RamUsageTester.ramUsed(builder), lessThanOrEqualTo(charged.get()));
         }
     }
 
     private static long denseBytes(int maxDoc) {
         return new DocIdSetBuilderCostEstimator(maxDoc, maxDoc).estimate();
-    }
-
-    private static long sum(List<Long> charges) {
-        return charges.stream().mapToLong(Long::longValue).sum();
     }
 }

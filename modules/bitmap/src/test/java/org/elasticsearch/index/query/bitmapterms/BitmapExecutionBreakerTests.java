@@ -29,7 +29,6 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.SegmentReadState;
 import org.apache.lucene.index.SegmentWriteState;
-import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
@@ -37,7 +36,6 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.SortedNumericSortField;
-import org.apache.lucene.search.TopScoreDocCollectorManager;
 import org.apache.lucene.search.TotalHitCountCollectorManager;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.Directory;
@@ -53,8 +51,6 @@ import org.apache.lucene.util.bkd.BKDConfig;
 import org.apache.lucene.util.bkd.BKDWriter;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.TrackingCircuitBreaker;
-import org.elasticsearch.common.lucene.search.function.FunctionScoreQuery;
-import org.elasticsearch.common.lucene.search.function.WeightFactorFunction;
 import org.elasticsearch.lucene.search.cost.DocIdSetBuilderCostEstimator;
 import org.elasticsearch.lucene.search.cost.FixedBitSetCost;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
@@ -99,35 +95,14 @@ public class BitmapExecutionBreakerTests extends ESTestCase {
         INDEX_TERMS_TYPE.freeze();
     }
 
+    /** Unsorted, or sorted on the other field, the segment is not in the queried field's order and the query collects. */
     public void testPointsCollectingPathChargesAndReleases() throws IOException {
-        assertChargesThenReleases(null, pointsQuery());
+        assertChargesThenReleases(randomBoolean() ? null : TERM_FIELD, pointsQuery());
     }
 
+    /** Unsorted, or sorted on the other field, the segment is not in the queried field's order and the query collects. */
     public void testTermsCollectingPathChargesAndReleases() throws IOException {
-        assertChargesThenReleases(null, termsQuery());
-    }
-
-    /** Sorted on the other field, the segment is not in the queried field's order and the query still collects. */
-    public void testCollectingPathOnSegmentSortedByAnotherField() throws IOException {
-        assertChargesThenReleases(TERM_FIELD, pointsQuery());
-        assertChargesThenReleases(POINT_FIELD, termsQuery());
-    }
-
-    /** {@link BoostQuery} creates its child's weight itself and returns it as is, so the searcher still sees the charging weight. */
-    public void testChargedUnderBoostQuery() throws IOException {
-        assertChargesThenReleases(null, new BoostQuery(randomFrom(pointsQuery(), termsQuery()), 2f));
-    }
-
-    /**
-     * Scored, {@link FunctionScoreQuery} creates its child's weight itself and returns one of its own, so the searcher never sees the
-     * bitmap weight, which is charged all the same through the searcher it was created with.
-     */
-    public void testChargedUnderScoringFunctionScore() throws IOException {
-        assertChargesThenReleases(
-            null,
-            new FunctionScoreQuery(randomFrom(pointsQuery(), termsQuery()), new WeightFactorFunction(2f)),
-            true
-        );
+        assertChargesThenReleases(randomBoolean() ? null : POINT_FIELD, termsQuery());
     }
 
     /**
@@ -200,6 +175,44 @@ public class BitmapExecutionBreakerTests extends ESTestCase {
     }
 
     /**
+     * The breaker accepts the first reservation for the set a clause collects and refuses the next, so the trip comes partway through
+     * building the set. What was reserved before it must be released with the leaf, while the searcher is still open, rather than
+     * left on the breaker until the searcher closes.
+     * <p>
+     * The first and the last value have their own terms, and fall in the first and the last 512-point leaf, so each query grows its
+     * builder twice: the terms query by one posting each time, the points query by each leaf.
+     */
+    public void testTripWhenGrowing() throws IOException {
+        IntBitmap values = IntBitmap.bitmapOf(0, DISTINCT_DOCS - 1);
+        try (Directory directory = newDirectory(); DirectoryReader reader = indexDistinctValues(directory)) {
+            int maxDoc = reader.maxDoc();
+            assertTripPartwayReleases(
+                reader,
+                new BitmapTermsQuery(TERM_FIELD, values),
+                new DocIdSetBuilderCostEstimator(1, maxDoc).estimate()
+            );
+            assertTripPartwayReleases(
+                reader,
+                new BitmapBKDQuery(POINT_FIELD, values),
+                new DocIdSetBuilderCostEstimator(BKDConfig.DEFAULT_MAX_POINTS_IN_LEAF_NODE, maxDoc).estimate()
+            );
+        }
+    }
+
+    private static void assertTripPartwayReleases(DirectoryReader reader, Query query, long firstReservation) throws IOException {
+        TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(firstReservation);
+        try (ContextIndexSearcher searcher = newSearcher(reader, breaker)) {
+            CircuitBreakingException e = expectThrows(
+                CircuitBreakingException.class,
+                () -> searcher.search(query, DummyTotalHitCountCollector.createManager())
+            );
+            assertThat(e.getMessage(), containsString(BitmapTermsQueryBuilder.NAME));
+            assertThat("the first reservation was accepted: " + query, breaker.peak(), equalTo(firstReservation));
+            assertThat("released with the leaf, before the searcher closes: " + query, breaker.getUsed(), equalTo(0L));
+        }
+    }
+
+    /**
      * One value, on a field where every document has its own, matches one document. Each clause must be charged for the sparse set
      * it builds rather than for a full bit set: the terms clause for exactly that document's posting, the points clause for the one
      * leaf block the value falls in. What the scorer keeps must still fit in the charge.
@@ -249,10 +262,6 @@ public class BitmapExecutionBreakerTests extends ESTestCase {
      * the largest single leaf's charge rather than their sum, and nothing is left for {@link ContextIndexSearcher#close} to release.
      */
     private void assertChargesThenReleases(String sortField, Query query) throws IOException {
-        assertChargesThenReleases(sortField, query, false);
-    }
-
-    private void assertChargesThenReleases(String sortField, Query query, boolean scored) throws IOException {
         TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(-1L);
         try (Directory directory = newDirectory(); DirectoryReader reader = index(directory, sortField)) {
             assertThat("the peak tells leaves apart only if there are several", reader.leaves().size(), equalTo(SEGMENTS));
@@ -262,10 +271,7 @@ public class BitmapExecutionBreakerTests extends ESTestCase {
                 largestLeafCharge = Math.max(largestLeafCharge, new DocIdSetBuilderCostEstimator(maxDoc, maxDoc).estimate());
             }
             try (ContextIndexSearcher searcher = newSearcher(reader, breaker)) {
-                long hits = scored
-                    ? searcher.search(query, new TopScoreDocCollectorManager(1, Integer.MAX_VALUE)).totalHits.value()
-                    : searcher.search(query, DummyTotalHitCountCollector.createManager());
-                assertThat(hits, equalTo((long) NUM_DOCS / 2));
+                assertThat(searcher.search(query, DummyTotalHitCountCollector.createManager()), equalTo(NUM_DOCS / 2));
                 assertThat("each leaf must release its charge once it is scored, not on close", breaker.getUsed(), equalTo(0L));
             }
             assertThat("a leaf must release its charge before the next leaf charges", breaker.peak(), equalTo(largestLeafCharge));

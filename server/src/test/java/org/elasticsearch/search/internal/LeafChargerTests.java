@@ -50,7 +50,6 @@ import java.util.List;
 import java.util.Objects;
 
 import static org.elasticsearch.search.internal.BreakerWeightTestUtils.newContextIndexSearcher;
-import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -95,7 +94,7 @@ public class LeafChargerTests extends ESTestCase {
             .build();
         TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(-1L);
         assertThat(search(query, breaker), equalTo(SEGMENTS));
-        assertThat(breaker.charges(), empty());
+        assertThat(breaker.peak(), equalTo(0L));
     }
 
     public void testChargesNothingWithoutBreaker() throws IOException {

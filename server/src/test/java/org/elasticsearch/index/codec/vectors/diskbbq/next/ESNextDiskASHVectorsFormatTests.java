@@ -67,11 +67,13 @@ import org.elasticsearch.search.vectors.ESAcceptDocs.SliceAcceptDocs;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsFormat.MAX_CENTROIDS_PER_PARENT_CLUSTER;
 import static org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsFormat.MAX_VECTORS_PER_CLUSTER;
@@ -501,8 +503,10 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
      * only its seed, and share its id, and the query projection searches use, with every other such segment.
      * <p>
      * Searches project queries through a projection read back from the segment, which for a seeded segment is generated
-     * again from its seed. Each segment is queried with one of its own documents' vectors, which is found among the top hits
-     * only if queries are projected as the documents were.
+     * again from its seed. Documents are queried with their own vectors, and each must be among its query's top hits,
+     * which holds only if queries are projected as the documents were. A segment of at most as many documents as hits
+     * returns them all, so only larger segments count, and one seeded segment is made large enough that a wrong
+     * projection would pass by chance for all its queries with a probability of at most (10/40)^5, about 0.1%.
      */
     public void testSmallSegmentsShareTheSeededProjection() throws IOException {
         int dims = 64;
@@ -514,9 +518,14 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
             // one segment per commit
             iwc.setMaxBufferedDocs(IndexWriterConfig.DISABLE_AUTO_FLUSH);
             iwc.setRAMBufferSizeMB(256);
+            int hits = 10;
+            int queriesPerSegment = 5;
+            int checkedSeededSize = 4 * hits;
+            assertThat("a seeded segment can be large enough to check", 2 * nDims - 1, greaterThanOrEqualTo(checkedSeededSize));
             int smallSegments = randomIntBetween(2, 4);
             int[] docsPerSegment = new int[smallSegments + 1];
-            for (int s = 0; s < smallSegments; s++) {
+            docsPerSegment[0] = randomIntBetween(checkedSeededSize, 2 * nDims - 1);
+            for (int s = 1; s < smallSegments; s++) {
                 docsPerSegment[s] = randomIntBetween(1, 2 * nDims - 1);
             }
             docsPerSegment[smallSegments] = randomIntBetween(2 * nDims, 4 * nDims);
@@ -552,19 +561,30 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
                     // the segment's documents are its commit's, in order
                     float[][] vectors = vectorsPerSegment.get(ctx.ord);
                     assertThat(leafReader.maxDoc(), equalTo(vectors.length));
-                    int target = randomIntBetween(0, vectors.length - 1);
-                    TopDocs topDocs = leafReader.searchNearestVectors(
-                        "f",
-                        vectors[target],
-                        10,
-                        AcceptDocs.fromLiveDocs(leafReader.getLiveDocs(), leafReader.maxDoc()),
-                        Integer.MAX_VALUE
-                    );
-                    assertThat(
-                        "a document is among the nearest hits of its own vector",
-                        Arrays.stream(topDocs.scoreDocs).mapToInt(scoreDoc -> scoreDoc.doc).boxed().toList(),
-                        hasItem(target)
-                    );
+                    List<Integer> targets = new ArrayList<>(IntStream.range(0, vectors.length).boxed().toList());
+                    Collections.shuffle(targets, random());
+                    for (int target : targets.subList(0, Math.min(queriesPerSegment, vectors.length))) {
+                        TopDocs topDocs = leafReader.searchNearestVectors(
+                            "f",
+                            vectors[target],
+                            hits,
+                            AcceptDocs.fromLiveDocs(leafReader.getLiveDocs(), leafReader.maxDoc()),
+                            Integer.MAX_VALUE
+                        );
+                        if (vectors.length > hits) {
+                            assertThat(
+                                "a document is among the nearest hits of its own vector",
+                                Arrays.stream(topDocs.scoreDocs).mapToInt(scoreDoc -> scoreDoc.doc).boxed().toList(),
+                                hasItem(target)
+                            );
+                        } else {
+                            assertThat(
+                                "a segment of at most as many documents as hits returns them all",
+                                topDocs.scoreDocs.length,
+                                equalTo(vectors.length)
+                            );
+                        }
+                    }
                 }
                 assertThat("the small segments share the seeded projection", seededIds, hasSize(1));
             }

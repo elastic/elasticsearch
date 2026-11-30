@@ -47,8 +47,9 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 /// indexes and searches in the background, and repeatedly triggers concurrent recoveries (relocations, replica changes,
 /// close/reopen, node restarts). It checks that the cluster always returns to green and no acknowledged write is lost.
 ///
-/// Requests are spread across all the nodes. A restarted node comes back on a different HTTP port, so the client is pointed
-/// at the new addresses after every restart (see [#updateClientNodes()]).
+/// Requests are spread across all nodes. Note that this does not fully match production, where indexing requests go to the
+/// index nodes and searches to the search nodes, but it is close enough and keeps a single client. A restarted node comes
+/// back on a different HTTP port, so the client is pointed at the new addresses after every restart ([#updateClientNodes()]).
 public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
 
     private static final String USER = "admin-user";
@@ -78,9 +79,6 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
         return builder.module("stateless")
             .setting("xpack.ml.enabled", "false")
             .setting("xpack.watcher.enabled", "false")
-            .setting("logger.org.elasticsearch.action.admin.indices.refresh.TransportUnpromotableShardRefreshAction", "TRACE")
-            .setting("logger.org.elasticsearch.index.engine.Engine", "TRACE")
-            .setting("logger.org.elasticsearch.xpack.stateless.commits.StatelessCommitService", "TRACE")
             .user(USER, PASSWORD)
             .build();
     }
@@ -474,7 +472,7 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
                     );
                     final var search = new Request("GET", "/" + indexName + "/_search");
                     search.setJsonEntity("""
-                        {"size":0,"track_total_hits":true,"profile":true}
+                        {"size":0,"track_total_hits":true}
                         """);
                     final var response = ObjectPath.createFromResponse(client().performRequest(search));
                     if (allShardsSucceeded(refresh) && allShardsSucceeded(response)) {
@@ -482,20 +480,16 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
                         final long attemptedAfterSearch = attempted.getOrDefault(indexName, 0L);
                         if (hits < ackedBeforeRefresh || hits > attemptedAfterSearch) {
                             final var message = Strings.format(
-                                "unexpected hit count for [%s]: got [%d], expected between [%d] and [%d]",
+                                "unexpected hit count for [%s]: got [%d], expected between [%d] and [%d]: refresh %s, search %s",
                                 indexName,
                                 hits,
                                 ackedBeforeRefresh,
-                                attemptedAfterSearch
-                            );
-                            logger.error(
-                                "--> {}: refresh {}, search {}, served by {}",
-                                message,
+                                attemptedAfterSearch,
                                 refresh.evaluate("_shards"),
-                                response.evaluate("_shards"),
-                                servingShardCopies(response)
+                                response.evaluate("_shards")
                             );
-                            throw new AssertionError(message);
+                            logger.error("--> {}", message);
+                            fail(message);
                         }
                         verifiedSearches++;
                     } else {
@@ -522,11 +516,6 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
                 incompleteSearches,
                 failedSearches
             );
-        }
-
-        private static List<String> servingShardCopies(ObjectPath response) throws IOException {
-            final List<Map<String, Object>> shards = response.evaluate("profile.shards");
-            return shards.stream().map(shard -> (String) shard.get("id")).toList();
         }
     }
 }

@@ -39,6 +39,10 @@ final class EsqlDataExtractorQueryUtils {
     /**
      * The request filter of an extraction query: the time range, and also {@code extraFilters} when given. Combined as the DSL
      * extractors combine them, with both as {@code filter} clauses of a {@code bool} query.
+     * <p>
+     * Known limitation: ES|QL applies a request filter to the output of a view, not to its backing indices. A view that does not
+     * expose {@code _tier} is not affected by a tier exclusion, so a preview through such a view can still read cold and frozen
+     * data. Excluding the tiers at the source would need ML to rewrite the user query, which it does not do.
      */
     static QueryBuilder requestFilter(String timeField, long start, long end, @Nullable QueryBuilder extraFilters) {
         QueryBuilder range = timeRangeFilter(timeField, start, end);

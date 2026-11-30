@@ -7,19 +7,16 @@
 
 package org.elasticsearch.xpack.ml.integration;
 
-import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.routing.allocation.DataTier;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.index.query.QueryBuilder;
-import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESIntegTestCase;
-import org.elasticsearch.xpack.cluster.routing.allocation.mapper.DataTierFieldMapper;
+import org.elasticsearch.xpack.core.ml.action.PreviewDatafeedAction;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
-import org.elasticsearch.xpack.core.ml.datafeed.DatafeedTimingStats;
 import org.elasticsearch.xpack.core.ml.datafeed.DelayedDataCheckConfig;
 import org.elasticsearch.xpack.core.ml.job.config.AnalysisConfig;
 import org.elasticsearch.xpack.core.ml.job.config.DataDescription;
@@ -29,37 +26,32 @@ import org.elasticsearch.xpack.encryption.EncryptionPlugin;
 import org.elasticsearch.xpack.esql.core.plugin.EsqlCorePlugin;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.ml.MachineLearning;
-import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
-import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
-import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
-import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractorFactory;
 import org.elasticsearch.xpack.ml.support.BaseMlIntegTestCase;
 import org.junit.BeforeClass;
 
-import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Date;
 import java.util.Set;
 
 import static org.elasticsearch.test.NodeRoles.onlyRoles;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.emptyOrNullString;
 import static org.hamcrest.Matchers.not;
 
 /**
- * Runs a real ES|QL query through {@link EsqlDataExtractorFactory} with the tier exclusion that datafeed preview passes as its extra
- * filter. The unit tests only see the {@code QueryBuilder} handed to a stub; this test shows that ES|QL honours a {@code _tier}
- * condition in its request filter, and that an index without a tier preference is kept, which is the situation on serverless.
+ * Runs {@link PreviewDatafeedAction} on an ES|QL datafeed over indices on different data tiers. Preview excludes the cold and frozen
+ * tiers only when the request has no start and no end, as DSL preview does. This shows that ES|QL honours a {@code _tier} condition in
+ * its request filter, and that the preview action passes the filter on to the ES|QL extractor, including through auto-chunking.
+ * <p>
  * A frozen index cannot be created outside a partial searchable snapshot, so the cold index stands in for the frozen tier.
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0)
-public class EsqlDatafeedExtraFilterIT extends BaseMlIntegTestCase {
+public class EsqlDatafeedPreviewTierIT extends BaseMlIntegTestCase {
 
     private static final String HOT_INDEX = "esql-tier-hot";
     private static final String COLD_INDEX = "esql-tier-cold";
-    private static final String UNTIERED_INDEX = "esql-tier-none";
+    private static final String NO_TIER_INDEX = "esql-tier-none";
 
     @BeforeClass
     public static void checkFeatureFlagEnabled() {
@@ -82,29 +74,24 @@ public class EsqlDatafeedExtraFilterIT extends BaseMlIntegTestCase {
         );
     }
 
-    public void testTierExclusionShouldDropColdRowsOnly() throws Exception {
+    public void testPreviewWithoutTimeBoundsShouldExcludeColdRows() throws Exception {
         setUpCluster();
 
-        String data = extract(tierExclusion());
+        String preview = preview(null, null);
 
-        assertThat(data, containsString("hot-doc"));
-        assertThat(data, containsString("untiered-doc"));
-        assertThat(data, not(containsString("cold-doc")));
+        assertThat(preview, containsString("hot-doc"));
+        assertThat(preview, containsString("no-tier-doc"));
+        assertThat(preview, not(containsString("cold-doc")));
     }
 
-    public void testNoExtraFilterShouldReadEveryTier() throws Exception {
+    public void testPreviewWithTimeBoundsShouldReadEveryTier() throws Exception {
         setUpCluster();
 
-        String data = extract(null);
+        String preview = preview(0L, 10_000L);
 
-        assertThat(data, containsString("hot-doc"));
-        assertThat(data, containsString("untiered-doc"));
-        assertThat(data, containsString("cold-doc"));
-    }
-
-    /** The filter {@code TransportPreviewDatafeedAction} passes when the request has no start and no end. */
-    private static QueryBuilder tierExclusion() {
-        return QueryBuilders.boolQuery().mustNot(QueryBuilders.termsQuery(DataTierFieldMapper.NAME, "data_frozen", "data_cold"));
+        assertThat(preview, containsString("hot-doc"));
+        assertThat(preview, containsString("no-tier-doc"));
+        assertThat(preview, containsString("cold-doc"));
     }
 
     private void setUpCluster() throws Exception {
@@ -114,14 +101,29 @@ public class EsqlDatafeedExtraFilterIT extends BaseMlIntegTestCase {
         ensureStableCluster(2);
         createIndex(HOT_INDEX, DataTier.DATA_HOT, "hot-doc");
         createIndex(COLD_INDEX, DataTier.DATA_COLD, "cold-doc");
-        createIndex(UNTIERED_INDEX, null, "untiered-doc");
-        refresh(HOT_INDEX, COLD_INDEX, UNTIERED_INDEX);
+        createIndex(NO_TIER_INDEX, null, "no-tier-doc");
+        // A new index defaults to data_content; clearing the preference leaves it without a tier, as on serverless.
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareUpdateSettings(NO_TIER_INDEX)
+                .setSettings(Settings.builder().putNull(DataTier.TIER_PREFERENCE))
+        );
+        assertThat(
+            client().admin()
+                .indices()
+                .prepareGetSettings(TEST_REQUEST_TIMEOUT, NO_TIER_INDEX)
+                .get()
+                .getSetting(NO_TIER_INDEX, DataTier.TIER_PREFERENCE),
+            emptyOrNullString()
+        );
+        refresh(HOT_INDEX, COLD_INDEX, NO_TIER_INDEX);
     }
 
-    private void createIndex(String index, String tier, String source) {
+    private void createIndex(String index, String tierPreference, String source) {
         Settings.Builder settings = Settings.builder().put(indexSettings(1, 0).build());
-        if (tier != null) {
-            settings.put(DataTier.TIER_PREFERENCE, tier);
+        if (tierPreference != null) {
+            settings.put(DataTier.TIER_PREFERENCE, tierPreference);
         }
         assertAcked(
             client().admin()
@@ -134,30 +136,20 @@ public class EsqlDatafeedExtraFilterIT extends BaseMlIntegTestCase {
         prepareIndex(index).setSource("@timestamp", 1_500L, "source", source).get();
     }
 
-    private String extract(QueryBuilder extraFilters) throws IOException {
-        Job.Builder jobBuilder = new Job.Builder("esql-extra-filter-job");
-        jobBuilder.setAnalysisConfig(
+    private String preview(Long start, Long end) {
+        Job.Builder job = new Job.Builder("esql-preview-tier-job");
+        job.setAnalysisConfig(
             new AnalysisConfig.Builder(Collections.singletonList(new Detector.Builder("count", null).build())).setBucketSpan(
                 TimeValue.timeValueDays(1)
             )
         );
-        jobBuilder.setDataDescription(new DataDescription.Builder().setTimeField("@timestamp").setTimeFormat(DataDescription.EPOCH_MS));
-        Job job = jobBuilder.build(new Date());
-        DatafeedConfig datafeed = new DatafeedConfig.Builder("esql-extra-filter-datafeed", job.getId()).setEsqlQuery(
+        job.setDataDescription(new DataDescription.Builder().setTimeField("@timestamp").setTimeFormat(DataDescription.EPOCH_MS));
+        DatafeedConfig datafeed = new DatafeedConfig.Builder("esql-preview-tier-datafeed", "esql-preview-tier-job").setEsqlQuery(
             "FROM esql-tier-* | KEEP @timestamp, source"
         ).setDelayedDataCheckConfig(DelayedDataCheckConfig.disabledDelayedDataCheckConfig()).build();
 
-        PlainActionFuture<DataExtractorFactory> factory = new PlainActionFuture<>();
-        EsqlDataExtractorFactory.create(
-            client(),
-            datafeed,
-            job,
-            new DatafeedTimingStatsReporter(new DatafeedTimingStats(job.getId()), (stats, refreshPolicy, listener) -> {}),
-            extraFilters,
-            factory
+        return Strings.toString(
+            client().execute(PreviewDatafeedAction.INSTANCE, new PreviewDatafeedAction.Request(datafeed, job, start, end)).actionGet()
         );
-        DataExtractor extractor = factory.actionGet().newExtractor(0L, 10_000L);
-        DataExtractor.Result result = extractor.next();
-        return result.data().isPresent() ? new String(result.data().get().readAllBytes(), StandardCharsets.UTF_8) : "";
     }
 }

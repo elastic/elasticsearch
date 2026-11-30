@@ -625,11 +625,6 @@ tests:
   - :x-pack:plugin:esql:test
   method: testCrankyBreakerReleasesAndStatsMatchWrittenRows
   issue: https://github.com/elastic/elasticsearch/issues/166741
-- class: org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsFormatTests
-  tasks:
-  - :server:test
-  method: testDimsDerivedConfigFollowsFieldDimension
-  issue: https://github.com/elastic/elasticsearch/issues/166795
 - class: org.elasticsearch.xpack.esql.action.SerializedPlanBreakerIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest

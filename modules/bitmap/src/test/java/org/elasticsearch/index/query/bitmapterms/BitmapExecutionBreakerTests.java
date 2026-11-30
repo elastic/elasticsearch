@@ -36,6 +36,7 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.SortedNumericSortField;
+import org.apache.lucene.search.TopScoreDocCollectorManager;
 import org.apache.lucene.search.TotalHitCountCollectorManager;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.Directory;
@@ -51,10 +52,15 @@ import org.apache.lucene.util.bkd.BKDConfig;
 import org.apache.lucene.util.bkd.BKDWriter;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.TrackingCircuitBreaker;
+import org.elasticsearch.common.lucene.search.function.FunctionScoreQuery;
+import org.elasticsearch.common.lucene.search.function.WeightFactorFunction;
+import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.lucene.search.cost.DocIdSetBuilderCostEstimator;
 import org.elasticsearch.lucene.search.cost.FixedBitSetCost;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.test.ESTestCase;
+import org.junit.AfterClass;
+import org.junit.BeforeClass;
 
 import java.io.IOException;
 import java.util.List;
@@ -95,6 +101,33 @@ public class BitmapExecutionBreakerTests extends ESTestCase {
         INDEX_TERMS_TYPE.freeze();
     }
 
+    private static Directory distinctValuesDirectory;
+    /** Shared by the tests that need a large segment, which takes about a second to build. */
+    private static DirectoryReader distinctValues;
+
+    /**
+     * One segment of {@link #DISTINCT_DOCS} documents, each with its own value, its doc id, in both fields. The codec is pinned so that
+     * BKD leaf blocks hold 512 points: random codecs use blocks of up to 2048, and one of those would already be charged as dense.
+     */
+    @BeforeClass
+    public static void indexDistinctValues() throws IOException {
+        distinctValuesDirectory = newDirectory();
+        try (IndexWriter writer = new IndexWriter(distinctValuesDirectory, newIndexWriterConfig().setCodec(TestUtil.getDefaultCodec()))) {
+            for (int docId = 0; docId < DISTINCT_DOCS; docId++) {
+                writer.addDocument(doc(docId));
+            }
+            writer.forceMerge(1);
+        }
+        distinctValues = DirectoryReader.open(distinctValuesDirectory);
+    }
+
+    @AfterClass
+    public static void closeDistinctValues() throws IOException {
+        IOUtils.close(distinctValues, distinctValuesDirectory);
+        distinctValues = null;
+        distinctValuesDirectory = null;
+    }
+
     /** Unsorted, or sorted on the other field, the segment is not in the queried field's order and the query collects. */
     public void testPointsCollectingPathChargesAndReleases() throws IOException {
         assertChargesThenReleases(randomBoolean() ? null : TERM_FIELD, pointsQuery());
@@ -103,6 +136,16 @@ public class BitmapExecutionBreakerTests extends ESTestCase {
     /** Unsorted, or sorted on the other field, the segment is not in the queried field's order and the query collects. */
     public void testTermsCollectingPathChargesAndReleases() throws IOException {
         assertChargesThenReleases(randomBoolean() ? null : POINT_FIELD, termsQuery());
+    }
+
+    /**
+     * Scored, {@link FunctionScoreQuery} creates the bitmap weight itself and scores through a weight of its own, which is all the
+     * searcher sees. The bitmap scorer built on that path must still charge its builder.
+     */
+    public void testCollectingPathUnderScoredFunctionScoreChargesAndReleases() throws IOException {
+        for (Query query : List.of(pointsQuery(), termsQuery())) {
+            assertChargesThenReleases(null, new FunctionScoreQuery(query, new WeightFactorFunction(2f)));
+        }
     }
 
     /**
@@ -184,24 +227,17 @@ public class BitmapExecutionBreakerTests extends ESTestCase {
      */
     public void testTripWhenGrowing() throws IOException {
         IntBitmap values = IntBitmap.bitmapOf(0, DISTINCT_DOCS - 1);
-        try (Directory directory = newDirectory(); DirectoryReader reader = indexDistinctValues(directory)) {
-            int maxDoc = reader.maxDoc();
-            assertTripPartwayReleases(
-                reader,
-                new BitmapTermsQuery(TERM_FIELD, values),
-                new DocIdSetBuilderCostEstimator(1, maxDoc).estimate()
-            );
-            assertTripPartwayReleases(
-                reader,
-                new BitmapBKDQuery(POINT_FIELD, values),
-                new DocIdSetBuilderCostEstimator(BKDConfig.DEFAULT_MAX_POINTS_IN_LEAF_NODE, maxDoc).estimate()
-            );
-        }
+        int maxDoc = distinctValues.maxDoc();
+        assertTripPartwayReleases(new BitmapTermsQuery(TERM_FIELD, values), new DocIdSetBuilderCostEstimator(1, maxDoc).estimate());
+        assertTripPartwayReleases(
+            new BitmapBKDQuery(POINT_FIELD, values),
+            new DocIdSetBuilderCostEstimator(BKDConfig.DEFAULT_MAX_POINTS_IN_LEAF_NODE, maxDoc).estimate()
+        );
     }
 
-    private static void assertTripPartwayReleases(DirectoryReader reader, Query query, long firstReservation) throws IOException {
+    private static void assertTripPartwayReleases(Query query, long firstReservation) throws IOException {
         TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(firstReservation);
-        try (ContextIndexSearcher searcher = newSearcher(reader, breaker)) {
+        try (ContextIndexSearcher searcher = newSearcher(distinctValues, breaker)) {
             CircuitBreakingException e = expectThrows(
                 CircuitBreakingException.class,
                 () -> searcher.search(query, DummyTotalHitCountCollector.createManager())
@@ -219,30 +255,28 @@ public class BitmapExecutionBreakerTests extends ESTestCase {
      */
     public void testSelectiveClauseIsChargedForASparseSet() throws IOException {
         int value = between(0, DISTINCT_DOCS - 1);
-        try (Directory directory = newDirectory(); DirectoryReader reader = indexDistinctValues(directory)) {
-            LeafReaderContext leaf = reader.leaves().getFirst();
-            long fullBitSet = FixedBitSetCost.bytes(reader.maxDoc());
-            Query terms = new BitmapTermsQuery(TERM_FIELD, IntBitmap.bitmapOf(value));
-            Query points = new BitmapBKDQuery(POINT_FIELD, IntBitmap.bitmapOf(value));
-            for (Query query : List.of(terms, points)) {
-                TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(-1L);
-                try (ContextIndexSearcher searcher = newSearcher(reader, breaker)) {
-                    Weight weight = searcher.createWeight(searcher.rewrite(query), ScoreMode.COMPLETE_NO_SCORES, 1f);
-                    DocIdSetIterator iterator = weight.scorerSupplier(leaf).get(Long.MAX_VALUE).iterator();
-                    long charged = breaker.getUsed();
-                    assertThat(query.toString(), charged, allOf(greaterThan(0L), lessThan(fullBitSet)));
-                    if (query == terms) {
-                        assertThat(
-                            "the terms clause is charged for its posting alone",
-                            charged,
-                            equalTo(new DocIdSetBuilderCostEstimator(1, reader.maxDoc()).estimate())
-                        );
-                    }
-                    assertThat("the set stays sparse: " + query, iterator, not(instanceOf(BitSetIterator.class)));
-                    assertThat("the set fits in the charge: " + query, RamUsageTester.ramUsed(iterator), lessThanOrEqualTo(charged));
+        LeafReaderContext leaf = distinctValues.leaves().getFirst();
+        long fullBitSet = FixedBitSetCost.bytes(distinctValues.maxDoc());
+        Query terms = new BitmapTermsQuery(TERM_FIELD, IntBitmap.bitmapOf(value));
+        Query points = new BitmapBKDQuery(POINT_FIELD, IntBitmap.bitmapOf(value));
+        for (Query query : List.of(terms, points)) {
+            TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(-1L);
+            try (ContextIndexSearcher searcher = newSearcher(distinctValues, breaker)) {
+                Weight weight = searcher.createWeight(searcher.rewrite(query), ScoreMode.COMPLETE_NO_SCORES, 1f);
+                DocIdSetIterator iterator = weight.scorerSupplier(leaf).get(Long.MAX_VALUE).iterator();
+                long charged = breaker.getUsed();
+                assertThat(query.toString(), charged, allOf(greaterThan(0L), lessThan(fullBitSet)));
+                if (query == terms) {
+                    assertThat(
+                        "the terms clause is charged for its posting alone",
+                        charged,
+                        equalTo(new DocIdSetBuilderCostEstimator(1, distinctValues.maxDoc()).estimate())
+                    );
                 }
-                assertThat(count(reader, query, new TrackingCircuitBreaker(-1L)), equalTo(1));
+                assertThat("the set stays sparse: " + query, iterator, not(instanceOf(BitSetIterator.class)));
+                assertThat("the set fits in the charge: " + query, RamUsageTester.ramUsed(iterator), lessThanOrEqualTo(charged));
             }
+            assertThat(count(distinctValues, query, new TrackingCircuitBreaker(-1L)), equalTo(1));
         }
     }
 
@@ -262,6 +296,8 @@ public class BitmapExecutionBreakerTests extends ESTestCase {
      * the largest single leaf's charge rather than their sum, and nothing is left for {@link ContextIndexSearcher#close} to release.
      */
     private void assertChargesThenReleases(String sortField, Query query) throws IOException {
+        // FunctionScoreQuery wraps its child's weight only when it scores.
+        boolean scored = query instanceof FunctionScoreQuery;
         TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(-1L);
         try (Directory directory = newDirectory(); DirectoryReader reader = index(directory, sortField)) {
             assertThat("the peak tells leaves apart only if there are several", reader.leaves().size(), equalTo(SEGMENTS));
@@ -271,7 +307,10 @@ public class BitmapExecutionBreakerTests extends ESTestCase {
                 largestLeafCharge = Math.max(largestLeafCharge, new DocIdSetBuilderCostEstimator(maxDoc, maxDoc).estimate());
             }
             try (ContextIndexSearcher searcher = newSearcher(reader, breaker)) {
-                assertThat(searcher.search(query, DummyTotalHitCountCollector.createManager()), equalTo(NUM_DOCS / 2));
+                long hits = scored
+                    ? searcher.search(query, new TopScoreDocCollectorManager(1, Integer.MAX_VALUE)).totalHits.value()
+                    : searcher.search(query, DummyTotalHitCountCollector.createManager());
+                assertThat(hits, equalTo((long) NUM_DOCS / 2));
                 assertThat("each leaf must release its charge once it is scored, not on close", breaker.getUsed(), equalTo(0L));
             }
             assertThat("a leaf must release its charge before the next leaf charges", breaker.peak(), equalTo(largestLeafCharge));
@@ -349,20 +388,6 @@ public class BitmapExecutionBreakerTests extends ESTestCase {
                 };
             }
         };
-    }
-
-    /**
-     * One segment of {@link #DISTINCT_DOCS} documents, each with its own value, its doc id, in both fields. The codec is pinned so that
-     * BKD leaf blocks hold 512 points: random codecs use blocks of up to 2048, and one of those would already be charged as dense.
-     */
-    private DirectoryReader indexDistinctValues(Directory directory) throws IOException {
-        try (IndexWriter writer = new IndexWriter(directory, newIndexWriterConfig().setCodec(TestUtil.getDefaultCodec()))) {
-            for (int docId = 0; docId < DISTINCT_DOCS; docId++) {
-                writer.addDocument(doc(docId));
-            }
-            writer.forceMerge(1);
-        }
-        return DirectoryReader.open(directory);
     }
 
     private static Document doc(int value) {

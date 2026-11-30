@@ -135,15 +135,37 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
             }
         }
 
-        private static class BoundsReader implements BlockLoader.ColumnAtATimeReader {
-            private final GeometryDocValueReader reader;
+        /**
+         * Common base of the readers of shape doc values. {@link BinaryDocValues} can only advance, so a reader can only be
+         * reused for documents at or after the one it is positioned on, and only from the thread that created it.
+         */
+        private abstract static class ShapeDocValuesReader implements BlockLoader.ColumnAtATimeReader {
+            private final Thread creationThread = Thread.currentThread();
             private final CircuitBreaker breaker;
-            private final BinaryDocValues binaryDocValues;
+            protected final BinaryDocValues binaryDocValues;
 
-            private BoundsReader(CircuitBreaker breaker, BinaryDocValues binaryDocValues, GeometryDocValueFormat format) {
-                this.reader = new GeometryDocValueReader(format);
+            private ShapeDocValuesReader(CircuitBreaker breaker, BinaryDocValues binaryDocValues) {
                 this.breaker = breaker;
                 this.binaryDocValues = binaryDocValues;
+            }
+
+            @Override
+            public final boolean canReuse(int startingDocID) {
+                return creationThread == Thread.currentThread() && binaryDocValues.docID() <= startingDocID;
+            }
+
+            @Override
+            public final void close() {
+                breaker.addWithoutBreaking(-BLOCK_LOADER_ESTIMATED_SIZE);
+            }
+        }
+
+        private static class BoundsReader extends ShapeDocValuesReader {
+            private final GeometryDocValueReader reader;
+
+            private BoundsReader(CircuitBreaker breaker, BinaryDocValues binaryDocValues, GeometryDocValueFormat format) {
+                super(breaker, binaryDocValues);
+                this.reader = new GeometryDocValueReader(format);
             }
 
             @Override
@@ -166,11 +188,6 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
                 writeExtent(builder, reader.getExtent());
             }
 
-            @Override
-            public boolean canReuse(int startingDocID) {
-                return true;
-            }
-
             private void writeExtent(BlockLoader.IntBuilder builder, Extent extent) {
                 // We store the 6 values as a single multi-valued field, in the same order as the fields in the Extent class
                 builder.beginPositionEntry();
@@ -181,11 +198,6 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
                 builder.appendInt(extent.posLeft);
                 builder.appendInt(extent.posRight);
                 builder.endPositionEntry();
-            }
-
-            @Override
-            public void close() {
-                breaker.addWithoutBreaking(-BLOCK_LOADER_ESTIMATED_SIZE);
             }
         }
 
@@ -221,10 +233,8 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
             }
         }
 
-        private static class CentroidReader implements BlockLoader.ColumnAtATimeReader {
+        private static class CentroidReader extends ShapeDocValuesReader {
             private final GeometryDocValueReader reader;
-            private final CircuitBreaker breaker;
-            private final BinaryDocValues binaryDocValues;
             private final CoordinateEncoder encoder;
 
             private CentroidReader(
@@ -233,9 +243,8 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
                 CoordinateEncoder encoder,
                 GeometryDocValueFormat format
             ) {
+                super(breaker, binaryDocValues);
                 this.reader = new GeometryDocValueReader(format);
-                this.breaker = breaker;
-                this.binaryDocValues = binaryDocValues;
                 this.encoder = encoder;
             }
 
@@ -259,11 +268,6 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
                 writeCentroid(builder);
             }
 
-            @Override
-            public boolean canReuse(int startingDocID) {
-                return true;
-            }
-
             private void writeCentroid(BlockLoader.DoubleBuilder builder) throws IOException {
                 // We store 4 values as a single multi-valued field: [x, y, weight, shapeTypeOrdinal]
                 builder.beginPositionEntry();
@@ -272,11 +276,6 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
                 builder.appendDouble(reader.getSumCentroidWeight());
                 builder.appendDouble(reader.getDimensionalShapeType().ordinal());
                 builder.endPositionEntry();
-            }
-
-            @Override
-            public void close() {
-                breaker.addWithoutBreaking(-BLOCK_LOADER_ESTIMATED_SIZE);
             }
         }
 
@@ -328,10 +327,8 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
             }
         }
 
-        private static class BoundsAndCentroidReader implements BlockLoader.ColumnAtATimeReader {
+        private static class BoundsAndCentroidReader extends ShapeDocValuesReader {
             private final GeometryDocValueReader reader;
-            private final CircuitBreaker breaker;
-            private final BinaryDocValues binaryDocValues;
             private final CoordinateEncoder encoder;
             private final BoundsAndCentroidBlockLoader loader;
 
@@ -341,9 +338,8 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
                 CoordinateEncoder encoder,
                 BoundsAndCentroidBlockLoader loader
             ) {
+                super(breaker, binaryDocValues);
                 this.reader = new GeometryDocValueReader(loader.format);
-                this.breaker = breaker;
-                this.binaryDocValues = binaryDocValues;
                 this.encoder = encoder;
                 this.loader = loader;
             }
@@ -368,11 +364,6 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
                 writeBoundsAndCentroid(builder, reader.getExtent());
             }
 
-            @Override
-            public boolean canReuse(int startingDocID) {
-                return true;
-            }
-
             private void writeBoundsAndCentroid(BlockLoader.DoubleBuilder builder, Extent extent) throws IOException {
                 builder.beginPositionEntry();
                 // Write bounds using the loader's implementation (may vary by shape type)
@@ -383,11 +374,6 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
                 builder.appendDouble(reader.getSumCentroidWeight());
                 builder.appendDouble(reader.getDimensionalShapeType().ordinal());
                 builder.endPositionEntry();
-            }
-
-            @Override
-            public void close() {
-                breaker.addWithoutBreaking(-BLOCK_LOADER_ESTIMATED_SIZE);
             }
         }
 
@@ -453,10 +439,8 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
             }
         }
 
-        private static class GeometryReader implements BlockLoader.ColumnAtATimeReader {
+        private static class GeometryReader extends ShapeDocValuesReader {
             private final GeometryDocValueReader reader = new GeometryDocValueReader(GeometryDocValueFormat.V2);
-            private final CircuitBreaker breaker;
-            private final BinaryDocValues binaryDocValues;
             private final CoordinateEncoder encoder;
             private final BlockLoaderFunctionConfig.GeometryTransformer transformer;
 
@@ -466,8 +450,7 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
                 CoordinateEncoder encoder,
                 BlockLoaderFunctionConfig.GeometryTransformer transformer
             ) {
-                this.breaker = breaker;
-                this.binaryDocValues = binaryDocValues;
+                super(breaker, binaryDocValues);
                 this.encoder = encoder;
                 this.transformer = transformer;
             }
@@ -500,16 +483,6 @@ public abstract class AbstractShapeGeometryFieldMapper<T> extends AbstractGeomet
                 } else {
                     builder.appendBytesRef(result);
                 }
-            }
-
-            @Override
-            public boolean canReuse(int startingDocID) {
-                return true;
-            }
-
-            @Override
-            public void close() {
-                breaker.addWithoutBreaking(-BLOCK_LOADER_ESTIMATED_SIZE);
             }
 
             @Override

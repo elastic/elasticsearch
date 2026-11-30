@@ -54,11 +54,11 @@ public class ShapeGeometryBlockLoaderTests extends ESTestCase {
     private static final String FIELD = "field";
     private static final GeoShapeIndexer INDEXER = new GeoShapeIndexer(Orientation.CCW, FIELD);
 
-    public void testLoadsWkb() throws IOException {
+    public void testLoadsWkb() throws Exception {
         assertLoads(new GeometryBlockLoader(FIELD, CoordinateEncoder.GEO), "GeometryFromShapeDocValues[field]", false);
     }
 
-    public void testLoadsTransformed() throws IOException {
+    public void testLoadsTransformed() throws Exception {
         MockWarnings warnings = new MockWarnings();
         var transform = new BlockLoaderFunctionConfig.GeometryTransform(BlockLoaderFunctionConfig.Function.ST_SIMPLIFY, 1.5, w -> {
             assertThat("the loader must pass its warnings to the transformer", w, sameInstance(warnings));
@@ -103,7 +103,7 @@ public class ShapeGeometryBlockLoaderTests extends ESTestCase {
         );
     }
 
-    private void assertLoads(GeometryBlockLoader loader, String loaderDescription, boolean pointsAreNull) throws IOException {
+    private void assertLoads(GeometryBlockLoader loader, String loaderDescription, boolean pointsAreNull) throws Exception {
         assertThat(loader, hasToString(loaderDescription));
         CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(5));
         try (Directory dir = newDirectory(); RandomIndexWriter iw = new RandomIndexWriter(random(), dir)) {
@@ -129,12 +129,21 @@ public class ShapeGeometryBlockLoaderTests extends ESTestCase {
                 List<BytesRef> expected = expected(ctx, pointsAreNull);
                 try (BlockLoader.ColumnAtATimeReader reader = loader.reader(breaker, ctx)) {
                     assertThat(reader, hasToString("GeometryFromShapeDocValues"));
+                    assertTrue("a fresh reader can start anywhere", reader.canReuse(0));
                     try (TestBlock block = (TestBlock) reader.read(TestBlock.factory(), TestBlock.docs(ctx), 0, false)) {
                         assertThat(block.size(), equalTo(ctx.reader().numDocs()));
                         for (int i = 0; i < block.size(); i++) {
                             assertThat("doc " + i, block.get(i), equalTo(expected.get(i)));
                         }
                     }
+                    int lastDoc = ctx.reader().numDocs() - 1;
+                    assertTrue("the reader can continue from where it is", reader.canReuse(lastDoc));
+                    assertFalse("doc values cannot move backwards", reader.canReuse(lastDoc - 1));
+                    boolean[] reusableFromOtherThread = new boolean[] { true };
+                    Thread other = new Thread(() -> reusableFromOtherThread[0] = reader.canReuse(lastDoc));
+                    other.start();
+                    other.join();
+                    assertFalse("only the creating thread can reuse the reader", reusableFromOtherThread[0]);
                 }
                 assertThat("nothing left on the breaker after close", breaker.getUsed(), equalTo(0L));
             }

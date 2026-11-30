@@ -7,6 +7,7 @@
 
 package org.elasticsearch.compute.lucene.query;
 
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.IndexSearcher;
@@ -39,6 +40,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
@@ -527,6 +529,9 @@ public final class LuceneSliceQueue {
          * The range is never longer than the leaf, so these slices are never larger than the ones the whole leaf would
          * get. Kept-whole leaves, small leaves, and large leaves that cannot say which range matches, are sliced as
          * before.
+         *
+         * <p>A leaf that is cut into slices and has {@link DocWindows} is cut again at the boundaries of its windows, with
+         * slices of the size that the first cut chose (see {@link #alignToWindows}).
          */
         DOC(2) {
             @Override
@@ -559,13 +564,13 @@ public final class LuceneSliceQueue {
                 AdaptivePartitioner partitioner = new AdaptivePartitioner(desiredSliceSize, maxSegmentsPerSlice);
                 Map<LeafReaderContext, PrimarySortRange.DocRange> ranges = primarySortRanges(leaves, weight, partitioner, keepWhole);
                 if (ranges.isEmpty()) {
-                    return partitioner.partition(leaves, keepWhole);
+                    return alignToWindows(partitioner.partition(leaves, keepWhole), DocWindows::starts);
                 }
                 // A filter on the primary sort field limits a large leaf to a doc range.
                 // The range is cut like a whole leaf would be, but into slices sized for the matching docs, not for all docs.
                 long rangeDocs = ranges.values().stream().mapToLong(PrimarySortRange.DocRange::length).sum();
                 int rangeDesiredDocsPerSlice = desiredDocsPerSlice(rangeDocs, taskConcurrency, minDocsPerSlice);
-                return partitioner.partition(leaves, keepWhole, ranges, rangeDesiredDocsPerSlice);
+                return alignToWindows(partitioner.partition(leaves, keepWhole, ranges, rangeDesiredDocsPerSlice), DocWindows::starts);
             }
         },
         /**
@@ -679,6 +684,118 @@ public final class LuceneSliceQueue {
                     results.add(bin.stream().map(PartialLeafReaderContext::new).toList());
                 }
             }
+            return results;
+        }
+
+        /**
+         * Cuts the leaves that {@code slices} split, and that have {@link DocWindows}, again at the boundaries of their windows. A
+         * window is fetched and decoded as a whole, so a window that two slices share costs twice. A leaf keeps the range that its
+         * slices covered and the size that they had, and gets slices of whole windows, consecutive windows together until a slice
+         * has about that size. A window that is larger than the largest slice is still cut, into equal slices, so that a file with
+         * large row groups keeps its parallelism; then only that window is shared. The slices of a leaf stay where its first slice was, in
+         * order, so a driver still moves from one to the next. Slices of whole leaves, and leaves without windows, are not changed.
+         *
+         * @param windowStarts the first document of each window of a leaf, ascending from {@code 0}, or {@code null} if it has none
+         */
+        static List<List<PartialLeafReaderContext>> alignToWindows(
+            List<List<PartialLeafReaderContext>> slices,
+            Function<LeafReader, int[]> windowStarts
+        ) {
+            // the slices that hold part of a leaf, which the partitioner emits in order and one leaf at a time
+            Map<LeafReaderContext, List<PartialLeafReaderContext>> parts = new LinkedHashMap<>();
+            for (List<PartialLeafReaderContext> slice : slices) {
+                if (slice.size() == 1 && isPartOfLeaf(slice.getFirst())) {
+                    parts.computeIfAbsent(slice.getFirst().leafReaderContext(), k -> new ArrayList<>()).add(slice.getFirst());
+                }
+            }
+            Map<LeafReaderContext, List<List<PartialLeafReaderContext>>> aligned = new HashMap<>();
+            for (Map.Entry<LeafReaderContext, List<PartialLeafReaderContext>> entry : parts.entrySet()) {
+                int[] starts = windowStarts.apply(entry.getKey().reader());
+                if (starts != null) {
+                    List<List<PartialLeafReaderContext>> cut = cutAtWindows(entry.getKey(), entry.getValue(), starts);
+                    if (cut != null) {
+                        aligned.put(entry.getKey(), cut);
+                    }
+                }
+            }
+            if (aligned.isEmpty()) {
+                return slices;
+            }
+            List<List<PartialLeafReaderContext>> results = new ArrayList<>(slices.size());
+            Set<LeafReaderContext> emitted = new HashSet<>();
+            for (List<PartialLeafReaderContext> slice : slices) {
+                if (slice.size() == 1 && isPartOfLeaf(slice.getFirst())) {
+                    LeafReaderContext leaf = slice.getFirst().leafReaderContext();
+                    List<List<PartialLeafReaderContext>> cut = aligned.get(leaf);
+                    if (cut != null) {
+                        // the first part of the leaf takes all its aligned slices, the other parts are dropped
+                        if (emitted.add(leaf)) {
+                            results.addAll(cut);
+                        }
+                        continue;
+                    }
+                }
+                results.add(slice);
+            }
+            return results;
+        }
+
+        /** Whether a slice holds only part of its leaf; a whole leaf can end at {@link Integer#MAX_VALUE}, see {@link IndexSearcher}. */
+        private static boolean isPartOfLeaf(PartialLeafReaderContext part) {
+            return part.minDoc() > 0 || part.maxDoc() < part.leafReaderContext().reader().maxDoc();
+        }
+
+        /**
+         * The slices of the parts of one leaf, cut again at the windows, or {@code null} to keep the parts: they do not cover one
+         * range of the leaf without gaps, so they are not a plain cut of it.
+         */
+        @Nullable
+        static List<List<PartialLeafReaderContext>> cutAtWindows(
+            LeafReaderContext leaf,
+            List<PartialLeafReaderContext> parts,
+            int[] starts
+        ) {
+            for (int i = 1; i < parts.size(); i++) {
+                if (parts.get(i).minDoc() != parts.get(i - 1).maxDoc()) {
+                    return null;
+                }
+            }
+            final int maxDoc = leaf.reader().maxDoc();
+            final int from = parts.getFirst().minDoc();
+            final int to = Math.min(parts.getLast().maxDoc(), maxDoc);
+            final int desiredDocs = Math.max(1, Math.ceilDiv(to - from, parts.size()));
+            final int maxDocs = AdaptivePartitioner.maxDocsPerSliceFor(desiredDocs);
+            List<List<PartialLeafReaderContext>> results = new ArrayList<>();
+            // the window that holds the first document of the range
+            int window = Arrays.binarySearch(starts, from);
+            window = window >= 0 ? window : -window - 2;
+            int sliceStart = from;
+            for (; window < starts.length && starts[window] < to; window++) {
+                int windowStart = Math.max(from, starts[window]);
+                int windowEnd = Math.min(to, window + 1 < starts.length ? starts[window + 1] : maxDoc);
+                if (windowEnd - windowStart > maxDocs) {
+                    // a window larger than a slice: cut it into equal slices, so that large row groups keep their parallelism
+                    if (windowStart > sliceStart) {
+                        results.add(List.of(new PartialLeafReaderContext(leaf, sliceStart, windowStart)));
+                    }
+                    results.addAll(AdaptivePartitioner.partitionRange(leaf, windowStart, windowEnd, desiredDocs));
+                    sliceStart = windowEnd;
+                    continue;
+                }
+                if (windowEnd - sliceStart > maxDocs && windowStart > sliceStart) {
+                    // the window does not fit in the slice: close the slice before it
+                    results.add(List.of(new PartialLeafReaderContext(leaf, sliceStart, windowStart)));
+                    sliceStart = windowStart;
+                }
+                if (windowEnd - sliceStart >= desiredDocs) {
+                    results.add(List.of(new PartialLeafReaderContext(leaf, sliceStart, windowEnd)));
+                    sliceStart = windowEnd;
+                }
+            }
+            if (sliceStart < to) {
+                results.add(List.of(new PartialLeafReaderContext(leaf, sliceStart, to)));
+            }
+            assert results.stream().mapToInt(slice -> slice.getFirst().maxDoc() - slice.getFirst().minDoc()).sum() == to - from;
             return results;
         }
 
@@ -798,7 +915,7 @@ public final class LuceneSliceQueue {
          * The largest slice accepted for a desired size: 25% above it. A leaf or range is only cut into more slices if
          * its slices would be larger than this. It is also the size limit when small segments are grouped.
          */
-        private static int maxDocsPerSliceFor(int desiredDocs) {
+        static int maxDocsPerSliceFor(int desiredDocs) {
             return desiredDocs * 5 / 4;
         }
 
@@ -866,7 +983,12 @@ public final class LuceneSliceQueue {
          * Cuts {@code [minDocInRange, maxDocInRange)} of {@code leaf} into equal slices of about
          * {@code desiredDocs} docs.
          */
-        List<List<PartialLeafReaderContext>> partitionRange(LeafReaderContext leaf, int minDocInRange, int maxDocInRange, int desiredDocs) {
+        static List<List<PartialLeafReaderContext>> partitionRange(
+            LeafReaderContext leaf,
+            int minDocInRange,
+            int maxDocInRange,
+            int desiredDocs
+        ) {
             int maxDocs = maxDocsPerSliceFor(desiredDocs);
             int numDocsInRange = maxDocInRange - minDocInRange;
             int numSlices = Math.max(1, numDocsInRange / desiredDocs);

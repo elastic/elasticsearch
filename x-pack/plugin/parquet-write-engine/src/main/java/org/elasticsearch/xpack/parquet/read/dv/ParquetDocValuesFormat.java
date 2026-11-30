@@ -19,6 +19,7 @@ import org.apache.lucene.index.SegmentReadState;
 import org.apache.lucene.index.SegmentWriteState;
 import org.apache.lucene.store.ChecksumIndexInput;
 import org.apache.lucene.store.IndexOutput;
+import org.elasticsearch.compute.lucene.query.DocWindows;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -216,6 +217,10 @@ public final class ParquetDocValuesFormat extends DocValuesFormat {
                 );
             }
             piece = source.piece();
+            if (piece.rowGroupRows().length > 0) {
+                // a read fetches and decodes a row group as a whole, so ES|QL slices of the segment follow the row groups
+                DocWindows.record(state.segmentInfo, piece.rowGroupRows());
+            }
         }
 
         @Override

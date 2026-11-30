@@ -8,10 +8,19 @@
 package org.elasticsearch.xpack.parquet.read.dv;
 
 import org.apache.lucene.index.BinaryDocValues;
+import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.FieldInfo;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.TwoPhaseIterator;
+import org.apache.lucene.store.ByteBuffersDirectory;
+import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.elasticsearch.common.settings.Settings;
@@ -20,6 +29,8 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.lucene.PartialLeafReaderContext;
+import org.elasticsearch.compute.lucene.query.LuceneSliceQueue;
 import org.elasticsearch.compute.lucene.read.DelegatingBlockLoaderFactory;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.PathUtils;
@@ -36,18 +47,27 @@ import org.elasticsearch.xpack.esql.datasources.spi.RangeReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.parquet.read.engine.ExternalParquetCodecReader;
+import org.elasticsearch.xpack.parquet.read.engine.ParquetAttachCodec;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.StandardOpenOption;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.hamcrest.Matchers.equalTo;
 
 /**
  * Manual benchmark of the doc values iterators over the ClickBench {@code hits.parquet}. It is skipped unless
@@ -363,6 +383,218 @@ public class ParquetHitsManualTests extends ESTestCase {
         return counts.entrySet().stream().max(Map.Entry.comparingByValue()).orElseThrow().getKey();
     }
 
+    /**
+     * ES|QL slices of one large segment, read by several drivers at once, with slices that follow the row groups and with slices cut
+     * anywhere. The two segments reference the same rows of the file and differ only in whether they record their row groups (see
+     * {@link org.elasticsearch.compute.lucene.query.DocWindows}). Each driver takes the next slice from a shared queue and reads it
+     * as {@code ValuesSourceReaderOperator} does: four columns, a page of documents at a time, with fresh doc values for each slice.
+     * It reports the wall time and the bytes read from the file, which a slice that shares a row group with another reads again (the
+     * benchmark has no disk cache in front of the file). {@code -Dtests.parquet.slice_rows} (default 20 million) sets the rows and
+     * {@code -Dtests.parquet.drivers} (default the number of processors) the drivers.
+     */
+    public void testSlicesThatFollowTheRowGroups() throws Exception {
+        String path = property("tests.parquet.hits", null);
+        assumeTrue("set -Dtests.parquet.hits to run the manual benchmark", path != null);
+        int runs = Integer.parseInt(property("tests.parquet.runs", "3"));
+        int drivers = Integer.parseInt(property("tests.parquet.drivers", Integer.toString(Runtime.getRuntime().availableProcessors())));
+        long wantedRows = Long.parseLong(property("tests.parquet.slice_rows", "20000000"));
+        AtomicLong bytesRead = new AtomicLong();
+        try (FileChannel channel = FileChannel.open(PathUtils.get(path), StandardOpenOption.READ)) {
+            StorageObject file = new LocalFile(channel, bytesRead);
+            ParquetFileInfo info = ParquetFileInfo.read("local", file);
+            int groupCount = 0;
+            long rows = 0;
+            while (rows < wantedRows && groupCount < info.rowGroups().size()) {
+                rows += info.rowGroups().get(groupCount++).numRows();
+            }
+            final int groups = groupCount;
+            List<ColumnBinding> bindings = List.of(
+                new ColumnBinding("UserID", 0, "UserID", DocValuesType.NUMERIC),
+                new ColumnBinding("ResolutionWidth", 1, "ResolutionWidth", DocValuesType.NUMERIC),
+                new ColumnBinding("URL", 2, "URL", DocValuesType.BINARY),
+                new ColumnBinding("SearchPhrase", 3, "SearchPhrase", DocValuesType.BINARY)
+            );
+            // the same rows, with and without the row groups of the file
+            ExternalFilePiece withRowGroups = ExternalFilePiece.of(info, 0, groups, 0, bindings);
+            ExternalFilePiece withoutRowGroups = new ExternalFilePiece("local", file.length(), 0, withRowGroups.rowCount());
+            ParquetReadContext.Resolver resolver = (location, length) -> file;
+            try (Directory aligned = attach(bindings, withRowGroups); Directory plain = attach(bindings, withoutRowGroups)) {
+                // a segment takes the resolver of its file from the thread that opens it, and keeps it
+                DirectoryReader alignedReader = ParquetReadContext.with(resolver, () -> DirectoryReader.open(aligned));
+                DirectoryReader plainReader = ParquetReadContext.with(resolver, () -> DirectoryReader.open(plain));
+                try (alignedReader; plainReader) {
+                    List<PartialLeafReaderContext> alignedSlices = docSlices(alignedReader, drivers);
+                    List<PartialLeafReaderContext> plainSlices = docSlices(plainReader, drivers);
+                    report(
+                        "slices: [%d] rows in [%d] row groups, [%d] drivers; aligned [%d] slices %s, plain [%d] slices %s",
+                        withRowGroups.rowCount(),
+                        groups,
+                        drivers,
+                        alignedSlices.size(),
+                        sharedRowGroups(alignedSlices, withRowGroups),
+                        plainSlices.size(),
+                        sharedRowGroups(plainSlices, withRowGroups)
+                    );
+                    for (String workload : List.of("read", "filter")) {
+                        for (int run = 0; run < runs; run++) {
+                            // alternate, so that neither layout always runs on a warmer page cache
+                            for (boolean alignedFirst : new boolean[] { run % 2 == 0, run % 2 != 0 }) {
+                                List<PartialLeafReaderContext> slices = alignedFirst ? alignedSlices : plainSlices;
+                                bytesRead.set(0);
+                                long start = System.nanoTime();
+                                long checksum = runDrivers(slices, drivers, workload);
+                                double seconds = (System.nanoTime() - start) / 1e9;
+                                report(
+                                    "slices %-6s %-7s run %d: %7.3f s  %8.1f MB read  (checksum %d)",
+                                    workload,
+                                    alignedFirst ? "aligned" : "plain",
+                                    run,
+                                    seconds,
+                                    bytesRead.get() / 1e6,
+                                    checksum
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static Directory attach(List<ColumnBinding> bindings, ExternalFilePiece piece) throws IOException {
+        Directory dir = new ByteBuffersDirectory();
+        IndexWriterConfig config = new IndexWriterConfig().setCodec(new ParquetAttachCodec()).setMergePolicy(NoMergePolicy.INSTANCE);
+        try (IndexWriter writer = new IndexWriter(dir, config)) {
+            writer.addIndexes(new ExternalParquetCodecReader(bindings, piece));
+            writer.commit();
+        }
+        return dir;
+    }
+
+    /**
+     * The slices that ES|QL's DOC partitioning makes of the reader. The method that computes them for a searcher is package-private,
+     * and a manual benchmark is the only caller outside the package, so it is called by reflection rather than made public.
+     */
+    @SuppressForbidden(reason = "a manual benchmark calls the package-private partitioner of ES|QL")
+    private static List<PartialLeafReaderContext> docSlices(DirectoryReader reader, int taskConcurrency) throws Exception {
+        Method groups = LuceneSliceQueue.PartitioningStrategy.class.getDeclaredMethod("groups", IndexSearcher.class, int.class);
+        groups.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        List<List<PartialLeafReaderContext>> slices = (List<List<PartialLeafReaderContext>>) groups.invoke(
+            LuceneSliceQueue.PartitioningStrategy.DOC,
+            new IndexSearcher(reader),
+            taskConcurrency
+        );
+        List<PartialLeafReaderContext> result = new ArrayList<>();
+        for (List<PartialLeafReaderContext> slice : slices) {
+            assertThat("one segment gives single-leaf slices", slice.size(), equalTo(1));
+            result.add(slice.getFirst());
+        }
+        return result;
+    }
+
+    /** How many row groups more than one slice reads, as {@code [shared/total]}. */
+    private static String sharedRowGroups(List<PartialLeafReaderContext> slices, ExternalFilePiece piece) {
+        int shared = 0;
+        int first = 0;
+        for (int rows : piece.rowGroupRows()) {
+            int end = first + rows;
+            int start = first;
+            long readers = slices.stream().filter(s -> s.minDoc() < end && s.maxDoc() > start).count();
+            if (readers > 1) {
+                shared++;
+            }
+            first = end;
+        }
+        return "[" + shared + "/" + piece.rowGroupRows().length + " row groups shared]";
+    }
+
+    /** Runs the drivers until the slices are read, and returns the sum of the checksums of the slices. */
+    private static long runDrivers(List<PartialLeafReaderContext> slices, int drivers, String workload) throws Exception {
+        Queue<PartialLeafReaderContext> queue = new ConcurrentLinkedQueue<>(slices);
+        AtomicLong checksum = new AtomicLong();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        List<Thread> threads = new ArrayList<>();
+        for (int d = 0; d < drivers; d++) {
+            Thread thread = new Thread(() -> {
+                try {
+                    PartialLeafReaderContext slice;
+                    while ((slice = queue.poll()) != null) {
+                        checksum.addAndGet(workload.equals("read") ? readSlice(slice) : filterSlice(slice));
+                    }
+                } catch (Exception e) {
+                    failure.compareAndSet(null, e);
+                }
+            }, "parquet-driver-" + d);
+            threads.add(thread);
+            thread.start();
+        }
+        for (Thread thread : threads) {
+            thread.join();
+        }
+        if (failure.get() != null) {
+            throw failure.get();
+        }
+        return checksum.get();
+    }
+
+    private static final BlockLoader.BlockFactory DRIVER_FACTORY = new DelegatingBlockLoaderFactory(ParquetBlocks.factory()) {
+        @Override
+        public BlockLoader.Block constantNulls(int count) {
+            return ParquetBlocks.factory().newConstantNullBlock(count);
+        }
+    };
+
+    /** Reads four columns of the slice a page at a time, with fresh doc values for the slice, and sums what it read. */
+    private static long readSlice(PartialLeafReaderContext slice) throws IOException {
+        LeafReader leaf = slice.leafReaderContext().reader();
+        int maxDoc = Math.min(slice.maxDoc(), leaf.maxDoc());
+        List<BlockLoader.OptionalColumnAtATimeReader> readers = List.of(
+            (BlockLoader.OptionalColumnAtATimeReader) leaf.getNumericDocValues("UserID"),
+            (BlockLoader.OptionalColumnAtATimeReader) leaf.getNumericDocValues("ResolutionWidth"),
+            (BlockLoader.OptionalColumnAtATimeReader) leaf.getBinaryDocValues("URL"),
+            (BlockLoader.OptionalColumnAtATimeReader) leaf.getBinaryDocValues("SearchPhrase")
+        );
+        int[] docs = new int[16384];
+        long sum = 0;
+        for (int from = slice.minDoc(); from < maxDoc; from += docs.length) {
+            int count = Math.min(docs.length, maxDoc - from);
+            for (int i = 0; i < count; i++) {
+                docs[i] = from + i;
+            }
+            Slice page = new Slice(docs, 0, count);
+            for (int c = 0; c < readers.size(); c++) {
+                try (Block block = (Block) readers.get(c).tryRead(DRIVER_FACTORY, page, 0, false, null, c == 1, false)) {
+                    sum += checksum(block);
+                }
+            }
+        }
+        return sum;
+    }
+
+    /**
+     * Counts the documents of the slice whose {@code URL} contains {@code google}, as a pushed-down filter does: like Lucene's bulk
+     * scorer, it moves the approximation through the slice and asks each document whether it matches, and stops at the end of the
+     * slice instead of looking for the next match beyond it.
+     */
+    private static long filterSlice(PartialLeafReaderContext slice) throws IOException {
+        LeafReader leaf = slice.leafReaderContext().reader();
+        DocIdSetIterator iterator = ((BlockLoader.OptionalColumnAtATimeReader) leaf.getBinaryDocValues("URL")).tryContainsIterator(
+            new BytesRef("google")
+        );
+        TwoPhaseIterator twoPhase = TwoPhaseIterator.unwrap(iterator);
+        assertNotNull("the filter is two-phase", twoPhase);
+        DocIdSetIterator approximation = twoPhase.approximation();
+        int maxDoc = Math.min(slice.maxDoc(), leaf.maxDoc());
+        long count = 0;
+        for (int doc = approximation.advance(slice.minDoc()); doc < maxDoc; doc = approximation.nextDoc()) {
+            if (twoPhase.matches()) {
+                count++;
+            }
+        }
+        return count;
+    }
+
     private static long checksum(Block block) {
         long sum = 0;
         if (block instanceof LongBlock longs) {
@@ -409,9 +641,15 @@ public class ParquetHitsManualTests extends ESTestCase {
     /** A file on local disk. Reads are positional, so concurrent streams do not share a file position. */
     private static final class LocalFile extends AbstractTestStorageObject {
         private final FileChannel channel;
+        private final AtomicLong bytesRead;
 
         LocalFile(FileChannel channel) {
+            this(channel, new AtomicLong());
+        }
+
+        LocalFile(FileChannel channel, AtomicLong bytesRead) {
             this.channel = channel;
+            this.bytesRead = bytesRead;
         }
 
         @Override
@@ -439,6 +677,7 @@ public class ParquetHitsManualTests extends ESTestCase {
                     int read = channel.read(ByteBuffer.wrap(b, off, (int) Math.min(len, end - next)), next);
                     if (read > 0) {
                         next += read;
+                        bytesRead.addAndGet(read);
                     }
                     return read;
                 }

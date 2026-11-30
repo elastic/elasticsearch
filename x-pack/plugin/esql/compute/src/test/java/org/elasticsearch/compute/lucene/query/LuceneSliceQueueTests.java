@@ -52,6 +52,7 @@ import org.hamcrest.Matchers;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -842,6 +843,105 @@ public class LuceneSliceQueueTests extends ESTestCase {
             totalDocs -= sliceDocs;
         }
         assertThat(totalDocs, equalTo(0));
+    }
+
+    private static int[] windows(int maxDoc, int windowDocs) {
+        int[] starts = new int[Math.ceilDiv(maxDoc, windowDocs)];
+        for (int i = 0; i < starts.length; i++) {
+            starts[i] = i * windowDocs;
+        }
+        return starts;
+    }
+
+    /** The slices of one leaf, which must be single-leaf slices that cover the whole leaf in order. */
+    private static List<PartialLeafReaderContext> partsOf(List<List<PartialLeafReaderContext>> slices, LeafReaderContext leaf) {
+        List<PartialLeafReaderContext> parts = new ArrayList<>();
+        for (List<PartialLeafReaderContext> slice : slices) {
+            if (slice.getFirst().leafReaderContext() == leaf) {
+                assertThat(slice, hasSize(1));
+                parts.add(slice.getFirst());
+            }
+        }
+        int next = 0;
+        for (PartialLeafReaderContext part : parts) {
+            assertThat(part.minDoc(), equalTo(next));
+            next = part.maxDoc();
+        }
+        assertThat(next, equalTo(leaf.reader().maxDoc()));
+        return parts;
+    }
+
+    /** Windows smaller than a slice: every slice is whole windows, of about the size that the partitioner chose. */
+    public void testDocPartitioningFollowsSmallWindows() {
+        LeafReaderContext leaf = new MockLeafReader(2_000_000).getContext();
+        int[] starts = windows(2_000_000, 30_000);
+        var partitioner = new LuceneSliceQueue.AdaptivePartitioner(250_000, 5);
+        List<List<PartialLeafReaderContext>> plain = partitioner.partition(List.of(leaf));
+        List<List<PartialLeafReaderContext>> aligned = LuceneSliceQueue.PartitioningStrategy.alignToWindows(plain, reader -> starts);
+        List<PartialLeafReaderContext> parts = partsOf(aligned, leaf);
+        assertThat(parts.size(), equalTo(plain.size()));
+        Set<Integer> boundaries = new HashSet<>();
+        for (int start : starts) {
+            boundaries.add(start);
+        }
+        for (PartialLeafReaderContext part : parts) {
+            assertTrue("a slice starts at a window: " + part, boundaries.contains(part.minDoc()));
+            assertThat(part.maxDoc() - part.minDoc(), lessThan(250_000 * 5 / 4 + 1));
+        }
+    }
+
+    /** Windows larger than a slice, like the row groups of a large Parquet file: no slice holds parts of two windows. */
+    public void testDocPartitioningCutsLargeWindowsWithoutCrossingThem() {
+        int maxDoc = 10_000_000;
+        LeafReaderContext leaf = new MockLeafReader(maxDoc).getContext();
+        int[] starts = windows(maxDoc, 526_316);
+        var partitioner = new LuceneSliceQueue.AdaptivePartitioner(250_000, 5);
+        List<List<PartialLeafReaderContext>> plain = partitioner.partition(List.of(leaf));
+        List<PartialLeafReaderContext> parts = partsOf(LuceneSliceQueue.PartitioningStrategy.alignToWindows(plain, reader -> starts), leaf);
+        for (PartialLeafReaderContext part : parts) {
+            int window = Arrays.binarySearch(starts, part.minDoc());
+            window = window >= 0 ? window : -window - 2;
+            int windowEnd = window + 1 < starts.length ? starts[window + 1] : maxDoc;
+            assertThat("a slice stays in its window: " + part, part.maxDoc(), lessThan(windowEnd + 1));
+        }
+        // each window is cut in two, so the slices are smaller than the plain ones and there are more of them
+        assertThat(parts.size(), equalTo(2 * starts.length));
+    }
+
+    /** A leaf without windows and the slices of whole leaves keep their slices, and the slices of an aligned leaf keep their place. */
+    public void testDocPartitioningLeavesWithoutWindowsAlone() {
+        LeafReaderContext windowed = new MockLeafReader(2_000_000).getContext();
+        LeafReaderContext plainLeaf = new MockLeafReader(1_500_000).getContext();
+        LeafReaderContext small = new MockLeafReader(1_000).getContext();
+        int[] starts = windows(2_000_000, 70_000);
+        var partitioner = new LuceneSliceQueue.AdaptivePartitioner(250_000, 5);
+        List<List<PartialLeafReaderContext>> plain = partitioner.partition(List.of(windowed, plainLeaf, small));
+        List<List<PartialLeafReaderContext>> aligned = LuceneSliceQueue.PartitioningStrategy.alignToWindows(
+            plain,
+            reader -> reader == windowed.reader() ? starts : null
+        );
+        List<List<PartialLeafReaderContext>> others = aligned.stream()
+            .filter(slice -> slice.getFirst().leafReaderContext() != windowed)
+            .toList();
+        assertThat(others, equalTo(plain.stream().filter(slice -> slice.getFirst().leafReaderContext() != windowed).toList()));
+        // the partitioner emits the largest leaf first, and its slices are still first
+        int windowedSlices = partsOf(aligned, windowed).size();
+        for (int i = 0; i < windowedSlices; i++) {
+            assertThat(aligned.get(i).getFirst().leafReaderContext(), equalTo(windowed));
+        }
+    }
+
+    public void testParseDocWindows() {
+        assertThat(DocWindows.parse("3,0,4", 7), equalTo(new int[] { 0, 3 }));
+        assertThat(DocWindows.parse("7", 7), equalTo(new int[] { 0 }));
+        // a record that does not describe the segment is ignored
+        assertNull(DocWindows.parse("3,4", 8));
+        assertNull(DocWindows.parse("3,x", 7));
+        assertNull(DocWindows.parse("-1,8", 7));
+        assertNull(DocWindows.parse("", 0));
+        assertNull(DocWindows.parse(null, 7));
+        // a leaf that is not a segment has no record
+        assertNull(DocWindows.starts(new MockLeafReader(100)));
     }
 
     static class MockLeafReader extends LeafReader {

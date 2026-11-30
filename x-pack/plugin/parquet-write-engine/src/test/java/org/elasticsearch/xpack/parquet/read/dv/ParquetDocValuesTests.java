@@ -24,6 +24,7 @@ import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.NumericUtils;
+import org.elasticsearch.compute.lucene.query.DocWindows;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.test.ESTestCase;
@@ -34,6 +35,7 @@ import org.elasticsearch.xpack.parquet.read.engine.ParquetAttachCodec;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -204,6 +206,24 @@ public class ParquetDocValuesTests extends ESTestCase {
                 assertNull(leaf.getDocValuesSkipper("name"));
             });
         }
+    }
+
+    /**
+     * The row groups of the piece are the windows of the segment, which ES|QL slices follow, and they come from the segment itself:
+     * reading them opens no doc values and reads nothing from the file.
+     */
+    public void testTheRowGroupsAreTheWindowsOfTheSegment() throws IOException {
+        byte[] file = ParquetTestFiles.threeColumnFile(ROWS);
+        try (Directory dir = attach(file, bindings(), pieceWithStatistics(file, bindings()))) {
+            readWith(dir, file, leaf -> {
+                int[] starts = DocWindows.starts(leaf);
+                assertNotNull(starts);
+                List<Integer> rowGroupStarts = intervals(leaf.getDocValuesSkipper("id")).stream().map(Interval::minDoc).toList();
+                assertThat(Arrays.stream(starts).boxed().toList(), equalTo(rowGroupStarts));
+            });
+        }
+        // a piece without the row groups of its file has no windows, and its slices are cut anywhere
+        withSegment(0, ROWS, leaf -> assertNull(DocWindows.starts(leaf)));
     }
 
     /** Wrong bounds or counts would give wrong counts here, because a range query takes its blocks from the skipper. */

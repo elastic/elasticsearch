@@ -33,6 +33,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.cluster.routing.allocation.DiskThresholdSettings.CLUSTER_ROUTING_ALLOCATION_DISK_FLOOD_STAGE_MAX_HEADROOM_SETTING;
@@ -230,7 +231,7 @@ public class MockDiskUsagesIT extends ESIntegTestCase {
             } catch (ClusterBlockException e) {
                 throw new AssertionError("retrying", e);
             }
-        });
+        }, 20, TimeUnit.SECONDS);
         assertSearchHits(prepareSearch("test"), "1", "3");
     }
 

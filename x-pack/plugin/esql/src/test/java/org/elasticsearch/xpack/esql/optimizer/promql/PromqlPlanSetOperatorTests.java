@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
@@ -16,10 +17,13 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
+import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 
 import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
@@ -32,6 +36,23 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
 
     public PromqlPlanSetOperatorTests(VersionMode versionMode) {
         super(versionMode);
+    }
+
+    /**
+     * Where results drop the metric name, an {@code or} keeps one row per label set with {@link TopNBy}, as its branches hold
+     * one series each; only a branch deriving {@code __name__} can hold several, and only then does it pay for an
+     * {@link InlineJoin} that runs the union twice.
+     */
+    public void testUnionKeepsEveryLeftSeriesOnlyWhereABranchDerivesTheMetricName() {
+        TransportVersion current = TransportVersion.current();
+        LogicalPlan plain = planPrometheusLayout("node_memory_MemTotal_bytes or abs(node_memory_MemTotal_bytes)", current);
+        assertThat(plain.collect(InlineJoin.class), empty());
+        assertThat(plain.collect(TopNBy.class), hasSize(1));
+
+        LogicalPlan derived = planPrometheusLayout("count_values(\"__name__\", node_memory_MemTotal_bytes) or vector(1)", current);
+        boolean enabled = PromqlCommand.enableTsMetaFunctions(current);
+        assertThat(derived.collect(InlineJoin.class), hasSize(enabled ? 1 : 0));
+        assertThat(derived.collect(TopNBy.class), hasSize(enabled ? 0 : 1));
     }
 
     public void testSimpleUnionShape() {

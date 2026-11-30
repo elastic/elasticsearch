@@ -353,7 +353,10 @@ public record TranslationContext(
         // The attribute ids chosen here are preserved by name when the analyzer later recomputes the UnionAll output,
         // so the groupings below remain valid. The command coda projects the synthetic branch tag away.
         List<Attribute> unionOutput = VectorBinarySet.unionOutputByName(branchPlans);
-        if (dropsMetricName()) {
+        // Without the name a branch holds several series of one label set only where it derives __name__, as
+        // count_values("__name__", ...) or label_replace into __name__ does; a selector names one metric.
+        boolean severalPerLabelSet = dropsMetricName() && derivesMetricName(cmd.promqlPlan());
+        if (severalPerLabelSet) {
             // The dedup below compares the branch tag to a value: the union's tag must not share its id with the first branch's
             // constant, which the optimizer would fold into the comparison.
             unionOutput = new ArrayList<>(unionOutput);
@@ -386,14 +389,13 @@ public record TranslationContext(
                 groupings.add(attr);
             }
         }
-        if (dropsMetricName() == false) {
+        if (severalPerLabelSet == false) {
             // A branch holds one series per label set, so the lowest branch holding it is its one row.
             var order = new Order(source, branchAttr, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
             return new TopNBy(source, plan, List.of(order), new Literal(source, 1, DataType.INTEGER), groupings);
         }
-        // Without the name a branch can hold several series of one label set, as count_values("__name__", ...) outputs, and
-        // Prometheus keeps every series of the lowest branch holding it. The labels are packed into one key per step: a null
-        // or multivalued label would not group back onto its rows.
+        // Prometheus keeps every series of the lowest branch holding a label set. The labels are packed into one key per step:
+        // a null or multivalued label would not group back onto its rows. Runs the union twice, so only where it must.
         var keys = new ArrayList<Attribute>();
         Attribute step = null;
         for (Expression grouping : groupings) {
@@ -891,6 +893,14 @@ public record TranslationContext(
         aggregates.add(step);
         aggregates.addAll(keys);
         return aggregates;
+    }
+
+    /** Whether {@code plan} derives a {@code __name__} label: a count_values or relabel writing it. */
+    private static boolean derivesMetricName(LogicalPlan plan) {
+        return plan.anyMatch(
+            node -> node instanceof CountValuesAggregate countValues && LabelMatcher.NAME.equals(mapFinite(countValues.valueLabel()))
+                || node instanceof MetadataManipulationFunction relabel && LabelMatcher.NAME.equals(mapFinite(relabel.destination()))
+        );
     }
 
     /** Flattens a left-associative top-level {@code or} chain into branches; branch 0 has the highest precedence. */

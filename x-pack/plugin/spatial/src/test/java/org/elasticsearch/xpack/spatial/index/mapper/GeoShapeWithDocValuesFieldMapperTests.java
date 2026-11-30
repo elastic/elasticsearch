@@ -19,6 +19,7 @@ import org.elasticsearch.common.geo.ShapeRelation;
 import org.elasticsearch.common.geo.SpatialStrategy;
 import org.elasticsearch.geo.GeometryTestUtils;
 import org.elasticsearch.geometry.Circle;
+import org.elasticsearch.geometry.Geometry;
 import org.elasticsearch.geometry.LinearRing;
 import org.elasticsearch.geometry.MultiPoint;
 import org.elasticsearch.geometry.Point;
@@ -30,6 +31,7 @@ import org.elasticsearch.index.mapper.AbstractShapeGeometryFieldMapper;
 import org.elasticsearch.index.mapper.AbstractShapeGeometryFieldMapper.AbstractShapeGeometryFieldType;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
+import org.elasticsearch.index.mapper.GeoShapeIndexer;
 import org.elasticsearch.index.mapper.LuceneDocument;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.Mapper;
@@ -46,6 +48,7 @@ import org.elasticsearch.lucene.spatial.BinaryShapeDocValuesField;
 import org.elasticsearch.lucene.spatial.CentroidCalculator;
 import org.elasticsearch.lucene.spatial.CoordinateEncoder;
 import org.elasticsearch.lucene.spatial.GeometryDocValueFormat;
+import org.elasticsearch.lucene.spatial.GeometryDocValueReader;
 import org.elasticsearch.lucene.spatial.GeometryDocValueWriter;
 import org.elasticsearch.script.GeometryFieldScript;
 import org.elasticsearch.script.ScriptFactory;
@@ -302,6 +305,38 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
             case V2 -> GeometryDocValueWriter.write(triangles, CoordinateEncoder.GEO, centroid, List.of(polygon));
         };
         assertThat("index version " + version, docValues.getFirst().binaryValue(), equalTo(expected));
+    }
+
+    /**
+     * A polygon with longitudes beyond the dateline is stored split at the dateline with the orientation of the mapping,
+     * so that the geometry reconstructed from doc values indexes as the polygon did, whatever its winding.
+     */
+    public void testDatelinePolygonDocValuesFollowOrientation() throws IOException {
+        for (Orientation orientation : Orientation.values()) {
+            DocumentMapper mapper = createDocumentMapper(
+                IndexVersionUtils.randomVersionOnOrAfter(IndexVersions.GEOMETRY_DOC_VALUES_V2),
+                fieldMapping(b -> b.field("type", getFieldName()).field("orientation", orientation))
+            );
+            for (String wkt : List.of(
+                "POLYGON ((170 0, 190 0, 190 10, 170 10, 170 0))",
+                "POLYGON ((170 0, 170 10, 190 10, 190 0, 170 0))"
+            )) {
+                ParsedDocument doc = mapper.parse(source(b -> b.field(FIELD_NAME, wkt)));
+                List<IndexableField> fields = doc.rootDoc().getFields(FIELD_NAME);
+                List<IndexableField> docValues = fields.stream().filter(f -> f instanceof BinaryShapeDocValuesField).toList();
+                List<IndexableField> triangles = fields.stream().filter(f -> f instanceof BinaryShapeDocValuesField == false).toList();
+                assertThat(docValues, hasSize(1));
+                GeometryDocValueReader reader = new GeometryDocValueReader(GeometryDocValueFormat.V2);
+                reader.reset(docValues.getFirst().binaryValue());
+                Geometry reconstructed = reader.getGeometry(CoordinateEncoder.GEO);
+                List<IndexableField> reindexed = new GeoShapeIndexer(orientation, FIELD_NAME).indexShape(reconstructed);
+                assertThat(wkt + " with orientation " + orientation, sortedValues(reindexed), equalTo(sortedValues(triangles)));
+            }
+        }
+    }
+
+    private static List<BytesRef> sortedValues(List<IndexableField> fields) {
+        return fields.stream().map(f -> BytesRef.deepCopyOf(f.binaryValue())).sorted().toList();
     }
 
     /**

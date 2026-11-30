@@ -86,17 +86,20 @@ public class GeometryConnectivityWriter {
      * from normalized geometries when crossing the dateline, in which case the normalization
      * splits the geometry before we create and store the triangle tree. For these cases,
      * the vertex table will contain some additional vertices only referenced by the triangle tree.
-     * Lines with coordinates out of range are the exception: they are stored split at the dateline,
-     * as the indexer splits them, since their original path cannot be encoded.
+     * Lines and polygons with coordinates out of range are the exception: they are stored split at the dateline,
+     * as the indexer splits them, since their original form cannot be encoded.
+     *
+     * @param orientation the orientation the indexer splits polygons with, which must match the field mapping
      */
     public static void writeTo(
         StreamOutput out,
         List<Geometry> geometries,
         CoordinateEncoder encoder,
+        Orientation orientation,
         VertexLookupTable.Builder vertexTableBuilder
     ) throws IOException {
         out.writeVInt(geometries.size());
-        ConnectivityVisitor visitor = new ConnectivityVisitor(out, encoder, vertexTableBuilder);
+        ConnectivityVisitor visitor = new ConnectivityVisitor(out, encoder, orientation, vertexTableBuilder);
         for (Geometry geometry : geometries) {
             geometry.visit(visitor);
         }
@@ -105,13 +108,20 @@ public class GeometryConnectivityWriter {
     private static class ConnectivityVisitor implements GeometryVisitor<Void, IOException> {
         private final StreamOutput out;
         private final CoordinateEncoder encoder;
+        private final Orientation orientation;
         private final VertexLookupTable.Builder vertexTableBuilder;
         private final double[] geoPoint = new double[2];
         private final int[] encodedPoint = new int[2];
 
-        ConnectivityVisitor(StreamOutput out, CoordinateEncoder encoder, VertexLookupTable.Builder vertexTableBuilder) {
+        ConnectivityVisitor(
+            StreamOutput out,
+            CoordinateEncoder encoder,
+            Orientation orientation,
+            VertexLookupTable.Builder vertexTableBuilder
+        ) {
             this.out = out;
             this.encoder = encoder;
+            this.orientation = orientation;
             this.vertexTableBuilder = vertexTableBuilder;
         }
 
@@ -172,8 +182,8 @@ public class GeometryConnectivityWriter {
         /**
          * Whether a geographic line has coordinates out of range, which the indexer reads as crossing the dateline. Each
          * vertex is normalized on its own when encoded, which loses that path, so such a line is split at the dateline
-         * as the indexer splits it. Polygons and rectangles keep their original form, since normalizing their vertices
-         * gives the same shape when indexed again.
+         * as the indexer splits it. Rectangles keep their original form, since normalizing their corners gives the same
+         * shape when indexed again.
          */
         private boolean needsSplitting(Line line) {
             return encoder == CoordinateEncoder.GEO && GeometryNormalizer.needsNormalize(Orientation.CCW, line);
@@ -194,9 +204,60 @@ public class GeometryConnectivityWriter {
 
         @Override
         public Void visit(Polygon polygon) throws IOException {
+            if (needsSplitting(polygon)) {
+                List<Polygon> polygons = new ArrayList<>();
+                split(polygon, polygons);
+                if (polygons.size() != 1) {
+                    writeMultiPolygon(polygons, polygons.size());
+                    return null;
+                }
+                polygon = polygons.get(0);
+            }
             out.writeByte(TYPE_POLYGON);
             writePolygon(polygon);
             return null;
+        }
+
+        /**
+         * Whether a geographic polygon has coordinates out of range, which the indexer reads as crossing the dateline.
+         * Each vertex is normalized on its own when encoded, which can make the polygon span more than a hemisphere. The
+         * indexer reads such a polygon as crossing the dateline only if its winding disagrees with the orientation, so it
+         * could index as the rest of the globe. Such a polygon is split at the dateline as the indexer splits it.
+         */
+        private boolean needsSplitting(Polygon polygon) {
+            if (encoder != CoordinateEncoder.GEO) {
+                return false;
+            }
+            if (hasCoordinatesOutOfRange(polygon.getPolygon())) {
+                return true;
+            }
+            for (int i = 0; i < polygon.getNumberOfHoles(); i++) {
+                if (hasCoordinatesOutOfRange(polygon.getHole(i))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** Splits a polygon or multi-polygon at the dateline into its parts, as the indexer splits it with the same orientation. */
+        private void split(Geometry polygon, List<Polygon> polygons) {
+            Geometry split = GeometryNormalizer.apply(orientation, polygon);
+            if (split instanceof MultiPolygon parts) {
+                for (Polygon part : parts) {
+                    polygons.add(part);
+                }
+            } else if (split.isEmpty() == false) {
+                polygons.add((Polygon) split);
+            }
+        }
+
+        private static boolean hasCoordinatesOutOfRange(LinearRing ring) {
+            for (int i = 0; i < ring.length(); i++) {
+                if (GeoUtils.needsNormalizeLat(ring.getLat(i)) || GeoUtils.needsNormalizeLon(ring.getLon(i))) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private void writePolygon(Polygon polygon) throws IOException {
@@ -276,12 +337,24 @@ public class GeometryConnectivityWriter {
 
         @Override
         public Void visit(MultiPolygon multiPolygon) throws IOException {
-            out.writeByte(TYPE_MULTIPOLYGON);
-            out.writeVInt(multiPolygon.size());
             for (Polygon polygon : multiPolygon) {
+                if (needsSplitting(polygon)) {
+                    List<Polygon> polygons = new ArrayList<>();
+                    split(multiPolygon, polygons);
+                    writeMultiPolygon(polygons, polygons.size());
+                    return null;
+                }
+            }
+            writeMultiPolygon(multiPolygon, multiPolygon.size());
+            return null;
+        }
+
+        private void writeMultiPolygon(Iterable<Polygon> polygons, int numPolygons) throws IOException {
+            out.writeByte(TYPE_MULTIPOLYGON);
+            out.writeVInt(numPolygons);
+            for (Polygon polygon : polygons) {
                 writePolygon(polygon);
             }
-            return null;
         }
 
         @Override

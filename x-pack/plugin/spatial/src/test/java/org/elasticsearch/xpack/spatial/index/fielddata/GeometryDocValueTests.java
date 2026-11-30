@@ -283,7 +283,8 @@ public class GeometryDocValueTests extends ESTestCase {
     /**
      * The vertex table is written in geometry order, so repeated coordinates (a line revisiting a vertex,
      * polygons sharing vertices) must be stored positionally, while vertices that only exist in the
-     * tessellated triangles (here the dateline split points) must not disturb the geometry order.
+     * tessellated triangles (here the dateline split points of a polygon within range, which keeps its
+     * original form) must not disturb the geometry order.
      */
     public void testReconstructionWithRepeatedAndTreeOnlyVertices() throws IOException {
         Line revisiting = new Line(new double[] { 0, 10, 10, 0, 10 }, new double[] { 0, 0, 10, 10, 0 });
@@ -294,9 +295,6 @@ public class GeometryDocValueTests extends ESTestCase {
             )
         );
         Polygon datelineCrossing = new Polygon(
-            new LinearRing(new double[] { 170, 190, 190, 170, 170 }, new double[] { -10, -10, 10, 10, -10 })
-        );
-        Polygon datelineCrossingNormalized = new Polygon(
             new LinearRing(new double[] { 170, -170, -170, 170, 170 }, new double[] { -10, -10, 10, 10, -10 })
         );
         GeometryCollection<Geometry> collection = new GeometryCollection<>(
@@ -307,7 +305,7 @@ public class GeometryDocValueTests extends ESTestCase {
             assertThat(reader.getGeometry(CoordinateEncoder.GEO), equivalentTo(geometry));
         }
         GeometryDocValueReader reader = GeoTestUtils.geometryDocValueReader(datelineCrossing, CoordinateEncoder.GEO);
-        assertThat(reader.getGeometry(CoordinateEncoder.GEO), equivalentTo(datelineCrossingNormalized));
+        assertThat(reader.getGeometry(CoordinateEncoder.GEO), equivalentTo(datelineCrossing));
         // The split at the dateline adds vertices that are only referenced by the triangle tree
         assertThat(reader.getVertexTable().size(), greaterThan(4));
     }

@@ -12,6 +12,7 @@ package org.elasticsearch.lucene.spatial;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.common.geo.Orientation;
 import org.elasticsearch.geometry.Geometry;
 import org.elasticsearch.index.mapper.CustomDocValuesField;
 
@@ -25,6 +26,7 @@ public class BinaryShapeDocValuesField extends CustomDocValuesField {
     private final CoordinateEncoder coordinateEncoder;
     private final CentroidCalculator centroidCalculator;
     private final boolean supportsReconstruction;
+    private final Orientation orientation;
     private final List<Geometry> geometries;
 
     /**
@@ -33,9 +35,23 @@ public class BinaryShapeDocValuesField extends CustomDocValuesField {
      *               also cheaper for transient encodings that only need the triangle tree.
      */
     public BinaryShapeDocValuesField(String name, CoordinateEncoder coordinateEncoder, GeometryDocValueFormat format) {
+        this(name, coordinateEncoder, format, Orientation.CCW);
+    }
+
+    /**
+     * @param orientation the orientation the geometries are indexed with, which decides how geographic polygons
+     *                    with coordinates out of range are split at the dateline
+     */
+    public BinaryShapeDocValuesField(
+        String name,
+        CoordinateEncoder coordinateEncoder,
+        GeometryDocValueFormat format,
+        Orientation orientation
+    ) {
         super(name);
         this.fields = new ArrayList<>();
         this.coordinateEncoder = coordinateEncoder;
+        this.orientation = orientation;
         this.centroidCalculator = new CentroidCalculator();
         this.supportsReconstruction = format == GeometryDocValueFormat.V2;
         this.geometries = new ArrayList<>();
@@ -62,7 +78,7 @@ public class BinaryShapeDocValuesField extends CustomDocValuesField {
     public BytesRef binaryValue() {
         try {
             return supportsReconstruction
-                ? GeometryDocValueWriter.write(fields, coordinateEncoder, centroidCalculator, geometries)
+                ? GeometryDocValueWriter.write(fields, coordinateEncoder, centroidCalculator, geometries, orientation)
                 : GeometryDocValueWriter.writeLegacy(fields, coordinateEncoder, centroidCalculator);
         } catch (IOException e) {
             throw new ElasticsearchException("failed to encode shape", e);

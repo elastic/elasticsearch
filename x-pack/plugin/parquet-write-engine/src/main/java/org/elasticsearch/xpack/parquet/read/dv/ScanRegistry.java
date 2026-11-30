@@ -17,9 +17,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Closes the forward scans that nobody uses any more. An open scan reserves a share of the ES|QL reader's byte budget and keeps its
- * prefetched column chunks until it is closed, and a Lucene iterator has no close hook, so an iterator that is abandoned (a finished
- * ES|QL slice or query) leaves its scan open. Left alone, the abandoned scans use up the budget and the next read waits for it forever.
+ * Closes the scans that nobody uses any more. A scan is the open {@link
+ * org.elasticsearch.xpack.esql.datasource.parquet.ParquetColumnCursor} of a {@link ColumnWindow}, which moves forward through one row
+ * group. An open scan reserves a share of the ES|QL reader's byte budget and keeps its prefetched column chunks until it is closed, and a
+ * Lucene iterator has no close hook, so an iterator that is abandoned (a finished ES|QL slice or query) leaves its scan open. Left alone,
+ * the abandoned scans use up the budget and the next read waits for it forever.
  *
  * <p>A scan in use is touched on every page it loads, so a scan that was not touched for {@link #IDLE_NANOS} has no reader. Eviction
  * happens when scans are opened, when scans are touched (at most once for each {@link #SWEEP_EVERY_NANOS}, whichever thread comes first)

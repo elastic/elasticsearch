@@ -18,7 +18,8 @@ import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * The decoded pages that the forward scans of a segment produced, by field and first document. A page holds values that the ES|QL
+ * The ranges of documents that the per-document fallback of the iterators of a segment decoded, by field and first document. Batch reads
+ * ({@code tryRead}) and filters do not go through it: they decode each page once in their own call. A page holds values that the ES|QL
  * reader already decompressed and decoded, not file bytes, so this cache saves decoding work inside a query and not reads from the
  * repository (a disk cache of file ranges would sit below the reader and is a separate layer).
  *

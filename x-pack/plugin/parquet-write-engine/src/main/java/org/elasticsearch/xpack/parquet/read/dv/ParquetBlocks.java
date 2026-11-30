@@ -10,6 +10,9 @@ package org.elasticsearch.xpack.parquet.read.dv;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.lucene.read.DelegatingBlockLoaderFactory;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.mapper.BlockLoader;
 
 /**
  * The block factory that this plugin gives to the ES|QL reader. The blocks are short-lived and copied out at once, and a Lucene thread
@@ -26,5 +29,14 @@ public final class ParquetBlocks {
 
     public static BlockFactory factory() {
         return FACTORY;
+    }
+
+    /**
+     * The compute factory behind the block loader factory of an ES|QL driver, or {@code null} for another caller. With it the reader
+     * builds the blocks of a batch read for the driver, so that they can be returned as they are and its breaker accounts for them.
+     */
+    @Nullable
+    static BlockFactory computeFactory(BlockLoader.BlockFactory factory) {
+        return factory instanceof DelegatingBlockLoaderFactory delegating ? delegating.blockFactory() : null;
     }
 }

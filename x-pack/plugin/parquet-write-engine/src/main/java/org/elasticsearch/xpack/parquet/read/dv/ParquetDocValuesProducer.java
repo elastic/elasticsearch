@@ -111,11 +111,12 @@ public final class ParquetDocValuesProducer extends DocValuesProducer {
         }
     }
 
-    /** Counts a forward scan that one of the segment's iterators opened, for the tests and for diagnosing a thrashing access pattern. */
+    /** The reads of the per-document fallback that the decoded page cache served, for the tests. */
     long pageCacheHits() {
         return pageCache.hits();
     }
 
+    /** Counts a cursor that one of the segment's iterators opened, for the tests and for diagnosing a thrashing access pattern. */
     void scanOpened() {
         scansOpened.incrementAndGet();
     }

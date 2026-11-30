@@ -8,31 +8,37 @@
 package org.elasticsearch.xpack.parquet.read.dv;
 
 import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.util.BytesRef;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
-import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasables;
+import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.xpack.esql.datasource.parquet.ParquetColumnCursor;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetPositionalReader;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
+import java.util.function.Predicate;
 
 /**
- * The decoded values of one column around the document that a doc values iterator reads last. A Lucene iterator moves one document at
- * a time, while the ES|QL reader decodes in batches, so the window is the bridge: it loads a batch, copies it into plain arrays and
- * releases the block.
+ * Reads one column of a segment for a doc values iterator, through a {@link ParquetColumnCursor} of the ES|QL reader. There is one
+ * way to read: the window asks the cursor for the documents it wants, as a batch, and the cursor decodes each page once. The window
+ * keeps the cursor open between calls, because consecutive calls usually continue where the last one ended, and opens a new one at
+ * a document of another row group or behind the cursor.
  *
- * <p>There are two ways to load a batch, because the reader has two paths with different costs. A <b>forward scan</b> of a row group
- * decodes each page once, so it is the way to read consecutive documents, and also the way to hop forward several times in one row
- * group. A <b>positional read</b> asks for the rows by position, and costs about one pass over the column chunk per call, because it
- * keeps no decoder state; it is the way to read isolated documents and to step backward. The window picks the path from the access
- * pattern: a move forward that continues the window, that an open scan reaches, or that is the third load in a row from one row
- * group, scans; anything else reads by
- * position, in a window aligned to a multiple of the window size.
+ * <ul>
+ *   <li>A batch of documents ({@link #readRuns}, from {@code tryRead}) is read in one call for each row group it touches, and the
+ *   blocks of the reader go to the caller as they are. Dense and sparse batches are the same call.</li>
+ *   <li>A filter ({@link #filterBytes}) evaluates a run of documents in one pass and returns those that match.</li>
+ *   <li>A Lucene iterator that moves one document at a time ({@link #ensure}) gets the fallback: the window reads a range of
+ *   documents around the target, keeps it decoded, and serves the next targets from it.</li>
+ * </ul>
  *
  * <p>Not thread-safe: one window belongs to one iterator.
  */
@@ -50,23 +56,19 @@ abstract class ColumnWindow {
     private final ParquetDocValuesProducer owner;
     @Nullable
     private final DecodedPageCache cache;
-    /** Builds the blocks that the reader returns for a positional read, which the window copies and releases at once. */
+    /** Builds the blocks of the per-document fallback, which the window copies and releases at once. */
     private final BlockFactory blockFactory;
 
-    /** The page that holds the document that the iterator is on, or {@code null} before the first load. */
+    /** The decoded range that holds the document that the iterator is on, or {@code null} before the first load. */
     private DecodedPageCache.ColumnPage current;
-    /** The row group of the last load, and how many loads in a row hit that group, to recognize an iterator that keeps coming back. */
-    private int lastGroup = -1;
-    private int sameGroupLoads;
-    private int loads;
+    /** The rows of a batch, relative to their row group. */
+    private int[] rows = new int[0];
 
-    /** The open forward scan: the row group, its pages, and the file row of the first row of the next page. */
-    private int scanGroup = -1;
-    private CloseableIterator<Page> pages;
-    private long scanNextRow;
-    /** The thread that opened the scan, to recognize the scans that a thread leaves behind when it moves to a new iterator. */
+    /** The open cursor, guarded by this window: the {@link ScanRegistry} may close it from another thread. */
+    private ParquetColumnCursor cursor;
+    /** The thread that opened the cursor, to recognize the cursors that a thread leaves behind when it moves to a new iterator. */
     private volatile Thread scanThread;
-    /** The last use of the open scan, as {@link System#nanoTime()}. */
+    /** The last use of the open cursor, as {@link System#nanoTime()}. */
     private volatile long lastTouchNanos;
 
     ColumnWindow(
@@ -103,15 +105,15 @@ abstract class ColumnWindow {
     }
 
     /**
-     * Whether the thread opened the window's open scan. It takes no lock, because the caller is another window's load that holds that
-     * window's lock, and a load holds its lock for the whole read: two windows that checked each other under their locks would wait
-     * for each other.
+     * Whether the thread opened the window's open cursor. It takes no lock, because the caller is another window's read that holds
+     * that window's lock, and a read holds its lock for the whole read: two windows that checked each other under their locks would
+     * wait for each other.
      */
     boolean scanOpenedBy(Thread thread) {
         return scanThread == thread;
     }
 
-    /** Records the last use of the open scan. It takes no lock. */
+    /** Records the last use of the open cursor. It takes no lock. */
     void touchedAt(long nanos) {
         lastTouchNanos = nanos;
     }
@@ -124,26 +126,97 @@ abstract class ColumnWindow {
         return maxDoc;
     }
 
-    /**
-     * How many loads in a row from one row group an iterator makes by position before it scans the group. A positional read costs about
-     * one pass over the column chunk (it decompresses the chunk and decodes only what it needs), and a scan decodes every page up to the
-     * target. For a numeric column the chunk is cheap to decode, so a few isolated reads by position are cheaper than a scan. For a
-     * column of strings the decompression of the chunk is the cost, so a scan wins from the second read, and a filter on several string
-     * columns, which reads the later columns at the sparse documents that the earlier ones let through, must not pay a chunk for each.
-     */
-    protected abstract int scanAfterLoads();
+    /** The factory of the blocks that the window reads for itself, for a caller that has no factory of its own. */
+    final BlockFactory blockFactory() {
+        return blockFactory;
+    }
 
-    /** The page that holds the document that the iterator is on; it is valid after {@link #ensure}. */
+    /** The decoded range that holds the document that the iterator is on; it is valid after {@link #ensure}. */
     protected final DecodedPageCache.ColumnPage page() {
         return current;
     }
 
-    /** Whether the document, which must be in the loaded page, has a value. */
+    /** Whether the document, which must be in the loaded range, has a value. */
     final boolean has(int doc) {
         return current.has(doc);
     }
 
-    /** Loads the page that holds the document, unless it is loaded. */
+    /** The first document of the row group that holds the document, or of the segment if the segment starts inside the group. */
+    final int groupStartDoc(int doc) {
+        return (int) Math.max(0, layout.firstRowOf(layout.groupOf(firstRow + doc)) - firstRow);
+    }
+
+    /** The document after the last document of the row group that holds the document, or {@link #maxDoc()}. */
+    final int groupEndDoc(int doc) {
+        return (int) Math.min(maxDoc, layout.endRowOf(layout.groupOf(firstRow + doc)) - firstRow);
+    }
+
+    /**
+     * Reads the documents {@code docs[offset .. offset + count)}, which are in order, as one block for each run of documents in one
+     * row group, in the order of the documents. The caller owns the blocks, which the factory built.
+     */
+    final List<Block> readRuns(BlockLoader.Docs docs, int offset, int count, BlockFactory factory) throws IOException {
+        List<Block> blocks = new ArrayList<>(1);
+        boolean success = false;
+        try {
+            int i = 0;
+            while (i < count) {
+                int doc = docs.get(offset + i);
+                int group = layout.groupOf(firstRow + doc);
+                long groupFirstRow = layout.firstRowOf(group);
+                int end = groupEndDoc(doc);
+                if (rows.length < count - i) {
+                    rows = new int[Math.max(count - i, rows.length * 2)];
+                }
+                int run = 0;
+                int previous = -1;
+                while (i < count) {
+                    doc = docs.get(offset + i);
+                    if (doc >= end || doc <= previous) {
+                        break;
+                    }
+                    rows[run++] = (int) (firstRow + doc - groupFirstRow);
+                    previous = doc;
+                    i++;
+                }
+                blocks.add(read(group, rows, run, factory));
+            }
+            success = true;
+            return blocks;
+        } finally {
+            if (success == false) {
+                Releasables.close(blocks);
+            }
+        }
+    }
+
+    /**
+     * Evaluates a predicate over the strings of the documents {@code [from, to)}, which lie in one row group, in one pass, and writes
+     * the documents that match, relative to {@code from}, to {@code matches}. A document without a value does not match.
+     *
+     * @return the number of documents that match
+     */
+    final int filterBytes(int from, int to, Predicate<BytesRef> predicate, int[] matches) throws IOException {
+        int group = layout.groupOf(firstRow + from);
+        int row = (int) (firstRow + from - layout.firstRowOf(group));
+        synchronized (this) {
+            ParquetColumnCursor open = cursorAt(group, row);
+            int found = open.filter(row, to - from, predicate, matches, blockFactory);
+            closeIfDone(open);
+            return found;
+        }
+    }
+
+    private Block read(int group, int[] groupRows, int count, BlockFactory factory) throws IOException {
+        synchronized (this) {
+            ParquetColumnCursor open = cursorAt(group, groupRows[0]);
+            Block block = open.read(groupRows, 0, count, factory);
+            closeIfDone(open);
+            return block;
+        }
+    }
+
+    /** Loads the range of documents that holds the document, unless it is loaded: the per-document fallback. */
     final void ensure(int doc) throws IOException {
         if (current != null && current.contains(doc)) {
             return;
@@ -151,116 +224,81 @@ abstract class ColumnWindow {
         if (cache != null) {
             DecodedPageCache.ColumnPage shared = cache.find(field, doc);
             if (shared != null) {
-                // another iterator of the segment decoded this page
+                // another iterator of the segment decoded this range
                 current = shared;
                 return;
             }
         }
-        int end = current == null ? 0 : current.end();
-        long row = firstRow + doc;
-        int group = layout.groupOf(row);
-        boolean forward = doc >= end;
-        sameGroupLoads = group == lastGroup ? sameGroupLoads + 1 : 0;
-        // A scan is the way for consecutive documents (a load after the first that starts where the page ends), for a document that an
-        // open scan reaches without a restart, and for a row group that the iterator keeps coming back to. An isolated document is
-        // cheaper by position, which decodes only what it needs. The first load of an iterator is always by position, whatever the
-        // document: one document read for each of many columns (a LIMIT 1 over a wide file) would otherwise open a scan per column.
-        boolean continues = loads > 0 && doc == end;
-        boolean scan = forward && (continues || (group == scanGroup && row >= scanNextRow) || sameGroupLoads >= scanAfterLoads());
-        loads++;
-        // a failed load leaves the window without a page instead of half filled
+        // a failed load leaves the window without a range instead of half filled
         current = null;
-        lastGroup = group;
-        if (scan) {
-            loadByScan(doc, group);
-        } else {
-            loadByPosition(doc);
-        }
-    }
-
-    private void loadByPosition(int doc) throws IOException {
-        int newStart = doc - doc % windowSize;
-        int newEnd = Math.min(maxDoc, newStart + windowSize);
-        int count = newEnd - newStart;
-        long[] positions = new long[count];
-        for (int i = 0; i < count; i++) {
-            positions[i] = firstRow + newStart + i;
-        }
-        Block[] blocks = reader.extract(new String[] { column }, null, positions, blockFactory);
-        try {
-            current = load(blocks[0], 0, count, newStart);
-        } finally {
-            blocks[0].close();
-        }
-    }
-
-    private synchronized void loadByScan(int doc, int group) throws IOException {
-        long row = firstRow + doc;
-        if (pages == null || scanGroup != group || row < scanNextRow) {
-            closeScan();
-            // free the budget that abandoned scans hold before asking for more
-            ScanRegistry.INSTANCE.beforeOpen(this);
-            scanThread = Thread.currentThread();
-            // The scan starts at the document that the iterator asks for, not at the start of the row group: a slice of a segment
-            // starts in the middle of a group, and the file has no column index, so a scan from the start of the group would decode
-            // every page up to the slice. From the row, the reader skips the pages before it without decompressing them.
-            pages = reader.scanRowGroup(column, group, row - layout.firstRowOf(group), windowSize);
-            if (owner != null) {
-                owner.scanOpened();
-            }
-            scanGroup = group;
-            scanNextRow = row;
-            ScanRegistry.INSTANCE.opened(this);
-        }
-        ScanRegistry.INSTANCE.touch(this);
-        while (true) {
-            if (pages.hasNext() == false) {
-                closeScan();
-                throw new IOException("row group [" + group + "] of the file ended before row [" + row + "]");
-            }
-            Page page = pages.next();
-            long pageFirst = scanNextRow;
-            int pageRows = page.getPositionCount();
-            scanNextRow += pageRows;
-            try {
-                if (row < pageFirst + pageRows) {
-                    // the documents of the segment in this page: the segment may serve only part of the file
-                    long from = Math.max(pageFirst, firstRow);
-                    long to = Math.min(pageFirst + pageRows, firstRow + maxDoc);
-                    current = load(page.getBlock(0), (int) (from - pageFirst), (int) (to - from), (int) (from - firstRow));
-                    if (cache != null) {
-                        cache.put(field, current);
-                    }
-                    if (scanNextRow >= layout.endRowOf(group)) {
-                        // the row group is read: hold nothing, because an iterator that reached the end of its group may never be called
-                        // again, and an open scan keeps its share of the reader's byte budget
-                        closeScan();
-                    }
-                    return;
+        int group = layout.groupOf(firstRow + doc);
+        long groupFirstRow = layout.firstRowOf(group);
+        int aligned = doc - doc % windowSize;
+        // The range is aligned to the window size, so that the iterators of one column decode the same ranges and find each other's
+        // in the cache. It starts later when an open cursor is already past the aligned start, to continue without opening a new one.
+        int start = Math.max(groupStartDoc(doc), aligned);
+        int end = Math.min(groupEndDoc(doc), aligned + windowSize);
+        synchronized (this) {
+            if (cursor != null && cursor.rowGroup() == group) {
+                int cursorDoc = (int) (groupFirstRow + cursor.position() - firstRow);
+                if (cursorDoc > start && cursorDoc <= doc) {
+                    start = cursorDoc;
                 }
-            } finally {
-                page.releaseBlocks();
             }
+            int row = (int) (firstRow + start - groupFirstRow);
+            ParquetColumnCursor open = cursorAt(group, row);
+            try (Block block = open.readRange(row, end - start, blockFactory)) {
+                current = load(block, end - start, start);
+            }
+            closeIfDone(open);
+        }
+        if (cache != null) {
+            cache.put(field, current);
         }
     }
 
-    /** Releases the open forward scan, if any. */
+    /** The open cursor if it is in the row group and not past the row, else a new cursor at the row. */
+    private ParquetColumnCursor cursorAt(int group, int row) throws IOException {
+        assert Thread.holdsLock(this);
+        if (cursor != null && cursor.rowGroup() == group && cursor.position() <= row) {
+            ScanRegistry.INSTANCE.touch(this);
+            return cursor;
+        }
+        closeScan();
+        // free the budget that abandoned cursors hold before asking for more
+        ScanRegistry.INSTANCE.beforeOpen(this);
+        scanThread = Thread.currentThread();
+        cursor = reader.openCursor(column, group, row);
+        if (owner != null) {
+            owner.scanOpened();
+        }
+        ScanRegistry.INSTANCE.opened(this);
+        return cursor;
+    }
+
+    /** Closes the cursor once it has read its last row: an iterator that reached the end of a row group may never be called again. */
+    private void closeIfDone(ParquetColumnCursor open) {
+        if (open.position() >= open.groupRows()) {
+            closeScan();
+        }
+    }
+
+    /** Releases the open cursor, if any. */
     final synchronized void closeScan() {
-        if (pages != null) {
+        if (cursor != null) {
             try {
-                pages.close();
+                cursor.close();
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             } finally {
-                pages = null;
+                cursor = null;
                 scanThread = null;
-                scanGroup = -1;
                 ScanRegistry.INSTANCE.remove(this);
             }
         }
     }
 
-    private DecodedPageCache.ColumnPage load(Block block, int blockOffset, int count, int startDoc) {
+    private DecodedPageCache.ColumnPage load(Block block, int count, int startDoc) {
         boolean[] present = null;
         if (block.areAllValuesNull()) {
             present = new boolean[count];
@@ -268,27 +306,21 @@ abstract class ColumnWindow {
             present = new boolean[count];
             boolean all = true;
             for (int i = 0; i < count; i++) {
-                present[i] = block.isNull(blockOffset + i) == false;
+                present[i] = block.isNull(i) == false;
                 all &= present[i];
             }
             if (all) {
                 present = null;
             }
         }
-        return decode(block, blockOffset, count, startDoc, present);
+        return decode(block, count, startDoc, present);
     }
 
     /**
-     * Copies {@code count} positions of the block, starting at {@code blockOffset}, into a page that starts at the document
-     * {@code startDoc}; {@code present} is {@code null} when every position has a value.
+     * Copies the {@code count} positions of the block into a range that starts at the document {@code startDoc}; {@code present} is
+     * {@code null} when every position has a value.
      */
-    protected abstract DecodedPageCache.ColumnPage decode(
-        Block block,
-        int blockOffset,
-        int count,
-        int startDoc,
-        @Nullable boolean[] present
-    );
+    protected abstract DecodedPageCache.ColumnPage decode(Block block, int count, int startDoc, @Nullable boolean[] present);
 
     /** The first document at or after {@code from} that has a value, or {@link DocIdSetIterator#NO_MORE_DOCS}. */
     final int nextPresent(int from) throws IOException {

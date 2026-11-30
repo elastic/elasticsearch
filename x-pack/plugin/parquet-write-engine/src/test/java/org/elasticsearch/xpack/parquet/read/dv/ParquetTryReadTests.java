@@ -11,6 +11,7 @@ import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.NumericDocValues;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.elasticsearch.compute.data.Block;
@@ -30,6 +31,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 
@@ -114,8 +116,8 @@ public class ParquetTryReadTests extends ESTestCase {
     }
 
     /**
-     * Reads the first documents one by one, as ES|QL does. The first load of an iterator is by position and gives plain values, and the
-     * loads after it continue by a scan of the row group, which is the path that returns dictionary pages.
+     * Reads the first documents one by one, as a Lucene iterator does, before a batch read of the same iterator: the batch read
+     * continues on the cursor that the per-document fallback left open, and must not depend on what the fallback loaded.
      */
     private static BinaryDocValues warmedUp(BinaryDocValues values, int upTo) throws IOException {
         for (int doc = 0; doc < upTo; doc++) {
@@ -329,6 +331,87 @@ public class ParquetTryReadTests extends ESTestCase {
             assertTrue(values.advanceExact(i));
             assertThat(values.binaryValue().utf8ToString(), equalTo(required.get(i)));
         }
+    }
+
+    /** A batch that crosses row groups merges the dictionaries of their blocks into one, and keeps the nulls where they are. */
+    public void testBlocksAcrossRowGroupsMergeTheirDictionaries() throws IOException {
+        Segment segment = new Segment(repetitiveStrings(ROWS, 5, true, ParquetSampleFiles.Options.DEFAULT), stringColumns());
+        assertThat("the file has several row groups", segment.producer.piece().rowGroupRows().length, greaterThan(1));
+        try (Block block = (Block) reader(segment.binary("req")).tryRead(factory, range(3_000, 7_000), 0, true, null, false, false)) {
+            BytesRefBlock strings = (BytesRefBlock) block;
+            assertThat(strings.asOrdinals(), notNullValue());
+            assertThat("one entry for each distinct value", strings.asOrdinals().getDictionaryVector().getPositionCount(), equalTo(5));
+            BytesRef scratch = new BytesRef();
+            for (int i = 0; i < 4_000; i++) {
+                assertThat(
+                    strings.getBytesRef(strings.getFirstValueIndex(i), scratch).utf8ToString(),
+                    equalTo("value-" + ((3_000 + i) * 7 % 5))
+                );
+            }
+        }
+        try (Block block = (Block) reader(segment.binary("opt")).tryRead(factory, range(3_000, 7_000), 0, false, null, false, false)) {
+            BytesRefBlock strings = (BytesRefBlock) block;
+            BytesRef scratch = new BytesRef();
+            for (int i = 0; i < 4_000; i++) {
+                int row = 3_000 + i;
+                assertThat(strings.isNull(i), equalTo(row % 4 == 0));
+                if (row % 4 != 0) {
+                    assertThat(strings.getBytesRef(strings.getFirstValueIndex(i), scratch).utf8ToString(), equalTo("kind-" + (row % 3)));
+                }
+            }
+        }
+    }
+
+    /** A sparse batch over several row groups reads only the documents it asks for. */
+    public void testSparseDocumentsAcrossRowGroups() throws IOException {
+        Segment segment = new Segment(ParquetTestFiles.threeColumnFile(ROWS), threeColumns());
+        int[] docs = { 1, 2, 999, 1_000, 4_321, 4_322, 9_998, 9_999 };
+        try (Block block = (Block) reader(segment.binary("name")).tryRead(factory, new Docs(docs), 0, false, null, false, false)) {
+            BytesRefBlock strings = (BytesRefBlock) block;
+            assertThat(strings.getPositionCount(), equalTo(docs.length));
+            for (int i = 0; i < docs.length; i++) {
+                assertThat(strings.isNull(i), equalTo(docs[i] % 5 == 0));
+                if (docs[i] % 5 != 0) {
+                    assertThat(
+                        strings.getBytesRef(strings.getFirstValueIndex(i), new BytesRef()).utf8ToString(),
+                        equalTo("name-" + docs[i])
+                    );
+                }
+            }
+        }
+        try (Block block = (Block) reader(segment.numeric("id")).tryRead(factory, new Docs(docs), 0, true, null, false, false)) {
+            LongBlock longs = (LongBlock) block;
+            for (int i = 0; i < docs.length; i++) {
+                assertThat(longs.getLong(longs.getFirstValueIndex(i)), equalTo(docs[i] * 7L));
+            }
+        }
+    }
+
+    /** The term and contains filters match the documents that a scan of every value matches, across row groups and from any start. */
+    public void testTermAndContainsIterators() throws IOException {
+        Segment segment = new Segment(ParquetTestFiles.threeColumnFile(ROWS), threeColumns());
+        assertThat(matches(reader(segment.binary("name")).tryTermEqualIterator(new BytesRef("name-4321")), 0), equalTo(List.of(4_321)));
+        assertThat(
+            "a missing value matches nothing",
+            matches(reader(segment.binary("name")).tryTermEqualIterator(new BytesRef("name-5")), 0),
+            equalTo(List.of())
+        );
+        int start = randomIntBetween(0, ROWS - 1);
+        List<Integer> expected = new ArrayList<>();
+        for (int row = start; row < ROWS; row++) {
+            if (row % 5 != 0 && ("name-" + row).contains("12")) {
+                expected.add(row);
+            }
+        }
+        assertThat(matches(reader(segment.binary("name")).tryContainsIterator(new BytesRef("12")), start), equalTo(expected));
+    }
+
+    private static List<Integer> matches(DocIdSetIterator iterator, int from) throws IOException {
+        List<Integer> docs = new ArrayList<>();
+        for (int doc = iterator.advance(from); doc != DocIdSetIterator.NO_MORE_DOCS; doc = iterator.nextDoc()) {
+            docs.add(doc);
+        }
+        return docs;
     }
 
     public void testTheMultiValuedFramingIsNotServed() throws IOException {

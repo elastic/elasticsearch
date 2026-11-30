@@ -20,9 +20,12 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.lucene.read.DelegatingBlockLoaderFactory;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.core.SuppressForbidden;
+import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.lucene.queries.BinaryDocValuesContainsTermQuery;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetFormatReader;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetPositionalReader;
@@ -40,8 +43,11 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.StandardOpenOption;
 import java.time.Instant;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Manual benchmark of the doc values iterators over the ClickBench {@code hits.parquet}. It is skipped unless
@@ -82,6 +88,7 @@ public class ParquetHitsManualTests extends ESTestCase {
             );
             ExternalFilePiece piece = new ExternalFilePiece("local", file.length(), 0, rows);
             ParquetDocValuesProducer producer = new ParquetDocValuesProducer(bindings, piece, (location, length) -> file, windowSize);
+            producer.resolveStorage();
             ExternalParquetCodecReader fieldInfos = new ExternalParquetCodecReader(bindings, piece);
 
             for (ColumnBinding binding : bindings) {
@@ -214,6 +221,183 @@ public class ParquetHitsManualTests extends ESTestCase {
                     );
                 }
             }
+        }
+    }
+
+    /**
+     * The batch paths that ES|QL takes: {@code tryRead} of every document in pages of {@code -Dtests.parquet.page} documents (default
+     * 16384), {@code tryRead} of a random 1% of the documents, as after a selective filter, and the term-equal and contains filters.
+     * A filter falls back to a per-document scan when the doc values do not offer one, as the queries do.
+     */
+    public void testBatchReadsAndFilters() throws IOException {
+        String path = property("tests.parquet.hits", null);
+        assumeTrue("set -Dtests.parquet.hits to run the manual benchmark", path != null);
+        int windowSize = Integer.parseInt(property("tests.parquet.window", "4096"));
+        int runs = Integer.parseInt(property("tests.parquet.runs", "3"));
+        int pageSize = Integer.parseInt(property("tests.parquet.page", "16384"));
+        BlockLoader.BlockFactory factory = new DelegatingBlockLoaderFactory(ParquetBlocks.factory()) {
+            @Override
+            public BlockLoader.Block constantNulls(int count) {
+                return ParquetBlocks.factory().newConstantNullBlock(count);
+            }
+        };
+        try (FileChannel channel = FileChannel.open(PathUtils.get(path), StandardOpenOption.READ)) {
+            StorageObject file = new LocalFile(channel);
+            long totalRows = ParquetPositionalReader.readFooter(file, ParquetBlocks.factory(), Settings.EMPTY)
+                .getBlocks()
+                .stream()
+                .mapToLong(b -> b.getRowCount())
+                .sum();
+            int rows = (int) Math.min(totalRows, Long.parseLong(property("tests.parquet.rows", "10000000")));
+            int[] dense = new int[rows];
+            for (int i = 0; i < rows; i++) {
+                dense[i] = i;
+            }
+            int[] sparse = new int[rows / 50];
+            int sparseCount = 0;
+            for (int doc = 0; doc < rows && sparseCount < sparse.length; doc++) {
+                if (random().nextInt(100) == 0) {
+                    sparse[sparseCount++] = doc;
+                }
+            }
+            sparse = Arrays.copyOf(sparse, sparseCount);
+            report("batch: rows [%d], page [%d], sparse docs [%d], window [%d]", rows, pageSize, sparseCount, windowSize);
+
+            List<ColumnBinding> bindings = List.of(
+                new ColumnBinding("UserID", 0, "UserID", DocValuesType.NUMERIC),
+                new ColumnBinding("ResolutionWidth", 1, "ResolutionWidth", DocValuesType.NUMERIC),
+                new ColumnBinding("URL", 2, "URL", DocValuesType.BINARY),
+                new ColumnBinding("SearchPhrase", 3, "SearchPhrase", DocValuesType.BINARY)
+            );
+            ExternalFilePiece piece = new ExternalFilePiece("local", file.length(), 0, rows);
+            ParquetDocValuesProducer producer = new ParquetDocValuesProducer(bindings, piece, (location, length) -> file, windowSize);
+            producer.resolveStorage();
+            ExternalParquetCodecReader fieldInfos = new ExternalParquetCodecReader(bindings, piece);
+
+            for (ColumnBinding binding : bindings) {
+                FieldInfo field = fieldInfos.getFieldInfos().fieldInfo(binding.fieldName());
+                boolean toInt = binding.fieldName().equals("ResolutionWidth");
+                for (String kind : List.of("dense", "sparse")) {
+                    int[] docs = kind.equals("dense") ? dense : sparse;
+                    for (int run = 0; run < runs; run++) {
+                        Object values = binding.type() == DocValuesType.NUMERIC ? producer.getNumeric(field) : producer.getBinary(field);
+                        BlockLoader.OptionalColumnAtATimeReader reader = (BlockLoader.OptionalColumnAtATimeReader) values;
+                        long start = System.nanoTime();
+                        long checksum = 0;
+                        long positions = 0;
+                        for (int from = 0; from < docs.length; from += pageSize) {
+                            Slice slice = new Slice(docs, from, Math.min(pageSize, docs.length - from));
+                            try (Block block = (Block) reader.tryRead(factory, slice, 0, false, null, toInt, false)) {
+                                if (block == null) {
+                                    throw new IllegalStateException("tryRead of [" + binding.fieldName() + "] returned null");
+                                }
+                                positions += block.getPositionCount();
+                                checksum += checksum(block);
+                            }
+                        }
+                        double seconds = (System.nanoTime() - start) / 1e9;
+                        report(
+                            "tryRead %-6s %-16s run %d: %7.3f s  %8.1f M docs/s  (docs %d, checksum %d)",
+                            kind,
+                            binding.fieldName(),
+                            run,
+                            seconds,
+                            positions / seconds / 1e6,
+                            positions,
+                            checksum
+                        );
+                    }
+                }
+            }
+
+            BytesRef phrase = mostFrequentNonEmpty(producer.getBinary(fieldInfos.getFieldInfos().fieldInfo("SearchPhrase")), 200_000);
+            BytesRef google = new BytesRef("google");
+            for (int run = 0; run < runs; run++) {
+                filter(producer, fieldInfos, "SearchPhrase", "term [" + phrase.utf8ToString() + "]", run, phrase, false);
+            }
+            for (int run = 0; run < runs; run++) {
+                filter(producer, fieldInfos, "URL", "contains [google]", run, google, true);
+            }
+        }
+    }
+
+    private static void filter(
+        ParquetDocValuesProducer producer,
+        ExternalParquetCodecReader fieldInfos,
+        String fieldName,
+        String description,
+        int run,
+        BytesRef term,
+        boolean contains
+    ) throws IOException {
+        BinaryDocValues values = producer.getBinary(fieldInfos.getFieldInfos().fieldInfo(fieldName));
+        BlockLoader.OptionalColumnAtATimeReader reader = (BlockLoader.OptionalColumnAtATimeReader) values;
+        long start = System.nanoTime();
+        DocIdSetIterator iterator = contains ? reader.tryContainsIterator(term) : reader.tryTermEqualIterator(term);
+        String path = iterator == null ? "per-doc" : "iterator";
+        long matches = 0;
+        if (iterator != null) {
+            for (int doc = iterator.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = iterator.nextDoc()) {
+                matches++;
+            }
+        } else {
+            for (int doc = values.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = values.nextDoc()) {
+                BytesRef value = values.binaryValue();
+                if (contains ? BinaryDocValuesContainsTermQuery.contains(value, term) : value.bytesEquals(term)) {
+                    matches++;
+                }
+            }
+        }
+        double seconds = (System.nanoTime() - start) / 1e9;
+        report("filter  %-16s %s run %d (%s): %7.3f s  (matches %d)", fieldName, description, run, path, seconds, matches);
+    }
+
+    private static BytesRef mostFrequentNonEmpty(BinaryDocValues values, int docs) throws IOException {
+        HashMap<BytesRef, Integer> counts = new HashMap<>();
+        for (int doc = values.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS && doc < docs; doc = values.nextDoc()) {
+            BytesRef value = values.binaryValue();
+            if (value.length > 0) {
+                counts.merge(BytesRef.deepCopyOf(value), 1, Integer::sum);
+            }
+        }
+        return counts.entrySet().stream().max(Map.Entry.comparingByValue()).orElseThrow().getKey();
+    }
+
+    private static long checksum(Block block) {
+        long sum = 0;
+        if (block instanceof LongBlock longs) {
+            for (int i = 0; i < longs.getPositionCount(); i++) {
+                if (longs.isNull(i) == false) {
+                    sum += longs.getLong(longs.getFirstValueIndex(i));
+                }
+            }
+        } else if (block instanceof IntBlock ints) {
+            for (int i = 0; i < ints.getPositionCount(); i++) {
+                if (ints.isNull(i) == false) {
+                    sum += ints.getInt(ints.getFirstValueIndex(i));
+                }
+            }
+        } else if (block instanceof BytesRefBlock strings) {
+            BytesRef scratch = new BytesRef();
+            for (int i = 0; i < strings.getPositionCount(); i++) {
+                if (strings.isNull(i) == false) {
+                    sum += strings.getBytesRef(strings.getFirstValueIndex(i), scratch).length;
+                }
+            }
+        }
+        return sum;
+    }
+
+    /** The documents {@code docs[from .. from + count)}, without copying them. */
+    private record Slice(int[] docs, int from, int count) implements BlockLoader.Docs {
+        @Override
+        public int get(int i) {
+            return docs[from + i];
+        }
+
+        @Override
+        public boolean mayContainDuplicates() {
+            return false;
         }
     }
 

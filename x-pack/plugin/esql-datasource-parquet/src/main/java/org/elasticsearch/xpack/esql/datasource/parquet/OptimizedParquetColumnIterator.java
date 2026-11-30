@@ -3272,6 +3272,50 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         currentGroupRowsForBudget = rowsRemainingInGroup;
     }
 
+    /**
+     * Reads the given rows of the current row group of a plain scan of one flat column, and moves the scan past
+     * {@code sourceRows} rows. This is the positioned read behind {@link ParquetColumnCursor}. The offsets are relative to
+     * the scan's position, ascending and without repeats. Each page that holds one of them is decoded once, and the pages
+     * between them are skipped without being decompressed. {@link #hasNext()} must have returned {@code true} first, so
+     * that the row group is loaded.
+     *
+     * @param sourceRows how many rows to move past, more than the last offset
+     * @param factory    builds the returned block, so that the caller's breaker accounts for it
+     */
+    Block readRowsOfCurrentGroup(int sourceRows, int[] offsets, int count, BlockFactory factory) {
+        PageColumnReader column = singleFlatColumn();
+        if (sourceRows > rowsRemainingInGroup) {
+            throw new IllegalArgumentException("[" + sourceRows + "] rows asked, [" + rowsRemainingInGroup + "] left in the row group");
+        }
+        Block block = column.readBatchSparse(sourceRows, factory, offsets, count);
+        rowsRemainingInGroup -= sourceRows;
+        currentGroupRowsForBudget = rowsRemainingInGroup;
+        return block;
+    }
+
+    /** Moves the scan of {@link #readRowsOfCurrentGroup} forward without decoding the rows. */
+    void skipRowsOfCurrentGroup(int rows) {
+        PageColumnReader column = singleFlatColumn();
+        if (rows > rowsRemainingInGroup) {
+            throw new IllegalArgumentException("[" + rows + "] rows to skip, [" + rowsRemainingInGroup + "] left in the row group");
+        }
+        column.skipRows(rows);
+        rowsRemainingInGroup -= rows;
+        currentGroupRowsForBudget = rowsRemainingInGroup;
+    }
+
+    private PageColumnReader singleFlatColumn() {
+        if (twoPhase != null
+            || listColumnReaders != null
+            || columnReaders != null
+            || pageColumnReaders == null
+            || pageColumnReaders.length != 1
+            || pageColumnReaders[0] == null) {
+            throw new IllegalStateException("rows can be read by position from a loaded plain scan of one flat column only");
+        }
+        return pageColumnReaders[0];
+    }
+
     private void initColumnReaders(RowRanges currentRowRanges) {
         // Close any readers from the previous row group before discarding the array — each reader
         // holds a ref-counted BytesRefArray (the cached dictionary) that must be released here.

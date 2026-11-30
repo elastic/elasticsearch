@@ -32,6 +32,14 @@ public abstract class DelegatingBlockLoaderFactory implements BlockLoader.BlockF
         this.factory = factory;
     }
 
+    /**
+     * The compute factory that the builders of this factory use. A reader that already decodes into compute blocks can build its
+     * blocks with it and return them as they are, instead of copying them into a builder, and the driver's breaker accounts for them.
+     */
+    public BlockFactory blockFactory() {
+        return factory;
+    }
+
     @Override
     public void adjustBreaker(long delta) throws CircuitBreakingException {
         factory.adjustBreaker(delta);

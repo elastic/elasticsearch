@@ -29,7 +29,6 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
-import org.elasticsearch.core.Releasables;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
@@ -49,13 +48,14 @@ import java.util.List;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
- * Tests the public {@link ParquetPositionalReader} facade, which doc values formats outside ES|QL use to read
- * columns by file-global row position. The file has several row groups, so unsorted and repeated positions
- * cross row group boundaries.
+ * Tests the public {@link ParquetPositionalReader} facade and its {@link ParquetColumnCursor}, which doc values formats
+ * outside ES|QL use to read columns in batches.
  */
 public class ParquetPositionalReaderTests extends ESTestCase {
 
     private static final int ROWS = 600;
+    /** A low-cardinality column, which the writer encodes with a dictionary. */
+    private static final String[] COLORS = { "red", "green", "blue" };
 
     private BlockFactory blockFactory;
 
@@ -71,31 +71,149 @@ public class ParquetPositionalReaderTests extends ESTestCase {
         }
     }
 
-    public void testExtractLongsAndStringsAtUnsortedPositions() throws IOException {
-        long[] positions = { ROWS - 1, 0, 250, 250, 3, 499 };
-        try (ParquetPositionalReader reader = ParquetPositionalReader.open(file(), blockFactory, Settings.EMPTY, null)) {
-            Block[] blocks = reader.extract(new String[] { "id", "name" }, null, positions, blockFactory);
-            try {
-                LongBlock ids = (LongBlock) blocks[0];
-                BytesRefBlock names = (BytesRefBlock) blocks[1];
-                assertThat(ids.getPositionCount(), equalTo(positions.length));
-                for (int i = 0; i < positions.length; i++) {
-                    assertThat(ids.getLong(ids.getFirstValueIndex(i)), equalTo(positions[i] * 7));
-                    assertThat(
-                        names.getBytesRef(names.getFirstValueIndex(i), new BytesRef()).utf8ToString(),
-                        equalTo("name-" + positions[i])
-                    );
+    /**
+     * A cursor reads the rows it is asked for, sparse or dense, in one call per batch, and moves past them. The group has several
+     * pages, so the rows of one read lie in different pages, and the pages between them are skipped.
+     */
+    public void testCursorReadsAskedRows() throws IOException {
+        for (CompressionCodecName codec : new CompressionCodecName[] { CompressionCodecName.UNCOMPRESSED, CompressionCodecName.SNAPPY }) {
+            try (
+                ParquetPositionalReader reader = ParquetPositionalReader.open(
+                    file(codec, 1024L * 1024, 256),
+                    blockFactory,
+                    Settings.EMPTY,
+                    null
+                )
+            ) {
+                try (ParquetColumnCursor ids = reader.openCursor("id", 0, 3); ParquetColumnCursor names = reader.openCursor("name", 0, 3)) {
+                    int[] rows = { 3, 4, 40, 299, 300, 301, 550 };
+                    try (
+                        Block idBlock = ids.read(rows, 0, rows.length, blockFactory);
+                        Block nameBlock = names.read(rows, 0, rows.length, blockFactory)
+                    ) {
+                        assertThat(longs((LongBlock) idBlock), equalTo(expectedIds(rows)));
+                        BytesRefBlock strings = (BytesRefBlock) nameBlock;
+                        for (int i = 0; i < rows.length; i++) {
+                            assertThat(
+                                strings.getBytesRef(strings.getFirstValueIndex(i), new BytesRef()).utf8ToString(),
+                                equalTo("name-" + rows[i])
+                            );
+                        }
+                    }
+                    assertThat(ids.position(), equalTo(551));
+                    // a dense read continues where the sparse one ended
+                    try (Block rest = ids.readRange(551, ROWS - 551, blockFactory)) {
+                        assertThat(longs((LongBlock) rest), equalTo(expectedIds(551, ROWS)));
+                    }
                 }
-            } finally {
-                Releasables.close(blocks);
             }
         }
     }
 
-    public void testPositionOutOfRangeFails() throws IOException {
-        try (ParquetPositionalReader reader = ParquetPositionalReader.open(file(), blockFactory, Settings.EMPTY, null)) {
-            expectThrows(RuntimeException.class, () -> reader.extract(new String[] { "id" }, null, new long[] { ROWS }, blockFactory));
+    /** A dense read of a range that starts after the cursor skips the rows before it. */
+    public void testCursorReadRangeSkipsToItsStart() throws IOException {
+        try (
+            ParquetPositionalReader reader = ParquetPositionalReader.open(
+                file(CompressionCodecName.SNAPPY, 1024L * 1024, 256),
+                blockFactory,
+                Settings.EMPTY,
+                null
+            )
+        ) {
+            try (ParquetColumnCursor ids = reader.openCursor("id", 0, 0)) {
+                try (Block first = ids.readRange(10, 5, blockFactory)) {
+                    assertThat(longs((LongBlock) first), equalTo(expectedIds(10, 15)));
+                }
+                try (Block second = ids.readRange(400, 30, blockFactory)) {
+                    assertThat(longs((LongBlock) second), equalTo(expectedIds(400, 430)));
+                }
+            }
         }
+    }
+
+    /** Rows before the cursor, or after the group, are refused: a step back needs a new cursor. */
+    public void testCursorRefusesRowsOutsideItsRange() throws IOException {
+        try (ParquetPositionalReader reader = ParquetPositionalReader.open(file(), blockFactory, Settings.EMPTY, null)) {
+            int groupRows = Math.toIntExact(reader.footer().getBlocks().get(0).getRowCount());
+            expectThrows(IllegalArgumentException.class, () -> reader.openCursor("id", 0, groupRows));
+            try (ParquetColumnCursor ids = reader.openCursor("id", 0, 2)) {
+                expectThrows(IllegalArgumentException.class, () -> ids.read(new int[] { 1 }, 0, 1, blockFactory));
+                expectThrows(IllegalArgumentException.class, () -> ids.read(new int[] { groupRows }, 0, 1, blockFactory));
+                ids.read(new int[] { 2 }, 0, 1, blockFactory).close();
+                expectThrows(IllegalArgumentException.class, () -> ids.readRange(2, 1, blockFactory));
+            }
+        }
+    }
+
+    /** A filter returns the rows of the range whose value matches, relative to the start of the range. */
+    public void testCursorFilter() throws IOException {
+        try (
+            ParquetPositionalReader reader = ParquetPositionalReader.open(
+                file(CompressionCodecName.SNAPPY, 1024L * 1024, 256),
+                blockFactory,
+                Settings.EMPTY,
+                null
+            )
+        ) {
+            try (ParquetColumnCursor names = reader.openCursor("name", 0, 0)) {
+                int[] matches = new int[100];
+                int found = names.filter(100, 100, value -> value.utf8ToString().endsWith("7"), matches, blockFactory);
+                List<Integer> rows = new ArrayList<>();
+                for (int i = 0; i < found; i++) {
+                    rows.add(100 + matches[i]);
+                }
+                List<Integer> expected = new ArrayList<>();
+                for (int row = 100; row < 200; row++) {
+                    if (row % 10 == 7) {
+                        expected.add(row);
+                    }
+                }
+                assertThat(rows, equalTo(expected));
+                assertThat(names.position(), equalTo(200));
+            }
+        }
+    }
+
+    /** On a dictionary-encoded column the filter asks the predicate once for each distinct value, not once for each row. */
+    public void testCursorFilterEvaluatesADictionaryEntryOnce() throws IOException {
+        try (
+            ParquetPositionalReader reader = ParquetPositionalReader.open(
+                file(CompressionCodecName.SNAPPY, 1024L * 1024, 256),
+                blockFactory,
+                Settings.EMPTY,
+                null
+            )
+        ) {
+            try (ParquetColumnCursor colors = reader.openCursor("color", 0, 0)) {
+                int[] matches = new int[ROWS];
+                int[] calls = new int[1];
+                int found = colors.filter(0, ROWS, value -> {
+                    calls[0]++;
+                    return value.utf8ToString().equals("green");
+                }, matches, blockFactory);
+                assertThat(found, equalTo(ROWS / COLORS.length));
+                for (int i = 0; i < found; i++) {
+                    assertThat(matches[i] % COLORS.length, equalTo(1));
+                }
+                assertThat("one call for each distinct value of each page", calls[0] <= COLORS.length * 10, equalTo(true));
+            }
+        }
+    }
+
+    private static List<Long> longs(LongBlock block) {
+        List<Long> values = new ArrayList<>();
+        for (int i = 0; i < block.getPositionCount(); i++) {
+            values.add(block.getLong(block.getFirstValueIndex(i)));
+        }
+        return values;
+    }
+
+    private static List<Long> expectedIds(int[] rows) {
+        List<Long> ids = new ArrayList<>();
+        for (int row : rows) {
+            ids.add(row * 7L);
+        }
+        return ids;
     }
 
     /**
@@ -207,6 +325,9 @@ public class ParquetPositionalReaderTests extends ESTestCase {
             .required(PrimitiveType.PrimitiveTypeName.BINARY)
             .as(LogicalTypeAnnotation.stringType())
             .named("name")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("color")
             .named("rows");
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         SimpleGroupFactory factory = new SimpleGroupFactory(schema);
@@ -221,7 +342,9 @@ public class ParquetPositionalReaderTests extends ESTestCase {
                 .build()
         ) {
             for (long i = 0; i < ROWS; i++) {
-                writer.write(factory.newGroup().append("id", i * 7).append("name", "name-" + i));
+                writer.write(
+                    factory.newGroup().append("id", i * 7).append("name", "name-" + i).append("color", COLORS[(int) (i % COLORS.length)])
+                );
             }
         }
         byte[] data = out.toByteArray();

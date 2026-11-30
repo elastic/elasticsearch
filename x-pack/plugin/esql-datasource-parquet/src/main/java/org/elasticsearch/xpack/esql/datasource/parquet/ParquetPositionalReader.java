@@ -11,15 +11,12 @@ import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.NodeByteBudgetService;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
-import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
@@ -30,22 +27,24 @@ import java.util.List;
 import java.util.function.Consumer;
 
 /**
- * Public entry point for reading Parquet columns by file-global row position, for plugins that extend this one.
+ * Public entry point for reading the columns of a Parquet file, for plugins that extend this one, such as a Lucene doc values
+ * format. It gives them the decoding, coalesced I/O and type coercion of the ES|QL reader without an ES|QL scan.
  * <p>
- * The ES|QL reader only builds its positional {@link ColumnExtractor} from a running scan, and the implementation is
- * package-private. This facade builds one directly from a {@link StorageObject}, so that a consumer outside ES|QL
- * (for example a Lucene doc values format) can use the same decoding, coalesced I/O and type coercion without a
- * scan. It stays thin on purpose: every behavior comes from {@link ParquetColumnExtractor}.
+ * The way to read is a {@link ParquetColumnCursor}: one column of one row group, forward only, with a batch {@code read} of the
+ * rows the caller wants and a one-pass {@code filter}. A cursor decodes each page once, whether the caller asks for every row of
+ * it or a few, so there is no separate path for isolated rows.
  * <p>
- * Threading: like the extractor, an instance is not thread-safe. Use one instance per thread, and close it to
- * release the owned footer and the format reader.
+ * Threading: an instance is not thread-safe. Use one instance per thread, and close it to release the format reader if this
+ * instance created it.
  */
 public final class ParquetPositionalReader implements Closeable {
+
+    private static final int CURSOR_SCAN_BATCH_SIZE = 4096;
 
     private final StorageObject storageObject;
     private final ParquetFormatReader formatReader;
     private final ParquetMetadata footer;
-    private final ColumnExtractor extractor;
+    private final long rowCount;
     @Nullable
     private final Consumer<String> warningSink;
     /** Whether {@link #close()} closes the format reader: only when this reader created it. */
@@ -55,7 +54,6 @@ public final class ParquetPositionalReader implements Closeable {
         StorageObject storageObject,
         ParquetFormatReader formatReader,
         ParquetMetadata footer,
-        ColumnExtractor extractor,
         @Nullable Consumer<String> warningSink,
         boolean ownsFormatReader
     ) {
@@ -63,8 +61,12 @@ public final class ParquetPositionalReader implements Closeable {
         this.storageObject = storageObject;
         this.formatReader = formatReader;
         this.footer = footer;
-        this.extractor = extractor;
         this.warningSink = warningSink;
+        long rows = 0;
+        for (BlockMetaData block : footer.getBlocks()) {
+            rows += block.getRowCount();
+        }
+        this.rowCount = rows;
     }
 
     /**
@@ -82,7 +84,7 @@ public final class ParquetPositionalReader implements Closeable {
         }
     }
 
-    /** Opens a positional reader over one Parquet file, reading the footer first. See the overload that takes a footer. */
+    /** Opens a reader over one Parquet file, reading the footer first. See the overload that takes a footer. */
     public static ParquetPositionalReader open(
         StorageObject storageObject,
         BlockFactory blockFactory,
@@ -93,7 +95,7 @@ public final class ParquetPositionalReader implements Closeable {
     }
 
     /**
-     * Opens a positional reader over one Parquet file with a footer that the caller already read.
+     * Opens a reader over one Parquet file with a footer that the caller already read.
      *
      * @param storageObject the file; the caller keeps ownership and closes it after this reader
      * @param blockFactory  supplies the circuit breaker that charges the I/O buffers
@@ -108,17 +110,15 @@ public final class ParquetPositionalReader implements Closeable {
         Settings settings,
         @Nullable Consumer<String> warningSink,
         ParquetMetadata footer
-    ) throws IOException {
-        ParquetFormatReader formatReader = new ParquetFormatReader(settings, blockFactory);
-        ParquetPositionalReader reader = open(storageObject, formatReader, footer, warningSink);
-        return new ParquetPositionalReader(storageObject, formatReader, footer, reader.extractor, warningSink, true);
+    ) {
+        return new ParquetPositionalReader(storageObject, new ParquetFormatReader(settings, blockFactory), footer, warningSink, true);
     }
 
     /**
-     * Opens a positional reader that shares a {@link ParquetFormatReader} with other readers. The format reader holds the caches of
-     * parsed footers and of footer bytes, which a large footer makes expensive to rebuild, and it is built to be shared by concurrent
+     * Opens a reader that shares a {@link ParquetFormatReader} with other readers. The format reader holds the caches of parsed
+     * footers and of footer bytes, which a large footer makes expensive to rebuild, and it is built to be shared by concurrent
      * readers. A caller that opens many readers over one file, such as a doc values producer, creates one format reader and passes it
-     * to each, and the footer is then parsed once for all of them instead of once for each forward scan.
+     * to each, and the footer is then parsed once for all of them instead of once for each cursor.
      *
      * @param formatReader a reader from {@link #newFormatReader}; this reader does not close it
      */
@@ -128,28 +128,26 @@ public final class ParquetPositionalReader implements Closeable {
         ParquetMetadata footer,
         @Nullable Consumer<String> warningSink
     ) {
-        // PERMISSIVE: a value that cannot be read becomes null with a warning, as the ES|QL default does.
-        ColumnExtractor extractor = new ParquetColumnExtractor(storageObject, formatReader, footer, ErrorPolicy.PERMISSIVE, warningSink);
-        return new ParquetPositionalReader(storageObject, formatReader, footer, extractor, warningSink, false);
+        return new ParquetPositionalReader(storageObject, formatReader, footer, warningSink, false);
     }
 
     /**
      * Creates the format reader that readers of one file share, see
      * {@link #open(StorageObject, ParquetFormatReader, ParquetMetadata, Consumer)}.
      *
-     * <p>The reader gets a byte budget that never refuses. A forward scan asks the node's I/O byte budget for a ticket per row group
-     * and keeps it until the scan is closed. The ES|QL driver copes with a full budget by parking and resuming when a ticket is free,
-     * but a caller that reads synchronously, such as a Lucene iterator, can only block, and the threads that hold tickets are blocked
-     * the same way, so a full budget is a deadlock. The price is that the scans of a caller are not limited by the budget, so the caller
+     * <p>The reader gets a byte budget that never refuses. A cursor asks the node's I/O byte budget for a ticket for its row group
+     * and keeps it until it is closed. The ES|QL driver copes with a full budget by parking and resuming when a ticket is free, but a
+     * caller that reads synchronously, such as a Lucene iterator, can only block, and the threads that hold tickets are blocked the
+     * same way, so a full budget is a deadlock. The price is that the cursors of a caller are not limited by the budget, so the caller
      * must bound them itself and must not leave them open.
      */
     public static ParquetFormatReader newFormatReader(Settings settings, BlockFactory blockFactory) {
         return new ParquetFormatReader(settings, blockFactory, new NodeByteBudgetService(Long.MAX_VALUE / 4));
     }
 
-    /** Number of rows in the file; valid positions are {@code 0 .. rowCount() - 1}. */
+    /** Number of rows in the file. */
     public long rowCount() {
-        return extractor.rowCount();
+        return rowCount;
     }
 
     /** The file footer, for callers that need the schema or row group statistics. */
@@ -158,35 +156,34 @@ public final class ParquetPositionalReader implements Closeable {
     }
 
     /**
-     * Reads the given columns at the given file-global row positions. Row {@code i} of every returned block holds the
-     * value at {@code positions[i]}. Positions may be unsorted and may repeat. The caller owns the returned blocks and
-     * must close them.
-     *
-     * @param targetTypes the ES|QL type to coerce each column to, or {@code null} to keep the file's own type
-     */
-    public Block[] extract(String[] columnNames, @Nullable DataType[] targetTypes, long[] positions, BlockFactory blockFactory)
-        throws IOException {
-        return extractor.extract(columnNames, targetTypes, positions, blockFactory);
-    }
-
-    /**
-     * Scans one column of one row group forward, one page of at most {@code batchSize} rows at a time. This is the path for reading many
-     * consecutive rows: it decodes each page once, where {@link #extract} pays about one pass over the column chunk for every call,
-     * because a positional read cannot keep decoder state between calls. The pages hold the consecutive rows of the row group in file
-     * order, so the first page starts at the first row of the group. The caller owns the iterator and the pages it returns.
+     * Opens a cursor over one column of one row group, at the row {@code startRow} of the group. The pages that lie wholly before
+     * that row are not decompressed. The caller owns the cursor and must close it.
      *
      * @param rowGroup the index of the row group in {@link #footer()}
+     * @param startRow the row of the group that the first read may start at
      */
-    public CloseableIterator<Page> scanRowGroup(String column, int rowGroup, int batchSize) throws IOException {
-        return scanRowGroup(column, rowGroup, 0L, batchSize);
+    public ParquetColumnCursor openCursor(String column, int rowGroup, int startRow) throws IOException {
+        int groupRows = Math.toIntExact(footer.getBlocks().get(rowGroup).getRowCount());
+        if (startRow < 0 || startRow >= groupRows) {
+            throw new IllegalArgumentException(
+                "row [" + startRow + "] is outside row group [" + rowGroup + "] of [" + groupRows + "] rows"
+            );
+        }
+        // The batch size only bounds the scan's own batches, which a cursor does not use: it reads the rows it is asked for.
+        CloseableIterator<Page> scan = scanRowGroup(column, rowGroup, startRow, CURSOR_SCAN_BATCH_SIZE);
+        if (scan instanceof OptimizedParquetColumnIterator optimized) {
+            return new ParquetColumnCursor(optimized, rowGroup, groupRows, startRow);
+        }
+        scan.close();
+        throw new UnsupportedOperationException("column [" + column + "] cannot be read by a cursor, its scan is [" + scan + "]");
     }
 
     /**
-     * Like {@link #scanRowGroup(String, int, int)}, but the scan starts at the row {@code startRow} of the group: the pages before it
-     * are not decoded and not returned, and the pages that lie wholly before it are not even decompressed. The first page holds the row
-     * {@code startRow} as its first row. A reader that serves a slice of a row group from a file without a column index uses this, so
-     * that the start of the group costs a header for each page and not a decode.
+     * Scans one column of one row group forward, one batch of at most {@code batchSize} rows at a time, starting at the row
+     * {@code startRow} of the group. The pages before it are not decoded and not returned, and the pages that lie wholly before it
+     * are not even decompressed. The caller owns the iterator and the pages it returns.
      *
+     * @param rowGroup the index of the row group in {@link #footer()}
      * @param startRow the row of the group to start at, {@code 0} for the first row; a row beyond the group gives an empty scan
      */
     public CloseableIterator<Page> scanRowGroup(String column, int rowGroup, long startRow, int batchSize) throws IOException {
@@ -205,12 +202,8 @@ public final class ParquetPositionalReader implements Closeable {
 
     @Override
     public void close() throws IOException {
-        try {
-            extractor.close();
-        } finally {
-            if (ownsFormatReader) {
-                formatReader.close();
-            }
+        if (ownsFormatReader) {
+            formatReader.close();
         }
     }
 }

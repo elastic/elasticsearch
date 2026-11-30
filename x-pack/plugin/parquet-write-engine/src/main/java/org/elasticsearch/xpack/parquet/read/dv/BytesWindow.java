@@ -95,12 +95,7 @@ final class BytesWindow extends ColumnWindow {
     }
 
     @Override
-    protected int scanAfterLoads() {
-        return 1;
-    }
-
-    @Override
-    protected DecodedPageCache.ColumnPage decode(Block block, int blockOffset, int count, int startDoc, @Nullable boolean[] present) {
+    protected DecodedPageCache.ColumnPage decode(Block block, int count, int startDoc, @Nullable boolean[] present) {
         if (block.areAllValuesNull()) {
             return new BytesPage(startDoc, count, present, new byte[0], new int[count + 1], null);
         }
@@ -117,17 +112,11 @@ final class BytesWindow extends ColumnWindow {
         }
         OrdinalBytesRefBlock ordinalBlock = strings.asOrdinals();
         return ordinalBlock != null
-            ? decodeOrdinals(ordinalBlock, blockOffset, count, startDoc, present)
-            : decodePlain(strings, blockOffset, count, startDoc, present);
+            ? decodeOrdinals(ordinalBlock, count, startDoc, present)
+            : decodePlain(strings, count, startDoc, present);
     }
 
-    private DecodedPageCache.ColumnPage decodePlain(
-        BytesRefBlock strings,
-        int blockOffset,
-        int count,
-        int startDoc,
-        @Nullable boolean[] present
-    ) {
+    private DecodedPageCache.ColumnPage decodePlain(BytesRefBlock strings, int count, int startDoc, @Nullable boolean[] present) {
         int[] offsets = new int[count + 1];
         boolean single = strings.mayHaveMultivaluedFields() == false;
         BytesRef scratch = new BytesRef();
@@ -135,7 +124,7 @@ final class BytesWindow extends ColumnWindow {
         int total = 0;
         for (int i = 0; i < count; i++) {
             if (present == null || present[i]) {
-                int index = single ? strings.getFirstValueIndex(blockOffset + i) : NumericWindow.singleValueIndex(strings, blockOffset + i);
+                int index = single ? strings.getFirstValueIndex(i) : NumericWindow.singleValueIndex(strings, i);
                 int length = strings.getBytesRef(index, scratch).length;
                 total += length;
                 offsets[i + 1] = length;
@@ -146,7 +135,7 @@ final class BytesWindow extends ColumnWindow {
         for (int i = 0; i < count; i++) {
             int length = offsets[i + 1];
             if (length > 0) {
-                int index = single ? strings.getFirstValueIndex(blockOffset + i) : NumericWindow.singleValueIndex(strings, blockOffset + i);
+                int index = single ? strings.getFirstValueIndex(i) : NumericWindow.singleValueIndex(strings, i);
                 BytesRef value = strings.getBytesRef(index, scratch);
                 System.arraycopy(value.bytes, value.offset, bytes, used, length);
                 used += length;
@@ -156,13 +145,7 @@ final class BytesWindow extends ColumnWindow {
         return new BytesPage(startDoc, count, present, bytes, offsets, null);
     }
 
-    private DecodedPageCache.ColumnPage decodeOrdinals(
-        OrdinalBytesRefBlock block,
-        int blockOffset,
-        int count,
-        int startDoc,
-        @Nullable boolean[] present
-    ) {
+    private DecodedPageCache.ColumnPage decodeOrdinals(OrdinalBytesRefBlock block, int count, int startDoc, @Nullable boolean[] present) {
         IntBlock ordinalValues = block.getOrdinalsBlock();
         BytesRefVector dictionary = block.getDictionaryVector();
         int dictionarySize = dictionary.getPositionCount();
@@ -176,9 +159,7 @@ final class BytesWindow extends ColumnWindow {
         int used = 0;
         for (int i = 0; i < count; i++) {
             if (present == null || present[i]) {
-                int index = single
-                    ? ordinalValues.getFirstValueIndex(blockOffset + i)
-                    : NumericWindow.singleValueIndex(ordinalValues, blockOffset + i);
+                int index = single ? ordinalValues.getFirstValueIndex(i) : NumericWindow.singleValueIndex(ordinalValues, i);
                 int entry = ordinalValues.getInt(index);
                 int id = remap[entry];
                 if (id < 0) {

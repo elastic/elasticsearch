@@ -11,11 +11,11 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
-import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.Weight;
+import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.junit.After;
 import org.junit.Before;
@@ -70,7 +70,7 @@ public class SparseWindowsTests extends ComputeTestCase {
 
     public void testAnExpressionAloneRunsEveryWindow() throws IOException {
         WindowCounter windows = new WindowCounter();
-        collect(new MatchAllDocsQuery(), windows, 100);
+        collect(Queries.ALL_DOCS_INSTANCE, windows, 100);
 
         int expectedWindows = 0;
         for (LeafReaderContext leaf : index.reader.leaves()) {

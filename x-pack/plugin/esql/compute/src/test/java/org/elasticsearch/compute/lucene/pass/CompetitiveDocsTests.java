@@ -9,9 +9,9 @@ package org.elasticsearch.compute.lucene.pass;
 
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.DocIdSetIterator;
-import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Weight;
+import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.junit.After;
@@ -133,7 +133,7 @@ public class CompetitiveDocsTests extends ComputeTestCase {
     }
 
     private int run(LeafReaderContext leaf, PassStage stage, DocIdSetIterator competitive, TreeSet<Integer> collected) throws IOException {
-        Weight weight = index.searcher.createWeight(index.searcher.rewrite(new MatchAllDocsQuery()), ScoreMode.COMPLETE_NO_SCORES, 1f);
+        Weight weight = index.searcher.createWeight(index.searcher.rewrite(Queries.ALL_DOCS_INSTANCE), ScoreMode.COMPLETE_NO_SCORES, 1f);
         try (PassBatches batches = new PassBatches(weight, SourcePass.of(stage), randomFrom(37, 64, 128, 4096))) {
             batches.prepare(leaf);
             return batches.run(leaf, leaf.reader().getLiveDocs(), 0, DocIdSetIterator.NO_MORE_DOCS, competitive, (passing, carried) -> {

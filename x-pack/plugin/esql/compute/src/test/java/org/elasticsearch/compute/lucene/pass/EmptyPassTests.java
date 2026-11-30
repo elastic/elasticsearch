@@ -8,9 +8,9 @@
 package org.elasticsearch.compute.lucene.pass;
 
 import org.apache.lucene.index.LeafReaderContext;
-import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Weight;
+import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.DocBlock;
 import org.elasticsearch.compute.data.DocVector;
@@ -93,7 +93,7 @@ public class EmptyPassTests extends ComputeTestCase {
 
     public void testEveryLiveDocIsHandedOverWindowByWindowAndNothingIsLoaded() throws IOException {
         SourcePassFixture.Columns columns = new SourcePassFixture.Columns(blockFactory());
-        Weight weight = index.searcher.createWeight(index.searcher.rewrite(new MatchAllDocsQuery()), ScoreMode.COMPLETE_NO_SCORES, 1f);
+        Weight weight = index.searcher.createWeight(index.searcher.rewrite(Queries.ALL_DOCS_INSTANCE), ScoreMode.COMPLETE_NO_SCORES, 1f);
         TreeSet<Integer> collected = new TreeSet<>();
         int windows = 0;
         int windowSize = randomFrom(37, 64, 128);
@@ -121,7 +121,7 @@ public class EmptyPassTests extends ComputeTestCase {
     private LuceneSourceOperator.Factory operator(DataPartitioning partitioning, int limit, int maxPageSize, BlockFactory factory) {
         return PassOperators.factory(
             shard,
-            new MatchAllDocsQuery(),
+            Queries.ALL_DOCS_INSTANCE,
             new PassSource(
                 (driver, shardIndex) -> new SourcePass(
                     new AndStage(),

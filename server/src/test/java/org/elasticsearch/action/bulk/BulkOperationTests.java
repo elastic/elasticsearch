@@ -62,6 +62,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.escf.EscfBatch;
+import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -77,6 +78,7 @@ import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.RandomObjects;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.client.NoOpNodeClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -91,6 +93,7 @@ import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -446,6 +449,69 @@ public class BulkOperationTests extends ESTestCase {
         BatchResult result = runBatchBulk(scenario, clusterState);
         assertThat(scenario.toString(), result.batchShards(), equalTo(dispatchedShards(scenario)));
         assertExpectedBatchItems(scenario, result.response());
+    }
+
+    /**
+     * The coordinating node keeps the elements of a mapped float vector in 4-byte FLOAT children only once every node reads them:
+     * while a node of an older transport version that does support batch indexing is in the cluster, the shard batch keeps them in
+     * 8-byte DOUBLE children.
+     */
+    public void testFloatVectorElementsNeedEveryNode() {
+        assumeTrue("batch indexing requires the batch_indexing feature flag", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+        IndexMetadata vectorIndex = IndexMetadata.builder("vector_index")
+            .settings(
+                settings(IndexVersion.current()).put(IndexSettings.BATCH_INDEXING.getKey(), true)
+                    .put(IndexSettings.INDEX_MAPPING_EXCLUDE_SOURCE_VECTORS_SETTING.getKey(), true)
+            )
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .putMapping("""
+                {"_doc":{"properties":{"vec":{"type":"dense_vector","dims":3}}}}""")
+            .build();
+        BatchIndexingEnabled batchEnabled = new BatchIndexingEnabled(
+            ClusterSettings.createBuiltInClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true).build())
+        );
+        for (boolean everyNodeReadsFloats : new boolean[] { true, false }) {
+            TransportVersion otherNode = everyNodeReadsFloats
+                ? TransportVersion.current()
+                : TransportVersionUtils.getPreviousVersion(BulkBatchEncoders.ESCF_FLOAT_ARRAY_COLUMN);
+            assertTrue(otherNode.supports(BulkShardRequest.BULK_SHARD_ESCF_BATCH));
+            ClusterState state = ClusterState.builder(ClusterName.DEFAULT)
+                .putCompatibilityVersions("node", TransportVersion.current(), Map.of())
+                .putCompatibilityVersions("other-node", otherNode, Map.of())
+                .putProjectMetadata(ProjectMetadata.builder(projectId).put(vectorIndex, false).build())
+                .build();
+            BulkRequest bulkRequest = new BulkRequest();
+            bulkRequest.add(new IndexRequest("vector_index").id("1").source("{\"vec\":[0.1,0.2,0.3]}", XContentType.JSON));
+            List<Byte> elementKinds = Collections.synchronizedList(new ArrayList<>());
+            NodeClient client = getNodeClient((request, listener) -> {
+                assertNotNull("the bulk is batch-indexed", request.getBulkShardBatch());
+                EscfBatch batch = (EscfBatch) request.getBulkShardBatch().getBatch();
+                for (int c = 0; c < batch.schema().leafCount(); c++) {
+                    if (batch.schema().getFullPath(c).equals("vec")) {
+                        elementKinds.add(batch.column(c).leafValueKind());
+                    }
+                }
+                acceptAllShardWrites().accept(request, listener);
+            });
+            BulkResponse response = safeAwait(
+                l -> newBulkOperation(
+                    state,
+                    client,
+                    bulkRequest,
+                    new AtomicArray<>(bulkRequest.numberOfActions()),
+                    mockObserver(state),
+                    l,
+                    new FailureStoreDocumentConverter(),
+                    DataStreamFailureStoreSettings.create(ClusterSettings.createBuiltInClusterSettings()),
+                    true,
+                    batchEnabled
+                ).run()
+            );
+            assertFalse(response.hasFailures());
+            byte expected = everyNodeReadsFloats ? EscfColumnKind.FLOAT : EscfColumnKind.DOUBLE;
+            assertEquals("every node reads floats: " + everyNodeReadsFloats, List.of(expected), elementKinds);
+        }
     }
 
     /** A pre-built batch is scattered into per-shard batches, and both it and the shard batches are released. */

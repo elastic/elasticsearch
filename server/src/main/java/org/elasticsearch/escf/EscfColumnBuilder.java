@@ -588,9 +588,10 @@ public final class EscfColumnBuilder implements Releasable {
                 ab.appendFloatBits(bits);
                 return;
             }
-            heterogeneousArrayElement(SourceValueType.FLOAT, bits, Float.intBitsToFloat(bits), null, 0, 0);
+            // a union keeps the element widened to a DOUBLE, as it did before FLOAT children existed
+            heterogeneousArrayElement(SourceValueType.DOUBLE, 0L, Float.intBitsToFloat(bits), null, 0, 0);
         } else {
-            appendUnionArrayElement(SourceValueType.FLOAT, bits, Float.intBitsToFloat(bits), null, 0, 0);
+            appendUnionArrayElement(SourceValueType.DOUBLE, 0L, Float.intBitsToFloat(bits), null, 0, 0);
         }
     }
 
@@ -849,8 +850,6 @@ public final class EscfColumnBuilder implements Releasable {
         switch (typeByte) {
             case SourceValueType.LONG -> union.slotLongLE(longBits);
             case SourceValueType.DOUBLE -> union.slotLongLE(Double.doubleToRawLongBits(dbl));
-            // longBits carries the raw float bits, see appendFloatBits
-            case SourceValueType.FLOAT -> union.slotIntLE((int) longBits);
             case SourceValueType.STRING, SourceValueType.BINARY -> {
                 union.slotIntLE(len);
                 union.slotBytes(bytes, off, len);
@@ -902,7 +901,11 @@ public final class EscfColumnBuilder implements Releasable {
             } else {
                 union.beginInlineSlot(SourceValueType.FIXED_ARRAY);
                 union.slotByte(elemType);
-                if (width > 0) {
+                if (ab.childKind == EscfColumnKind.FLOAT) {
+                    for (int e = from; e < to; e++) {
+                        union.slotLongLE(widenedFloat(childBytes, e));
+                    }
+                } else if (width > 0) {
                     union.slotSlice(childBytes, from * width, (to - from) * width);
                 } else {
                     for (int e = from; e < to; e++) {
@@ -931,7 +934,9 @@ public final class EscfColumnBuilder implements Releasable {
         int to = ab.elemCount;
         for (int e = from; e < to; e++) {
             union.slotByte(elemType);
-            if (width > 0) {
+            if (ab.childKind == EscfColumnKind.FLOAT) {
+                union.slotLongLE(widenedFloat(childBytes, e));
+            } else if (width > 0) {
                 union.slotSlice(childBytes, e * width, width);
             } else {
                 int bf = ab.childOffsets[e];
@@ -956,11 +961,21 @@ public final class EscfColumnBuilder implements Releasable {
         };
     }
 
+    /**
+     * The raw bits of element {@code e} of a FLOAT child, widened to a double. A FLOAT child rewritten to a union keeps its
+     * elements as the DOUBLEs it held before FLOAT children existed, so that the union, and the row sizes estimated from it, are
+     * the same whichever child kind the encoder used.
+     */
+    private static long widenedFloat(BytesReference childBytes, int e) {
+        return Double.doubleToRawLongBits(Float.intBitsToFloat(childBytes.getIntLE(e * Float.BYTES)));
+    }
+
     private static byte childInlineType(byte childKind) {
         return switch (childKind) {
             case EscfColumnKind.LONG -> SourceValueType.LONG;
             case EscfColumnKind.DOUBLE -> SourceValueType.DOUBLE;
-            case EscfColumnKind.FLOAT -> SourceValueType.FLOAT;
+            // A union keeps the elements of a FLOAT child widened to DOUBLEs (see widenedFloat)
+            case EscfColumnKind.FLOAT -> SourceValueType.DOUBLE;
             case EscfColumnKind.STRING -> SourceValueType.STRING;
             case EscfColumnKind.BINARY -> SourceValueType.BINARY;
             default -> throw new AssertionError("not a columnar array child kind: " + EscfColumnKind.name(childKind));
@@ -1729,7 +1744,7 @@ public final class EscfColumnBuilder implements Releasable {
         /** Appends a 4-byte element from its raw float bits. */
         void appendFloatBits(int bits) {
             resolveKind(EscfColumnKind.FLOAT);
-            recordElemOffset();
+            // no element offset: a fixed-width child never reads them (see repeatLastRow and finish)
             writeIntLE(childData, bits);
             childDataLen += Float.BYTES;
             elemCount++;
@@ -1742,16 +1757,10 @@ public final class EscfColumnBuilder implements Releasable {
         void appendFloatBytes(byte[] bytes, int offset, int length) {
             assert length % Float.BYTES == 0 : "float element bytes " + length + " are not a multiple of 4";
             resolveKind(EscfColumnKind.FLOAT);
-            final int elems = length / Float.BYTES;
-            // A fixed child never consults childOffsets past its fences (see repeatLastRow), but keep them as the per-element
-            // appends do, so that every child kind has the same offsets.
-            childOffsets = ensureIntCapacity(childOffsets, elemCount + elems + 1);
-            for (int e = 0; e < elems; e++) {
-                childOffsets[elemCount + e] = childDataLen + e * Float.BYTES;
-            }
+            // no element offsets: a fixed-width child never reads them (see repeatLastRow and finish)
             writeBytes(childData, bytes, offset, length);
             childDataLen += length;
-            elemCount += elems;
+            elemCount += length / Float.BYTES;
         }
 
         private void resolveKind(byte k) {

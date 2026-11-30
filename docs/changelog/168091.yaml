@@ -1,4 +1,4 @@
-area: "Columnar, Vector Search"
+area: Columnar
 issues: []
 pr: 168091
 summary: Store float vector elements in 4 bytes in ESCF

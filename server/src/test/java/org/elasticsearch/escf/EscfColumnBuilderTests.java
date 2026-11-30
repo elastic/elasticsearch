@@ -1516,18 +1516,31 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertEquals(EscfColumnKind.DOUBLE, doubles.finish(1).child().kind());
     }
 
-    /** A FLOAT child rewritten to a union keeps its rows as inline arrays of FLOAT elements. */
+    /**
+     * A FLOAT child rewritten to a union keeps its rows as inline arrays of DOUBLEs, so the union, and the row sizes estimated
+     * from it, are the same as when the arrays were added with {@code addArray} and kept in a DOUBLE child.
+     */
     public void testFloatArrayRewriteToUnion() {
-        EscfColumnBuilder b = builder();
-        b.addFloatArray(SourceValueType.FIXED_ARRAY, packedFloats(1.5f, 0.1f));
-        b.addFloatArray(SourceValueType.FIXED_ARRAY, packedFloats(-2f));
-        b.addNull();
-        EscfColumnData data = b.finish(3);
-        assertEquals(EscfColumnKind.UNION, data.kind());
-        EscfColumn col = EscfColumn.from(data);
+        EscfColumnBuilder floats = builder();
+        EscfColumnBuilder doubles = builder();
+        for (float[] row : new float[][] { { 1.5f, 0.1f }, { -2f } }) {
+            floats.addFloatArray(SourceValueType.FIXED_ARRAY, packedFloats(row));
+            doubles.addArray(SourceValueType.FIXED_ARRAY, packedFloats(row));
+        }
+        floats.addNull();
+        doubles.addNull();
+        EscfColumnData floatData = floats.finish(3);
+        EscfColumnData doubleData = doubles.finish(3);
+        assertEquals(EscfColumnKind.UNION, floatData.kind());
+        assertEquals(doubleData.data(), floatData.data());
+        EscfColumn col = EscfColumn.from(floatData);
+        EscfColumn doubleCol = EscfColumn.from(doubleData);
+        for (int r = 0; r < 3; r++) {
+            assertEquals("row " + r, doubleCol.sizeInBytes(r), col.sizeInBytes(r));
+        }
         assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(0));
-        assertEquals(List.of(1.5f, 0.1f), arrayFloats(col, 0));
-        assertEquals(List.of(-2f), arrayFloats(col, 1));
+        assertEquals(List.of(1.5d, (double) 0.1f), arrayDoubles(col, 0));
+        assertEquals(List.of(-2d), arrayDoubles(col, 1));
         assertTrue(col.isNull(2));
     }
 
@@ -1559,13 +1572,14 @@ public class EscfColumnBuilderTests extends ESTestCase {
         EscfColumnData data = b.finish(2);
         assertEquals(EscfColumnKind.UNION, data.kind());
         EscfColumn col = EscfColumn.from(data);
+        // the union keeps the floats widened to DOUBLEs, as it did before FLOAT children existed
         assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(0));
-        assertEquals(List.of(0.5f, -0.75f), arrayFloats(col, 0));
+        assertEquals(List.of(0.5d, -0.75d), arrayDoubles(col, 0));
         assertEquals(SourceValueType.UNION_ARRAY, col.getTypeByte(1));
         ArrayReader r = col.getArrayValue(1);
         assertTrue(r.next());
-        assertEquals(SourceValueType.FLOAT, r.type());
-        assertEquals(3f, r.floatValue(), 0f);
+        assertEquals(SourceValueType.DOUBLE, r.type());
+        assertEquals(3d, r.doubleValue(), 0d);
         assertTrue(r.next());
         assertEquals("x", r.textValue().string());
         assertFalse(r.next());
@@ -1586,6 +1600,16 @@ public class EscfColumnBuilderTests extends ESTestCase {
         while (r.next()) {
             assertEquals(SourceValueType.FLOAT, r.type());
             out.add(r.floatValue());
+        }
+        return out;
+    }
+
+    private static List<Double> arrayDoubles(EscfColumn col, int row) {
+        ArrayReader r = col.getArrayValue(row);
+        List<Double> out = new ArrayList<>();
+        while (r.next()) {
+            assertEquals(SourceValueType.DOUBLE, r.type());
+            out.add(r.doubleValue());
         }
         return out;
     }

@@ -330,7 +330,7 @@ setup:
         index: test_default_regex
         id: "1"
         refresh: true
-        body: { foo: bar }
+        body: { foo: aaaaaaaaaaaaaaaaaaaaa }
 
   - do:
       search:
@@ -347,4 +347,6 @@ setup:
   - gte: { _shards.failed: 1 }
   - match:
       _shards.failures.0.index: /(.*:)?test_short_regex/
-  - length: { aggregations.terms_agg.buckets: 0 }
+  - length: { aggregations.terms_agg.buckets: 1 }
+  - match: { aggregations.terms_agg.buckets.0.key: aaaaaaaaaaaaaaaaaaaaa }
+  - match: { aggregations.terms_agg.buckets.0.doc_count: 1 }

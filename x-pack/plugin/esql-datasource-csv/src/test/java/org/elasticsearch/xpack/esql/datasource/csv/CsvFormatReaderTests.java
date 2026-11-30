@@ -811,6 +811,50 @@ public class CsvFormatReaderTests extends ESTestCase {
         }
     }
 
+    /**
+     * A batch size at or above the external-source default (4,096 rows, or a larger {@code page_size} pragma) shapes the
+     * emitted pages exactly with the direct-to-block path on and off, for CSV and TSV.
+     */
+    public void testLargeBatchSizeShapesPages() throws Exception {
+        int batchSize = randomFrom(4096, 8192);
+        int totalRows = 2 * batchSize + randomIntBetween(1, batchSize - 1);
+        for (String delimiter : List.of(",", "\t")) {
+            StringBuilder text = new StringBuilder("id:long").append(delimiter).append("tag:keyword\n");
+            for (int i = 0; i < totalRows; i++) {
+                text.append(i).append(delimiter).append("tag-").append(i % 7).append('\n');
+            }
+            StorageObject object = createStorageObject(text.toString());
+            for (boolean directBlock : List.of(false, true)) {
+                String desc = "delimiter=[" + delimiter + "] directBlock=" + directBlock;
+                CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withDirectBlockEnabled(directBlock)
+                    .withConfig(Map.of("delimiter", delimiter));
+                FormatReadContext ctx = FormatReadContext.builder()
+                    .firstSplit(true)
+                    .lastSplit(true)
+                    .recordAligned(true)
+                    .batchSize(batchSize)
+                    .build();
+                List<Integer> pageSizes = new ArrayList<>();
+                long nextId = 0;
+                try (CloseableIterator<Page> it = reader.read(object, ctx)) {
+                    while (it.hasNext()) {
+                        Page page = it.next();
+                        try {
+                            pageSizes.add(page.getPositionCount());
+                            LongBlock ids = page.getBlock(0);
+                            for (int p = 0; p < page.getPositionCount(); p++) {
+                                assertEquals(desc, nextId++, ids.getLong(ids.getFirstValueIndex(p)));
+                            }
+                        } finally {
+                            page.releaseBlocks();
+                        }
+                    }
+                }
+                assertEquals(desc, List.of(batchSize, batchSize, totalRows - 2 * batchSize), pageSizes);
+            }
+        }
+    }
+
     /** A BOM that is not the file's first character is ordinary data and stays in the value. */
     public void testBomInsideTheFileIsDataAndSurvives() throws Exception {
         StorageObject object = createStorageObject("id:keyword,name:keyword\n1,alpha\n\uFEFF2,beta\n");

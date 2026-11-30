@@ -225,6 +225,40 @@ public class OrcFormatReaderTests extends ESTestCase {
     }
 
     /**
+     * A batch size at or above the external-source default (4,096 rows, or a larger {@code page_size} pragma) shapes the
+     * emitted pages exactly within one stripe.
+     */
+    public void testLargeBatchSizeShapesPages() throws Exception {
+        int batchSize = randomFrom(4096, 8192);
+        int totalRows = 2 * batchSize + randomIntBetween(1, batchSize - 1);
+        TypeDescription schema = TypeDescription.createStruct()
+            .addField("id", TypeDescription.createLong())
+            .addField("tag", TypeDescription.createString());
+        byte[] orcData = createSingleStripeOrcFile(schema, totalRows, (batch, row, slot) -> {
+            ((LongColumnVector) batch.cols[0]).vector[slot] = row;
+            ((BytesColumnVector) batch.cols[1]).setVal(slot, ("tag-" + (row % 7)).getBytes(StandardCharsets.UTF_8));
+        });
+        OrcFormatReader reader = new OrcFormatReader(blockFactory);
+        List<Integer> pageSizes = new ArrayList<>();
+        long nextId = 0;
+        try (CloseableIterator<Page> iterator = reader.read(createStorageObject(orcData), FormatReadContext.of(null, batchSize))) {
+            while (iterator.hasNext()) {
+                Page page = iterator.next();
+                try {
+                    pageSizes.add(page.getPositionCount());
+                    LongBlock ids = page.getBlock(0);
+                    for (int p = 0; p < page.getPositionCount(); p++) {
+                        assertEquals(nextId++, ids.getLong(ids.getFirstValueIndex(p)));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        assertEquals(List.of(batchSize, batchSize, totalRows - 2 * batchSize), pageSizes);
+    }
+
+    /**
      * Verifies that two separate counter instances do not share state even when using the same reader.
      */
     public void testSiblingQueryReadersHaveIsolatedCounters() throws Exception {
@@ -3081,6 +3115,43 @@ public class OrcFormatReaderTests extends ESTestCase {
             VectorizedRowBatch batch = schema.createRowBatch();
             populator.populate(batch);
             writer.addRowBatch(batch);
+        }
+
+        return Files.readAllBytes(tempFile);
+    }
+
+    /** Sets one row's values at {@code slot} of a write batch. */
+    private interface RowWriter {
+        void write(VectorizedRowBatch batch, int row, int slot);
+    }
+
+    /** Writes {@code rows} rows into one stripe, in write batches of the ORC default size. */
+    private byte[] createSingleStripeOrcFile(TypeDescription schema, int rows, RowWriter rowWriter) throws IOException {
+        var tempFile = createTempFile();
+        Files.delete(tempFile);
+        Path orcPath = new Path(tempFile.toUri());
+
+        Configuration conf = new Configuration(false);
+        conf.set("orc.key.provider", "memory");
+        NoPermissionLocalFileSystem localFs = new NoPermissionLocalFileSystem();
+        localFs.setConf(conf);
+        OrcFile.WriterOptions writerOptions = OrcFile.writerOptions(conf)
+            .setSchema(schema)
+            .fileSystem(localFs)
+            .compress(CompressionKind.NONE);
+
+        try (Writer writer = OrcFile.createWriter(orcPath, writerOptions)) {
+            VectorizedRowBatch batch = schema.createRowBatch();
+            for (int row = 0; row < rows; row++) {
+                rowWriter.write(batch, row, batch.size++);
+                if (batch.size == batch.getMaxSize()) {
+                    writer.addRowBatch(batch);
+                    batch.reset();
+                }
+            }
+            if (batch.size > 0) {
+                writer.addRowBatch(batch);
+            }
         }
 
         return Files.readAllBytes(tempFile);

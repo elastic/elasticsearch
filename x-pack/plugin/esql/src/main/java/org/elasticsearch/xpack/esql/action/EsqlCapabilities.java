@@ -5120,6 +5120,12 @@ public class EsqlCapabilities {
          */
         FIX_TS_GROUP_BY_SAME_DIMENSION_TWICE,
 
+        /**
+         * The usage information for ESQL has a {@code rest_origins} section that splits {@code queries.rest} by the Elastic
+         * product in the {@code X-elastic-product-origin} header.
+         */
+        USAGE_REST_ORIGINS,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

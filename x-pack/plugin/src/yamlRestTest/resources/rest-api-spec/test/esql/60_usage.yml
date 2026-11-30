@@ -838,3 +838,95 @@ took:
   - exists: esql.datasources.config.datasets.changes.by_op.updated
   - exists: esql.datasources.config.datasets.changes.by_op.deleted
   - exists: esql.datasources.config.datasets.changes.by_op.rejected
+
+---
+"Queries by rest origin":
+  - requires:
+      test_runner_features: [ capabilities, headers ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ usage_rest_origins ]
+      reason: "rest_origins splits queries.rest by the X-elastic-product-origin header"
+
+  - do: { xpack.usage: { } }
+  - length: { esql.queries: 3 }
+  - length: { esql.rest_origins: 9 }
+  - set: { esql.queries.rest.total: rest_total }
+  - set: { esql.queries.rest.failed: rest_failed }
+  - set: { esql.rest_origins.kibana.total: kibana_total }
+  - set: { esql.rest_origins.kibana.failed: kibana_failed }
+  - set: { esql.rest_origins.logstash.total: logstash_total }
+  - set: { esql.rest_origins.logstash.failed: logstash_failed }
+  - set: { esql.rest_origins.unknown_origin.total: unknown_total }
+  - set: { esql.rest_origins.unknown_origin.failed: unknown_failed }
+  - set: { esql.rest_origins.no_origin.total: no_origin_total }
+  - set: { esql.rest_origins.no_origin.failed: no_origin_failed }
+  - set: { esql.rest_origins.fleet.total: fleet_total }
+  - set: { esql.rest_origins.fleet.failed: fleet_failed }
+  - set: { esql.rest_origins.observability.total: observability_total }
+  - set: { esql.rest_origins.observability.failed: observability_failed }
+  - set: { esql.rest_origins.connectors.total: connectors_total }
+  - set: { esql.rest_origins.connectors.failed: connectors_failed }
+  - set: { esql.rest_origins.elastic_synthetics.total: elastic_synthetics_total }
+  - set: { esql.rest_origins.elastic_synthetics.failed: elastic_synthetics_failed }
+  - set: { esql.rest_origins.cloud.total: cloud_total }
+  - set: { esql.rest_origins.cloud.failed: cloud_failed }
+
+  - do:
+      headers:
+        X-elastic-product-origin: kibana
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      headers:
+        X-elastic-product-origin: logstash-output-elasticsearch
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM test | STATS m = MAX(does_not_exist)'
+
+  - do:
+      headers:
+        X-elastic-product-origin: cloud
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      headers:
+        X-elastic-product-origin: beats
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do: { xpack.usage: { } }
+  - length: { esql.queries: 3 }
+  - gt: { esql.queries.rest.total: $rest_total }
+  - gt: { esql.queries.rest.failed: $rest_failed }
+  - gt: { esql.rest_origins.kibana.total: $kibana_total }
+  - match: { esql.rest_origins.kibana.failed: $kibana_failed }
+  - gt: { esql.rest_origins.logstash.total: $logstash_total }
+  - gt: { esql.rest_origins.logstash.failed: $logstash_failed }
+  - gt: { esql.rest_origins.unknown_origin.total: $unknown_total }
+  - match: { esql.rest_origins.unknown_origin.failed: $unknown_failed }
+  - gt: { esql.rest_origins.no_origin.total: $no_origin_total }
+  - match: { esql.rest_origins.no_origin.failed: $no_origin_failed }
+  - match: { esql.rest_origins.fleet.total: $fleet_total }
+  - match: { esql.rest_origins.fleet.failed: $fleet_failed }
+  - match: { esql.rest_origins.observability.total: $observability_total }
+  - match: { esql.rest_origins.observability.failed: $observability_failed }
+  - match: { esql.rest_origins.connectors.total: $connectors_total }
+  - match: { esql.rest_origins.connectors.failed: $connectors_failed }
+  - match: { esql.rest_origins.elastic_synthetics.total: $elastic_synthetics_total }
+  - match: { esql.rest_origins.elastic_synthetics.failed: $elastic_synthetics_failed }
+  - gt: { esql.rest_origins.cloud.total: $cloud_total }
+  - match: { esql.rest_origins.cloud.failed: $cloud_failed }

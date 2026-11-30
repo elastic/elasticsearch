@@ -41,6 +41,7 @@ import org.elasticsearch.xpack.core.ml.job.config.DataDescription;
 import org.elasticsearch.xpack.core.ml.job.config.Detector;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.core.ml.job.config.JobState;
+import org.elasticsearch.xpack.core.ml.job.messages.Messages;
 import org.elasticsearch.xpack.ml.MachineLearning;
 import org.elasticsearch.xpack.ml.action.datafeed.TransportStartDatafeedAction.DatafeedTask;
 import org.elasticsearch.xpack.ml.action.datafeed.TransportStartDatafeedActionTests;
@@ -64,8 +65,11 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static org.elasticsearch.xpack.ml.job.task.OpenJobPersistentTasksExecutorTests.addJobTask;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.startsWith;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -215,7 +219,53 @@ public class DatafeedRunnerTests extends ESTestCase {
 
         verify(threadPool, times(1)).executor(MachineLearning.DATAFEED_THREAD_POOL_NAME);
         verify(threadPool, never()).schedule(any(), any(), any(Executor.class));
-        verify(auditor).warning(JOB_ID, "Datafeed lookback retrieved no data");
+        ArgumentCaptor<String> message = ArgumentCaptor.forClass(String.class);
+        verify(auditor).warning(eq(JOB_ID), message.capture());
+        assertThat(message.getValue(), startsWith("Datafeed lookback retrieved no data."));
+        assertThat(message.getValue(), containsString("no complete bucket"));
+        assertThat(message.getValue(), containsString("wider time range"));
+        assertThat(message.getValue(), not(containsString(";")));
+    }
+
+    public void testLookbackOnlyEsqlDatafeedWithNoDataShouldAuditSameMessageAsDsl() throws Exception {
+        Job job = createDatafeedJob().setCreateTime(new Date()).build();
+        DatafeedConfig esqlDatafeed = new DatafeedConfig.Builder(DATAFEED_ID, job.getId()).setEsqlQuery(
+            "FROM logs | STATS c = COUNT(*) BY b = BUCKET(@timestamp, 1 hour)"
+        ).build();
+        givenDatafeedHasNeverRunBefore(job, esqlDatafeed);
+        when(datafeedJob.runLookBack(0L, 60000L)).thenThrow(new DatafeedJob.EmptyDataCountException(0L, false));
+        DatafeedTask task = createDatafeedTask(DATAFEED_ID, 0L, 60000L);
+        datafeedRunner.run(task, false, mockConsumer());
+
+        verify(auditor).warning(JOB_ID, Messages.JOB_AUDIT_DATAFEED_LOOKBACK_NO_DATA);
+    }
+
+    public void testLookbackOnlyStoppedDuringLookbackShouldNotAuditNoData() throws Exception {
+        AtomicBoolean running = new AtomicBoolean(true);
+        when(datafeedJob.isRunning()).thenAnswer(invocation -> running.get());
+        when(datafeedJob.runLookBack(0L, 60000L)).thenAnswer(invocation -> {
+            running.set(false);
+            throw new DatafeedJob.EmptyDataCountException(0L, false);
+        });
+        DatafeedTask task = createDatafeedTask(DATAFEED_ID, 0L, 60000L);
+        datafeedRunner.run(task, false, mockConsumer());
+
+        verify(datafeedJob).runLookBack(0L, 60000L);
+        verify(auditor, never()).warning(eq(JOB_ID), anyString());
+    }
+
+    public void testLookbackOnlyIsolatedDuringLookbackShouldNotAuditNoData() throws Exception {
+        AtomicBoolean isolated = new AtomicBoolean(false);
+        when(datafeedJob.isIsolated()).thenAnswer(invocation -> isolated.get());
+        when(datafeedJob.runLookBack(0L, 60000L)).thenAnswer(invocation -> {
+            isolated.set(true);
+            throw new DatafeedJob.EmptyDataCountException(0L, false);
+        });
+        DatafeedTask task = createDatafeedTask(DATAFEED_ID, 0L, 60000L);
+        datafeedRunner.run(task, false, mockConsumer());
+
+        verify(datafeedJob).runLookBack(0L, 60000L);
+        verify(auditor, never()).warning(eq(JOB_ID), anyString());
     }
 
     public void testStart_GivenNewlyCreatedJobLookback() throws Exception {
@@ -259,7 +309,8 @@ public class DatafeedRunnerTests extends ESTestCase {
         datafeedRunner.run(task, false, handler);
 
         verify(threadPool, times(11)).schedule(any(), any(), any(Executor.class));
-        verify(auditor, times(1)).warning(eq(JOB_ID), anyString());
+        verify(auditor, times(1)).warning(JOB_ID, Messages.JOB_AUDIT_DATAFEED_NO_DATA);
+        verify(auditor, never()).warning(JOB_ID, Messages.JOB_AUDIT_DATAFEED_LOOKBACK_NO_DATA);
     }
 
     public void testRealTime_GivenConsecutiveExtractionFailures_StopsAfterThreshold() throws Exception {

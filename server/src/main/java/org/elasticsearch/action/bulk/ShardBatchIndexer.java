@@ -233,13 +233,13 @@ public final class ShardBatchIndexer {
                         break;
                     }
                     final List<Engine.IndexResult> results = replica.applyIndexOperationBatchOnReplica(engineBatch);
-                    logger.trace("batch indexed [{}] operations on replica shard [{}]", results.size(), replica.shardId());
                     for (Engine.IndexResult result : results) {
                         if (result.getFailure() != null) {
                             throw result.getFailure();
                         }
                         location = TransportWriteAction.locationToSync(location, result.getTranslogLocation(), true);
                     }
+                    logger.trace("batch indexed [{}] operations on replica shard [{}]", results.size(), replica.shardId());
                 }
             }
 

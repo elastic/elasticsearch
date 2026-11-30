@@ -7,9 +7,11 @@
 
 package org.elasticsearch.xpack.stateless.recovery;
 
+import org.apache.http.HttpHost;
 import org.elasticsearch.client.Node;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.ResponseException;
+import org.elasticsearch.client.RestClient;
 import org.elasticsearch.cluster.routing.allocation.RecoveryDirectCancellationService;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
@@ -291,8 +293,12 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
     }
 
     private static String catOutput(Request request) {
+        return catOutput(client(), request);
+    }
+
+    private static String catOutput(RestClient restClient, Request request) {
         try {
-            return new String(client().performRequest(request).getEntity().getContent().readAllBytes(), StandardCharsets.UTF_8);
+            return new String(restClient.performRequest(request).getEntity().getContent().readAllBytes(), StandardCharsets.UTF_8);
         } catch (IOException e) {
             return "failed to get [" + request.getEndpoint() + "]: " + e;
         }
@@ -479,6 +485,16 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
                         final long hits = ((Number) response.evaluate("hits.total.value")).longValue();
                         final long attemptedAfterSearch = attempted.getOrDefault(indexName, 0L);
                         if (hits < ackedBeforeRefresh || hits > attemptedAfterSearch) {
+                            final var message = Strings.format(
+                                "unexpected hit count for [%s]: got [%d], expected between [%d] and [%d]: refresh %s, search %s",
+                                indexName,
+                                hits,
+                                ackedBeforeRefresh,
+                                attemptedAfterSearch,
+                                refresh.evaluate("_shards"),
+                                response.evaluate("_shards")
+                            );
+                            logger.error("--> {}", message);
                             // Each shard has a single searchable copy, so the routing shows which copies served the search
                             // (a relocating copy shows both its source and target). This is a snapshot taken after the search, so
                             // the routing may have changed in between, but it should be accurate in most cases. The node logs show
@@ -486,19 +502,9 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
                             final var shards = new Request("GET", "/_cat/shards/" + indexName);
                             shards.addParameter("v", "true");
                             shards.addParameter("h", "shard,prirep,state,node");
-                            final var message = Strings.format(
-                                "unexpected hit count for [%s]: got [%d], expected between [%d] and [%d]: refresh %s, search %s\n"
-                                    + "shards:\n%s",
-                                indexName,
-                                hits,
-                                ackedBeforeRefresh,
-                                attemptedAfterSearch,
-                                refresh.evaluate("_shards"),
-                                response.evaluate("_shards"),
-                                catOutput(shards)
-                            );
-                            logger.error("--> {}", message);
-                            fail(message);
+                            try (var singleNodeClient = buildSingleNodeClient()) {
+                                fail(message + "\nshards:\n" + catOutput(singleNodeClient, shards));
+                            }
                         }
                         verifiedSearches++;
                     } else {
@@ -525,6 +531,21 @@ public class StatelessManyShardsDataNodeRecoveryRestIT extends ESRestTestCase {
                 incompleteSearches,
                 failedSearches
             );
+        }
+
+        /// Builds a client for a single random node with a short timeout, for best effort requests.
+        private RestClient buildSingleNodeClient() {
+            final var nodes = client().getNodes();
+            final var host = nodes.get(random.nextInt(nodes.size())).getHost();
+            final var settings = Settings.builder()
+                .put(restClientSettings())
+                .put(CLIENT_SOCKET_TIMEOUT, TimeValue.timeValueSeconds(5))
+                .build();
+            try {
+                return buildClient(settings, new HttpHost[] { host });
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
         }
     }
 }

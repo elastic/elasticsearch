@@ -112,7 +112,8 @@ public class EsqlDatafeedQueryValidator {
         String summaryCountField = job.getAnalysisConfig().getSummaryCountFieldName();
         DelayedDataCheckConfig delayedDataCheckConfig = datafeed.getDelayedDataCheckConfig();
         boolean delayedDataCheckEnabled = delayedDataCheckConfig != null && delayedDataCheckConfig.isEnabled();
-        return (Strings.hasText(summaryCountField) && delayedDataCheckEnabled) ? summaryCountField : null;
+        // Only an empty name is unset, as for autodetect and the delayed data counter. A whitespace-only name is a column name.
+        return (Strings.isNullOrEmpty(summaryCountField) == false && delayedDataCheckEnabled) ? summaryCountField : null;
     }
 
     /**
@@ -126,7 +127,6 @@ public class EsqlDatafeedQueryValidator {
         @Nullable String projectRouting,
         String timeField,
         @Nullable String summaryCountField,
-        boolean jobHasSummaryCountField,
         TimeValue bucketSpan,
         @Nullable TimeValue frequency,
         ActionListener<Boolean> listener,
@@ -139,7 +139,6 @@ public class EsqlDatafeedQueryValidator {
             projectRouting,
             timeField,
             summaryCountField,
-            jobHasSummaryCountField,
             bucketSpan,
             frequency,
             Phase.PUT,
@@ -161,7 +160,6 @@ public class EsqlDatafeedQueryValidator {
         @Nullable String projectRouting,
         String timeField,
         @Nullable String summaryCountField,
-        boolean jobHasSummaryCountField,
         TimeValue bucketSpan,
         @Nullable TimeValue frequency,
         ActionListener<List<String>> listener,
@@ -174,7 +172,6 @@ public class EsqlDatafeedQueryValidator {
             projectRouting,
             timeField,
             summaryCountField,
-            jobHasSummaryCountField,
             bucketSpan,
             frequency,
             Phase.START,
@@ -197,7 +194,6 @@ public class EsqlDatafeedQueryValidator {
         @Nullable String projectRouting,
         String timeField,
         @Nullable String summaryCountField,
-        boolean jobHasSummaryCountField,
         TimeValue bucketSpan,
         @Nullable TimeValue frequency,
         Phase phase,
@@ -217,7 +213,7 @@ public class EsqlDatafeedQueryValidator {
                         return;
                     }
                 }
-                checkResponse(response, timeField, summaryCountField, jobHasSummaryCountField, bucketSpan, frequency, datafeedId);
+                checkResponse(response, timeField, summaryCountField, bucketSpan, frequency, datafeedId);
                 for (EsqlClusterInfo cluster : response.response().clusters()) {
                     String alias = cluster.clusterAlias();
                     if (alias.equals(EsqlClusterInfo.LOCAL_CLUSTER_ALIAS) || alias.equals(ProjectRoutingResolver.ORIGIN)) {
@@ -315,14 +311,13 @@ public class EsqlDatafeedQueryValidator {
 
     /**
      * The checks a {@code DESCRIBE} response must pass whenever a datafeed runs: no unavailable remote cluster, the time column as
-     * {@link #checkDescription} accepts it, the summary count column, a job summary count field when the time column is bucketed, and a
-     * time bucket that divides {@code bucketSpan} and {@code frequency}. Shared by the datafeed start on the master and the task node.
+     * {@link #checkDescription} accepts it, the summary count column, and a time bucket that divides {@code bucketSpan} and
+     * {@code frequency}. Shared by the datafeed start on the master and the task node.
      */
     static TimeColumn checkResponse(
         EsqlQueryResponse response,
         String timeField,
         @Nullable String summaryCountField,
-        boolean jobHasSummaryCountField,
         TimeValue bucketSpan,
         @Nullable TimeValue frequency,
         @Nullable String datafeedId
@@ -339,16 +334,6 @@ public class EsqlDatafeedQueryValidator {
             );
         }
         TimeColumn timeColumn = checkDescription(EsqlQueryDescription.from(response.response()), timeField, summaryCountField, datafeedId);
-        // A bucketed time column means pre-aggregated rows, as a DSL datafeed with aggregations. Autodetect then needs the row weight.
-        if (timeColumn.bucketMillis() > 0 && jobHasSummaryCountField == false) {
-            throw ExceptionsHelper.badRequestException(
-                Messages.getMessage(
-                    Messages.DATAFEED_ESQL_AGGREGATED_REQUIRES_SUMMARY_COUNT_FIELD,
-                    esqlDatafeedSubject(datafeedId),
-                    timeField
-                )
-            );
-        }
         checkTimeBucketFitsJob(timeColumn.bucketMillis(), timeField, bucketSpan, frequency, datafeedId);
         return timeColumn;
     }

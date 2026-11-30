@@ -140,26 +140,6 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         assertValidationSucceeds(harness(row("@timestamp", "date", "90 minutes")), validation());
     }
 
-    public void testBucketedTimeColumnWithoutJobSummaryCountFieldShouldFailValidation() {
-        Exception failure = assertValidationFails(
-            harness(row("@timestamp", "date", "1 hour")),
-            validation().jobHasSummaryCountField(false)
-        );
-
-        assertThat(failure, instanceOf(ElasticsearchStatusException.class));
-        assertThat(((ElasticsearchStatusException) failure).status(), equalTo(RestStatus.BAD_REQUEST));
-        assertThat(failure.getMessage(), containsString("time column [@timestamp] is bucketed"));
-        assertThat(failure.getMessage(), containsString("summary_count_field_name"));
-    }
-
-    public void testBucketedTimeColumnWithJobSummaryCountFieldShouldPassValidation() {
-        assertValidationSucceeds(harness(row("@timestamp", "date", "1 hour")), validation().jobHasSummaryCountField(true));
-    }
-
-    public void testUnbucketedTimeColumnWithoutJobSummaryCountFieldShouldPassValidation() {
-        assertValidationSucceeds(harness(row("@timestamp", "date")), validation().jobHasSummaryCountField(false));
-    }
-
     public void testCalendarIntervalTimeColumnShouldFailValidation() {
         for (String interval : List.of("1 week", "2 weeks", "1 month", "3 months", "1 quarter", "1 year")) {
             Exception failure = assertValidationFails(harness(row("@timestamp", "date", interval)), validation());
@@ -435,7 +415,6 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             null,
             TIME_FIELD,
             null,
-            true,
             HARNESS_BUCKET_SPAN,
             null,
             ActionListener.wrap(remote::set, e -> fail("unexpected failure " + e)),
@@ -454,7 +433,6 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             null,
             TIME_FIELD,
             null,
-            true,
             HARNESS_BUCKET_SPAN,
             null,
             ActionListener.wrap(remote -> fail("expected failure"), failure::set),
@@ -936,6 +914,24 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         );
     }
 
+    public void testWhitespaceSummaryCountFieldShouldBeRequiredAsAColumnName() {
+        // Autodetect uses a whitespace-only name as a column name, so the probe must require that column too.
+        assertThat(
+            EsqlDatafeedQueryValidator.requiredSummaryCountField(
+                buildDatafeed("datafeed-1", "job-1", DelayedDataCheckConfig.defaultDelayedDataCheckConfig()),
+                buildJob("job-1", "  ")
+            ),
+            equalTo("  ")
+        );
+        assertThat(
+            EsqlDatafeedQueryValidator.requiredSummaryCountField(
+                buildDatafeed("datafeed-1", "job-1", DelayedDataCheckConfig.defaultDelayedDataCheckConfig()),
+                buildJob("job-1", "")
+            ),
+            nullValue()
+        );
+    }
+
     private static Job buildJob(String jobId, String summaryCountFieldName) {
         Detector.Builder detector = new Detector.Builder("count", null);
         AnalysisConfig.Builder ac = new AnalysisConfig.Builder(Arrays.asList(detector.build()));
@@ -1065,7 +1061,6 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         private String projectRouting;
         private String timeField = TIME_FIELD;
         private String summaryCountField;
-        private boolean jobHasSummaryCountField = true;
 
         Validation query(String query) {
             this.query = query;
@@ -1087,11 +1082,6 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             return this;
         }
 
-        Validation jobHasSummaryCountField(boolean jobHasSummaryCountField) {
-            this.jobHasSummaryCountField = jobHasSummaryCountField;
-            return this;
-        }
-
         void run(ValidatorHarness harness, ActionListener<Boolean> listener) {
             harness.validator.validateQuery(
                 null,
@@ -1100,7 +1090,6 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
                 projectRouting,
                 timeField,
                 summaryCountField,
-                jobHasSummaryCountField,
                 HARNESS_BUCKET_SPAN,
                 null,
                 listener,

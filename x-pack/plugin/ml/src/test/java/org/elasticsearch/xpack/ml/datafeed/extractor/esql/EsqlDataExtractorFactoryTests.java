@@ -218,17 +218,6 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         assertThat(runner.params, equalTo(describeParams(TIME_FIELD, TIME_FIELD)));
     }
 
-    public void testCreateShouldFailWhenTimeColumnIsBucketedAndJobHasNoSummaryCountField() {
-        Exception failure = createFactoryFailure(
-            new StubRunner(describeResponse(row(TIME_FIELD, "date", "time", null, "computed", "1 hour"))),
-            buildDatafeed("datafeed-1", "job-1", null, null),
-            buildJob("job-1", TIME_FIELD, null)
-        );
-
-        assertThat(failure, instanceOf(ElasticsearchStatusException.class));
-        assertThat(failure.getMessage(), containsString("summary_count_field_name"));
-    }
-
     public void testCreateShouldFailWhenTimeColumnIsNotDate() {
         Exception failure = createFactoryFailure(
             new StubRunner(describeResponse(row(TIME_FIELD, "keyword", null, null, "computed", null)))
@@ -261,12 +250,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
     }
 
     private EsqlDataExtractorFactory createFactoryWithInterval(String interval) {
-        // A bucketed time column means aggregated rows, so the job must set summary_count_field_name.
-        return createFactory(
-            new StubRunner(describeResponse(row(TIME_FIELD, "date", "time", null, "computed", interval))),
-            buildDatafeed("datafeed-1", "job-1", null, null),
-            buildJob("job-1", TIME_FIELD, SUMMARY_COUNT_FIELD)
-        );
+        return createFactory(new StubRunner(describeResponse(row(TIME_FIELD, "date", "time", null, "computed", interval))));
     }
 
     private EsqlDataExtractorFactory createFactory(StubRunner runner) {

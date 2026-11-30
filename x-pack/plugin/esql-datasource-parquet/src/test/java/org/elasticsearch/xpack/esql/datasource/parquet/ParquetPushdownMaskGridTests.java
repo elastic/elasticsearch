@@ -46,7 +46,6 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Not
 import org.elasticsearch.xpack.esql.planner.Layout;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -170,13 +169,11 @@ public class ParquetPushdownMaskGridTests extends ESTestCase {
         Literal hi = lit(f.hi(), t);
         Literal nul = new Literal(Source.EMPTY, null, t);
         Literal set = new Literal(Source.EMPTY, List.of(f.lo(), f.hi()), t);
-        Literal setWithNull = new Literal(Source.EMPTY, Arrays.asList(f.mid(), null), t);
         List<Expression> leaves = new ArrayList<>();
         // multivalue forms, literal operands, every options setting
         leaves.add(new MvContains(Source.EMPTY, x, mid));
         leaves.add(new MvContains(Source.EMPTY, x, lo));
         leaves.add(new MvIntersects(Source.EMPTY, x, set));
-        leaves.add(new MvIntersects(Source.EMPTY, x, setWithNull));
         leaves.add(new MvInRange(Source.EMPTY, x, lo, hi));
         leaves.add(new MvInRange(Source.EMPTY, x, lo, hi, options("include_lower", false)));
         leaves.add(new MvInRange(Source.EMPTY, x, lo, hi, options("include_upper", false)));

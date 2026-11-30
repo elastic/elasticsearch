@@ -306,7 +306,7 @@ public class SLMSnapshotBlockingIntegTests extends AbstractSnapshotIntegTestCase
             assertBusy(
                 () -> assertResponse(
                     prepareSearch(".slm-history*").setQuery(QueryBuilders.termQuery("snapshot_name", secondSnapName)),
-                    resp -> assertThat(resp.getHits().getTotalHits().value(), equalTo(1L))
+                    resp -> assertThat(resp.getHits().getTotalHits().value, equalTo(1L))
                 )
             );
         } finally {

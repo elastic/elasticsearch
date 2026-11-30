@@ -279,7 +279,9 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
     /**
      * An input segment whose projection matrix a merge may inherit: the matrix's header, which the selection uses, the
      * number of vectors in the segment (used to prefer the best-trained source), and the segment's reader and own
-     * {@link FieldInfo} for the field, with which the matrix of the selected segment only is read.
+     * {@link FieldInfo} for the field, with which the matrix of the selected segment only is read. The reader is one of the
+     * {@link MergeState}'s, open for the whole merge; candidates are only used while selecting and reading the matrix to
+     * inherit, so they never outlive it.
      */
     record InheritanceCandidate(AshProjectionMatrix.Header header, int size, ESNextDiskASHVectorsReader reader, FieldInfo fieldInfo) {}
 

@@ -122,6 +122,38 @@ public class FilterOperatorTests extends OperatorTestCase {
      * the same {@code String} instance is returned across calls so the description is computed
      * at most once per operator.
      */
+    public void testSingleTrueKeepsThePositionsWithOneTrueValue() {
+        BlockFactory factory = blockFactory();
+        try (BooleanBlock.Builder builder = factory.newBooleanBlockBuilder(6)) {
+            builder.appendBoolean(true);
+            builder.appendBoolean(false);
+            builder.appendNull();
+            builder.beginPositionEntry().appendBoolean(true).appendBoolean(true).endPositionEntry();
+            builder.appendBoolean(true);
+            builder.beginPositionEntry().appendBoolean(false).appendBoolean(true).endPositionEntry();
+            try (BooleanBlock block = builder.build()) {
+                int[] kept = new int[block.getPositionCount()];
+                int count = FilterOperator.singleTrue(block, kept);
+
+                assertThat(count, equalTo(2));
+                assertThat(kept[0], equalTo(0));
+                assertThat(kept[1], equalTo(4));
+            }
+        }
+    }
+
+    public void testSingleTrueOfAVectorKeepsItsTruePositions() {
+        BlockFactory factory = blockFactory();
+        try (BooleanVector vector = factory.newBooleanArrayVector(new boolean[] { false, true, true, false }, 4)) {
+            int[] kept = new int[4];
+            int count = FilterOperator.singleTrue(vector.asBlock(), kept);
+
+            assertThat(count, equalTo(2));
+            assertThat(kept[0], equalTo(1));
+            assertThat(kept[1], equalTo(2));
+        }
+    }
+
     public void testToStringIsCached() {
         DriverContext ctx = driverContext();
         try (FilterOperator op = new FilterOperator(new SameLastDigit(ctx, 3, 7))) {

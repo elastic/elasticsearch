@@ -1300,6 +1300,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             if (page != null) {
                 return page;
             }
+            if (budgetExhausted()) {
+                exhausted = true;
+                setPhase(ReadinessPhase.DONE);
+                releaseHeldIo();
+                consumeGrantedIo();
+                return null;
+            }
         }
     }
 
@@ -3954,6 +3961,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             if (page != null) {
                 return page;
             }
+            if (budgetExhausted()) {
+                if (hasNext() == false) {
+                    throw new NoSuchElementException("Parquet iterator exhausted");
+                }
+            }
         }
     }
 
@@ -4037,7 +4049,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 int survivorCount = state.currentSurvivorCount();
                 int sourceRows = state.currentSourceRows();
                 int keep = Math.min(survivorCount, budgetRoom);
-                boolean pastLimit = survivorCount > budgetRoom;
+                boolean pastLimit = rowBudget != FormatReader.NO_LIMIT && keep == budgetRoom;
                 Block[] window = materializeTwoPhaseStoredBatch(firstRowOfBatchInRG, keep);
                 pageBatchIndexInRowGroup++;
                 rowsRemainingInGroup -= sourceRows;
@@ -4367,7 +4379,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     continue;
                 }
                 int keep = Math.min(newRows, budgetRoom);
-                boolean pastLimit = newRows > budgetRoom;
+                // Cap makes newRows <= budgetRoom, so ">" is unreachable. LIMIT is done when
+                // this window filled the remaining budget — including equality.
+                boolean pastLimit = rowBudget != FormatReader.NO_LIMIT && keep == budgetRoom;
                 if (pastLimit) {
                     rowsRemainingInGroup = 0;
                 }
@@ -4418,6 +4432,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             }
             if (rowBudget != FormatReader.NO_LIMIT) {
                 rowBudget -= accRows;
+                if (rowBudget <= 0) {
+                    rowsRemainingInGroup = 0;
+                }
             }
             if (counters != null) {
                 counters.addRowsEmitted(accRows);

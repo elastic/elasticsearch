@@ -62,6 +62,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -1055,6 +1056,49 @@ public class OptimizedParquetReaderTests extends ESTestCase {
                 page.releaseBlocks();
             }
             assertFalse("LIMIT 1 must exhaust after the first valid survivor", iter.hasNext());
+        }
+    }
+
+    /**
+     * After LIMIT fills from a prefix of a still-open row group, a second {@code next()}
+     * without {@code hasNext()} must throw {@link NoSuchElementException} rather than spin.
+     * Capping projection to {@code maxEmit} makes {@code pastLimit} ({@code newRows > budgetRoom})
+     * unreachable, so {@code rowsRemainingInGroup} stays positive and {@code next()} never
+     * consults {@code hasNext()}.
+     */
+    public void testLateMaterializationNextAfterLimitThrowsRatherThanHangs() throws Exception {
+        int batchSize = 100;
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("keep")
+            .named("limit_next_hang");
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>(500);
+            for (int i = 0; i < 500; i++) {
+                groups.add(factory.newGroup().append("id", (long) i).append("keep", i % 2 == 0 ? 1L : 0L));
+            }
+            return groups;
+        });
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null))
+        );
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed);
+        try (
+            CloseableIterator<Page> iter = reader.read(
+                createStorageObject(parquetData),
+                FormatReadContext.builder().batchSize(batchSize).rowLimit(1).build()
+            )
+        ) {
+            Page page = iter.next();
+            try {
+                assertThat(page.getPositionCount(), equalTo(1));
+            } finally {
+                page.releaseBlocks();
+            }
+            expectThrows(NoSuchElementException.class, iter::next);
         }
     }
 

@@ -12,6 +12,7 @@ package org.elasticsearch.columnar;
 import org.apache.lucene.store.DataOutput;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.string.StringColumnMetadata;
+import org.elasticsearch.columnar.substrate.DiskSpans;
 import org.elasticsearch.lucene.store.DocValuesDiskUsage;
 
 import java.io.IOException;
@@ -31,11 +32,26 @@ public sealed interface ColumnMetadata permits NumericColumnMetadata, StringColu
      */
     void writeTo(DataOutput out, FormatVersion formatVersion) throws IOException;
 
+    /** Adds the byte ranges of the segment files that hold this column, apart from its entry in the metadata file, to {@code spans}. */
+    void addSpans(DiskSpans spans);
+
     /**
      * Reports the on-disk size of this column to {@code visitor}, apart from the column's entry in the metadata file.
      *
      * @return {@code false}, without calling the visitor, if the metadata does not record the length of every part, as
      *         when it was written in a format version before {@link FormatVersion#VERSION_VALUES_LENGTH}
      */
-    boolean visitDiskUsage(DocValuesDiskUsage.Visitor visitor);
+    default boolean visitDiskUsage(DocValuesDiskUsage.Visitor visitor) {
+        final DiskSpans spans = new DiskSpans();
+        addSpans(spans);
+        if (spans.isComplete() == false) {
+            return false;
+        }
+        visitor.docValuesData("data", spans.bytes(DiskSpans.File.DATA));
+        visitor.docValuesData("addressing", spans.bytes(DiskSpans.File.ADDRESSING));
+        visitor.docValuesData("lengths", spans.bytes(DiskSpans.File.LENGTHS));
+        visitor.docValuesData("navigation", spans.bytes(DiskSpans.File.NAVIGATION));
+        visitor.docValuesSkipperData(spans.bytes(DiskSpans.File.SKIP));
+        return true;
+    }
 }

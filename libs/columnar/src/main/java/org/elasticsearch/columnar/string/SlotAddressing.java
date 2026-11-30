@@ -13,6 +13,7 @@ import org.apache.lucene.store.DataInput;
 import org.apache.lucene.store.DataOutput;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.numeric.LongBlocks;
+import org.elasticsearch.columnar.substrate.DiskSpans;
 import org.elasticsearch.columnar.substrate.MonotonicWriter;
 
 import java.io.IOException;
@@ -43,13 +44,13 @@ public record SlotAddressing(LongBlocks.Metadata counts, MonotonicWriter.Table b
         return (numDocsWithField + blockSize - 1L) / blockSize;
     }
 
-    /** Bytes the addressing occupies on disk, or {@link FormatVersion#UNKNOWN_LENGTH} when they are not recorded. */
-    long diskBytes() {
+    /** Adds the addressing to {@code spans}: the counts of each document's slots, and the table of where its slots begin. */
+    void addSpans(DiskSpans spans) {
         if (counts == null) {
-            return 0;
+            return;
         }
-        final long countBytes = counts.diskBytes();
-        return countBytes < 0 ? FormatVersion.UNKNOWN_LENGTH : countBytes + bases.dataLength();
+        counts.addSpans(spans, DiskSpans.File.ADDRESSING);
+        spans.add(DiskSpans.File.NAVIGATION, bases);
     }
 
     void writeTo(DataOutput out, FormatVersion formatVersion) throws IOException {

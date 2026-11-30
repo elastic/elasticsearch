@@ -9,6 +9,7 @@
 
 package org.elasticsearch.columnar;
 
+import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.codecs.DocValuesProducer;
 import org.apache.lucene.codecs.perfield.PerFieldDocValuesFormat;
 import org.apache.lucene.document.Document;
@@ -27,20 +28,20 @@ import org.apache.lucene.util.BytesRefBuilder;
 import org.elasticsearch.columnar.numeric.NumericBinaryPayload;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.numeric.NumericPipelineSelector;
+import org.elasticsearch.columnar.string.DictionaryPolicy;
 import org.elasticsearch.columnar.string.StringColumnOptions;
-import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
+import org.elasticsearch.columnar.string.SummaryPolicy;
 import org.elasticsearch.lucene.store.DocValuesDiskUsage;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
-import java.util.Arrays;
+import java.util.Locale;
+import java.util.Map;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
-import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
-import static org.hamcrest.Matchers.lessThan;
 
 public class ColumNARDocValuesFormatTests extends ESTestCase {
 
@@ -68,31 +69,45 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
         }
     }
 
-    private static final String[] COLUMN_FILE_EXTENSIONS = {
+    private static final Map<String, String> COLUMN_FILE_CODECS = Map.of(
         ColumNARDocValuesFormat.META_EXTENSION,
+        ColumNARDocValuesFormat.META_CODEC,
         ColumNARDocValuesFormat.DATA_EXTENSION,
+        ColumNARDocValuesFormat.DATA_CODEC,
         ColumNARDocValuesFormat.SKIP_EXTENSION,
+        ColumNARDocValuesFormat.SKIP_CODEC,
         ColumNARDocValuesFormat.ADDRESSING_EXTENSION,
+        ColumNARDocValuesFormat.ADDRESSING_CODEC,
         ColumNARDocValuesFormat.LENGTHS_EXTENSION,
-        ColumNARDocValuesFormat.NAVIGATION_EXTENSION };
+        ColumNARDocValuesFormat.LENGTHS_CODEC,
+        ColumNARDocValuesFormat.NAVIGATION_EXTENSION,
+        ColumNARDocValuesFormat.NAVIGATION_CODEC
+    );
 
-    private static final String[] COLUMN_FIELDS = { "long_dense", "long_sparse", "string_few_terms", "string_unique" };
+    private static final String PLAIN_SORTED_FIELD = "string_sorted_plain";
+    private static final String[] COLUMN_FIELDS = { "long_dense", "long_sparse", "string_few_terms", PLAIN_SORTED_FIELD };
 
-    /** Writes a segment of every kind of column, and answers the format that wrote it. */
+    /**
+     * Writes a segment of every kind of column, and answers the format that wrote it. The sorted plain column is large enough
+     * to take several chunks, and writes a skipper over them.
+     */
     private static ColumNARDocValuesFormat writeColumns(Directory dir, FormatVersion writeVersion) throws IOException {
+        final StringColumnOptions plainWithSkipper = StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE)
+            .withPlainSkipIndex(true);
         final ColumNARDocValuesFormat format = new ColumNARDocValuesFormat(
             (fieldName, type) -> NumericPipeline::defaultPipeline,
             field -> field.name.startsWith("string") ? ColumnarFieldType.STRING : ColumnarFieldType.LONG,
             ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
-            StringColumnOptionsSelector.always(StringColumnOptions.DEFAULT),
+            (fieldName, type) -> fieldName.equals(PLAIN_SORTED_FIELD) ? plainWithSkipper : StringColumnOptions.DEFAULT,
             writeVersion
         );
         final FieldType type = ColumnarTestUtils.columnarBinaryFieldType();
         final BytesRefBuilder builder = new BytesRefBuilder();
         final IndexWriterConfig config = new IndexWriterConfig().setCodec(ColumnarTestUtils.columnarCodec(format))
             .setUseCompoundFile(false);
+        final String padding = "x".repeat(150);
         try (IndexWriter writer = new IndexWriter(dir, config)) {
-            for (int doc = between(300, 3000); doc > 0; doc--) {
+            for (int doc = 0; doc < 4000; doc++) {
                 final Document document = new Document();
                 document.add(
                     new Field("long_dense", BytesRef.deepCopyOf(NumericBinaryPayload.encode(new long[] { randomLong() }, 1, builder)), type)
@@ -102,7 +117,8 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
                     document.add(new Field("long_sparse", BytesRef.deepCopyOf(NumericBinaryPayload.encode(values, 2, builder)), type));
                 }
                 document.add(new Field("string_few_terms", ColumnarTestUtils.stringPayload(randomFrom("head", "torso", "tail")), type));
-                document.add(new Field("string_unique", ColumnarTestUtils.stringPayload(randomAlphaOfLength(30)), type));
+                final String sorted = String.format(Locale.ROOT, "value-%08d-%s", doc, padding);
+                document.add(new Field(PLAIN_SORTED_FIELD, ColumnarTestUtils.stringPayload(sorted), type));
                 writer.addDocument(document);
             }
             writer.commit();
@@ -110,21 +126,25 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
         return format;
     }
 
+    private static String segmentSuffix(SegmentReader segment) {
+        return ColumnarFormat.NAME
+            + "_"
+            + segment.getFieldInfos().fieldInfo(COLUMN_FIELDS[0]).getAttribute(PerFieldDocValuesFormat.PER_FIELD_SUFFIX_KEY);
+    }
+
     /**
      * The format's own producer for the segment. A reader gets it wrapped in a per-field reader that does not implement
      * {@link DocValuesDiskUsage}, which the per-field format of the server does.
      */
     private static DocValuesProducer openProducer(Directory dir, SegmentReader segment, ColumNARDocValuesFormat format) throws IOException {
-        final String suffix = ColumnarFormat.NAME
-            + "_"
-            + segment.getFieldInfos().fieldInfo(COLUMN_FIELDS[0]).getAttribute(PerFieldDocValuesFormat.PER_FIELD_SUFFIX_KEY);
         return format.fieldsProducer(
-            new SegmentReadState(dir, segment.getSegmentInfo().info, segment.getFieldInfos(), IOContext.DEFAULT, suffix)
+            new SegmentReadState(dir, segment.getSegmentInfo().info, segment.getFieldInfos(), IOContext.DEFAULT, segmentSuffix(segment))
         );
     }
 
     private static final class DiskUsageTotals implements DocValuesDiskUsage.Visitor {
         long attributedBytes;
+        long skipperBytes;
 
         @Override
         public void docValuesData(String component, long bytes) {
@@ -140,6 +160,7 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
         @Override
         public void docValuesSkipperData(long bytes) {
             attributedBytes += bytes;
+            skipperBytes += bytes;
         }
     }
 
@@ -160,10 +181,11 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
     }
 
     /**
-     * Every part of every column the metadata locates is on disk once, so the sizes it reports must add up to the files,
-     * apart from the headers and footers that belong to no column.
+     * Every byte of the files is either framing, which no column owns, or part of one column. So the sizes the metadata
+     * reports must be exactly the size of the files less their headers, their footers, and the marker that ends the
+     * metadata. Anything that is counted twice, or not at all, makes them differ.
      */
-    public void testVisitDiskUsageAccountsForAllFileBytes() throws IOException {
+    public void testVisitDiskUsageAccountsForEveryByteOfTheFiles() throws IOException {
         try (Directory dir = newDirectory()) {
             final ColumNARDocValuesFormat format = writeColumns(dir, FormatVersion.CURRENT);
             withDiskUsage(dir, format, (segment, diskUsage) -> {
@@ -172,18 +194,22 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
                     final DiskUsageTotals fieldTotals = new DiskUsageTotals();
                     assertTrue(field, diskUsage.visitDiskUsage(segment.getFieldInfos().fieldInfo(field), fieldTotals));
                     assertThat(field, fieldTotals.attributedBytes, greaterThan(0L));
+                    if (field.equals(PLAIN_SORTED_FIELD)) {
+                        assertThat("the plain column has a skipper", fieldTotals.skipperBytes, greaterThan(0L));
+                    }
                     totals.attributedBytes += fieldTotals.attributedBytes;
                 }
 
-                long fileBytes = 0;
+                long ownedFileBytes = 0;
                 for (String file : segment.getSegmentInfo().files()) {
-                    if (Arrays.asList(COLUMN_FILE_EXTENSIONS).contains(IndexFileNames.getExtension(file))) {
-                        fileBytes += dir.fileLength(file);
+                    final String codec = COLUMN_FILE_CODECS.get(IndexFileNames.getExtension(file));
+                    if (codec != null) {
+                        final long framing = CodecUtil.indexHeaderLength(codec, segmentSuffix(segment)) + CodecUtil.footerLength();
+                        ownedFileBytes += dir.fileLength(file) - framing;
                     }
                 }
-                final long unattributedBytes = fileBytes - totals.attributedBytes;
-                assertThat(unattributedBytes, greaterThanOrEqualTo(0L));
-                assertThat(unattributedBytes, lessThan(1024L));
+                final long endOfMetadataMarker = Integer.BYTES;
+                assertEquals(ownedFileBytes - endOfMetadataMarker, totals.attributedBytes);
             });
         }
     }

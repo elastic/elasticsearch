@@ -16,8 +16,8 @@ import org.elasticsearch.columnar.ColumnMetadata;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.substrate.ColumnIteratorMetadata;
+import org.elasticsearch.columnar.substrate.DiskSpans;
 import org.elasticsearch.columnar.substrate.MonotonicWriter;
-import org.elasticsearch.lucene.store.DocValuesDiskUsage;
 
 import java.io.IOException;
 
@@ -194,6 +194,14 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         record Skipper(byte kind, long dataOffset, int entryCount, long payloadLength) {
 
             static final byte NONE = 0;
+
+            /**
+             * The bytes of the region in the skip index file: a header, a directory with an entry for each of the
+             * {@code entryCount} entries, and the payload that the entries point into. Only the payload length is recorded.
+             */
+            long regionLength() {
+                return SortedSeparatorsSkip.HEADER_BYTES + (long) SortedSeparatorsSkip.ENTRY_BYTES * entryCount + payloadLength;
+            }
 
             void writeTo(DataOutput out) throws IOException {
                 out.writeByte(kind);
@@ -449,54 +457,36 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
     }
 
     @Override
-    default boolean visitDiskUsage(DocValuesDiskUsage.Visitor visitor) {
+    default void addSpans(DiskSpans spans) {
+        iterator().addSpans(spans);
         if (numDocsWithField() == 0) {
-            return true;
+            return;
         }
-        final long presence = iterator().diskBytes();
-        final long slotAddressing = hasValueAddresses() ? addressing().diskBytes() : 0;
-        final long summaryBytes = summary() == null
-            ? 0
-            : sum(summary().terms() == null ? 0 : summary().terms().diskBytes(), summary().countsLength());
-        final long valueBytes;
-        final long skipperBytes;
+        if (hasValueAddresses()) {
+            addressing().addSpans(spans);
+        }
+        if (summary() != null) {
+            if (summary().terms() != null) {
+                summary().terms().addSpans(spans);
+            }
+            spans.add(DiskSpans.File.DATA, summary().countsOffset(), summary().countsLength());
+        }
         switch (this) {
             case Plain plain -> {
-                valueBytes = plain.values().diskBytes();
-                skipperBytes = plain.skipper() == null ? 0 : plain.skipper().payloadLength();
+                plain.values().addSpans(spans);
+                if (plain.skipper() != null) {
+                    spans.add(DiskSpans.File.SKIP, plain.skipper().dataOffset(), plain.skipper().regionLength());
+                }
             }
             case Dictionary dictionary -> {
-                valueBytes = sum(
-                    dictionary.dictionary().diskBytes(),
-                    dictionary.ordinals().diskBytes(),
-                    dictionary.ordinals().iterator().diskBytes(),
-                    dictionary.escapes() == null ? 0 : dictionary.escapes().diskBytes(),
-                    dictionary.escapeRanks().dataLength()
-                );
-                skipperBytes = dictionary.ordinals().skipper() == null ? 0 : dictionary.ordinals().skipper().dataLength();
+                dictionary.dictionary().addSpans(spans);
+                dictionary.ordinals().addSpans(spans);
+                if (dictionary.escapes() != null) {
+                    dictionary.escapes().addSpans(spans);
+                }
+                spans.add(DiskSpans.File.NAVIGATION, dictionary.escapeRanks());
             }
         }
-        if (sum(presence, slotAddressing, summaryBytes, valueBytes) < 0) {
-            return false;
-        }
-        visitor.docValuesData("presence", presence);
-        visitor.docValuesData("addressing", slotAddressing);
-        visitor.docValuesData("values", valueBytes);
-        visitor.docValuesData("summary", summaryBytes);
-        visitor.docValuesSkipperData(skipperBytes);
-        return true;
-    }
-
-    /** The total of {@code parts}, or {@link FormatVersion#UNKNOWN_LENGTH} if the length of any part is unknown. */
-    private static long sum(long... parts) {
-        long total = 0;
-        for (long part : parts) {
-            if (part < 0) {
-                return FormatVersion.UNKNOWN_LENGTH;
-            }
-            total += part;
-        }
-        return total;
     }
 
     @Override

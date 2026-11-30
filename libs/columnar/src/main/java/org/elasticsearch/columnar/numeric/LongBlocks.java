@@ -15,6 +15,7 @@ import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
+import org.elasticsearch.columnar.substrate.DiskSpans;
 import org.elasticsearch.columnar.substrate.MonotonicReader;
 import org.elasticsearch.columnar.substrate.MonotonicWriter;
 
@@ -48,9 +49,10 @@ public final class LongBlocks {
             return (numValues + blockSize - 1) / blockSize;
         }
 
-        /** Size of the data and navigation entries, or {@link FormatVersion#UNKNOWN_LENGTH} if not recorded. */
-        public long diskBytes() {
-            return valuesLength < 0 ? FormatVersion.UNKNOWN_LENGTH : valuesLength + blockOffsets.dataLength();
+        /** Adds the sequence to {@code spans}, its values in {@code valuesFile} and where each block begins in the navigation file. */
+        public void addSpans(DiskSpans spans, DiskSpans.File valuesFile) {
+            spans.add(valuesFile, valuesOffset, valuesLength);
+            spans.add(DiskSpans.File.NAVIGATION, blockOffsets);
         }
 
         public void writeTo(DataOutput out, FormatVersion formatVersion) throws IOException {

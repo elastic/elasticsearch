@@ -26,6 +26,7 @@ import org.elasticsearch.columnar.substrate.ChunkedBytesReader;
 import org.elasticsearch.columnar.substrate.ChunkedBytesWriter;
 import org.elasticsearch.columnar.substrate.ColumnInputs;
 import org.elasticsearch.columnar.substrate.ColumnOutputs;
+import org.elasticsearch.columnar.substrate.DiskSpans;
 import org.elasticsearch.columnar.substrate.MonotonicReader;
 import org.elasticsearch.columnar.substrate.MonotonicWriter;
 
@@ -123,14 +124,13 @@ final class PlainValues {
             );
         }
 
-        /** Size of the data, lengths and navigation entries, or {@link FormatVersion#UNKNOWN_LENGTH} if not recorded. */
-        long diskBytes() {
-            final long chunkBytes = chunks.diskBytes();
-            if (constant() || chunkBytes < 0) {
-                return chunkBytes;
+        /** Adds the values to {@code spans}: the chunks, the table of starts when the values differ in length, and their lengths. */
+        void addSpans(DiskSpans spans) {
+            chunks.addSpans(spans);
+            if (constant() == false) {
+                spans.add(DiskSpans.File.NAVIGATION, starts);
+                lengths.addSpans(spans, DiskSpans.File.LENGTHS);
             }
-            final long lengthBytes = lengths.diskBytes();
-            return lengthBytes < 0 ? FormatVersion.UNKNOWN_LENGTH : chunkBytes + starts.dataLength() + lengthBytes;
         }
 
         Reader open(ColumnInputs inputs) throws IOException {

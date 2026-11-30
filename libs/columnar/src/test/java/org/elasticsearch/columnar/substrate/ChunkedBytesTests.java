@@ -353,6 +353,31 @@ public class ChunkedBytesTests extends ESTestCase {
         assertEquals(0, read.numChunks());
     }
 
+    /**
+     * The tables of a chunk index share the navigation file, and the table written second has a range that holds the bytes of
+     * the first, so the ranges overlap. Each byte of the files must still be counted once.
+     */
+    public void testSpansCountEachByteOfTheStreamOnce() throws IOException {
+        final List<byte[]> values = new ArrayList<>();
+        for (int i = 0; i < 3000; i++) {
+            values.add(bytes("value-" + i));
+        }
+        try (Directory dir = newDirectory()) {
+            final ChunkIndexMetadata written = writeStream(dir, ChunkCodec.ZSTD, 4096, values, new long[values.size() + 1]);
+            assertThat("several chunks", written.numChunks(), greaterThan(1));
+            assertThat(
+                "the range of the table written second holds the bytes of the table written first",
+                written.fileOffsetsDataLength(),
+                greaterThan(0L)
+            );
+            final DiskSpans spans = new DiskSpans();
+            written.addSpans(spans);
+            assertTrue(spans.isComplete());
+            assertEquals(dir.fileLength("chunks.bin"), spans.bytes(DiskSpans.File.DATA));
+            assertEquals(dir.fileLength("chunks.nav"), spans.bytes(DiskSpans.File.NAVIGATION));
+        }
+    }
+
     /** Metadata written before the data length was recorded reads back without one, and so reports no disk size. */
     public void testMetadataWrittenBeforeDataLengthHasNoDiskSize() throws IOException {
         final List<byte[]> values = new ArrayList<>();
@@ -361,7 +386,6 @@ public class ChunkedBytesTests extends ESTestCase {
         }
         try (Directory dir = newDirectory()) {
             final ChunkIndexMetadata written = writeStream(dir, ChunkCodec.ZSTD, 4096, values, new long[values.size() + 1]);
-            assertThat(written.diskBytes(), greaterThan(written.dataLength()));
             final byte[] buffer = new byte[1024];
             final ByteArrayDataOutput out = new ByteArrayDataOutput(buffer);
             written.writeTo(out, FormatVersion.VERSION_SKIP_INDEX_PLAIN);
@@ -370,7 +394,9 @@ public class ChunkedBytesTests extends ESTestCase {
                 FormatVersion.VERSION_SKIP_INDEX_PLAIN
             );
             assertEquals(FormatVersion.UNKNOWN_LENGTH, read.dataLength());
-            assertEquals(FormatVersion.UNKNOWN_LENGTH, read.diskBytes());
+            final DiskSpans spans = new DiskSpans();
+            read.addSpans(spans);
+            assertFalse(spans.isComplete());
             assertEquals(written.numChunks(), read.numChunks());
         }
     }

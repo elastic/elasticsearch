@@ -23,6 +23,7 @@ import org.elasticsearch.columnar.substrate.ChunkedBytesReader;
 import org.elasticsearch.columnar.substrate.ChunkedBytesWriter;
 import org.elasticsearch.columnar.substrate.ColumnInputs;
 import org.elasticsearch.columnar.substrate.ColumnOutputs;
+import org.elasticsearch.columnar.substrate.DiskSpans;
 import org.elasticsearch.columnar.substrate.MonotonicReader;
 import org.elasticsearch.columnar.substrate.MonotonicWriter;
 import org.elasticsearch.columnar.substrate.internal.ByteArrayInts;
@@ -133,16 +134,13 @@ public final class ValueStream {
             return new Metadata(numValues, valueBytes, valuesPerBlock, chunks, new MonotonicWriter.Table(dataOffset, dataLength, meta));
         }
 
-        /**
-         * Bytes the stream occupies in the data and navigation files, or {@link FormatVersion#UNKNOWN_LENGTH} when they are not
-         * recorded.
-         */
-        public long diskBytes() {
+        /** Adds the stream to {@code spans}: the chunks, and the table that locates its blocks in the navigation file. */
+        public void addSpans(DiskSpans spans) {
             if (numValues == 0) {
-                return 0;
+                return;
             }
-            final long chunkBytes = chunks.diskBytes();
-            return chunkBytes < 0 ? FormatVersion.UNKNOWN_LENGTH : chunkBytes + offsets.dataLength();
+            chunks.addSpans(spans);
+            spans.add(DiskSpans.File.NAVIGATION, offsets);
         }
 
         public Reader open(ColumnInputs inputs) throws IOException {

@@ -101,12 +101,14 @@ public record ChunkIndexMetadata(
         );
     }
 
-    /** Bytes the stream occupies in the data and navigation files, or {@link FormatVersion#UNKNOWN_LENGTH} when they are not recorded. */
-    public long diskBytes() {
+    /** Adds the stream to {@code spans}: the chunks in the data file, and the two tables that locate them in the navigation file. */
+    public void addSpans(DiskSpans spans) {
         if (numChunks == 0) {
-            return 0;
+            return;
         }
-        return dataLength < 0 ? FormatVersion.UNKNOWN_LENGTH : dataLength + startsDataLength + fileOffsetsDataLength;
+        spans.add(DiskSpans.File.DATA, dataOffset, dataLength);
+        spans.add(DiskSpans.File.NAVIGATION, startsDataOffset, startsDataLength);
+        spans.add(DiskSpans.File.NAVIGATION, fileOffsetsDataOffset, fileOffsetsDataLength);
     }
 
     /** Opens the byte stream this describes: the chunks in the data, located by the index in the navigation. */

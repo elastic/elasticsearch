@@ -15,7 +15,7 @@ import org.elasticsearch.columnar.ColumnMetadata;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
 import org.elasticsearch.columnar.substrate.ColumnIteratorMetadata;
-import org.elasticsearch.lucene.store.DocValuesDiskUsage;
+import org.elasticsearch.columnar.substrate.DiskSpans;
 
 import java.io.IOException;
 
@@ -151,17 +151,6 @@ public record NumericColumnMetadata(
     }
 
     /**
-     * Size of the values, block offsets and value addresses in bytes, or
-     * {@link FormatVersion#UNKNOWN_LENGTH} if not recorded.
-     */
-    public long diskBytes() {
-        if (numDocsWithField == 0) {
-            return 0;
-        }
-        return valuesLength < 0 ? FormatVersion.UNKNOWN_LENGTH : valuesLength + blockOffsetsDataLength + valueAddressesDataLength;
-    }
-
-    /**
      * True when the column tables where each document's values begin. A caller that reads the column by
      * value address does not need that table, and asks for none however many values a document has.
      */
@@ -170,17 +159,17 @@ public record NumericColumnMetadata(
     }
 
     @Override
-    public boolean visitDiskUsage(DocValuesDiskUsage.Visitor visitor) {
-        final long valueBytes = diskBytes();
-        if (valueBytes < 0) {
-            return false;
+    public void addSpans(DiskSpans spans) {
+        iterator.addSpans(spans);
+        if (numDocsWithField == 0) {
+            return;
         }
-        visitor.docValuesData("presence", iterator.diskBytes());
-        visitor.docValuesData("values", valueBytes);
+        spans.add(DiskSpans.File.DATA, valuesOffset, valuesLength);
+        spans.add(DiskSpans.File.NAVIGATION, blockOffsetsDataOffset, blockOffsetsDataLength);
+        spans.add(DiskSpans.File.ADDRESSING, valueAddressesDataOffset, valueAddressesDataLength);
         if (skipper != null) {
-            visitor.docValuesSkipperData(skipper.dataLength());
+            spans.add(DiskSpans.File.SKIP, skipper.dataOffset(), skipper.dataLength());
         }
-        return true;
     }
 
     @Override

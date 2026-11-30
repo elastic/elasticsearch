@@ -578,7 +578,7 @@ public interface FormatReader extends Closeable {
      * Whether this reader honours {@link FormatReadContext#nestedReads()} / {@link RangeReadContext#nestedReads()}. A
      * reader that does not know a {@link NestedRead} would return pages without its blocks, which the layer above would
      * then miss or bind to the wrong columns, so the caller hands nested reads only to a reader that says yes here. A
-     * reader that wraps another does not inherit its answer. Overriding to {@code true} is a promise to emit the
+     * reader that wraps another answers for itself: yes only when it hands the context to a reader that does. Overriding to {@code true} is a promise to emit the
      * {@link NestedElementColumns} layout on every read path the reader has.
      */
     default boolean supportsNestedRead() {

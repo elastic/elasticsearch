@@ -70,6 +70,10 @@ public class OperatorFactoryRegistry {
         String sourceType = context.sourceType();
 
         ExternalSourceFactory sf = sourceType != null ? sourceFactories.get(sourceType) : null;
+        if (context.nestedReads().isEmpty() == false && isFileSourceFactory(sourceType) == false) {
+            // Only the file factory hands nested reads to its reader; any other would return pages without their blocks
+            throw new IllegalArgumentException("NESTED_EXPAND over a dataset cannot be read through the [" + sourceType + "] source");
+        }
         if (sf != null) {
             if (sf instanceof ConnectorFactory cf) {
                 Connector connector = cf.open(context.config());

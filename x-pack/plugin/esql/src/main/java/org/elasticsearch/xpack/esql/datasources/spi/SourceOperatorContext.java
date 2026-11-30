@@ -44,6 +44,8 @@ import java.util.concurrent.Executor;
  * immediately by the operator factory in the same JVM.
  *
  * <p>{@link #queryId()} is the coordinator task of the query, or {@code null} when the planner did not supply one.
+ * <p>{@link #nestedReads()} are the collections every read reads beside the rows, whose blocks follow
+ * {@link #attributes()} on each page; empty for a scan without a dataset's {@code NESTED_EXPAND}.
  */
 public record SourceOperatorContext(
     String sourceType,
@@ -72,7 +74,8 @@ public record SourceOperatorContext(
     boolean deferredExtraction,
     DeclaredReadSpec declaredReadSpec,
     TransportVersion minTransportVersion,
-    @Nullable TaskId queryId
+    @Nullable TaskId queryId,
+    List<NestedRead> nestedReads
 ) {
     /**
      * Datasources-side fallback for {@code external_max_concurrent_open_segments} when the planner did not
@@ -94,6 +97,7 @@ public record SourceOperatorContext(
             : Set.of();
         declaredReadSpec = declaredReadSpec != null ? declaredReadSpec : DeclaredReadSpec.NONE;
         minTransportVersion = minTransportVersion != null ? minTransportVersion : TransportVersion.current();
+        nestedReads = nestedReads != null ? List.copyOf(nestedReads) : List.of();
 
         if (batchSize <= 0) {
             throw new IllegalArgumentException("batchSize must be positive, got: " + batchSize);
@@ -153,7 +157,8 @@ public record SourceOperatorContext(
             false,
             DeclaredReadSpec.NONE,
             TransportVersion.current(),
-            null
+            null,
+            List.of()
         );
     }
 
@@ -197,7 +202,8 @@ public record SourceOperatorContext(
             false,
             DeclaredReadSpec.NONE,
             TransportVersion.current(),
-            null
+            null,
+            List.of()
         );
     }
 
@@ -240,7 +246,8 @@ public record SourceOperatorContext(
             false,
             DeclaredReadSpec.NONE,
             TransportVersion.current(),
-            null
+            null,
+            List.of()
         );
     }
 
@@ -281,7 +288,8 @@ public record SourceOperatorContext(
             false,
             DeclaredReadSpec.NONE,
             TransportVersion.current(),
-            null
+            null,
+            List.of()
         );
     }
 
@@ -322,6 +330,7 @@ public record SourceOperatorContext(
         private TransportVersion minTransportVersion = TransportVersion.current();
         @Nullable
         private TaskId queryId;
+        private List<NestedRead> nestedReads = List.of();
 
         public Builder sourceType(String sourceType) {
             this.sourceType = sourceType;
@@ -489,6 +498,12 @@ public record SourceOperatorContext(
             return this;
         }
 
+        /** The collections every read reads beside the rows, for {@code NESTED_EXPAND} over a dataset; see {@link NestedRead}. */
+        public Builder nestedReads(List<NestedRead> nestedReads) {
+            this.nestedReads = nestedReads;
+            return this;
+        }
+
         public SourceOperatorContext build() {
             return new SourceOperatorContext(
                 sourceType,
@@ -517,7 +532,8 @@ public record SourceOperatorContext(
                 deferredExtraction,
                 declaredReadSpec,
                 minTransportVersion,
-                queryId
+                queryId,
+                nestedReads
             );
         }
     }

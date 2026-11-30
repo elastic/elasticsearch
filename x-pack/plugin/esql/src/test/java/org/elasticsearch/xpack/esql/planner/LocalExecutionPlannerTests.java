@@ -104,6 +104,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.NestedCarrierField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
@@ -118,12 +119,14 @@ import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.SyntheticColumns;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
+import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ConfigKeyValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.Connector;
 import org.elasticsearch.xpack.esql.datasources.spi.ConnectorFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedRead;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorFactoryProvider;
@@ -132,6 +135,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.TableCatalog;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.ColumnNestedChildSource;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedExpandOperator;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
@@ -151,6 +156,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinType;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.local.CopyingLocalSupplier;
+import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.plan.physical.DistinctByExec;
@@ -165,6 +171,7 @@ import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.HashJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.MetricsInfoExec;
+import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.StreamingOutputExec;
@@ -989,6 +996,106 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             captured.get().projectedColumns(),
             equalTo(List.of())
         );
+    }
+
+    /**
+     * A dataset scan's output carrying the element columns of two collections splits into the scan's own columns, the row
+     * position included although it follows the element columns, and one nested read per collection; the element columns
+     * come after the columns, where the reader emits them.
+     */
+    public void testScanColumnsSplitElementColumnsFromColumns() {
+        Attribute id = new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG);
+        Attribute rowPosition = new ReferenceAttribute(Source.EMPTY, null, ColumnExtractor.ROW_POSITION_COLUMN, DataType.LONG);
+        Attribute items = carrier("$$items", DataType.INTEGER, "items", null, NestedCarrierField.Role.ELEMENTS);
+        Attribute skuValues = carrier("$$items.sku", DataType.KEYWORD, "items", "sku", NestedCarrierField.Role.VALUES);
+        Attribute skuCounts = carrier("$$items.sku#", DataType.INTEGER, "items", "sku", NestedCarrierField.Role.COUNTS);
+        Attribute parts = carrier("$$parts", DataType.INTEGER, "parts", null, NestedCarrierField.Role.ELEMENTS);
+        LocalExecutionPlanner.ScanColumns scan = LocalExecutionPlanner.ScanColumns.of(
+            List.of(id, items, skuValues, skuCounts, parts, rowPosition)
+        );
+        assertThat(scan.columns(), equalTo(List.of(id, rowPosition)));
+        assertThat(scan.carriers(), equalTo(List.of(items, skuValues, skuCounts, parts)));
+        assertThat(
+            scan.reads(),
+            equalTo(
+                List.of(new NestedRead("items", List.of(new NestedRead.Leaf("sku", DataType.KEYWORD))), new NestedRead("parts", List.of()))
+            )
+        );
+    }
+
+    /**
+     * A {@code NESTED_EXPAND} over element columns reads only its own collection's and repeats every other channel, the
+     * other collection's element columns included, for an expansion of their own above it.
+     */
+    public void testDatasetNestedExpandReadsOnlyItsOwnElementColumns() throws IOException {
+        Attribute id = new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG);
+        List<Attribute> output = List.of(
+            id,
+            carrier("$$parts", DataType.INTEGER, "parts", null, NestedCarrierField.Role.ELEMENTS),
+            carrier("$$items", DataType.INTEGER, "items", null, NestedCarrierField.Role.ELEMENTS),
+            carrier("$$items.sku", DataType.KEYWORD, "items", "sku", NestedCarrierField.Role.VALUES),
+            carrier("$$items.sku#", DataType.INTEGER, "items", "sku", NestedCarrierField.Role.COUNTS)
+        );
+        LocalSourceExec source = new LocalSourceExec(Source.EMPTY, output, EmptyLocalSupplier.EMPTY);
+        Attribute sku = new ReferenceAttribute(Source.EMPTY, null, "items.sku", DataType.KEYWORD);
+        NestedExpandExec expand = new NestedExpandExec(Source.EMPTY, source, "items", List.of(sku), List.of("sku"));
+
+        LocalExecutionPlanner.LocalExecutionPlan plan = planner().plan(
+            "test",
+            FoldContext.small(),
+            PlannerSettings.DEFAULTS,
+            expand,
+            EmptyIndexedByShardId.instance(),
+            randomBoolean()
+        );
+
+        NestedExpandOperator.Factory factory = plan.driverFactories.get(0)
+            .driverSupplier()
+            .physicalOperation().intermediateOperatorFactories.stream()
+            .filter(NestedExpandOperator.Factory.class::isInstance)
+            .map(NestedExpandOperator.Factory.class::cast)
+            .findFirst()
+            .orElseThrow();
+        assertThat(factory.parentChannels(), equalTo(new int[] { 0, 1 }));
+        ColumnNestedChildSource.Factory children = (ColumnNestedChildSource.Factory) factory.children();
+        assertThat(children.elementsChannel(), equalTo(2));
+        assertThat(children.valuesChannels(), equalTo(new int[] { 3 }));
+        assertThat(children.countsChannels(), equalTo(new int[] { 4 }));
+        assertThat(children.types(), equalTo(List.of(DataType.KEYWORD)));
+    }
+
+    /**
+     * The element columns of a collection come as its element counts, then a values and a counts column per leaf; any
+     * other order would bind the reader's blocks to the wrong columns, so it is refused.
+     */
+    public void testElementColumnsOutOfOrderRefused() {
+        List<Attribute> outOfOrder = List.of(
+            carrier("$$items.sku", DataType.KEYWORD, "items", "sku", NestedCarrierField.Role.VALUES),
+            carrier("$$items", DataType.INTEGER, "items", null, NestedCarrierField.Role.ELEMENTS),
+            carrier("$$items.sku#", DataType.INTEGER, "items", "sku", NestedCarrierField.Role.COUNTS)
+        );
+        expectThrows(IllegalStateException.class, () -> LocalExecutionPlanner.ScanColumns.of(outOfOrder));
+        List<Attribute> incomplete = List.of(
+            carrier("$$items", DataType.INTEGER, "items", null, NestedCarrierField.Role.ELEMENTS),
+            carrier("$$items.sku", DataType.KEYWORD, "items", "sku", NestedCarrierField.Role.VALUES)
+        );
+        expectThrows(IllegalStateException.class, () -> LocalExecutionPlanner.ScanColumns.of(incomplete));
+    }
+
+    /** A scan of element columns and no column of its own projects no column, as a scan that projects nothing does. */
+    public void testElementColumnsBesideTheAllFieldsSentinelProjectNoColumn() {
+        LocalExecutionPlanner.ScanColumns scan = LocalExecutionPlanner.ScanColumns.of(
+            List.of(
+                new ReferenceAttribute(Source.EMPTY, null, ProjectAwayColumns.ALL_FIELDS_PROJECTED, DataType.NULL),
+                carrier("$$items", DataType.INTEGER, "items", null, NestedCarrierField.Role.ELEMENTS)
+            )
+        );
+        assertTrue(LocalExecutionPlanner.projectsNoColumn(scan.columns()));
+        assertThat(scan.reads(), equalTo(List.of(new NestedRead("items", List.of()))));
+    }
+
+    private static Attribute carrier(String name, DataType type, String path, String leaf, NestedCarrierField.Role role) {
+        return new FieldAttribute(Source.EMPTY, name, new NestedCarrierField(name, type, path, leaf, role));
     }
 
     /**

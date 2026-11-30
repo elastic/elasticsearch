@@ -207,6 +207,12 @@ final class CompressionDelegatingFormatReader implements FormatReader {
     }
 
     @Override
+    public boolean supportsNestedRead() {
+        // The context reaches the wrapped reader unchanged, so its nested reads are honoured exactly when that reader's are
+        return inner.supportsNestedRead();
+    }
+
+    @Override
     public RowPositionStrategy rowPositionStrategy() {
         return inner.rowPositionStrategy();
     }

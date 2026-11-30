@@ -1987,6 +1987,7 @@ public final class DataStream implements SimpleDiffable<DataStream>, ToXContentO
             if (timestamp.isBefore(earliestStartTime)) {
                 position = TimestampOutOfBounds.Position.BEFORE_EARLIEST_RANGE;
             } else if (timestamp.isBefore(endTime) == false) {
+                // The end time is exclusive, so a timestamp equal to it is out of bounds.
                 position = TimestampOutOfBounds.Position.BEYOND_END_TIME;
             } else {
                 position = TimestampOutOfBounds.Position.BETWEEN_RANGES;

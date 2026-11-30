@@ -6,29 +6,38 @@ Calculates a relevance score that decays based on the distance of a numeric, spa
 
 `DECAY` calculates a score between 0 and 1 based on how far a value is from an origin (called distance).
 The distance is numeric, spatial or temporal depending on the type of the value.
-Up to `offset` from the origin the score is 1. At `offset` plus `scale` the score equals `decay`,
-and further away it keeps decreasing towards 0 along the `linear`, `exp` or `gauss` curve.
+Within `offset` of the origin, the score is 1. At a distance of `offset` plus `scale`, the score equals `decay`.
+Beyond that, the score keeps decreasing toward 0 along the `linear`, `exp` or `gauss` curve.
+The `linear` curve reaches 0 at a distance of `offset` plus `scale / (1 - decay)` and stays there.
+The `exp` and `gauss` curves never reach 0.
 
-`DECAY` uses [function named parameters](/reference/query-languages/esql/esql-syntax.md#esql-function-named-params) for the optional `type` (defaults to `linear`),
-`decay` (defaults to `0.5`) and `offset` (defaults to `0`). `origin` and `scale` must be constants.
+`DECAY` uses function named parameters for the optional `type`, `decay` and `offset`.
+Check the defaults in the [function named parameters](#supported-function-named-parameters).
+`origin` and `scale` must be constants.
 `scale` must be greater than 0, `decay` must be greater than 0 and less than 1, and `offset` must not be negative.
-Any other value is an error.
+Other values cause an error.
 
 The unit of `scale` and `offset` depends on the type of the value:
 
-* numeric values and `cartesian_point` use numbers.
+* Numeric values and `cartesian_point` use numbers.
 * `geo_point` uses distance strings such as `"200km"` or `"5mi"`. The origin is a point such as `TO_GEOPOINT("POINT(lon lat)")`.
 * `date` and `date_nanos` use time durations such as `12 hours`. {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga`
-  They also accept periods of days and weeks such as `7 days`. Months and years have no fixed length and are rejected.
+  They also accept periods of days and weeks such as `7 days`.
+  {{esql}} rejects months and years because they have no fixed length.
 
-A `null` value scores `null`. A multivalued value scores `null` and adds a warning.
-To score the nearest of several values, `MV_EXPAND` the field and take the `MAX` of `DECAY` for each document.
+A `null` value scores `null`, but an untyped `null` literal such as `DECAY(null, 0, 10)` causes an error.
+A multivalued value scores `null` and adds a warning.
+To score the nearest of several values, use `MV_EXPAND` to split the field into one row per value,
+then take the `MAX` of `DECAY` for each document.
 
 To boost relevance, combine `DECAY` with `_score`, for example `_score * DECAY(...)`, `_score + DECAY(...)`
 or `GREATEST(_score, DECAY(...))`. Use `COALESCE(DECAY(...), 0.5)` to give documents without the field a fixed score.
 
-Compared to the decay functions of the `function_score` query, a missing value scores `null` instead of 1,
-there is no `multi_value_mode`, and `origin` has no default of `now`.
+`DECAY` differs from the decay functions of the `function_score` query in these ways:
+
+* A missing value scores `null` instead of 1.
+* There is no `multi_value_mode`.
+* `origin` has no default of `now`.
 
 :::{tip}
 Learn more about using [ES|QL for search use cases](docs-content://solutions/search/esql-for-search.md).

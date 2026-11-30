@@ -16,7 +16,7 @@ FROM employees
 | 0.867845 |
 | 0.86395 |
 
-Boost the relevance score of recent books, giving books without a year half the score:
+Boost the relevance score of books published close to 2005, giving books without a year half the score:
 
 ```esql
 FROM books METADATA _score

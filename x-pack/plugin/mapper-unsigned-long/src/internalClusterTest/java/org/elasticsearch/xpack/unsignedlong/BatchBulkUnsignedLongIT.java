@@ -84,8 +84,16 @@ public class BatchBulkUnsignedLongIT extends ESIntegTestCase {
     }
 
     public void testUnsignedLongColumnarBatchMode() {
-        final String index = "test-unsigned-long-columnar";
-        createUnsignedLongIndex(index, false);
+        assertColumnarBatchMode("test-unsigned-long-columnar", false);
+    }
+
+    // Columnar mode does not index by default, so only an explicit index: true writes points.
+    public void testIndexedUnsignedLongColumnarBatchMode() {
+        assertColumnarBatchMode("test-unsigned-long-columnar-indexed", true);
+    }
+
+    private void assertColumnarBatchMode(String index, boolean indexed) {
+        createUnsignedLongIndex(index, indexed, false);
 
         // Small integers and integers above Long.MAX_VALUE in one batch make the source column a union.
         final int numDocs = randomIntBetween(30, 100);
@@ -99,7 +107,9 @@ public class BatchBulkUnsignedLongIT extends ESIntegTestCase {
                 case 3 -> BigInteger.valueOf(randomNonNegativeLong());
                 default -> throw new AssertionError("unreachable");
             };
-            bulkRequest.add(indexRequest(index, i, sent[i] == null ? null : sent[i].toString()));
+            // A document without a value either leaves the field out or sends an explicit null.
+            final String value = sent[i] == null ? (randomBoolean() ? null : "null") : sent[i].toString();
+            bulkRequest.add(indexRequest(index, i, value));
         }
 
         withBatchLogging(mockLog -> {
@@ -139,7 +149,7 @@ public class BatchBulkUnsignedLongIT extends ESIntegTestCase {
 
     public void testMalformedValueFallsBackToRowPath() {
         final String index = "test-unsigned-long-malformed";
-        createUnsignedLongIndex(index, true);
+        createUnsignedLongIndex(index, randomBoolean(), true);
 
         final int numDocs = randomIntBetween(20, 50);
         final int malformed = randomInt(numDocs - 1);
@@ -181,7 +191,7 @@ public class BatchBulkUnsignedLongIT extends ESIntegTestCase {
         );
     }
 
-    private void createUnsignedLongIndex(String index, boolean ignoreMalformed) {
+    private void createUnsignedLongIndex(String index, boolean indexed, boolean ignoreMalformed) {
         final String mapping = Strings.format("""
             {
               "dynamic": "strict",
@@ -191,14 +201,14 @@ public class BatchBulkUnsignedLongIT extends ESIntegTestCase {
                   "properties": {
                     "Ext": {
                       "properties": {
-                        "monotonic_id": { "type": "unsigned_long", "ignore_malformed": %s }
+                        "monotonic_id": { "type": "unsigned_long", "index": %s, "ignore_malformed": %s }
                       }
                     }
                   }
                 }
               }
             }
-            """, ignoreMalformed);
+            """, indexed, ignoreMalformed);
         // One shard, so that the whole bulk is one batch.
         assertAcked(
             prepareCreate(index).setSettings(
@@ -212,7 +222,7 @@ public class BatchBulkUnsignedLongIT extends ESIntegTestCase {
         ensureGreen(index);
     }
 
-    // value is the JSON number text; null leaves the field out, because an explicit null stays on the row path.
+    // value is the JSON text of the value; null leaves the field out.
     private static IndexRequest indexRequest(String index, int i, @Nullable String value) {
         final String source = value == null
             ? "{\"host\":\"host-" + (i % 5) + "\"}"

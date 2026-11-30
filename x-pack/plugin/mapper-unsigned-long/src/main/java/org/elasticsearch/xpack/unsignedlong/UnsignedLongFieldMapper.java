@@ -974,7 +974,13 @@ public class UnsignedLongFieldMapper extends FieldMapper {
                     case SourceValueType.DOUBLE -> builder.setLong(doc, shifted(unsignedFromDouble(source.getDoubleValue(doc))));
                     case SourceValueType.FLOAT -> builder.setLong(doc, shifted(unsignedFromDouble(source.getFloatValue(doc))));
                     case SourceValueType.STRING -> setFromString(builder, doc, source.getBinaryValue(doc), false);
-                    // Nulls, booleans and arrays in a UNION column stay on the row path.
+                    // A scalar null records no offsets slot on the row path, so it is absent unless null_value replaces it.
+                    case SourceValueType.NULL -> {
+                        if (nullValueIndexed != null) {
+                            builder.setLong(doc, nullValueIndexed);
+                        }
+                    }
+                    // Booleans and arrays in a UNION column stay on the row path.
                     default -> throw new UnsupportedOperationException(
                         Strings.format(
                             "mapColumnBatch: ESCF value type [%s] is not yet supported for field [%s]",

@@ -248,6 +248,29 @@ public class UnsignedLongFieldMapperColumnarCompatibilityTests extends AbstractC
         );
     }
 
+    // Columnar mode does not index by default, so only an explicit index: true writes points.
+    public void testIndexed() throws IOException {
+        final XContentBuilder mapping = unsignedLong(b -> b.field("index", true));
+        assertTrue(mapper(createMapperService(columnarSettings(), mapping)).fieldType().indexType().hasPoints());
+        assertColumnarMatchesXContent(
+            mapping,
+            randomFrom(columnarSettings(), singleValueColumnarSettings()),
+            randomFrom(SourceEncoder.available()),
+            batch("indexed longs", 1L, doc("d1", 1L, "{\"f\":15}"), doc("d2", 2L, "{}"), doc("d3", 3L, "{\"f\":0}")),
+            batch("indexed upper half", 1L, doc("d1", 1L, "{\"f\":" + MAX + "}"), doc("d2", 2L, "{\"f\":9223372036854775808}")),
+            batch("indexed mixed", 1L, doc("d1", 1L, "{\"f\":1}"), doc("d2", 2L, "{\"f\":" + MAX + "}"), doc("d3", 3L, "{\"f\":\"7\"}")),
+            batch("indexed single elements", 1L, doc("d1", 1L, "{\"f\":[15]}"), doc("d2", 2L, "{}"), doc("d3", 3L, "{\"f\":[25]}"))
+        );
+    }
+
+    public void testIndexedArrays() throws IOException {
+        assertColumnarMatchesXContent(
+            unsignedLong(b -> b.field("index", true)),
+            columnarSettings(),
+            batch("indexed arrays", 1L, doc("d1", 1L, "{\"f\":[25,5,25]}"), doc("d2", 2L, "{}"), doc("d3", 3L, "{\"f\":[0,75]}"))
+        );
+    }
+
     public void testNotIndexed() throws IOException {
         final boolean skipper = randomBoolean();
         final Settings settings = Settings.builder()
@@ -377,16 +400,24 @@ public class UnsignedLongFieldMapperColumnarCompatibilityTests extends AbstractC
         );
     }
 
-    public void testExplicitNullFallsBack() throws IOException {
-        final MapperService mapperService = createMapperService(
-            columnarSettings(),
-            randomBoolean() ? unsignedLong() : unsignedLong(b -> b.field("null_value", "17"))
+    // A null among scalar values makes the column a UNION.
+    public void testExplicitNull() throws IOException {
+        assertColumnarMatchesXContent(
+            randomBoolean() ? unsignedLong() : unsignedLong(b -> b.field("null_value", randomFrom("17", "18446744073709551614"))),
+            randomFrom(columnarSettings(), singleValueColumnarSettings()),
+            randomFrom(SourceEncoder.available()),
+            batch("null with long", 1L, doc("d1", 1L, "{\"f\":15}"), doc("d2", 2L, "{\"f\":null}"), doc("d3", 3L, "{}")),
+            batch(
+                "null with mixed types",
+                1L,
+                doc("d1", 1L, "{\"f\":null}"),
+                doc("d2", 2L, "{\"f\":" + MAX + "}"),
+                doc("d3", 3L, "{\"f\":7}"),
+                doc("d4", 4L, "{\"f\":3.0}"),
+                doc("d5", 5L, "{\"f\":null}")
+            ),
+            batch("only nulls", 1L, doc("d1", 1L, "{\"f\":null}"), doc("d2", 2L, "{}"), doc("d3", 3L, "{\"f\":null}"))
         );
-        final UnsupportedOperationException e = expectThrows(
-            UnsupportedOperationException.class,
-            () -> mapColumnarLeaf(mapperService, FIELD, randomFrom(SourceEncoder.available()), "{\"f\":15}", "{\"f\":null}")
-        );
-        assertThat(e.getMessage(), containsString("ESCF value type [NULL] is not yet supported for field [f]"));
     }
 
     public void testEmptyStringArrayElementWithOffsetsFallsBack() throws IOException {

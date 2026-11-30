@@ -7511,6 +7511,28 @@ public class GlobExpanderTests extends ESTestCase {
         assertThat("fails at the first file over the cap, not once all twenty-four are held", atTheCap.getMessage(), containsString("(9,"));
     }
 
+    /**
+     * File slots do not count closed-range rejects toward {@code max_discovered_files} either: a lone folder is
+     * tunnelled through and its files become the slots, with no drain. Both are out of range, so a cap of one holds
+     * and one schema anchor is kept.
+     */
+    public void testFanOutFileSlotsDoNotCountClosedRangeRejectsTowardTheDiscoveryCap() throws Exception {
+        List<StorageEntry> tree = List.of(
+            entry("s3://bucket/data/year=2020/a.parquet", 100),
+            entry("s3://bucket/data/year=2020/b.parquet", 100)
+        );
+        var hints = List.of(
+            hint("year", PartitionFilterHintExtractor.Operator.GREATER_THAN_OR_EQUAL, 2022),
+            hint("year", PartitionFilterHintExtractor.Operator.LESS_THAN_OR_EQUAL, 2023)
+        );
+
+        TreeStubProvider provider = new TreeStubProvider(tree);
+        FileList result = expandSync("s3://bucket/data/*/*.parquet", provider, hints, HIVE_ON, 1, MAX, MAX, MAX, 4, () -> false);
+        assertEquals("the file slots are the whole listing, so nothing is drained", List.of(), provider.listedPrefixes);
+        assertEquals(1, result.fileCount());
+        assertTrue(result.isInferenceAnchor());
+    }
+
     /** {@code _file.modified} literals are parsed once into epoch millis before any file is tested, on the fan-out too. */
     public void testFanOutResolvesFileModifiedHints() throws Exception {
         Instant old = Instant.parse("2020-01-01T00:00:00Z");

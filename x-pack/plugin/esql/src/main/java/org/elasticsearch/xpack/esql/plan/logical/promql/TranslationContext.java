@@ -326,9 +326,17 @@ public record TranslationContext(
         var source = cmd.source();
         var branchPlans = new ArrayList<LogicalPlan>(intermediateResults.size());
         var columnNamesByLabel = new HashMap<String, String>();
+        // The packings a branch derives from its _timeseries, which already keys the series. Named by its schema, not by the
+        // name prefix: a label may be named like one, as count_values("_timeseries$bucket", ...) outputs.
+        var packings = new HashSet<String>();
         for (int i = 0; i < intermediateResults.size(); i++) {
             // Drop null-valued rows per branch so an absent left side does not shadow a present right side.
             var ir = intermediateResults.get(i);
+            for (Set<String> skip : ir.schema().skips()) {
+                if (skip.isEmpty() == false) {
+                    packings.add(mapOpen(skip));
+                }
+            }
             LogicalPlan branchPlan = emitNullsFilter(source, emitTimeSeriesAlias(ir, new NameId()), ir.valueColumn());
             branchPlan = alignLabelColumnNames(branchPlan, columnNamesByLabel);
             var branchTagExpression = new Alias(source, cmd.branchColumnName(), new Literal(source, i, DataType.INTEGER));
@@ -346,15 +354,16 @@ public record TranslationContext(
         var union = new UnionAll(source, branchPlans, unionOutput);
 
         // Left-preferring dedup: group by every column except the value and the branch tag, keep the lowest branch. Where
-        // results drop the metric name a series' labels group without it, which Prometheus' or leaves out.
+        // results drop the metric name a series' labels group without it, which Prometheus' or leaves out. Prometheus keeps
+        // every series of the winning operand; one row per signature is the same, as the series of a branch differ in more
+        // than the name: a selector names one metric, and an operator dropping the name leaves the other labels unique.
         var groupings = new ArrayList<Expression>();
         Attribute branchAttr = null;
         LogicalPlan plan = union;
         for (Attribute attr : unionOutput) {
             if (attr.name().equals(cmd.branchColumnName())) {
                 branchAttr = attr;
-            } else if (attr.name().startsWith(MetadataAttribute.TIMESERIES + "$")) {
-                // a packing a branch derives from its _timeseries, which already keys the series
+            } else if (packings.contains(attr.name())) {
                 continue;
             } else if (dropsMetricName() && LabelMatcher.NAME.equals(mapFinite(attr))) {
                 continue;
@@ -925,9 +934,18 @@ public record TranslationContext(
             return find(plan.output(), name);
         }
 
-        /** The attribute carrying a packing in this table's plan, or null when the table lacks it. */
+        /**
+         * The attribute carrying a packing in this table's plan, or null when the table lacks it. Looked up by its column name,
+         * not as a label: a label of the same name, as {@code labels._timeseries}, is not the packing.
+         */
         public Attribute packed(Set<String> skip) {
-            return find(plan.output(), mapOpen(skip));
+            String name = mapOpen(skip);
+            for (Attribute attribute : plan.output()) {
+                if (attribute.name().equals(name)) {
+                    return attribute;
+                }
+            }
+            return null;
         }
     }
 

@@ -30,6 +30,12 @@ final class WindowedRateLimiter {
     private final LongSupplier nanoTimeSupplier;
     private final AtomicReference<WindowUsage> usage = new AtomicReference<>(new WindowUsage(0, 0));
 
+    /**
+     * This implementation uses a simple CAS spin lock which can result in permitsPerWindows + 1 iterations of the while loop in
+     * tryAcquirePermit() if there is a lot of contention. Keep the permitsPerWindow low to avoid this.
+     * @param permitsPerWindow Number of permits to grant in each window
+     * @param window Length of each window
+     */
     WindowedRateLimiter(int permitsPerWindow, TimeValue window) {
         this(permitsPerWindow, window, System::nanoTime);
     }

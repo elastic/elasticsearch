@@ -50,7 +50,7 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
 
     @Override
     public void postIndex(ShardId shardId, Engine.Index index, Engine.IndexResult result) {
-        if (result.getResultType() == Engine.Result.Type.FAILURE && (LOGGER.isDebugEnabled() || warnLimiter.mayHavePermit())) {
+        if (result.getResultType() == Engine.Result.Type.FAILURE && mayLogRealFailure()) {
             postIndex(shardId, index, result.getFailure());
         }
     }
@@ -72,7 +72,7 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
      */
     @Override
     public void postIndexBatch(ShardId shardId, IndexOperationBatch batch, List<Engine.IndexResult> results) {
-        if (LOGGER.isDebugEnabled() || warnLimiter.mayHavePermit()) {
+        if (mayLogRealFailure()) {
             for (int i = 0; i < results.size(); i++) {
                 Engine.IndexResult result = results.get(i);
                 if (result.getResultType() == Engine.Result.Type.FAILURE) {
@@ -93,7 +93,11 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
         logFailure(ex, true, prefix -> getBatchMessageSupplier(prefix, batch));
     }
 
-    private void logFailure(Exception ex, boolean mayWarn, Function<String, Supplier<Object>> messageSupplierForPrefix) {
+    private boolean mayLogRealFailure() {
+        return LOGGER.isDebugEnabled() || (LOGGER.isWarnEnabled() && warnLimiter.mayHavePermit());
+    }
+
+    private void logFailure(Exception ex, boolean mayWarn, Function<String, Supplier<String>> messageSupplierForPrefix) {
         if (isUserError(ex)) {
             if (LOGGER.isTraceEnabled()) {
                 LOGGER.trace(messageSupplierForPrefix.apply("index-fail"), ex);
@@ -105,7 +109,7 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
         }
     }
 
-    private Supplier<Object> getMessageSupplier(
+    private Supplier<String> getMessageSupplier(
         String messagePrefix,
         String id,
         long seqNo,
@@ -140,7 +144,7 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
         };
     }
 
-    private Supplier<Object> getBatchMessageSupplier(String messagePrefix, IndexOperationBatch batch) {
+    private Supplier<String> getBatchMessageSupplier(String messagePrefix, IndexOperationBatch batch) {
         return () -> format(
             "%s batch docCount [%s] startingSeqNo [%s] allocation-id [%s] primaryTerm [%s] "
                 + "operationPrimaryTerm [%s] origin [%s] index [%s] index-mode [%s]",

@@ -12,6 +12,7 @@ package org.elasticsearch.index.shard;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.util.Supplier;
+import org.apache.lucene.store.AlreadyClosedException;
 import org.elasticsearch.index.engine.DocumentMissingException;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.IndexOperationBatch;
@@ -31,18 +32,21 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
 
     static final long WARN_WINDOW_MILLIS = TimeUnit.HOURS.toMillis(1);
 
+    // Shared instance for per node window
+    private static final AtomicLong NODE_NEXT_WARN_MILLIS = new AtomicLong(0);
+
     private final IndexShard indexShard;
     private final LongSupplier nowMillis;
     private final AtomicLong nextWarnMillis;
 
     public IndexingFailuresDiagnosticListener(IndexShard indexShard) {
-        this(indexShard, System::currentTimeMillis);
+        this(indexShard, System::currentTimeMillis, NODE_NEXT_WARN_MILLIS);
     }
 
-    IndexingFailuresDiagnosticListener(IndexShard indexShard, LongSupplier nowMillis) {
+    IndexingFailuresDiagnosticListener(IndexShard indexShard, LongSupplier nowMillis, AtomicLong nextWarnMillis) {
         this.indexShard = indexShard;
         this.nowMillis = nowMillis;
-        this.nextWarnMillis = new AtomicLong(0);
+        this.nextWarnMillis = nextWarnMillis;
     }
 
     @Override
@@ -60,6 +64,10 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
             if (isUserError(ex)) {
                 if (LOGGER.isTraceEnabled()) {
                     LOGGER.trace(getMessageSupplier(index), ex);
+                }
+            } else if (isShardClosed(ex)) {
+                if (LOGGER.isDebugEnabled()) {
+                    LOGGER.debug(getMessageSupplier(index), ex);
                 }
             } else if (isRealFailureLoggable()) {
                 logWarnOncePerWindow(getMessageSupplier(index), ex);
@@ -106,8 +114,14 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
 
     @Override
     public void postIndexBatch(ShardId shardId, IndexOperationBatch batch, Exception ex) {
-        if (LOGGER.isWarnEnabled() && isRealFailureLoggable()) {
-            logEntireBatchFailure(batch, ex);
+        if (LOGGER.isWarnEnabled()) {
+            if (isShardClosed(ex)) {
+                if (LOGGER.isDebugEnabled()) {
+                    LOGGER.debug(getEntireBatchMessageSupplier(batch), ex);
+                }
+            } else if (isRealFailureLoggable()) {
+                logWarnOncePerWindow(getEntireBatchMessageSupplier(batch), ex);
+            }
         }
     }
 
@@ -115,6 +129,10 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
         if (isUserError(ex)) {
             if (LOGGER.isTraceEnabled()) {
                 LOGGER.trace(getMessageSupplier("index-fail", batch, i), ex);
+            }
+        } else if (isShardClosed(ex)) {
+            if (LOGGER.isDebugEnabled()) {
+                LOGGER.debug(getMessageSupplier("index-fail", batch, i), ex);
             }
         } else if (isRealFailureLoggable()) {
             logWarnOncePerWindow(getMessageSupplier("real-index-fail", batch, i), ex);
@@ -130,7 +148,7 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
 
     /**
      * Logs the first failure of each window at warn so that it is visible by default, and all others at debug.
-     * The window is shared by all failure types on this shard.
+     * The window is shared by all failure types on all shards of this node.
      */
     private void logWarnOncePerWindow(Supplier<Object> message, Exception ex) {
         long windowStart = nextWarnMillis.get();
@@ -171,21 +189,25 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
         };
     }
 
-    private void logEntireBatchFailure(IndexOperationBatch batch, Exception ex) {
-        logWarnOncePerWindow(
-            () -> format(
-                "index-fail batch docCount [%s] startingSeqNo [%s] allocation-id [%s] primaryTerm [%s] "
-                    + "operationPrimaryTerm [%s] origin [%s] index [%s] index-mode [%s]",
-                batch.docCount(),
-                batch.seqNo(0),
-                indexShard.routingEntry().allocationId(),
-                batch.primaryTerm(),
-                indexShard.getOperationPrimaryTerm(),
-                batch.origin(),
-                indexShard.indexSettings().getIndex().getName(),
-                indexShard.indexSettings().getMode()
-            ),
-            ex
+    /**
+     * A closed shard or engine is expected during relocation and shard close, so it must not log at warn.
+     */
+    private static boolean isShardClosed(Exception ex) {
+        return ex instanceof AlreadyClosedException || ex instanceof IndexShardClosedException;
+    }
+
+    private Supplier<Object> getEntireBatchMessageSupplier(IndexOperationBatch batch) {
+        return () -> format(
+            "index-fail batch docCount [%s] startingSeqNo [%s] allocation-id [%s] primaryTerm [%s] "
+                + "operationPrimaryTerm [%s] origin [%s] index [%s] index-mode [%s]",
+            batch.docCount(),
+            batch.seqNo(0),
+            indexShard.routingEntry().allocationId(),
+            batch.primaryTerm(),
+            indexShard.getOperationPrimaryTerm(),
+            batch.origin(),
+            indexShard.indexSettings().getIndex().getName(),
+            indexShard.indexSettings().getMode()
         );
     }
 }

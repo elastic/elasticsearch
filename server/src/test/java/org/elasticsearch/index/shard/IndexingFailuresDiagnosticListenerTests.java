@@ -13,8 +13,10 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.core.LogEvent;
+import org.apache.lucene.store.AlreadyClosedException;
 import org.elasticsearch.action.bulk.BulkItemRequest;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.routing.TestShardRouting;
 import org.elasticsearch.common.bytes.BytesArray;
@@ -38,6 +40,7 @@ import org.junit.BeforeClass;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
@@ -73,22 +76,18 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
 
     public void testPostIndexException() {
         var shardId = ShardId.fromString("[index][123]");
-        var mockShard = mock(IndexShard.class);
-        var shardRouting = TestShardRouting.newShardRouting(shardId, "node-id", true, ShardRoutingState.STARTED);
-        when(mockShard.routingEntry()).thenReturn(shardRouting);
-        when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
-        when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
-        IndexingFailuresDiagnosticListener indexingFailuresDiagnosticListener = new IndexingFailuresDiagnosticListener(mockShard);
+        var mockShard = mockShard(shardId);
+        var listener = newListener(mockShard);
 
         ParsedDocument doc = EngineTestCase.createParsedDoc("1", null);
         Engine.Index index = new Engine.Index(Uid.encodeId("doc_id"), 1, doc);
-        indexingFailuresDiagnosticListener.postIndex(shardId, index, new RuntimeException("test exception"));
+        listener.postIndex(shardId, index, new RuntimeException("test exception"));
         String message = appender.getLastEventAndReset().getMessage().getFormattedMessage();
         assertThat(
             message,
             equalTo(
                 "index-fail [1] seq# [-2] allocation-id ["
-                    + shardRouting.allocationId()
+                    + mockShard.routingEntry().allocationId()
                     + "] primaryTerm [1] operationPrimaryTerm [1] origin [PRIMARY] index [index] index-mode [logsdb]"
             )
         );
@@ -99,16 +98,11 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
         try {
             Loggers.setLevel(testLogger1, Level.ERROR);
             var shardId = ShardId.fromString("[index][123]");
-            var mockShard = mock(IndexShard.class);
-            var shardRouting = TestShardRouting.newShardRouting(shardId, "node-id", true, ShardRoutingState.STARTED);
-            when(mockShard.routingEntry()).thenReturn(shardRouting);
-            when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
-            when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
-            IndexingFailuresDiagnosticListener indexingFailuresDiagnosticListener = new IndexingFailuresDiagnosticListener(mockShard);
+            var listener = newListener(mockShard(shardId));
 
             ParsedDocument doc = EngineTestCase.createParsedDoc("1", null);
             Engine.Index index = new Engine.Index(Uid.encodeId("doc_id"), 1, doc);
-            indexingFailuresDiagnosticListener.postIndex(shardId, index, new RuntimeException("test exception"));
+            listener.postIndex(shardId, index, new RuntimeException("test exception"));
             assertThat(appender.getLastEventAndReset(), nullValue());
         } finally {
             Loggers.setLevel(testLogger1, previousLevel);
@@ -117,25 +111,18 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
 
     public void testPostIndexFailure() {
         var shardId = ShardId.fromString("[index][123]");
-        var mockShard = mock(IndexShard.class);
-        var shardRouting = TestShardRouting.newShardRouting(shardId, "node-id", true, ShardRoutingState.STARTED);
-        when(mockShard.routingEntry()).thenReturn(shardRouting);
-        when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
-        when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
-        IndexingFailuresDiagnosticListener indexingFailuresDiagnosticListener = new IndexingFailuresDiagnosticListener(mockShard);
+        var mockShard = mockShard(shardId);
+        var listener = newListener(mockShard);
 
         ParsedDocument doc = EngineTestCase.createParsedDoc("1", null);
         Engine.Index index = new Engine.Index(Uid.encodeId("doc_id"), 1, doc);
-        Engine.IndexResult indexResult = mock(Engine.IndexResult.class);
-        when(indexResult.getResultType()).thenReturn(Engine.Result.Type.FAILURE);
-        when(indexResult.getFailure()).thenReturn(new RuntimeException("test exception"));
-        indexingFailuresDiagnosticListener.postIndex(shardId, index, indexResult);
+        listener.postIndex(shardId, index, failedResult(new RuntimeException("test exception")));
         String message = appender.getLastEventAndReset().getMessage().getFormattedMessage();
         assertThat(
             message,
             equalTo(
                 "index-fail [1] seq# [-2] allocation-id ["
-                    + shardRouting.allocationId()
+                    + mockShard.routingEntry().allocationId()
                     + "] primaryTerm [1] operationPrimaryTerm [1] origin [PRIMARY] index [index] index-mode [logsdb]"
             )
         );
@@ -143,42 +130,27 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
 
     public void testPostIndex() {
         var shardId = ShardId.fromString("[index][123]");
-        var mockShard = mock(IndexShard.class);
-        var shardRouting = TestShardRouting.newShardRouting(shardId, "node-id", true, ShardRoutingState.STARTED);
-        when(mockShard.routingEntry()).thenReturn(shardRouting);
-        when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
-        when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
-        IndexingFailuresDiagnosticListener indexingFailuresDiagnosticListener = new IndexingFailuresDiagnosticListener(mockShard);
+        var listener = newListener(mockShard(shardId));
 
         ParsedDocument doc = EngineTestCase.createParsedDoc("1", null);
         Engine.Index index = new Engine.Index(Uid.encodeId("doc_id"), 1, doc);
-        Engine.IndexResult indexResult = mock(Engine.IndexResult.class);
-        when(indexResult.getResultType()).thenReturn(Engine.Result.Type.SUCCESS);
-        when(indexResult.getFailure()).thenReturn(new RuntimeException("test exception"));
-        indexingFailuresDiagnosticListener.postIndex(shardId, index, indexResult);
+        listener.postIndex(shardId, index, successfulResult());
         assertThat(appender.getLastEventAndReset(), nullValue());
     }
 
     public void testPostIndexBatchFailure() {
         var shardId = ShardId.fromString("[index][123]");
-        var mockShard = mock(IndexShard.class);
-        var shardRouting = TestShardRouting.newShardRouting(shardId, "node-id", true, ShardRoutingState.STARTED);
-        when(mockShard.routingEntry()).thenReturn(shardRouting);
-        when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
-        when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
-        IndexingFailuresDiagnosticListener listener = new IndexingFailuresDiagnosticListener(mockShard);
+        var mockShard = mockShard(shardId);
+        var listener = newListener(mockShard);
 
         IndexOperationBatch batch = primaryBatch(1);
-        Engine.IndexResult indexResult = mock(Engine.IndexResult.class);
-        when(indexResult.getResultType()).thenReturn(Engine.Result.Type.FAILURE);
-        when(indexResult.getFailure()).thenReturn(new RuntimeException("test exception"));
-        listener.postIndexBatch(shardId, batch, List.of(indexResult));
+        listener.postIndexBatch(shardId, batch, List.of(failedResult(new RuntimeException("test exception"))));
         String message = appender.getLastEventAndReset().getMessage().getFormattedMessage();
         assertThat(
             message,
             equalTo(
                 "real-index-fail [doc-0] seq# [-2] allocation-id ["
-                    + shardRouting.allocationId()
+                    + mockShard.routingEntry().allocationId()
                     + "] primaryTerm [1] operationPrimaryTerm [1] origin [PRIMARY] index [index] index-mode [logsdb]"
             )
         );
@@ -186,12 +158,8 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
 
     public void testPostIndexBatchEngineException() {
         var shardId = ShardId.fromString("[index][123]");
-        var mockShard = mock(IndexShard.class);
-        var shardRouting = TestShardRouting.newShardRouting(shardId, "node-id", true, ShardRoutingState.STARTED);
-        when(mockShard.routingEntry()).thenReturn(shardRouting);
-        when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
-        when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
-        IndexingFailuresDiagnosticListener listener = new IndexingFailuresDiagnosticListener(mockShard);
+        var mockShard = mockShard(shardId);
+        var listener = newListener(mockShard);
 
         final int docCount = randomIntBetween(1, 8);
         IndexOperationBatch batch = primaryBatch(docCount);
@@ -204,7 +172,7 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
                 "index-fail batch docCount ["
                     + docCount
                     + "] startingSeqNo [-2] allocation-id ["
-                    + shardRouting.allocationId()
+                    + mockShard.routingEntry().allocationId()
                     + "] primaryTerm [1] operationPrimaryTerm [1] origin [PRIMARY] index [index] index-mode [logsdb]"
             )
         );
@@ -212,17 +180,9 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
 
     public void testPostIndexBatchSuccessNotLogged() {
         var shardId = ShardId.fromString("[index][123]");
-        var mockShard = mock(IndexShard.class);
-        var shardRouting = TestShardRouting.newShardRouting(shardId, "node-id", true, ShardRoutingState.STARTED);
-        when(mockShard.routingEntry()).thenReturn(shardRouting);
-        when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
-        when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
-        IndexingFailuresDiagnosticListener listener = new IndexingFailuresDiagnosticListener(mockShard);
+        var listener = newListener(mockShard(shardId));
 
-        IndexOperationBatch batch = primaryBatch(1);
-        Engine.IndexResult indexResult = mock(Engine.IndexResult.class);
-        when(indexResult.getResultType()).thenReturn(Engine.Result.Type.SUCCESS);
-        listener.postIndexBatch(shardId, batch, List.of(indexResult));
+        listener.postIndexBatch(shardId, primaryBatch(1), List.of(successfulResult()));
         assertThat(appender.getLastEventAndReset(), nullValue());
     }
 
@@ -262,42 +222,59 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
     }
 
     /**
-     * The first real failure of each window logs at warn. Other failures in the same window log at debug, or not at all
-     * when debug is disabled.
+     * A closed shard or engine is expected during relocation and shard close. It logs at debug on every path, never at warn,
+     * and does not use up the warn window.
      */
-    public void testRealFailureWarnsOncePerWindow() {
+    public void testShardClosedLoggedAtDebugOnly() {
         var previousLevel = testLogger1.getLevel();
         try {
             boolean debugEnabled = randomBoolean();
             Loggers.setLevel(testLogger1, debugEnabled ? Level.DEBUG : Level.WARN);
             var shardId = ShardId.fromString("[index][123]");
-            var mockShard = mock(IndexShard.class);
-            when(mockShard.routingEntry()).thenReturn(
-                TestShardRouting.newShardRouting(shardId, "node-id", true, ShardRoutingState.STARTED)
-            );
-            when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
-            when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
-            var now = new AtomicLong(randomLongBetween(0, Long.MAX_VALUE / 2));
-            var listener = new IndexingFailuresDiagnosticListener(mockShard, now::get);
+            var listener = newListener(mockShard(shardId));
+            Exception closed = randomFrom(new AlreadyClosedException("engine is closed"), new IndexShardClosedException(shardId));
+            appender.getLastEventAndReset();
 
-            Engine.IndexResult failedResult = mock(Engine.IndexResult.class);
-            when(failedResult.getResultType()).thenReturn(Engine.Result.Type.FAILURE);
-            when(failedResult.getFailure()).thenReturn(new RuntimeException("test exception"));
-            Engine.Index index = new Engine.Index(Uid.encodeId("doc_id"), 1, EngineTestCase.createParsedDoc("1", null));
-            Runnable logFailure = randomFrom(
-                () -> listener.postIndex(shardId, index, new RuntimeException("test exception")),
-                () -> listener.postIndex(shardId, index, failedResult),
-                () -> listener.postIndexBatch(shardId, primaryBatch(1), List.of(failedResult)),
-                () -> listener.postIndexBatch(shardId, primaryBatch(1), new RuntimeException("test exception"))
-            );
+            randomFailurePath(listener, shardId).accept(closed);
+            LogEvent closedEvent = appender.getLastEventAndReset();
+            if (debugEnabled) {
+                assertThat(closedEvent.getLevel(), equalTo(Level.DEBUG));
+            } else {
+                assertThat(closedEvent, nullValue());
+            }
+
+            randomFailurePath(listener, shardId).accept(new RuntimeException("test exception"));
+            assertThat(appender.getLastEventAndReset().getLevel(), equalTo(Level.WARN));
+        } finally {
+            Loggers.setLevel(testLogger1, previousLevel);
+        }
+    }
+
+    /**
+     * The first real failure of each window logs at warn. Other failures in the same window, on any shard of the node, log at
+     * debug, or not at all when debug is disabled.
+     */
+    public void testRealFailureWarnsOncePerWindowPerNode() {
+        var previousLevel = testLogger1.getLevel();
+        try {
+            boolean debugEnabled = randomBoolean();
+            Loggers.setLevel(testLogger1, debugEnabled ? Level.DEBUG : Level.WARN);
+            var now = new AtomicLong(randomLongBetween(0, Long.MAX_VALUE / 2));
+            var nodeWindow = new AtomicLong();
+            var shardId = ShardId.fromString("[index][123]");
+            var otherShardId = ShardId.fromString("[other-index][0]");
+            var listener = new IndexingFailuresDiagnosticListener(mockShard(shardId), now::get, nodeWindow);
+            var otherShardListener = new IndexingFailuresDiagnosticListener(mockShard(otherShardId), now::get, nodeWindow);
+            Consumer<Exception> logFailure = randomFailurePath(listener, shardId);
+            Consumer<Exception> logOtherShardFailure = randomFailurePath(otherShardListener, otherShardId);
             appender.getLastEventAndReset();
 
             for (int window = 0; window < 2; window++) {
-                logFailure.run();
+                logFailure.accept(new RuntimeException("test exception"));
                 assertThat(appender.getLastEventAndReset().getLevel(), equalTo(Level.WARN));
 
                 now.addAndGet(randomLongBetween(0, IndexingFailuresDiagnosticListener.WARN_WINDOW_MILLIS - 1));
-                logFailure.run();
+                randomFrom(logFailure, logOtherShardFailure).accept(new RuntimeException("test exception"));
                 LogEvent inWindowEvent = appender.getLastEventAndReset();
                 if (debugEnabled) {
                     assertThat(inWindowEvent.getLevel(), equalTo(Level.DEBUG));
@@ -310,6 +287,20 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
         } finally {
             Loggers.setLevel(testLogger1, previousLevel);
         }
+    }
+
+    /**
+     * Returns a randomly chosen way for the listener to receive a failure: single document or batch, as a thrown exception or as
+     * a failed result.
+     */
+    private static Consumer<Exception> randomFailurePath(IndexingFailuresDiagnosticListener listener, ShardId shardId) {
+        Engine.Index index = new Engine.Index(Uid.encodeId("doc_id"), 1, EngineTestCase.createParsedDoc("1", null));
+        return randomFrom(
+            e -> listener.postIndex(shardId, index, e),
+            e -> listener.postIndex(shardId, index, failedResult(e)),
+            e -> listener.postIndexBatch(shardId, primaryBatch(1), List.of(failedResult(e))),
+            e -> listener.postIndexBatch(shardId, primaryBatch(1), e)
+        );
     }
 
     private static Exception randomUserError() {
@@ -329,21 +320,13 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
         try {
             Loggers.setLevel(testLogger1, level);
             var shardId = ShardId.fromString("[index][123]");
-            var mockShard = mock(IndexShard.class);
-            var shardRouting = TestShardRouting.newShardRouting(shardId, "node-id", true, ShardRoutingState.STARTED);
-            when(mockShard.routingEntry()).thenReturn(shardRouting);
-            when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
-            when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
-            var listener = new IndexingFailuresDiagnosticListener(mockShard);
+            var listener = newListener(mockShard(shardId));
             Engine.Index index = new Engine.Index(Uid.encodeId("doc_id"), 1, EngineTestCase.createParsedDoc("1", null));
             appender.getLastEventAndReset();
             if (randomBoolean()) {
                 listener.postIndex(shardId, index, failure);
             } else {
-                Engine.IndexResult indexResult = mock(Engine.IndexResult.class);
-                when(indexResult.getResultType()).thenReturn(Engine.Result.Type.FAILURE);
-                when(indexResult.getFailure()).thenReturn(failure);
-                listener.postIndex(shardId, index, indexResult);
+                listener.postIndex(shardId, index, failedResult(failure));
             }
             return appender.getLastEventAndReset();
         } finally {
@@ -356,20 +339,41 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
         try {
             Loggers.setLevel(testLogger1, level);
             var shardId = ShardId.fromString("[index][123]");
-            var mockShard = mock(IndexShard.class);
-            var shardRouting = TestShardRouting.newShardRouting(shardId, "node-id", true, ShardRoutingState.STARTED);
-            when(mockShard.routingEntry()).thenReturn(shardRouting);
-            when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
-            when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
-            Engine.IndexResult indexResult = mock(Engine.IndexResult.class);
-            when(indexResult.getResultType()).thenReturn(Engine.Result.Type.FAILURE);
-            when(indexResult.getFailure()).thenReturn(failure);
+            var listener = newListener(mockShard(shardId));
             appender.getLastEventAndReset();
-            new IndexingFailuresDiagnosticListener(mockShard).postIndexBatch(shardId, primaryBatch(1), List.of(indexResult));
+            listener.postIndexBatch(shardId, primaryBatch(1), List.of(failedResult(failure)));
             return appender.getLastEventAndReset();
         } finally {
             Loggers.setLevel(testLogger1, previousLevel);
         }
+    }
+
+    /**
+     * Each test gets its own warn window, so that the node-wide window does not leak state between tests.
+     */
+    private static IndexingFailuresDiagnosticListener newListener(IndexShard indexShard) {
+        return new IndexingFailuresDiagnosticListener(indexShard, System::currentTimeMillis, new AtomicLong());
+    }
+
+    /**
+     * A real {@link IndexShard} needs a store, engine, mapper service and thread pool. The listener only reads the routing entry,
+     * the operation primary term and the index settings to build its log messages, so a mock that stubs those three is enough.
+     */
+    private static IndexShard mockShard(ShardId shardId) {
+        ShardRouting shardRouting = TestShardRouting.newShardRouting(shardId, "node-id", true, ShardRoutingState.STARTED);
+        IndexShard mockShard = mock(IndexShard.class);
+        when(mockShard.routingEntry()).thenReturn(shardRouting);
+        when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
+        when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
+        return mockShard;
+    }
+
+    private static Engine.IndexResult failedResult(Exception failure) {
+        return new Engine.IndexResult(failure, 1L, "doc_id");
+    }
+
+    private static Engine.IndexResult successfulResult() {
+        return new Engine.IndexResult(1L, 1L, 0L, true, "doc_id");
     }
 
     private static IndexOperationBatch primaryBatch(int docCount) {

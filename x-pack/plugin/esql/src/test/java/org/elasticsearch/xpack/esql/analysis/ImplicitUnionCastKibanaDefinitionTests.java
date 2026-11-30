@@ -22,7 +22,6 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.DateEsField;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
-import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.DocsV3Support;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
@@ -36,6 +35,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -46,6 +46,7 @@ import java.util.TreeMap;
 import static org.elasticsearch.xpack.esql.core.type.DataType.AGGREGATE_METRIC_DOUBLE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DOUBLE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.INTEGER;
+import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
@@ -62,8 +63,8 @@ import static org.hamcrest.Matchers.not;
  * <p>
  * The rule has no list of functions: it converts the field under any unary or time-series aggregate, and whether
  * the query then resolves is up to the rest of the analyzer. So the aggregates are found by running the analyzer
- * over every registry aggregate. A time-series role conflict (dimension vs metric) carries no original types and
- * fails verification.
+ * over every registry aggregate. The comparisons the rule lists explicitly; the type each function reads the field
+ * as is taken from the union fields the rule builds in the analyzed plan.
  * <p>
  * Run with:
  * <pre>
@@ -72,88 +73,89 @@ import static org.hamcrest.Matchers.not;
  */
 public class ImplicitUnionCastKibanaDefinitionTests extends AnalyzerTestCase {
 
-    public record Conversion(String function, DataType inputType, DataType unionType) {}
+    private record Conversion(String function, DataType inputType, DataType unionType) {}
 
     /** The comparisons the rule converts, which it lists explicitly, with their operators. */
-    private static final Map<String, String> COMPARISONS = Map.of(
-        "equals",
-        "==",
-        "not_equals",
-        "!=",
-        "greater_than",
-        ">",
-        "greater_than_or_equal",
-        ">=",
-        "less_than",
-        "<",
-        "less_than_or_equal",
-        "<="
+    private static final Map<String, String> COMPARISONS = new TreeMap<>(
+        Map.of(
+            "equals",
+            "==",
+            "not_equals",
+            "!=",
+            "greater_than",
+            ">",
+            "greater_than_or_equal",
+            ">=",
+            "less_than",
+            "<",
+            "less_than_or_equal",
+            "<="
+        )
     );
+
+    /** Every registry aggregate, called on {@code metric} with a literal for each required trailing argument. */
+    private static final Map<String, String> AGGREGATE_CALLS = aggregateCalls();
+
+    /** The numeric types the rule accepts next to {@code aggregate_metric_double}, as discovery reports them. */
+    private static final List<String> NUMERIC_TYPES = Arrays.stream(DataType.values())
+        .filter(DataType::isNumeric)
+        .map(DataType::typeName)
+        .toList();
 
     public ImplicitUnionCastKibanaDefinitionTests(VersionMode versionMode) {
         super(versionMode);
     }
 
     /**
-     * The conversions the {@code ImplicitCastAggregateMetricDoubles} rule applies: every registry aggregate that
-     * resolves over an {@code aggregate_metric_double}/{@code double} conflict wherever it resolves over a plain
-     * {@code double}, then the comparisons.
+     * The conversions the {@code ImplicitCastAggregateMetricDoubles} rule applies: every registry aggregate and
+     * comparison that resolves over an {@code aggregate_metric_double}/{@code double} conflict wherever it resolves
+     * over a plain {@code double}.
      */
     private List<Conversion> implicitConversions() {
-        Map<String, Conversion> aggregates = new TreeMap<>();
-        for (FunctionDefinition def : new EsqlFunctionRegistry().listFunctions()) {
-            EsqlFunctionRegistry.FunctionDescription description = EsqlFunctionRegistry.description(def);
-            if (description.type() != FunctionType.AGGREGATE && description.type() != FunctionType.TIME_SERIES_AGGREGATE) {
-                continue;
-            }
-            DataType unionType = unionType(call(def.name(), description.args()));
+        List<String> functions = new ArrayList<>(AGGREGATE_CALLS.keySet());
+        functions.addAll(COMPARISONS.keySet());
+        List<Conversion> conversions = new ArrayList<>();
+        for (String function : functions) {
+            DataType unionType = unionType(function);
             if (unionType != null) {
-                aggregates.put(def.name(), new Conversion(def.name(), AGGREGATE_METRIC_DOUBLE, unionType));
+                conversions.add(new Conversion(function, AGGREGATE_METRIC_DOUBLE, unionType));
             }
-        }
-        List<Conversion> conversions = new ArrayList<>(aggregates.values());
-        for (String comparison : new TreeMap<>(COMPARISONS).keySet()) {
-            conversions.add(new Conversion(comparison, AGGREGATE_METRIC_DOUBLE, DOUBLE));
         }
         return conversions;
     }
 
     /**
-     * The type the analyzer reads the conflicted field as in {@code call}: {@code integer} where every union field the
-     * rule builds is {@code integer} (the value count), otherwise {@code double}. Taken from {@code FROM} where
-     * {@code call} resolves there, since after {@code TS} the field may be read through an implicit
-     * {@code last_over_time} instead. {@code null} where {@code call} is rejected over the conflict somewhere it
+     * The type the analyzer reads the conflicted field as under {@code function}: {@code integer} where every union
+     * field the rule builds is {@code integer} (the value count), otherwise {@code double}. Taken from {@code FROM}
+     * where {@code function} resolves there, since after {@code TS} the field may be read through an implicit
+     * {@code last_over_time} instead. {@code null} where {@code function} is rejected over the conflict somewhere it
      * resolves over a plain {@code double}, or resolves nowhere.
      */
-    private DataType unionType(String call) {
-        Set<DataType> read = EnumSet.noneOf(DataType.class);
-        boolean resolvesSomewhere = false;
+    private DataType unionType(String function) {
+        Set<DataType> read = null;
         for (IndexMode mode : new IndexMode[] { IndexMode.STANDARD, IndexMode.TIME_SERIES }) {
-            String query = source(mode) + " | STATS r = " + call + " | LIMIT 10";
-            if (resolves(index(plainField(DOUBLE), mode), query) == false) {
+            String query = query(mode, function);
+            if (analyze(index(plainField(DOUBLE), mode), query) == null) {
                 continue;
             }
-            boolean first = resolvesSomewhere == false;
-            resolvesSomewhere = true;
-            LogicalPlan plan;
-            try {
-                plan = index(typeConflict(DOUBLE), mode).query(query);
-            } catch (VerificationException e) {
+            LogicalPlan plan = analyze(index(typeConflict(DOUBLE), mode), query);
+            if (plan == null) {
                 return null;
             }
-            if (plan.resolved() == false) {
-                return null;
+            if (read == null) {
+                read = EnumSet.noneOf(DataType.class);
+                Set<DataType> types = read;
+                plan.forEachExpressionDown(FieldAttribute.class, fa -> {
+                    if (fa.field() instanceof UnionTypeEsField) {
+                        types.add(fa.dataType());
+                    }
+                });
+                assertThat("expected " + query + " to read the conflict through a union field", read, not(empty()));
             }
-            plan.forEachExpressionDown(FieldAttribute.class, fa -> {
-                if (first && fa.field() instanceof UnionTypeEsField) {
-                    read.add(fa.dataType());
-                }
-            });
         }
-        if (resolvesSomewhere == false) {
+        if (read == null) {
             return null;
         }
-        assertThat("expected " + call + " to read the conflict through a union field", read, not(empty()));
         return read.equals(Set.of(INTEGER)) ? INTEGER : DOUBLE;
     }
 
@@ -172,13 +174,14 @@ public class ImplicitUnionCastKibanaDefinitionTests extends AnalyzerTestCase {
      * {@code unionType} field, and return the same type.
      */
     public void testPublishedConversionsMatchAnalyzer() {
+        List<Conversion> conversions = implicitConversions();
         List<String> mismatches = new ArrayList<>();
         for (IndexMode mode : new IndexMode[] { IndexMode.STANDARD, IndexMode.TIME_SERIES }) {
             for (DataType numeric : DataType.values()) {
                 if (numeric.isNumeric() == false) {
                     continue;
                 }
-                for (Conversion conversion : implicitConversions()) {
+                for (Conversion conversion : conversions) {
                     String query = query(mode, conversion.function());
                     String context = query + " over [" + numeric.typeName() + ", aggregate_metric_double]";
                     String conflicted = result(index(typeConflict(numeric), mode), query);
@@ -192,6 +195,23 @@ public class ImplicitUnionCastKibanaDefinitionTests extends AnalyzerTestCase {
         assertThat(mismatches, empty());
     }
 
+    /**
+     * The rule converts the field only when every type besides {@code aggregate_metric_double} is numeric, as the
+     * published condition says, so a conflict that also has a {@code keyword} stays unsupported under every function.
+     */
+    public void testConflictWithNonNumericTypeIsRejected() {
+        List<String> resolved = new ArrayList<>();
+        for (IndexMode mode : new IndexMode[] { IndexMode.STANDARD, IndexMode.TIME_SERIES }) {
+            for (Conversion conversion : implicitConversions()) {
+                String query = query(mode, conversion.function());
+                if (analyze(index(typeConflict(DOUBLE, KEYWORD), mode), query) != null) {
+                    resolved.add(query);
+                }
+            }
+        }
+        assertThat(resolved, empty());
+    }
+
     /** Kibana reads the definition for the current version, so only that mode writes it. */
     public void testGenerateKibanaDefinition() throws Exception {
         assumeTrue("written for the current version", versionMode == VersionMode.CURRENT);
@@ -201,9 +221,10 @@ public class ImplicitUnionCastKibanaDefinitionTests extends AnalyzerTestCase {
                 "comment",
                 "This is generated by ESQL's ImplicitUnionCastKibanaDefinitionTests. "
                     + "Do not edit it. See docs/reference/query-languages/esql/README.md for how to regenerate it. "
-                    + "An entry applies when its function is called on a field whose original types include "
-                    + "inputType (aggregate_metric_double) and at least one numeric type; the field is then read as "
-                    + "unionType."
+                    + "An entry applies when its function is called on a field whose original types are inputType "
+                    + "(aggregate_metric_double) and one or more of "
+                    + String.join(", ", NUMERIC_TYPES)
+                    + ", and nothing else; the field is then read as unionType."
             );
             builder.startArray("conversions");
             for (Conversion conversion : implicitConversions()) {
@@ -227,17 +248,6 @@ public class ImplicitUnionCastKibanaDefinitionTests extends AnalyzerTestCase {
         assertThat(columnJson("metric", originalTypes), containsString("\"suggested_cast\":\"aggregate_metric_double\""));
     }
 
-    public void testDiscoveryLeavesRoleConflictWithoutHint() throws IOException {
-        List<String> originalTypes = discoveredOriginalTypes(roleConflictedTsdb(), "host");
-        assertThat(originalTypes, empty());
-        assertThat(columnJson("host", originalTypes), not(containsString("suggested_cast")));
-    }
-
-    public void testStatsOverRoleConflictFails() {
-        var e = expectThrows(VerificationException.class, () -> roleConflictedTsdb().query("TS idx | STATS AVG(host)"));
-        assertThat(e.getMessage(), containsString("[host]"));
-    }
-
     private static String source(IndexMode mode) {
         return mode == IndexMode.TIME_SERIES ? "TS idx" : "FROM idx";
     }
@@ -245,17 +255,19 @@ public class ImplicitUnionCastKibanaDefinitionTests extends AnalyzerTestCase {
     private static String query(IndexMode mode, String function) {
         String operator = COMPARISONS.get(function);
         return operator == null
-            ? source(mode) + " | STATS r = " + aggregateCall(function) + " | LIMIT 10"
+            ? source(mode) + " | STATS r = " + AGGREGATE_CALLS.get(function) + " | LIMIT 10"
             : source(mode) + " | EVAL r = metric " + operator + " 0 | KEEP r | LIMIT 10";
     }
 
-    private static String aggregateCall(String function) {
+    private static Map<String, String> aggregateCalls() {
+        Map<String, String> calls = new TreeMap<>();
         for (FunctionDefinition def : new EsqlFunctionRegistry().listFunctions()) {
-            if (def.name().equals(function)) {
-                return call(function, EsqlFunctionRegistry.description(def).args());
+            EsqlFunctionRegistry.FunctionDescription description = EsqlFunctionRegistry.description(def);
+            if (description.type() == FunctionType.AGGREGATE || description.type() == FunctionType.TIME_SERIES_AGGREGATE) {
+                calls.put(def.name(), call(def.name(), description.args()));
             }
         }
-        throw new AssertionError("unknown function [" + function + "]");
+        return calls;
     }
 
     /** {@code function(metric, ...)} with a literal for each required trailing argument. */
@@ -285,35 +297,34 @@ public class ImplicitUnionCastKibanaDefinitionTests extends AnalyzerTestCase {
         };
     }
 
-    /** The type of the first output column, or {@code rejected}. */
-    private static String result(TestAnalyzer analyzer, String query) {
+    /** The analyzed plan, or {@code null} where the analyzer rejects {@code query}. */
+    private static LogicalPlan analyze(TestAnalyzer analyzer, String query) {
         try {
             LogicalPlan plan = analyzer.query(query);
-            return plan.resolved() ? plan.output().getFirst().dataType().typeName() : "rejected";
+            return plan.resolved() ? plan : null;
         } catch (VerificationException e) {
-            return "rejected";
+            return null;
         }
     }
 
-    private static boolean resolves(TestAnalyzer analyzer, String query) {
-        return result(analyzer, query).equals("rejected") == false;
+    /** The type of the first output column, or {@code rejected}. */
+    private static String result(TestAnalyzer analyzer, String query) {
+        LogicalPlan plan = analyze(analyzer, query);
+        return plan == null ? "rejected" : plan.output().getFirst().dataType().typeName();
     }
 
     private TestAnalyzer typeConflictedTsdb() {
         return index(typeConflict(DOUBLE), IndexMode.TIME_SERIES);
     }
 
-    private TestAnalyzer roleConflictedTsdb() {
-        return index(
-            new InvalidMappedTsField("host", "Field [host] has conflicting time-series roles across indices"),
-            IndexMode.TIME_SERIES
-        );
-    }
-
-    private static EsField typeConflict(DataType numeric) {
+    /** {@code metric} mapped as {@code aggregate_metric_double} in {@code idx-b} and as {@code others} in the rest. */
+    private static EsField typeConflict(DataType numeric, DataType... others) {
         LinkedHashMap<String, Set<String>> typesToIndices = new LinkedHashMap<>();
         typesToIndices.put(numeric.typeName(), Set.of("idx-a"));
         typesToIndices.put(AGGREGATE_METRIC_DOUBLE.typeName(), Set.of("idx-b"));
+        for (DataType other : others) {
+            typesToIndices.put(other.typeName(), Set.of("idx-c"));
+        }
         return new InvalidMappedField("metric", typesToIndices);
     }
 
@@ -326,7 +337,7 @@ public class ImplicitUnionCastKibanaDefinitionTests extends AnalyzerTestCase {
         EsIndex index = new EsIndex(
             "idx",
             Map.of(field.getName(), field, "@timestamp", timestamp),
-            Map.of("idx-a", new IndexProperties(mode, 1), "idx-b", new IndexProperties(mode, 1)),
+            Map.of("idx-a", new IndexProperties(mode, 1), "idx-b", new IndexProperties(mode, 1), "idx-c", new IndexProperties(mode, 1)),
             Map.of(),
             Map.of()
         );

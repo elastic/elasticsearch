@@ -51,7 +51,7 @@ PUT my-index-000001
 
 
 
-The default {{infer}} endpoint varies by deployment type and version. The following table shows the default model and where it runs.
+The default {{infer}} endpoint varies by deployment type and version. The following table shows the default model and where it runs. The version is the version of the index when it was created, not the current version of the cluster. Upgrading the cluster does not change the default stored on an existing index.
 
 :::::{applies-switch}
 
@@ -71,11 +71,11 @@ There are no versions on {{serverless-short}} project types.
 
 On {{ech}}:
 
-| Version | Model | Runs on |
+| Index version | Model | Runs on |
 | --- | --- | --- |
 | {applies_to}`stack: ga 9.4+` | `.jina-embeddings-v5-text-small` | [EIS](docs-content://explore-analyze/elastic-inference/eis.md) |
 | {applies_to}`stack: ga =9.3` | `.elser-2-elastic` | [EIS](docs-content://explore-analyze/elastic-inference/eis.md#elser-on-eis) |
-| {applies_to}`stack: ga 9.0-9.2` | `.elser-2-elasticsearch` | {{ml}} node |
+| {applies_to}`stack: ga 9.0-9.2` | `.elser-2-elasticsearch` | {{ml}} node, through the `elasticsearch` service |
 
 ::::
 
@@ -83,11 +83,11 @@ On {{ech}}:
 
 On {{ece}}, {{eck}}, and self-managed clusters:
 
-| Version | Model | Runs on |
+| Index version | Model | Runs on |
 | --- | --- | --- |
 | {applies_to}`stack: ga 9.4+` With [EIS through Cloud Connect](docs-content://explore-analyze/elastic-inference/connect-self-managed-cluster-to-eis.md) | `.jina-embeddings-v5-text-small` | [EIS](docs-content://explore-analyze/elastic-inference/eis.md) |
 | {applies_to}`stack: ga =9.3` With [EIS through Cloud Connect](docs-content://explore-analyze/elastic-inference/connect-self-managed-cluster-to-eis.md) | `.elser-2-elastic` | [EIS](docs-content://explore-analyze/elastic-inference/eis.md#elser-on-eis) |
-| {applies_to}`stack: ga 9.0+` Without [EIS](docs-content://explore-analyze/elastic-inference/connect-self-managed-cluster-to-eis.md) | `.elser-2-elasticsearch` | {{ml}} node |
+| {applies_to}`stack: ga 9.0+` Without [EIS](docs-content://explore-analyze/elastic-inference/connect-self-managed-cluster-to-eis.md) | `.elser-2-elasticsearch` | {{ml}} node, through the `elasticsearch` service |
 
 ::::
 
@@ -99,13 +99,14 @@ For details, refer to [potential issues when mixing embedding models across indi
 :::::{dropdown} Potential issues when mixing embedding models across indices
 :name: default-endpoint-considerations
 
-If a `semantic_text` field relies on the default {{infer}} endpoint, the model used to generate embeddings might change across versions or deployments. This can result in indices using different embedding models.
+If a `semantic_text` field relies on the default {{infer}} endpoint, the model used to generate embeddings might change across versions or deployments. This can result in indices using different embedding models. The default is fixed when the index is created, so upgrading the cluster does not change an existing index.
 
-For example, if the `semantic_text` field is created without specifying `inference_id`, indices created on {{ecloud}} 9.3 use the `.elser-2-elastic` endpoint by default, while indices created on {{ecloud}} 9.4+ use `.jina-embeddings-v5-text-small`. As a result, older indices contain ELSER embeddings while newer indices contain Jina embeddings.
+For example, if the `semantic_text` field is created without specifying `inference_id`, indices created on {{ecloud}} 9.3 use the `.elser-2-elastic` endpoint by default, while indices created on {{ecloud}} 9.4+ use `.jina-embeddings-v5-text-small`. As a result, older indices contain ELSER embeddings while newer indices contain Jina embeddings. On {{ece}}, {{eck}}, and self-managed clusters, the split can also follow [Cloud Connect](docs-content://explore-analyze/elastic-inference/connect-self-managed-cluster-to-eis.md). Indices created before that connection use `.elser-2-elasticsearch`. Indices created on 9.3 after the connection use `.elser-2-elastic`, and indices created on 9.4 or later use `.jina-embeddings-v5-text-small`.
 
 Mixed embedding models across indices can occur in several common scenarios, including:
 
 - [Data streams](docs-content://manage-data/data-store/data-streams.md) with [{{ilm-init}} rollover](docs-content://manage-data/lifecycle/index-lifecycle-management.md): When a data stream rolls over, older backing indices may contain ELSER embeddings while newer indices created after an upgrade use Jina embeddings.
+- Cloud Connect on {{ece}}, {{eck}}, and self-managed clusters: Indices created before the connection use `.elser-2-elasticsearch`. Indices created after the connection use the EIS default for that index version.
 - [Aliases](docs-content://manage-data/data-store/aliases.md) referencing multiple indices: An alias can point to several indices created at different times. If some indices use ELSER and others use Jina, searches against the alias will query both.
 - Explicit [multi-index searches](/reference/elasticsearch/rest-apis/search-multiple-data-streams-indices.md): Queries that target multiple indices (for example `GET index1,index2/_search`) might combine results from indices using different embedding models.
 - [{{ccs-cap}}](docs-content://explore-analyze/cross-cluster-search.md): Searches across multiple clusters may query indices created on different stack versions, which may use different default {{infer}} endpoints.
@@ -198,8 +199,6 @@ PUT my-index-jina
 
 ```{applies_to}
 stack: preview =9.1, ga 9.2+
-deployment:
-  self: unavailable
 serverless: ga
 ```
 
@@ -220,6 +219,8 @@ PUT my-index-000001
 }
 ```
 % TEST[skip:Requires {{infer}} endpoint]
+
+{applies_to}`stack: ga 9.3+` On {{ece}}, {{eck}}, and self-managed clusters, this endpoint is available after you [connect the cluster to EIS through Cloud Connect](docs-content://explore-analyze/elastic-inference/connect-self-managed-cluster-to-eis.md).
 
 ### Use third-party models on EIS [using-eis-models]
 

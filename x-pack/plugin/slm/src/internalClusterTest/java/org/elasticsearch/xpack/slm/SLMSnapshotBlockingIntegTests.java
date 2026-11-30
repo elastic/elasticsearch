@@ -301,8 +301,8 @@ public class SLMSnapshotBlockingIntegTests extends AbstractSnapshotIntegTestCase
                         );
                         assertThat(resp.getHits().getTotalHits().value(), equalTo(2L));
                     }
-                )
-            );
+                );
+            });
 
             // The second snapshot also writes one creation record, as a success or a failure. Wait for it so that
             // no history write is still buffered when the cluster is wiped.

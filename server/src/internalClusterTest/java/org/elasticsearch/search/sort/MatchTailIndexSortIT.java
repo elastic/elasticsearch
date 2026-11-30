@@ -234,8 +234,11 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
                 response = next;
             }
         } finally {
-            clearScroll(response.getScrollId());
-            response.decRef();
+            try {
+                clearScroll(response.getScrollId());
+            } finally {
+                response.decRef();
+            }
         }
         return pages;
     }

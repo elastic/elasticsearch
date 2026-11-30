@@ -146,9 +146,11 @@ public class EsqlDatafeedPreviewTierIT extends BaseMlIntegTestCase {
         for (TransportService transportService : internalCluster().getInstances(TransportService.class)) {
             MockTransportService.getInstance(transportService.getLocalNode().getName())
                 .addRequestHandlingBehavior(ComputeService.DATA_ACTION_NAME, (handler, request, channel, task) -> {
-                    // The description starts with the shards; the plan that follows must not be searched for index names.
+                    // DataNodeRequest#shards is package-private, so read the shards from the task description, which starts with them.
+                    // Never throw here: if the format changes, the assertions on the captured shards fail, not the query.
                     String description = request.getDescription();
-                    scannedShards.add(description.substring(0, description.indexOf(" plan=")));
+                    int planStart = description.indexOf(" plan=");
+                    scannedShards.add(planStart < 0 ? description : description.substring(0, planStart));
                     handler.messageReceived(request, channel, task);
                 });
         }

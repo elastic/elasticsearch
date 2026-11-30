@@ -10,6 +10,7 @@
 package org.elasticsearch.index.mapper;
 
 import org.apache.lucene.index.IndexableField;
+import org.apache.lucene.index.IndexableFieldType;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.NumericUtils;
@@ -40,6 +41,7 @@ import java.util.Collections;
 import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.not;
 
 /**
  * Checks that {@link BatchMalformedValues} adds the same fields to a batch as the row path does per document. The mapper is an
@@ -86,7 +88,10 @@ public class BatchMalformedValuesTests extends MapperServiceTestCase {
         return Strings.toString(b.endObject());
     }
 
-    /** The fields carrying malformed-value state ({@code _ignored} and the sidecar columns), as comparable text. */
+    /**
+     * The fields carrying malformed-value state ({@code _ignored} and the sidecar columns), as comparable text: name, the parts of the
+     * field type that decide how Lucene indexes the field, and value.
+     */
     private static List<String> relevant(List<IndexableField> fields) {
         List<String> described = new ArrayList<>();
         for (IndexableField field : fields) {
@@ -101,7 +106,18 @@ public class BatchMalformedValuesTests extends MapperServiceTestCase {
                         : field.numericValue() != null ? field.numericValue()
                         : field.stringValue();
                 }
-                described.add(field.name() + " = " + value);
+                final IndexableFieldType type = field.fieldType();
+                described.add(
+                    field.name()
+                        + " [docValues="
+                        + type.docValuesType()
+                        + ", index="
+                        + type.indexOptions()
+                        + ", stored="
+                        + type.stored()
+                        + "] = "
+                        + value
+                );
             }
         }
         Collections.sort(described);
@@ -169,9 +185,12 @@ public class BatchMalformedValuesTests extends MapperServiceTestCase {
             }
             docs.add(values);
         }
-        // Always one document whose values are not in sorted order, so sorting and keeping the order differ, and one long value, so the
-        // length prefix takes more than one byte.
-        docs.add(randomIntBetween(0, docs.size()), new ArrayList<>(List.of("xzz", "xaa", "x" + randomAlphaOfLength(between(130, 300)))));
+        // Always one document whose values are not in sorted order, so sorting and keeping the order differ, one duplicated value, which
+        // both sidecars keep, and one long value, so the length prefix takes more than one byte.
+        docs.add(
+            randomIntBetween(0, docs.size()),
+            new ArrayList<>(List.of("xzz", "xaa", "xaa", "x" + randomAlphaOfLength(between(130, 300))))
+        );
         return docs;
     }
 
@@ -189,7 +208,7 @@ public class BatchMalformedValuesTests extends MapperServiceTestCase {
         assertTrue(FallbackPostMapper.malformedUsesOnFailureColumn(mapperService.getIndexSettings()));
         List<List<Object>> docs = randomDocs();
         List<List<String>> expected = expectedOnRowPath(mapperService, docs);
-        assertTrue(expected.toString(), expected.stream().flatMap(List::stream).anyMatch(f -> f.startsWith(FIELD + "._on_failure = ")));
+        assertTrue(expected.toString(), expected.stream().flatMap(List::stream).anyMatch(f -> f.startsWith(FIELD + "._on_failure ")));
         assertEquals(expected, actualOnBatchPath(mapperService, true, docs));
     }
 
@@ -266,13 +285,20 @@ public class BatchMalformedValuesTests extends MapperServiceTestCase {
 
     /** A null is never malformed, so a caller that passes one on gets a fallback, not a stored value. */
     public void testCursorOverloadRejectsNull() throws IOException {
+        // The type check must not depend on whether the values are stored.
+        for (boolean store : new boolean[] { true, false }) {
+            assertCursorOverloadRejectsNull(store);
+        }
+    }
+
+    private void assertCursorOverloadRejectsNull(boolean store) throws IOException {
         MapperService mapperService = mapperService(standard(), true);
         List<List<Object>> docs = List.of(List.of());
         BytesRefRecycler recycler = new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY));
         try (
             EscfBatch batch = nullBatch(recycler);
             BatchMappingContext ctx = newContext(mapperService, docs);
-            BatchMalformedValues malformed = ctx.malformedValues(fieldMapper(mapperService), true)
+            BatchMalformedValues malformed = ctx.malformedValues(fieldMapper(mapperService), store)
         ) {
             EscfColumnTransforms.TypedUtf8Cursor cursor = EscfColumnTransforms.typedUtf8Cursor(batch.column(0), false);
             assertEquals(0, cursor.nextDoc());
@@ -367,6 +393,32 @@ public class BatchMalformedValuesTests extends MapperServiceTestCase {
                 () -> malformed.record(0, encode("not-an-ip"))
             );
             assertThat(e.getMessage(), containsString("ignore_malformed is false"));
+        }
+    }
+
+    public void testFallsBackWhenFieldRecordsOffsets() throws IOException {
+        MapperService mapperService = createMapperService(
+            Settings.builder().put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), SourceFieldMapper.Mode.SYNTHETIC).build(),
+            mapping(
+                b -> b.startObject(FIELD)
+                    .field("type", "ip")
+                    .field("ignore_malformed", true)
+                    .field("synthetic_source_keep", "arrays")
+                    .endObject()
+            )
+        );
+        assertNotNull("precondition: the field records offsets", fieldMapper(mapperService).getOffsetFieldName());
+        try (
+            BatchMappingContext ctx = newContext(mapperService, List.of(List.of()));
+            BatchMalformedValues malformed = ctx.malformedValues(fieldMapper(mapperService), true)
+        ) {
+            assertFalse(malformed.handled());
+            UnsupportedOperationException e = expectThrows(
+                UnsupportedOperationException.class,
+                () -> malformed.record(0, encode("not-an-ip"))
+            );
+            assertThat(e.getMessage(), containsString("records offsets"));
+            assertThat(e.getMessage(), not(containsString("not-an-ip")));
         }
     }
 

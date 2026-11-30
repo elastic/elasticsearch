@@ -386,8 +386,9 @@ public final class BatchMappingContext implements Releasable {
     }
 
     /**
-     * Returns a helper that applies {@code ignore_malformed} to {@code mapper}'s field as its row path does; the mapper must not record
-     * offsets. {@code storeMalformed} is whether that row path stores malformed values for synthetic source, which the batch must match.
+     * Returns a helper that applies {@code ignore_malformed} to {@code mapper}'s field as its row path does; a mapper that records
+     * offsets is not handled, so its batch falls back to the row path. {@code storeMalformed} is whether that row path stores malformed
+     * values for synthetic source, which the batch must match.
      */
     public BatchMalformedValues malformedValues(FieldMapper mapper, boolean storeMalformed) {
         return new BatchMalformedValues(this, mapper, storeMalformed);

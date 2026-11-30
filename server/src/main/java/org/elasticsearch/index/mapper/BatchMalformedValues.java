@@ -40,6 +40,11 @@ public final class BatchMalformedValues implements Releasable {
     private final boolean ignoreMalformed;
     /** Whether the index layout can hold the values the row path would store. */
     private final boolean layoutSupported;
+    /**
+     * Whether the field can use the batch path. On the row path, fields with offsets also record malformed values with the offsets,
+     * which the batch path does not do.
+     */
+    private final boolean offsetsSupported;
     /** Whether malformed values are written to a column, or only reported in {@code _ignored}. */
     private final boolean store;
     private final boolean onFailureColumn;
@@ -52,8 +57,7 @@ public final class BatchMalformedValues implements Releasable {
     private boolean emitted;
 
     BatchMalformedValues(BatchMappingContext ctx, FieldMapper mapper, boolean storeMalformed) {
-        // On the row path, fields with offsets also record malformed values with the offsets, which the batch path does not do.
-        assert mapper.getOffsetFieldName() == null : "field [" + mapper.fullPath() + "] records offsets, so it must use the row path";
+        this.offsetsSupported = mapper.getOffsetFieldName() == null;
         this.ctx = ctx;
         this.fieldPath = mapper.fullPath();
         // The row path reports the field type's name in _ignored, but names the sidecar columns after the full path.
@@ -76,15 +80,19 @@ public final class BatchMalformedValues implements Releasable {
 
     /** Whether {@code record} can handle a malformed value rather than throw; a mapper may check it to fall back early. */
     public boolean handled() {
-        return ignoreMalformed && layoutSupported;
+        return ignoreMalformed && layoutSupported && offsetsSupported;
     }
 
     /**
-     * Records a malformed value, encoded as {@link XContentDataHelper#encodeToken} does, for {@code doc}. The bytes are copied, and
-     * documents must be recorded in ascending order.
+     * Records a malformed value for {@code doc}. The bytes are copied, and documents must be recorded in ascending order.
+     * <p>
+     * The caller must pass exactly the bytes the row path stores. For a scalar that is {@link XContentDataHelper#encodeToken}. For a
+     * value captured through an {@code XContentBuilder} the two sidecar columns differ:
+     * {@code ._ignore_malformed} stores the builder normalized to JSON (as {@code IgnoreMalformedStoredValues.encodeBuilderAsJson}
+     * does), whereas {@code ._on_failure} stores {@link XContentDataHelper#encodeXContentBuilder} of the builder as it is.
      */
     public void record(int doc, BytesRef encoded) {
-        checkHandled(null);
+        checkHandled();
         recordEncoded(doc, store ? BytesRef.deepCopyOf(encoded) : null);
     }
 
@@ -93,19 +101,26 @@ public final class BatchMalformedValues implements Releasable {
      * in ascending order.
      */
     public void record(int doc, EscfColumnTransforms.TypedUtf8Cursor cursor) {
-        checkHandled(cursor);
-        recordEncoded(doc, store ? encode(cursor) : null);
+        checkHandled();
+        // Encode even when not storing, so that a NULL or an unsupported type falls back whatever the value is used for.
+        final BytesRef encoded = encode(cursor);
+        recordEncoded(doc, store ? encoded : null);
     }
 
-    private void checkHandled(EscfColumnTransforms.TypedUtf8Cursor cursor) {
+    /** The message omits the value, as it is user data and is logged on each fallback. */
+    private void checkHandled() {
         if (handled()) {
             return;
         }
-        final String reason = ignoreMalformed
-            ? "the index version cannot store malformed values in a batch"
-            : "ignore_malformed is false, and rejecting documents is not supported in a batch";
-        final String value = cursor != null && cursor.value() != null ? " [" + cursor.value().utf8ToString() + "]" : "";
-        throw new UnsupportedOperationException("mapColumnBatch: malformed value" + value + " in field [" + fieldPath + "]: " + reason);
+        final String reason;
+        if (ignoreMalformed == false) {
+            reason = "ignore_malformed is false, and rejecting documents is not supported in a batch";
+        } else if (offsetsSupported == false) {
+            reason = "the field records offsets, which the batch path does not support";
+        } else {
+            reason = "the index version cannot store malformed values in a batch";
+        }
+        throw new UnsupportedOperationException("mapColumnBatch: malformed value in field [" + fieldPath + "]: " + reason);
     }
 
     private void recordEncoded(int doc, BytesRef encoded) {
@@ -196,6 +211,7 @@ public final class BatchMalformedValues implements Releasable {
         emitted = true;
         flush();
         if (values != null) {
+            // This helper owns the ._on_failure column name; a batch handler for multi-value violations must share the column with it.
             final String columnName = onFailureColumn ? OnFailureStoredValues.name(fieldPath) : IgnoreMalformedStoredValues.name(fieldPath);
             final int docCount = ctx.docCount();
             final EscfColumnData valuesData = values.finish(docCount);

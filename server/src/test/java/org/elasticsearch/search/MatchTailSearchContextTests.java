@@ -79,7 +79,7 @@ public class MatchTailSearchContextTests extends ESSingleNodeTestCase {
         );
     }
 
-    /** A second sort key can prefer documents before the tail. A point in time search adds one. */
+    /** A second sort key can prefer documents before the tail. */
     public void testSecondSortKey() throws IOException {
         createIndex(true);
         assertFalse(

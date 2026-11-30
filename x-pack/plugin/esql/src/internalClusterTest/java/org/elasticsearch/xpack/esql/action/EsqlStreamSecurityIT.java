@@ -1,0 +1,271 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.action;
+
+import org.elasticsearch.Build;
+import org.elasticsearch.action.NoShardAvailableActionException;
+import org.elasticsearch.action.bulk.BatchIndexingEnabled;
+import org.elasticsearch.action.bulk.EscfBulkService;
+import org.elasticsearch.action.get.GetResponse;
+import org.elasticsearch.action.index.IndexRequestBuilder;
+import org.elasticsearch.action.support.WriteRequest;
+import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.client.internal.OriginSettingClient;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.settings.SecureString;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.index.IndexNotFoundException;
+import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.SecurityIntegTestCase;
+import org.elasticsearch.test.SecuritySettingsSource;
+import org.elasticsearch.test.SecuritySettingsSourceField;
+import org.elasticsearch.xcontent.json.JsonXContent;
+import org.elasticsearch.xpack.core.XPackSettings;
+import org.elasticsearch.xpack.core.security.action.apikey.CreateApiKeyAction;
+import org.elasticsearch.xpack.core.security.action.apikey.CreateApiKeyRequest;
+import org.elasticsearch.xpack.core.security.action.apikey.CreateApiKeyResponse;
+import org.elasticsearch.xpack.core.security.action.apikey.InvalidateApiKeyAction;
+import org.elasticsearch.xpack.core.security.action.apikey.InvalidateApiKeyRequest;
+import org.elasticsearch.xpack.core.security.action.apikey.InvalidateApiKeyResponse;
+import org.elasticsearch.xpack.core.security.authc.Authentication;
+import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
+import org.elasticsearch.xpack.core.security.authc.AuthenticationServiceField;
+import org.elasticsearch.xpack.core.security.authc.support.AuthenticationContextSerializer;
+import org.elasticsearch.xpack.esql.datasources.datasource.TestEncryptionServicePlugin;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.BeforeClass;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
+import static org.elasticsearch.xpack.core.security.authc.support.UsernamePasswordToken.basicAuthHeaderValue;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_HEADERS;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ID_FIELD;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_STATUS;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasKey;
+
+/**
+ * Stored streams on a cluster with security, with real users that the security plugin authenticates.
+ * <p>
+ * For now this is about the owner of a stream: the stream POST of an authenticated user stores that user with the stream.
+ * {@link TransportEsqlStreamQueryActionIT} checks the same without the security plugin, where the test has to put the
+ * authentication into the request itself. Here the security plugin puts it there, which is what the stored owner depends on.
+ */
+@ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.SUITE, numDataNodes = 1, numClientNodes = 0)
+public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
+
+    private static final SecureString PASSWORD = new SecureString(SecuritySettingsSourceField.TEST_PASSWORD.toCharArray());
+
+    private static final String SOURCE_INDEX = "stream_owner_source";
+    private static final String USER_1 = "stream_user1";
+    private static final String USER_2 = "stream_user2";
+    /** May run as {@link #USER_1}. */
+    private static final String RUN_AS_USER = "stream_run_as";
+
+    @BeforeClass
+    public static void disableForReleaseBuilds() {
+        assumeTrue("ES|QL streaming is not available in release builds yet", Build.current().isSnapshot());
+    }
+
+    @Override
+    protected String configUsers() {
+        StringBuilder users = new StringBuilder(super.configUsers());
+        for (String user : List.of(USER_1, USER_2, RUN_AS_USER)) {
+            users.append(user).append(':').append(SecuritySettingsSource.TEST_PASSWORD_HASHED).append('\n');
+        }
+        return users.toString();
+    }
+
+    @Override
+    protected String configUsersRoles() {
+        return super.configUsersRoles() + "stream_reader:" + USER_1 + "," + USER_2 + "\n" + "stream_run_as:" + RUN_AS_USER + "\n";
+    }
+
+    @Override
+    protected String configRoles() {
+        return super.configRoles() + "\n" + """
+            stream_reader:
+              cluster: [ 'manage_own_api_key' ]
+              indices:
+                - names: [ 'stream_owner_source' ]
+                  privileges: [ 'read' ]
+            stream_run_as:
+              run_as: [ 'stream_user1' ]
+            """;
+    }
+
+    @Override
+    protected Collection<Class<? extends Plugin>> nodePlugins() {
+        List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
+        plugins.add(TestEncryptionServicePlugin.class);
+        plugins.add(EsqlPluginWithEnterpriseOrTrialLicense.class);
+        return plugins;
+    }
+
+    @Override
+    protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
+        return Settings.builder()
+            .put(super.nodeSettings(nodeOrdinal, otherSettings))
+            .put(XPackSettings.API_KEY_SERVICE_ENABLED_SETTING.getKey(), true)
+            .build();
+    }
+
+    @Before
+    public void enableBatchIndexing() {
+        updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true));
+    }
+
+    @After
+    public void resetBatchIndexing() {
+        updateClusterSettings(Settings.builder().putNull(BatchIndexingEnabled.BATCH_INDEXING.getKey()));
+    }
+
+    /**
+     * Each user's stream is stored with that user as its owner, as the security plugin authenticated it.
+     */
+    public void testStoredStreamHasTheAuthenticatedUser() throws Exception {
+        indexDocs();
+        for (String user : List.of(USER_1, USER_2)) {
+            Authentication owner = storedOwner(
+                storeStream(Map.of("Authorization", basicAuthHeaderValue(user, PASSWORD))),
+                Set.of(AuthenticationField.AUTHENTICATION_KEY)
+            );
+
+            assertThat(owner.getEffectiveSubject().getUser().principal(), equalTo(user));
+            assertThat(owner.getAuthenticatingSubject().getUser().principal(), equalTo(user));
+            assertThat(owner.isRunAs(), equalTo(false));
+        }
+    }
+
+    /**
+     * The owner of a stream that was started on behalf of another user is that user, and the stored authentication still says
+     * who authenticated. The ownership check uses both.
+     */
+    public void testStoredStreamOfARunAsUser() throws Exception {
+        indexDocs();
+
+        Authentication owner = storedOwner(
+            storeStream(
+                Map.of("Authorization", basicAuthHeaderValue(RUN_AS_USER, PASSWORD), AuthenticationServiceField.RUN_AS_USER_HEADER, USER_1)
+            ),
+            // the name of the user to run as is a security header too, and it is kept with the authentication it led to
+            Set.of(AuthenticationField.AUTHENTICATION_KEY, AuthenticationServiceField.RUN_AS_USER_HEADER)
+        );
+
+        assertThat(owner.isRunAs(), equalTo(true));
+        assertThat(owner.getEffectiveSubject().getUser().principal(), equalTo(USER_1));
+        assertThat(owner.getAuthenticatingSubject().getUser().principal(), equalTo(RUN_AS_USER));
+    }
+
+    /**
+     * The owner of a stream that was started with an API key is that key, not the user the key belongs to. Only the same key may access
+     * what a key created, so the stored authentication has to name it.
+     */
+    public void testStoredStreamOfAnApiKey() throws Exception {
+        indexDocs();
+        Client asUser1 = client().filterWithHeader(Map.of("Authorization", basicAuthHeaderValue(USER_1, PASSWORD)));
+        CreateApiKeyRequest createApiKey = new CreateApiKeyRequest("stream-owner-key", null, null);
+        createApiKey.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        CreateApiKeyResponse apiKey = asUser1.execute(CreateApiKeyAction.INSTANCE, createApiKey).actionGet();
+        try {
+            String credentials = Base64.getEncoder()
+                .encodeToString((apiKey.getId() + ":" + apiKey.getKey()).getBytes(StandardCharsets.UTF_8));
+
+            Authentication owner = storedOwner(
+                storeStream(Map.of("Authorization", "ApiKey " + credentials)),
+                Set.of(AuthenticationField.AUTHENTICATION_KEY)
+            );
+
+            assertThat(owner.isApiKey(), equalTo(true));
+            assertThat(owner.getEffectiveSubject().getMetadata().get(AuthenticationField.API_KEY_ID_KEY), equalTo(apiKey.getId()));
+            assertThat(owner.getEffectiveSubject().getUser().principal(), equalTo(USER_1));
+        } finally {
+            // The cluster is shared by the tests of this class, so the key is not left behind for the next one.
+            InvalidateApiKeyResponse invalidated = asUser1.execute(
+                InvalidateApiKeyAction.INSTANCE,
+                InvalidateApiKeyRequest.usingApiKeyId(apiKey.getId(), true)
+            ).actionGet();
+            assertThat(invalidated.getInvalidatedApiKeys(), equalTo(List.of(apiKey.getId())));
+        }
+    }
+
+    private void indexDocs() {
+        assertAcked(prepareCreate(SOURCE_INDEX).setMapping("value", "type=integer"));
+        int docCount = between(10, 50);
+        List<IndexRequestBuilder> docs = new ArrayList<>(docCount);
+        for (int i = 0; i < docCount; i++) {
+            docs.add(client().prepareIndex(SOURCE_INDEX).setSource(Map.of("value", i)));
+        }
+        indexRandom(true, docs);
+    }
+
+    /**
+     * Runs a stream query as the user of these request headers, storing every page, the way the REST handler of the stream POST
+     * does: the query runs with the client of the request, and the stream is stored with the client of the node.
+     *
+     * @return the id of the stored stream
+     */
+    private String storeStream(Map<String, String> requestHeaders) throws IOException {
+        Client nodeClient = internalCluster().getInstance(Client.class);
+        List<String> lines = StreamQueryTestUtils.executeStreamRequestOverRest(
+            nodeClient.filterWithHeader(requestHeaders),
+            nodeClient,
+            internalCluster().getInstance(EscfBulkService.class),
+            internalCluster().getInstance(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST),
+            "FROM " + SOURCE_INDEX + " | LIMIT 1000",
+            new StreamOptions(StreamOptions.Store.ALL, StreamOptions.NO_LIMIT, StreamOptions.NO_LIMIT)
+        );
+        Map<String, Object> columnsLine = XContentHelper.convertToMap(JsonXContent.jsonXContent, lines.getFirst(), false);
+        assertThat("the first line must carry the stream id: " + lines.getFirst(), columnsLine, hasKey(STREAM_ID_FIELD));
+        return (String) columnsLine.get(STREAM_ID_FIELD);
+    }
+
+    /**
+     * The authentication stored with the stream.
+     *
+     * @param expectedHeaders the names of the headers that must be stored with the stream, and no others
+     */
+    private Authentication storedOwner(String streamId, Set<String> expectedHeaders) throws Exception {
+        Map<String, Object> headers = storedHeaders(streamId);
+        // The request also had its credentials in the Authorization header. Nothing but the security headers is stored.
+        assertThat(headers.keySet(), equalTo(expectedHeaders));
+        return AuthenticationContextSerializer.decode((String) headers.get(AuthenticationField.AUTHENTICATION_KEY));
+    }
+
+    /** The headers stored with the stream, read from the stream index the way the stream actions read it. */
+    private Map<String, Object> storedHeaders(String streamId) throws Exception {
+        Client storeClient = new OriginSettingClient(internalCluster().getInstance(Client.class), ESQL_ORIGIN);
+        assertBusy(() -> {
+            GetResponse response;
+            try {
+                response = storeClient.prepareGet(INDEX, streamId).setRouting(streamId).get();
+            } catch (IndexNotFoundException | NoShardAvailableActionException e) {
+                // the first stream that is stored creates the index
+                throw new AssertionError("the stream index is not ready yet", e);
+            }
+            assertTrue("the stream must be stored", response.isExists());
+            assertThat(response.getSourceAsMap().get(STREAM_STATUS), equalTo("COMPLETE"));
+        });
+        GetResponse response = storeClient.prepareGet(INDEX, streamId).setRouting(streamId).get();
+        return XContentHelper.convertToMap(JsonXContent.jsonXContent, (String) response.getSourceAsMap().get(STREAM_HEADERS), false);
+    }
+}

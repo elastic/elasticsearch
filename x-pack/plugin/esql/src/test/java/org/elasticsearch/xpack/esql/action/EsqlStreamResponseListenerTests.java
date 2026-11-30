@@ -838,7 +838,16 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
 
         listener.resultStreamListener()
             .onResponse(
-                new EsqlStreamQueryAction.ResultStream(simpleColumns(), publisher, null, ZoneOffset.UTC, null, () -> false, Set::of)
+                new EsqlStreamQueryAction.ResultStream(
+                    simpleColumns(),
+                    publisher,
+                    null,
+                    ZoneOffset.UTC,
+                    null,
+                    () -> false,
+                    Set::of,
+                    Map.of()
+                )
             );
         assertThat("no response before the first page", channel.okResponses, equalTo(0));
         assertThat(channel.errorResponses, equalTo(0));
@@ -862,7 +871,16 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
 
         listener.resultStreamListener()
             .onResponse(
-                new EsqlStreamQueryAction.ResultStream(simpleColumns(), publisher, null, ZoneOffset.UTC, null, () -> false, Set::of)
+                new EsqlStreamQueryAction.ResultStream(
+                    simpleColumns(),
+                    publisher,
+                    null,
+                    ZoneOffset.UTC,
+                    null,
+                    () -> false,
+                    Set::of,
+                    Map.of()
+                )
             );
         assertThat("no 200 OK before the first page", channel.okAttempts, equalTo(0));
 
@@ -1001,7 +1019,16 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         EsqlStreamResponseListener listener = new EsqlStreamResponseListener(channel, threadContext, null, null, null, null, options);
         listener.resultStreamListener()
             .onResponse(
-                new EsqlStreamQueryAction.ResultStream(columns, publisher, nullColumns, zoneId, null, isPartial, completedWarnings)
+                new EsqlStreamQueryAction.ResultStream(
+                    columns,
+                    publisher,
+                    nullColumns,
+                    zoneId,
+                    null,
+                    isPartial,
+                    completedWarnings,
+                    Map.of()
+                )
             );
         return new Subscribed(publisher, producer, channel, listener);
     }

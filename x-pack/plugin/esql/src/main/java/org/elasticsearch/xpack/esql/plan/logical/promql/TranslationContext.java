@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AbsentOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountOverTime;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.PresentOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.TimeSeriesAggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
@@ -50,6 +51,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.PackDims;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
@@ -351,12 +353,21 @@ public record TranslationContext(
         // The attribute ids chosen here are preserved by name when the analyzer later recomputes the UnionAll output,
         // so the groupings below remain valid. The command coda projects the synthetic branch tag away.
         List<Attribute> unionOutput = VectorBinarySet.unionOutputByName(branchPlans);
+        if (dropsMetricName()) {
+            // The dedup below compares the branch tag to a value: the union's tag must not share its id with the first branch's
+            // constant, which the optimizer would fold into the comparison.
+            unionOutput = new ArrayList<>(unionOutput);
+            for (int i = 0; i < unionOutput.size(); i++) {
+                Attribute tag = unionOutput.get(i);
+                if (tag.name().equals(cmd.branchColumnName())) {
+                    unionOutput.set(i, new ReferenceAttribute(source, null, tag.name(), tag.dataType()));
+                }
+            }
+        }
         var union = new UnionAll(source, branchPlans, unionOutput);
 
         // Left-preferring dedup: group by every column except the value and the branch tag, keep the lowest branch. Where
-        // results drop the metric name a series' labels group without it, which Prometheus' or leaves out. Prometheus keeps
-        // every series of the winning operand; one row per signature is the same, as the series of a branch differ in more
-        // than the name: a selector names one metric, and an operator dropping the name leaves the other labels unique.
+        // results drop the metric name a series' labels group without it, which Prometheus' or leaves out.
         var groupings = new ArrayList<Expression>();
         Attribute branchAttr = null;
         LogicalPlan plan = union;
@@ -375,8 +386,37 @@ public record TranslationContext(
                 groupings.add(attr);
             }
         }
-        var order = new Order(source, branchAttr, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
-        return new TopNBy(source, plan, List.of(order), new Literal(source, 1, DataType.INTEGER), groupings);
+        if (dropsMetricName() == false) {
+            // A branch holds one series per label set, so the lowest branch holding it is its one row.
+            var order = new Order(source, branchAttr, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
+            return new TopNBy(source, plan, List.of(order), new Literal(source, 1, DataType.INTEGER), groupings);
+        }
+        // Without the name a branch can hold several series of one label set, as count_values("__name__", ...) outputs, and
+        // Prometheus keeps every series of the lowest branch holding it. The labels are packed into one key per step: a null
+        // or multivalued label would not group back onto its rows.
+        var keys = new ArrayList<Attribute>();
+        Attribute step = null;
+        for (Expression grouping : groupings) {
+            Attribute attribute = (Attribute) grouping;
+            if (attribute.name().equals(cmd.stepColumnName())) {
+                step = attribute;
+            } else {
+                keys.add(attribute);
+            }
+        }
+        assert step != null : "invariant: a union groups by step, got " + groupings;
+        var by = new ArrayList<Attribute>(List.of(step));
+        if (keys.isEmpty() == false) {
+            Attribute key = new ReferenceAttribute(source, null, "$prom_key", DataType.KEYWORD);
+            plan = new PackDims(source, plan, keys, key);
+            by.add(key);
+        }
+        Alias lowest = new Alias(source, "$prom_branch", new Min(source, branchAttr));
+        var aggregates = new ArrayList<NamedExpression>(by.size() + 1);
+        aggregates.add(lowest);
+        aggregates.addAll(by);
+        plan = new InlineStats(source, new Aggregate(source, plan, new ArrayList<>(by), aggregates));
+        return new Filter(source, plan, new Equals(source, branchAttr, lowest.toAttribute()));
     }
 
     /**

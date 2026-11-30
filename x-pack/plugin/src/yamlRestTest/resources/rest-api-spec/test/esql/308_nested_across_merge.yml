@@ -1,0 +1,273 @@
+---
+setup:
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_expand_across_merge]
+      reason: "NESTED_EXPAND after a merge is snapshot-only"
+  - do:
+      indices.create:
+        index: nm_a
+        body:
+          settings:
+            number_of_shards: 2
+          mappings:
+            properties:
+              id:
+                type: keyword
+              n:
+                type: long
+              items:
+                type: nested
+                properties:
+                  sku:
+                    type: keyword
+                  qty:
+                    type: long
+  - do:
+      indices.create:
+        index: nm_b
+        body:
+          settings:
+            number_of_shards: 2
+          mappings:
+            properties:
+              id:
+                type: keyword
+              n:
+                type: long
+              items:
+                type: nested
+                properties:
+                  sku:
+                    type: keyword
+                  qty:
+                    type: long
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "nm_a", "_id": "1" } }
+          - { "id": "1", "n": 1, "items": [ { "sku": "a", "qty": 1 }, { "sku": "b", "qty": 2 } ] }
+          - { "index": { "_index": "nm_a", "_id": "2" } }
+          - { "id": "2", "n": 2, "items": [] }
+          - { "index": { "_index": "nm_a", "_id": "3" } }
+          - { "id": "3", "n": 3, "items": [ { "sku": "c", "qty": 3 } ] }
+          - { "index": { "_index": "nm_b", "_id": "4" } }
+          - { "id": "4", "n": 4, "items": [ { "sku": "d", "qty": 4 } ] }
+          - { "index": { "_index": "nm_b", "_id": "5" } }
+          - { "id": "5", "n": 5, "items": [ { "sku": "e", "qty": 5 }, { "sku": "f", "qty": 6 } ] }
+  - do:
+      indices.create:
+        index: nm_label
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id:
+                type: keyword
+              label:
+                type: keyword
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "nm_label", "_id": "1" } }
+          - { "id": "1", "label": "L1" }
+          - { "index": { "_index": "nm_label", "_id": "3" } }
+          - { "id": "3", "label": "L3" }
+  - do:
+      indices.create:
+        index: nm_lookup
+        body:
+          settings:
+            index.mode: lookup
+          mappings:
+            properties:
+              id:
+                type: keyword
+              label:
+                type: keyword
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "nm_lookup", "_id": "1" } }
+          - { "id": "1", "label": "L1" }
+          - { "index": { "_index": "nm_lookup", "_id": "3" } }
+          - { "id": "3", "label": "L3" }
+  - do:
+      enrich.put_policy:
+        name: nm_label_policy
+        body:
+          match:
+            indices: [ "nm_label" ]
+            match_field: "id"
+            enrich_fields: [ "label" ]
+  - do:
+      enrich.execute_policy:
+        name: nm_label_policy
+
+---
+teardown:
+  - do:
+      enrich.delete_policy:
+        name: nm_label_policy
+
+---
+"NESTED_EXPAND after SORT and LIMIT over several indices":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM nm_a, nm_b | SORT n | LIMIT 4 | NESTED_EXPAND items | KEEP id, items.sku, items.qty | SORT id, items.sku | LIMIT 20'
+  - length: { values: 5 }
+  - match: { values.0: ["1", "a", 1] }
+  - match: { values.1: ["1", "b", 2] }
+  - match: { values.2: ["2", null, null] }
+  - match: { values.3: ["3", "c", 3] }
+  - match: { values.4: ["4", "d", 4] }
+
+---
+"NESTED_EXPAND after SORT and LIMIT through FORK":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM nm_a | FORK (WHERE n < 3) (WHERE n >= 3) | SORT n | LIMIT 3 | NESTED_EXPAND items | KEEP id, items.sku | SORT id, items.sku | LIMIT 20'
+  - length: { values: 4 }
+  - match: { values.0: ["1", "a"] }
+  - match: { values.1: ["1", "b"] }
+  - match: { values.2: ["2", null] }
+  - match: { values.3: ["3", "c"] }
+
+---
+"NESTED_EXPAND after SORT and LIMIT through subqueries":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM (FROM nm_a), (FROM nm_b) | SORT n | LIMIT 4 | NESTED_EXPAND items | KEEP id, items.sku | SORT id, items.sku | LIMIT 20'
+  - length: { values: 5 }
+  - match: { values.0: ["1", "a"] }
+  - match: { values.4: ["4", "d"] }
+
+---
+"NESTED_EXPAND after a LIMIT reads through a renamed collection":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM nm_a, nm_b | EVAL o = items | SORT n | LIMIT 2 | NESTED_EXPAND o | KEEP id, o.sku | SORT id, o.sku | LIMIT 20'
+  - length: { values: 3 }
+  - match: { values.0: ["1", "a"] }
+  - match: { values.1: ["1", "b"] }
+  - match: { values.2: ["2", null] }
+
+---
+"NESTED_ANY after SORT and LIMIT over several indices":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [fn_nested_any]
+      reason: "NESTED_ANY is snapshot-only"
+  - do:
+      esql.query:
+        body:
+          query: 'FROM nm_a, nm_b | SORT n | LIMIT 4 | WHERE NESTED_ANY(items.qty > 2) | KEEP id | SORT id | LIMIT 20'
+  - length: { values: 2 }
+  - match: { values.0: ["3"] }
+  - match: { values.1: ["4"] }
+
+---
+"NESTED_ANY after SORT and LIMIT through FORK and subqueries":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [fn_nested_any]
+      reason: "NESTED_ANY is snapshot-only"
+  - do:
+      esql.query:
+        body:
+          query: 'FROM nm_a | FORK (WHERE n < 3) (WHERE n >= 3) | SORT n | LIMIT 3 | EVAL big = NESTED_ANY(items.qty > 1) | KEEP id, big | SORT id | LIMIT 20'
+  - length: { values: 3 }
+  - match: { values.0: ["1", true] }
+  - match: { values.1: ["2", false] }
+  - match: { values.2: ["3", true] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM (FROM nm_a), (FROM nm_b) | SORT n | LIMIT 5 | WHERE NESTED_ANY(items.qty > 4) | KEEP id | SORT id | LIMIT 20'
+  - length: { values: 1 }
+  - match: { values.0: ["5"] }
+
+---
+"NESTED_EXPAND after a coordinator ENRICH":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM nm_a | ENRICH _coordinator:nm_label_policy ON id WITH label | NESTED_EXPAND items | KEEP id, label, items.sku | SORT id, items.sku | LIMIT 20'
+  - length: { values: 4 }
+  - match: { values.0: ["1", "L1", "a"] }
+  - match: { values.1: ["1", "L1", "b"] }
+  - match: { values.2: ["2", null, null] }
+  - match: { values.3: ["3", "L3", "c"] }
+
+---
+"NESTED_EXPAND keeps the plain read inside one node":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM nm_a, nm_b | NESTED_EXPAND items | KEEP id, items.sku | SORT id, items.sku | LIMIT 10'
+  - length: { values: 7 }
+
+---
+"NESTED_EXPAND after a LIMIT and a LOOKUP JOIN":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM nm_a | SORT n | LIMIT 3 | LOOKUP JOIN nm_lookup ON id | NESTED_EXPAND items | KEEP id, label, items.sku | SORT id, items.sku | LIMIT 20'
+  - length: { values: 4 }
+  - match: { values.0: ["1", "L1", "a"] }
+  - match: { values.1: ["1", "L1", "b"] }
+  - match: { values.2: ["2", null, null] }
+  - match: { values.3: ["3", "L3", "c"] }
+
+---
+"NESTED_ANY after a LIMIT keeps the container out of the columns":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [fn_nested_any]
+      reason: "NESTED_ANY is snapshot-only"
+  - do:
+      esql.query:
+        body:
+          query: 'FROM nm_a, nm_b | SORT n | LIMIT 5 | WHERE NESTED_ANY(items.qty > 2) | LIMIT 20'
+  - length: { columns: 2 }
+  - match: { columns.0.name: "id" }
+  - match: { columns.1.name: "n" }
+  - length: { values: 3 }
+
+---
+"NESTED_EXPAND after a LIMIT keeps the rows of a branch without the collection":
+  - do:
+      esql.query:
+        body:
+          query: 'FROM (FROM nm_a), (FROM nm_label) | SORT id | LIMIT 10 | NESTED_EXPAND items | KEEP id, items.sku | SORT id, items.sku | LIMIT 20'
+  - length: { values: 6 }
+  - match: { values.0: ["1", "a"] }
+  - match: { values.1: ["1", "b"] }
+  - match: { values.2: ["1", null] }
+  - match: { values.3: ["2", null] }
+  - match: { values.4: ["3", "c"] }
+  - match: { values.5: ["3", null] }

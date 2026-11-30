@@ -851,22 +851,41 @@ setup:
   - match: { values: [["1","a",1], ["1","b",2], ["3","a",9], ["6","a",4], ["6","c",7]] }
 
 ---
-"NESTED_ANY in WHERE cannot follow a coordinator pipeline breaker":
+"NESTED_ANY in WHERE reads the nested objects of the rows a LIMIT keeps":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_expand_across_merge]
+      reason: "NESTED_ANY after a coordinator command is snapshot-only"
   - do:
-      catch: bad_request
       esql.query:
         body:
-          query: 'FROM nested_any_shapes | SORT id | LIMIT 3 | WHERE NESTED_ANY(items.sku == "a") | KEEP id'
-  - match: { error.reason: "/(?s).*NESTED_ANY\\smust\\srun\\son\\sthe\\sdata\\snodes.*/" }
+          query: 'FROM nested_any_shapes | SORT id | LIMIT 3 | WHERE NESTED_ANY(items.sku == "a") | KEEP id | SORT id | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: ["1"] }
+  - match: { values.1: ["3"] }
 
 ---
-"NESTED_ANY in EVAL cannot follow a coordinator pipeline breaker":
+"NESTED_ANY in EVAL reads the nested objects of the rows a LIMIT keeps":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_expand_across_merge]
+      reason: "NESTED_ANY after a coordinator command is snapshot-only"
   - do:
-      catch: bad_request
       esql.query:
         body:
-          query: 'FROM nested_any_shapes | SORT id | LIMIT 3 | EVAL h = NESTED_ANY(items.qty > 1) | KEEP id, h'
-  - match: { error.reason: "/(?s).*NESTED_ANY\\smust\\srun\\son\\sthe\\sdata\\snodes.*/" }
+          query: 'FROM nested_any_shapes | SORT id | LIMIT 3 | EVAL h = NESTED_ANY(items.qty > 5) | KEEP id, h | SORT id | LIMIT 10'
+  - length: { values: 3 }
+  - match: { values.0: ["1", false] }
+  - match: { values.1: ["2", false] }
+  - match: { values.2: ["3", true] }
 
 ---
 "a TO_LONG predicate selects the same rows as on a top-level field":

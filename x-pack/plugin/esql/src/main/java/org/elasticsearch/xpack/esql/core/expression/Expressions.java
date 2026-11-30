@@ -8,6 +8,7 @@ package org.elasticsearch.xpack.esql.core.expression;
 
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 
 import java.util.ArrayList;
@@ -87,6 +88,7 @@ public final class Expressions {
                             fa.synthetic()
                         )
                         : fa.flagTypeConflicts();
+                case FieldAttribute fa when fa.field() instanceof NestedScopeField -> fa.withId(id);
                 case UnsupportedAttribute ua -> new UnsupportedAttribute(
                     ua.source(),
                     ua.qualifier(),

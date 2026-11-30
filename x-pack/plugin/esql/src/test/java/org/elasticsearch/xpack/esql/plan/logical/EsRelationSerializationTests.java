@@ -13,15 +13,18 @@ import org.elasticsearch.index.SliceSelection;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.type.NestedContainerField;
 import org.elasticsearch.xpack.esql.index.EsIndexGenerator;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.index.EsIndexGenerator.randomIndexProperties;
 import static org.elasticsearch.xpack.esql.index.EsIndexGenerator.randomRemotesWithIndices;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 public class EsRelationSerializationTests extends AbstractLogicalPlanSerializationTests<EsRelation> {
@@ -86,6 +89,35 @@ public class EsRelationSerializationTests extends AbstractLogicalPlanSerializati
         TransportVersion before = TransportVersionUtils.getPreviousVersion(EsRelation.SLICES);
         EsRelation relation = withSlices(randomEsRelation(), SliceSelection.of(List.of("s1")));
         assertThat(copyInstance(relation, before), equalTo(withSlices(relation, SliceSelection.UNSPECIFIED)));
+    }
+
+    public void testRoundTripsAContainerColumn() throws IOException {
+        EsRelation relation = withContainer(randomEsRelation());
+        assertThat(copyInstance(relation), equalTo(relation));
+    }
+
+    public void testRefusesAContainerColumnForNodesWithoutContainers() {
+        EsRelation relation = withContainer(randomEsRelation());
+        IOException e = expectThrows(
+            IOException.class,
+            () -> copyInstance(relation, TransportVersionUtils.getPreviousVersion(NestedContainerField.VERSION))
+        );
+        assertThat(e.getMessage(), containsString("nested containers need transport version"));
+    }
+
+    private static EsRelation withContainer(EsRelation relation) {
+        List<Attribute> attributes = new ArrayList<>(relation.output());
+        attributes.add(NestedExpandSerializationTests.randomContainer());
+        return new EsRelation(
+            relation.source(),
+            relation.indexPattern(),
+            relation.indexMode(),
+            relation.originalIndices(),
+            relation.concreteIndices(),
+            relation.indexProperties(),
+            attributes,
+            relation.slices()
+        );
     }
 
     private static EsRelation withSlices(EsRelation relation, SliceSelection slices) {

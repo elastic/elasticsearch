@@ -289,6 +289,55 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(factory.limit(), equalTo(Integer.MAX_VALUE));
     }
 
+    public void testASourceThatRunsAPassWithoutAResidualPlansALuceneSourceOperator() throws IOException {
+        int estimatedRowSize = randomEstimatedRowSize(estimatedRowSizeIsHuge);
+        LocalExecutionPlanner.LocalExecutionPlan plan = planner().plan(
+            "test",
+            FoldContext.small(),
+            PlannerSettings.DEFAULTS,
+            new EsQueryExec(
+                Source.EMPTY,
+                EsIndexGenerator.esIndex("test").name(),
+                IndexMode.STANDARD,
+                List.of(),
+                null,
+                null,
+                estimatedRowSize,
+                List.of(new EsQueryExec.QueryBuilderAndTags(null, List.of()))
+            ).withPass(),
+            EmptyIndexedByShardId.instance(),
+            randomBoolean()
+        );
+        LocalExecutionPlanner.DriverSupplier supplier = plan.driverFactories.get(0).driverSupplier();
+        var factory = (LuceneSourceOperator.Factory) supplier.physicalOperation().sourceOperatorFactory;
+        assertThat(factory.maxPageSize(), maxPageSizeMatcher(estimatedRowSizeIsHuge, estimatedRowSize));
+        assertThat(factory.limit(), equalTo(Integer.MAX_VALUE));
+    }
+
+    public void testASourceThatRunsAPassCannotSort() throws IOException {
+        FieldAttribute sortField = new FieldAttribute(
+            Source.EMPTY,
+            "field",
+            new EsField("field", DataType.INTEGER, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        EsQueryExec sorted = new EsQueryExec(
+            Source.EMPTY,
+            EsIndexGenerator.esIndex("test").name(),
+            IndexMode.STANDARD,
+            List.of(),
+            new Literal(Source.EMPTY, 10, DataType.INTEGER),
+            List.of(new EsQueryExec.FieldSort(sortField, Order.OrderDirection.ASC, Order.NullsPosition.LAST)),
+            10,
+            List.of(new EsQueryExec.QueryBuilderAndTags(null, List.of()))
+        ).withPass();
+
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> planner().plan("test", FoldContext.small(), PlannerSettings.DEFAULTS, sorted, EmptyIndexedByShardId.instance(), false)
+        );
+        assertThat(e.getMessage(), containsString("a source that runs a pass cannot sort or read a time series"));
+    }
+
     public void testLuceneTopNSourceOperator() throws IOException {
         int estimatedRowSize = randomEstimatedRowSize(estimatedRowSizeIsHuge);
         FieldAttribute sortField = new FieldAttribute(

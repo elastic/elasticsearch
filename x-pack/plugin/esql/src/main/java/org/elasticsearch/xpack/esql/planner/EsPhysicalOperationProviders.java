@@ -599,9 +599,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
     private record PassExpression(ExpressionEvaluator.Factory evaluator, List<String> fields) {}
 
     /**
-     * The query of a source whose {@code WHERE} has a part Lucene cannot run: a {@link SourcePassQuery} that runs the Lucene query,
-     * then evaluates that part on each batch of docs the query matches and loads the carried columns for the docs that pass. Every
-     * driver builds its own tree, with its own evaluators and column readers.
+     * The query of a source that runs a pass: a {@link SourcePassQuery} that runs the Lucene query, then evaluates the residual filter,
+     * if the source has one, on each batch of docs the query matches and loads the carried columns for the docs that pass. Every driver
+     * builds its own tree, with its own evaluators and column readers.
      */
     private Function<org.elasticsearch.compute.lucene.ShardContext, List<LuceneSliceQueue.QueryAndTags>> sourcePassQuerySupplier(
         EsQueryExec esQueryExec,
@@ -614,7 +614,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         // evaluated only for the docs the earlier ones kept, so it can raise fewer warnings than a separate filter, which evaluates every
         // conjunct for every doc its source emits, but never more.
         Expression residual = esQueryExec.residualFilter();
-        List<Expression> conjuncts = new ArrayList<>(Predicates.splitAnd(residual));
+        List<Expression> conjuncts = new ArrayList<>(residual == null ? List.of() : Predicates.splitAnd(residual));
         conjuncts.sort(Comparator.comparingInt(conjunct -> conjunct.references().size()));
         Set<String> nullsFiltered = nullsFilteredFieldsAfterSourceQueries(
             List.of(new EsQueryExec.QueryBuilderAndTags(queryBuilder, List.of()))
@@ -624,7 +624,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         for (Expression conjunct : conjuncts) {
             conjunctStages.add(passExpression(conjunct, readers, nullsFiltered, context));
         }
-        String description = residual.toString();
+        String description = residual == null ? "no residual filter" : residual.toString();
         List<String> carriedNames = new ArrayList<>(carriedColumns.size());
         for (FieldAttribute attribute : carriedColumns) {
             carriedNames.add(registerReader(attribute, readers, nullsFiltered));
@@ -752,8 +752,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         logger.trace("Query Exec is {}", esQueryExec);
 
         List<Sort> sorts = esQueryExec.sorts();
-        if (esQueryExec.residualFilter() != null && ((sorts != null && sorts.isEmpty() == false) || esQueryExec.indexMode().isTsdb())) {
-            throw new IllegalStateException("a source with a residual filter cannot sort or read a time series: " + esQueryExec);
+        if (esQueryExec.runsPass() && ((sorts != null && sorts.isEmpty() == false) || esQueryExec.indexMode().isTsdb())) {
+            throw new IllegalStateException("a source that runs a pass cannot sort or read a time series: " + esQueryExec);
         }
         assert esQueryExec.estimatedRowSize() != null : "estimated row size not initialized";
         int rowEstimatedSize = esQueryExec.estimatedRowSize();
@@ -819,7 +819,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 : LuceneSourceOperator.Factory.autoStrategy(minCostForDoc);
             luceneFactory = new LuceneSourceOperator.Factory(
                 shardContexts,
-                esQueryExec.residualFilter() == null
+                esQueryExec.runsPass() == false
                     ? querySupplier(esQueryExec.queryBuilderAndTags())
                     : sourcePassQuerySupplier(esQueryExec, context),
                 context.queryPragmas().dataPartitioning(plannerSettings.defaultDataPartitioning()),

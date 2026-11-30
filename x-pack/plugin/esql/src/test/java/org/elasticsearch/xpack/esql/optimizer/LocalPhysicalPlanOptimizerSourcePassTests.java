@@ -9,6 +9,8 @@ package org.elasticsearch.xpack.esql.optimizer;
 
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -18,13 +20,18 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.TestUtils;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.CarryLoadedColumnsToSource;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
+import org.elasticsearch.xpack.esql.plan.physical.EsStatsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
+import org.elasticsearch.xpack.esql.planner.PlannerSettings;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.stats.SearchStats;
 import org.junit.Before;
 
 import java.util.ArrayList;
@@ -34,6 +41,7 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
@@ -73,6 +81,74 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
 
         assertThat(source.carriedColumns(), is(empty()));
         assertThat(source.withResidualFilter(Literal.TRUE).carriedColumns(), contains(field));
+    }
+
+    public void testASourceRunsAPassWhenItEvaluatesAResidualOrIsMadeToRunOne() {
+        EsQueryExec plain = sourceHolding(TestUtils.getFieldAttribute("round_to_tag", DataType.DATETIME));
+
+        assertThat(plain.runsPass(), is(false));
+        assertThat(plain.withResidualFilter(Literal.TRUE).runsPass(), is(true));
+        EsQueryExec withoutResidual = plain.withPass();
+        assertThat(withoutResidual.runsPass(), is(true));
+        assertThat(withoutResidual.residualFilter(), nullValue());
+    }
+
+    public void testAPassKeepsRunningWhateverElseChangesTheSource() {
+        EsQueryExec pass = sourceHolding(TestUtils.getFieldAttribute("round_to_tag", DataType.DATETIME)).withPass();
+
+        assertThat(pass.withLimit(new Literal(Source.EMPTY, 10, DataType.INTEGER)).runsPass(), is(true));
+        assertThat(pass.withSorts(List.of()).runsPass(), is(true));
+        assertThat(pass.withQuery(new MatchAllQueryBuilder()).runsPass(), is(true));
+        assertThat(pass.withCarriedColumns(List.of()).runsPass(), is(true));
+        assertThat(pass.withPass(), is(pass));
+    }
+
+    public void testASourceThatRunsAPassWithoutAResidualCarriesTheFieldsOfItsOutput() {
+        FieldAttribute field = TestUtils.getFieldAttribute("round_to_tag", DataType.DATETIME);
+        EsQueryExec plain = sourceHolding(field);
+
+        assertThat(plain.carriedColumns(), is(empty()));
+        assertThat(plain.withPass().carriedColumns(), contains(field));
+    }
+
+    public void testAPassWithoutAResidualHasNothingTheFilterReadToCarry() {
+        FieldAttribute field = TestUtils.getFieldAttribute("emp_no", DataType.INTEGER);
+        FieldExtractExec extract = new FieldExtractExec(
+            Source.EMPTY,
+            sourceHolding().withPass(),
+            List.of(field),
+            MappedFieldType.FieldExtractPreference.NONE
+        );
+        LocalPhysicalOptimizerContext context = new LocalPhysicalOptimizerContext(
+            PlannerSettings.DEFAULTS,
+            new EsqlFlags(true),
+            config,
+            FoldContext.small(),
+            SearchStats.EMPTY
+        );
+
+        assertThat(new CarryLoadedColumnsToSource().apply(extract, context), is(extract));
+    }
+
+    public void testWithThePragmaOnAPushableStatsWithoutAResidualKeepsItsNativeShape() {
+        for (String query : List.of(
+            "from test | stats c = count(*)",
+            "from test | where emp_no > 10 | stats c = count(*)",
+            "from test | stats m = min(emp_no)",
+            "from test | stats m = max(emp_no)",
+            "from test | stats c = count(emp_no)"
+        )) {
+            PhysicalPlan on = withTree.plan(query);
+
+            assertThat(query, shape(on), equalTo(shape(plannerOptimizer.plan(query))));
+            on.forEachDown(EsQueryExec.class, source -> assertThat(query, source.runsPass(), is(false)));
+        }
+    }
+
+    public void testWithThePragmaOnAnUngroupedCountWithoutAResidualRunsOnTheStatsSource() {
+        for (String query : List.of("from test | stats c = count(*)", "from test | where emp_no > 10 | stats c = count(*)")) {
+            assertThat(query, withTree.plan(query).collect(EsStatsQueryExec.class), hasSize(1));
+        }
     }
 
     public void testAFilterBetweenTwoFieldsMovesIntoTheSource() {
@@ -177,6 +253,25 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
 
         assertTrue(plan.anyMatch(FilterExec.class::isInstance));
         assertThat(source(plan).residualFilter(), nullValue());
+    }
+
+    private static List<String> shape(PhysicalPlan plan) {
+        List<String> classes = new ArrayList<>();
+        plan.forEachDown(node -> classes.add(node.getClass().getSimpleName()));
+        return classes;
+    }
+
+    private static EsQueryExec sourceHolding(Attribute... attributes) {
+        return new EsQueryExec(
+            Source.EMPTY,
+            "test",
+            IndexMode.STANDARD,
+            List.of(attributes),
+            null,
+            null,
+            null,
+            List.of(new EsQueryExec.QueryBuilderAndTags(null, List.of()))
+        );
     }
 
     private static EsQueryExec source(PhysicalPlan plan) {

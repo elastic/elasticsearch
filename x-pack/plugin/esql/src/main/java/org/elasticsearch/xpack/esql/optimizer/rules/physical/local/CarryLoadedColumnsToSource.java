@@ -19,7 +19,7 @@ import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import java.util.List;
 
 /**
- * A source that evaluates a residual filter has already loaded the fields the filter reads, for the docs the filter keeps. Where
+ * A source that runs a pass with a residual filter has already loaded the fields the filter reads, for the docs the filter keeps. Where
  * the plan then extracts one of those fields for its output, the source emits the column it loaded and the extraction no longer loads
  * it again. Only the fields that the extraction would load the way the filter did move, and an extraction left with nothing to load
  * goes away.
@@ -29,7 +29,7 @@ public final class CarryLoadedColumnsToSource extends PhysicalOptimizerRules.Par
     LocalPhysicalOptimizerContext> {
     @Override
     protected PhysicalPlan rule(FieldExtractExec extract, LocalPhysicalOptimizerContext context) {
-        if (extract.child() instanceof EsQueryExec source && source.residualFilter() != null) {
+        if (extract.child() instanceof EsQueryExec source && source.runsPass()) {
             List<FieldAttribute> carried = extract.attributesToExtract()
                 .stream()
                 .filter(attribute -> carries(extract, source, attribute))
@@ -49,6 +49,7 @@ public final class CarryLoadedColumnsToSource extends PhysicalOptimizerRules.Par
 
     private static boolean carries(FieldExtractExec extract, EsQueryExec source, Attribute attribute) {
         return attribute instanceof FieldAttribute
+            && source.residualFilter() != null
             && source.residualFilter().references().contains(attribute)
             && extract.fieldExtractPreference(attribute) == MappedFieldType.FieldExtractPreference.NONE;
     }

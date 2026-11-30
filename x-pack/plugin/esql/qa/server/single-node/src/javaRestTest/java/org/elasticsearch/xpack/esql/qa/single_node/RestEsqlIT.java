@@ -1522,19 +1522,27 @@ public class RestEsqlIT extends RestEsqlTestCase {
             }
             Request bulkRequest = new Request("POST", "/_bulk");
             bulkRequest.addParameter("refresh", "true");
+            // _bulk answers 200 also when an item failed, so check the errors flag.
+            bulkRequest.addParameter("filter_path", "errors");
             bulkRequest.setJsonEntity(bulk.toString());
-            client().performRequest(bulkRequest);
+            Response bulkResponse = client().performRequest(bulkRequest);
+            assertEquals("{\"errors\":false}", EntityUtils.toString(bulkResponse.getEntity(), StandardCharsets.UTF_8));
 
-            // Naming the field reads only that field. The wildcard reads the whole _source, though it matches the same field.
-            Map<String, Object> named = sourceReadProfile("load_all", index, "KEEP mapped, u099");
-            Map<String, Object> wildcard = sourceReadProfile("load_all", index, "KEEP mapped, u099*");
-            Map<String, Object> load = sourceReadProfile("load", index, "KEEP mapped, u099");
+            // Naming the field reads only that field. The wildcard reads the whole _source, though it matches the same field. A wildcard
+            // that matches every unmapped field reads it once per document too. Each query must return every document.
+            Map<String, Object> named = sourceReadProfile("load_all", index, "KEEP mapped, u099", docs);
+            Map<String, Object> wildcard = sourceReadProfile("load_all", index, "KEEP mapped, u099*", docs);
+            Map<String, Object> allFields = sourceReadProfile("load_all", index, "KEEP mapped, u*", docs);
+            Map<String, Object> load = sourceReadProfile("load", index, "KEEP mapped, u099", docs);
 
             assertThat(sourceCounter(named, "source_docs_loaded"), equalTo((long) docs));
             assertThat(sourceCounter(named, "source_bytes_loaded"), greaterThan(0L));
+            assertThat(sourceCounter(named, "source_field_reads"), equalTo((long) docs));
             assertThat(sourceCounter(wildcard, "source_docs_loaded"), equalTo((long) docs));
             // One read of _source per document, whatever the number of fields in it: it does not scale with them.
             assertThat(sourceCounter(wildcard, "source_field_reads"), equalTo((long) docs));
+            assertThat(sourceCounter(allFields, "source_docs_loaded"), equalTo((long) docs));
+            assertThat(sourceCounter(allFields, "source_field_reads"), equalTo((long) docs));
             assertThat(
                 "the wildcard reads the whole _source, the named field only itself",
                 sourceCounter(wildcard, "source_bytes_loaded"),
@@ -1542,13 +1550,17 @@ public class RestEsqlIT extends RestEsqlTestCase {
             );
             assertThat(sourceCounter(load, "source_docs_loaded"), equalTo((long) docs));
             assertThat(sourceCounter(load, "source_bytes_loaded"), greaterThan(0L));
+            assertThat(sourceCounter(load, "source_field_reads"), equalTo((long) docs));
         } finally {
             client().performRequest(new Request("DELETE", index));
         }
     }
 
-    /** Runs a query under {@code unmapped_fields}, pins what the profile reports for the setting, and returns its {@code data} reader. */
-    private Map<String, Object> sourceReadProfile(String setting, String index, String projection) throws IOException {
+    /**
+     * Runs a query under {@code unmapped_fields}, pins what the profile reports for the setting and that the query returned
+     * {@code expectedRows} rows, and returns its {@code data} reader.
+     */
+    private Map<String, Object> sourceReadProfile(String setting, String index, String projection, int expectedRows) throws IOException {
         RequestObjectBuilder builder = requestObjectBuilder().query(
             "SET unmapped_fields=\"" + setting.toUpperCase(Locale.ROOT) + "\"; FROM " + index + " | " + projection + " | LIMIT 1000"
         ).profile(true);
@@ -1558,6 +1570,7 @@ public class RestEsqlIT extends RestEsqlTestCase {
         @SuppressWarnings("unchecked")
         Map<String, Object> profile = (Map<String, Object>) result.get("profile");
         assertThat(profile.get("unmapped_fields"), equalTo(setting));
+        assertThat(((List<?>) result.get("values")).size(), equalTo(expectedRows));
         return findSingleReaderProfile("data", result);
     }
 

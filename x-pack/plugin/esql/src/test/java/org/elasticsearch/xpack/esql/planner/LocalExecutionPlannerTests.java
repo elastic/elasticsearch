@@ -536,6 +536,47 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     }
 
     /**
+     * An explicit {@code page_size} pragma becomes the batch size handed to the external source's format reader,
+     * overriding the row-size estimate, as it does for Lucene sources.
+     */
+    public void testExternalSourcePageSizePragmaSetsReaderBatchSize() throws IOException {
+        int pageSize = randomFrom(4096, 8192, 16384);
+        PlannedExternalSource planned = planExternalSourceWithSplits(
+            Settings.EMPTY,
+            new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), pageSize).build()),
+            randomIntBetween(1, 8)
+        );
+        assertThat(planned.context().batchSize(), equalTo(pageSize));
+    }
+
+    /**
+     * Without the pragma the batch size still comes from the estimated row size the exec carries.
+     */
+    public void testExternalSourceBatchSizeFromRowSizeWithoutPagePragma() throws IOException {
+        PlannedExternalSource planned = planExternalSourceWithSplits(Settings.EMPTY, QueryPragmas.EMPTY, randomIntBetween(1, 8));
+        // planExternalSourceWithSplits builds the exec with an estimated row size of 10 bytes.
+        assertThat(planned.context().batchSize(), equalTo(SourceOperator.TARGET_PAGE_SIZE / 10));
+    }
+
+    public void testExternalSourcePageSize() {
+        int pragma = randomIntBetween(1, 100_000);
+        assertThat(
+            LocalExecutionPlanner.externalSourcePageSize(pragma, randomBoolean() ? null : randomIntBetween(0, 10_000)),
+            equalTo(pragma)
+        );
+        assertThat(
+            LocalExecutionPlanner.externalSourcePageSize(0, null),
+            equalTo(LocalExecutionPlanner.DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS)
+        );
+        assertThat(
+            LocalExecutionPlanner.externalSourcePageSize(0, 0),
+            equalTo(LocalExecutionPlanner.DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS)
+        );
+        assertThat(LocalExecutionPlanner.externalSourcePageSize(0, 256), equalTo(SourceOperator.TARGET_PAGE_SIZE / 256));
+        assertThat(LocalExecutionPlanner.externalSourcePageSize(0, Integer.MAX_VALUE), equalTo(SourceOperator.MIN_TARGET_PAGE_SIZE));
+    }
+
+    /**
      * The data-node backstop: building the operator for an external source is refused on a node that does not have
      * federation, whoever planned the query. An already-rewritten {@link ExternalSourceExec} can arrive from an
      * enabled coordinator, from a remote cluster, or from a rolling restart that has not reached this node yet.

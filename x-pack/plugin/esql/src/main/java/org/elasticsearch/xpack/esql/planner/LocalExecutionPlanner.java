@@ -2490,10 +2490,7 @@ public class LocalExecutionPlanner {
         Layout.Builder layout = new Layout.Builder();
         layout.append(externalSource.output());
 
-        Integer estimatedRowSize = externalSource.estimatedRowSize();
-        int pageSize = (estimatedRowSize != null && estimatedRowSize > 0)
-            ? Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize)
-            : DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS;
+        int pageSize = externalSourcePageSize(context.queryPragmas().pageSize(), externalSource.estimatedRowSize());
 
         if (operatorFactoryRegistry == null) {
             throw new IllegalStateException("OperatorFactoryRegistry is required for external sources");
@@ -2920,6 +2917,23 @@ public class LocalExecutionPlanner {
             }
             return false;
         }
+    }
+
+    /**
+     * Rows per page for an external source: the batch size handed to the format reader, and the page size the
+     * driver count and buffer sizing are derived from. An explicit {@code page_size} pragma wins, as it does for
+     * Lucene sources (see {@link LocalExecutionPlannerContext#pageSize}); otherwise the size targets
+     * {@link SourceOperator#TARGET_PAGE_SIZE} bytes from the estimated row size, falling back to
+     * {@link #DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS} when no estimate is available.
+     */
+    static int externalSourcePageSize(int pragmaPageSize, Integer estimatedRowSize) {
+        if (pragmaPageSize > 0) {
+            return pragmaPageSize;
+        }
+        if (estimatedRowSize != null && estimatedRowSize > 0) {
+            return Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize);
+        }
+        return DEFAULT_EXTERNAL_SOURCE_PAGE_SIZE_ROWS;
     }
 
     /**

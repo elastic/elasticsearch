@@ -3461,6 +3461,66 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals(25, totalRows);
     }
 
+    /**
+     * A large batch size (what the planner passes for a {@code page_size} pragma of 4096 and up) must shape the
+     * emitted pages exactly, even when one batch spans many small Parquet data pages, on both readers.
+     */
+    public void testLargeBatchSizeSpansParquetDataPages() throws Exception {
+        int batchSize = randomFrom(4096, 8192, 16384);
+        int totalRows = 2 * batchSize + randomIntBetween(1, batchSize - 1);
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("tag")
+            .named("test_schema");
+        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+        SimpleGroupFactory groupFactory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(createOutputFile(outputStream))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withPageSize(1024)
+                .build()
+        ) {
+            for (int i = 0; i < totalRows; i++) {
+                Group g = groupFactory.newGroup();
+                g.add("id", (long) i);
+                g.add("tag", "tag-" + (i % 7));
+                writer.write(g);
+            }
+        }
+        StorageObject storageObject = createStorageObject(outputStream.toByteArray());
+
+        for (boolean optimized : new boolean[] { true, false }) {
+            List<Integer> pageSizes = new ArrayList<>();
+            long nextId = 0;
+            try (
+                CloseableIterator<Page> iterator = new ParquetFormatReader(blockFactory, optimized).read(
+                    storageObject,
+                    FormatReadContext.of(null, batchSize)
+                )
+            ) {
+                while (iterator.hasNext()) {
+                    Page page = iterator.next();
+                    try {
+                        pageSizes.add(page.getPositionCount());
+                        LongBlock ids = page.getBlock(0);
+                        for (int p = 0; p < page.getPositionCount(); p++) {
+                            assertEquals(nextId++, ids.getLong(ids.getFirstValueIndex(p)));
+                        }
+                    } finally {
+                        page.releaseBlocks();
+                    }
+                }
+            }
+            assertThat("optimized=" + optimized, pageSizes, equalTo(List.of(batchSize, batchSize, totalRows - 2 * batchSize)));
+        }
+    }
+
     public void testReadBooleanColumn() throws Exception {
         MessageType schema = Types.buildMessage()
             .required(PrimitiveType.PrimitiveTypeName.INT64)

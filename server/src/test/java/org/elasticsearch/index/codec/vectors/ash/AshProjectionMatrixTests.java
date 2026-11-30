@@ -12,6 +12,7 @@ package org.elasticsearch.index.codec.vectors.ash;
 import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.store.ByteBuffersDataOutput;
 import org.apache.lucene.store.ByteBuffersIndexOutput;
+import org.apache.lucene.store.FilterIndexInput;
 import org.apache.lucene.store.IndexInput;
 import org.elasticsearch.common.lucene.store.ByteArrayIndexInput;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
@@ -25,6 +26,7 @@ import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -140,7 +142,16 @@ public class AshProjectionMatrixTests extends ESTestCase {
         int nDims = randomIntBetween(2, originalDim);
         AshProjectionMatrix pm = matrix(AshUtils.randomGaussians(random(), originalDim * nDims), originalDim, nDims);
 
-        AshQueryProjection read = AshProjectionMatrix.readQueryProjection(serialize(pm));
+        // the reader never holds more than a row of the float W^T, which this input checks
+        IndexInput rowByRow = new FilterIndexInput("row by row", serialize(pm)) {
+            @Override
+            public void readFloats(float[] dst, int offset, int len) throws IOException {
+                assertThat("read at most a row of W^T at a time", len, lessThanOrEqualTo(originalDim));
+                assertThat("into a buffer of a row", dst.length, lessThanOrEqualTo(originalDim));
+                in.readFloats(dst, offset, len);
+            }
+        };
+        AshQueryProjection read = AshProjectionMatrix.readQueryProjection(rowByRow);
         AshQueryProjection expected = AshQueryProjection.quantize(pm.id(), pm.wT(), originalDim, nDims);
         assertThat(read.id(), equalTo(pm.id()));
         assertThat(read.originalDim(), equalTo(originalDim));
@@ -198,7 +209,7 @@ public class AshProjectionMatrixTests extends ESTestCase {
      * <p>
      * Rather than pin entries, it pins a checksum of each block of rows that {@link AshUtils#orthonormalizeRows}
      * orthonormalizes together, so that every entry counts, including those of rows projected off an earlier block. Each
-     * entry is weighted by its column, so that entries moving between columns change the checksum too. Checksums are
+     * entry is weighted by its position in the block, so that entries moving between rows or columns change it too. Checksums are
      * pinned within a tolerance, as vectorized arithmetic can round differently on different machines, far below what a
      * change to the algorithm would move them by. The id is pure arithmetic on the shape and seed, so it is pinned exactly.
      */
@@ -210,17 +221,18 @@ public class AshProjectionMatrixTests extends ESTestCase {
         assertThat(seeded.id(), equalTo(UUID.fromString("b05ce603-1141-3c55-a436-335a3ebb859b")));
         double[] checksums = blockChecksums(seeded.wT(), originalDim, nDims);
         assertThat(checksums.length, equalTo(2));
-        assertThat("first block", checksums[0], closeTo(773.16648, 1e-2));
-        assertThat("second block", checksums[1], closeTo(463.92379, 1e-2));
+        assertThat("first block", checksums[0], closeTo(-5542.0306, 1.0));
+        assertThat("second block", checksums[1], closeTo(29724.1558, 1.0));
     }
 
-    /** Sums each block of rows of W^T, each entry weighted by its column plus one. */
+    /** Sums each block of rows of W^T, each entry weighted by its position in the block plus one. */
     private static double[] blockChecksums(float[] wT, int originalDim, int nDims) {
         int block = AshUtils.ORTHONORMALIZE_BLOCK;
         double[] checksums = new double[(nDims + block - 1) / block];
         for (int row = 0; row < nDims; row++) {
             for (int col = 0; col < originalDim; col++) {
-                checksums[row / block] += (col + 1) * (double) wT[row * originalDim + col];
+                long positionInBlock = (long) (row % block) * originalDim + col;
+                checksums[row / block] += (positionInBlock + 1) * (double) wT[row * originalDim + col];
             }
         }
         return checksums;
@@ -230,9 +242,14 @@ public class AshProjectionMatrixTests extends ESTestCase {
         int originalDim = randomIntBetween(4, 50);
         int nDims = randomIntBetween(2, originalDim);
         byte[] bytes = bytes(matrix(AshUtils.randomGaussians(random(), originalDim * nDims), originalDim, nDims));
-        // the kind follows the two dimensions: learned is 1, seeded is 2
-        bytes[2 * Integer.BYTES] = randomValueOtherThanMany(b -> b == 1 || b == 2, ESTestCase::randomByte);
-        expectThrows(CorruptIndexException.class, () -> AshProjectionMatrix.readHeader(input(bytes)));
+        // the kind follows the two dimensions: learned is 1, seeded is 2, and every other byte, including 0 for the stored
+        // but unlearned matrices of older snapshot builds, is unknown
+        for (int kind = Byte.MIN_VALUE; kind <= Byte.MAX_VALUE; kind++) {
+            if (kind != 1 && kind != 2) {
+                bytes[2 * Integer.BYTES] = (byte) kind;
+                expectThrows(CorruptIndexException.class, () -> AshProjectionMatrix.readHeader(input(bytes)));
+            }
+        }
     }
 
     public void testRejectsMismatchedSeededId() throws IOException {

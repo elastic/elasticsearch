@@ -22,6 +22,7 @@ import org.apache.lucene.util.LongValues;
 import org.apache.lucene.util.packed.DirectReader;
 import org.apache.lucene.util.packed.DirectWriter;
 import org.elasticsearch.common.CheckedIntFunction;
+import org.elasticsearch.common.util.CachedSupplier;
 import org.elasticsearch.index.codec.vectors.GenericFlatVectorReaders;
 import org.elasticsearch.index.codec.vectors.ash.AshPostingsVisitor;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
@@ -50,13 +51,14 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
 
     /*
      * The int8 W^T that queries use, by field; merges read the float W^T from the segment when they need it.
-     * Concurrency: filled lazily by the first search of each field, from any search thread; computeIfAbsent reads (or, for
-     * a seeded projection, generates) each field's projection once, and other first searches of the same field wait for it.
+     * Concurrency: filled lazily by the first search of each field, from any search thread. The map holds a CachedSupplier
+     * per field, which reads (or, for a seeded projection, generates) the field's projection once, outside the map's lock:
+     * other first searches of the same field wait for it, those of other fields do not. A failed read is retried.
      * Liveness: held for as long as this reader, and its merge instances, which share the map, are open, and released with
      * the segment. It holds one projection per ASH field. A seeded projection is shared through SeededProjections, whose
      * cache holds it weakly, so the readers that use it are what keep it in memory.
      */
-    private final ConcurrentHashMap<String, AshQueryProjection> queryProjections;
+    private final ConcurrentHashMap<String, CachedSupplier<AshQueryProjection>> queryProjections;
 
     private final int queryBitsPerDim;
 
@@ -217,15 +219,15 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
 
     private AshQueryProjection getQueryProjection(FieldInfo fieldInfo) throws IOException {
         try {
-            return queryProjections.computeIfAbsent(fieldInfo.name, name -> {
+            return queryProjections.computeIfAbsent(fieldInfo.name, name -> CachedSupplier.wrap(() -> {
                 try {
                     return AshProjectionMatrix.readQueryProjection(projectionMatrixSlice(fieldInfo));
                 } catch (IOException e) {
                     throw new UncheckedIOException(e);
                 }
-            });
+            })).get();
         } catch (UncheckedIOException e) {
-            // computeIfAbsent cannot throw a checked exception, so unwrap the one reading the projection threw
+            // a Supplier cannot throw a checked exception, so unwrap the one reading the projection threw
             throw e.getCause();
         }
     }

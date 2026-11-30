@@ -77,7 +77,9 @@ final class SeededProjections {
     /**
      * Generates W^T: Gaussian entries from {@code new Random(seed)}, row by row, then orthonormalized. Segments store only
      * the seed, so this defines what a stored seed means and is part of the format: changing it, including
-     * {@link AshUtils#randomGaussians} or {@link AshUtils#orthonormalizeRows}, requires a new format version.
+     * {@link AshUtils#randomGaussians} or {@link AshUtils#orthonormalizeRows}, requires a new format version. Vectorized
+     * arithmetic can round differently on different machines, by far less than the int8 quantization of the query projection
+     * that searches use, which also separates every learned W^T from its query projection.
      */
     private static float[] generate(Key key, TaskExecutor executor) {
         float[] wT = AshUtils.randomGaussians(new Random(key.seed()), key.originalDim() * key.nDims());

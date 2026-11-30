@@ -1395,8 +1395,8 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
     }
 
     public void testTwoPhaseWarmingCompletesRecoveryWarmingBeforeOffline() throws Exception {
-        var fixture = TwoPhaseWarmingFixture.start(getTestName());
-        try (fixture) {
+        try (var fixture = new TwoPhaseWarmingFixture(getTestName())) {
+            fixture.start();
             assertNotNull(fixture.headerListener());
             assertNotNull(fixture.offlineListener());
             assertFalse(fixture.phase1.isDone());
@@ -1413,14 +1413,14 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             fixture.assertBothRanOnGenericInOrder();
             assertFalse(fixture.isAwaitingWarming());
             assertTrue(fixture.awaitingWarmingEmpty());
+            fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.WARMING_COMPLETE);
         }
-        fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.WARMING_COMPLETE);
     }
 
     public void testTwoPhaseWarmingWhenOfflineFinishesBeforeRecoveryWarming() throws Exception {
-        var fixture = TwoPhaseWarmingFixture.start(getTestName());
-        try (fixture) {
+        try (var fixture = new TwoPhaseWarmingFixture(getTestName())) {
             fixture.holdPhase1();
+            fixture.start();
             fixture.offlineListener().onResponse(null);
             assertFalse(fixture.phase1.isDone());
             assertFalse(fixture.phase2.isDone());
@@ -1436,14 +1436,14 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             safeGet(fixture.phase2);
             fixture.assertBothRanOnGenericInOrder();
             assertTrue(fixture.awaitingWarmingEmpty());
+            fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.WARMING_COMPLETE);
         }
-        fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.WARMING_COMPLETE);
     }
 
     public void testSharedTimeoutUnblocksBothPhasesOnce() throws Exception {
-        var fixture = TwoPhaseWarmingFixture.start(getTestName());
-        try (fixture) {
+        try (var fixture = new TwoPhaseWarmingFixture(getTestName())) {
             fixture.holdPhase1();
+            fixture.start();
             assertFalse(fixture.phase1.isDone());
             assertFalse(fixture.phase2.isDone());
 
@@ -1461,14 +1461,15 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             // Late background completion after timeout must be a no-op.
             fixture.headerListener().onResponse(null);
             fixture.offlineListener().onResponse(null);
+            fixture.close();
+            fixture.assertEachPhaseCalledOnce();
+            fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.TIMEOUT);
         }
-        fixture.assertEachPhaseCalledOnce();
-        fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.TIMEOUT);
     }
 
     public void testTimeoutBetweenRecoveryAndOfflineWarmingUnblocksPhase2Once() throws Exception {
-        var fixture = TwoPhaseWarmingFixture.start(getTestName());
-        try (fixture) {
+        try (var fixture = new TwoPhaseWarmingFixture(getTestName())) {
+            fixture.start();
             fixture.headerListener().onResponse(null);
             safeGet(fixture.phase1);
             assertFalse(fixture.phase2.isDone());
@@ -1481,18 +1482,19 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             assertTrue(fixture.awaitingWarmingEmpty());
 
             fixture.offlineListener().onResponse(null);
+            fixture.close();
+            fixture.assertEachPhaseCalledOnce();
+            fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.TIMEOUT);
         }
-        fixture.assertEachPhaseCalledOnce();
-        fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.TIMEOUT);
     }
 
     public void testRecoveryAndOfflineWarmingFailureRouting() throws Exception {
         final boolean failHeader = randomBoolean();
         final boolean completeOfflineFirst = randomBoolean();
         final var failure = new ElasticsearchException(randomAlphaOfLength(10));
-        var fixture = TwoPhaseWarmingFixture.start(getTestName());
-        try (fixture) {
+        try (var fixture = new TwoPhaseWarmingFixture(getTestName())) {
             fixture.holdPhase1();
+            fixture.start();
             Runnable completeHeader = failHeader
                 ? () -> fixture.headerListener().onFailure(failure)
                 : () -> fixture.headerListener().onResponse(null);
@@ -1518,14 +1520,15 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             assertSame(failure, thrown);
             fixture.assertBothRanOnGenericInOrder();
             assertTrue(fixture.awaitingWarmingEmpty());
+            fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.WARMING_COMPLETE);
         }
-        fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.WARMING_COMPLETE);
     }
 
     private static final class TwoPhaseWarmingFixture implements AutoCloseable {
         final RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
         final CapturingScheduleThreadPool threadPool;
         final SharedBlobCacheWarmingService service;
+        final ClusterState state;
         final IndexShard indexShard;
         final AtomicReference<ActionListener<Void>> headerListener = new AtomicReference<>();
         final AtomicReference<ActionListener<Void>> offlineListener = new AtomicReference<>();
@@ -1537,6 +1540,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         final AtomicBoolean phase2SawPhase1Finished = new AtomicBoolean(false);
         final AtomicReference<CountDownLatch> phase1Entered = new AtomicReference<>();
         final AtomicReference<CountDownLatch> allowPhase1Finish = new AtomicReference<>();
+        final AtomicBoolean closed = new AtomicBoolean(false);
         final PlainActionFuture<Void> phase1 = new PlainActionFuture<>() {
             @Override
             public void onResponse(Void result) {
@@ -1569,14 +1573,17 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             }
         };
 
-        private TwoPhaseWarmingFixture(String testName) {
-            this.threadPool = new CapturingScheduleThreadPool(testName);
+        TwoPhaseWarmingFixture(String testName) {
             final var clusterSettings = newClusterSettings(
                 Settings.builder()
                     .put(SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TIMEOUT_REEVALUATION_ENABLED_SETTING.getKey(), false)
                     .build()
             );
             final var cacheService = Mockito.mock(StatelessSharedBlobCacheService.class);
+            this.state = clusterStateInitializingSearchReplicaWithActivePeer("idx");
+            ShardId shardId = new ShardId("idx", IndexMetadata.INDEX_UUID_NA_VALUE, 0);
+            this.indexShard = mockIndexShard(initializingSearchReplica(state, shardId));
+            this.threadPool = new CapturingScheduleThreadPool(testName);
             this.service = new SharedBlobCacheWarmingService(
                 cacheService,
                 threadPool,
@@ -1625,9 +1632,9 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                     );
                 }
             };
-            ClusterState state = clusterStateInitializingSearchReplicaWithActivePeer("idx");
-            ShardId shardId = new ShardId("idx", IndexMetadata.INDEX_UUID_NA_VALUE, 0);
-            this.indexShard = mockIndexShard(initializingSearchReplica(state, shardId));
+        }
+
+        void start() {
             service.warmCacheForSearchShardRecovery(
                 () -> state,
                 indexShard,
@@ -1642,10 +1649,6 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 phase1,
                 phase2
             );
-        }
-
-        static TwoPhaseWarmingFixture start(String testName) {
-            return new TwoPhaseWarmingFixture(testName);
         }
 
         void holdPhase1() {
@@ -1703,11 +1706,13 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
 
         @Override
         public void close() {
-            CountDownLatch release = allowPhase1Finish.get();
-            if (release != null) {
-                release.countDown();
+            if (closed.compareAndSet(false, true)) {
+                CountDownLatch release = allowPhase1Finish.get();
+                if (release != null) {
+                    release.countDown();
+                }
+                threadPool.close();
             }
-            threadPool.close();
         }
     }
 

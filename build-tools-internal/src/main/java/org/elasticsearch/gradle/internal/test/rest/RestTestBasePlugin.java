@@ -88,6 +88,17 @@ public class RestTestBasePlugin implements Plugin<Project> {
     private static final String DEFAULT_DISTRO_FEATURES_METADATA_CONFIGURATION = "defaultDistrofeaturesMetadataDeps";
     private static final String TESTS_FEATURES_METADATA_PATH = "tests.features.metadata.path";
     private static final String MINIMUM_WIRE_COMPATIBLE_VERSION_SYSPROP = "tests.minimum.wire.compatible";
+
+    /**
+     * Distribution files that are left out of the content fingerprint of REST test tasks because they are not reproducible.
+     * <p>
+     * The GraalVM {@code native-image} server launcher shipped in Linux distributions differs byte-for-byte on every build.
+     * Concurrent CI builds therefore push different binaries under the same build cache key of the producing task, and
+     * every test task consuming the distribution ends up with a new cache key. The binary is derived from the launcher
+     * jars in the same directory, which remain fingerprinted via the {@code -classpath} input. The trade-off is that a
+     * change to only the native-image toolchain or its flags does not by itself invalidate REST test results.
+     */
+    static final List<String> NON_REPRODUCIBLE_DISTRIBUTION_FILES = List.of("**/lib/tools/server-launcher/server-launcher");
     public static final Action<JavaToolchainSpec> JAVA_TOOLCHAIN_JDK_ADOPTIUM_SPEC_ACTION = spec -> {
         spec.getVendor().set(JvmVendorSpec.ADOPTIUM);
         spec.getLanguageVersion().set(JavaLanguageVersion.of(17));
@@ -370,7 +381,7 @@ public class RestTestBasePlugin implements Plugin<Project> {
 
     private void registerDistributionInputs(Task task, ElasticsearchDistribution distribution) {
         task.getInputs()
-            .files(providerFactory.provider(() -> getDistributionFiles(distribution, filter -> filter.exclude("**/*.jar"))))
+            .files(providerFactory.provider(() -> getDistributionFiles(distribution, RestTestBasePlugin::distributionNonJarFiles)))
             .withPropertyName(distribution.getName() + "-files")
             .withPathSensitivity(PathSensitivity.RELATIVE);
 
@@ -378,6 +389,15 @@ public class RestTestBasePlugin implements Plugin<Project> {
             .files(providerFactory.provider(() -> getDistributionFiles(distribution, filter -> filter.include("**/*.jar"))))
             .withPropertyName(distribution.getName() + "-classpath")
             .withNormalizer(ClasspathNormalizer.class);
+    }
+
+    /**
+     * Selects the non-jar distribution files whose content is fingerprinted as a REST test input: everything except jars
+     * (fingerprinted separately with classpath normalization) and {@link #NON_REPRODUCIBLE_DISTRIBUTION_FILES}.
+     */
+    static void distributionNonJarFiles(PatternFilterable filter) {
+        filter.exclude("**/*.jar");
+        filter.exclude(NON_REPRODUCIBLE_DISTRIBUTION_FILES);
     }
 
     private Optional<String> findModulePath(Project project, String pluginName) {

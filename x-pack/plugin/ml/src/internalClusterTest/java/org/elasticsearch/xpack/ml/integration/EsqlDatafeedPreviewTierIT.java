@@ -36,12 +36,14 @@ import org.junit.BeforeClass;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.test.NodeRoles.onlyRoles;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.emptyOrNullString;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
 
 /**
@@ -60,6 +62,9 @@ public class EsqlDatafeedPreviewTierIT extends BaseMlIntegTestCase {
 
     /** The shards of every ES|QL compute request since the cluster started, as {@code [index][shard]} ids. */
     private final Set<String> scannedShards = ConcurrentCollections.newConcurrentSet();
+
+    /** The ES|QL compute requests whose description did not have the expected shape, so their shards are not in scannedShards. */
+    private final AtomicInteger unreadableRequests = new AtomicInteger();
 
     @BeforeClass
     public static void checkFeatureFlagEnabled() {
@@ -111,7 +116,9 @@ public class EsqlDatafeedPreviewTierIT extends BaseMlIntegTestCase {
         );
     }
 
+    /** The shards ES|QL scanned, after checking that every compute request could be read, the summary probe's included. */
     private String scannedShards() {
+        assertThat("compute requests with an unreadable description", unreadableRequests.get(), equalTo(0));
         return String.join(" ", scannedShards);
     }
 
@@ -147,10 +154,14 @@ public class EsqlDatafeedPreviewTierIT extends BaseMlIntegTestCase {
             MockTransportService.getInstance(transportService.getLocalNode().getName())
                 .addRequestHandlingBehavior(ComputeService.DATA_ACTION_NAME, (handler, request, channel, task) -> {
                     // DataNodeRequest#shards is package-private, so read the shards from the task description, which starts with them.
-                    // Never throw here: if the format changes, the assertions on the captured shards fail, not the query.
+                    // Never throw here: a description that cannot be read is counted, and the tests fail on the count afterwards.
                     String description = request.getDescription();
                     int planStart = description.indexOf(" plan=");
-                    scannedShards.add(planStart < 0 ? description : description.substring(0, planStart));
+                    if (planStart < 0) {
+                        unreadableRequests.incrementAndGet();
+                    } else {
+                        scannedShards.add(description.substring(0, planStart));
+                    }
                     handler.messageReceived(request, channel, task);
                 });
         }

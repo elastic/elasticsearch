@@ -156,10 +156,10 @@ public final class AllocationEstimators {
     /**
      * Cost of the parent maps a {@code WriteField} makes when it first writes to a missing field. The path is read as
      * segments twice, once to look and once to build, and each dot can add one map. Which parents already exist is not
-     * readable from here, so every dot is charged. A field that has a value costs nothing.
+     * readable from here, so every dot is charged. A field that exists costs nothing, even when it is empty.
      */
     static long missingPathBytes(SourceMapField receiver) {
-        String path = receiver == null || receiver.size() != 0 ? null : receiver.getName();
+        String path = receiver == null || receiver.exists() ? null : receiver.getName();
         if (path == null) {
             return 0;
         }
@@ -180,16 +180,18 @@ public final class AllocationEstimators {
 
     /**
      * Cost of {@code WriteField.doc(index)}. An index past the end adds one empty map for every missing slot up to it, so
-     * the count comes from the index and the field's current size. An index in range only makes the returned wrapper. A
-     * missing field also pays for its path.
+     * the count comes from the index and how many documents the field holds. An index in range only makes the returned
+     * wrapper. A missing field also pays for its path.
      */
     public static long writeFieldDocBytes(WriteField receiver, int index) {
-        long size = receiver == null ? 0 : receiver.size();
+        boolean missing = receiver == null || receiver.exists() == false;
+        Object value = missing ? null : receiver.get(null);
+        long size = missing ? 0 : value instanceof List<?> list ? list.size() : 1;
         long added = Math.max(0L, index + 1L - size);
         long bytes = AllocSizes.addSat(NESTED_DOCUMENT_BYTES, AllocSizes.mulSat(added, hashMapShellBytes() + LIST_ADD_BYTES));
         bytes = AllocSizes.addSat(bytes, missingPathBytes(receiver));
-        // A field with no list yet gets one, unless it is missing and takes the single document as is.
-        boolean makesList = size == 1 || (size == 0 && index > 0);
+        // A single map is wrapped in a list first. A missing field gets a list unless it takes the one document as is.
+        boolean makesList = value instanceof Map || (missing && index > 0);
         return makesList ? AllocSizes.addSat(bytes, NESTED_DOCUMENT_LIST_BYTES) : bytes;
     }
 

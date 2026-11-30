@@ -399,6 +399,11 @@ public class AllocationEsFieldTests extends AllocationTestCase {
         assertEquals(wrapper + list, AllocationEstimators.writeFieldDocBytes(field, 0));
         assertEquals(wrapper + list + 3 * slot, AllocationEstimators.writeFieldDocBytes(field, 3));
 
+        // A list of one is not wrapped again.
+        root.put("a", new ArrayList<>(List.of(new HashMap<>())));
+        assertEquals(wrapper, AllocationEstimators.writeFieldDocBytes(field, 0));
+        assertEquals(wrapper + slot, AllocationEstimators.writeFieldDocBytes(field, 1));
+
         // A list is only charged for the slots past its end.
         root.put("a", new ArrayList<>(List.of(new HashMap<>(), new HashMap<>(), new HashMap<>())));
         assertEquals(wrapper, AllocationEstimators.writeFieldDocBytes(field, 2));
@@ -469,6 +474,12 @@ public class AllocationEsFieldTests extends AllocationTestCase {
         assertEquals(1, field.size());
         assertEquals(0, AllocationEstimators.missingPathBytes(field));
 
+        // An empty list is there already, so it has no parents to make.
+        root.put("x", new HashMap<>(Map.of("y", new ArrayList<>())));
+        WriteField empty = new WriteField("x.y", () -> root);
+        assertEquals(0, AllocationEstimators.missingPathBytes(empty));
+        assertEquals(wrapper + slot, AllocationEstimators.writeFieldDocBytes(empty));
+
         // Parents that exist are still charged while the field itself is missing.
         assertEquals(path, AllocationEstimators.missingPathBytes(new WriteField("a.b.d", () -> root)));
     }
@@ -476,9 +487,9 @@ public class AllocationEsFieldTests extends AllocationTestCase {
     public void testWriteFieldDocTripsLimitBeforeBuilding() {
         Map<String, Object> root = new HashMap<>();
         Map<String, Object> params = Map.of("field", new WriteField("a", () -> root));
-        assertTripsLimit("params.field.doc(100000000); return null;", "1mb", params);
-        assertTripsLimit("org.elasticsearch.script.field.WriteField f = params.field; f.doc(100000000); return null;", "1mb", params);
-        // The charge comes first, so the field was never created.
+        assertTripsLimit("params.field.doc(100000); return null;", "1mb", params);
+        assertTripsLimit("org.elasticsearch.script.field.WriteField f = params.field; f.doc(100000); return null;", "1mb", params);
+        // The charge comes first, so the field was never created. The index is small enough to build if the check is lost.
         assertTrue(root.isEmpty());
     }
 

@@ -33,6 +33,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 
 /**
  * A {@code STATS ... BY ??g} key whose parameter stands for "Any" is dropped, as no grouping is what "any group" means, as long
@@ -150,6 +151,19 @@ public class AnyParamGroupingParserTests extends ESTestCase {
         plan.forEachExpressionDown(AnyParam.class, markers::add);
         assertThat(markers.stream().map(AnyParam::parameterText).toList(), contains("??g"));
         assertThat(markers.getFirst().unresolvedMessage(), containsString("can't be used as the column of a dropped BY key"));
+    }
+
+    /**
+     * A parameter with the reserved value is never a name, dropped key or not: the positions that read a name reject it with the
+     * error for names, and the reason of the dropped key is only for the positions of an expression.
+     */
+    public void testNameOfADroppedKeyIsRejectedAsAName() {
+        for (String command : List.of("KEEP ??g", "DROP ??g", "RENAME a AS ??g", "EVAL ??g = 1", "KEEP t.??g")) {
+            String query = "FROM t | STATS c = COUNT(*) BY ??g | " + command;
+            ParsingException e = expectThrows(ParsingException.class, () -> TEST_PARSER.parseQuery(query, params(paramAsConstant("g", ANY))));
+            assertThat(query, e.getMessage(), containsString("as an identifier or pattern"));
+            assertThat(query, e.getMessage(), not(containsString("dropped BY key")));
+        }
     }
 
     public void testUseOfAKeyThatIsNotDroppedIsReportedWithTheGeneralReason() {

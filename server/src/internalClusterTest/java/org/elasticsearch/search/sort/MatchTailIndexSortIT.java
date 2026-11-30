@@ -184,7 +184,7 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
                     break;
                 }
                 for (SearchHit hit : hits) {
-                    ids.add(hit.getId());
+                    assertTrue("duplicate hit " + hit.getId(), ids.add(hit.getId()));
                 }
                 searchAfter = hits[hits.length - 1].getSortValues();
             } finally {

@@ -30,6 +30,8 @@
           - '{"@timestamp": 2, "rank": 1}'
           - '{"index": {"_id": "3"}}'
           - '{"@timestamp": 3, "rank": 0}'
+          - '{"index": {"_id": "4"}}'
+          - '{"@timestamp": 4, "rank": 3}'
 
   - do:
       indices.forcemerge:

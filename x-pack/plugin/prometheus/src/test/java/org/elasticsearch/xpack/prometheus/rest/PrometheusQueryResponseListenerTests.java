@@ -40,10 +40,12 @@ public class PrometheusQueryResponseListenerTests extends ESTestCase {
     // Range query (matrix) tests
     // -------------------------------------------------------------------------
 
-    public void testPrometheusLabelNameStripsLabelsPrefix() {
+    public void testPrometheusLabelNameStripsLabelsPrefixOfBuiltInColumns() {
         assertThat(PrometheusQueryResponseListener.prometheusLabelName("job"), equalTo("job"));
         assertThat(PrometheusQueryResponseListener.prometheusLabelName("labels.value"), equalTo("value"));
-        assertThat(PrometheusQueryResponseListener.prometheusLabelName("labels.job"), equalTo("job"));
+        assertThat(PrometheusQueryResponseListener.prometheusLabelName("labels.step"), equalTo("step"));
+        // A label named with the prefix, as count_values("labels.tier", ...) outputs, keeps it.
+        assertThat(PrometheusQueryResponseListener.prometheusLabelName("labels.tier"), equalTo("labels.tier"));
     }
 
     // A BY label named "value" is exposed as labels.value so it does not collide with the sample column; the listener

@@ -361,9 +361,18 @@ class PrometheusQueryResponseListener implements ActionListener<EsqlQueryRespons
         builder.endObject(); // metric
     }
 
-    /** Strip labels. prefix used when a BY label collides with the value column name. */
+    /**
+     * The Prometheus name of a label column. A label named like a built-in column travels as {@code labels.<name>}, so it does
+     * not collide with it; any other column is named as the label, {@code labels.} included.
+     */
     static String prometheusLabelName(String columnName) {
-        return columnName != null && columnName.startsWith("labels.") ? columnName.substring("labels.".length()) : columnName;
+        if (columnName != null && columnName.startsWith("labels.")) {
+            String label = columnName.substring("labels.".length());
+            if (label.equals(VALUE_COLUMN) || label.equals(STEP_PARAM)) {
+                return label;
+            }
+        }
+        return columnName;
     }
 
     private static void buildMetricValues(

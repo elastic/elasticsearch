@@ -182,58 +182,73 @@ public class FilterBenchmark {
         return payload.build().asBlock();
     }
 
-    /**
-     * Expected kept row numbers. Payload is the original row index, so the self-test
-     * can reject "first N rows in order" which would still pass a count-and-increasing check.
-     */
-    private static int[] expectedRows(Operation operation, Page input) {
+    private static int expectedCount(Operation operation, Page input) {
         return switch (operation) {
             case MIXED_50 -> {
                 var test = input.<BooleanBlock>getBlock(0).asVector();
-                int[] rows = new int[BLOCK_LENGTH];
                 int count = 0;
                 for (int i = 0; i < BLOCK_LENGTH; i++) {
                     if (test.getBoolean(i)) {
-                        rows[count++] = i;
+                        count++;
                     }
                 }
-                yield Arrays.copyOf(rows, count);
+                yield count;
             }
-            case ALL_TRUE -> {
-                int[] rows = new int[BLOCK_LENGTH];
-                for (int i = 0; i < BLOCK_LENGTH; i++) {
-                    rows[i] = i;
-                }
-                yield rows;
-            }
-            case ALL_FALSE, OR_OF_ANDS_16 -> new int[0];
-            case AND_BOOLEAN -> {
-                // lhs even and rhs i%3==0 → i%6==0
-                int count = (BLOCK_LENGTH + 5) / 6;
-                int[] rows = new int[count];
-                for (int i = 0; i < count; i++) {
-                    rows[i] = i * 6;
-                }
-                yield rows;
-            }
+            case ALL_TRUE -> BLOCK_LENGTH;
+            case ALL_FALSE, OR_OF_ANDS_16 -> 0;
+            case AND_BOOLEAN -> (BLOCK_LENGTH + 5) / 6;
         };
     }
 
+    /**
+     * Payload is the original row index. Compare in place so a "first N rows" filter
+     * fails, without allocating an expected-index array on the JMH path.
+     */
     private static void checkExpected(Operation operation, Page input, Page output) {
-        int[] expected = expectedRows(operation, input);
+        int expected = expectedCount(operation, input);
         int actual = output == null ? 0 : output.getPositionCount();
-        if (actual != expected.length) {
-            throw new AssertionError("[" + operation + "] expected [" + expected.length + "] positions but was [" + actual + "]");
+        if (actual != expected) {
+            throw new AssertionError("[" + operation + "] expected [" + expected + "] positions but was [" + actual + "]");
         }
-        if (output != null) {
-            LongBlock payload = output.getBlock(output.getBlockCount() - 1);
-            for (int p = 0; p < expected.length; p++) {
-                if (payload.getLong(p) != expected[p]) {
-                    throw new AssertionError(
-                        "[" + operation + "] payload[" + p + "] expected [" + expected[p] + "] but was [" + payload.getLong(p) + "]"
-                    );
+        if (output == null) {
+            return;
+        }
+        LongBlock payload = output.getBlock(output.getBlockCount() - 1);
+        switch (operation) {
+            case MIXED_50 -> {
+                var test = input.<BooleanBlock>getBlock(0).asVector();
+                int out = 0;
+                for (int i = 0; i < BLOCK_LENGTH; i++) {
+                    if (test.getBoolean(i)) {
+                        if (payload.getLong(out) != i) {
+                            throw new AssertionError(
+                                "[" + operation + "] payload[" + out + "] expected [" + i + "] but was [" + payload.getLong(out) + "]"
+                            );
+                        }
+                        out++;
+                    }
                 }
             }
+            case ALL_TRUE -> {
+                for (int p = 0; p < BLOCK_LENGTH; p++) {
+                    if (payload.getLong(p) != p) {
+                        throw new AssertionError(
+                            "[" + operation + "] payload[" + p + "] expected [" + p + "] but was [" + payload.getLong(p) + "]"
+                        );
+                    }
+                }
+            }
+            case AND_BOOLEAN -> {
+                for (int p = 0; p < actual; p++) {
+                    long want = (long) p * 6;
+                    if (payload.getLong(p) != want) {
+                        throw new AssertionError(
+                            "[" + operation + "] payload[" + p + "] expected [" + want + "] but was [" + payload.getLong(p) + "]"
+                        );
+                    }
+                }
+            }
+            case ALL_FALSE, OR_OF_ANDS_16 -> throw new AssertionError("[" + operation + "] expected no output");
         }
     }
 

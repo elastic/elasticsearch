@@ -32,6 +32,8 @@ import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.lucene.search.cost.FixedBitSetCost;
 import org.elasticsearch.search.internal.BreakerWeightTestUtils.TrackingCircuitBreaker;
+import org.elasticsearch.search.scheduling.QueryScheduler;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.After;
 import org.junit.Before;
@@ -97,6 +99,26 @@ public class ExecutionBreakerWeightTests extends ESTestCase {
             assertThat(breaker.charges(), equalTo(List.of(reserved)));
             assertThat(breaker.getUsed(), equalTo(retainedBytes(query)));
             assertThat("the settle must refund the second bit set", breaker.getUsed(), lessThan(reserved));
+        }
+    }
+
+    /**
+     * A search context's searcher charges the breaker of its query's {@link QueryScheduler.QueryPart}, so the settle must lower the
+     * query's memory to the retained set too, releasing under the label it charged under.
+     */
+    public void testSettleThroughQueryBreaker() throws IOException {
+        Query query = polygonQuery();
+        QueryScheduler scheduler = new QueryScheduler(System::nanoTime, breaker);
+        TaskId queryId = new TaskId("node", 1);
+        try (QueryScheduler.QueryPart part = scheduler.part(queryId, 1)) {
+            try (ContextIndexSearcher searcher = newContextIndexSearcher(reader)) {
+                searcher.setCircuitBreaker(part.breaker());
+                chargeAgainst(searcher.createWeight(query, ScoreMode.COMPLETE_NO_SCORES, 1f), leaf);
+                assertThat(part.peakMemoryBytes(), equalTo(SpatialExecutionEstimator.peakBytes(leaf.reader().maxDoc())));
+                assertThat(scheduler.memoryBytes(queryId), equalTo(retainedBytes(query)));
+                assertThat(breaker.getUsed(), equalTo(retainedBytes(query)));
+            }
+            assertThat(scheduler.memoryBytes(queryId), equalTo(0L));
         }
     }
 

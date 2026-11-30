@@ -56,7 +56,6 @@ import org.elasticsearch.cluster.coordination.CoordinationState;
 import org.elasticsearch.cluster.coordination.Coordinator;
 import org.elasticsearch.cluster.coordination.ElectionStrategy;
 import org.elasticsearch.cluster.coordination.InMemoryPersistedState;
-import org.elasticsearch.cluster.coordination.JoinAttributes;
 import org.elasticsearch.cluster.coordination.JoinHelper;
 import org.elasticsearch.cluster.coordination.LeaderHeartbeatService;
 import org.elasticsearch.cluster.coordination.PreVoteCollector;
@@ -173,6 +172,7 @@ import org.elasticsearch.search.fetch.FetchPhase;
 import org.elasticsearch.search.fetch.chunk.ActiveFetchPhaseTasks;
 import org.elasticsearch.search.fetch.chunk.TransportFetchPhaseCoordinationAction;
 import org.elasticsearch.search.fetch.chunk.TransportFetchPhaseResponseChunkAction;
+import org.elasticsearch.tasks.TaskCancellationService;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.client.NoOpClient;
@@ -693,6 +693,7 @@ public class SnapshotResiliencyTestHelper {
                     null,
                     emptySet()
                 );
+                transportService.getTaskManager().setTaskCancellationService(new TaskCancellationService(transportService));
                 indexNameExpressionResolver = TestIndexNameExpressionResolver.newInstance(threadPool.getThreadContext(), projectResolver);
                 bigArrays = new BigArrays(new PageCacheRecycler(settings), null, "test");
                 repositoriesService = new RepositoriesService(
@@ -1028,7 +1029,8 @@ public class SnapshotResiliencyTestHelper {
                     false,
                     IndexMetadataRestoreTransformer.NoOpRestoreTransformer.getInstance(),
                     featureService,
-                    RestoreProjectCustomUpdater.NOOP
+                    RestoreProjectCustomUpdater.NOOP,
+                    RestoreMetrics.NOOP
                 );
                 actions.put(
                     TransportPutMappingAction.TYPE,
@@ -1403,7 +1405,7 @@ public class SnapshotResiliencyTestHelper {
                     hostsResolver -> nodes.values().stream().filter(n -> n.node.isMasterNode()).map(n -> n.node.getAddress()).toList(),
                     clusterService.getClusterApplierService(),
                     Collections.emptyList(),
-                    JoinAttributes.NONE,
+                    List.of(),
                     LuceneTestCase.random(),
                     rerouteService,
                     createElectionStrategy(),

@@ -175,6 +175,7 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
     private final FollowersChecker followersChecker;
     private final ClusterApplier clusterApplier;
     private final Collection<BiConsumer<DiscoveryNode, ClusterState>> onJoinValidators;
+    private final Collection<JoinAttributeBarrier> joinAttributeBarriers;
     @Nullable
     private volatile Releasable electionScheduler; // volatile so we can check if it's there from other threads
     @Nullable
@@ -206,7 +207,6 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
     /**
      * @param nodeName The name of the node, used to name the {@link java.util.concurrent.ExecutorService} of the {@link SeedHostsResolver}.
      * @param onJoinValidators A collection of join validators to restrict which nodes may join the cluster.
-     * @param joinAttributes The attributes this node sends with its join requests, and the validators that check those of joining nodes.
      */
     @SuppressWarnings("this-escape")
     public Coordinator(
@@ -222,7 +222,7 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
         SeedHostsProvider seedHostsProvider,
         ClusterApplier clusterApplier,
         Collection<BiConsumer<DiscoveryNode, ClusterState>> onJoinValidators,
-        JoinAttributes joinAttributes,
+        Collection<JoinAttributeBarrier> joinAttributeBarriers,
         Random random,
         RerouteService rerouteService,
         ElectionStrategy electionStrategy,
@@ -241,6 +241,7 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
         this.masterService = masterService;
         this.allocationService = allocationService;
         this.onJoinValidators = NodeJoinExecutor.addBuiltInJoinValidators(onJoinValidators);
+        this.joinAttributeBarriers = List.copyOf(joinAttributeBarriers);
         this.singleNodeDiscovery = DiscoveryModule.isSingleNodeDiscovery(settings);
         this.electionStrategy = electionStrategy;
         this.joinReasonService = new JoinReasonService(transportService.getThreadPool().relativeTimeInMillisSupplier());
@@ -260,7 +261,7 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
             this::getLatestStoredStateAfterWinningAnElection,
             compatibilityVersions,
             featureService,
-            joinAttributes
+            joinAttributeBarriers
         );
         this.joinValidationService = new JoinValidationService(
             settings,
@@ -1826,6 +1827,10 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
 
     public Collection<BiConsumer<DiscoveryNode, ClusterState>> getOnJoinValidators() {
         return onJoinValidators;
+    }
+
+    public Collection<JoinAttributeBarrier> getJoinAttributeBarriers() {
+        return joinAttributeBarriers;
     }
 
     // for tests

@@ -17,7 +17,6 @@ import org.elasticsearch.cluster.version.CompatibilityVersions;
 import org.elasticsearch.common.collect.Iterators;
 
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Stream;
@@ -34,14 +33,14 @@ public record JoinTask(List<NodeJoinTask> nodeJoinTasks, boolean isBecomingMaste
         ActionListener<Void> listener,
         long term
     ) {
-        return singleNode(node, compatibilityVersions, features, Map.of(), reason, listener, term);
+        return singleNode(node, compatibilityVersions, features, Set.of(), reason, listener, term);
     }
 
     public static JoinTask singleNode(
         DiscoveryNode node,
         CompatibilityVersions compatibilityVersions,
         Set<String> features,
-        Map<String, String> joinAttributes,
+        Set<String> joinAttributes,
         JoinReason reason,
         ActionListener<Void> listener,
         long term
@@ -100,7 +99,7 @@ public record JoinTask(List<NodeJoinTask> nodeJoinTasks, boolean isBecomingMaste
         DiscoveryNode node,
         CompatibilityVersions compatibilityVersions,
         Set<String> features,
-        Map<String, String> joinAttributes,
+        Set<String> joinAttributes,
         JoinReason reason,
         ActionListener<Void> listener
     ) {
@@ -112,14 +111,14 @@ public record JoinTask(List<NodeJoinTask> nodeJoinTasks, boolean isBecomingMaste
             JoinReason reason,
             ActionListener<Void> listener
         ) {
-            this(node, compatibilityVersions, features, Map.of(), reason, listener);
+            this(node, compatibilityVersions, features, Set.of(), reason, listener);
         }
 
         public NodeJoinTask(
             DiscoveryNode node,
             CompatibilityVersions compatibilityVersions,
             Set<String> features,
-            Map<String, String> joinAttributes,
+            Set<String> joinAttributes,
             JoinReason reason,
             ActionListener<Void> listener
         ) {

@@ -9,11 +9,11 @@
 
 package org.elasticsearch.cluster.coordination;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.version.CompatibilityVersions;
 import org.elasticsearch.cluster.version.CompatibilityVersionsUtils;
 import org.elasticsearch.common.io.stream.Writeable;
-import org.elasticsearch.core.Tuple;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
@@ -52,15 +52,27 @@ public class JoinRequestWireSerializingTests extends AbstractWireSerializingTest
         );
     }
 
-    private static Map<String, String> randomJoinAttributes() {
-        return randomMap(0, 3, () -> Tuple.tuple(randomAlphaOfLength(8), randomAlphaOfLength(5)));
+    private static Set<String> randomJoinAttributes() {
+        return randomSet(0, 3, () -> randomAlphaOfLength(8));
     }
 
-    public void testJoinAttributesAreDroppedForOlderVersions() throws IOException {
-        JoinRequest request = createTestInstance();
-        JoinRequest read = copyInstance(request, TransportVersionUtils.getPreviousVersion(JoinRequest.JOIN_REQUEST_ATTRIBUTES));
-        assertEquals(Map.of(), read.getJoinAttributes());
-        assertEquals(request.getFeatures(), read.getFeatures());
+    /** Join attributes are sent from the version that adds them, including each backport, and dropped by the version before it. */
+    public void testJoinAttributesOnEachVersionThatAddsThem() throws IOException {
+        JoinRequest randomRequest = createTestInstance();
+        JoinRequest request = new JoinRequest(
+            randomRequest.getSourceNode(),
+            randomRequest.getCompatibilityVersions(),
+            randomRequest.getFeatures(),
+            randomRequest.getMinimumTerm(),
+            randomRequest.getOptionalJoin(),
+            Set.of("test.attribute." + randomAlphaOfLength(5))
+        );
+        for (TransportVersion version = JoinRequest.JOIN_REQUEST_ATTRIBUTES; version != null; version = version.nextPatchVersion()) {
+            assertEquals(request.getJoinAttributes(), copyInstance(request, version).getJoinAttributes());
+            JoinRequest olderRead = copyInstance(request, new TransportVersion(version.id() - 1));
+            assertEquals(Set.of(), olderRead.getJoinAttributes());
+            assertEquals(request.getFeatures(), olderRead.getFeatures());
+        }
     }
 
     @Override

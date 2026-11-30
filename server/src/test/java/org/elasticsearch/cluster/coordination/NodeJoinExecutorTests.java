@@ -32,6 +32,7 @@ import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.routing.RerouteService;
 import org.elasticsearch.cluster.routing.allocation.AllocationService;
 import org.elasticsearch.cluster.service.ClusterStateTaskExecutorUtils;
+import org.elasticsearch.cluster.version.CompatibilityVersions;
 import org.elasticsearch.cluster.version.CompatibilityVersionsUtils;
 import org.elasticsearch.common.Priority;
 import org.elasticsearch.common.ReferenceDocs;
@@ -47,6 +48,7 @@ import org.elasticsearch.snapshots.SearchableSnapshotsSettings;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -643,11 +645,7 @@ public class NodeJoinExecutorTests extends ESTestCase {
         assertThat(getRecordedNodeFeatures(clusterState), equalTo(features));
     }
 
-    public void testJoinAttributesValidatorChecksNewNodesAgainstTheStateTheyJoin() throws Exception {
-        AllocationService allocationService = createAllocationService();
-        when(allocationService.adaptAutoExpandReplicas(any())).then(invocationOnMock -> invocationOnMock.getArguments()[0]);
-        RerouteService rerouteService = (reason, priority, listener) -> listener.onResponse(null);
-
+    public void testJoinAttributeBarrierChecksNewNodesAgainstTheStateTheyJoin() throws Exception {
         DiscoveryNode masterNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
         DiscoveryNode existingNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
         ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
@@ -656,185 +654,168 @@ public class NodeJoinExecutorTests extends ESTestCase {
             )
             .build();
 
-        Set<String> validatedNodeIds = new HashSet<>();
-        NodeJoinExecutor executor = new NodeJoinExecutor(
-            allocationService,
-            rerouteService,
-            createFeatureService(),
-            Function.identity(),
-            List.of((node, joinAttributes, state) -> {
-                assertSame(clusterState, state);
-                validatedNodeIds.add(node.getId());
-                if ("false".equals(joinAttributes.get("test.can_join"))) {
-                    throw new IllegalStateException("node [" + node.getName() + "] cannot join");
-                }
-            })
-        );
+        Set<String> checkedNodeIds = new HashSet<>();
+        NodeJoinExecutor executor = joinAttributeBarrierExecutor((node, joinAttributes, state) -> {
+            assertSame(clusterState, state);
+            checkedNodeIds.add(node.getId());
+            if (joinAttributes.contains("test.can_join") == false) {
+                throw new IllegalStateException("node [" + node.getName() + "] cannot join");
+            }
+        });
 
         DiscoveryNode acceptedNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
         DiscoveryNode rejectedNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
-        ClusterState resultingState = ClusterStateTaskExecutorUtils.executeAndAssertSuccessful(
-            clusterState,
-            executor,
-            List.of(
-                joinTask(acceptedNode, Map.of("test.can_join", "true"), NO_FAILURE_LISTENER),
-                joinTask(
-                    rejectedNode,
-                    Map.of("test.can_join", "false"),
-                    ActionListener.wrap(o -> fail("should have failed"), e -> assertThat(e.getMessage(), containsString("cannot join")))
-                ),
-                joinTask(existingNode, Map.of("test.can_join", "false"), NO_FAILURE_LISTENER)
-            )
-        );
-
-        assertEquals(Set.of(acceptedNode.getId(), rejectedNode.getId()), validatedNodeIds);
-        assertTrue(resultingState.nodes().nodeExists(acceptedNode));
-        assertFalse(resultingState.nodes().nodeExists(rejectedNode));
-        assertTrue(resultingState.nodes().nodeExists(existingNode));
-    }
-
-    /** A new master builds its first state from its latest accepted state, and validates joins against that one. */
-    public void testJoinAttributesValidatorChecksElectionJoinsAgainstTheLatestAcceptedState() throws Exception {
-        AllocationService allocationService = createAllocationService();
-        when(allocationService.adaptAutoExpandReplicas(any())).then(invocationOnMock -> invocationOnMock.getArguments()[0]);
-        RerouteService rerouteService = (reason, priority, listener) -> listener.onResponse(null);
-
-        DiscoveryNode masterNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
-        ClusterState appliedState = ClusterState.builder(ClusterName.DEFAULT)
-            .nodes(DiscoveryNodes.builder().add(masterNode).localNodeId(masterNode.getId()))
-            .version(1L)
-            .build();
-        ClusterState acceptedState = ClusterState.builder(appliedState).version(2L).build();
-
-        AtomicReference<ClusterState> validatedState = new AtomicReference<>();
-        NodeJoinExecutor executor = new NodeJoinExecutor(
-            allocationService,
-            rerouteService,
-            createFeatureService(),
-            Function.identity(),
-            List.of((node, joinAttributes, state) -> validatedState.set(state))
-        );
-
-        DiscoveryNode joiningNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
-        ClusterStateTaskExecutorUtils.executeAndAssertSuccessful(
-            appliedState,
-            executor,
-            List.of(
-                JoinTask.completingElection(
-                    Stream.of(
-                        new JoinTask.NodeJoinTask(
-                            masterNode,
-                            CompatibilityVersionsUtils.staticCurrent(),
-                            Set.of(),
-                            TEST_REASON,
-                            NO_FAILURE_LISTENER
-                        ),
-                        new JoinTask.NodeJoinTask(
-                            joiningNode,
-                            CompatibilityVersionsUtils.staticCurrent(),
-                            Set.of(),
-                            TEST_REASON,
-                            NO_FAILURE_LISTENER
-                        )
-                    ),
-                    1L
-                ).alsoRefreshState(acceptedState)
-            )
-        );
-
-        assertSame(acceptedState, validatedState.get());
-    }
-
-    /** An unexpected exception from a validator rejects only that node, so it can't fail an election. */
-    public void testUnexpectedJoinAttributesValidatorExceptionRejectsOnlyThatNode() throws Exception {
-        AllocationService allocationService = createAllocationService();
-        when(allocationService.adaptAutoExpandReplicas(any())).then(invocationOnMock -> invocationOnMock.getArguments()[0]);
-        RerouteService rerouteService = (reason, priority, listener) -> listener.onResponse(null);
-
-        DiscoveryNode masterNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
-        DiscoveryNode acceptedNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
-        DiscoveryNode rejectedNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
-        ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
-            .nodes(DiscoveryNodes.builder().add(masterNode).localNodeId(masterNode.getId()))
-            .build();
-
-        NodeJoinExecutor executor = new NodeJoinExecutor(
-            allocationService,
-            rerouteService,
-            createFeatureService(),
-            Function.identity(),
-            List.of((node, joinAttributes, state) -> {
-                if (node.equals(rejectedNode)) {
-                    throw new NullPointerException("unexpected");
-                }
-            })
-        );
-
         AtomicReference<Exception> rejection = new AtomicReference<>();
         ClusterState resultingState = ClusterStateTaskExecutorUtils.executeAndAssertSuccessful(
             clusterState,
             executor,
             List.of(
-                JoinTask.completingElection(
-                    Stream.of(
-                        new JoinTask.NodeJoinTask(
-                            masterNode,
-                            CompatibilityVersionsUtils.staticCurrent(),
-                            Set.of(),
-                            TEST_REASON,
-                            NO_FAILURE_LISTENER
-                        ),
-                        new JoinTask.NodeJoinTask(
-                            acceptedNode,
-                            CompatibilityVersionsUtils.staticCurrent(),
-                            Set.of(),
-                            TEST_REASON,
-                            NO_FAILURE_LISTENER
-                        ),
-                        new JoinTask.NodeJoinTask(
-                            rejectedNode,
-                            CompatibilityVersionsUtils.staticCurrent(),
-                            Set.of(),
-                            TEST_REASON,
-                            ActionListener.wrap(o -> fail("should have failed"), rejection::set)
-                        )
-                    ),
-                    1L
-                )
+                joinTask(acceptedNode, Set.of("test.can_join"), NO_FAILURE_LISTENER),
+                joinTask(rejectedNode, Set.of(), ActionListener.wrap(o -> fail("should have failed"), rejection::set)),
+                joinTask(existingNode, Set.of(), NO_FAILURE_LISTENER)
             )
         );
+
+        assertEquals(Set.of(acceptedNode.getId(), rejectedNode.getId()), checkedNodeIds);
+        assertThat(rejection.get().getMessage(), containsString("cannot join"));
+        assertTrue(resultingState.nodes().nodeExists(acceptedNode));
+        assertFalse(resultingState.nodes().nodeExists(rejectedNode));
+        assertTrue(resultingState.nodes().nodeExists(existingNode));
+    }
+
+    /** A node on a version that doesn't send join attributes isn't checked, since it can't report them. */
+    public void testJoinAttributeBarrierSkipsNodesThatCannotSendJoinAttributes() throws Exception {
+        DiscoveryNode masterNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
+        ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(DiscoveryNodes.builder().add(masterNode).localNodeId(masterNode.getId()).masterNodeId(masterNode.getId()))
+            .build();
+        Set<DiscoveryNode> checkedNodes = new HashSet<>();
+        NodeJoinExecutor executor = joinAttributeBarrierExecutor((node, joinAttributes, state) -> checkedNodes.add(node));
+
+        DiscoveryNode olderNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
+        DiscoveryNode newerNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
+        ClusterState resultingState = ClusterStateTaskExecutorUtils.executeAndAssertSuccessful(
+            clusterState,
+            executor,
+            List.of(
+                JoinTask.singleNode(
+                    olderNode,
+                    new CompatibilityVersions(TransportVersionUtils.getPreviousVersion(JoinRequest.JOIN_REQUEST_ATTRIBUTES), Map.of()),
+                    Set.of(),
+                    Set.of(),
+                    TEST_REASON,
+                    NO_FAILURE_LISTENER,
+                    0L
+                ),
+                joinTask(newerNode, Set.of(), NO_FAILURE_LISTENER)
+            )
+        );
+
+        assertEquals(Set.of(newerNode), checkedNodes);
+        assertTrue(resultingState.nodes().nodeExists(olderNode));
+        assertTrue(resultingState.nodes().nodeExists(newerNode));
+    }
+
+    /**
+     * A new master builds its first state from the latest stored state if that is newer than the state the master service started from,
+     * as in stateless, and checks joins against that one.
+     */
+    public void testJoinAttributeBarrierChecksElectionJoinsAgainstTheLatestStoredState() throws Exception {
+        DiscoveryNode masterNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
+        DiscoveryNode storedOnlyNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
+        ClusterState localState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(DiscoveryNodes.builder().add(masterNode).localNodeId(masterNode.getId()))
+            .version(1L)
+            .build();
+        ClusterState storedState = ClusterState.builder(localState)
+            .nodes(DiscoveryNodes.builder(localState.nodes()).add(storedOnlyNode))
+            .version(2L)
+            .build();
+
+        Map<DiscoveryNode, ClusterState> checkedStates = new HashMap<>();
+        NodeJoinExecutor executor = joinAttributeBarrierExecutor((node, joinAttributes, state) -> checkedStates.put(node, state));
+
+        DiscoveryNode joiningNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
+        ClusterState resultingState = ClusterStateTaskExecutorUtils.executeAndAssertSuccessful(
+            localState,
+            executor,
+            List.of(
+                electionTask(nodeJoinTask(masterNode, NO_FAILURE_LISTENER), nodeJoinTask(joiningNode, NO_FAILURE_LISTENER))
+                    .alsoRefreshState(storedState)
+            )
+        );
+
+        assertEquals(Set.of(joiningNode), checkedStates.keySet());
+        assertTrue(checkedStates.get(joiningNode).nodes().nodeExists(storedOnlyNode));
+        assertTrue(resultingState.nodes().nodeExists(joiningNode));
+    }
+
+    /** An unexpected exception from a barrier rejects only that node, so it can't fail an election, and is logged. */
+    public void testUnexpectedJoinAttributeBarrierExceptionRejectsOnlyThatNode() throws Exception {
+        final boolean electing = randomBoolean();
+        DiscoveryNode masterNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
+        DiscoveryNode acceptedNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
+        DiscoveryNode rejectedNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
+        DiscoveryNodes.Builder nodes = DiscoveryNodes.builder().add(masterNode).localNodeId(masterNode.getId());
+        ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(electing ? nodes : nodes.masterNodeId(masterNode.getId()))
+            .build();
+
+        RuntimeException unexpected = randomFrom(new NullPointerException("unexpected"), new UnsupportedOperationException("unexpected"));
+        NodeJoinExecutor executor = joinAttributeBarrierExecutor((node, joinAttributes, state) -> {
+            if (node.equals(rejectedNode)) {
+                throw unexpected;
+            }
+        });
+
+        AtomicReference<Exception> rejection = new AtomicReference<>();
+        ActionListener<Void> rejectedListener = ActionListener.wrap(o -> fail("should have failed"), rejection::set);
+        List<JoinTask> tasks = electing
+            ? List.of(
+                electionTask(
+                    nodeJoinTask(masterNode, NO_FAILURE_LISTENER),
+                    nodeJoinTask(acceptedNode, NO_FAILURE_LISTENER),
+                    nodeJoinTask(rejectedNode, rejectedListener)
+                )
+            )
+            : List.of(joinTask(acceptedNode, Set.of(), NO_FAILURE_LISTENER), joinTask(rejectedNode, Set.of(), rejectedListener));
+
+        ClusterState resultingState;
+        try (var mockLog = MockLog.capture(NodeJoinExecutor.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "unexpected failure",
+                    LOGGER_NAME,
+                    Level.WARN,
+                    "failed to check the join attributes of [" + rejectedNode.descriptionWithoutAttributes() + "]"
+                )
+            );
+            resultingState = ClusterStateTaskExecutorUtils.executeAndAssertSuccessful(clusterState, executor, tasks);
+            mockLog.assertAllExpectationsMatched();
+        }
 
         assertEquals(masterNode.getId(), resultingState.nodes().getMasterNodeId());
         assertTrue(resultingState.nodes().nodeExists(acceptedNode));
         assertFalse(resultingState.nodes().nodeExists(rejectedNode));
         assertThat(rejection.get(), instanceOf(IllegalStateException.class));
-        assertThat(rejection.get().getCause(), instanceOf(NullPointerException.class));
+        assertSame(unexpected, rejection.get().getCause());
     }
 
-    /** The master logs why it rejected a join in an election, since the node only gets the publication failure if it doesn't commit. */
-    public void testJoinAttributesRejectionInElectionIsLogged() throws Exception {
-        AllocationService allocationService = createAllocationService();
-        when(allocationService.adaptAutoExpandReplicas(any())).then(invocationOnMock -> invocationOnMock.getArguments()[0]);
-        RerouteService rerouteService = (reason, priority, listener) -> listener.onResponse(null);
-
+    /** In an election the master logs each rejection, since the joining node only gets the publication failure if the election fails. */
+    public void testElectionLogsJoinAttributeBarrierRejections() throws Exception {
         DiscoveryNode masterNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
         DiscoveryNode rejectedNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
         ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
             .nodes(DiscoveryNodes.builder().add(masterNode).localNodeId(masterNode.getId()))
             .build();
-
-        NodeJoinExecutor executor = new NodeJoinExecutor(
-            allocationService,
-            rerouteService,
-            createFeatureService(),
-            Function.identity(),
-            List.of((node, joinAttributes, state) -> {
-                if (node.equals(rejectedNode)) {
-                    throw new IllegalStateException("node cannot join");
-                }
-            })
+        RuntimeException barrierRejection = randomFrom(
+            new IllegalStateException("node cannot join"),
+            new IllegalArgumentException("node cannot join")
         );
+        NodeJoinExecutor executor = joinAttributeBarrierExecutor((node, joinAttributes, state) -> { throw barrierRejection; });
 
+        AtomicReference<Exception> rejection = new AtomicReference<>();
+        ClusterState resultingState;
         try (var mockLog = MockLog.capture(NodeJoinExecutor.class)) {
             mockLog.addExpectation(
                 new MockLog.SeenEventExpectation(
@@ -844,100 +825,44 @@ public class NodeJoinExecutorTests extends ESTestCase {
                     "rejecting join of [" + rejectedNode.descriptionWithoutAttributes() + "] in election: node cannot join"
                 )
             );
-            ClusterStateTaskExecutorUtils.executeAndAssertSuccessful(
+            resultingState = ClusterStateTaskExecutorUtils.executeAndAssertSuccessful(
                 clusterState,
                 executor,
                 List.of(
-                    JoinTask.completingElection(
-                        Stream.of(
-                            new JoinTask.NodeJoinTask(
-                                masterNode,
-                                CompatibilityVersionsUtils.staticCurrent(),
-                                Set.of(),
-                                TEST_REASON,
-                                NO_FAILURE_LISTENER
-                            ),
-                            new JoinTask.NodeJoinTask(
-                                rejectedNode,
-                                CompatibilityVersionsUtils.staticCurrent(),
-                                Set.of(),
-                                TEST_REASON,
-                                ActionListener.wrap(o -> fail("should have failed"), e -> {})
-                            )
-                        ),
-                        1L
+                    electionTask(
+                        nodeJoinTask(masterNode, NO_FAILURE_LISTENER),
+                        nodeJoinTask(rejectedNode, ActionListener.wrap(o -> fail("should have failed"), rejection::set))
                     )
                 )
             );
             mockLog.assertAllExpectationsMatched();
         }
-    }
-
-    /** A join rejected in an election doesn't remove the existing node it conflicts with. */
-    public void testJoinRejectedInElectionDoesNotRemoveConflictingNode() throws Exception {
-        AllocationService allocationService = createAllocationService();
-        when(allocationService.adaptAutoExpandReplicas(any())).then(invocationOnMock -> invocationOnMock.getArguments()[0]);
-        when(allocationService.disassociateDeadNodes(any(), anyBoolean(), any())).then(
-            invocationOnMock -> invocationOnMock.getArguments()[0]
-        );
-        RerouteService rerouteService = (reason, priority, listener) -> listener.onResponse(null);
-
-        DiscoveryNode masterNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
-        DiscoveryNode existingNode = DiscoveryNodeUtils.create(UUIDs.base64UUID());
-        DiscoveryNode restartedNode = DiscoveryNodeUtils.builder(existingNode.getId())
-            .name(existingNode.getName())
-            .address(existingNode.getAddress())
-            .roles(existingNode.getRoles())
-            .build();
-        assertNotEquals(existingNode, restartedNode);
-        ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
-            .nodes(DiscoveryNodes.builder().add(masterNode).add(existingNode).localNodeId(masterNode.getId()))
-            .build();
-
-        NodeJoinExecutor executor = new NodeJoinExecutor(
-            allocationService,
-            rerouteService,
-            createFeatureService(),
-            Function.identity(),
-            List.of((node, joinAttributes, state) -> {
-                if (node.equals(restartedNode)) {
-                    throw new IllegalStateException("node cannot join");
-                }
-            })
-        );
-
-        ClusterState resultingState = ClusterStateTaskExecutorUtils.executeAndAssertSuccessful(
-            clusterState,
-            executor,
-            List.of(
-                JoinTask.completingElection(
-                    Stream.of(
-                        new JoinTask.NodeJoinTask(
-                            masterNode,
-                            CompatibilityVersionsUtils.staticCurrent(),
-                            Set.of(),
-                            TEST_REASON,
-                            NO_FAILURE_LISTENER
-                        ),
-                        new JoinTask.NodeJoinTask(
-                            restartedNode,
-                            CompatibilityVersionsUtils.staticCurrent(),
-                            Set.of(),
-                            TEST_REASON,
-                            ActionListener.wrap(o -> fail("should have failed"), e -> {})
-                        )
-                    ),
-                    1L
-                )
-            )
-        );
 
         assertEquals(masterNode.getId(), resultingState.nodes().getMasterNodeId());
-        assertSame(existingNode, resultingState.nodes().get(existingNode.getId()));
+        assertFalse(resultingState.nodes().nodeExists(rejectedNode));
+        assertSame(barrierRejection, rejection.get());
     }
 
-    private static JoinTask joinTask(DiscoveryNode node, Map<String, String> joinAttributes, ActionListener<Void> listener) {
+    private static NodeJoinExecutor joinAttributeBarrierExecutor(JoinAttributeBarrier barrier) {
+        return new NodeJoinExecutor(
+            createAllocationService(),
+            (reason, priority, listener) -> listener.onResponse(null),
+            createFeatureService(),
+            Function.identity(),
+            List.of(barrier)
+        );
+    }
+
+    private static JoinTask joinTask(DiscoveryNode node, Set<String> joinAttributes, ActionListener<Void> listener) {
         return JoinTask.singleNode(node, CompatibilityVersionsUtils.staticCurrent(), Set.of(), joinAttributes, TEST_REASON, listener, 0L);
+    }
+
+    private static JoinTask.NodeJoinTask nodeJoinTask(DiscoveryNode node, ActionListener<Void> listener) {
+        return new JoinTask.NodeJoinTask(node, CompatibilityVersionsUtils.staticCurrent(), Set.of(), TEST_REASON, listener);
+    }
+
+    private static JoinTask electionTask(JoinTask.NodeJoinTask... nodeJoinTasks) {
+        return JoinTask.completingElection(Stream.of(nodeJoinTasks), 1L);
     }
 
     public void testSuccess() {

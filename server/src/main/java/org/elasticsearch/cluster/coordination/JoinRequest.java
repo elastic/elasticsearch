@@ -16,7 +16,6 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.transport.AbstractTransportRequest;
 
 import java.io.IOException;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -56,9 +55,10 @@ public class JoinRequest extends AbstractTransportRequest {
     private final Optional<Join> optionalJoin;
 
     /**
-     * Facts about the sending node from plugins, computed when the request is sent, for the {@link JoinAttributesValidator}s on the master.
+     * Facts about the joining node from plugins, computed when the join attempt starts, used by the {@link JoinAttributeBarrier}s on the
+     * master.
      */
-    private final Map<String, String> joinAttributes;
+    private final Set<String> joinAttributes;
 
     public JoinRequest(
         DiscoveryNode sourceNode,
@@ -67,7 +67,7 @@ public class JoinRequest extends AbstractTransportRequest {
         long minimumTerm,
         Optional<Join> optionalJoin
     ) {
-        this(sourceNode, compatibilityVersions, features, minimumTerm, optionalJoin, Map.of());
+        this(sourceNode, compatibilityVersions, features, minimumTerm, optionalJoin, Set.of());
     }
 
     public JoinRequest(
@@ -76,7 +76,7 @@ public class JoinRequest extends AbstractTransportRequest {
         Set<String> features,
         long minimumTerm,
         Optional<Join> optionalJoin,
-        Map<String, String> joinAttributes
+        Set<String> joinAttributes
     ) {
         assert optionalJoin.isPresent() == false || optionalJoin.get().votingNode().equals(sourceNode);
         this.sourceNode = sourceNode;
@@ -95,9 +95,9 @@ public class JoinRequest extends AbstractTransportRequest {
         minimumTerm = in.readLong();
         optionalJoin = Optional.ofNullable(in.readOptionalWriteable(Join::new));
         if (in.getTransportVersion().supports(JOIN_REQUEST_ATTRIBUTES)) {
-            joinAttributes = in.readImmutableMap(StreamInput::readString);
+            joinAttributes = in.readCollectionAsImmutableSet(StreamInput::readString);
         } else {
-            joinAttributes = Map.of();
+            joinAttributes = Set.of();
         }
     }
 
@@ -110,7 +110,7 @@ public class JoinRequest extends AbstractTransportRequest {
         out.writeLong(minimumTerm);
         out.writeOptionalWriteable(optionalJoin.orElse(null));
         if (out.getTransportVersion().supports(JOIN_REQUEST_ATTRIBUTES)) {
-            out.writeMap(joinAttributes, StreamOutput::writeString);
+            out.writeStringCollection(joinAttributes);
         }
     }
 
@@ -141,7 +141,7 @@ public class JoinRequest extends AbstractTransportRequest {
         return optionalJoin;
     }
 
-    public Map<String, String> getJoinAttributes() {
+    public Set<String> getJoinAttributes() {
         return joinAttributes;
     }
 

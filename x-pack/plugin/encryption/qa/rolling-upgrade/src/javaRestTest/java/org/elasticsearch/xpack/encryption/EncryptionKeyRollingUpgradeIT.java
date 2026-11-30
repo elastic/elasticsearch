@@ -12,15 +12,17 @@ import com.carrotsearch.randomizedtesting.annotations.Name;
 import org.apache.http.HttpHost;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.RestClient;
-import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.test.ParameterizedRollingUpgradeTestCase;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
+import org.elasticsearch.test.cluster.LogType;
 import org.elasticsearch.test.cluster.MutableSettingsProvider;
 import org.elasticsearch.test.cluster.local.distribution.DistributionType;
 import org.elasticsearch.test.rest.ObjectPath;
 import org.junit.ClassRule;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.concurrent.TimeUnit;
 
 import static org.hamcrest.Matchers.notNullValue;
@@ -81,8 +83,18 @@ public class EncryptionKeyRollingUpgradeIT extends ParameterizedRollingUpgradeTe
             client().performRequest(new Request("POST", "/_cluster/voting_config_exclusions?node_names=" + excluded));
             try {
                 assertBusy(() -> assertEquals(cluster.getName(FIRST_UPGRADED_NODE), electedMaster()), 60, TimeUnit.SECONDS);
-                // it checks right away
-                safeSleep(TimeValue.timeValueSeconds(5));
+                // it waits for the earlier-version nodes instead of asking them
+                assertBusy(() -> {
+                    try (InputStream log = cluster.getNodeLog(FIRST_UPGRADED_NODE, LogType.SERVER)) {
+                        assertTrue(
+                            Streams.readAllLines(log)
+                                .stream()
+                                .anyMatch(
+                                    line -> line.contains("some nodes are on a version that can't report whether they can persist it")
+                                )
+                        );
+                    }
+                }, 60, TimeUnit.SECONDS);
             } finally {
                 client().performRequest(new Request("DELETE", "/_cluster/voting_config_exclusions?wait_for_removal=false"));
             }

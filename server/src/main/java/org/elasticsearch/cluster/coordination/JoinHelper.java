@@ -51,6 +51,7 @@ import org.elasticsearch.transport.TransportService;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -62,7 +63,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.ObjLongConsumer;
-import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 import static org.elasticsearch.core.Strings.format;
 import static org.elasticsearch.monitor.StatusInfo.Status.UNHEALTHY;
@@ -91,7 +92,7 @@ public class JoinHelper {
     private final ObjLongConsumer<ActionListener<ClusterState>> latestStoredStateSupplier;
     private final CompatibilityVersions compatibilityVersions;
     private final Set<String> features;
-    private final Supplier<Map<String, String>> localJoinAttributes;
+    private final Collection<JoinAttributeBarrier> joinAttributeBarriers;
 
     private final Map<Tuple<DiscoveryNode, JoinRequest>, PendingJoinInfo> pendingOutgoingJoins = ConcurrentCollections.newConcurrentMap();
     private final AtomicReference<FailedJoinAttempt> lastFailedJoinAttempt = new AtomicReference<>();
@@ -113,7 +114,7 @@ public class JoinHelper {
         ObjLongConsumer<ActionListener<ClusterState>> latestStoredStateSupplier,
         CompatibilityVersions compatibilityVersions,
         FeatureService featureService,
-        JoinAttributes joinAttributes
+        Collection<JoinAttributeBarrier> joinAttributeBarriers
     ) {
         this.joinTaskQueue = masterService.createTaskQueue(
             "node-join",
@@ -123,7 +124,7 @@ public class JoinHelper {
                 rerouteService,
                 featureService,
                 maybeReconfigureAfterMasterElection,
-                joinAttributes.validators()
+                joinAttributeBarriers
             )
         );
         this.clusterApplier = clusterApplier;
@@ -135,7 +136,7 @@ public class JoinHelper {
         this.latestStoredStateSupplier = latestStoredStateSupplier;
         this.compatibilityVersions = compatibilityVersions;
         this.features = featureService.getNodeFeatures().keySet();
-        this.localJoinAttributes = joinAttributes.localAttributes();
+        this.joinAttributeBarriers = List.copyOf(joinAttributeBarriers);
 
         transportService.registerRequestHandler(
             JOIN_ACTION_NAME,
@@ -295,7 +296,7 @@ public class JoinHelper {
             features,
             term,
             optionalJoin,
-            localJoinAttributes.get()
+            joinAttributeBarriers.stream().flatMap(barrier -> barrier.joinAttributes().stream()).collect(Collectors.toUnmodifiableSet())
         );
         final Tuple<DiscoveryNode, JoinRequest> dedupKey = Tuple.tuple(destination, joinRequest);
         final var pendingJoinInfo = new PendingJoinInfo(transportService.getThreadPool().relativeTimeInMillis());
@@ -477,7 +478,7 @@ public class JoinHelper {
             DiscoveryNode sender,
             CompatibilityVersions compatibilityVersions,
             Set<String> features,
-            Map<String, String> joinAttributes,
+            Set<String> joinAttributes,
             ActionListener<Void> joinListener
         );
 
@@ -490,7 +491,7 @@ public class JoinHelper {
             DiscoveryNode sender,
             CompatibilityVersions compatibilityVersions,
             Set<String> features,
-            Map<String, String> joinAttributes,
+            Set<String> joinAttributes,
             ActionListener<Void> joinListener
         ) {
             final JoinTask task = JoinTask.singleNode(
@@ -517,7 +518,7 @@ public class JoinHelper {
             DiscoveryNode sender,
             CompatibilityVersions compatibilityVersions,
             Set<String> features,
-            Map<String, String> joinAttributes,
+            Set<String> joinAttributes,
             ActionListener<Void> joinListener
         ) {
             assert false : "unexpected join from " + sender + " during initialisation";
@@ -536,7 +537,7 @@ public class JoinHelper {
             DiscoveryNode sender,
             CompatibilityVersions compatibilityVersions,
             Set<String> features,
-            Map<String, String> joinAttributes,
+            Set<String> joinAttributes,
             ActionListener<Void> joinListener
         ) {
             joinListener.onFailure(new CoordinationStateRejectedException("join target is a follower"));
@@ -553,7 +554,7 @@ public class JoinHelper {
         private record JoinInformation(
             CompatibilityVersions compatibilityVersions,
             Set<String> features,
-            Map<String, String> joinAttributes,
+            Set<String> joinAttributes,
             ActionListener<Void> listener
         ) {}
 
@@ -565,7 +566,7 @@ public class JoinHelper {
             DiscoveryNode sender,
             CompatibilityVersions compatibilityVersions,
             Set<String> features,
-            Map<String, String> joinAttributes,
+            Set<String> joinAttributes,
             ActionListener<Void> joinListener
         ) {
             assert closed == false : "CandidateJoinAccumulator closed";

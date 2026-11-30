@@ -17,10 +17,7 @@ import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.project.DefaultProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
-import org.elasticsearch.common.Strings;
-import org.elasticsearch.common.settings.ClusterSecrets;
 import org.elasticsearch.common.settings.ClusterSettings;
-import org.elasticsearch.common.settings.SecureClusterStateSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
@@ -28,31 +25,25 @@ import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
-import org.elasticsearch.xcontent.XContentParser;
-import org.elasticsearch.xcontent.XContentParserConfiguration;
-import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.encryption.ProjectEncryptionKeyMetadata.KeyEntry;
 import org.junit.Before;
 
-import java.io.IOException;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.containsString;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
  * The join checks that keep a node that can't persist the key out of a cluster that has one: the joining node's own join validator, and
- * the join attribute it reports for the validator on the master. The cluster service and plugin services are mocked, since only the
- * cluster state they return matters here.
+ * the join attribute barrier on the master. Also secure settings reloads. The cluster service and plugin services are mocked, since only
+ * the cluster state they return matters here.
  */
 public class EncryptionPluginTests extends ESTestCase {
 
-    private static final String CAN_PERSIST = EncryptionPlugin.CAN_PERSIST_KEY_JOIN_ATTRIBUTE;
+    private static final Set<String> CANNOT_PERSIST = Set.of(EncryptionPlugin.CANNOT_PERSIST_KEY_JOIN_ATTRIBUTE);
 
     private final DiscoveryNode localNode = DiscoveryNodeUtils.create("local");
     private final DiscoveryNode otherNode = DiscoveryNodeUtils.create("other");
@@ -86,42 +77,33 @@ public class EncryptionPluginTests extends ESTestCase {
         plugin.getJoinValidator().accept(otherNode, stateWith(key()));
     }
 
-    public void testJoinAttributeReportsWhetherThisNodeCanPersistTheKey() {
-        assertEquals(Map.of(CAN_PERSIST, "false"), plugin.getJoinAttributes());
+    public void testJoinAttributesReportWhetherThisNodeCannotPersistTheKey() {
+        assertEquals(CANNOT_PERSIST, plugin.getJoinAttributeBarrier().joinAttributes());
         plugin.reload(EncryptionIntegTestUtils.passwordSettings("v1", "test-password-fips"));
-        assertEquals(Map.of(CAN_PERSIST, "true"), plugin.getJoinAttributes());
+        assertEquals(Set.of(), plugin.getJoinAttributeBarrier().joinAttributes());
     }
 
     public void testMasterRejectsNodeThatReportsItCannotPersistTheKey() {
         ClusterState withKey = stateWith(key());
         IllegalStateException e = expectThrows(
             IllegalStateException.class,
-            () -> plugin.getJoinAttributesValidator().validate(otherNode, Map.of(CAN_PERSIST, "false"), withKey)
+            () -> plugin.getJoinAttributeBarrier().check(otherNode, CANNOT_PERSIST, withKey)
         );
         assertThat(e.getMessage(), containsString("node [" + otherNode.getName() + "] cannot join the cluster"));
 
-        plugin.getJoinAttributesValidator().validate(otherNode, Map.of(CAN_PERSIST, "true"), withKey);
-        // a node on an earlier version doesn't report it, and its own join validator checks it
-        plugin.getJoinAttributesValidator().validate(otherNode, Map.of(), withKey);
-        plugin.getJoinAttributesValidator().validate(otherNode, Map.of(CAN_PERSIST, "false"), stateWith(null));
+        // also what a node on an earlier version reports, and its own join validator checks it
+        plugin.getJoinAttributeBarrier().check(otherNode, Set.of(), withKey);
+        plugin.getJoinAttributeBarrier().check(otherNode, CANNOT_PERSIST, stateWith(null));
     }
 
-    /** On stateless with the password in cluster secrets, a keystore reload, which doesn't have it, doesn't replace it. */
-    public void testKeystoreReloadKeepsPasswordFromClusterSecretsOnStateless() throws IOException {
-        String json = Strings.format(
-            "{\"string_secrets\":{\"%s\":\"v1\",\"%sv1\":\"test-password-fips\"}}",
-            ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY,
-            ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX
-        );
-        try (XContentParser parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, json)) {
-            ClusterSecrets secrets = new ClusterSecrets(1, SecureClusterStateSettings.fromXContent(parser));
-            state.set(ClusterState.builder(stateWith(null)).putCustom(ClusterSecrets.TYPE, secrets).build());
-        }
-        plugin = new EncryptionPlugin(Settings.builder().put(DiscoveryNode.STATELESS_ENABLED_SETTING_NAME, true).build());
-        plugin.createComponents(pluginServices());
-
-        plugin.reload(Settings.EMPTY);
-        assertEquals(Map.of(CAN_PERSIST, "true"), plugin.getJoinAttributes());
+    /**
+     * Before the cluster has a key, a node can't reload its password away, since the master may install a key as soon as the node has
+     * reported that it can persist it.
+     */
+    public void testPasswordCannotBeReloadedAwayBeforeKeyIsInstalled() {
+        plugin.reload(EncryptionIntegTestUtils.passwordSettings("v1", "test-password-fips"));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> plugin.reload(Settings.EMPTY));
+        assertThat(e.getMessage(), containsString("keeping the previous settings"));
     }
 
     private static ProjectEncryptionKeyMetadata key() {
@@ -149,7 +131,6 @@ public class EncryptionPluginTests extends ESTestCase {
         when(clusterService.getClusterSettings()).thenReturn(
             new ClusterSettings(Settings.EMPTY, Set.of(ProjectEncryptionKeyPasswordSettings.ENCRYPTION_REQUIRED))
         );
-        when(clusterService.createTaskQueue(anyString(), any(), any())).thenReturn(null);
         ThreadPool threadPool = mock(ThreadPool.class);
         when(threadPool.generic()).thenReturn(EsExecutors.DIRECT_EXECUTOR_SERVICE);
         when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));

@@ -15,8 +15,7 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.coordination.Coordinator;
 import org.elasticsearch.cluster.coordination.ElectionStrategy;
-import org.elasticsearch.cluster.coordination.JoinAttributes;
-import org.elasticsearch.cluster.coordination.JoinAttributesValidator;
+import org.elasticsearch.cluster.coordination.JoinAttributeBarrier;
 import org.elasticsearch.cluster.coordination.LeaderHeartbeatService;
 import org.elasticsearch.cluster.coordination.PreVoteCollector;
 import org.elasticsearch.cluster.coordination.Reconfigurator;
@@ -57,7 +56,6 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
 import java.util.function.BiConsumer;
-import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.node.Node.NODE_NAME_SETTING;
@@ -115,7 +113,7 @@ public class DiscoveryModule extends AbstractModule {
         ClusterService clusterService
     ) {
         final Collection<BiConsumer<DiscoveryNode, ClusterState>> joinValidators = new ArrayList<>();
-        final List<JoinAttributesValidator> joinAttributesValidators = new ArrayList<>();
+        final List<JoinAttributeBarrier> joinAttributeBarriers = new ArrayList<>();
         final Map<String, Supplier<SeedHostsProvider>> hostProviders = new HashMap<>();
         hostProviders.put("settings", () -> new SettingsBasedSeedHostsProvider(settings, transportService));
         hostProviders.put("file", () -> new FileBasedSeedHostsProvider(configFile));
@@ -134,9 +132,9 @@ public class DiscoveryModule extends AbstractModule {
             if (joinValidator != null) {
                 joinValidators.add(joinValidator);
             }
-            JoinAttributesValidator joinAttributesValidator = plugin.getJoinAttributesValidator();
-            if (joinAttributesValidator != null) {
-                joinAttributesValidators.add(joinAttributesValidator);
+            JoinAttributeBarrier joinAttributeBarrier = plugin.getJoinAttributeBarrier();
+            if (joinAttributeBarrier != null) {
+                joinAttributeBarriers.add(joinAttributeBarrier);
             }
             plugin.getElectionStrategies().forEach((key, value) -> {
                 if (electionStrategies.put(key, value) != null) {
@@ -144,9 +142,6 @@ public class DiscoveryModule extends AbstractModule {
                 }
             });
         }
-        collectJoinAttributes(clusterCoordinationPlugins, key -> {
-            throw new IllegalStateException("join attribute [" + key + "] is set by more than one plugin");
-        });
 
         List<String> seedProviderNames = DISCOVERY_SEED_PROVIDERS_SETTING.get(settings);
         // for bwc purposes, add settings provider even if not explicitly specified
@@ -198,13 +193,7 @@ public class DiscoveryModule extends AbstractModule {
                 seedHostsProvider,
                 clusterApplier,
                 joinValidators,
-                new JoinAttributes(
-                    () -> collectJoinAttributes(
-                        clusterCoordinationPlugins,
-                        key -> logger.warn("join attribute [{}] is set by more than one plugin, so it is not sent", key)
-                    ),
-                    joinAttributesValidators
-                ),
+                joinAttributeBarriers,
                 new Random(Randomness.get().nextLong()),
                 rerouteService,
                 electionStrategy,
@@ -244,28 +233,6 @@ public class DiscoveryModule extends AbstractModule {
         }
 
         return new Reconfigurator(settings, clusterSettings);
-    }
-
-    /** Collects the plugins' join attributes, leaving out each key set by more than one plugin, after passing it to onDuplicateKey. */
-    // visible for testing
-    static Map<String, String> collectJoinAttributes(
-        List<ClusterCoordinationPlugin> clusterCoordinationPlugins,
-        Consumer<String> onDuplicateKey
-    ) {
-        Map<String, String> attributes = new HashMap<>();
-        Set<String> duplicateKeys = new HashSet<>();
-        for (ClusterCoordinationPlugin plugin : clusterCoordinationPlugins) {
-            plugin.getJoinAttributes().forEach((key, value) -> {
-                if (attributes.putIfAbsent(key, value) != null) {
-                    duplicateKeys.add(key);
-                }
-            });
-        }
-        for (String key : duplicateKeys) {
-            onDuplicateKey.accept(key);
-            attributes.remove(key);
-        }
-        return Map.copyOf(attributes);
     }
 
     // visible for testing

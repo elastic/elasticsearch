@@ -307,11 +307,33 @@ public class KeyRotationExecutorTests extends ESTestCase {
             .build();
         String keyId = ProjectEncryptionKeyMetadata.generateKeyId();
         assertSame(state, statelessExecutor.executeTask(installTask(keyId, null), state).v1());
-        ClusterState withSecrets = PasswordPekEncryptionTests.withClusterSecrets(
+        ClusterState withSecrets = EncryptionIntegTestUtils.withClusterSecrets(
             state,
-            ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY
+            ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY,
+            "v1"
         );
         assertEquals(keyId, metadataOf(statelessExecutor.executeTask(installTask(keyId, null), withSecrets).v1()).getActiveKeyId());
+    }
+
+    /**
+     * The master checks its own password again when the install runs, since its settings can change after the readiness check, such as
+     * when it applies cluster secrets. Whether or not it asked the other nodes.
+     */
+    public void testInstallDroppedWhenMasterCanNoLongerPersistTheKey() throws IOException {
+        var cannotPersist = new KeyRotationCoordinator.KeyRotationExecutor(
+            DefaultProjectResolver.INSTANCE,
+            TestPekEncryption.PASSWORD_TOO_SHORT,
+            true
+        );
+        DiscoveryNode master = DiscoveryNodeUtils.builder("master").roles(Set.of(DiscoveryNodeRole.MASTER_ROLE)).build();
+        ClusterState state = EncryptionIntegTestUtils.withClusterSecrets(
+            ClusterState.builder(stateWith(null)).nodes(DiscoveryNodes.builder().add(master)).build(),
+            ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY,
+            "v1"
+        );
+        String keyId = ProjectEncryptionKeyMetadata.generateKeyId();
+        assertSame(state, cannotPersist.executeTask(installTask(keyId, null), state).v1());
+        assertSame(state, cannotPersist.executeTask(installTask(keyId, Set.of(master.getEphemeralId())), state).v1());
     }
 
     private static KeyRotationCoordinator.InstallKeyTask installTask(String keyId, @Nullable Set<String> readyNodeIds) {

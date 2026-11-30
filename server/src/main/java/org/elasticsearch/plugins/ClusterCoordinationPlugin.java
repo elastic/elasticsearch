@@ -12,7 +12,7 @@ package org.elasticsearch.plugins;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.coordination.CoordinationState;
 import org.elasticsearch.cluster.coordination.ElectionStrategy;
-import org.elasticsearch.cluster.coordination.JoinAttributesValidator;
+import org.elasticsearch.cluster.coordination.JoinAttributeBarrier;
 import org.elasticsearch.cluster.coordination.LeaderHeartbeatService;
 import org.elasticsearch.cluster.coordination.PreVoteCollector;
 import org.elasticsearch.cluster.coordination.Reconfigurator;
@@ -44,20 +44,11 @@ public interface ClusterCoordinationPlugin {
     }
 
     /**
-     * Returns attributes of this node to send with each join request, for the validator from {@link #getJoinAttributesValidator()} on the
-     * elected master. Called for every join request, possibly concurrently and sometimes under the coordinator's mutex, so it must be
-     * cheap, thread-safe and must not throw. Keys must be unique across plugins: a key set by more than one plugin fails startup, or, if it
-     * first appears later, isn't sent.
+     * Returns a barrier that sends join attributes with this node's join requests and, on the elected master, checks those of each node it
+     * adds to the cluster, or {@code null}. Unlike {@link #getJoinValidator()}, the check runs in the cluster state update that adds the
+     * node.
      */
-    default Map<String, String> getJoinAttributes() {
-        return Map.of();
-    }
-
-    /**
-     * Returns a validator the elected master runs, with the join attributes the node sent, for each node it adds to the cluster, or
-     * {@code null}. Unlike {@link #getJoinValidator()}, it runs in the cluster state update that adds the node.
-     */
-    default JoinAttributesValidator getJoinAttributesValidator() {
+    default JoinAttributeBarrier getJoinAttributeBarrier() {
         return null;
     }
 

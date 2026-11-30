@@ -44,6 +44,34 @@ class TestPekEncryption {
         }
     };
 
+    /** Encryption whose password can't be used to persist the key, as one too short for FIPS. */
+    static final PekEncryption PASSWORD_TOO_SHORT = new PekEncryption() {
+        @Override
+        public String activePasswordId() {
+            return NO_OP.activePasswordId();
+        }
+
+        @Override
+        public WrappedKey wrap(byte[] plaintextPek) {
+            return NO_OP.wrap(plaintextPek);
+        }
+
+        @Override
+        public byte[] unwrap(byte[] wrappedPek, String passwordId) {
+            return NO_OP.unwrap(wrappedPek, passwordId);
+        }
+
+        @Override
+        public GatewayKeys gatewayKeys() {
+            return NO_OP.gatewayKeys();
+        }
+
+        @Override
+        public String wrapForGatewayFailure() {
+            return "password too short";
+        }
+    };
+
     /** Returns {@code delegate} with its own {@link GatewayKeys}, like one node's {@link PasswordPekEncryption}. */
     static PekEncryption onNode(PekEncryption delegate, GatewayKeys gatewayKeys) {
         return new PekEncryption() {

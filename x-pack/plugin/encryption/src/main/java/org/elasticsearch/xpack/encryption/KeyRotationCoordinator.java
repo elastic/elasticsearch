@@ -72,7 +72,7 @@ import java.util.stream.Stream;
  *   <li><b>Persist check retry</b>: while a node can't, the master asks again after {@link #PERSIST_CHECK_INTERVAL}, or right
  *   away when it reloads its secure settings or a node that persists cluster state joins or leaves.</li>
  *   <li><b>Join condition</b>: once the key is installed, a node that persists cluster state but can't wrap the key can't join
- *   ({@link EncryptionPlugin#getJoinAttributesValidator()} on the master, {@link EncryptionPlugin#getJoinValidator()} on the node).</li>
+ *   ({@link EncryptionPlugin#getJoinAttributeBarrier()} on the master, {@link EncryptionPlugin#getJoinValidator()} on the node).</li>
  *   <li><b>Key rotation</b>: once the active key is older than {@link #ROTATION_INTERVAL_SETTING}, a new key becomes active, the
  *   registered {@link EncryptedDataHandler}s re-encrypt their data under it, and keys no longer in use are retired.</li>
  *   <li><b>Password rotation</b>: when the active password id changes, {@link ProjectEncryptionKeyMetadata#getPasswordId()} follows.</li>
@@ -95,8 +95,6 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
 
     // how long the master waits for nodes to answer whether they can persist the key, and before asking again while some can't
     static final TimeValue PERSIST_CHECK_INTERVAL = TimeValue.timeValueSeconds(10);
-
-    // a feature, not a transport version, since patch versions of different minors don't compare by their numeric minimum
     static final NodeFeature CAN_PERSIST_KEY_CHECK = new NodeFeature("encryption.can_persist_key_check");
 
     /**
@@ -178,7 +176,9 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
     private final AtomicReference<Object> pendingPersistCheckRetry = new AtomicReference<>();
     // the nodes last warned about, so each warning is logged only when they change
     private final AtomicReference<Set<String>> nodesWithoutPEKPassword = new AtomicReference<>();
+    // kept apart from nodesWithoutPEKPassword, which health reports: a node that doesn't answer may only be unreachable
     private final AtomicReference<Set<String>> nodesNotAnswering = new AtomicReference<>();
+    // whether the warning that some nodes are on a version without the persist check was logged, so it's logged once per wait
     private final AtomicBoolean waitingForUpgrade = new AtomicBoolean();
     // one restore attempt per secure settings snapshot, since only a reload can make this node's copy readable
     private final AtomicReference<Settings> lastRestoreAttempt = new AtomicReference<>();
@@ -555,7 +555,7 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
                     }
                     return;
                 }
-                nodesWithoutPEKPassword.set(null);
+                clearWaitingWarnings();
                 onReady.accept(null);
             });
             return;

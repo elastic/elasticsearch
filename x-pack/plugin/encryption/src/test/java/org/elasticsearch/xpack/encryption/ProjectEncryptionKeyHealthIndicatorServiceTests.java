@@ -124,7 +124,8 @@ public class ProjectEncryptionKeyHealthIndicatorServiceTests extends ESTestCase 
             mockPekService(EncryptionServiceState.READY, PASSWORD_ID),
             new PasswordPekEncryption(() -> PASSWORD_SETTINGS),
             List.of(),
-            Set.of("node-b", "node-a")
+            Set.of("node-b", "node-a"),
+            true
         );
 
         HealthIndicatorResult result = indicator.calculate(true, 1, HealthInfo.EMPTY_HEALTH_INFO);
@@ -226,7 +227,8 @@ public class ProjectEncryptionKeyHealthIndicatorServiceTests extends ESTestCase 
             mockPekService(EncryptionServiceState.READY, null),
             new PasswordPekEncryption(() -> Settings.EMPTY),
             List.of(),
-            Set.of()
+            Set.of(),
+            true
         );
 
         HealthIndicatorResult result = indicator.calculate(false, 1, HealthInfo.EMPTY_HEALTH_INFO);

@@ -11,6 +11,7 @@ package org.elasticsearch.discovery;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.coordination.Coordinator;
+import org.elasticsearch.cluster.coordination.JoinAttributeBarrier;
 import org.elasticsearch.cluster.coordination.LeaderHeartbeatService;
 import org.elasticsearch.cluster.coordination.PreVoteCollector;
 import org.elasticsearch.cluster.coordination.Reconfigurator;
@@ -41,7 +42,6 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -224,49 +224,19 @@ public class DiscoveryModuleTests extends ESTestCase {
         assertTrue(onJoinValidators.contains(consumer));
     }
 
-    public void testCollectsJoinAttributesFromEveryPlugin() {
-        assertEquals(
-            Map.of("a", "1", "b", "2"),
-            DiscoveryModule.collectJoinAttributes(
-                List.of(joinAttributesPlugin(Map.of("a", "1")), joinAttributesPlugin(Map.of("b", "2"))),
-                key -> fail("unexpected duplicate key [" + key + "]")
-            )
+    public void testJoinAttributeBarrier() {
+        JoinAttributeBarrier barrier = (node, joinAttributes, state) -> {};
+        DiscoveryModule module = newModule(
+            Settings.builder().put(DiscoveryModule.DISCOVERY_TYPE_SETTING.getKey(), DiscoveryModule.MULTI_NODE_DISCOVERY_TYPE).build(),
+            List.of(),
+            List.of(new ClusterCoordinationPlugin() {
+                @Override
+                public JoinAttributeBarrier getJoinAttributeBarrier() {
+                    return barrier;
+                }
+            }, new ClusterCoordinationPlugin() {})
         );
-    }
-
-    public void testLeavesOutJoinAttributesSetByMoreThanOnePlugin() {
-        List<String> duplicateKeys = new ArrayList<>();
-        assertEquals(
-            Map.of("b", "2"),
-            DiscoveryModule.collectJoinAttributes(
-                List.of(joinAttributesPlugin(Map.of("a", "1", "b", "2")), joinAttributesPlugin(Map.of("a", "3"))),
-                duplicateKeys::add
-            )
-        );
-        assertEquals(List.of("a"), duplicateKeys);
-    }
-
-    public void testJoinAttributeSetByMoreThanOnePluginFailsStartup() {
-        assertThat(
-            expectThrows(
-                IllegalStateException.class,
-                () -> newModule(
-                    Settings.EMPTY,
-                    List.of(),
-                    List.of(joinAttributesPlugin(Map.of("a", "1")), joinAttributesPlugin(Map.of("a", "2")))
-                )
-            ).getMessage(),
-            containsString("join attribute [a] is set by more than one plugin")
-        );
-    }
-
-    private static ClusterCoordinationPlugin joinAttributesPlugin(Map<String, String> joinAttributes) {
-        return new ClusterCoordinationPlugin() {
-            @Override
-            public Map<String, String> getJoinAttributes() {
-                return joinAttributes;
-            }
-        };
+        assertEquals(List.of(barrier), List.copyOf(module.getCoordinator().getJoinAttributeBarriers()));
     }
 
     public void testRejectsMultipleReconfigurators() {

@@ -7,11 +7,18 @@
 package org.elasticsearch.xpack.encryption;
 
 import org.apache.logging.log4j.core.LogEvent;
+import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.common.settings.ClusterSecrets;
 import org.elasticsearch.common.settings.MockSecureSettings;
+import org.elasticsearch.common.settings.SecureClusterStateSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.json.JsonXContent;
 
+import java.io.IOException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -33,15 +40,6 @@ public final class EncryptionIntegTestUtils {
 
     /** File settings whose cluster secrets hold the given secrets, as alternating names and values. */
     public static String clusterSecretsJson(long version, String... namesAndValues) {
-        StringBuilder secrets = new StringBuilder();
-        for (int i = 0; i < namesAndValues.length; i += 2) {
-            secrets.append(i == 0 ? "" : ",")
-                .append('"')
-                .append(namesAndValues[i])
-                .append("\":\"")
-                .append(namesAndValues[i + 1])
-                .append('"');
-        }
         return Strings.format("""
             {
                 "metadata": {
@@ -53,7 +51,30 @@ public final class EncryptionIntegTestUtils {
                         "string_secrets": {%s}
                     }
                 }
-            }""", version, secrets);
+            }""", version, stringSecrets(namesAndValues));
+    }
+
+    /** {@code state} with cluster secrets that hold the given secrets, as alternating names and values. */
+    static ClusterState withClusterSecrets(ClusterState state, String... namesAndValues) throws IOException {
+        String json = "{\"string_secrets\":{" + stringSecrets(namesAndValues) + "}}";
+        try (XContentParser parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, json)) {
+            return ClusterState.builder(state)
+                .putCustom(ClusterSecrets.TYPE, new ClusterSecrets(1, SecureClusterStateSettings.fromXContent(parser)))
+                .build();
+        }
+    }
+
+    private static String stringSecrets(String... namesAndValues) {
+        StringBuilder secrets = new StringBuilder();
+        for (int i = 0; i < namesAndValues.length; i += 2) {
+            secrets.append(i == 0 ? "" : ",")
+                .append('"')
+                .append(namesAndValues[i])
+                .append("\":\"")
+                .append(namesAndValues[i + 1])
+                .append('"');
+        }
+        return secrets.toString();
     }
 
     /** The joining node logs the reason it can't join, whether it rejected the join validation itself or the master rejected the join. */

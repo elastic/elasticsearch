@@ -30,8 +30,8 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
- * Asks nodes whether they can persist the project encryption key with their cluster state. The elected master installs or restores the
- * key only once every node that persists cluster state can, since a node that cannot persist the key cannot persist cluster state at all.
+ * Asks nodes whether they can persist the project encryption key with their cluster state. The elected master installs the key only
+ * once every node that persists cluster state can, since a node that cannot persist the key cannot persist cluster state at all.
  */
 public class TransportNodesCanPersistKeyAction extends TransportNodesAction<
     TransportNodesCanPersistKeyAction.Request,
@@ -76,7 +76,6 @@ public class TransportNodesCanPersistKeyAction extends TransportNodesAction<
     }
 
     public static class Request extends BaseNodesRequest {
-        // for tests
         private final List<DiscoveryNode> nodes;
 
         public Request(DiscoveryNode... nodes) {
@@ -84,6 +83,7 @@ public class TransportNodesCanPersistKeyAction extends TransportNodesAction<
             this.nodes = List.of(nodes);
         }
 
+        // visible for testing
         List<DiscoveryNode> nodes() {
             return nodes;
         }

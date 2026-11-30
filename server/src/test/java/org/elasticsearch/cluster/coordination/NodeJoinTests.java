@@ -112,7 +112,7 @@ public class NodeJoinTests extends ESTestCase {
         coordinator.close();
     }
 
-    private JoinAttributes joinAttributes = JoinAttributes.NONE;
+    private List<JoinAttributeBarrier> joinAttributeBarriers = List.of();
 
     private static ClusterState initialState(DiscoveryNode localNode, long term, long version, VotingConfiguration config) {
         return ClusterState.builder(new ClusterName(ClusterServiceUtils.class.getSimpleName()))
@@ -239,7 +239,7 @@ public class NodeJoinTests extends ESTestCase {
             r -> emptyList(),
             new NoOpClusterApplier(),
             Collections.emptyList(),
-            joinAttributes,
+            joinAttributeBarriers,
             random,
             (s, p, r) -> {},
             ElectionStrategy.DEFAULT_INSTANCE,
@@ -348,20 +348,20 @@ public class NodeJoinTests extends ESTestCase {
         assertTrue(coordinator.getStateForMasterService().nodes().isLocalNodeElectedMaster());
     }
 
-    /** A join the validator rejects in an election, from a node outside the voting configuration, doesn't stop the election. */
-    public void testElectionWithJoinRejectedByJoinAttributesValidator() {
+    /** A join the barrier rejects in an election, from a node outside the voting configuration, doesn't stop the election. */
+    public void testElectionWithJoinRejectedByJoinAttributeBarrier() {
         DiscoveryNode node0 = newNode(0, true);
         DiscoveryNode node1 = newNode(1, true);
         DiscoveryNode node2 = newNode(2, true);
         long initialTerm = randomLongBetween(1, 10);
         long initialVersion = randomLongBetween(1, 10);
-        Map<DiscoveryNode, Map<String, String>> validated = new HashMap<>();
-        joinAttributes = new JoinAttributes(Map::of, List.of((node, attributes, state) -> {
-            validated.put(node, attributes);
-            if ("false".equals(attributes.get("test.can_join"))) {
+        Map<DiscoveryNode, Set<String>> checked = new HashMap<>();
+        joinAttributeBarriers = List.of((node, attributes, state) -> {
+            checked.put(node, attributes);
+            if (attributes.contains("test.can_join") == false) {
                 throw new IllegalStateException("node cannot join");
             }
-        }));
+        });
         setupFakeMasterServiceAndCoordinator(
             initialTerm,
             initialState(node0, initialTerm, initialVersion, VotingConfiguration.of(node0, node1)),
@@ -377,7 +377,7 @@ public class NodeJoinTests extends ESTestCase {
                 Set.of(),
                 newTerm,
                 Optional.of(new Join(node2, node0, newTerm, initialTerm, initialVersion)),
-                Map.of("test.can_join", "false")
+                Set.of()
             )
         );
         assertEquals(Coordinator.Mode.CANDIDATE, coordinator.getMode());
@@ -388,13 +388,13 @@ public class NodeJoinTests extends ESTestCase {
                 Set.of(),
                 newTerm,
                 Optional.of(new Join(node1, node0, newTerm, initialTerm, initialVersion)),
-                Map.of("test.can_join", "true")
+                Set.of("test.can_join")
             )
         );
         assertEquals(Coordinator.Mode.LEADER, coordinator.getMode());
         deterministicTaskQueue.runAllRunnableTasks();
 
-        assertEquals(Map.of(node1, Map.of("test.can_join", "true"), node2, Map.of("test.can_join", "false")), validated);
+        assertEquals(Map.of(node1, Set.of("test.can_join"), node2, Set.of()), checked);
         assertTrue(isLocalNodeElectedMaster());
         assertEquals(newTerm, coordinator.getStateForMasterService().term());
         FutureUtils.get(admittedJoin);

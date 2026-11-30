@@ -71,37 +71,16 @@ public class StatelessEncryptionPasswordIT extends AbstractStatelessPluginIntegT
         startMasterOnlyNode();
         ensureStableCluster(1);
         applyClusterSecrets(1, ACTIVE_PASSWORD_ID_KEY, "v1", PASSWORD_PREFIX + "v1", "test-password-v1");
-        assertBusy(() -> assertTrue(hasUsableKey(masterState())));
+        assertBusy(() -> {
+            ProjectEncryptionKeyMetadata metadata = masterState().metadata().getSingleProjectCustom(ProjectEncryptionKeyMetadata.TYPE);
+            assertNotNull(metadata);
+            assertFalse(metadata.isUnwrapFailed());
+        });
 
         String joining = startMasterOnlyNode();
         ensureStableCluster(2);
         assertBusy(() -> assertTrue(pekEncryption(joining).canWrapForGateway()));
         assertThat(pekEncryption(joining).activePasswordId(), equalTo("v1"));
-    }
-
-    /**
-     * Cluster secrets that switch to a new password and drop the old one are applied on every node, although the elected master's
-     * persisted copy of the key is still wrapped with the old one: cluster secrets are the source of truth.
-     */
-    public void testClusterSecretsReplacingThePasswordAreAppliedOnEveryNode() throws Exception {
-        startMasterOnlyNode();
-        startMasterOnlyNode();
-        startIndexNode();
-        startSearchNode();
-        ensureStableCluster(4);
-        applyClusterSecrets(1, ACTIVE_PASSWORD_ID_KEY, "v1", PASSWORD_PREFIX + "v1", "test-password-v1");
-        assertBusy(() -> assertThat(masterPek().getPasswordId(), equalTo("v1")));
-
-        applyClusterSecrets(2, ACTIVE_PASSWORD_ID_KEY, "v2", PASSWORD_PREFIX + "v2", "test-password-v2");
-        for (String node : internalCluster().getNodeNames()) {
-            assertThat(node, pekEncryption(node).activePasswordId(), equalTo("v2"));
-            assertTrue(node, pekEncryption(node).canWrapForGateway());
-        }
-        // the key metadata follows the new password although the old one is gone
-        assertBusy(() -> assertThat(masterPek().getPasswordId(), equalTo("v2")));
-
-        createIndex("index-after-password-change");
-        ensureGreen("index-after-password-change");
     }
 
     /**
@@ -150,6 +129,31 @@ public class StatelessEncryptionPasswordIT extends AbstractStatelessPluginIntegT
         for (String node : List.of(indexNode, searchNode)) {
             internalCluster().stopNode(node);
         }
+    }
+
+    /**
+     * Cluster secrets that switch to a new password and drop the old one are applied on every node, although the elected master's
+     * persisted copy of the key is still wrapped with the old one: cluster secrets are the source of truth.
+     */
+    public void testClusterSecretsReplacingThePasswordAreAppliedOnEveryNode() throws Exception {
+        startMasterOnlyNode();
+        startMasterOnlyNode();
+        startIndexNode();
+        startSearchNode();
+        ensureStableCluster(4);
+        applyClusterSecrets(1, ACTIVE_PASSWORD_ID_KEY, "v1", PASSWORD_PREFIX + "v1", "test-password-v1");
+        assertBusy(() -> assertThat(masterPek().getPasswordId(), equalTo("v1")));
+
+        applyClusterSecrets(2, ACTIVE_PASSWORD_ID_KEY, "v2", PASSWORD_PREFIX + "v2", "test-password-v2");
+        for (String node : internalCluster().getNodeNames()) {
+            assertThat(node, pekEncryption(node).activePasswordId(), equalTo("v2"));
+            assertTrue(node, pekEncryption(node).canWrapForGateway());
+        }
+        // the key metadata follows the new password although the old one is gone
+        assertBusy(() -> assertThat(masterPek().getPasswordId(), equalTo("v2")));
+
+        createIndex("index-after-password-change");
+        ensureGreen("index-after-password-change");
     }
 
     /** The elected master restarts without its password, so it holds no key; it restores the key once its password is reloaded. */

@@ -10,16 +10,14 @@ import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.action.support.MappedActionFilter;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.NamedDiff;
-import org.elasticsearch.cluster.coordination.JoinAttributesValidator;
+import org.elasticsearch.cluster.coordination.JoinAttributeBarrier;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
-import org.elasticsearch.common.settings.ClusterSecrets;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.health.HealthIndicatorService;
@@ -42,7 +40,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
-import java.util.Map;
+import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -61,7 +59,7 @@ public class EncryptionPlugin extends Plugin
         HealthPlugin,
         ClusterCoordinationPlugin {
 
-    static final String CAN_PERSIST_KEY_JOIN_ATTRIBUTE = "encryption.can_persist_key";
+    static final String CANNOT_PERSIST_KEY_JOIN_ATTRIBUTE = "encryption.cannot_persist_key";
 
     private final List<EncryptedDataHandlerProvider> encryptedDataHandlerProviders = new ArrayList<>();
     private final SetOnce<KeyRotationCoordinator> coordinator = new SetOnce<>();
@@ -162,14 +160,8 @@ public class EncryptionPlugin extends Plugin
     public synchronized void reload(Settings settings) {
         ClusterService localClusterService = clusterService.get();
         ClusterState state = localClusterService == null ? null : localClusterService.state();
-        boolean fromClusterSecrets = state != null && PasswordPekEncryption.passwordsFromClusterSecrets(state, stateless);
-        // a keystore reload must not replace the password from cluster secrets, which are applied to the state before they're reloaded
-        Settings source = fromClusterSecrets
-            ? Settings.builder().setSecureSettings(state.<ClusterSecrets>custom(ClusterSecrets.TYPE).getSettings()).build()
-            : settings;
-        Settings updated = ProjectEncryptionKeyPasswordSettings.cloneSettings(source);
-        // also before a key exists: the master may install one as soon as this node has reported that it can persist it
-        if (persistsClusterState && state != null && fromClusterSecrets == false) {
+        Settings updated = ProjectEncryptionKeyPasswordSettings.cloneSettings(settings);
+        if (persistsClusterState && state != null && PasswordPekEncryption.passwordsFromClusterSecrets(state, stateless) == false) {
             ProjectEncryptionKeyPasswordSettings.validateReload(
                 pekEncryption.canWrapForGateway(),
                 pekSettings,
@@ -223,29 +215,26 @@ public class EncryptionPlugin extends Plugin
         );
     }
 
-    /** Reports whether this node can persist the key with each join request, for {@link #getJoinAttributesValidator()} on the master. */
-    @Override
-    public Map<String, String> getJoinAttributes() {
-        return persistsClusterState ? Map.of(CAN_PERSIST_KEY_JOIN_ATTRIBUTE, Boolean.toString(canPersistKey)) : Map.of();
-    }
-
     /**
-     * Rejects, on the elected master, a node that reported it cannot persist the key, as the join validator does on the node itself. It
-     * runs in the update that adds the node, so it also rejects a node whose join was validated against a state from before the key was
-     * installed or restored.
+     * Reports with each join request whether this node can't persist the key, and rejects such a node on the elected master, as the join
+     * validator does on the node itself. The check runs in the update that adds the node, so it also rejects a node whose join was
+     * validated against a state from before the key was installed or restored. A node on an earlier version doesn't report it.
      */
     @Override
-    public JoinAttributesValidator getJoinAttributesValidator() {
-        return this::rejectJoiningNodeThatCannotPersistKey;
-    }
+    public JoinAttributeBarrier getJoinAttributeBarrier() {
+        return new JoinAttributeBarrier() {
+            @Override
+            public Set<String> joinAttributes() {
+                return persistsClusterState && canPersistKey == false ? Set.of(CANNOT_PERSIST_KEY_JOIN_ATTRIBUTE) : Set.of();
+            }
 
-    private void rejectJoiningNodeThatCannotPersistKey(DiscoveryNode node, Map<String, String> joinAttributes, ClusterState state) {
-        // nodes on older versions don't report it
-        String canPersist = joinAttributes.get(CAN_PERSIST_KEY_JOIN_ATTRIBUTE);
-        if (canPersist == null || Booleans.parseBoolean(canPersist) || requiresNodesToPersistKey(state) == false) {
-            return;
-        }
-        throw cannotJoin("node [" + node.getName() + "]", "");
+            @Override
+            public void check(DiscoveryNode node, Set<String> joinAttributes, ClusterState state) {
+                if (joinAttributes.contains(CANNOT_PERSIST_KEY_JOIN_ATTRIBUTE) && requiresNodesToPersistKey(state)) {
+                    throw cannotJoin("node [" + node.getName() + "]", "");
+                }
+            }
+        };
     }
 
     /**

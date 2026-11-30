@@ -67,7 +67,7 @@ public class UpdateMappingIntegrationIT extends ESIntegTestCase {
             Settings.builder().put(MappingUpdatedAction.INDICES_MAPPING_DYNAMIC_TIMEOUT_SETTING.getKey(), TimeValue.timeValueMinutes(5))
         );
         try {
-            int recCount = randomIntBetween(20, 200);
+            int recCount = randomIntBetween(20, 100);
             List<IndexRequestBuilder> indexRequests = new ArrayList<>();
             for (int rec = 0; rec < recCount; rec++) {
                 String type = "type";

@@ -44,7 +44,7 @@ public class ListTasksResponse extends BaseTasksResponse {
 
     private List<TaskGroup> groups;
 
-    private volatile Supplier<Releasable> nodeRepliesRetainer;
+    private volatile Supplier<Releasable> nodeRepliesRetainer = () -> null;
 
     public ListTasksResponse(
         List<TaskInfo> tasks,
@@ -66,8 +66,8 @@ public class ListTasksResponse extends BaseTasksResponse {
      * call that hands the response over. The returned {@link Releasable} is closed when the response has been sent.
      */
     public Releasable retainNodeReplies() {
-        final Supplier<Releasable> retainer = nodeRepliesRetainer;
-        return retainer == null ? () -> {} : retainer.get();
+        final Releasable retention = nodeRepliesRetainer.get();
+        return retention == null ? () -> {} : retention;
     }
 
     public void setNodeRepliesRetainer(Supplier<Releasable> retainer) {

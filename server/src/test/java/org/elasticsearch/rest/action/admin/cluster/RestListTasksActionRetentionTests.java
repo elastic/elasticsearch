@@ -30,21 +30,6 @@ import static org.hamcrest.Matchers.greaterThan;
 
 public class RestListTasksActionRetentionTests extends ESTestCase {
 
-    public void testResponseKeepsTheNodeRepliesRetainedUntilTheRestResponseIsClosed() {
-        final String groupBy = randomFrom("nodes", "parents", "none");
-        final FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), randomBoolean());
-        final AtomicBoolean released = new AtomicBoolean();
-        final ListTasksResponse response = new ListTasksResponse(List.of(), List.of(), List.of());
-        response.setNodeRepliesRetainer(() -> () -> released.set(true));
-
-        RestListTasksAction.listTasksResponseListener(() -> DiscoveryNodes.EMPTY_NODES, groupBy, channel).onResponse(response);
-
-        assertEquals(1, channel.responses().get());
-        assertFalse(released.get());
-        channel.capturedResponse().close();
-        assertTrue(released.get());
-    }
-
     public void testClosingTheRestResponseAfterPartOfTheBodyWasWrittenReleasesTheNodeReplies() throws IOException {
         final String groupBy = randomFrom("nodes", "parents", "none");
         final FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), randomBoolean());

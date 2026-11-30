@@ -209,12 +209,7 @@ public abstract class TcpTransport extends AbstractLifecycleComponent implements
     }
 
     public Supplier<CircuitBreaker> getInflightBreaker() {
-        return this::inFlightRequestsBreaker;
-    }
-
-    @Override
-    public CircuitBreaker inFlightRequestsBreaker() {
-        return circuitBreakerService.getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
+        return () -> circuitBreakerService.getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
     }
 
     @Override

@@ -238,7 +238,8 @@ public abstract class TaskManagerTestCase extends ESTestCase {
                 transportService,
                 actionFilters,
                 client,
-                NamedXContentRegistry.EMPTY
+                NamedXContentRegistry.EMPTY,
+                circuitBreakerService
             );
             transportCancelTasksAction = new TransportCancelTasksAction(clusterService, transportService, actionFilters);
             transportService.acceptIncomingRequests();

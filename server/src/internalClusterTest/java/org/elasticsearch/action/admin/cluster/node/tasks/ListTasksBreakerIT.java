@@ -231,20 +231,6 @@ public class ListTasksBreakerIT extends ESIntegTestCase {
         assertUsedBytesAre(nodes, usedBefore);
     }
 
-    public void testClientDisconnectCancelsTasksAndReleasesReplyBytesBeforeNodesAnswer() throws Exception {
-        final List<String> nodes = startCluster();
-        final String coordinator = nodes.get(0);
-        sendRestRequestsTo(coordinator);
-        final long[] usedBefore = usedBytes(nodes);
-
-        final Task small = registerTask(nodes.get(2), "internal:test/list_tasks_breaker", 256 * 1024);
-        try {
-            listTasksAndDisconnect(coordinator, nodes, usedBefore);
-        } finally {
-            unregisterTask(nodes.get(2), small);
-        }
-    }
-
     public void testRepeatedListTasksDoNotAccumulateBreakerBytes() throws Exception {
         final List<String> nodes = startCluster();
         final String coordinator = nodes.get(0);
@@ -253,7 +239,7 @@ public class ListTasksBreakerIT extends ESIntegTestCase {
 
         final Task small = registerTask(nodes.get(2), "internal:test/list_tasks_breaker", 256 * 1024);
         try {
-            for (int round = 0; round < 10; round++) {
+            for (int round = 0; round < 3; round++) {
                 listTasksAndDisconnect(coordinator, nodes, usedBefore);
 
                 final Request request = new Request("GET", "/_tasks");

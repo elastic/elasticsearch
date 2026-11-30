@@ -11,6 +11,7 @@ package org.elasticsearch.action.support.tasks;
 
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.FailedNodeException;
 import org.elasticsearch.action.NoSuchNodeException;
 import org.elasticsearch.action.TaskOperationFailure;
@@ -24,7 +25,6 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
-import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -51,7 +51,6 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -95,25 +94,31 @@ public abstract class TransportTasksAction<
     }
 
     /**
-     * Whether the replies of the other nodes are charged to the in-flight requests breaker, and so can fail a node when there is no room
-     * for them. Off by default. An action whose replies can be large, such as listing tasks, opts in.
+     * The breaker that the replies of the other nodes are charged to, which can fail a node when there is no room for its reply, or
+     * {@code null} to not charge them. An action whose replies can be large, such as listing tasks, provides one.
      */
-    protected boolean nodeRepliesCanTripCircuitBreaker() {
-        return false;
+    @Nullable
+    protected CircuitBreaker nodeReplyBreaker() {
+        return null;
     }
 
     @Override
     protected void doExecute(Task task, TasksRequest request, ActionListener<TasksResponse> listener) {
-        final NodeReplyCharge charge = newNodeReplyCharge(task);
+        final CircuitBreaker breaker = nodeReplyBreaker();
+        if (breaker == null) {
+            executeCharged(task, request, null, listener);
+            return;
+        }
+        final NodeReplyCharge charge = newNodeReplyCharge(task, breaker);
         executeCharged(task, request, charge, ActionListener.runAfter(listener, charge::close));
     }
 
     /**
      * Creates the charge for the replies of the other nodes, released when its owner closes it, which a cancellation of the task does too,
-     * unless somebody retained it. An action that lists more than once creates one charge for each pass.
+     * unless somebody retained it.
      */
-    protected final NodeReplyCharge newNodeReplyCharge(Task task) {
-        final NodeReplyCharge charge = new NodeReplyCharge(nodeReplyBreaker());
+    protected final NodeReplyCharge newNodeReplyCharge(Task task, CircuitBreaker breaker) {
+        final NodeReplyCharge charge = new NodeReplyCharge(breaker);
         if (task instanceof CancellableTask cancellableTask) {
             cancellableTask.addListener(charge::close);
         }
@@ -121,12 +126,18 @@ public abstract class TransportTasksAction<
     }
 
     /**
-     * Fans out to the nodes and charges their replies to {@code charge}, which the caller closes.
+     * Fans out to the nodes and charges their replies to {@code charge}, which the caller closes. Replies are not charged if it is
+     * {@code null}.
      */
-    protected final void executeCharged(Task task, TasksRequest request, NodeReplyCharge charge, ActionListener<TasksResponse> listener) {
+    protected final void executeCharged(
+        Task task,
+        TasksRequest request,
+        @Nullable NodeReplyCharge charge,
+        ActionListener<TasksResponse> listener
+    ) {
         final var discoveryNodes = clusterService.state().nodes();
         final String[] nodeIds = resolveNodes(request, discoveryNodes);
-        final CircuitBreaker breaker = charge.breaker;
+        final CircuitBreaker breaker = charge == null ? null : charge.breaker;
 
         new CancellableFanOut<String, NodeTasksResponse, TasksResponse>() {
             final ArrayList<TaskResponse> taskResponses = new ArrayList<>();
@@ -159,11 +170,13 @@ public abstract class TransportTasksAction<
 
             @Override
             protected void onItemResponse(String nodeId, NodeTasksResponse nodeTasksResponse) {
-                try {
-                    charge.charge(nodeTasksResponse.arrivedBytes);
-                } catch (CircuitBreakingException e) {
-                    onItemFailure(nodeId, e);
-                    return;
+                if (charge != null) {
+                    try {
+                        charge.charge(nodeTasksResponse.arrivedBytes);
+                    } catch (CircuitBreakingException e) {
+                        onItemFailure(nodeId, e);
+                        return;
+                    }
                 }
                 addAllSynchronized(taskResponses, nodeTasksResponse.results);
                 addAllSynchronized(taskOperationFailures, nodeTasksResponse.exceptions);
@@ -199,16 +212,14 @@ public abstract class TransportTasksAction<
         }.run(task, Iterators.forArray(nodeIds), listener);
     }
 
-    private CircuitBreaker nodeReplyBreaker() {
-        final CircuitBreaker inFlightBreaker = nodeRepliesCanTripCircuitBreaker() ? transportService.getInFlightRequestsBreaker() : null;
-        return inFlightBreaker != null ? inFlightBreaker : new NoopCircuitBreaker(NODE_RESPONSE_BREAKER_LABEL);
-    }
-
     private TransportResponseHandler<NodeTasksResponse> newNodeResponseHandler(
         ActionListener<NodeTasksResponse> listener,
-        CircuitBreaker breaker,
+        @Nullable CircuitBreaker breaker,
         Task task
     ) {
+        if (breaker == null) {
+            return new ActionListenerResponseHandler<>(listener, nodeResponseReader, TransportResponseHandler.TRANSPORT_WORKER);
+        }
         final CancellableTask cancellableTask = task instanceof CancellableTask ct ? ct : null;
         return new ReservingResponseHandler<>(
             listener,
@@ -235,29 +246,24 @@ public abstract class TransportTasksAction<
 
     protected static final class NodeReplyCharge implements Releasable {
         private final CircuitBreaker breaker;
-        private static final long RELEASED = Long.MIN_VALUE;
-
         private final AbstractRefCounted refs = AbstractRefCounted.of(this::release);
-        private final AtomicBoolean ownerReleased = new AtomicBoolean();
-        private final AtomicLong retained = new AtomicLong();
+        private final Releasable ownerRef = Releasables.releaseOnce(refs::decRef);
+        private final AtomicLong charged = new AtomicLong();
 
         NodeReplyCharge(CircuitBreaker breaker) {
             this.breaker = breaker;
         }
 
         void charge(long bytes) {
-            if (bytes == 0 || retained.get() == RELEASED) {
+            if (bytes == 0 || refs.tryIncRef() == false) {
                 return;
             }
-            breaker.addEstimateBytesAndMaybeBreak(bytes, NODE_RESPONSE_BREAKER_LABEL);
-            long current;
-            do {
-                current = retained.get();
-                if (current == RELEASED) {
-                    breaker.addWithoutBreaking(-bytes);
-                    return;
-                }
-            } while (retained.compareAndSet(current, current + bytes) == false);
+            try {
+                breaker.addEstimateBytesAndMaybeBreak(bytes, NODE_RESPONSE_BREAKER_LABEL);
+                charged.addAndGet(bytes);
+            } finally {
+                refs.decRef();
+            }
         }
 
         /**
@@ -278,16 +284,11 @@ public abstract class TransportTasksAction<
          */
         @Override
         public void close() {
-            if (ownerReleased.compareAndSet(false, true)) {
-                refs.decRef();
-            }
+            ownerRef.close();
         }
 
-        void release() {
-            final long bytes = retained.getAndSet(RELEASED);
-            if (bytes != RELEASED) {
-                breaker.addWithoutBreaking(-bytes);
-            }
+        private void release() {
+            breaker.addWithoutBreaking(-charged.get());
         }
     }
 

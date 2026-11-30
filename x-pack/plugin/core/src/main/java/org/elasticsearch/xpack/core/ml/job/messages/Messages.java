@@ -274,7 +274,7 @@ public final class Messages {
     public static final String JOB_AUDIT_DATAFEED_LOOKBACK_COMPLETED = "Datafeed lookback completed";
     public static final String JOB_AUDIT_DATAFEED_LOOKBACK_NO_DATA = "Datafeed lookback retrieved no data."
         + " The time range may contain no documents that match the datafeed query."
-        + " An aggregated datafeed also retrieves no data when the time range contains no complete bucket."
+        + " An aggregated datafeed may also retrieve no data when bucket alignment leaves nothing to search in the time range."
         + " Open the job. Start the datafeed again with a wider time range.";
     public static final String JOB_AUDIT_DATAFEED_NO_DATA = "Datafeed has been retrieving no data for a while";
     public static final String JOB_AUDIT_DATAFEED_STOPPED_CONSECUTIVE_EXTRACTION_FAILURES =

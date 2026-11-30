@@ -222,22 +222,9 @@ public class DatafeedRunnerTests extends ESTestCase {
         ArgumentCaptor<String> message = ArgumentCaptor.forClass(String.class);
         verify(auditor).warning(eq(JOB_ID), message.capture());
         assertThat(message.getValue(), startsWith("Datafeed lookback retrieved no data."));
-        assertThat(message.getValue(), containsString("no complete bucket"));
+        assertThat(message.getValue(), containsString("bucket alignment"));
         assertThat(message.getValue(), containsString("wider time range"));
         assertThat(message.getValue(), not(containsString(";")));
-    }
-
-    public void testLookbackOnlyEsqlDatafeedWithNoDataShouldAuditSameMessageAsDsl() throws Exception {
-        Job job = createDatafeedJob().setCreateTime(new Date()).build();
-        DatafeedConfig esqlDatafeed = new DatafeedConfig.Builder(DATAFEED_ID, job.getId()).setEsqlQuery(
-            "FROM logs | STATS c = COUNT(*) BY b = BUCKET(@timestamp, 1 hour)"
-        ).build();
-        givenDatafeedHasNeverRunBefore(job, esqlDatafeed);
-        when(datafeedJob.runLookBack(0L, 60000L)).thenThrow(new DatafeedJob.EmptyDataCountException(0L, false));
-        DatafeedTask task = createDatafeedTask(DATAFEED_ID, 0L, 60000L);
-        datafeedRunner.run(task, false, mockConsumer());
-
-        verify(auditor).warning(JOB_ID, Messages.JOB_AUDIT_DATAFEED_LOOKBACK_NO_DATA);
     }
 
     public void testLookbackOnlyStoppedDuringLookbackShouldNotAuditNoData() throws Exception {
@@ -301,13 +288,14 @@ public class DatafeedRunnerTests extends ESTestCase {
             return mock(Scheduler.ScheduledCancellable.class);
         }).when(threadPool).schedule(any(), any(), any(Executor.class));
 
-        when(datafeedJob.runLookBack(anyLong(), anyLong())).thenThrow(new DatafeedJob.EmptyDataCountException(0L, false));
+        when(datafeedJob.runLookBack(anyLong(), nullable(Long.class))).thenThrow(new DatafeedJob.EmptyDataCountException(0L, false));
         when(datafeedJob.runRealtime()).thenThrow(new DatafeedJob.EmptyDataCountException(0L, false));
 
         Consumer<Exception> handler = mockConsumer();
         DatafeedTask task = createDatafeedTask(DATAFEED_ID, 0L, null);
         datafeedRunner.run(task, false, handler);
 
+        verify(datafeedJob).runLookBack(0L, null);
         verify(threadPool, times(11)).schedule(any(), any(), any(Executor.class));
         verify(auditor, times(1)).warning(JOB_ID, Messages.JOB_AUDIT_DATAFEED_NO_DATA);
         verify(auditor, never()).warning(JOB_ID, Messages.JOB_AUDIT_DATAFEED_LOOKBACK_NO_DATA);

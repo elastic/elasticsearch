@@ -42,6 +42,7 @@ public final class DataNodeComputeResponses {
                     info.readCpuNanos(),
                     info.cpuNanos(),
                     info.driverNanos(),
+                    info.searchLoad(),
                     info.driverProfiles(),
                     info.planProfiles(),
                     info.capturedSourceMetadata(),

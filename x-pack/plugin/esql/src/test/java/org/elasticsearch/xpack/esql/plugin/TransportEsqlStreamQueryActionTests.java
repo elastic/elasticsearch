@@ -17,6 +17,7 @@ import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.RemoteClusterService;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
@@ -436,6 +437,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             0,
             0,
             0,
+            SearchLoadMetrics.EMPTY,
             List.of(),
             List.of(),
             Map.of(),
@@ -459,6 +461,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             0,
             0,
             0,
+            SearchLoadMetrics.EMPTY,
             List.of(),
             List.of(),
             Map.of(),
@@ -490,6 +493,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             0,
             0,
             0,
+            SearchLoadMetrics.EMPTY,
             List.of(),
             List.of(),
             Map.of(),
@@ -687,6 +691,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             50,
             200,
             300,
+            SearchLoadMetrics.EMPTY,
             List.of(),
             List.of(),
             Map.of(),
@@ -719,6 +724,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             0,
             0,
             0,
+            SearchLoadMetrics.EMPTY,
             List.of(),
             List.of(),
             Map.of(),
@@ -752,6 +758,7 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
             0,
             0,
             0,
+            SearchLoadMetrics.EMPTY,
             List.of(),
             List.of(),
             Map.of(),
@@ -776,7 +783,9 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         BooleanSupplier supplier = TransportEsqlStreamQueryAction.partialSoFar(executionInfo, completedWork);
         assertFalse(supplier.getAsBoolean());
 
-        completedWork.accumulate(new DriverCompletionInfo(0, 0, 0, 0, 0, 0, 0, 0, List.of(), List.of(), Map.of(), true, false, Set.of()));
+        completedWork.accumulate(
+            new DriverCompletionInfo(0, 0, 0, 0, 0, 0, 0, 0, SearchLoadMetrics.EMPTY, List.of(), List.of(), Map.of(), true, false, Set.of())
+        );
 
         assertFalse(executionInfo.isPartial());
         assertTrue("an intermediate phase's partial work must be visible before the query ends", supplier.getAsBoolean());
@@ -793,7 +802,23 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
         assertThat(completedWork.warnings(), equalTo(Set.of()));
 
         completedWork.accumulate(
-            new DriverCompletionInfo(0, 0, 0, 0, 0, 0, 0, 0, List.of(), List.of(), Map.of(), true, false, Set.of(warning))
+            new DriverCompletionInfo(
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SearchLoadMetrics.EMPTY,
+                List.of(),
+                List.of(),
+                Map.of(),
+                true,
+                false,
+                Set.of(warning)
+            )
         );
 
         assertThat(completedWork.warnings(), equalTo(Set.of(warning)));
@@ -820,7 +845,23 @@ public class TransportEsqlStreamQueryActionTests extends ESTestCase {
     }
 
     private static DriverCompletionInfo usageWithBytesRead(long bytesRead) {
-        return new DriverCompletionInfo(0, 0, 0, bytesRead, 0, 0, 0, 0, List.of(), List.of(), Map.of(), false, false, Set.of());
+        return new DriverCompletionInfo(
+            0,
+            0,
+            0,
+            bytesRead,
+            0,
+            0,
+            0,
+            0,
+            SearchLoadMetrics.EMPTY,
+            List.of(),
+            List.of(),
+            Map.of(),
+            false,
+            false,
+            Set.of()
+        );
     }
 
     /**

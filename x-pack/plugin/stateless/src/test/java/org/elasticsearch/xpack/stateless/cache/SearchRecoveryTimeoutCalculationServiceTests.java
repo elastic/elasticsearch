@@ -55,7 +55,6 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutContext;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.WarmTarget;
-import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.reshard.SplitTargetService;
@@ -156,8 +155,7 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
                 SearchRecoveryTimeoutCalculationService.SEARCH_OFFLINE_WARMING_SOURCE_WARMING_INFO_ENABLED_SETTING,
                 SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_FILTER_SOURCE_SHARDS_BY_TARGET_SETTING,
                 SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TIMEOUT_REEVALUATION_ENABLED_SETTING,
-                SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TIMEOUT_REEVALUATION_ABORT_THRESHOLD_SETTING,
-                SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_IGNORE_NON_SEARCH_NODE_SHUTDOWNS_SETTING
+                SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TIMEOUT_REEVALUATION_ABORT_THRESHOLD_SETTING
             )
         );
         // With data node recovery throttling the master does not throttle relocations, unless a test sets its limits
@@ -694,12 +692,10 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
         }
     }
 
-    /// The node holding the INDEX_ONLY primary is an index node shutting down: regular relocation timeout, unless
-    /// [SearchRecoveryTimeoutCalculationService#OFFLINE_WARMING_IGNORE_NON_SEARCH_NODE_SHUTDOWNS_SETTING] is disabled.
+    /// The node holding the INDEX_ONLY primary is an index node shutting down: regular relocation timeout.
     public void testSearchRecoveryRelocationIgnoresShuttingDownIndexNode() {
         try (var threadPool = new TestThreadPool(getTestName(), StatelessPlugin.statelessExecutorBuilders(Settings.EMPTY, true))) {
-            final var clusterSettings = newClusterSettings(Settings.EMPTY);
-            final var service = newCalculationService(threadPool, clusterSettings, 0L);
+            final var service = newCalculationService(threadPool);
             final ClusterState base = ClusterStateCreationUtils.state(
                 DEFAULT_PROJECT_ID,
                 "test",
@@ -723,25 +719,6 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
             assertThat(
                 plan.timeout(),
                 equalTo(SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_TIMEOUT_RELOCATION_SETTING.getDefault(Settings.EMPTY))
-            );
-
-            clusterSettings.applySettings(
-                Settings.builder()
-                    .put(SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_IGNORE_NON_SEARCH_NODE_SHUTDOWNS_SETTING.getKey(), false)
-                    .build()
-            );
-            final var legacyPlan = service.searchRecoveryTimeout(state, mockIndexShard(self), 0L, null);
-            assertThat(
-                legacyPlan.timeoutContext(),
-                equalTo(TimeoutContext.RELOCATION_SOURCE_NOT_SHUTTING_DOWN_CLUSTER_SHUTDOWN_METADATA_PRESENT)
-            );
-            assertThat(
-                legacyPlan.timeout(),
-                equalTo(
-                    SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_TIMEOUT_RELOCATION_WITH_SHUTDOWN_SETTING.getDefault(
-                        Settings.EMPTY
-                    )
-                )
             );
         }
     }
@@ -955,7 +932,7 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
             threadPool.setCurrentTimeInMillis(shutdownCurrentTimeMs + 2000);
 
             final Map<BccBlob, WarmTarget> endTargetsToWarm = Map.of(
-                new BccBlob(BatchedCompoundCommit.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
+                new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
                 WarmTarget.withUnknownTimestamp(400L, randomLongBetween(400L, 4_000L))
             );
 
@@ -1534,7 +1511,7 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
 
             // totalBytesToWarm=20 → dataVolume = (20/500.0) × 8000 = 320 < equalShare 4000
             final Map<BccBlob, WarmTarget> endTargetsToWarm = Map.of(
-                new BccBlob(BatchedCompoundCommit.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
+                new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
                 WarmTarget.withUnknownTimestamp(20L, randomLongBetween(20L, 2_000L))
             );
 
@@ -1811,7 +1788,7 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
 
             // totalBytesToWarm=20 → dataVolume = (20/500) × remaining, always well below the equal share
             final Map<BccBlob, WarmTarget> endTargetsToWarm = Map.of(
-                new BccBlob(BatchedCompoundCommit.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
+                new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
                 WarmTarget.withUnknownTimestamp(20L, randomLongBetween(20L, 2_000L))
             );
             final long totalBytesToWarm = totalBytesToWarm(endTargetsToWarm);
@@ -2532,7 +2509,7 @@ public class SearchRecoveryTimeoutCalculationServiceTests extends ESTestCase {
             threadPool.setCurrentTimeInMillis(shutdownCurrentTimeMs + 2000);
 
             final Map<BccBlob, WarmTarget> endTargetsToWarm = Map.of(
-                new BccBlob(BatchedCompoundCommit.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
+                new BccBlob(BccBlob.blobNameFromGeneration(1), new PrimaryTermAndGeneration(0, 1)),
                 WarmTarget.withUnknownTimestamp(100L, randomLongBetween(100L, 1_000L))
             );
             final ShardRouting self = state.routingTable(DEFAULT_PROJECT_ID)

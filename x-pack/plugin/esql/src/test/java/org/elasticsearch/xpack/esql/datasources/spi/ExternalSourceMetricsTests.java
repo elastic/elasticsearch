@@ -11,7 +11,6 @@ import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.telemetry.QueryMetric;
 import org.junit.Before;
 
 import java.util.List;
@@ -279,15 +278,18 @@ public class ExternalSourceMetricsTests extends ESTestCase {
         assertThat(measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.QUERIES_CANCELLED_TOTAL), hasSize(0));
     }
 
-    public void testClientMapsEveryQueryClient() {
-        for (QueryMetric client : QueryMetric.values()) {
-            String expected = switch (client) {
-                case KIBANA -> ExternalSourceMetrics.CLIENT_KIBANA;
-                case REST -> ExternalSourceMetrics.CLIENT_NONE;
-                case FLEET, LOGSTASH, OBSERVABILITY, CONNECTORS, ELASTIC_SYNTHETICS, OTHER -> ExternalSourceMetrics.CLIENT_OTHER;
-            };
-            assertThat(client.toString(), ExternalSourceMetrics.client(client), equalTo(expected));
-        }
+    public void testClientFromOriginFoldsHeaderIntoClosedSet() {
+        assertThat(ExternalSourceMetrics.clientFromOrigin(null), equalTo(ExternalSourceMetrics.CLIENT_NONE));
+        assertThat(ExternalSourceMetrics.clientFromOrigin(""), equalTo(ExternalSourceMetrics.CLIENT_NONE));
+        assertThat(ExternalSourceMetrics.clientFromOrigin("   "), equalTo(ExternalSourceMetrics.CLIENT_NONE));
+        assertThat(ExternalSourceMetrics.clientFromOrigin("kibana"), equalTo(ExternalSourceMetrics.CLIENT_KIBANA));
+        assertThat(ExternalSourceMetrics.clientFromOrigin("Kibana"), equalTo(ExternalSourceMetrics.CLIENT_KIBANA));
+        assertThat(ExternalSourceMetrics.clientFromOrigin("kibana-fleet"), equalTo(ExternalSourceMetrics.CLIENT_KIBANA));
+        assertThat(ExternalSourceMetrics.clientFromOrigin("KIBANA-Agent-Builder"), equalTo(ExternalSourceMetrics.CLIENT_KIBANA));
+        // A prefix without the separator is a different product, not a Kibana feature.
+        assertThat(ExternalSourceMetrics.clientFromOrigin("kibanaish"), equalTo(ExternalSourceMetrics.CLIENT_OTHER));
+        assertThat(ExternalSourceMetrics.clientFromOrigin("elastic"), equalTo(ExternalSourceMetrics.CLIENT_OTHER));
+        assertThat(ExternalSourceMetrics.clientFromOrigin("my-unbounded-client-id-1234"), equalTo(ExternalSourceMetrics.CLIENT_OTHER));
     }
 
     public void testRecordQueryTagsClientOnTotalAndDuration() {
@@ -737,6 +739,21 @@ public class ExternalSourceMetricsTests extends ESTestCase {
         assertThat(measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.STORAGE_ERRORS_TOTAL), hasSize(0));
         assertThat(measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.STORAGE_THROTTLED_TOTAL), hasSize(0));
         assertThat(measurements(InstrumentType.LONG_HISTOGRAM, ExternalSourceMetrics.STORAGE_READ_STALL_DURATION), hasSize(0));
+    }
+
+    public void testRecordConfigChangeOpenCloseHaveNoReason() {
+        for (String op : new String[] { "opened", "closed" }) {
+            metrics.recordConfigChange("dataset", op, "s3", null);
+        }
+        var measurements = measurements(InstrumentType.LONG_COUNTER, ExternalSourceMetrics.CONFIG_CHANGES_TOTAL);
+        assertThat(measurements, hasSize(2));
+        assertThat(measurements.get(0).attributes().get(ExternalSourceMetrics.OP_ATTRIBUTE), equalTo("opened"));
+        assertThat(measurements.get(1).attributes().get(ExternalSourceMetrics.OP_ATTRIBUTE), equalTo("closed"));
+        for (Measurement m : measurements) {
+            assertThat(m.attributes().get(ExternalSourceMetrics.KIND_ATTRIBUTE), equalTo("dataset"));
+            assertThat(m.attributes().get(ExternalSourceMetrics.TYPE_ATTRIBUTE), equalTo("s3"));
+            assertThat(m.attributes().containsKey(ExternalSourceMetrics.REASON_ATTRIBUTE), equalTo(false));
+        }
     }
 
     public void testRecordConfigChangeCreatedHasNoReason() {

@@ -144,7 +144,7 @@ public class ConcatTests extends AbstractScalarFunctionTestCase {
         Expression expression = build(testCase.getSource(), mix);
 
         int totalLength = testDataLength();
-        if (totalLength >= Concat.MAX_CONCAT_LENGTH || rarely()) {
+        if (totalLength > Concat.MAX_CONCAT_LENGTH || rarely()) {
             boolean hasNulls = mix.stream().anyMatch(x -> x instanceof Literal l && l.value() == null)
                 || fieldValues.stream().anyMatch(Objects::isNull);
             if (hasNulls == false) {
@@ -159,9 +159,10 @@ public class ConcatTests extends AbstractScalarFunctionTestCase {
     }
 
     private void testOversized(int totalLen, List<Expression> mix, List<Object> fieldValues) {
-        for (int len; totalLen < Concat.MAX_CONCAT_LENGTH; totalLen += len) {
-            len = randomIntBetween(1, (int) Concat.MAX_CONCAT_LENGTH);
-            mix.add(new Literal(Source.EMPTY, new BytesRef(randomAlphaOfLength(len)), DataType.KEYWORD));
+        if (totalLen <= Concat.MAX_CONCAT_LENGTH) {
+            // Pad to one byte over the limit. ConcatStaticTests covers a result of exactly the limit.
+            int padding = (int) Concat.MAX_CONCAT_LENGTH + 1 - totalLen;
+            mix.add(new Literal(Source.EMPTY, new BytesRef(randomAlphaOfLength(padding)), DataType.KEYWORD));
         }
         Expression expression = build(testCase.getSource(), mix);
         // Not driverContext(): the base class fails the test if one of those ends with warnings

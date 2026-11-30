@@ -133,14 +133,15 @@ public class Concat extends EsqlScalarFunction implements AnyNullIsNull {
     }
 
     private static int checkedTotalLength(BytesRef[] values) {
-        int length = 0;
+        // Sum in a long, so that many large values can't wrap past Integer.MAX_VALUE to a length under the limit
+        long length = 0;
         for (var v : values) {
             length += v.length;
         }
         if (length > MAX_CONCAT_LENGTH) {
             throw new IllegalArgumentException("concatenating more than [" + MAX_CONCAT_LENGTH + "] bytes is not supported");
         }
-        return length;
+        return Math.toIntExact(length);
     }
 
     @Override

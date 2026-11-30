@@ -385,7 +385,8 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
         logger.info("--> data size: {} ({} blocks, {} last size)", data.length, nbBlocks, data.length % ByteSizeUnit.MB.toIntBytes(1));
 
         final int nbErrors = 2; // we want all requests to fail at least once
-        // blocks may be staged concurrently, so each block counts its own attempts to fail exactly once before succeeding
+        // blocks may be staged concurrently, so each block counts its own attempts: the first one fails and any later one succeeds,
+        // also when the client retries a successful upload whose response it did not receive
         final Map<String, AtomicInteger> uploadAttemptsPerBlock = new ConcurrentHashMap<>();
         final CountDown countDownComplete = new CountDown(nbErrors);
 
@@ -401,7 +402,7 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
                     assert Strings.hasText(blockId) == false || AzureFixtureHelper.assertValidBlockId(blockId);
 
                     if (Strings.hasText(blockId)
-                        && uploadAttemptsPerBlock.computeIfAbsent(blockId, k -> new AtomicInteger()).incrementAndGet() % nbErrors == 0) {
+                        && uploadAttemptsPerBlock.computeIfAbsent(blockId, k -> new AtomicInteger()).incrementAndGet() >= nbErrors) {
                         logger.info("--> succeeding block {}, attempts: {}", blockId, uploadAttemptsPerBlock.get(blockId));
                         blocks.put(blockId, Streams.readFully(exchange.getRequestBody()));
                         exchange.sendResponseHeaders(RestStatus.CREATED.getStatus(), -1);
@@ -486,7 +487,7 @@ public class AzureBlobContainerRetriesTests extends AbstractBlobContainerRetries
             }
         }
         assertThat(uploadAttemptsPerBlock, aMapWithSize(nbBlocks));
-        assertThat(uploadAttemptsPerBlock.values().stream().map(AtomicInteger::get).toList(), everyItem(equalTo(nbErrors)));
+        assertThat(uploadAttemptsPerBlock.values().stream().map(AtomicInteger::get).toList(), everyItem(greaterThanOrEqualTo(nbErrors)));
         assertThat(countDownComplete.isCountedDown(), is(true));
         assertThat(blocks.isEmpty(), is(true));
     }

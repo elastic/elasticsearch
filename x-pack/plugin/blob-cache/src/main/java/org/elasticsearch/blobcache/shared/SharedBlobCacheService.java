@@ -721,7 +721,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
      * @param fetchExecutor    an executor to use for reading from the blob store
      * @param timestampMillis  representative data timestamp to stamp on the cache region
      * @param awaitPendingFill when {@code true} and the range is pending fetching via another thread, the listener is not completed until
-     *                         that other thread is done, also when the cache is full. See {@link CacheFileRegion#populate} for the effect
+     *                         that other thread is done, even when the cache is full. See {@link CacheFileRegion#populate} for the effect
      *                         on the listener contract.
      * @param listener         a listener that is completed with {@code true} if the current thread triggered the fetching of the range, in
      *                         which case the data is available in cache. The listener is completed with {@code false} in every other case:
@@ -767,7 +767,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
      *                         to accommodate the requested range when none are free.
      * @param timestampMillis  representative data timestamp to stamp on the cache region
      * @param awaitPendingFill when {@code true} and the range is pending fetching via another thread, the listener is not completed until
-     *                         that other thread is done, also when the cache is full. See {@link CacheFileRegion#populate} for the effect
+     *                         that other thread is done, even when the cache is full. See {@link CacheFileRegion#populate} for the effect
      *                         on the listener contract.
      * @param listener         a listener that is completed with {@code true} if the current thread triggered the fetching of the range, in
      *                         which case the data is available in cache. The listener is completed with {@code false} in every other case:

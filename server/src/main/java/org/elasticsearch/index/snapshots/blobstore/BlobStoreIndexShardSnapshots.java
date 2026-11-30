@@ -335,7 +335,11 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
                     }
                     while (parser.nextToken() != XContentParser.Token.END_ARRAY) {
                         FileInfo fileInfo = FileInfo.fromXContent(parser);
-                        files.put(fileNameDeduplicator.apply(fileInfo.name()), fileInfo);
+                        // register the name so that snapshots with this name reuse it, and we leave the `files.put()` to use the
+                        // `fileInfo.name()` so that the `files` map does not retain a second copy of the name in case the `snapshots`
+                        // are parsed before the `files`
+                        fileNameDeduplicator.apply(fileInfo.name());
+                        files.put(fileInfo.name(), fileInfo);
                     }
                 }
                 case START_OBJECT -> {

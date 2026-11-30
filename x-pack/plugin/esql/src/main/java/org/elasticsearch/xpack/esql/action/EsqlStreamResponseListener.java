@@ -143,8 +143,15 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
      * fails, {@code DefaultRestChannel} closes the response inside {@code sendResponse}, which runs {@link #release()} before
      * {@link #onDeferredSendFailure} can set the failure outcome. So while a send is in progress {@link #release()} does not record
      * the metrics, it only notes the release, and {@link #sendDeferred} records them once the send has ended and the outcome is final.
+     * Only recording the sample is deferred: its duration is still taken at the release, see {@link #releasedMillis}.
      */
     private final AtomicInteger deferredSendState = new AtomicInteger(SEND_IDLE);
+    /**
+     * Milliseconds after {@link #startNanos} at which the response was first released, or {@code -1} before then. It is taken
+     * when the response is released, even when recording the metrics is deferred (see {@link #deferredSendState}), so the
+     * duration ends when the response closed and does not include the cleanup and failure handling that run after it.
+     */
+    private final AtomicLong releasedMillis = new AtomicLong(-1);
     /**
      * Milliseconds after {@link #startNanos} at which the first chunk with a row was encoded (before the HTTP write), or {@code -1}
      * while none has been.
@@ -227,6 +234,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         if (metricsRecorded.compareAndSet(false, true) == false) {
             return;
         }
+        assert releasedMillis.get() >= 0 : "metrics recorded before the response was released";
         StreamMetrics.Termination ended = termination.get();
         metrics.recordResponse(
             options.store().toString(),
@@ -235,7 +243,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             options.hasByteLimit(),
             rowsWritten.get(),
             bytesWritten.get(),
-            (System.nanoTime() - startNanos) / 1_000_000L,
+            releasedMillis.get(),
             firstRowMillis.get()
         );
     }
@@ -433,6 +441,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     }
 
     private void release() {
+        releasedMillis.compareAndSet(-1, (System.nanoTime() - startNanos) / 1_000_000L);
         if (deferredSendState.compareAndSet(SEND_IN_PROGRESS, SEND_RELEASED_IN_PROGRESS) == false) {
             recordMetrics();
         }

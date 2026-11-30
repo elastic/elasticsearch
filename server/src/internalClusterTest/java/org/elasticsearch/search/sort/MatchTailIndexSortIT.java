@@ -10,11 +10,18 @@
 package org.elasticsearch.search.sort;
 
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
+import org.elasticsearch.action.search.ClosePointInTimeRequest;
+import org.elasticsearch.action.search.OpenPointInTimeRequest;
 import org.elasticsearch.action.search.SearchRequestBuilder;
 import org.elasticsearch.action.search.SearchResponse;
+import org.elasticsearch.action.search.TransportClosePointInTimeAction;
+import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.search.SearchHit;
+import org.elasticsearch.search.builder.PointInTimeBuilder;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
@@ -23,8 +30,10 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
 
 import static org.elasticsearch.index.query.QueryBuilders.matchAllQuery;
@@ -206,6 +215,80 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
     public void testScroll() {
         createSegment(1500);
         assertThat(scrollTimestamps(matchAllQuery()), equalTo(scrollTimestamps(everyDocument())));
+    }
+
+    /** Documents with the same timestamp can come in any order, and a second sort key can prefer the ones before the tail. */
+    public void testSecondSortKey() {
+        createSegmentWithTiedTimestamps();
+        assertNoFailuresAndResponse(
+            prepareSearch(INDEX).setQuery(matchAllQuery())
+                .addSort("@timestamp", SortOrder.ASC)
+                .addSort("host.name", SortOrder.ASC)
+                .setSize(3),
+            response -> {
+                List<Object> actual = new ArrayList<>();
+                response.getHits().forEach(hit -> actual.add(hit.getSortValues()[1]));
+                assertThat(actual, equalTo(List.<Object>of("h0", "h1", "h2")));
+            }
+        );
+    }
+
+    /** A point in time search sorts on {@code _shard_doc} after the sort keys, and the next page starts after the last hit. */
+    public void testPointInTimePages() {
+        createSegmentWithTiedTimestamps();
+        BytesReference pit = openPointInTime();
+        try {
+            Set<String> ids = new HashSet<>();
+            Object[] searchAfter = null;
+            while (true) {
+                SearchRequestBuilder search = prepareSearch().setQuery(matchAllQuery())
+                    .setPointInTime(new PointInTimeBuilder(pit))
+                    .addSort("@timestamp", SortOrder.ASC)
+                    .setSize(7);
+                if (searchAfter != null) {
+                    search.searchAfter(searchAfter);
+                }
+                SearchResponse response = search.get();
+                try {
+                    SearchHit[] hits = response.getHits().getHits();
+                    if (hits.length == 0) {
+                        break;
+                    }
+                    for (SearchHit hit : hits) {
+                        ids.add(hit.getId());
+                    }
+                    searchAfter = hits[hits.length - 1].getSortValues();
+                } finally {
+                    response.decRef();
+                }
+            }
+            assertThat(ids.size(), equalTo(60));
+        } finally {
+            closePointInTime(pit);
+        }
+    }
+
+    private BytesReference openPointInTime() {
+        OpenPointInTimeRequest request = new OpenPointInTimeRequest(INDEX).keepAlive(TimeValue.timeValueMinutes(1));
+        return client().execute(TransportOpenPointInTimeAction.TYPE, request).actionGet().getPointInTimeId();
+    }
+
+    private void closePointInTime(BytesReference pit) {
+        client().execute(TransportClosePointInTimeAction.TYPE, new ClosePointInTimeRequest(pit)).actionGet();
+    }
+
+    /** One segment where the 10 smallest timestamps are the same, and the best documents for a second sort key come first. */
+    private void createSegmentWithTiedTimestamps() {
+        createIndex(descendingTimestampSort());
+        List<Map<String, Object>> docs = new ArrayList<>();
+        for (long i = 0; i < 50; i++) {
+            docs.add(Map.of("@timestamp", 2000 + i, "host.name", "z"));
+        }
+        for (int i = 0; i < 10; i++) {
+            docs.add(Map.of("@timestamp", 1000L, "host.name", "h" + i));
+        }
+        indexBatch(docs);
+        assertNoFailures(indicesAdmin().prepareForceMerge(INDEX).setMaxNumSegments(1).get());
     }
 
     private List<List<Object>> scrollTimestamps(QueryBuilder query) {

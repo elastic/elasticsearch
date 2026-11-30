@@ -125,8 +125,9 @@ import static org.hamcrest.Matchers.greaterThan;
  * keeps its type for the whole run; {@link #testConflictingMetricTypes()} covers a name whose type changes.
  *
  * <p>Because a single unsupported value makes the whole export fall back to doc mode — which would make this
- * comparison pass vacuously — all tests also assert that the ESCF path was genuinely taken; see
- * {@link #countEscfBatches()}.
+ * comparison pass vacuously — all tests also assert that the ESCF path was genuinely taken. Likewise, they assert
+ * that the doc-mode exports didn't take it, which would happen if {@code xpack.metrics.batch_indexing.enabled} were
+ * ignored; see {@link #countEscfBatches()}.
  */
 public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
 
@@ -276,12 +277,12 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
 
         createDataStreams(1);
         Map<String, List<ExportResult>> results = new HashMap<>();
-        int escfBatchesBefore = 0;
+        int escfBatchesBefore = countEscfBatches();
         for (String dataset : List.of(DOCMODE_DATASET, ESCF_DATASET)) {
             boolean escf = dataset.equals(ESCF_DATASET);
             setMetricsBatchIndexing(escf);
             if (escf) {
-                escfBatchesBefore = countEscfBatches();
+                assertThat("no doc-mode export may be written as an ESCF batch", countEscfBatches(), equalTo(escfBatchesBefore));
             }
             List<ResourceMetrics> resourceMetrics = new ArrayList<>(specs.size());
             for (int i = 0; i < specs.size(); i++) {
@@ -324,7 +325,8 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
      *       stream.</li>
      *   <li>Per-primary-shard doc counts are equal across the two three-shard streams.</li>
      *   <li>Both streams derive the same mappings from their documents.</li>
-     *   <li>Every export to the ESCF stream was actually written through the ESCF path.</li>
+     *   <li>Every export to the ESCF stream was actually written through the ESCF path, and no export to the doc-mode
+     *       stream was.</li>
      * </ol>
      */
     private void assertEscfMatchesDocMode(Workload workload, Sender sender) throws Exception {
@@ -346,13 +348,14 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
         createDataStreams(3);
         // The doc-mode exports take the XContent path because batch indexing is turned off for metrics,
         // even though indices.batch_indexing is enabled cluster-wide.
+        int escfBatchesBefore = countEscfBatches();
         setMetricsBatchIndexing(false);
         try {
             populate(sender, DOCMODE_DATASET, workload, timestamps, numTimestampsPerMsg, numSplits);
         } finally {
             setMetricsBatchIndexing(true);
         }
-        int escfBatchesBefore = countEscfBatches();
+        assertThat("no doc-mode export may be written as an ESCF batch", countEscfBatches(), equalTo(escfBatchesBefore));
         int escfExports = populate(sender, ESCF_DATASET, workload, timestamps, numTimestampsPerMsg, numSplits);
         assertThat(
             "every ESCF export must have been written as an ESCF batch",

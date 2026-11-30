@@ -150,6 +150,10 @@ public class TermsAggregationBuilder extends ValuesSourceAggregationBuilder<Term
          * When ordered by term, we still take cardinality into account to avoid overhead that concurrency may cause against
          * high cardinality fields.
          */
+        if (dropsTermsOfASlice(bucketCountThresholds)) {
+            // ruled out before the cardinality is resolved, which is not free
+            return false;
+        }
         if (script() == null
             && (executionHint == null || executionHint.equals(TermsAggregatorFactory.ExecutionMode.GLOBAL_ORDINALS.toString()))) {
             long cardinality = fieldCardinalityResolver.applyAsLong(field());
@@ -165,9 +169,7 @@ public class TermsAggregationBuilder extends ValuesSourceAggregationBuilder<Term
      * with the given cardinality should be executed concurrency.
      */
     public static boolean supportsParallelCollection(long cardinality, BucketOrder order, BucketCountThresholds bucketCountThresholds) {
-        if (bucketCountThresholds.getShardMinDocCount() > 1) {
-            // each slice drops the terms it counts fewer times than this before the slices are merged, which loses a term that
-            // meets the threshold across the shard but in no single slice
+        if (dropsTermsOfASlice(bucketCountThresholds)) {
             return false;
         }
         if (cardinality != -1) {
@@ -179,6 +181,15 @@ public class TermsAggregationBuilder extends ValuesSourceAggregationBuilder<Term
             return cardinality < adjusted.getShardSize();
         }
         return false;
+    }
+
+    /**
+     * Whether a slice would drop terms on {@code shard_min_doc_count}. Each slice applies the threshold to its own counts before
+     * the slices are merged, which loses a term that meets it across the shard but in no single slice, so such an aggregation is
+     * not collected concurrently. The threshold is the one in effect, which is never above {@code min_doc_count}.
+     */
+    public static boolean dropsTermsOfASlice(BucketCountThresholds bucketCountThresholds) {
+        return Math.min(bucketCountThresholds.getShardMinDocCount(), bucketCountThresholds.getMinDocCount()) > 1;
     }
 
     @Override

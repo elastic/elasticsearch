@@ -158,6 +158,10 @@ public class MultiTermsAggregationBuilder extends AbstractAggregationBuilder<Mul
 
     @Override
     public boolean supportsParallelCollection(ToLongFunction<String> fieldCardinalityResolver) {
+        if (TermsAggregationBuilder.dropsTermsOfASlice(bucketCountThresholds)) {
+            // ruled out before the cardinality of any field is resolved, which is not free
+            return false;
+        }
         for (MultiValuesSourceFieldConfig sourceFieldConfig : terms) {
             if (sourceFieldConfig.getScript() != null) {
                 return false;

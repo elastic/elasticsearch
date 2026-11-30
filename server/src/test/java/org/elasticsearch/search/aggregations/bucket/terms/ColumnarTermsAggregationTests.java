@@ -266,7 +266,12 @@ public class ColumnarTermsAggregationTests extends ESSingleNodeTestCase {
     public void testCollectionBySeveralSlicesCountsTheSame() throws IOException {
         final String columnar = "columnar-dictionary";
         final String plain = "plain-dictionary";
-        final IndexService indexService = createIndex(columnar, columnarSettings(), "@timestamp", "type=date", "kw", "type=keyword");
+        // Only the refreshes below make segments. One made in the middle of a bulk could be too small for a dictionary.
+        final Settings columnarSettings = Settings.builder()
+            .put(columnarSettings())
+            .put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), -1)
+            .build();
+        final IndexService indexService = createIndex(columnar, columnarSettings, "@timestamp", "type=date", "kw", "type=keyword");
         createIndex(plain, plainSettings(), "@timestamp", "type=date", "kw", "type=keyword");
         // A slice is made of segments, so there are several, and too few for them to be merged.
         final int batches = randomIntBetween(3, 5);

@@ -387,7 +387,7 @@ final class DefaultSearchContext extends SearchContext {
     /** The dictionaries of this many terms in total are read to count the distinct terms among them. */
     private static final int MAX_COLUMNAR_TERMS_TO_UNION = 1024;
 
-    /** The distinct terms are counted while their copies fit in this many bytes, as the copies are not accounted for anywhere. */
+    /** The distinct terms are counted while the terms read add up to this many bytes, as no breaker accounts for them or their copies. */
     static final int MAX_COLUMNAR_BYTES_TO_UNION = 64 * 1024;
 
     /**
@@ -431,14 +431,14 @@ final class DefaultSearchContext extends SearchContext {
             int size = source.reader().dictionarySize();
             for (int ordinal = 0; ordinal < size; ordinal++) {
                 BytesRef term = source.termAt(ordinal, scratch);
-                if (terms.contains(term)) {
-                    continue;
-                }
+                // Every term read counts, a term of several segments each time, so that this bounds the reading too
                 bytes += term.length;
                 if (bytes > MAX_COLUMNAR_BYTES_TO_UNION) {
                     return total;
                 }
-                terms.add(BytesRef.deepCopyOf(term));
+                if (terms.contains(term) == false) {
+                    terms.add(BytesRef.deepCopyOf(term));
+                }
             }
         }
         return terms.size();

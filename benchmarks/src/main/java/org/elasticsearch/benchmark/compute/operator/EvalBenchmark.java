@@ -30,6 +30,7 @@ import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.OrdinalBytesRefVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
+import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.EvalOperator;
 import org.elasticsearch.compute.operator.Operator;
@@ -50,6 +51,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
+import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TBucket;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TStep;
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
@@ -926,13 +928,30 @@ public class EvalBenchmark {
             }
         },
         /**
-         * High cardinality: n unique ordinals, gate skip. Twin of {@link #EQ_KEYWORD_FLAT_N1000};
-         * should sit within noise of the flat path.
+         * High cardinality: n unique ordinals, density-gate skip. Twin of
+         * {@link #EQ_KEYWORD_ORDS_N1000_HIGH_CARD_UNWRAPPED} on the same ordinal page.
          */
         EQ_KEYWORD_ORDS_N1000_HIGH_CARD("eq_keyword_ords_n1000_high_card") {
             @Override
             ExpressionEvaluator evaluator() {
                 return eqKeywordEvaluator("foo");
+            }
+
+            @Override
+            void checkExpected(Page actual) {
+                checkEqKeywordExpected(this, actual, false);
+            }
+
+            @Override
+            Page page() {
+                return keywordOrdinalsPage(N1000, N1000, N1000, false);
+            }
+        },
+        /** Unwrapped Equals on the same high-card ordinal page as {@link #EQ_KEYWORD_ORDS_N1000_HIGH_CARD}. */
+        EQ_KEYWORD_ORDS_N1000_HIGH_CARD_UNWRAPPED("eq_keyword_ords_n1000_high_card_unwrapped") {
+            @Override
+            ExpressionEvaluator evaluator() {
+                return eqKeywordEvaluatorUnwrapped("foo");
             }
 
             @Override
@@ -1278,6 +1297,15 @@ public class EvalBenchmark {
             new Equals(Source.EMPTY, keywordField, Literal.keyword(Source.EMPTY, literal)),
             layout(keywordField)
         ).get(driverContext);
+    }
+
+    /** Same Equals as {@link #eqKeywordEvaluator} but skips dictionary-predicate wrapping. */
+    private static ExpressionEvaluator eqKeywordEvaluatorUnwrapped(String literal) {
+        FieldAttribute keywordField = keywordField();
+        Layout layout = layout(keywordField);
+        EvaluatorMapper.ToEvaluator parent = EvalMapper.toEvaluatorContext(FOLD_CONTEXT, layout, EmptyIndexedByShardId.instance(), null);
+        Equals exp = new Equals(Source.EMPTY, keywordField, Literal.keyword(Source.EMPTY, literal));
+        return ((EvaluatorMapper) exp).toEvaluator(EvalMapper.toEvaluatorContext(layout, parent)).get(driverContext);
     }
 
     private static ExpressionEvaluator neqKeywordEvaluator(String literal) {

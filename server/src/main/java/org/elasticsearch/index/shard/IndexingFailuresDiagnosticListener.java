@@ -18,7 +18,10 @@ import org.elasticsearch.index.engine.IndexOperationBatch;
 import org.elasticsearch.index.engine.InternalEngine;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 
+import java.time.Clock;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.elasticsearch.core.Strings.format;
 
@@ -27,9 +30,17 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
     private static final Logger LOGGER = LogManager.getLogger(IndexingFailuresDiagnosticListener.class);
 
     private final IndexShard indexShard;
+    private final Clock clock;
+    private AtomicLong nextWindow;
 
     public IndexingFailuresDiagnosticListener(IndexShard indexShard) {
         this.indexShard = indexShard;
+        this.clock = Clock.systemUTC();
+        this.nextWindow = new AtomicLong(getNextWindow());
+    }
+
+    private long getNextWindow() {
+        return clock.millis() + TimeUnit.HOURS.toMillis(1);
     }
 
     @Override
@@ -74,7 +85,7 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
      */
     @Override
     public void postIndexBatch(ShardId shardId, IndexOperationBatch batch, List<Engine.IndexResult> results) {
-        if (LOGGER.isDebugEnabled()) {
+        if (LOGGER.isWarnEnabled()) {
             for (int i = 0; i < results.size(); i++) {
                 Engine.IndexResult result = results.get(i);
                 if (result.getResultType() == Engine.Result.Type.FAILURE) {
@@ -95,7 +106,13 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
         if (isUserError(ex)) {
             LOGGER.trace(getMessageSupplier("index-fail", batch, i), ex);
         } else {
-            LOGGER.debug(getMessageSupplier("real-index-fail", batch, i), ex);
+            var current = clock.millis();
+            var nextExecution = getNextWindow();
+            if (current >= nextExecution && nextWindow.compareAndSet(nextExecution, getNextWindow())) {
+                LOGGER.warn(getMessageSupplier("real-index-fail", batch, i), ex);
+            } else {
+                LOGGER.debug(getMessageSupplier("real-index-fail", batch, i), ex);
+            }
         }
     }
 

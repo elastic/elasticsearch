@@ -2,9 +2,9 @@
 
 ```esql
 FROM airports
-| EVAL proximity = ROUND(DECAY(location, TO_GEOPOINT("POINT(2.3522 48.8566)"), "100km", {"type": "gauss"}), 3), // Halves the score at 100 km from Paris
-       importance = ROUND(DECAY(scalerank, 1, 4), 3) // Halves the score at a rank of 5
-| EVAL score = ROUND(proximity * importance, 3)
+| EVAL proximity = DECAY(location, TO_GEOPOINT("POINT(2.3522 48.8566)"), "100km", {"type": "gauss"}), // Halves the score at 100 km from Paris
+       importance = DECAY(scalerank, 1, 4) // Halves the score at a rank of 5
+| EVAL score = ROUND(proximity * importance, 3), proximity = ROUND(proximity, 3), importance = ROUND(importance, 3)
 | SORT score DESC, abbrev
 | KEEP abbrev, name, scalerank, proximity, importance, score
 | LIMIT 3

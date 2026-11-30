@@ -59,7 +59,12 @@ away from the origin scores 0.5, and `DECAY` works out the curve through that po
 
 The unit of `scale` and `offset` depends on the type of the value: numbers for numeric values and Cartesian points,
 time durations and periods such as `12 hours` or `7 days` for dates, and distance strings such as `"200km"` for geo
-points.
+points. For details, refer to [](/reference/query-languages/esql/functions-operators/search-functions/decay.md).
+
+This query scores employees by how close they were hired to the start of 1990. Hires within 30 days of it all score 1:
+
+:::{include} _snippets/generated/x-pack-esql/commands/examples/docs-decay.csv-spec/decayHireDate.md
+:::
 
 To test a choice before you apply it to your data, score a list of distances with
 [`ROW`](/reference/query-languages/esql/commands/row.md). With an `offset` of 5, every distance up to 5 scores 1, and
@@ -68,11 +73,29 @@ the curve then falls as before:
 :::{include} _snippets/generated/x-pack-esql/commands/examples/docs-decay.csv-spec/decayOffset.md
 :::
 
+## Combine with relevance [esql-decay-scoring-relevance]
+
+To boost search results, multiply the relevance score [`_score`](/reference/query-languages/esql/esql-metadata-fields.md)
+by `DECAY`. This query finds books by Faulkner and favors those published close to 2005. The `exp` curve with a
+`decay` of 0.25 and a `scale` of 1 keeps a quarter of the score for each year away from 2005:
+
+:::{include} _snippets/generated/x-pack-esql/commands/examples/docs-decay.csv-spec/decayBoostBooks.md
+:::
+
+The book from 2004 has the higher `_score`, but keeps only a quarter of it and ranks second.
+
+Multiplying keeps the order of documents at the same distance and scales the others down. Other combinations give
+`DECAY` a different weight:
+
+* `_score * DECAY(...)` lets the distance reduce the relevance score.
+* `_score + DECAY(...)` adds a bonus of at most 1, so the distance matters most when the relevance scores are close.
+* `_score * (1 + DECAY(...))` boosts documents near the origin by up to twice their score, and keeps the score of
+  distant documents.
+
 ## Boost recent documents [esql-decay-scoring-recent]
 
-To favor recent documents in search results, multiply the relevance score
-[`_score`](/reference/query-languages/esql/esql-metadata-fields.md) by the `DECAY` of their timestamp. Add an `offset`
-so that the newest documents all keep their full score.
+To favor recent documents in search results, multiply `_score` by the `DECAY` of their timestamp. Add an `offset` so
+that the newest documents all keep their full score.
 
 This query finds log messages about cats and favors the newest ones. The messages are a minute apart, so the query
 uses a `scale` of 1 minute and an `offset` of 30 seconds. The origin is the time of the latest message, so the results
@@ -85,14 +108,6 @@ The three messages match equally well, so their age sets the order. The `_score`
 shards in the index, but `boosted` is always `_score` times `recency`. On live data, use
 [`NOW`](/reference/query-languages/esql/functions-operators/date-time-functions/now.md) as the origin, for example
 `DECAY(@timestamp, NOW(), 7 days, {"offset": 1 day})`.
-
-Multiplying keeps the order of documents at the same distance and scales the others down. Other combinations give
-`DECAY` a different weight:
-
-* `_score * DECAY(...)` lets the distance reduce the relevance score.
-* `_score + DECAY(...)` adds a bonus of at most 1, so the distance matters most when the relevance scores are close.
-* `_score * (1 + DECAY(...))` boosts documents near the origin by up to twice their score, and keeps the score of
-  distant documents.
 
 ## Rank nearby places [esql-decay-scoring-nearby]
 

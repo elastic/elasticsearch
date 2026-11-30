@@ -876,7 +876,7 @@ public class QueryPhaseResultConsumerTests extends ESTestCase {
                 searchRequest,
                 trackingExecutor,
                 breaker,
-                reducingController(),
+                reducingController(() -> {}),
                 () -> false,
                 SearchProgressListener.NOOP,
                 4,

@@ -849,6 +849,9 @@ final class DefaultSearchContext extends SearchContext {
         if (rewriteQuery instanceof MatchAllDocsQuery == false || this.searchAfter() != null || this.size == 0) {
             return;
         }
+        if (indexService.getIndexSettings().getIndexSortConfig().containsDescendingTimestampSort() == false) {
+            return;
+        }
         // The tail skips documents before the first hit. That is wrong if the collector filters or counts hits, or if a scroll
         // page only accepts documents after the last one it returned.
         if (parsedPostFilter() != null
@@ -857,15 +860,11 @@ final class DefaultSearchContext extends SearchContext {
             || scrollContext() != null) {
             return;
         }
-        if (indexService.getIndexSettings().getIndexSortConfig().containsDescendingTimestampSort() == false) {
-            return;
-        }
-        // Only the data stream timestamp mapper makes sure that new documents have exactly one @timestamp value
+        // The data stream timestamp mapper makes sure that new documents have exactly one @timestamp value
         if (indexService.mapperService().mappingLookup().isDataStreamTimestampFieldEnabled() == false) {
             return;
         }
-        // A runtime field in the search request can shadow @timestamp. Its values are not in index sort order, so the tail could miss
-        // the top hits. The sort must read the indexed field.
+        // A runtime field can shadow @timestamp. Its values are not in index sort order, so the sort must read the indexed field.
         if (searchExecutionContext.getFieldType(DataStream.TIMESTAMP_FIELD_NAME) instanceof DateFieldMapper.DateFieldType == false) {
             return;
         }

@@ -141,10 +141,10 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
                     protected XNumericComparator<Long>.CompetitiveDISIBuilder buildCompetitiveDISIBuilder(LeafReaderContext context)
                         throws IOException {
                         if (alwaysMatchTailQuery == false || segmentSortedByDescTimestamp(context) == false
-                        // documents without a value sort last, so they can fill the end of the segment
+                        // Documents without a value sort last, so they can fill the end of the segment
                             || allDocsHaveValue(context.reader(), fieldname) == false
-                        // The segment order uses one value of a multi-valued document, the sort can use another. The data stream
-                        // timestamp mapper rejects new multi-valued documents, but older documents in the index can have many values.
+                        // The segment order uses one value of a multi-valued document, the sort can use another. The timestamp mapper 
+                        // rejects new multi-valued documents, but an index migrated into a data stream can have mulitple values.
                             || isSingleValued(context) == false) {
                             return super.buildCompetitiveDISIBuilder(context);
                         }
@@ -154,8 +154,8 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
                             @Override
                             protected void setScorer(Scorable scorer) throws IOException {
                                 // The tail holds the smallest values of the segment, so it does not need a full queue. Set it before
-                                // scoring starts: a dense match-all scorer can collect the whole segment in one call, and then an
-                                // update during collection comes too late. The caller must not need the collector to count hits.
+                                // scoring starts: a dense match-all scorer can collect the whole segment in one call, so an update
+                                // during collection comes too late. The collector must not need to count hits.
                                 doUpdateCompetitiveIterator();
                             }
 

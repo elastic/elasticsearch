@@ -57,7 +57,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -201,8 +200,8 @@ public class ExternalFieldExtractOperatorTests extends AsyncOperatorTestCase {
     protected MapMatcher extendStatusMatcher(MapMatcher mapMatcher, List<Page> input, List<Page> output) {
         return mapMatcher.entry("pages_processed", input.size())
             .entry("rows_extracted", input.stream().mapToInt(Page::getPositionCount).sum())
-            .entry("extract_nanos", greaterThanOrEqualTo(0))
-            .entry("extract_cpu_nanos", greaterThanOrEqualTo(0));
+            .entry("extract_nanos", nonNegativeIntOrLong())
+            .entry("extract_cpu_nanos", nonNegativeIntOrLong());
     }
 
     public void testReshapeAndExtract() {

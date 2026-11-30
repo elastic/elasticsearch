@@ -1544,6 +1544,27 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertTrue(col.isNull(2));
     }
 
+    /** Vectors spanning several stream pages are widened the same when a late null rewrites their FLOAT child to a union. */
+    public void testFloatArrayAcrossPagesRewriteToUnion() {
+        EscfColumnBuilder floats = builder();
+        EscfColumnBuilder doubles = builder();
+        int rows = between(2, 6);
+        for (int r = 0; r < rows; r++) {
+            float[] vector = new float[between(1000, 4096)];
+            for (int e = 0; e < vector.length; e++) {
+                vector[e] = randomFloat() * 2 - 1;
+            }
+            floats.addFloatArray(SourceValueType.FIXED_ARRAY, packedFloats(vector));
+            doubles.addArray(SourceValueType.FIXED_ARRAY, packedFloats(vector));
+        }
+        floats.addNull();
+        doubles.addNull();
+        EscfColumnData floatData = floats.finish(rows + 1);
+        EscfColumnData doubleData = doubles.finish(rows + 1);
+        assertEquals(EscfColumnKind.UNION, floatData.kind());
+        assertEquals(doubleData.data(), floatData.data());
+    }
+
     public void testFloatArrayRepeatLastRow() {
         EscfColumnBuilder b = builder();
         b.addFloatArray(SourceValueType.FIXED_ARRAY, packedFloats(7f));

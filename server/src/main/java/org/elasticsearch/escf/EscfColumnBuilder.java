@@ -902,9 +902,7 @@ public final class EscfColumnBuilder implements Releasable {
                 union.beginInlineSlot(SourceValueType.FIXED_ARRAY);
                 union.slotByte(elemType);
                 if (ab.childKind == EscfColumnKind.FLOAT) {
-                    for (int e = from; e < to; e++) {
-                        union.slotLongLE(widenedFloat(childBytes, e));
-                    }
+                    appendWidenedFloats(union, childBytes, from, to);
                 } else if (width > 0) {
                     union.slotSlice(childBytes, from * width, (to - from) * width);
                 } else {
@@ -932,17 +930,22 @@ public final class EscfColumnBuilder implements Releasable {
         BytesReference childBytes = ab.childData.bytes();
         int from = ab.rowOffsets[r];
         int to = ab.elemCount;
-        for (int e = from; e < to; e++) {
-            union.slotByte(elemType);
-            if (ab.childKind == EscfColumnKind.FLOAT) {
-                union.slotLongLE(widenedFloat(childBytes, e));
-            } else if (width > 0) {
-                union.slotSlice(childBytes, e * width, width);
-            } else {
-                int bf = ab.childOffsets[e];
-                int bt = ab.childOffsets[e + 1];
-                union.slotIntLE(bt - bf);
-                union.slotSlice(childBytes, bf, bt - bf);
+        if (ab.childKind == EscfColumnKind.FLOAT) {
+            EscfFloatColumn.forEachRawBits(childBytes.slice(from * Float.BYTES, (to - from) * Float.BYTES), bits -> {
+                union.slotByte(elemType);
+                union.slotLongLE(widen(bits));
+            });
+        } else {
+            for (int e = from; e < to; e++) {
+                union.slotByte(elemType);
+                if (width > 0) {
+                    union.slotSlice(childBytes, e * width, width);
+                } else {
+                    int bf = ab.childOffsets[e];
+                    int bt = ab.childOffsets[e + 1];
+                    union.slotIntLE(bt - bf);
+                    union.slotSlice(childBytes, bf, bt - bf);
+                }
             }
         }
         ab.childData.close();
@@ -962,19 +965,27 @@ public final class EscfColumnBuilder implements Releasable {
     }
 
     /**
-     * The raw bits of element {@code e} of a FLOAT child, widened to a double. A FLOAT child rewritten to a union keeps its
-     * elements as the DOUBLEs it held before FLOAT children existed, so that the union, and the row sizes estimated from it, are
-     * the same whichever child kind the encoder used.
+     * Appends the elements {@code [from, to)} of a FLOAT child to the open inline slot of {@code union}, widened to doubles. A FLOAT
+     * child rewritten to a union keeps its elements as the DOUBLEs it held before FLOAT children existed, so that the union, and the
+     * row sizes estimated from it, are the same whichever child kind the encoder used.
      */
-    private static long widenedFloat(BytesReference childBytes, int e) {
-        return Double.doubleToRawLongBits(Float.intBitsToFloat(childBytes.getIntLE(e * Float.BYTES)));
+    private static void appendWidenedFloats(UnionBuilder union, BytesReference childBytes, int from, int to) {
+        EscfFloatColumn.forEachRawBits(
+            childBytes.slice(from * Float.BYTES, (to - from) * Float.BYTES),
+            bits -> union.slotLongLE(widen(bits))
+        );
+    }
+
+    /** The raw bits of the double that the float with raw bits {@code bits} widens to. */
+    private static long widen(int bits) {
+        return Double.doubleToRawLongBits(Float.intBitsToFloat(bits));
     }
 
     private static byte childInlineType(byte childKind) {
         return switch (childKind) {
             case EscfColumnKind.LONG -> SourceValueType.LONG;
             case EscfColumnKind.DOUBLE -> SourceValueType.DOUBLE;
-            // A union keeps the elements of a FLOAT child widened to DOUBLEs (see widenedFloat)
+            // A union keeps the elements of a FLOAT child widened to DOUBLEs (see appendWidenedFloats)
             case EscfColumnKind.FLOAT -> SourceValueType.DOUBLE;
             case EscfColumnKind.STRING -> SourceValueType.STRING;
             case EscfColumnKind.BINARY -> SourceValueType.BINARY;

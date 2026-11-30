@@ -22,6 +22,7 @@ import org.elasticsearch.xcontent.Text;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.function.IntConsumer;
 
 /**
  * An ESCF column whose values are all {@code float}s, stored as contiguous little-endian 4-byte slots of their raw
@@ -79,6 +80,7 @@ final class EscfFloatColumn extends EscfColumn {
     /**
      * Reads the values of rows {@code [from, from + dst.length)} into {@code dst}, chunk by chunk rather than one random access
      * per row. A chunk need not hold whole slots, since a column parsed from serialized bytes starts wherever its payload does.
+     * This is the shard's per-vector read, so it keeps its own loop rather than going through {@link #forEachRawBits}.
      */
     void readFloats(int from, float[] dst) {
         int i = 0;
@@ -113,6 +115,49 @@ final class EscfFloatColumn extends EscfColumn {
         if (i != dst.length || partialBytes != 0) {
             throw new IllegalStateException("read [" + i + "] floats but expected [" + dst.length + "]");
         }
+    }
+
+    /**
+     * Passes the raw bits of each 4-byte little-endian float slot of {@code bytes} to {@code consumer}, in order, walking the bytes
+     * chunk by chunk rather than with one random access per slot, which on paged bytes is a page lookup per slot. A chunk need not
+     * hold whole slots, since a column parsed from serialized bytes starts wherever its payload does. Returns the number of slots.
+     */
+    static int forEachRawBits(BytesReference bytes, IntConsumer consumer) {
+        int count = 0;
+        // the bytes of a slot that straddles two chunks, gathered little-endian
+        int partialBits = 0;
+        int partialBytes = 0;
+        try {
+            BytesRefIterator chunks = bytes.iterator();
+            BytesRef chunk;
+            while ((chunk = chunks.next()) != null) {
+                int off = chunk.offset;
+                final int end = chunk.offset + chunk.length;
+                while (partialBytes > 0 && off < end) {
+                    partialBits |= (chunk.bytes[off++] & 0xFF) << (8 * partialBytes);
+                    if (++partialBytes == Float.BYTES) {
+                        consumer.accept(partialBits);
+                        count++;
+                        partialBits = 0;
+                        partialBytes = 0;
+                    }
+                }
+                for (; off + Float.BYTES <= end; off += Float.BYTES) {
+                    consumer.accept(ByteUtils.readIntLE(chunk.bytes, off));
+                    count++;
+                }
+                while (off < end) {
+                    partialBits |= (chunk.bytes[off++] & 0xFF) << (8 * partialBytes);
+                    partialBytes++;
+                }
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        if (partialBytes != 0) {
+            throw new IllegalStateException("float slots of [" + bytes.length() + "] bytes are not a multiple of 4");
+        }
+        return count;
     }
 
     @Override

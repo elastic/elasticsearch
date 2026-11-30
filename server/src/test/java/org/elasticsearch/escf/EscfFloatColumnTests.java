@@ -44,6 +44,18 @@ public class EscfFloatColumnTests extends ESTestCase {
         }
     }
 
+    /** {@code forEachRawBits} passes every slot in order, however the bytes are split into chunks. */
+    public void testForEachRawBitsAcrossChunkBoundaries() {
+        float[] values = randomFloats(between(0, 300));
+        List<Integer> bits = new ArrayList<>();
+        int count = EscfFloatColumn.forEachRawBits(randomlyChunked(bytes(values)), bits::add);
+        assertEquals(values.length, count);
+        assertEquals(values.length, bits.size());
+        for (int i = 0; i < values.length; i++) {
+            assertEquals("slot " + i, Float.floatToRawIntBits(values[i]), (int) bits.get(i));
+        }
+    }
+
     public void testSliceAndColumnData() {
         float[] values = randomFloats(between(2, 50));
         EscfFloatColumn column = new EscfFloatColumn(values.length, null, new BytesArray(bytes(values)));

@@ -26,6 +26,7 @@ import org.apache.lucene.codecs.TermVectorsReader;
 import org.apache.lucene.codecs.lucene104.Lucene104PostingsFormat;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.DocValuesSkipIndexType;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.FieldInfos;
@@ -60,6 +61,7 @@ import org.elasticsearch.index.codec.postings.ES812PostingsFormat;
 import org.elasticsearch.index.mapper.SyntheticIdField;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.LuceneFilesExtensions;
+import org.elasticsearch.lucene.store.DocValuesDiskUsage;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -263,6 +265,16 @@ final class IndexDiskUsageAnalyzer {
                 continue;
             }
             cancellationChecker.checkForCancellation();
+            if (reader.getDocValuesReader() instanceof DocValuesDiskUsage diskUsage) {
+                final DocValuesSizes sizes = new DocValuesSizes();
+                if (diskUsage.visitDiskUsage(field, sizes)) {
+                    stats.addDocValues(field.name, sizes.dataAndMetadataBytes);
+                    if (field.docValuesSkipIndexType() != DocValuesSkipIndexType.NONE) {
+                        stats.addDocValuesSkipper(field.name, sizes.skipperBytes);
+                    }
+                    continue;
+                }
+            }
             directory.resetBytesRead();
             switch (dvType) {
                 case NUMERIC -> iterateDocValues(maxDocs, () -> docValuesReader.getNumeric(field), NumericDocValues::longValue);
@@ -297,18 +309,51 @@ final class IndexDiskUsageAnalyzer {
                     throw new IllegalStateException("Unknown docValues type [" + dvType + "]");
                 }
             }
+            stats.addDocValues(field.name, directory.getBytesRead());
             switch (field.docValuesSkipIndexType()) {
                 case NONE -> {
                 }
                 case RANGE -> {
+                    directory.resetBytesRead();
                     var skipper = docValuesReader.getSkipper(field);
+                    int lastUpperIntervalEnd = 0;
+                    int lastTopLevel = 0;
                     while (skipper.maxDocID(0) != DocIdSetIterator.NO_MORE_DOCS) {
-                        skipper.advance(skipper.maxDocID(skipper.numLevels() - 1) + 1);
+                        final int topLevel = skipper.numLevels() - 1;
+                        lastTopLevel = topLevel;
+                        lastUpperIntervalEnd = skipper.maxDocID(topLevel);
+                        skipper.advance(skipper.maxDocID(topLevel) + 1);
                     }
+                    if (lastTopLevel > 0) {
+                        // jumping over the last upper-level interval skips the leaf records inside it, so move a fresh skipper to its last
+                        // leaf
+                        skipper = docValuesReader.getSkipper(field);
+                        skipper.advance(lastUpperIntervalEnd);
+                    }
+                    stats.addDocValuesSkipper(field.name, directory.getBytesRead());
                 }
                 default -> throw new IllegalStateException("Unknown skipper type [" + field.docValuesSkipIndexType() + "]");
             }
-            stats.addDocValues(field.name, directory.getBytesRead());
+        }
+    }
+
+    private static class DocValuesSizes implements DocValuesDiskUsage.Visitor {
+        long dataAndMetadataBytes;
+        long skipperBytes;
+
+        @Override
+        public void docValuesData(String component, long bytes) {
+            dataAndMetadataBytes += bytes;
+        }
+
+        @Override
+        public void docValuesMetadata(long bytes) {
+            dataAndMetadataBytes += bytes;
+        }
+
+        @Override
+        public void docValuesSkipperData(long bytes) {
+            skipperBytes += bytes;
         }
     }
 

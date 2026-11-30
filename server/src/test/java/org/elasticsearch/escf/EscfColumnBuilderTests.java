@@ -1544,13 +1544,22 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertTrue(col.isNull(2));
     }
 
-    /** Vectors spanning several stream pages are widened the same when a late null rewrites their FLOAT child to a union. */
+    /**
+     * Vectors spanning several stream pages are widened the same when a late null rewrites their FLOAT child to a union. The first
+     * two vectors are sized so that the second one always straddles the end of the first page.
+     */
     public void testFloatArrayAcrossPagesRewriteToUnion() {
         EscfColumnBuilder floats = builder();
         EscfColumnBuilder doubles = builder();
+        int floatsPerPage = PageCacheRecycler.BYTE_PAGE_SIZE / Float.BYTES;
         int rows = between(2, 6);
         for (int r = 0; r < rows; r++) {
-            float[] vector = new float[between(1000, 4096)];
+            int length = switch (r) {
+                case 0 -> floatsPerPage / 2 + 1;
+                case 1 -> floatsPerPage; // from the middle of the first page into the second
+                default -> between(1000, 4096);
+            };
+            float[] vector = new float[length];
             for (int e = 0; e < vector.length; e++) {
                 vector[e] = randomFloat() * 2 - 1;
             }

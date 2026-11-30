@@ -1,5 +1,6 @@
 area: Search
-issues: []
+issues:
+ - 166396
 pr: 167545
 summary: Bitmap_terms leaf execution memory usage accounting
 type: enhancement

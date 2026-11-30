@@ -2945,6 +2945,14 @@ public class StatelessCommitServiceTests extends ESTestCase {
             final var commitService = testHarness.commitService;
             final var commit = uploadSingleCommit(testHarness);
             commitService.closeShard(shardId);
+            if (randomBoolean()) {
+                // Index removal: IndicesService#removeIndex deregisters the IndexService before closing its shards
+                when(testHarness.indicesService.indexService(shardId.getIndex())).thenReturn(null);
+            } else {
+                // Shard removal: IndexService#removeShard deregisters the shard before closing it
+                final var indexService = testHarness.indicesService.indexService(shardId.getIndex());
+                when(indexService.getShardOrNull(shardId.id())).thenReturn(null);
+            }
 
             final var uploadBoundListener = new SubscribableListener<Long>();
             when(testHarness.indexShard.getActiveOperationsCount()).thenReturn(IndexShard.OPERATIONS_BLOCKED);

@@ -40,7 +40,8 @@ public class CodecService implements CodecProvider {
     /** the raw unfiltered lucene default. useful for testing */
     public static final String LUCENE_DEFAULT_CODEC = "lucene_default";
 
-    private static ElasticsearchCodec.FormatWrapper wrapper;
+    // use volatile to establish a memory barrier, not for concurrency
+    private static volatile ElasticsearchCodec.FormatWrapper wrapper;
 
     public static void setCodecWrapper(ElasticsearchCodec.FormatWrapper wrapper) {
         CodecService.wrapper = wrapper;

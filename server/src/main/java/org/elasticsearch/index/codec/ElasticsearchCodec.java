@@ -107,7 +107,8 @@ public abstract class ElasticsearchCodec extends FilterCodec {
     private final FieldInfosFormat fieldInfosFormat;
     private final StoredFieldsFormat storedFieldsFormat;
 
-    private FormatWrapper wrapper = new FormatWrapper();
+    // use volatile to establish a memory barrier, not for concurrency
+    private volatile FormatWrapper wrapper = new FormatWrapper();
 
     /**
      * @param name             the name recorded in segments this codec writes

@@ -17,6 +17,7 @@ import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.escf.EscfColumnBuilder.CollisionPolicy;
 import org.elasticsearch.simdjson.Utf8Value;
 import org.elasticsearch.sourcebatch.ArrayReader;
+import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.BytesRefRecycler;
@@ -1470,6 +1471,134 @@ public class EscfColumnBuilderTests extends ESTestCase {
     }
 
     /** Builds in SPLIT mode; scalar/union cases behave identically under MERGE. */
+    /** Arrays of floats added with {@code addFloatArray} keep their elements in a 4-byte FLOAT child, next to absent and empty rows. */
+    public void testFloatArrayKeepsFloatChild() {
+        EscfColumnBuilder b = builder();
+        b.addFloatArray(SourceValueType.FIXED_ARRAY, packedFloats(0.1f, -0f, Float.MIN_VALUE));
+        b.addAbsent();
+        b.addFloatArray(SourceValueType.UNION_ARRAY, new byte[0]); // an empty array, as the encoder packs it
+        b.addFloatArray(SourceValueType.FIXED_ARRAY, packedFloats(Float.MAX_VALUE));
+        EscfColumnData data = b.finish(4);
+        assertEquals(EscfColumnKind.ARRAY, data.kind());
+        assertEquals(EscfColumnKind.FLOAT, data.child().kind());
+        assertEquals("4 bytes per element", 4 * Float.BYTES, data.child().data().length());
+        EscfColumn col = EscfColumn.from(data);
+        assertEquals(EscfColumnKind.FLOAT, col.leafValueKind());
+        assertFloatBits(new float[] { 0.1f, -0f, Float.MIN_VALUE }, col.numericArrayAsFloats(0, 3));
+        assertEquals(List.of(0.1f, -0f, Float.MIN_VALUE), arrayFloats(col, 0));
+        assertTrue(col.isAbsent(1));
+        assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(2));
+        assertEquals(List.of(), arrayFloats(col, 2));
+        assertEquals(List.of(Float.MAX_VALUE), arrayFloats(col, 3));
+        ArrayReader r = col.getArrayValue(0);
+        assertTrue(r.next());
+        assertEquals(SourceValueType.FLOAT, r.type());
+        // read as a DOUBLE child holding the widened float reads
+        assertEquals((double) 0.1f, r.doubleValue(), 0d);
+        assertEquals(Double.toString(0.1f), r.textValue().string());
+    }
+
+    /** {@code addFloatArray} adds any array but one of floats only as {@code addArray} adds it. */
+    public void testFloatArrayOfOtherElementsIsAddedAsArray() {
+        EscfColumnBuilder longs = builder();
+        longs.addFloatArray(
+            SourceValueType.FIXED_ARRAY,
+            SourceBatchEncodeHelper.packFixedArray(SourceValueType.LONG, new long[] { 3 }, new Object[1], 1)
+        );
+        assertEquals(EscfColumnKind.LONG, longs.finish(1).child().kind());
+
+        EscfColumnBuilder doubles = builder();
+        long[] bits = { Double.doubleToRawLongBits(0.1) };
+        doubles.addFloatArray(
+            SourceValueType.FIXED_ARRAY,
+            SourceBatchEncodeHelper.packFixedArray(SourceValueType.DOUBLE, bits, new Object[1], 1)
+        );
+        assertEquals(EscfColumnKind.DOUBLE, doubles.finish(1).child().kind());
+    }
+
+    /** A FLOAT child rewritten to a union keeps its rows as inline arrays of FLOAT elements. */
+    public void testFloatArrayRewriteToUnion() {
+        EscfColumnBuilder b = builder();
+        b.addFloatArray(SourceValueType.FIXED_ARRAY, packedFloats(1.5f, 0.1f));
+        b.addFloatArray(SourceValueType.FIXED_ARRAY, packedFloats(-2f));
+        b.addNull();
+        EscfColumnData data = b.finish(3);
+        assertEquals(EscfColumnKind.UNION, data.kind());
+        EscfColumn col = EscfColumn.from(data);
+        assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(0));
+        assertEquals(List.of(1.5f, 0.1f), arrayFloats(col, 0));
+        assertEquals(List.of(-2f), arrayFloats(col, 1));
+        assertTrue(col.isNull(2));
+    }
+
+    public void testFloatArrayRepeatLastRow() {
+        EscfColumnBuilder b = builder();
+        b.addFloatArray(SourceValueType.FIXED_ARRAY, packedFloats(7f));
+        b.addFloatArray(SourceValueType.FIXED_ARRAY, packedFloats(0.25f, 0.5f));
+        b.repeatLastRow(3);
+        EscfColumnData data = b.finish(5);
+        assertEquals(EscfColumnKind.FLOAT, data.child().kind());
+        EscfColumn col = EscfColumn.from(data);
+        assertEquals(List.of(7f), arrayFloats(col, 0));
+        for (int r = 1; r < 5; r++) {
+            assertEquals("row " + r, List.of(0.25f, 0.5f), arrayFloats(col, r));
+        }
+    }
+
+    /** Element appends of raw float bits, as the scatterer copies a FLOAT child, and a mid-array element of another kind. */
+    public void testAppendFloatBits() {
+        EscfColumnBuilder b = builder();
+        b.beginArray(0);
+        b.appendFloatBits(Float.floatToRawIntBits(0.5f));
+        b.appendFloatBits(Float.floatToRawIntBits(-0.75f));
+        b.endArray();
+        b.beginArray(1);
+        b.appendFloatBits(Float.floatToRawIntBits(3f));
+        b.appendString(bytesRef("x"));
+        b.endArray();
+        EscfColumnData data = b.finish(2);
+        assertEquals(EscfColumnKind.UNION, data.kind());
+        EscfColumn col = EscfColumn.from(data);
+        assertEquals(SourceValueType.FIXED_ARRAY, col.getTypeByte(0));
+        assertEquals(List.of(0.5f, -0.75f), arrayFloats(col, 0));
+        assertEquals(SourceValueType.UNION_ARRAY, col.getTypeByte(1));
+        ArrayReader r = col.getArrayValue(1);
+        assertTrue(r.next());
+        assertEquals(SourceValueType.FLOAT, r.type());
+        assertEquals(3f, r.floatValue(), 0f);
+        assertTrue(r.next());
+        assertEquals("x", r.textValue().string());
+        assertFalse(r.next());
+    }
+
+    /** A FIXED_ARRAY of FLOAT elements as the encoder packs it: the shared type byte, then the raw LE float bits. */
+    private static byte[] packedFloats(float... values) {
+        long[] bits = new long[values.length];
+        for (int i = 0; i < values.length; i++) {
+            bits[i] = Float.floatToRawIntBits(values[i]);
+        }
+        return SourceBatchEncodeHelper.packFixedArray(SourceValueType.FLOAT, bits, new Object[values.length], values.length);
+    }
+
+    private static List<Float> arrayFloats(EscfColumn col, int row) {
+        ArrayReader r = col.getArrayValue(row);
+        List<Float> out = new ArrayList<>();
+        while (r.next()) {
+            assertEquals(SourceValueType.FLOAT, r.type());
+            out.add(r.floatValue());
+        }
+        return out;
+    }
+
+    /** Compares the raw bits, so that {@code -0f} and {@code 0f} differ. */
+    private static void assertFloatBits(float[] expected, float[] actual) {
+        assertNotNull(actual);
+        assertEquals(expected.length, actual.length);
+        for (int i = 0; i < expected.length; i++) {
+            assertEquals("element " + i, Float.floatToRawIntBits(expected[i]), Float.floatToRawIntBits(actual[i]));
+        }
+    }
+
     private static EscfColumnBuilder builder() {
         return new EscfColumnBuilder(CollisionPolicy.SPLIT);
     }

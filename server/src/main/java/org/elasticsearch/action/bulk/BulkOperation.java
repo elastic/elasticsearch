@@ -200,6 +200,7 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
         this.router = BatchRouterSet.create(
             bulkRequest,
             ShardBatchIndexer.isBatchIndexingSupported(batchIndexingEnabled, clusterService),
+            BulkBatchEncoders.supportsFloatArrayColumns(clusterService.state()),
             recycler
         );
     }

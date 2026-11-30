@@ -4648,7 +4648,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
      * {@code XContentParser#floatValue} converts a JSON number. Anything but a number is left for the row path to reject.
      *
      * <p>The coordinating node parses the elements of a vector its mapping already knows straight to float, as the row path does,
-     * so a {@code DOUBLE} element holds such a float exactly and narrowing it is exact. A vector the coordinating node did not
+     * and keeps them as {@code FLOAT} elements, or, while some node in the cluster cannot read 4-byte float elements, as
+     * {@code DOUBLE} elements that hold such a float exactly, so narrowing them is exact. A vector the coordinating node did not
      * know as one, such as one mapped dynamically by this very bulk, has its elements parsed as doubles: narrowing those rounds
      * twice, which on the rare doubles that are float midpoints may give a float one ulp off the row path's.
      */

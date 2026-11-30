@@ -107,6 +107,12 @@ public final class EscfEncoder implements SourceBatchEncoder {
      */
     private final Set<String> floatElementPaths;
 
+    /**
+     * Whether the arrays at {@link #floatElementPaths} are kept in 4-byte {@link EscfColumnKind#FLOAT} children instead of
+     * 8-byte {@code DOUBLE} ones. Only when every node that may read the batch supports that child kind.
+     */
+    private final boolean floatArrayColumns;
+
     /** Element buffers reused by every top-level array this encoder packs on the Jackson path. */
     private final SourceBatchEncodeHelper.ArrayScratch arrayScratch = new SourceBatchEncodeHelper.ArrayScratch();
 
@@ -141,9 +147,22 @@ public final class EscfEncoder implements SourceBatchEncoder {
      * @param floatElementPaths see {@link #EscfEncoder(Recycler, Set)}
      */
     public EscfEncoder(Recycler<BytesRef> recycler, boolean allowSimd, Set<String> floatElementPaths) {
+        this(recycler, allowSimd, floatElementPaths, false);
+    }
+
+    /**
+     * @param allowSimd         pass {@code false} to force the Jackson path; used by tests and benchmarks
+     * @param floatElementPaths see {@link #EscfEncoder(Recycler, Set)}
+     * @param floatArrayColumns whether to keep the elements of the arrays at {@code floatElementPaths} in a 4-byte
+     *                          {@link EscfColumnKind#FLOAT} child instead of widening them to 8-byte doubles. Pass {@code true}
+     *                          only when every node that may read the batch (the shards' primaries and replicas, and any node
+     *                          that replays their translogs) supports that child kind.
+     */
+    public EscfEncoder(Recycler<BytesRef> recycler, boolean allowSimd, Set<String> floatElementPaths, boolean floatArrayColumns) {
         this.backend = new EscfBatchBuilder(recycler);
         this.docParser = allowSimd && isSimdEnabled() ? SimdJsonParserPool.getDefault().forCurrentThread() : null;
         this.floatElementPaths = Set.copyOf(floatElementPaths);
+        this.floatArrayColumns = floatArrayColumns;
     }
 
     /** The root path of {@link #flattenObject} when array paths are tracked, or {@code null} when no path needs them. */
@@ -250,7 +269,15 @@ public final class EscfEncoder implements SourceBatchEncoder {
         try {
             EscfRowBuffer row = backend.beginRow();
             boolean rawTextMode = sink != LeafSink.NO_OP && sink.passRawText();
-            EscfDocumentHandler handler = new EscfDocumentHandler(row, backend, sink, rawTextMode, floatElementPaths, doubleBuffer);
+            EscfDocumentHandler handler = new EscfDocumentHandler(
+                row,
+                backend,
+                sink,
+                rawTextMode,
+                floatElementPaths,
+                floatArrayColumns,
+                doubleBuffer
+            );
             docParser.parseDocument(buf, offset, len, handler);
             row.finishRow();
             return true;
@@ -381,7 +408,9 @@ public final class EscfEncoder implements SourceBatchEncoder {
                 case START_ARRAY -> {
                     final boolean floatElements = path != null && floatElementPaths.contains(childPath(path, fieldName));
                     SourceBatchEncodeHelper.PackedArray arr = SourceBatchEncodeHelper.packArray(parser, arrayScratch, floatElements);
-                    int colIdx = row.arrayField(fieldName, arr.arrayType(), arr.packed());
+                    int colIdx = floatElements && floatArrayColumns
+                        ? row.floatArrayField(fieldName, arr.arrayType(), arr.packed())
+                        : row.arrayField(fieldName, arr.arrayType(), arr.packed());
                     if (firePathSink) {
                         sink.onArrayLeaf(colIdx, backend.columnPath(colIdx));
                     }

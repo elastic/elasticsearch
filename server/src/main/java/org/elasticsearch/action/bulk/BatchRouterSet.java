@@ -98,8 +98,27 @@ final class BatchRouterSet implements Releasable {
      */
     @Nullable
     static BatchRouterSet create(BulkRequest bulkRequest, boolean batchIndexingSupported, Recycler<BytesRef> recycler) {
+        return create(bulkRequest, batchIndexingSupported, false, recycler);
+    }
+
+    /**
+     * As {@link #create(BulkRequest, boolean, Recycler)}, where {@code floatArrayColumns} says whether the encoders of x-content
+     * items may keep float vector elements in 4-byte children (see {@link BulkBatchEncoders#ESCF_FLOAT_ARRAY_COLUMN}).
+     */
+    @Nullable
+    static BatchRouterSet create(
+        BulkRequest bulkRequest,
+        boolean batchIndexingSupported,
+        boolean floatArrayColumns,
+        Recycler<BytesRef> recycler
+    ) {
         if (bulkRequest.hasPreBuiltBatches() == false) {
-            BatchModeRouter xContentRouter = BatchModeRouter.createForXContent(bulkRequest, batchIndexingSupported, recycler);
+            BatchModeRouter xContentRouter = BatchModeRouter.createForXContent(
+                bulkRequest,
+                batchIndexingSupported,
+                floatArrayColumns,
+                recycler
+            );
             return xContentRouter == null ? null : new BatchRouterSet(xContentRouter, true, null);
         }
         if (batchIndexingSupported == false) {

@@ -38,6 +38,9 @@ public final class EscfRowBuffer {
     private static final int INITIAL_CAPACITY = 16;
     private static final int INITIAL_PARENT_STACK_DEPTH = 8;
 
+    /** The {@code scratchNumeric} of an array staged with {@link #floatArrayField}; arrays use no numeric value otherwise. */
+    private static final long FLOAT_ARRAY = 1;
+
     private final SourceSchema schema;
 
     private byte[] scratchType;
@@ -221,8 +224,24 @@ public final class EscfRowBuffer {
     public int arrayField(String name, byte arrayType, byte[] packed) {
         int colIdx = addLeaf(name);
         scratchType[colIdx] = arrayType;
+        scratchNumeric[colIdx] = 0;
         scratchVar[colIdx] = packed;
         return colIdx;
+    }
+
+    /**
+     * Stages a packed inline array whose number elements were parsed straight to float, which the column builder may keep in
+     * a 4-byte {@link EscfColumnKind#FLOAT} child (see {@link EscfColumnBuilder#addFloatArray}). Returns the leaf column index.
+     */
+    public int floatArrayField(String name, byte arrayType, byte[] packed) {
+        int colIdx = arrayField(name, arrayType, packed);
+        scratchNumeric[colIdx] = FLOAT_ARRAY;
+        return colIdx;
+    }
+
+    /** Whether the array staged for {@code col} was staged with {@link #floatArrayField}. */
+    boolean isFloatArray(int col) {
+        return scratchNumeric[col] == FLOAT_ARRAY;
     }
 
     byte scratchType(int col) {

@@ -1,0 +1,149 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.escf;
+
+import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.BytesRefIterator;
+import org.apache.lucene.util.FixedBitSet;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.bytes.ReleasableBytesReference;
+import org.elasticsearch.common.util.ByteUtils;
+import org.elasticsearch.plugins.internal.MeteringModel;
+import org.elasticsearch.sourcebatch.SourceValueType;
+import org.elasticsearch.xcontent.Text;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+
+/**
+ * An ESCF column whose values are all {@code float}s, stored as contiguous little-endian 4-byte slots of their raw
+ * IEEE 754 bits ({@code data.getIntLE(d * 4)}). Only the element column of an {@link EscfArrayColumn} has this kind:
+ * the encoder writes it for the arrays of fields whose elements it parses straight to float, such as {@code float}
+ * {@code dense_vector}s (see {@link EscfColumnKind#FLOAT}).
+ *
+ * <p>A value reads the same as it would from an {@link EscfDoubleColumn} holding the float widened to a double:
+ * {@link #getDoubleValue} widens it and {@link #getStringValue} renders the widened double, so readers see no difference
+ * between the two layouts.
+ */
+final class EscfFloatColumn extends EscfColumn {
+
+    private final BytesReference data;
+
+    EscfFloatColumn(int docCount, FixedBitSet validity, BytesReference data) {
+        super(docCount, validity);
+        assert data.length() == (long) docCount * Float.BYTES
+            : "float column data length " + data.length() + " != docCount * 4 = " + ((long) docCount * Float.BYTES);
+        // We do not handle lifecycle here. Unwrap to reduce indirection.
+        this.data = ReleasableBytesReference.unwrap(data);
+    }
+
+    @Override
+    public byte kind() {
+        return EscfColumnKind.FLOAT;
+    }
+
+    @Override
+    byte typeByteForPresent(int row) {
+        return SourceValueType.FLOAT;
+    }
+
+    /** The raw little-endian 4-byte slot of {@code row}: the value's {@link Float#floatToRawIntBits} bits. */
+    int rawBits(int row) {
+        return data.getIntLE(row * Float.BYTES);
+    }
+
+    @Override
+    public float getFloatValue(int row) {
+        return Float.intBitsToFloat(rawBits(row));
+    }
+
+    @Override
+    public double getDoubleValue(int row) {
+        return getFloatValue(row);
+    }
+
+    /** The canonical rendering of the value widened to a double, as an {@link EscfDoubleColumn} holding it would answer. */
+    @Override
+    public Text getStringValue(int row) {
+        return new Text(Double.toString(getDoubleValue(row)));
+    }
+
+    /**
+     * Reads the values of rows {@code [from, from + dst.length)} into {@code dst}, chunk by chunk rather than one random access
+     * per row. A chunk need not hold whole slots, since a column parsed from serialized bytes starts wherever its payload does.
+     */
+    void readFloats(int from, float[] dst) {
+        int i = 0;
+        // the bytes of a slot that straddles two chunks, gathered little-endian
+        int partialBits = 0;
+        int partialBytes = 0;
+        try {
+            BytesRefIterator chunks = data.slice(from * Float.BYTES, dst.length * Float.BYTES).iterator();
+            BytesRef chunk;
+            while ((chunk = chunks.next()) != null) {
+                int off = chunk.offset;
+                final int end = chunk.offset + chunk.length;
+                while (partialBytes > 0 && off < end) {
+                    partialBits |= (chunk.bytes[off++] & 0xFF) << (8 * partialBytes);
+                    if (++partialBytes == Float.BYTES) {
+                        dst[i++] = Float.intBitsToFloat(partialBits);
+                        partialBits = 0;
+                        partialBytes = 0;
+                    }
+                }
+                for (; off + Float.BYTES <= end; off += Float.BYTES) {
+                    dst[i++] = Float.intBitsToFloat(ByteUtils.readIntLE(chunk.bytes, off));
+                }
+                while (off < end) {
+                    partialBits |= (chunk.bytes[off++] & 0xFF) << (8 * partialBytes);
+                    partialBytes++;
+                }
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        if (i != dst.length || partialBytes != 0) {
+            throw new IllegalStateException("read [" + i + "] floats but expected [" + dst.length + "]");
+        }
+    }
+
+    @Override
+    public int sizeInBytes(int row) {
+        return isAbsent(row) ? 0 : Float.BYTES;
+    }
+
+    @Override
+    public void addSizesInBytes(int[] sizes) {
+        PresentDocIterator present = presentDocs();
+        for (int d = present.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = present.nextDoc()) {
+            sizes[d] += Float.BYTES;
+        }
+    }
+
+    @Override
+    public void addMeteredSizes(long[] sizes, MeteringModel model) {
+        final long numberBytes = model.numberBytes();
+        PresentDocIterator present = presentDocs();
+        for (int d = present.nextDoc(); d != DocIdSetIterator.NO_MORE_DOCS; d = present.nextDoc()) {
+            sizes[d] += numberBytes;
+        }
+    }
+
+    @Override
+    EscfColumn sliceInternal(int from, int count) {
+        return new EscfFloatColumn(count, windowValidity(validity, from, count), data.slice(from * Float.BYTES, count * Float.BYTES));
+    }
+
+    @Override
+    EscfColumnData toColumnData() {
+        return EscfColumnData.ofFloat(docCount, validity, data);
+    }
+}

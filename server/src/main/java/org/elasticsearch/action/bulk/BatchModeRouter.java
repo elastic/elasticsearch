@@ -122,6 +122,20 @@ final class BatchModeRouter implements Releasable {
      */
     @Nullable
     static BatchModeRouter createForXContent(BulkRequest bulkRequest, boolean batchIndexingSupported, Recycler<BytesRef> recycler) {
+        return createForXContent(bulkRequest, batchIndexingSupported, false, recycler);
+    }
+
+    /**
+     * As {@link #createForXContent(BulkRequest, boolean, Recycler)}, where {@code floatArrayColumns} is passed to the
+     * {@link BulkBatchEncoders}.
+     */
+    @Nullable
+    static BatchModeRouter createForXContent(
+        BulkRequest bulkRequest,
+        boolean batchIndexingSupported,
+        boolean floatArrayColumns,
+        Recycler<BytesRef> recycler
+    ) {
         if (batchIndexingSupported == false || bulkRequest.isSimulated() || bulkRequest.requests().isEmpty()) {
             return null;
         }
@@ -130,7 +144,7 @@ final class BatchModeRouter implements Releasable {
                 return null;
             }
         }
-        return new BatchModeRouter(new BulkBatchEncoders(recycler), recycler);
+        return new BatchModeRouter(new BulkBatchEncoders(recycler, floatArrayColumns), recycler);
     }
 
     /** The batch this router routes the rows of; {@code null} in x-content mode. */

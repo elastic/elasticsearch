@@ -129,6 +129,7 @@ public final class EscfColumnBuilder implements Releasable {
     public void hintArray(byte childKind) {
         assert childKind == EscfColumnKind.LONG
             || childKind == EscfColumnKind.DOUBLE
+            || childKind == EscfColumnKind.FLOAT
             || childKind == EscfColumnKind.STRING
             || childKind == EscfColumnKind.BINARY : "invalid array child kind: " + EscfColumnKind.name(childKind);
         if (canHint()) {
@@ -301,6 +302,32 @@ public final class EscfColumnBuilder implements Releasable {
      */
     public void addDoubleArray(long[] rawBits, int size) {
         addColumnarFixedArray(EscfColumnKind.DOUBLE, rawBits, size);
+    }
+
+    /**
+     * Adds a packed inline array whose number elements were parsed straight to float, as for a {@code float}
+     * {@code dense_vector}. An array of floats only ({@code FIXED_ARRAY} of {@link SourceValueType#FLOAT}) keeps its elements
+     * in a {@link EscfColumnKind#FLOAT} child, 4 bytes each, rather than widened to the 8-byte {@code DOUBLE}s that
+     * {@link #addArray} stores them as; any other array is added as {@link #addArray} adds it.
+     *
+     * <p>Only an encoder that knows every node reads {@link EscfColumnKind#FLOAT} children may call this.
+     */
+    public void addFloatArray(byte arrayType, byte[] packed) {
+        if (arrayType != SourceValueType.FIXED_ARRAY || packed.length == 0 || packed[0] != SourceValueType.FLOAT) {
+            addArray(arrayType, packed);
+            return;
+        }
+        int row = nextAppendRow();
+        fillGapTo(row);
+        ArrayBuilder ab = prepareColumnarArrayRow(EscfColumnKind.FLOAT);
+        if (ab != null) {
+            ab.startRow();
+            // packed is the shared type byte followed by the elements' raw LE float bits: the FLOAT child's own layout
+            ab.appendFloatBytes(packed, 1, packed.length - 1);
+        } else {
+            ((UnionBuilder) current).addInlineArray(arrayType, packed);
+        }
+        lastWrittenRow = row;
     }
 
     private void addColumnarFixedArray(byte elemKind, long[] values, int size) {
@@ -548,6 +575,22 @@ public final class EscfColumnBuilder implements Releasable {
         } else {
             byte typeByte = childKind == EscfColumnKind.LONG ? SourceValueType.LONG : SourceValueType.DOUBLE;
             appendUnionArrayElement(typeByte, bits, Double.longBitsToDouble(bits), null, 0, 0);
+        }
+    }
+
+    /**
+     * Appends a raw 32-bit float element ({@link Float#floatToRawIntBits}) to the current array row, which keeps it in a
+     * {@link EscfColumnKind#FLOAT} child. Counterpart to {@link #appendFixedBits} for that child kind.
+     */
+    public void appendFloatBits(int bits) {
+        if (current instanceof ArrayBuilder ab) {
+            if (ab.childKind() == UNSET_ARRAY_KIND || ab.childKind() == EscfColumnKind.FLOAT) {
+                ab.appendFloatBits(bits);
+                return;
+            }
+            heterogeneousArrayElement(SourceValueType.FLOAT, bits, Float.intBitsToFloat(bits), null, 0, 0);
+        } else {
+            appendUnionArrayElement(SourceValueType.FLOAT, bits, Float.intBitsToFloat(bits), null, 0, 0);
         }
     }
 
@@ -806,6 +849,8 @@ public final class EscfColumnBuilder implements Releasable {
         switch (typeByte) {
             case SourceValueType.LONG -> union.slotLongLE(longBits);
             case SourceValueType.DOUBLE -> union.slotLongLE(Double.doubleToRawLongBits(dbl));
+            // longBits carries the raw float bits, see appendFloatBits
+            case SourceValueType.FLOAT -> union.slotIntLE((int) longBits);
             case SourceValueType.STRING, SourceValueType.BINARY -> {
                 union.slotIntLE(len);
                 union.slotBytes(bytes, off, len);
@@ -844,7 +889,7 @@ public final class EscfColumnBuilder implements Releasable {
         ab.seal();
         UnionBuilder union = new UnionBuilder(recycler);
         BytesReference childBytes = ab.childData.bytes();
-        boolean fixed = ab.childKind == EscfColumnKind.LONG || ab.childKind == EscfColumnKind.DOUBLE;
+        int width = fixedWidth(ab.childKind);
         // Unresolved kind (only empty arrays/absents) never reaches the typed slot branch below.
         byte elemType = ab.childKind == UNSET_ARRAY_KIND ? 0 : childInlineType(ab.childKind);
         for (int r = 0; r < upToRow; r++) {
@@ -857,8 +902,8 @@ public final class EscfColumnBuilder implements Releasable {
             } else {
                 union.beginInlineSlot(SourceValueType.FIXED_ARRAY);
                 union.slotByte(elemType);
-                if (fixed) {
-                    union.slotSlice(childBytes, from * 8, (to - from) * 8);
+                if (width > 0) {
+                    union.slotSlice(childBytes, from * width, (to - from) * width);
                 } else {
                     for (int e = from; e < to; e++) {
                         int bf = ab.childOffsets[e];
@@ -879,15 +924,15 @@ public final class EscfColumnBuilder implements Releasable {
 
     /** Replays row {@code r} of {@code ab} into the currently-open union slot as typed elements. */
     private void replayRowAsUnionElements(UnionBuilder union, ArrayBuilder ab, int r) {
-        boolean fixed = ab.childKind == EscfColumnKind.LONG || ab.childKind == EscfColumnKind.DOUBLE;
+        int width = fixedWidth(ab.childKind);
         byte elemType = childInlineType(ab.childKind);
         BytesReference childBytes = ab.childData.bytes();
         int from = ab.rowOffsets[r];
         int to = ab.elemCount;
         for (int e = from; e < to; e++) {
             union.slotByte(elemType);
-            if (fixed) {
-                union.slotSlice(childBytes, e * 8, 8);
+            if (width > 0) {
+                union.slotSlice(childBytes, e * width, width);
             } else {
                 int bf = ab.childOffsets[e];
                 int bt = ab.childOffsets[e + 1];
@@ -899,10 +944,23 @@ public final class EscfColumnBuilder implements Releasable {
         ab.consumed = true;
     }
 
+    /**
+     * The bytes an element of a fixed-width array child of {@code childKind} takes, or {@code -1} for a variable-width (or
+     * unresolved) child. Each fixed-width child stores its elements in the inline array layout of its element type.
+     */
+    private static int fixedWidth(byte childKind) {
+        return switch (childKind) {
+            case EscfColumnKind.LONG, EscfColumnKind.DOUBLE -> Long.BYTES;
+            case EscfColumnKind.FLOAT -> Float.BYTES;
+            default -> -1;
+        };
+    }
+
     private static byte childInlineType(byte childKind) {
         return switch (childKind) {
             case EscfColumnKind.LONG -> SourceValueType.LONG;
             case EscfColumnKind.DOUBLE -> SourceValueType.DOUBLE;
+            case EscfColumnKind.FLOAT -> SourceValueType.FLOAT;
             case EscfColumnKind.STRING -> SourceValueType.STRING;
             case EscfColumnKind.BINARY -> SourceValueType.BINARY;
             default -> throw new AssertionError("not a columnar array child kind: " + EscfColumnKind.name(childKind));
@@ -1604,10 +1662,11 @@ public final class EscfColumnBuilder implements Releasable {
             repeatIntBlock(rowOffsets, count - 1, additionalCopies, blockElems);
             if (blockElems > 0) {
                 final int blockBytes;
-                if (childKind == EscfColumnKind.LONG || childKind == EscfColumnKind.DOUBLE) {
-                    // A fixed child keeps element e at byte e * 8 and never consults childOffsets, so only the
+                final int width = fixedWidth(childKind);
+                if (width > 0) {
+                    // A fixed child keeps element e at byte e * width and never consults childOffsets, so only the
                     // payload has to be replicated.
-                    blockBytes = blockElems * Long.BYTES;
+                    blockBytes = blockElems * width;
                 } else {
                     blockBytes = childDataLen - childOffsets[firstElem];
                     childOffsets = ensureIntCapacity(childOffsets, elemCount + blockElems * additionalCopies);
@@ -1667,6 +1726,34 @@ public final class EscfColumnBuilder implements Releasable {
             elemCount++;
         }
 
+        /** Appends a 4-byte element from its raw float bits. */
+        void appendFloatBits(int bits) {
+            resolveKind(EscfColumnKind.FLOAT);
+            recordElemOffset();
+            writeIntLE(childData, bits);
+            childDataLen += Float.BYTES;
+            elemCount++;
+        }
+
+        /**
+         * Appends the 4-byte elements whose raw little-endian float bits are {@code bytes[offset, offset + length)}, in one
+         * copy. {@code length} must be a multiple of 4.
+         */
+        void appendFloatBytes(byte[] bytes, int offset, int length) {
+            assert length % Float.BYTES == 0 : "float element bytes " + length + " are not a multiple of 4";
+            resolveKind(EscfColumnKind.FLOAT);
+            final int elems = length / Float.BYTES;
+            // A fixed child never consults childOffsets past its fences (see repeatLastRow), but keep them as the per-element
+            // appends do, so that every child kind has the same offsets.
+            childOffsets = ensureIntCapacity(childOffsets, elemCount + elems + 1);
+            for (int e = 0; e < elems; e++) {
+                childOffsets[elemCount + e] = childDataLen + e * Float.BYTES;
+            }
+            writeBytes(childData, bytes, offset, length);
+            childDataLen += length;
+            elemCount += elems;
+        }
+
         private void resolveKind(byte k) {
             if (childKind == UNSET_ARRAY_KIND) {
                 childKind = k;
@@ -1718,6 +1805,8 @@ public final class EscfColumnBuilder implements Releasable {
             final EscfColumnData child;
             if (childKind == EscfColumnKind.LONG || childKind == EscfColumnKind.DOUBLE) {
                 child = EscfColumnData.ofFixed64(childKind, elemCount, null, childData.moveToBytesReference());
+            } else if (childKind == EscfColumnKind.FLOAT) {
+                child = EscfColumnData.ofFloat(elemCount, null, childData.moveToBytesReference());
             } else {
                 child = EscfColumnData.ofVarWidth(
                     childKind,

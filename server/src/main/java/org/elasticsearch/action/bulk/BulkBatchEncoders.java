@@ -12,8 +12,10 @@ package org.elasticsearch.action.bulk;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
@@ -100,7 +102,16 @@ final class BulkBatchEncoders implements Releasable {
 
     private record PendingAttachment(IndexRequest indexRequest, int rowIndex) {}
 
+    /**
+     * The transport version from which a node reads ESCF batches whose ARRAY columns have a 4-byte
+     * {@link org.elasticsearch.escf.EscfColumnKind#FLOAT} child. Until every node in the cluster is on it, the encoders keep
+     * float vector elements in 8-byte {@code DOUBLE} children, which every node reads.
+     */
+    static final TransportVersion ESCF_FLOAT_ARRAY_COLUMN = TransportVersion.fromName("escf_float_array_column");
+
     private final Recycler<BytesRef> recycler;
+    /** Whether the encoders keep the elements of float vectors in 4-byte children, see {@link #ESCF_FLOAT_ARRAY_COLUMN}. */
+    private final boolean floatArrayColumns;
     private final Map<Index, IndexState> indexStates = new HashMap<>();
     private boolean disabled;
     private boolean finalized;
@@ -108,7 +119,22 @@ final class BulkBatchEncoders implements Releasable {
 
     /** Creates encoders that take their pages from {@code recycler}. */
     BulkBatchEncoders(Recycler<BytesRef> recycler) {
+        this(recycler, false);
+    }
+
+    /**
+     * Creates encoders that take their pages from {@code recycler}, keeping the elements of float vectors in 4-byte children
+     * when {@code floatArrayColumns} is set, which it may be only when every node in the cluster supports
+     * {@link #ESCF_FLOAT_ARRAY_COLUMN}.
+     */
+    BulkBatchEncoders(Recycler<BytesRef> recycler, boolean floatArrayColumns) {
         this.recycler = recycler;
+        this.floatArrayColumns = floatArrayColumns;
+    }
+
+    /** Whether every node in the cluster of {@code state} reads ESCF batches with 4-byte float array children. */
+    static boolean supportsFloatArrayColumns(ClusterState state) {
+        return state.getMinTransportVersion().supports(ESCF_FLOAT_ARRAY_COLUMN);
     }
 
     /**
@@ -167,7 +193,10 @@ final class BulkBatchEncoders implements Releasable {
         }
         IndexState state = indexStates.computeIfAbsent(
             concreteIndex,
-            idx -> new IndexState(new EscfEncoder(recycler, floatElementPaths(project.index(idx))), indexRouting.newRoutingExtractor())
+            idx -> new IndexState(
+                new EscfEncoder(recycler, true, floatElementPaths(project.index(idx)), floatArrayColumns),
+                indexRouting.newRoutingExtractor()
+            )
         );
         if (state.extractor != null) {
             state.extractor.reset();

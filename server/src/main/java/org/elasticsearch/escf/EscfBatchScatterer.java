@@ -240,6 +240,24 @@ public final class EscfBatchScatterer implements Releasable {
                     destRow[p]++;
                 }
             }
+            case EscfColumnKind.FLOAT -> {
+                // Raw 32-bit float bits via appendFloatBits, so the partitions keep the 4-byte child.
+                EscfFloatColumn floats = (EscfFloatColumn) child;
+                int elem = startElem;
+                for (int row = 0; row < docCount; row++) {
+                    int p = partitionIds[row];
+                    int elemCount = offs[base + row + 1] - offs[base + row];
+                    if (col.isPresent(row)) {
+                        builders[p].beginArray(destRow[p]);
+                        for (int e = 0; e < elemCount; e++) {
+                            builders[p].appendFloatBits(floats.rawBits(elem + e));
+                        }
+                        builders[p].endArray();
+                    }
+                    elem += elemCount;
+                    destRow[p]++;
+                }
+            }
             case EscfColumnKind.STRING, EscfColumnKind.BINARY -> {
                 // Var-width children: opaque byte payloads via a dense cursor.
                 var childCursor = ((AbstractVarColumn) child).bytesRefValuesCursor(false);

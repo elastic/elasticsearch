@@ -274,11 +274,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testSourceRelocationAndTargetRestart
   issue: https://github.com/elastic/elasticsearch/issues/153173
-- class: org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingServiceIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testCacheIsWarmedBeforeSearchShardRecoveryWhenVBCCGetsUploaded
-  issue: https://github.com/elastic/elasticsearch/issues/153406
 - class: org.elasticsearch.xpack.transform.transforms.TransformIndexerStateTests
   tasks:
   - :x-pack:plugin:transform:test
@@ -396,11 +391,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test {feature:METRICS}
   issue: https://github.com/elastic/elasticsearch/issues/156829
-- class: org.elasticsearch.xpack.transform.integration.TransformDestIndexIT
-  tasks:
-  - :x-pack:plugin:transform:qa:single-node-tests:javaRestTest
-  method: testUnattendedTransformDestIndexCreatedDuringUpdate_EmptySourceIndex_DeferValidation
-  issue: https://github.com/elastic/elasticsearch/issues/156861
 - class: org.elasticsearch.xpack.sql.qa.security.JdbcSecurityIT
   tasks:
   - :x-pack:plugin:sql:qa:server:security:with-ssl:javaRestTest
@@ -436,11 +426,6 @@ tests:
   - :server:test
   method: testMultipleSlowLoggersUseSingleLog4jLogger
   issue: https://github.com/elastic/elasticsearch/issues/157531
-- class: org.elasticsearch.xpack.ml.integration.BulkFailureRetryIT
-  tasks:
-  - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
-  method: testBulkFailureRetries
-  issue: https://github.com/elastic/elasticsearch/issues/158127
 - class: org.elasticsearch.common.LocalTimeOffsetTests
   tasks:
   - :server:test
@@ -468,11 +453,6 @@ tests:
   - :x-pack:plugin:transform:internalClusterTest
   method: testGetCheckpointTimeoutExceeded
   issue: https://github.com/elastic/elasticsearch/issues/150934
-- class: org.elasticsearch.xpack.core.ml.inference.InferenceToXContentCompressorTests
-  tasks:
-  - :x-pack:plugin:core:test
-  method: testInflateParsingTooLargeStream
-  issue: https://github.com/elastic/elasticsearch/issues/159563
 - class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardMixedOperationsIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -629,11 +609,6 @@ tests:
   - :x-pack:plugin:stateless:test
   method: testSuccessfulSnapshotWithConcurrentDynamicMappingUpdates
   issue: https://github.com/elastic/elasticsearch/issues/154731
-- class: org.elasticsearch.xpack.stateless.cache.CacheMissWaitTimeHeaderIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testCacheMissWaitTimeHeader
-  issue: https://github.com/elastic/elasticsearch/issues/165322
 - class: org.elasticsearch.xpack.sql.qa.jdbc.multi_node.MultiNodeJdbcFetchSizeIT
   tasks:
   - :x-pack:plugin:sql:qa:jdbc:v9.5.7#bwcTest
@@ -657,11 +632,6 @@ tests:
   - :x-pack:plugin:ml:internalClusterTest
   method: testDedicatedMlNode
   issue: https://github.com/elastic/elasticsearch/issues/166408
-- class: org.elasticsearch.xpack.slm.SLMSnapshotBlockingIntegTests
-  tasks:
-  - :x-pack:plugin:slm:internalClusterTest
-  method: testSnapshotFailureOnMasterStepDown
-  issue: https://github.com/elastic/elasticsearch/issues/165822
 - class: org.elasticsearch.xpack.stateless.recovery.PointInTimeRelocationIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -672,13 +642,32 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testPostWriteRefreshTimeoutDoesNotMakeOnGoingRecoveryFail
   issue: https://github.com/elastic/elasticsearch/issues/167208
-- class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
+- class: org.elasticsearch.xpack.stateless.allocation.EstimatedHeapUsageAllocationDeciderIT
   tasks:
-  - :qa:mixed-cluster:v9.4.11#yamlRestTest
-  method: test {yaml=health/10_basic/cluster health basic test}
-  issue: https://github.com/elastic/elasticsearch/issues/167269
-- class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testEstimatedHeapAllocationDecider
+  issue: https://github.com/elastic/elasticsearch/issues/167386
+- class: org.elasticsearch.indices.mapping.UpdateMappingIntegrationIT
   tasks:
-  - :qa:mixed-cluster:v9.4.11#yamlRestTest
-  method: test {yaml=health/40_diagnosis/Diagnosis}
-  issue: https://github.com/elastic/elasticsearch/issues/167271
+  - :server:internalClusterTest
+  issue: https://github.com/elastic/elasticsearch/issues/167818
+- class: org.elasticsearch.search.KnnSearchIT
+  tasks:
+  - :server:internalClusterTest
+  method: testKnnSearchWithScroll
+  issue: https://github.com/elastic/elasticsearch/issues/167828
+- class: org.elasticsearch.search.KnnSearchIT
+  tasks:
+  - :server:internalClusterTest
+  method: testQueryVectorBase64Parity
+  issue: https://github.com/elastic/elasticsearch/issues/167830
+- class: org.elasticsearch.index.codec.vectors.cluster.ByteLloydKMeansLocalTests
+  tasks:
+  - :server:test
+  method: testKMeansNeighbors
+  issue: https://github.com/elastic/elasticsearch/issues/167986
+- class: org.elasticsearch.xpack.stateless.vector.StatelessDirectIORestIT
+  tasks:
+  - :x-pack:plugin:stateless:javaRestTest
+  method: testBasicIndexAndSearchVectors
+  issue: https://github.com/elastic/elasticsearch/issues/168015

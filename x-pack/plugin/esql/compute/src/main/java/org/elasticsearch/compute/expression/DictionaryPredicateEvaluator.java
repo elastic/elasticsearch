@@ -12,6 +12,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.bytes.PagedBytesCursor;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
@@ -175,18 +176,7 @@ public final class DictionaryPredicateEvaluator implements ExpressionEvaluator {
         IntVector ordsVector = ordsBlock.asVector();
         boolean hasNullOrds = ordsVector == null && ordsBlock.mayHaveNulls();
 
-        ReferencedOrds referenced;
-        long scratch = collectScratchRamBytes(n, k);
-        boolean scratchCharged = false;
-        try {
-            driverContext.breaker().addEstimateBytesAndMaybeBreak(scratch, "dictionary-predicate-collect");
-            scratchCharged = true;
-            referenced = collectReferenced(n, k, ordsVector, ordsBlock);
-        } finally {
-            if (scratchCharged) {
-                driverContext.breaker().addWithoutBreaking(-scratch);
-            }
-        }
+        ReferencedOrds referenced = collectReferenced(n, k, ordsVector, ordsBlock);
         if (referenced == null) {
             return null;
         }
@@ -201,14 +191,18 @@ public final class DictionaryPredicateEvaluator implements ExpressionEvaluator {
         }
 
         long lookupBytes = lookupRamBytes(n, k, d);
-        if (extraWouldBreak(lookupBytes + copyRamBytes(dict, referenced))) {
-            return null;
-        }
         boolean charged = false;
         BytesRefVector copy = null;
         try {
-            driverContext.breaker().addEstimateBytesAndMaybeBreak(lookupBytes, "dictionary-predicate-ords");
+            try {
+                driverContext.breaker().addEstimateBytesAndMaybeBreak(lookupBytes, "dictionary-predicate-ords");
+            } catch (CircuitBreakingException e) {
+                return null;
+            }
             charged = true;
+            if (extraWouldBreak(copyRamBytes(dict, referenced))) {
+                return null;
+            }
             try {
                 copy = copyReferenced(dict, referenced);
             } catch (CircuitBreakingException e) {
@@ -250,29 +244,12 @@ public final class DictionaryPredicateEvaluator implements ExpressionEvaluator {
         ) + 2L * d;
     }
 
-    /** Bitset or hash-map scratch allocated by {@link #collectReferenced} before the lookup charge. */
-    private static long collectScratchRamBytes(int n, int k) {
-        int maxD = n / 2;
-        long ordsArr = RamUsageEstimator.alignObjectSize((long) Integer.BYTES * maxD + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER);
-        if (k > 2L * n) {
-            long rowDense = RamUsageEstimator.alignObjectSize((long) Integer.BYTES * n + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER);
-            long need = Math.max(16L, (long) maxD * 4 / 3);
-            int cap = (int) Math.min(1L << 30, Long.highestOneBit(need - 1) << 1);
-            long mapArr = 2 * RamUsageEstimator.alignObjectSize((long) Integer.BYTES * cap + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER);
-            return rowDense + ordsArr + mapArr;
-        }
-        int words = (k + 63) >>> 6;
-        long bits = RamUsageEstimator.alignObjectSize((long) Long.BYTES * words + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER);
-        long ordToDense = RamUsageEstimator.alignObjectSize((long) Integer.BYTES * k + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER);
-        return bits + ordsArr + ordToDense;
-    }
-
     private static long copyRamBytes(BytesRefVector dict, ReferencedOrds referenced) {
-        BytesRef scratch = new BytesRef();
+        PagedBytesCursor cursor = new PagedBytesCursor();
         long payload = 0;
         int d = referenced.size();
         for (int i = 0; i < d; i++) {
-            payload += dict.getBytesRef(referenced.ordAt(i), scratch).length;
+            payload += dict.get(referenced.ordAt(i), cursor).remaining();
         }
         return RamUsageEstimator.alignObjectSize((long) Integer.BYTES * d + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER) + RamUsageEstimator
             .alignObjectSize(payload + RamUsageEstimator.NUM_BYTES_ARRAY_HEADER);

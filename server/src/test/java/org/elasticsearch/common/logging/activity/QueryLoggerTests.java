@@ -117,8 +117,8 @@ public class QueryLoggerTests extends ESTestCase {
         enableLogger();
         when(producer.produce(any(), any(), any())).thenReturn(Optional.of(randomMessage()));
 
-        // full is the default
-        assertThat(producedFormat(), equalTo("full"));
+        // raw is the default
+        assertThat(producedFormat(), equalTo("raw"));
 
         updateVectorFormat("base64");
         assertThat(producedFormat(), equalTo("base64"));
@@ -128,7 +128,7 @@ public class QueryLoggerTests extends ESTestCase {
 
         // removing the setting restores the default
         clusterSettings.applySettings(Settings.builder().put(QueryLogger.QUERY_LOGGER_ENABLED.getKey(), true).build());
-        assertThat(producedFormat(), equalTo("full"));
+        assertThat(producedFormat(), equalTo("raw"));
     }
 
     private void updateVectorFormat(String format) {

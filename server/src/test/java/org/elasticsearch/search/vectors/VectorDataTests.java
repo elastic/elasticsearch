@@ -44,7 +44,7 @@ public class VectorDataTests extends ESTestCase {
     public void testFloatVectorFormats() throws IOException {
         VectorData vector = VectorData.fromFloats(new float[] { 1f, -1.5f });
         assertEquals("[1.0,-1.5]", vectorAsString(vector, ToXContent.EMPTY_PARAMS));
-        assertEquals("[1.0,-1.5]", vectorAsString(vector, new ToXContent.MapParams(Map.of(VectorData.TOXCONTENT_VECTOR_FORMAT, "full"))));
+        assertEquals("[1.0,-1.5]", vectorAsString(vector, new ToXContent.MapParams(Map.of(VectorData.TOXCONTENT_VECTOR_FORMAT, "raw"))));
         assertEquals("\"" + encodeToBase64(new float[] { 1f, -1.5f }) + "\"", vectorAsString(vector, BASE64_PARAMS));
         assertEquals("[]", vectorAsString(vector, ELIDED_PARAMS));
     }
@@ -62,7 +62,7 @@ public class VectorDataTests extends ESTestCase {
 
     public void testUnknownVectorFormat() {
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> VectorData.VectorFormat.fromString("bogus"));
-        assertThat(e.getMessage(), containsString("[full, base64, elided]"));
+        assertThat(e.getMessage(), containsString("[raw, base64, elided]"));
     }
 
     public void testBase64XContentRoundTrip() throws IOException {

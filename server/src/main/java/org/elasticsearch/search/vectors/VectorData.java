@@ -41,7 +41,7 @@ public record VectorData(float[] floatVector, byte[] byteVector, String stringVe
      */
     public enum VectorFormat {
         /** The vector as it is, float vectors as a JSON array of numbers and byte vectors and encoded strings as strings. */
-        FULL,
+        RAW,
         /** Float vectors as a base64 string of the big endian float bytes, about half the size of the array. Other vectors are unchanged. */
         BASE64,
         /**
@@ -67,7 +67,7 @@ public record VectorData(float[] floatVector, byte[] byteVector, String stringVe
 
         static VectorFormat fromParams(Params params) {
             String format = params.param(TOXCONTENT_VECTOR_FORMAT);
-            return format == null ? FULL : fromString(format);
+            return format == null ? RAW : fromString(format);
         }
 
         private static String[] paramValues() {
@@ -193,7 +193,7 @@ public record VectorData(float[] floatVector, byte[] byteVector, String stringVe
             switch (vectorFormat) {
                 case BASE64 -> builder.value(DecodedVector.floatsToBase64(floatVector));
                 case ELIDED -> builder.startArray().endArray();
-                case FULL -> {
+                case RAW -> {
                     builder.startArray();
                     for (float v : floatVector) {
                         builder.value(v);

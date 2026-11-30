@@ -80,10 +80,10 @@ public class QueryLogger<Context extends QueryCaptureContext> extends QuerySink<
     );
 
     // By default the vectors are written in full, as they were before the setting was added
-    static final VectorFormat DEFAULT_VECTOR_FORMAT = VectorFormat.FULL;
+    static final VectorFormat DEFAULT_VECTOR_FORMAT = VectorFormat.RAW;
 
     /**
-     * How vectors in logged queries are written: {@code full} (the default) writes them as they are, {@code base64} writes float
+     * How vectors in logged queries are written: {@code raw} (the default) writes them as they are, {@code base64} writes float
      * vectors as the base64 encoded big-endian float32 bytes, which is more compact, and leaves other vectors as they are, and
      * {@code elided} writes no vector contents at all, for any kind of vector. Only the vectors of the query DSL are covered; ES|QL named
      * parameters, ES|QL literal vectors and {@code script_score} params are logged as written.

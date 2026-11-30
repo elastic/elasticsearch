@@ -92,7 +92,8 @@ public class TsidPrefixHistogramTests extends ESTestCase {
         );
         // half the checked docs of the second partition match; the last doc of the last partition is never checked
         assertThat(histogram, equalTo(new TsidPrefixHistogram(10, new int[] { 2 }, new double[] { 10_000 }, 1, 1000, 1999, 450)));
-        assertThat(checks[0], equalTo(partitions.numPartitions() * TsidPrefixHistogramCollector.FILTER_CHECKS_PER_PARTITION));
+        // one check per series, at most 16: the partitions hold 10, 20, 10 and 5 series
+        assertThat(checks[0], equalTo(10 + 16 + 10 + 5));
     }
 
     public void testLeafChecksFilterAtTheCandidateOfEachPartition() throws IOException {

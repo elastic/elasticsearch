@@ -52,7 +52,7 @@ import java.util.Map;
  * Collects the {@link TsidPrefixHistogram} of the indices on given clusters.
  */
 public final class TsidPrefixHistogramCollector {
-    static final int FILTER_CHECKS_PER_PARTITION = 4;
+    static final int MAX_FILTER_CHECKS_PER_PARTITION = 16;
 
     private TsidPrefixHistogramCollector() {}
 
@@ -204,7 +204,7 @@ public final class TsidPrefixHistogramCollector {
                     if (supplier == null) {
                         continue;
                     }
-                    filter = DocFilter.of(supplier.get((long) partitions.numPartitions() * FILTER_CHECKS_PER_PARTITION));
+                    filter = DocFilter.of(supplier.get((long) partitions.numPartitions() * MAX_FILTER_CHECKS_PER_PARTITION));
                 }
                 TsidPrefixHistogram histogram = collectOneLeaf(
                     task,
@@ -262,16 +262,22 @@ public final class TsidPrefixHistogramCollector {
             if (doc >= endDoc) {
                 continue;
             }
-            final double ratio = filter == null ? 1 : matchRatio(metricDocs, filter, startDoc, endDoc);
-            if (ratio == 0) {
-                continue;
-            }
             final int startOrd = startDoc == lastDoc ? lastOrd : tsidOrd(tsid, startDoc, maxDoc);
             final int endOrd = tsidOrd(tsid, endDoc, maxDoc);
             lastDoc = endDoc;
             lastOrd = endOrd;
+            final int series = endOrd - startOrd;
+            final double ratio;
+            if (filter != null) {
+                ratio = matchRatio(metricDocs, filter, startDoc, endDoc, Math.min(series, MAX_FILTER_CHECKS_PER_PARTITION));
+                if (ratio == 0) {
+                    continue;
+                }
+            } else {
+                ratio = 1.0;
+            }
             prefixes[size] = partitions.prefixes()[partition];
-            seriesMillis[size++] = (endOrd - startOrd) * spanMillis * ratio;
+            seriesMillis[size++] = series * spanMillis * ratio;
         }
         if (bucketMillis > 0) {
             double totalSeriesMillis = 0;
@@ -289,14 +295,16 @@ public final class TsidPrefixHistogramCollector {
     }
 
     /**
-     * Estimates the matching share from {@link #FILTER_CHECKS_PER_PARTITION} metric docs spread across a partition. This is a
-     * better estimate than checking a single doc, and still cheap, but it can be off, mostly under-counting the matching series.
+     * Estimates the matching ratio from metric docs spread across a partition, one per prefix up to
+     * {@link #MAX_FILTER_CHECKS_PER_PARTITION}. This is a better estimate than checking a single doc,
+     * and still cheap, but it can be off, mostly over/under-counting the matching series.
      */
-    private static double matchRatio(DocIdSetIterator metricDocs, DocFilter filter, int startDoc, int endDoc) throws IOException {
+    private static double matchRatio(DocIdSetIterator metricDocs, DocFilter filter, int startDoc, int endDoc, int checks)
+        throws IOException {
         int sampled = 1;
         int matched = filter.matches(metricDocs.docID()) ? 1 : 0;
-        for (int i = 1; i < FILTER_CHECKS_PER_PARTITION; i++) {
-            int target = startDoc + (int) ((long) i * (endDoc - startDoc) / FILTER_CHECKS_PER_PARTITION);
+        for (int i = 1; i < checks; i++) {
+            int target = startDoc + (int) ((long) i * (endDoc - startDoc) / checks);
             if (target <= metricDocs.docID()) {
                 continue;
             }

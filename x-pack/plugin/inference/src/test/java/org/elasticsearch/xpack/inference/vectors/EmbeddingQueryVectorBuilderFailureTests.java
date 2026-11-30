@@ -7,29 +7,31 @@
 
 package org.elasticsearch.xpack.inference.vectors;
 
-import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.ActionRequest;
-import org.elasticsearch.action.ActionResponse;
-import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.support.PlainActionFuture;
-import org.elasticsearch.inference.InferenceStringGroupTests;
+import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
+import org.elasticsearch.inference.EndpointClusterState;
+import org.elasticsearch.inference.InferenceServiceResults;
+import org.elasticsearch.inference.InferenceStringGroup;
+import org.elasticsearch.inference.SimilarityMeasure;
+import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.inference.WeightedToken;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
-import org.elasticsearch.xpack.core.inference.action.InferenceAction;
 import org.elasticsearch.xpack.core.inference.results.EmbeddingByteResults;
+import org.elasticsearch.xpack.core.inference.results.EmbeddingFloatResults;
 import org.elasticsearch.xpack.core.inference.results.GenericDenseEmbeddingByteResults;
 import org.elasticsearch.xpack.core.inference.results.GenericDenseEmbeddingFloatResults;
 import org.elasticsearch.xpack.core.inference.results.SparseEmbeddingResults;
 import org.elasticsearch.xpack.core.ml.inference.results.MlDenseEmbeddingResults;
 import org.elasticsearch.xpack.core.ml.inference.results.TextExpansionResults;
+import org.elasticsearch.xpack.inference.queries.MockInferenceClient;
+import org.elasticsearch.xpack.inference.queries.MockInferenceGenerator;
 import org.junit.After;
 import org.junit.Before;
 
 import java.util.List;
-import java.util.function.Supplier;
+import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
 
@@ -46,47 +48,20 @@ public class EmbeddingQueryVectorBuilderFailureTests extends ESTestCase {
         threadPool.shutdownNow();
     }
 
-    private static class MockClient extends NoOpClient {
-        private final Supplier<InferenceAction.Response> responseSupplier;
-
-        MockClient(ThreadPool threadPool, Supplier<InferenceAction.Response> responseSupplier) {
-            super(threadPool);
-            this.responseSupplier = responseSupplier;
-        }
-
-        @Override
-        @SuppressWarnings("unchecked")
-        protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
-            ActionType<Response> action,
-            Request request,
-            ActionListener<Response> listener
-        ) {
-            listener.onResponse((Response) responseSupplier.get());
-        }
-    }
-
     public void testEmptyResults_ThrowsIllegalStateException() {
-        var queryVectorBuilder = createTestInstance();
         var emptyResults = new GenericDenseEmbeddingFloatResults(List.of());
 
-        final var client = new MockClient(threadPool, () -> new InferenceAction.Response(emptyResults));
-        PlainActionFuture<float[]> future = new PlainActionFuture<>();
-        queryVectorBuilder.buildVector(client, future);
-
+        var future = buildVectorWithResults(randomAlphaOfLength(8), emptyResults);
         var exception = expectThrows(IllegalStateException.class, () -> future.actionGet(TEST_REQUEST_TIMEOUT));
         assertThat(exception.getMessage(), equalTo("the query embedding response contains no results"));
     }
 
     public void testMultipleNonFloatResults_ThrowsIllegalArgumentException() {
-        var queryVectorBuilder = createTestInstance();
         var multipleResults = new GenericDenseEmbeddingByteResults(
             List.of(new EmbeddingByteResults.Embedding(new byte[] { 1 }), new EmbeddingByteResults.Embedding(new byte[] { 2 }))
         );
 
-        final var client = new MockClient(threadPool, () -> new InferenceAction.Response(multipleResults));
-        PlainActionFuture<float[]> future = new PlainActionFuture<>();
-        queryVectorBuilder.buildVector(client, future);
-
+        var future = buildVectorWithResults(randomAlphaOfLength(8), multipleResults);
         var exception = expectThrows(IllegalArgumentException.class, () -> future.actionGet(TEST_REQUEST_TIMEOUT));
         assertThat(
             exception.getMessage(),
@@ -97,15 +72,11 @@ public class EmbeddingQueryVectorBuilderFailureTests extends ESTestCase {
     }
 
     public void testReceivingSparseEmbeddingResults_ThrowsIllegalStateException() {
-        var queryVectorBuilder = createTestInstance();
         var sparseResults = new SparseEmbeddingResults(
             List.of(new SparseEmbeddingResults.Embedding(List.of(new WeightedToken("token", 0.1f)), false))
         );
 
-        final var client = new MockClient(threadPool, () -> new InferenceAction.Response(sparseResults));
-        PlainActionFuture<float[]> future = new PlainActionFuture<>();
-        queryVectorBuilder.buildVector(client, future);
-
+        var future = buildVectorWithResults(randomAlphaOfLength(8), sparseResults);
         var exception = expectThrows(IllegalStateException.class, () -> future.actionGet(TEST_REQUEST_TIMEOUT));
         assertThat(
             exception.getMessage(),
@@ -119,7 +90,52 @@ public class EmbeddingQueryVectorBuilderFailureTests extends ESTestCase {
         );
     }
 
-    private static EmbeddingQueryVectorBuilder createTestInstance() {
-        return new EmbeddingQueryVectorBuilder(randomAlphaOfLength(4), InferenceStringGroupTests.createRandom(), null);
+    public void testDifferingEmbeddingDimensions_ThrowsIllegalStateException() {
+        String inferenceId = randomAlphaOfLength(8);
+        var differingDimensions = new GenericDenseEmbeddingFloatResults(
+            List.of(
+                new EmbeddingFloatResults.Embedding(new float[] { 1.0f, 0.0f }),
+                new EmbeddingFloatResults.Embedding(new float[] { 1.0f, 0.0f, 0.0f })
+            )
+        );
+
+        var future = buildVectorWithResults(inferenceId, differingDimensions);
+        var exception = expectThrows(IllegalStateException.class, () -> future.actionGet(TEST_REQUEST_TIMEOUT));
+        assertThat(
+            exception.getMessage(),
+            equalTo("Embeddings returned by inference ID [" + inferenceId + "] have differing dimensions [2] and [3]")
+        );
+    }
+
+    /**
+     * Runs {@link EmbeddingQueryVectorBuilder#buildVector} against an embedding endpoint that responds to every request with the given
+     * results.
+     */
+    private PlainActionFuture<float[]> buildVectorWithResults(String inferenceId, InferenceServiceResults results) {
+        Map<String, EndpointClusterState> endpoints = Map.of(
+            inferenceId,
+            new EndpointClusterState(
+                null,
+                TaskType.EMBEDDING,
+                2,
+                randomFrom(SimilarityMeasure.values()),
+                DenseVectorFieldMapper.ElementType.FLOAT
+            )
+        );
+
+        // The input does not affect the canned results
+        MockInferenceGenerator generator = new MockInferenceGenerator(endpoints) {
+            @Override
+            public InferenceServiceResults generateServiceResults(String inferenceId, String input) {
+                return results;
+            }
+        };
+
+        var client = new MockInferenceClient(threadPool, endpoints, Map.of(), generator);
+        var builder = new EmbeddingQueryVectorBuilder(inferenceId, new InferenceStringGroup(randomAlphaOfLength(10)), null);
+
+        PlainActionFuture<float[]> future = new PlainActionFuture<>();
+        builder.buildVector(client, future);
+        return future;
     }
 }

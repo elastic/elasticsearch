@@ -80,6 +80,10 @@ public class CsvLoadAllUnmappedKeywordIT extends CsvIT {
         "line \\d+:\\d+(?: \\(in view \\[[^\\]]*]\\))?: unmapped_fields=\"LOAD_ALL\" only supports the FROM, .* and subquery commands; "
             + "\\[([^\\]]+)] is not supported yet"
     );
+    /** The verifier rejects a JOIN on a subquery under any non-default unmapped_fields with a message of its own. */
+    private static final Pattern UNSUPPORTED_SUBQUERY_JOIN_PROBLEM_PATTERN = Pattern.compile(
+        "line \\d+:\\d+(?: \\(in view \\[[^\\]]*]\\))?: JOIN on a subquery is not supported with unmapped_fields=\"(?i:load_all)\""
+    );
     private static final Pattern FULL_TEXT_FUNCTION_PATTERN = Pattern.compile(
         "(?i)\\b(KQL|QSTR|MATCH_PHRASE|MATCH)\\s*\\(|\\bMATCH\\b|\\w+\\s*:\\s*\""
     );
@@ -144,21 +148,6 @@ public class CsvLoadAllUnmappedKeywordIT extends CsvIT {
             Pattern.compile(
                 "Found 1 problem\\nline \\d+:\\d+: Plan \\[Aggregate\\[\\[gender\\{f}#\\d+],\\[COUNT\\(x\\{r}#\\d+,true\\[BOOLEAN],"
                     + "PT0S\\[TIME_DURATION]\\) AS y#\\d+, x\\{r}#\\d+]]] optimized incorrectly due to missing references \\[x\\{r}#\\d+]"
-            )
-        ),
-        // Remove when fixed: LOOKUP JOIN whose left join key is unmapped fails with "ambiguous reference"
-        new KnownError(
-            "https://github.com/elastic/elasticsearch/issues/165755",
-            "multi_column_joinable",
-            "name_str",
-            Set.of(
-                "lookup-join-expression.lookupJoinOnSameLeftFieldTwice",
-                "lookup-join-expression.lookupJoinOnSameFieldTwiceWithOrNot",
-                "lookup-join-expression.lookupJoinOnSameFieldWithPushableRightFilterAfter"
-            ),
-            VerificationException.class,
-            Pattern.compile(
-                "Found ambiguous reference to \\[other2]; matches any of \\[line \\d+:\\d+ \\[other2], line \\d+:\\d+ \\[other2]]"
             )
         )
     );
@@ -304,10 +293,15 @@ public class CsvLoadAllUnmappedKeywordIT extends CsvIT {
         String command = null;
         for (String problem : lines.subList(1, lines.size())) {
             Matcher unsupported = UNSUPPORTED_COMMAND_PROBLEM_PATTERN.matcher(problem);
-            if (unsupported.matches() == false) {
+            final String problemCommand;
+            if (unsupported.matches()) {
+                problemCommand = unsupported.group(1);
+            } else if (UNSUPPORTED_SUBQUERY_JOIN_PROBLEM_PATTERN.matcher(problem).matches()) {
+                problemCommand = "JOIN on a subquery";
+            } else {
                 return null;
             }
-            command = command == null ? unsupported.group(1) : command;
+            command = command == null ? problemCommand : command;
         }
         return command;
     }

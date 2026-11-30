@@ -373,16 +373,17 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
 
     /**
      * If all shards of the search belong to local indices that were deleted mid-search, return an {@link IndexNotFoundException} (404).
-     * This is skipped when the request's {@link IndicesOptions} would make a search started after the delete succeed without hits.
+     * This is skipped when the request's {@link IndicesOptions} would make a search started after the delete succeed without hits, or when
+     * some shards were skipped, as the can-match phase found their indices to exist.
      *
-     * @param failures the reported shard failures. The shards without a reported failure, which were canceled because another shard
-     *                 failed, also have to belong to deleted indices.
+     * @param failures the reported shard failures.
      * @return the exception to return to the caller, or {@code null} if the failures must be reported as usual
      */
     @Nullable
     private IndexNotFoundException indexDeletedDuringSearch(List<ShardSearchFailure> failures) {
         final Predicate<Index> indexExists = localIndexExists;
         if (indexExists == null
+            || skippedCount > 0
             || failures.isEmpty()
             || request.pointInTimeBuilder() != null
             || indicesOptionsTolerateMissingIndices(request.indicesOptions(), request.indices())) {
@@ -400,7 +401,7 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
                 reported.add(target.getShardId());
                 deleted = target.getShardId().getIndex();
             }
-            // unreported shards (i.e. canceled / not attempted)
+            // shards without a reported failure, i.e. canceled because another shard failed.
             for (SearchShardIterator shardIt : shardIterators) {
                 if (reported.contains(shardIt.shardId()) == false) {
                     if (shardIt.getClusterAlias() != null || indexExists.test(shardIt.shardId().getIndex())) {
@@ -486,9 +487,8 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
                 // check if there are actual failures in the atomic array since
                 // successful retries can reset the failures to null
                 if (shardSearchFailures.isEmpty() == false) {
-                    // every attempted shard (i.e. not skipped) either has a reported failure or was canceled (the canceled ones are the
-                    // unreported shards)
-                    if (skippedCount == 0 && results.getSuccessfulResults().findAny().isEmpty()) {
+                    // every attempted shard (i.e. not skipped) either has a reported failure or was canceled.
+                    if (results.getSuccessfulResults().findAny().isEmpty()) {
                         final IndexNotFoundException deletedIndex = indexDeletedDuringSearch(shardSearchFailures);
                         if (deletedIndex != null) {
                             failBecauseIndexWasDeleted(currentPhase, deletedIndex);

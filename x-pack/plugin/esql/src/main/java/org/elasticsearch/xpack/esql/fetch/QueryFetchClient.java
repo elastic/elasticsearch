@@ -18,6 +18,7 @@ import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.plugin.FailedComputeUsageHeader;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -129,8 +130,8 @@ public final class QueryFetchClient {
             @Override
             public void onFailure(Exception e) {
                 try {
-                    // the failure fails the query through the fetch operator, so the drivers complete without counters
-                    drivers.onResponse(DriverCompletionInfo.EMPTY);
+                    // the failure fails the query through the fetch operator, so the drivers complete with what its header reports
+                    drivers.onResponse(FailedComputeUsageHeader.take(threadContext));
                 } finally {
                     listener.onFailure(e);
                 }

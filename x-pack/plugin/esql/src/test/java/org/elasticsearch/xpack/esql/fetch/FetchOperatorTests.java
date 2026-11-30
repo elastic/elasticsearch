@@ -42,6 +42,7 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.SearchContextMissingException;
 import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.search.internal.ShardSearchContextId;
+import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
@@ -58,6 +59,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
+import org.elasticsearch.xpack.esql.plugin.FailedComputeUsageHeader;
 import org.junit.After;
 import org.junit.Before;
 
@@ -71,6 +73,7 @@ import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import static org.hamcrest.Matchers.contains;
@@ -99,6 +102,7 @@ public class FetchOperatorTests extends ComputeTestCase {
 
     private ThreadPool threadPool;
     private BlockFactory blockFactory;
+    private QueryScheduler queryScheduler;
     private MockTransportService coordinator;
     private final List<DataNode> dataNodes = new ArrayList<>();
     private ClusterService clusterService;
@@ -134,6 +138,7 @@ public class FetchOperatorTests extends ComputeTestCase {
     public void startNodes() {
         threadPool = new TestThreadPool(getTestName());
         blockFactory = blockFactory();
+        queryScheduler = new QueryScheduler(System::nanoTime, blockFactory.breaker());
         coordinator = startTransport("coordinator");
         DiscoveryNodes.Builder nodes = DiscoveryNodes.builder()
             .add(coordinator.getLocalNode())
@@ -209,6 +214,69 @@ public class FetchOperatorTests extends ComputeTestCase {
             operator.close();
             awaitResponses(driverContext);
         }
+    }
+
+    /**
+     * The pages the coordinator received charge the query, those of every node at once, until they are released.
+     */
+    public void testThePagesOfEveryNodeChargeTheQuery() throws Exception {
+        List<Page> received = new ArrayList<>();
+        try {
+            long ofOneNode = 0;
+            // the same documents of one shard of each node, so the responses have the same size
+            List<DocOrigin> oneOfEachNode = List.of(origins.get(0), origins.get(2), origins.get(3));
+            for (int n = 0; n < oneOfEachNode.size(); n++) {
+                PlainActionFuture<List<Page>> future = new PlainActionFuture<>();
+                fetchOneShard(dataNodes.get(n), oneOfEachNode.get(n), future.map(FetchResponse::takePages));
+                received.addAll(future.actionGet(TimeValue.timeValueSeconds(10)));
+                if (n == 0) {
+                    ofOneNode = queryScheduler.memoryBytes(queryId());
+                    assertThat(ofOneNode, greaterThan(0L));
+                }
+            }
+            assertThat(queryScheduler.memoryBytes(queryId()), equalTo(oneOfEachNode.size() * ofOneNode));
+        } finally {
+            received.forEach(Page::releaseBlocks);
+        }
+        // the parts of the requests closed and no page is left
+        assertBusy(() -> assertThat(queryScheduler.queries(), equalTo(0)));
+    }
+
+    /**
+     * The peak memory a node reports with its failure goes to the query, and doesn't stay in the response headers, which
+     * would reach the client.
+     */
+    public void testAFailedRequestReportsItsPeakMemory() throws Exception {
+        DataNode node = dataNodes.get(1);
+        node.rejects = true;
+        node.failedPeakMemoryBytes = between(1, 1000);
+        ThreadContext threadContext = threadPool.getThreadContext();
+        AtomicReference<DriverCompletionInfo> left = new AtomicReference<>();
+        PlainActionFuture<FetchResponse> future = new PlainActionFuture<>();
+        fetchOneShard(node, origins.get(2), future.delegateResponse((l, e) -> {
+            left.set(FailedComputeUsageHeader.take(threadContext));
+            l.onFailure(e);
+        }));
+        expectThrows(Exception.class, () -> future.actionGet(TimeValue.timeValueSeconds(10)));
+        assertThat(drivers.completed, hasSize(1));
+        assertThat(drivers.completed.getFirst().peakMemoryBytes(), equalTo(node.failedPeakMemoryBytes));
+        assertThat(left.get(), equalTo(DriverCompletionInfo.EMPTY));
+        assertBusy(() -> assertThat(queryScheduler.queries(), equalTo(0)));
+    }
+
+    private void fetchOneShard(DataNode node, DocOrigin origin, ActionListener<FetchResponse> listener) {
+        FetchRequest.ShardDocs docs = new FetchRequest.ShardDocs(
+            origin.shardId(),
+            origin.contextId(),
+            true,
+            new int[] { 0, 0, 1 },
+            new int[] { 1, 2, 3 }
+        );
+        client().fetch(node.transport.getLocalNode(), List.of(docs), FETCHED, listener);
+    }
+
+    private TaskId queryId() {
+        return new TaskId(coordinator.getLocalNode().getId(), rootTask.getId());
     }
 
     /**
@@ -534,10 +602,11 @@ public class FetchOperatorTests extends ComputeTestCase {
     }
 
     /**
-     * Sends a request the way {@link FetchService} does, reading the response into the block factory of the driver.
+     * Sends a request the way {@link FetchService} does, reading the response into the memory of the query.
      */
     private void send(DiscoveryNode target, FetchRequest request, Task parentTask, ActionListener<FetchResponse> listener) {
-        FetchService.sendFetch(coordinator, blockFactory, target, request, parentTask, listener);
+        QueryScheduler.QueryPart part = queryScheduler.part(queryId(), rootTask.getId());
+        FetchService.sendFetch(coordinator, blockFactory, blockFactory.bigArrays(), part, target, request, parentTask, listener);
     }
 
     private MockTransportService startTransport(String name) {
@@ -577,6 +646,8 @@ public class FetchOperatorTests extends ComputeTestCase {
         private volatile ShardSearchContextId missingContext;
         /** Its requests fail with a rejection. */
         private volatile boolean rejects;
+        /** The peak memory its rejections report. */
+        private volatile long failedPeakMemoryBytes;
 
         DataNode(String name) {
             this.name = name;
@@ -612,6 +683,10 @@ public class FetchOperatorTests extends ComputeTestCase {
             }
             threadPool.getThreadContext().addResponseHeader("X-Fetched-By", name);
             if (rejects) {
+                FailedComputeUsageHeader.write(
+                    threadPool.getThreadContext(),
+                    DriverCompletionInfo.EMPTY.withPeakMemory(failedPeakMemoryBytes)
+                );
                 channel.sendResponse(new IllegalStateException("rejected by [" + name + "]"));
                 return;
             }

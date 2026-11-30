@@ -34,7 +34,7 @@ import java.util.function.LongBinaryOperator;
  * {@link #SEARCH_LOAD_NAME}, so that a coordinator that reads only the other counters still reads them, and so does the peak
  * memory, {@link #PEAK_MEMORY_NAME}. Several values of a header add up, except for the peak memory, which takes the highest.
  */
-final class FailedComputeUsageHeader {
+public final class FailedComputeUsageHeader {
     private static final Logger logger = LogManager.getLogger(FailedComputeUsageHeader.class);
 
     static final String NAME = "X-Elasticsearch-Esql-Failed-Compute-Usage";
@@ -57,7 +57,7 @@ final class FailedComputeUsageHeader {
      * Adds {@code usage} to the response headers of the current context, to be sent with the response that is sent from it. Does
      * nothing for the counters that are all zero.
      */
-    static void write(ThreadContext threadContext, DriverCompletionInfo usage) {
+    public static void write(ThreadContext threadContext, DriverCompletionInfo usage) {
         write(
             threadContext,
             NAME,
@@ -91,7 +91,7 @@ final class FailedComputeUsageHeader {
      * Removes the headers from the response headers of the current context and returns what they carried, combined if there are
      * several, or {@link DriverCompletionInfo#EMPTY} if there is none. Always removes them, also when they cannot be read.
      */
-    static DriverCompletionInfo take(ThreadContext threadContext) {
+    public static DriverCompletionInfo take(ThreadContext threadContext) {
         long[] sum = take(threadContext, NAME, FIELDS, Long::sum);
         long[] searchLoad = take(threadContext, SEARCH_LOAD_NAME, SEARCH_LOAD_FIELDS, Long::sum);
         long[] peakMemory = take(threadContext, PEAK_MEMORY_NAME, PEAK_MEMORY_FIELDS, Math::max);

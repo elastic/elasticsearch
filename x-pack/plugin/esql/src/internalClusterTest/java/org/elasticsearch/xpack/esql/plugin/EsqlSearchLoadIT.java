@@ -11,6 +11,7 @@ import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.TaskExecutionTimeTrackingEsThreadPoolExecutor;
+import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexModule;
 import org.elasticsearch.index.IndexService;
@@ -24,10 +25,13 @@ import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.action.AbstractExternalDataSourceIT;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
+import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
+import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.action.StreamQueryTestUtils;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.fetch.FetchService;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -37,6 +41,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
@@ -44,6 +50,7 @@ import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQuery
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
@@ -113,6 +120,47 @@ public class EsqlSearchLoadIT extends AbstractExternalDataSourceIT {
      * all the docs they match, since a driver that finishes early can run outside the pools.
      */
     public void testDataNodeTasksChargeTheShardsTheyRead() throws Exception {
+        assertDataNodeTasksChargeTheShardsTheyRead(
+            () -> syncEsqlQueryRequest(
+                randomFrom(
+                    "FROM read | STATS c = COUNT(*) BY k",
+                    "FROM read | SORT v DESC | LIMIT 10",
+                    "FROM read | WHERE v > 100 | KEEP k, v | LIMIT 1000"
+                )
+            ),
+            response -> {}
+        );
+    }
+
+    /**
+     * Like {@link #testDataNodeTasksChargeTheShardsTheyRead}, with the fetch phase: the drivers that load the fetched
+     * columns on the data node, and the fetch request that opens the shards for them on the search pool, charge the
+     * shards they read too.
+     */
+    public void testFetchTasksChargeTheShardsTheyRead() throws Exception {
+        assumeTrue("the fetch phase needs its feature flag", EsqlFlags.FETCH_PHASE_FEATURE_FLAG.isEnabled());
+        QueryPragmas fetchPhase = new QueryPragmas(Settings.builder().put(QueryPragmas.FETCH_PHASE.getKey(), true).build());
+        assertDataNodeTasksChargeTheShardsTheyRead(
+            () -> syncEsqlQueryRequest("FROM read METADATA _source | SORT v DESC | LIMIT 10 | KEEP v, _source").acceptedPragmaRisks(true)
+                .pragmas(fetchPhase)
+                .profile(true),
+            response -> assertThat(
+                "the query fetched",
+                response.profile().drivers().stream().map(DriverProfile::description).toList(),
+                hasItem(FetchService.DESCRIPTION)
+            )
+        );
+    }
+
+    /**
+     * Runs a few queries from {@code requests} on a coordinating only node against an index of a data node, and checks
+     * that every task of the worker pool of the data node charges the shards of that index, and that what the worker and
+     * the search pools charged goes to the shards once.
+     *
+     * @param checkResponse more checks of each response
+     */
+    private void assertDataNodeTasksChargeTheShardsTheyRead(Supplier<EsqlQueryRequest> requests, Consumer<EsqlQueryResponse> checkResponse)
+        throws Exception {
         String dataNode = internalCluster().startNode();
         String coordinator = internalCluster().startCoordinatingOnlyNode(Settings.EMPTY);
         assertAcked(prepareCreate("read").setSettings(indexSettings(between(2, 4), 0)).setMapping("k", "type=keyword", "v", "type=long"));
@@ -132,12 +180,8 @@ public class EsqlSearchLoadIT extends AbstractExternalDataSourceIT {
         long reported = 0;
 
         for (int i = between(1, 5); i > 0; i--) {
-            String query = randomFrom(
-                "FROM read | STATS c = COUNT(*) BY k",
-                "FROM read | SORT v DESC | LIMIT 10",
-                "FROM read | WHERE v > 100 | KEEP k, v | LIMIT 1000"
-            );
-            try (var response = client(coordinator).execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(query)).actionGet()) {
+            try (var response = client(coordinator).execute(EsqlQueryAction.INSTANCE, requests.get()).actionGet()) {
+                checkResponse.accept(response);
                 assertThat(response.searchLoad().loadNanos(), greaterThan(0L));
                 assertThat(response.searchLoad().cpuNanos(), lessThanOrEqualTo(response.searchLoad().loadNanos()));
                 reported += response.searchLoad().loadNanos();

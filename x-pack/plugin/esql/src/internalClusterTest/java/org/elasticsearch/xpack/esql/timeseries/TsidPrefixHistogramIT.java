@@ -17,6 +17,9 @@ import org.elasticsearch.action.support.ActiveShardCount;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.transport.TransportService;
@@ -93,30 +96,53 @@ public class TsidPrefixHistogramIT extends AbstractEsqlIntegTestCase {
 
     public void testCollectStats() {
         // both indices hold every host over the same time range, so each host counts once per index
-        TsidPrefixHistogram all = collectStats(METRICS, 0);
+        TsidPrefixHistogram all = collectStats(METRICS, null, Long.MIN_VALUE, Long.MAX_VALUE, 0);
         assertThat(all.minTimestamp(), equalTo(START));
         assertThat(all.maxTimestamp(), equalTo(START + (POINTS - 1) * 1000L));
         assertThat(all.estimatedSeries(), equalTo(2L * HOSTS));
 
-        TsidPrefixHistogram cpu = collectStats(List.of("cpu"), 0);
+        TsidPrefixHistogram cpu = collectStats(List.of("cpu"), null, Long.MIN_VALUE, Long.MAX_VALUE, 0);
         // all hosts share the first tsid byte, so a memory host sharing a prefix cell with a cpu host counts too
         assertThat(cpu.estimatedSeries(), greaterThanOrEqualTo((long) HOSTS));
         assertThat(cpu.estimatedSeries(), lessThan(all.estimatedSeries()));
 
         // every series reports in four 5s buckets; the estimate stays within two extra buckets per series
         long groups = 4L * 2 * HOSTS;
-        TsidPrefixHistogram buckets = collectStats(METRICS, 5000);
+        TsidPrefixHistogram buckets = collectStats(METRICS, null, Long.MIN_VALUE, Long.MAX_VALUE, 5000);
         assertThat(buckets.estimatedGroups(5000), greaterThanOrEqualTo(groups));
         assertThat(buckets.estimatedGroups(5000), lessThanOrEqualTo(groups + 2 * 2L * HOSTS));
 
-        TsidPrefixHistogram missing = collectStats(List.of("unknown"), 0);
+        TsidPrefixHistogram missing = collectStats(List.of("unknown"), null, Long.MIN_VALUE, Long.MAX_VALUE, 0);
         assertThat(missing.totalPrefixes(), equalTo(0));
         assertThat(missing.estimatedSeries(), equalTo(0L));
 
-        TsidPrefixHistogram clipped = collectStats(METRICS, START + 5000, START + 10_000, 0);
+        TsidPrefixHistogram clipped = collectStats(METRICS, null, START + 5000, START + 10_000, 0);
         assertThat(clipped.minTimestamp(), equalTo(START + 5000));
         assertThat(clipped.maxTimestamp(), equalTo(START + 10_000));
         assertThat(clipped.estimatedSeries(), equalTo(2L * HOSTS));
+    }
+
+    public void testCollectStatsWithFilter() {
+        TsidPrefixHistogram all = collectStats(METRICS, null, Long.MIN_VALUE, Long.MAX_VALUE, 0);
+        TsidPrefixHistogram everyHost = collectStats(
+            METRICS,
+            QueryBuilders.prefixQuery("host", "host-"),
+            Long.MIN_VALUE,
+            Long.MAX_VALUE,
+            0
+        );
+        assertThat(everyHost.estimatedSeries(), equalTo(all.estimatedSeries()));
+        TsidPrefixHistogram oneHost = collectStats(METRICS, QueryBuilders.termQuery("host", "host-0"), Long.MIN_VALUE, Long.MAX_VALUE, 0);
+        assertThat(oneHost.totalPrefixes(), greaterThanOrEqualTo(1));
+        assertThat(oneHost.estimatedSeries(), lessThan(all.estimatedSeries()));
+        TsidPrefixHistogram noHost = collectStats(
+            METRICS,
+            QueryBuilders.termQuery("host", "no-such-host"),
+            Long.MIN_VALUE,
+            Long.MAX_VALUE,
+            0
+        );
+        assertThat(noHost.totalPrefixes(), equalTo(0));
     }
 
     public void testUnassignedShardIsReported() {
@@ -138,6 +164,7 @@ public class TsidPrefixHistogramIT extends AbstractEsqlIntegTestCase {
         TsidPrefixHistogramResponse response = collect(
             new String[] { "ts-1", "ts-unassigned" },
             METRICS,
+            null,
             Long.MIN_VALUE,
             Long.MAX_VALUE,
             0
@@ -149,12 +176,14 @@ public class TsidPrefixHistogramIT extends AbstractEsqlIntegTestCase {
         assertThat(response.histogram().estimatedSeries(), equalTo((long) HOSTS));
     }
 
-    private TsidPrefixHistogram collectStats(List<String> metricFields, long bucketMillis) {
-        return collectStats(metricFields, Long.MIN_VALUE, Long.MAX_VALUE, bucketMillis);
-    }
-
-    private TsidPrefixHistogram collectStats(List<String> metricFields, long minTimestamp, long maxTimestamp, long bucketMillis) {
-        TsidPrefixHistogramResponse response = collect(INDICES, metricFields, minTimestamp, maxTimestamp, bucketMillis);
+    private TsidPrefixHistogram collectStats(
+        List<String> metricFields,
+        @Nullable QueryBuilder filter,
+        long minTimestamp,
+        long maxTimestamp,
+        long bucketMillis
+    ) {
+        TsidPrefixHistogramResponse response = collect(INDICES, metricFields, filter, minTimestamp, maxTimestamp, bucketMillis);
         assertThat(response.getShardFailures().toString(), response.getFailedShards(), equalTo(0));
         return response.histogram();
     }
@@ -162,6 +191,7 @@ public class TsidPrefixHistogramIT extends AbstractEsqlIntegTestCase {
     private TsidPrefixHistogramResponse collect(
         String[] concreteIndices,
         List<String> metricFields,
+        @Nullable QueryBuilder filter,
         long minTimestamp,
         long maxTimestamp,
         long bucketMillis
@@ -180,6 +210,7 @@ public class TsidPrefixHistogramIT extends AbstractEsqlIntegTestCase {
                 Map.of(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY, concreteIndices),
                 LOCAL_INDICES,
                 metricFields,
+                filter,
                 minTimestamp,
                 maxTimestamp,
                 bucketMillis,

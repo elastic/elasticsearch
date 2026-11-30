@@ -13,6 +13,8 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.ReplaceSampledStatsBySampleAndStats;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.CarryAggregatedColumnsToSource;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.CarryLoadedColumnsToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.EnableSpatialDistancePushdown;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.EvaluateNestedPredicateInLucene;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ExtractDimensionFieldsAfterAggregation;
@@ -22,12 +24,15 @@ import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.InsertFieldEx
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LoadNestedFromIndex;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushCountByKeywordToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushCountQueryAndTagsToSource;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushCountToSourcePass;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushEvalToSourcePass;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushExpressionsToFieldLoad;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushFiltersToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushLimitToExternalSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushLimitToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushMinMaxStatsToLocalSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushNestedPredicateToSource;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushResidualToSourcePass;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushSampleToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushStatsToExternalSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushStatsToSource;
@@ -113,6 +118,18 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
             new PushCountByKeywordToSource()
         );
 
+        // runs after every pushdown decision has been made, so that moving a filter into the source cannot change which sorts and
+        // limits are pushed before it. An eval directly above that source moves into it before a limit is pushed into the source.
+        // A limit above the source that now evaluates the filter is pushed into it, so the source stops once enough docs passed
+        var residualFilter = new Batch<>(
+            "Push residual filter to source",
+            Limiter.ONCE,
+            new PushResidualToSourcePass(),
+            new PushEvalToSourcePass(),
+            new PushLimitToSource(),
+            new PushCountToSourcePass()
+        );
+
         // add the field extraction in just one pass
         // add it at the end after all the other rules have run
         var fieldExtraction = new Batch<>(
@@ -135,9 +152,11 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
             // synthetic _rowPosition column so the producer pipeline has the per-record position to
             // render. Idempotent and independent of deferred extraction (no TopN/ColumnExtractorAware
             // preconditions).
-            new InjectRowPositionForRecordRef()
+            new InjectRowPositionForRecordRef(),
+            new CarryLoadedColumnsToSource(),
+            new CarryAggregatedColumnsToSource()
         );
 
-        return List.of(pushdown, substitutionRules, fieldExtraction);
+        return List.of(pushdown, substitutionRules, residualFilter, fieldExtraction);
     }
 }

@@ -859,6 +859,13 @@ public class LocalExecutionPlanner {
         LocalExecutionPlannerContext context,
         boolean allowPartitionedOutput
     ) {
+        if (physicalOperationProviders instanceof EsPhysicalOperationProviders esProvider
+            && aggregate.child() instanceof EsQueryExec source) {
+            PhysicalOperation aggregatedBySource = esProvider.aggregatingSourcePhysicalOperation(aggregate, source, context);
+            if (aggregatedBySource != null) {
+                return aggregatedBySource;
+            }
+        }
         var source = plan(aggregate.child(), context);
         HashAggregationOperator.ParallelConfig parallelConfig = null;
         if (parallelWorkerExecutor != null) {
@@ -889,7 +896,15 @@ public class LocalExecutionPlanner {
 
         EsPhysicalOperationProviders esProvider = (EsPhysicalOperationProviders) physicalOperationProviders;
         var queryFunction = switch (stat) {
-            case EsStatsQueryExec.BasicStat basic -> esProvider.querySupplierForField(basic.filter(statsQuery.query()), basic.name());
+            case EsStatsQueryExec.BasicStat basic -> statsQuery.residualFilter() == null
+                ? esProvider.querySupplierForField(basic.filter(statsQuery.query()), basic.name())
+                : esProvider.sourcePassQuerySupplier(
+                    basic.filter(statsQuery.query()),
+                    statsQuery.residualFilter(),
+                    List.of(),
+                    List.of(),
+                    context
+                );
             case EsStatsQueryExec.ByStat byStat -> esProvider.querySupplier(byStat.queryBuilderAndTags());
         };
         final LuceneOperator.Factory luceneFactory = esProvider.countSource(context, queryFunction, stat.tagTypes(), statsQuery.limit());

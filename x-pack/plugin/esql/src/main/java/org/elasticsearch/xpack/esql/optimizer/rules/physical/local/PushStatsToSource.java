@@ -69,6 +69,11 @@ public class PushStatsToSource extends PhysicalOptimizerRules.ParameterizedOptim
             return aggregateExec;
         }
 
+        if (queryExec.residualFilter() != null) {
+            // The stats source counts the query alone, so a residual the source evaluates must not be dropped
+            return aggregateExec;
+        }
+
         List<? extends NamedExpression> aggregates = aggregateExec.aggregates();
         if (aliasReplacedBy.isEmpty() == false) {
             aggregates = resolveAliases(aggregates, aliasReplacedBy);

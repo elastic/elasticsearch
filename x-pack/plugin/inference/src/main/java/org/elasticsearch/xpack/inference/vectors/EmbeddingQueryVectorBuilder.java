@@ -32,7 +32,6 @@ import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xpack.core.inference.action.EmbeddingAction;
 import org.elasticsearch.xpack.core.inference.action.GetInferenceModelAction;
 import org.elasticsearch.xpack.core.inference.action.InferenceAction;
-import org.elasticsearch.xpack.core.inference.results.EmbeddingFloatResults;
 import org.elasticsearch.xpack.core.ml.inference.results.ErrorInferenceResults;
 import org.elasticsearch.xpack.core.ml.inference.results.MlDenseEmbeddingResults;
 import org.elasticsearch.xpack.inference.queries.InferenceQueryUtils;
@@ -144,17 +143,6 @@ public class EmbeddingQueryVectorBuilder implements QueryVectorBuilder {
         } else if (inferenceResults.size() > 1) {
             // Multiple embeddings for one input (e.g. one per PDF page) are averaged; the similarity is needed to know whether to
             // re-normalize, so it is only looked up in this case.
-            if (results instanceof EmbeddingFloatResults == false) {
-                listener.onFailure(
-                    new IllegalArgumentException(
-                        inferenceResults.size()
-                            + " embeddings were returned for a single query input. Combining multiple embeddings is only supported for"
-                            + " float embeddings."
-                    )
-                );
-                return;
-            }
-
             executeAsyncWithOrigin(
                 client,
                 INFERENCE_ORIGIN,

@@ -57,16 +57,21 @@ public class EmbeddingQueryVectorBuilderFailureTests extends ESTestCase {
     }
 
     public void testMultipleNonFloatResults_ThrowsIllegalArgumentException() {
+        String inferenceId = randomAlphaOfLength(8);
         var multipleResults = new GenericDenseEmbeddingByteResults(
             List.of(new EmbeddingByteResults.Embedding(new byte[] { 1 }), new EmbeddingByteResults.Embedding(new byte[] { 2 }))
         );
 
-        var future = buildVectorWithResults(randomAlphaOfLength(8), multipleResults);
+        var future = buildVectorWithResults(inferenceId, multipleResults);
         var exception = expectThrows(IllegalArgumentException.class, () -> future.actionGet(TEST_REQUEST_TIMEOUT));
         assertThat(
             exception.getMessage(),
             equalTo(
-                "2 embeddings were returned for a single query input. Combining multiple embeddings is only supported for float embeddings."
+                "2 embeddings of type ["
+                    + GenericDenseEmbeddingByteResults.NAME
+                    + "] were returned for a single query input by inference ID ["
+                    + inferenceId
+                    + "]. Combining multiple embeddings is only supported for dense float embeddings."
             )
         );
     }

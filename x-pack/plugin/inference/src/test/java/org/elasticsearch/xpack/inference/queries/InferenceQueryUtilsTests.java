@@ -103,22 +103,26 @@ public class InferenceQueryUtilsTests extends ESTestCase {
             new EmbeddingByteResults.Embedding(new byte[] { 1, 2 }),
             new EmbeddingByteResults.Embedding(new byte[] { 3, 4 })
         );
-        InferenceServiceResults results = randomBoolean()
-            ? new GenericDenseEmbeddingByteResults(embeddings)
-            : new GenericDenseEmbeddingBitResults(embeddings);
 
-        InferenceResults result = InferenceQueryUtils.combineQueryEmbeddings(results, randomSimilarity(), inferenceId);
+        BiConsumer<InferenceServiceResults, String> assertError = (results, expectedType) -> {
+            InferenceResults result = InferenceQueryUtils.combineQueryEmbeddings(results, randomSimilarity(), inferenceId);
 
-        Exception error = getError(result);
-        assertThat(error, instanceOf(IllegalArgumentException.class));
-        assertThat(
-            error.getMessage(),
-            equalTo(
-                "2 embeddings were returned for a single query input by inference ID ["
-                    + inferenceId
-                    + "]. Combining multiple embeddings is only supported for dense float embeddings."
-            )
-        );
+            Exception error = getError(result);
+            assertThat(error, instanceOf(IllegalArgumentException.class));
+            assertThat(
+                error.getMessage(),
+                equalTo(
+                    "2 embeddings of type ["
+                        + expectedType
+                        + "] were returned for a single query input by inference ID ["
+                        + inferenceId
+                        + "]. Combining multiple embeddings is only supported for dense float embeddings."
+                )
+            );
+        };
+
+        assertError.accept(new GenericDenseEmbeddingByteResults(embeddings), GenericDenseEmbeddingByteResults.NAME);
+        assertError.accept(new GenericDenseEmbeddingBitResults(embeddings), GenericDenseEmbeddingBitResults.NAME);
     }
 
     public void testDifferingDimensions_ReturnsError() {

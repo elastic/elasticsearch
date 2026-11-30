@@ -271,7 +271,9 @@ public final class InferenceQueryUtils {
             return new ErrorInferenceResults(
                 new IllegalArgumentException(
                     resultsList.size()
-                        + " embeddings were returned for a single query input by inference ID ["
+                        + " embeddings of type ["
+                        + inferenceServiceResults.getWriteableName()
+                        + "] were returned for a single query input by inference ID ["
                         + inferenceId
                         + "]. Combining multiple embeddings is only supported for dense float embeddings."
                 )

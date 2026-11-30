@@ -117,7 +117,12 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
                     onGroupFailure = cancelQueryOnFailure;
                 } else {
                     try {
-                        groupTask = computeService.createGroupTask(rootTask, () -> "compute group: cluster [" + clusterAlias + "]");
+                        groupTask = computeService.createGroupTask(
+                            rootTask,
+                            () -> "compute group: cluster [" + clusterAlias + "]",
+                            cluster.connection,
+                            childSessionId
+                        );
                     } catch (TaskCancelledException e) {
                         l.onFailure(e);
                         return;
@@ -136,7 +141,8 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
                         return r.getCompletionInfo();
                     });
                     ThreadContext threadContext = transportService.getThreadPool().getThreadContext();
-                    var remoteSink = exchangeService.newRemoteSink(groupTask, childSessionId, transportService, cluster.connection);
+                    var sinkPart = computeService.remoteSinkPart(computeService.queryId(rootTask), groupTask);
+                    var remoteSink = computeService.newRemoteSink(groupTask, childSessionId, cluster.connection, sinkPart);
                     transportService.sendChildRequest(
                         cluster.connection,
                         ComputeService.CLUSTER_ACTION_NAME,
@@ -154,7 +160,7 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
                         failFast,
                         () -> pagesFetched.set(true),
                         queryPragmas.concurrentExchangeClients(),
-                        computeListener.acquireAvoid()
+                        ActionListener.releaseAfter(computeListener.acquireAvoid(), sinkPart)
                     );
                 }
             })
@@ -309,7 +315,8 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
         final ExchangeSinkHandler exchangeSink;
         try {
             exchangeSink = exchangeService.getSinkHandlerIfOpen(globalSessionId);
-        } catch (ResourceNotFoundException e) {
+        } catch (ResourceNotFoundException | TaskCancelledException e) {
+            // not found, or removed by a cancelled fetch: the querying cluster may still count on the results of this request
             listener.onFailure(e);
             return;
         }
@@ -383,7 +390,11 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
                     concreteIndices,
                     originalIndices,
                     exchangeSource,
+                    // the fetch phase reads the local cluster only, so the data nodes of a remote cluster keep no fetch contexts
+                    null,
                     cancelQueryOnFailure,
+                    // the usage of a failed compute on a remote cluster is not reported yet
+                    usage -> {},
                     computeListener.acquireCompute().map(r -> {
                         finalResponse.set(r);
                         return r.getCompletionInfo();

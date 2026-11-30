@@ -27,6 +27,8 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.IOConsumer;
 import org.apache.lucene.util.VectorUtil;
 import org.elasticsearch.Build;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
@@ -54,14 +56,17 @@ import org.elasticsearch.index.codec.vectors.es93.ES93HnswBinaryQuantizedVectors
 import org.elasticsearch.index.codec.vectors.es93.ES93HnswVectorsFormat;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
+import org.elasticsearch.index.mapper.IgnoredSourceFieldMapper;
 import org.elasticsearch.index.mapper.LuceneDocument;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.Mapper;
 import org.elasticsearch.index.mapper.MapperBuilderContext;
 import org.elasticsearch.index.mapper.MapperFeatures;
 import org.elasticsearch.index.mapper.MapperParsingException;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
+import org.elasticsearch.index.mapper.SourceLoader;
 import org.elasticsearch.index.mapper.SourceToParse;
 import org.elasticsearch.index.mapper.ValueFetcher;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.DenseVectorFieldType;
@@ -1662,6 +1667,32 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
         assertThat(e.getMessage(), containsString("different dimensions"));
     }
 
+    /**
+     * Peer recovery may load a leaf's vectors on a different thread than the one that opened the leaf (#166191).
+     */
+    public void testSyntheticVectorsLoaderLeafUsedOnAnotherThread() throws Exception {
+        var settings = Settings.builder().put(IndexSettings.INDEX_MAPPING_EXCLUDE_SOURCE_VECTORS_SETTING.getKey(), true).build();
+        MapperService mapperService = createMapperService(
+            settings,
+            fieldMapping(b -> b.field("type", "dense_vector").field("dims", 4).field("index", true).field("similarity", "l2_norm"))
+        );
+        ParsedDocument doc = mapperService.documentMapper().parse(source(b -> b.array("field", 1f, 2f, 3f, 4f)));
+
+        withLuceneIndex(mapperService, iw -> iw.addDocuments(doc.docs()), reader -> {
+            SourceLoader.SyntheticVectorsLoader loader = mapperService.mappingLookup().syntheticVectorsLoader(null);
+            PlainActionFuture<SourceLoader.SyntheticVectorsLoader.Leaf> leafFuture = new PlainActionFuture<>();
+
+            Thread thread = new Thread(() -> ActionListener.completeWith(leafFuture, () -> loader.leaf(reader.leaves().get(0))));
+            thread.start();
+            SourceLoader.SyntheticVectorsLoader.Leaf leaf = safeGet(leafFuture);
+            safeJoin(thread);
+
+            List<SourceLoader.SyntheticVectorPatch> patches = new ArrayList<>();
+            leaf.load(0, patches);
+            assertThat(patches, equalTo(List.of(new SourceLoader.LeafSyntheticVectorPath("field", List.of(1f, 2f, 3f, 4f)))));
+        });
+    }
+
     public void testDims() {
         {
             Exception e = expectThrows(
@@ -3243,6 +3274,70 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
     @Override
     public void testSyntheticSourceKeepArrays() {
         // The mapper expects to parse an array of values by default, it's not compatible with array of arrays.
+    }
+
+    /**
+     * With {@code index.mapping.exclude_source_vectors}, on by default, {@code synthetic_source_keep} on a vector field itself is
+     * ignored, as the vector is rebuilt from the index. A vector inside a kept object, nested object, or array of objects kept by the
+     * index-level {@code arrays} setting stays in {@code _ignored_source} with it, as indexed and in place. This holds for existing
+     * indices too, as the keep mode is only read when indexing.
+     */
+    public void testSyntheticSourceKeepOnExcludedVectorField() throws IOException {
+        // from the version that writes _ignored_source in the coalesced format decoded below, also without its feature flag
+        IndexVersion version = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.IGNORED_SOURCE_COALESCED_ENTRIES,
+            IndexVersion.current()
+        );
+        Settings settings = Settings.builder()
+            .put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), SourceFieldMapper.Mode.SYNTHETIC)
+            .put(Mapper.SYNTHETIC_SOURCE_KEEP_INDEX_SETTING.getKey(), "arrays")
+            .build();
+        DocumentMapper mapper = createMapperService(version, settings, mapping(b -> {
+            b.startObject("arr").startObject("properties");
+            b.startObject("k").field("type", "keyword").endObject();
+            b.startObject("vector").field("type", "dense_vector").field("dims", 3).endObject();
+            b.endObject().endObject();
+            b.startObject("vector").field("type", "dense_vector").field("dims", 3).field("synthetic_source_keep", "all").endObject();
+            b.startObject("obj").field("synthetic_source_keep", "all").startObject("properties");
+            b.startObject("k").field("type", "keyword").endObject();
+            b.startObject("vector").field("type", "dense_vector").field("dims", 3).endObject();
+            b.endObject().endObject();
+            b.startObject("nested").field("type", "nested").field("synthetic_source_keep", "all").startObject("properties");
+            b.startObject("k").field("type", "keyword").endObject();
+            b.startObject("vector").field("type", "dense_vector").field("dims", 3).endObject();
+            b.endObject().endObject();
+        })).documentMapper();
+        ParsedDocument doc = mapper.parse(source(b -> {
+            b.startArray("arr");
+            b.startObject().field("k", "first").endObject();
+            b.startObject().field("k", "second").field("vector", List.of(1, 2, 3)).endObject();
+            b.endArray();
+            b.field("vector", List.of(1, 2, 3));
+            b.startObject("obj").field("k", "foo").field("vector", List.of(1, 2, 3)).endObject();
+            b.startArray("nested");
+            b.startObject().field("k", "first").endObject();
+            b.startObject().field("k", "second").field("vector", List.of(1, 2, 3)).endObject();
+            b.endArray();
+        }));
+        Map<String, Object> ignoredSource = new HashMap<>();
+        for (IndexableField field : doc.rootDoc().getFields(IgnoredSourceFieldMapper.NAME)) {
+            for (var entry : IgnoredSourceFieldMapper.CoalescedIgnoredSourceEncoding.decodeAsMap(field.binaryValue())) {
+                ignoredSource.putAll(entry.map());
+            }
+        }
+        assertThat(
+            ignoredSource,
+            equalTo(
+                Map.of(
+                    "arr",
+                    List.of(Map.of("k", "first"), Map.of("k", "second", "vector", List.of(1, 2, 3))),
+                    "obj",
+                    Map.of("k", "foo", "vector", List.of(1, 2, 3)),
+                    "nested",
+                    List.of(Map.of("k", "first"), Map.of("k", "second", "vector", List.of(1, 2, 3)))
+                )
+            )
+        );
     }
 
     /** The post-filter threshold is user-settable, so it must reject anything outside [0, 1], including NaN. */

@@ -51,9 +51,9 @@ import static org.hamcrest.Matchers.not;
  * The cluster accepts the setting only through a master that knows it, one with the fetch phase. The tests of the setting
  * move the master where they need it with voting exclusions.
  * <p>
- * The serverless upgrade tests run this class against a stateless cluster, with their own task that a Gradle filter here
- * doesn't reach, so it skips itself there. In a stateless cluster an index without replicas has no search shard, and
- * voting exclusions don't exist.
+ * The serverless upgrade tests run this class against a stateless cluster, whose old and current nodes report the same
+ * version. There an index needs a replica, its search shard, to be searched. Voting exclusions don't exist there, so the
+ * tests of the setting skip themselves.
  */
 @ThreadLeakFilters(filters = TestClustersThreadFilter.class)
 public class FetchPhaseMixedClusterIT extends ESRestTestCase {
@@ -92,18 +92,20 @@ public class FetchPhaseMixedClusterIT extends ESRestTestCase {
 
     @Before
     public void createIndexOnce() throws IOException {
-        // first, so a stateless cluster doesn't get an index it can't search
-        assumeFalse("the cluster is stateless", isStateless());
         if (indexExists(INDEX)) {
             return;
         }
+        // a stateless index is searched through its replica, its search shard. A stateful mixed cluster can't always place a
+        // replica, since a replica can't live on a node older than the one of its primary.
+        int replicas = isStateless() ? 1 : 0;
         Request create = new Request("PUT", "/" + INDEX);
-        create.setJsonEntity("""
+        create.setJsonEntity(Strings.format("""
             {
-              "settings": {"number_of_shards": 4, "number_of_replicas": 0},
+              "settings": {"number_of_shards": 4, "number_of_replicas": %s},
               "mappings": {"properties": {"ts": {"type": "long"}, "payload": {"type": "keyword"}}}
-            }""");
+            }""", replicas));
         client().performRequest(create);
+        ensureGreen(INDEX);
         StringBuilder bulk = new StringBuilder();
         for (int ts = 0; ts < 100; ts++) {
             bulk.append("{\"index\":{}}\n").append(Strings.format("{\"ts\": %s, \"payload\": \"payload-%s\"}\n", ts, ts));
@@ -158,6 +160,7 @@ public class FetchPhaseMixedClusterIT extends ESRestTestCase {
      * only once the master has the fetch phase.
      */
     public void testAMasterWithoutTheFetchPhaseRejectsTheSetting() throws Exception {
+        assumeFalse("a stateless cluster can't move its master with voting exclusions", isStateless());
         List<ClusterNode> nodes = nodes();
         // without the feature flag no node reports the fetch phase, although the current ones know the setting
         assumeTrue("a node has the fetch phase", nodes.stream().anyMatch(ClusterNode::hasFetchPhase));
@@ -176,6 +179,7 @@ public class FetchPhaseMixedClusterIT extends ESRestTestCase {
      * also once every node can fetch, and the nodes without it go on with the setting in the cluster state.
      */
     public void testAMasterWithTheFetchPhaseAcceptsTheSetting() throws Exception {
+        assumeFalse("a stateless cluster can't move its master with voting exclusions", isStateless());
         List<ClusterNode> nodes = nodes();
         List<ClusterNode> with = withTheFetchPhase(nodes);
         List<ClusterNode> masters = with.stream().filter(ClusterNode::masterEligible).toList();

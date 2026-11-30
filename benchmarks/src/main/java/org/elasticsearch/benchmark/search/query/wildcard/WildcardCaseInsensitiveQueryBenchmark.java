@@ -27,26 +27,13 @@ import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.benchmark.index.mapper.MapperServiceFactory;
 import org.elasticsearch.benchmark.internal.BenchmarkLogging;
-import org.elasticsearch.cluster.ClusterModule;
 import org.elasticsearch.common.bytes.BytesArray;
-import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
-import org.elasticsearch.common.settings.ClusterSettings;
-import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.common.xcontent.LoggingDeprecationHandler;
 import org.elasticsearch.core.IOUtils;
-import org.elasticsearch.index.fielddata.IndexFieldDataCache;
 import org.elasticsearch.index.mapper.MappedFieldType;
-import org.elasticsearch.index.mapper.MapperMetrics;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.SourceToParse;
 import org.elasticsearch.index.query.SearchExecutionContext;
-import org.elasticsearch.index.search.stats.SearchStatsSettings;
-import org.elasticsearch.index.search.stats.ShardSearchStats;
 import org.elasticsearch.index.shard.IndexShard;
-import org.elasticsearch.index.similarity.SimilarityService;
-import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
-import org.elasticsearch.xcontent.NamedXContentRegistry;
-import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonStringEncoder;
 import org.elasticsearch.xpack.wildcard.Wildcard;
@@ -67,11 +54,9 @@ import org.openjdk.jmh.annotations.Warmup;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -166,7 +151,7 @@ public class WildcardCaseInsensitiveQueryBenchmark {
         reader = DirectoryReader.open(directory);
         searcher = new IndexSearcher(reader);
         searcher.setQueryCache(null);
-        context = buildSearchExecutionContext();
+        context = MapperServiceFactory.createSearchExecutionContext(mapperService, searcher);
 
         queryTexts = new ArrayList<>(NUM_QUERIES);
         for (int i = 0; i < NUM_QUERIES; i++) {
@@ -334,33 +319,5 @@ public class WildcardCaseInsensitiveQueryBenchmark {
             );
         }
         return value.toString();
-    }
-
-    private SearchExecutionContext buildSearchExecutionContext() {
-        return new SearchExecutionContext(
-            0,
-            0,
-            mapperService.getIndexSettings(),
-            null,
-            (ft, fdc) -> ft.fielddataBuilder(fdc).build(new IndexFieldDataCache.None(), new NoneCircuitBreakerService()),
-            mapperService,
-            mapperService.mappingLookup(),
-            new SimilarityService(mapperService.getIndexSettings(), null, Map.of()),
-            null,
-            XContentParserConfiguration.EMPTY.withRegistry(new NamedXContentRegistry(ClusterModule.getNamedXWriteables()))
-                .withDeprecationHandler(LoggingDeprecationHandler.INSTANCE),
-            new NamedWriteableRegistry(ClusterModule.getNamedWriteables()),
-            null,
-            searcher,
-            () -> 1L,
-            null,
-            null,
-            () -> true,
-            null,
-            Collections.emptyMap(),
-            null,
-            MapperMetrics.NOOP,
-            new ShardSearchStats(new SearchStatsSettings(new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)))
-        );
     }
 }

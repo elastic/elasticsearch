@@ -132,7 +132,10 @@ public class WildcardFieldMapper extends FieldMapper {
     public static final short MAX_CLAUSES_IN_APPROXIMATION_QUERY = 10;
     /**
      * The most indexed forms a single ngram of a case-insensitive query is looked up under before it is left unconstrained. This is a
-     * safety net: no character currently has more than three case variants that lowercase differently, so an ngram has at most 27.
+     * safety net. The index stores ngrams of {@link #NGRAM_SIZE} (3) characters, and no character currently has more than three
+     * case variants that are indexed differently, so an ngram has at most 3 * 3 * 3 = 27 forms. 64 = 4 * 4 * 4 leaves room for
+     * characters to gain a fourth such variant in a later Unicode or Lucene version without the limit taking effect.
+     * {@code WildcardFieldMapperTests#testCaseInsensitiveNgramFormsStayWithinLimit} fails if the real maximum ever exceeds it.
      */
     static final int MAX_CASE_INSENSITIVE_NGRAM_FORMS = 64;
 
@@ -920,20 +923,20 @@ public class WildcardFieldMapper extends FieldMapper {
         final class CaseInsensitiveNgrams implements QueryNgrams {
             private final int maxForms;
             // Created for each query, so these remember each character's analysis only while that query is built
-            private final Map<Integer, List<Integer>> variants = new HashMap<>();
-            private final Map<Integer, Set<String>> forms = new HashMap<>();
-            private final Map<Integer, Integer> canonical = new HashMap<>();
+            private final Map<Integer, List<Integer>> variantsByCodePoint = new HashMap<>();
+            private final Map<Integer, Set<String>> formsByCodePoint = new HashMap<>();
+            private final Map<Integer, Integer> canonicalByCodePoint = new HashMap<>();
 
             CaseInsensitiveNgrams(int maxForms) {
                 this.maxForms = maxForms;
             }
 
             private List<Integer> variants(int codePoint) {
-                return variants.computeIfAbsent(codePoint, WildcardFieldType::caseVariants);
+                return variantsByCodePoint.computeIfAbsent(codePoint, WildcardFieldType::caseVariants);
             }
 
             private Set<String> forms(int codePoint) {
-                return forms.computeIfAbsent(codePoint, WildcardFieldType.this::caseVariantForms);
+                return formsByCodePoint.computeIfAbsent(codePoint, WildcardFieldType.this::caseVariantForms);
             }
 
             @Override
@@ -947,9 +950,9 @@ public class WildcardFieldMapper extends FieldMapper {
              */
             @Override
             public String normalizeLeaf(String text) {
-                StringBuilder canonical = new StringBuilder(text.length());
-                text.codePoints().forEach(codePoint -> canonical.appendCodePoint(canonicalCodePoint(codePoint)));
-                return canonical.toString();
+                StringBuilder canonicalText = new StringBuilder(text.length());
+                text.codePoints().forEach(codePoint -> canonicalText.appendCodePoint(canonicalCodePoint(codePoint)));
+                return canonicalText.toString();
             }
 
             /**
@@ -958,7 +961,7 @@ public class WildcardFieldMapper extends FieldMapper {
              * match {@code İ}, so following them transitively is what gives every such character the same canonical one.
              */
             private int canonicalCodePoint(int codePoint) {
-                Integer known = canonical.get(codePoint);
+                Integer known = canonicalByCodePoint.get(codePoint);
                 if (known != null) {
                     return known;
                 }
@@ -975,7 +978,7 @@ public class WildcardFieldMapper extends FieldMapper {
                         }
                     }
                 }
-                canonical.put(codePoint, lowest);
+                canonicalByCodePoint.put(codePoint, lowest);
                 return lowest;
             }
 

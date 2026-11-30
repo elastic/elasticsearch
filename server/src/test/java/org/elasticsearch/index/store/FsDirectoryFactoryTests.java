@@ -510,6 +510,16 @@ public class FsDirectoryFactoryTests extends ESTestCase {
         );
     }
 
+    /** Whether a hybrid directory on {@code path} can use direct I/O, rather than fall back to the page cache. */
+    private static boolean supportsDirectIO(Path path) throws IOException {
+        try (MMapDirectory mmap = new MMapDirectory(path)) {
+            new FsDirectoryFactory.AlwaysDirectIODirectory(mmap);
+            return true;
+        } catch (IOException | UnsupportedOperationException e) {
+            return false;
+        }
+    }
+
     private void assertOnDiskMergeAppliesToOpenInput(boolean preload, IOContext search, IOContext.FileOpenHint[] mergeHints)
         throws IOException {
         boolean onDiskRescore = randomBoolean();
@@ -521,6 +531,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             .build();
         IndexSettings indexSettings = IndexSettingsModule.newIndexSettings("foo", settings);
         Path path = createTempDir("openInput");
+        assumeTrue("direct I/O", supportsDirectIO(path));
         try (Directory dir = new FsDirectoryFactory().newFSDirectory(path, NativeFSLockFactory.INSTANCE, indexSettings, mapping::get)) {
             assumeTrue("hybridfs", FsDirectoryFactory.isHybridFs(dir));
             try (IndexOutput out = dir.createOutput("_0.vec", IOContext.DEFAULT)) {

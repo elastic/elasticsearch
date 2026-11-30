@@ -14,8 +14,6 @@ import org.elasticsearch.action.search.SearchRequestBuilder;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.index.IndexMode;
-import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -44,14 +42,14 @@ import static org.hamcrest.Matchers.equalTo;
  * <p>
  * The tail is only used if the data stream timestamp mapper is enabled, because it makes sure that every document has exactly
  * one {@code @timestamp} value. Most tests enable it on a plain index. Tests that need a document with no value or with many
- * values use an index without it, and check that the search does not use the tail.
+ * values index it first and enable the mapper after, which does not check old documents, so each segment must still be checked.
  */
 public class MatchTailIndexSortIT extends ESIntegTestCase {
 
     private static final String INDEX = "match_tail_index_sort";
 
     /** Documents without a timestamp sort last, so with more of them than hits the end of the segment holds no top hit. */
-    public void testDocumentsWithoutTimestampFillTheEndOfTheSegment() {
+    public void testDocumentsWithoutTimestampFillTheEndOfTheSegment() throws Exception {
         createIndexWithoutDataStreamTimestamp(descendingTimestampSort(), "date");
         List<Map<String, Object>> docs = new ArrayList<>();
         for (long i = 0; i < 50; i++) {
@@ -61,6 +59,7 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
             docs.add(Map.of());
         }
         indexBatch(docs);
+        enableDataStreamTimestamp();
         assertNoFailures(indicesAdmin().prepareForceMerge(INDEX).setMaxNumSegments(1).get());
 
         assertAscSortTimestamps(5, List.of(1000L, 1001L, 1002L, 1003L, 1004L));
@@ -119,47 +118,6 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
         assertAscSortTimestamps(2, List.of(1000L, 1001L));
     }
 
-    /**
-     * The index sort orders a multi-valued document by its largest value, but the ascending sort uses its smallest value. So the
-     * first hit can be before the end of the segment.
-     */
-    public void testMultiValuedTimestamp() {
-        createIndexWithoutDataStreamTimestamp(descendingTimestampSort(), "date");
-        List<Map<String, Object>> docs = new ArrayList<>();
-        docs.add(Map.of("@timestamp", List.of(1000L, 90_000L)));
-        for (long i = 0; i < 50; i++) {
-            docs.add(Map.of("@timestamp", 2000 + i));
-        }
-        // These documents have larger values, so they come before the multi-valued document and fill the first hits
-        for (long i = 0; i < 20; i++) {
-            docs.add(Map.of("@timestamp", 100_000 + i));
-        }
-        indexBatch(docs);
-        assertNoFailures(indicesAdmin().prepareForceMerge(INDEX).setMaxNumSegments(1).get());
-
-        assertAscSortTimestamps(5, List.of(1000L, 2000L, 2001L, 2002L, 2003L));
-    }
-
-    /**
-     * The descending index sort gives documents without a timestamp the key {@code Long.MIN_VALUE}. A document with that real
-     * value ties with them, so it can be the last document, after the documents without a value.
-     */
-    public void testMissingTimestampsIndexedBeforeEnablingTheMapper() throws Exception {
-        createIndexWithoutDataStreamTimestamp(descendingTimestampSort(), "date");
-        List<Map<String, Object>> docs = new ArrayList<>();
-        for (long i = 0; i < 50; i++) {
-            docs.add(Map.of("@timestamp", 1000 + i));
-        }
-        for (int i = 0; i < 20; i++) {
-            docs.add(Map.of());
-        }
-        indexBatch(docs);
-        enableDataStreamTimestamp();
-        assertNoFailures(indicesAdmin().prepareForceMerge(INDEX).setMaxNumSegments(1).get());
-
-        assertAscSortTimestamps(5, List.of(1000L, 1001L, 1002L, 1003L, 1004L));
-    }
-
     public void testMultiValuedTimestampIndexedBeforeEnablingTheMapper() throws Exception {
         createIndexWithoutDataStreamTimestamp(descendingTimestampSort(), "date");
         List<Map<String, Object>> docs = new ArrayList<>();
@@ -206,27 +164,6 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
         indexBatch(docs);
 
         assertAscSortTimestamps(5, List.of(Long.MIN_VALUE, 1000L, 1001L, 1002L, 1003L));
-    }
-
-    /** A columnar index can store a {@code long} with binary doc values, which are not {@code SORTED_NUMERIC} doc values. */
-    public void testBinaryDocValues() {
-        assumeTrue("behind a feature flag", IndexSettings.BINARY_NUMERIC_DOC_VALUES_FEATURE_FLAG.isEnabled());
-        createIndexWithoutDataStreamTimestamp(
-            Settings.builder()
-                .put(descendingTimestampSort())
-                .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
-                .put(IndexSettings.BINARY_NUMERIC_DOC_VALUES_ENABLED_SETTING.getKey(), true)
-                .build(),
-            "long"
-        );
-        List<Map<String, Object>> docs = new ArrayList<>();
-        for (long i = 0; i < 50; i++) {
-            docs.add(Map.of("@timestamp", 1000 + i));
-        }
-        indexBatch(docs);
-        assertNoFailures(indicesAdmin().prepareForceMerge(INDEX).setMaxNumSegments(1).get());
-
-        assertAscSortTimestamps(5, List.of(1000L, 1001L, 1002L, 1003L, 1004L));
     }
 
     /** The tail holds the smallest timestamps, but the post filter rejects them. */

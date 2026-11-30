@@ -10,7 +10,6 @@
 package org.elasticsearch.search.sort;
 
 import org.apache.lucene.document.LongPoint;
-import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.MultiTerms;
 import org.apache.lucene.index.PointValues;
@@ -21,6 +20,7 @@ import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.common.lucene.DocValuesSkippers;
 import org.elasticsearch.common.time.DateMathParser;
 import org.elasticsearch.common.time.DateUtils;
 import org.elasticsearch.common.util.BigArrays;
@@ -618,8 +618,8 @@ public final class FieldSortBuilder extends SortBuilder<FieldSortBuilder> {
         FieldSortBuilder sortBuilder,
         String fieldName
     ) throws IOException {
-        long min = DocValuesSkipper.globalMinValue(reader, fieldName);
-        long max = DocValuesSkipper.globalMaxValue(reader, fieldName);
+        long min = DocValuesSkippers.globalMinValue(reader, fieldName);
+        long max = DocValuesSkippers.globalMaxValue(reader, fieldName);
         if (min == Long.MIN_VALUE || max == Long.MAX_VALUE || min > max) {
             // Skipper not available for some segments, or no data
             return null;

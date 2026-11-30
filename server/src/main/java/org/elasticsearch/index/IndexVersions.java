@@ -311,6 +311,7 @@ public class IndexVersions {
     public static final IndexVersion INDEX_SORT_EXPRESSION = def(9_136_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion GEOMETRY_DOC_VALUES_V2 = def(9_137_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion EXPONENTIAL_HISTOGRAM_NO_DOT_EXPANSION = def(9_138_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion PERCOLATOR_MULTI_DIMENSIONAL_RANGES = def(9_139_0_00, Version.LUCENE_10_5_2);
 
     /*
      * STOP! READ THIS FIRST! No, really,

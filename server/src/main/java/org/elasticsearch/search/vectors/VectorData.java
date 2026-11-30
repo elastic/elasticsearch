@@ -42,7 +42,9 @@ public record VectorData(float[] floatVector, byte[] byteVector, String stringVe
     public enum VectorFormat {
         /** The vector as it is, float vectors as a JSON array of numbers and byte vectors and encoded strings as strings. */
         RAW,
-        /** Float vectors as a base64 string of the big endian float bytes, about half the size of the array. Other vectors are unchanged. */
+        /** Float vectors as a base64 string of the big endian float bytes, about half the size of the array.
+         * Other vectors are unchanged.
+         * */
         BASE64,
         /**
          * No vector contents at all, for every kind of vector: an empty array for a float vector and an empty string for the rest.

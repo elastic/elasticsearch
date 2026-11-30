@@ -11,7 +11,6 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchTimeoutException;
-import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
@@ -66,7 +65,6 @@ import org.elasticsearch.cluster.ClusterStateListener;
 import org.elasticsearch.cluster.ClusterStateObserver;
 import org.elasticsearch.cluster.ClusterStateUpdateTask;
 import org.elasticsearch.cluster.ProjectState;
-import org.elasticsearch.cluster.action.shard.FailedShardEntry;
 import org.elasticsearch.cluster.action.shard.ShardStateAction;
 import org.elasticsearch.cluster.coordination.PublicationTransportHandler;
 import org.elasticsearch.cluster.coordination.stateless.StoreHeartbeatService;
@@ -110,9 +108,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.shard.IndexShard;
-import org.elasticsearch.index.shard.IndexShardNotStartedException;
 import org.elasticsearch.index.shard.IndexShardRelocatedException;
-import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.indices.IndexClosedException;
@@ -4492,80 +4488,6 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         assertThat(getTotalLongCounterValue(ReshardMetrics.RESHARD_TARGET_FAILURE_COUNT, telemetryPlugin), equalTo(0L));
     }
 
-    public void testSourceShardNotStartedFailsRecovery() {
-        String masterNode = startMasterOnlyNode();
-        String sourceNode = startIndexNode();
-        ensureStableCluster(2);
-
-        final String indexName = randomIndexName();
-        createIndex(
-            indexName,
-            indexSettings(1, 0).put(ShardsLimitAllocationDecider.INDEX_TOTAL_SHARDS_PER_NODE_SETTING.getKey(), 1).build()
-        );
-        ensureGreen(indexName);
-
-        // Keep the existing primary on sourceNode once the second index node joins
-        updateClusterSettings(
-            Settings.builder()
-                .put(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey(), EnableAllocationDecider.Rebalance.NONE)
-        );
-
-        // We don't care about the retries so use short start-split retry window to make test run faster
-        var shortStartSplitRetry = Settings.builder()
-            .put(SplitTargetService.START_SPLIT_RETRY_TIMEOUT.getKey(), TimeValue.timeValueMillis(100))
-            .build();
-        String targetNode = startIndexNode(shortStartSplitRetry);
-        ensureStableCluster(3);
-
-        final var index = resolveIndex(indexName);
-        final var sourceShardId = new ShardId(index, 0);
-        final var targetShardId = new ShardId(index, 1);
-
-        var failStartSplit = new AtomicBoolean(true);
-        var shardFailedReceived = new CountDownLatch(1);
-
-        // After start-split retries exhaust, recovery fails and the target reports shard-failed to master.
-        MockTransportService.getInstance(masterNode)
-            .addRequestHandlingBehavior(ShardStateAction.SHARD_FAILED_ACTION_NAME, (handler, request, channel, task) -> {
-                if (request instanceof FailedShardEntry failedShard
-                    && failedShard.getShardId().equals(targetShardId)
-                    && ExceptionsHelper.unwrap(failedShard.getFailure(), IndexShardNotStartedException.class) != null) {
-                    failStartSplit.set(false);
-                    shardFailedReceived.countDown();
-                }
-                handler.messageReceived(request, channel, task);
-            });
-
-        MockTransportService.getInstance(sourceNode)
-            .addRequestHandlingBehavior(TransportReshardSplitAction.START_SPLIT_ACTION_NAME, (handler, request, channel, task) -> {
-                if (failStartSplit.get()) {
-                    channel.sendResponse(new IndexShardNotStartedException(sourceShardId, IndexShardState.RECOVERING));
-                } else {
-                    handler.messageReceived(request, channel, task);
-                }
-            });
-
-        // Safety guard that sourceNode is still responsible for receiving the START_SPLIT_ACTION_NAME request
-        var primaryNodeId = clusterService().state().routingTable().index(indexName).shard(0).primaryShard().currentNodeId();
-        assertThat(clusterService().state().nodes().get(primaryNodeId).getName(), equalTo(sourceNode));
-
-        client(sourceNode).execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
-
-        // IndexShardNotStartedException is retried by SplitTargetService until START_SPLIT_RETRY_TIMEOUT,
-        // then FailedInRecovery fails StoreRecovery and the target sends shard-failed to master.
-        safeAwait(shardFailedReceived);
-        assertThat(
-            getTotalLongCounterValue(ReshardMetrics.RESHARD_TARGET_RECOVERY_FAILURE_COUNT, getTelemetryPlugin(targetNode)),
-            equalTo(1L)
-        );
-        assertThat(getTotalLongCounterValue(ReshardMetrics.RESHARD_TARGET_FAILURE_COUNT, getTelemetryPlugin(targetNode)), equalTo(0L));
-
-        // Master fails the target and retries allocation; start-split now succeeds and reshard completes.
-        waitForReshardCompletion(indexName);
-        ensureGreen(indexName);
-        checkNumberOfShardsSetting(sourceNode, indexName, 2);
-    }
-
     public void testSourceShardMonitoringSucceedsWhenTargetsAreAlreadyDone() throws InterruptedException, BrokenBarrierException {
         startMasterOnlyNode();
         String indexNode = startIndexNode();
@@ -5639,6 +5561,69 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         // Target performed retries without failing the recovery.
         var targetPrimaryTerm = internalCluster().clusterService(masterNode).state().metadata().findIndex(index).get().primaryTerm(1);
         assertEquals(1, targetPrimaryTerm);
+    }
+
+    public void testTargetShardRetriesTimeOutWhenSourceShardIsNotAvailable() {
+        var masterNode = startMasterOnlyNode();
+        var indexNodeA = startIndexNode(
+            Settings.builder().put(ObjectStoreService.TYPE_SETTING.getKey(), ObjectStoreService.ObjectStoreType.MOCK).build()
+        );
+        startSearchNode();
+        ensureStableCluster(3);
+
+        // Disable rebalancing so the target shard doesn't get moved.
+        updateClusterSettings(
+            Settings.builder()
+                .put(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey(), "none")
+                .put(IndexBalanceConstraintSettings.INDEX_BALANCE_DECIDER_ENABLED_SETTING.getKey(), false)
+        );
+
+        final String indexName = randomAlphaOfLength(10).toLowerCase(Locale.ROOT);
+        createIndex(indexName, indexSettings(1, 1).build());
+        ensureGreen(indexName);
+        final Index index = resolveIndex(indexName);
+
+        int numDocs = 100;
+        indexDocs(indexName, numDocs);
+        refresh(indexName);
+        assertHitCount(prepareSearch(indexName), numDocs);
+
+        // Spin up new index node which will host the target shard
+        var indexNodeB = startIndexNode(
+            Settings.builder().put(SplitTargetService.START_SPLIT_RETRY_TIMEOUT.getKey(), TimeValue.timeValueMillis(250)).build()
+        );
+        ensureStableCluster(4);
+
+        // Block commit uploads so that the source shard is blocked in relocation.
+        var commitUploadLatch = new CountDownLatch(1);
+        setNodeRepositoryStrategy(indexNodeA, new StatelessMockRepositoryStrategy() {
+            @Override
+            public void blobContainerWriteBlobAtomic(
+                CheckedRunnable<IOException> originalRunnable,
+                OperationPurpose purpose,
+                String blobName,
+                InputStream inputStream,
+                long blobSize,
+                boolean failIfAlreadyExists
+            ) throws IOException {
+                safeAwait(commitUploadLatch);
+                super.blobContainerWriteBlobAtomic(originalRunnable, purpose, blobName, inputStream, blobSize, failIfAlreadyExists);
+            }
+        });
+        // And relocate the source.
+        ClusterRerouteUtils.reroute(client(), new MoveAllocationCommand(indexName, 0, indexNodeA, indexNodeB));
+
+        client(indexNodeA).execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
+
+        // Target shard will wait for the source shard to be available but eventually gives up due to timeout.
+        awaitClusterState(state -> state.metadata().findIndex(index).get().primaryTerm(1) > 1);
+
+        // Now we can unblock source relocation and split succeeds.
+        commitUploadLatch.countDown();
+
+        waitForReshardCompletion(indexName);
+        ensureGreen(indexName);
+        assertHitCount(prepareSearch(indexName), numDocs);
     }
 
     @Override

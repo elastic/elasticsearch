@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.stateless.reshard;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.store.AlreadyClosedException;
+import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
@@ -332,6 +333,7 @@ public class SplitTargetService {
             switch (newState) {
                 case State.Clone clone -> {
                     resolveSourceShard(
+                        clone.retryState,
                         new StartSplitListener<>(
                             clone.recoveryListener,
                             clone.retryState,
@@ -661,7 +663,7 @@ public class SplitTargetService {
                 || handoffRequest.sourcePrimaryTerm() != activeSourceShard.sourcePrimaryTerm;
         }
 
-        private void resolveSourceShard(ActionListener<ActiveSourceShard> listener) {
+        private void resolveSourceShard(StartSplitRetryState retryState, ActionListener<ActiveSourceShard> listener) {
             // Resolve current nodeId of the source shard.
             // It can change between retries due to failures or relocations.
             Predicate<ClusterState> predicate = state -> {
@@ -671,6 +673,14 @@ public class SplitTargetService {
 
                 return getStartedSourceShardRouting(state, splitMetadata).isPresent();
             };
+
+            Optional<TimeValue> timeout = retryState.getRemainingTime(clusterService.threadPool().relativeTimeInMillis());
+            if (timeout.isEmpty()) {
+                listener.onFailure(
+                    new ElasticsearchTimeoutException("Timed out while waiting for a split source shard to be available for split")
+                );
+                return;
+            }
 
             // We specifically use waitForState because it won't wait for the next cluster state version
             // if predicate already matches (which is most of the time).
@@ -704,13 +714,13 @@ public class SplitTargetService {
 
                     @Override
                     public void onTimeout(TimeValue timeout) {
-                        // There is no timeout except for cancellation logic.
+                        listener.onFailure(
+                            new ElasticsearchTimeoutException("Timed out while waiting for a split source shard to be available for split")
+                        );
                     }
                 },
                 predicate,
-                // We can't proceed with this split without being able to reach the source shard.
-                // So we keep trying.
-                null,
+                timeout.get(),
                 logger
             );
         }
@@ -987,6 +997,11 @@ public class SplitTargetService {
                 return Optional.of(backoffPolicyIterator.next());
             }
 
+            Optional<TimeValue> getRemainingTime(long currentTimeMillis) {
+                long elapsed = currentTimeMillis - startedMillis;
+                long remaining = retryTimeout.millis() - elapsed;
+                return remaining <= 0 ? Optional.empty() : Optional.of(TimeValue.timeValueMillis(remaining));
+            }
         }
 
         /// Listener used by multi-state start split logic.

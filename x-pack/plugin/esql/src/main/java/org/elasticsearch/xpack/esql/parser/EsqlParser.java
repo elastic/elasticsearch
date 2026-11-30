@@ -110,6 +110,34 @@ public class EsqlParser {
         return parseQuery(query, new QueryParams());
     }
 
+    /**
+     * Like {@link #parseQuery(String)}, but warns about column names starting with {@code _} only if
+     * {@code warnReservedColumnNames} is set. Meant for tests that parse a query just to rewrite it: the warnings are recorded in the
+     * thread contexts of the running nodes, which outlive the test, so they would show up in the responses of later queries.
+     */
+    // testing utility
+    public LogicalPlan parseQuery(String query, boolean warnReservedColumnNames) {
+        return parseQuery(query, new QueryParams(), warnReservedColumnNames);
+    }
+
+    /**
+     * Like {@link #parseQuery(String, boolean)}, with the parameters of the query.
+     */
+    // testing utility
+    public LogicalPlan parseQuery(String query, QueryParams params, boolean warnReservedColumnNames) {
+        return invokeParser(
+            query,
+            params,
+            new InferenceSettings(Settings.EMPTY),
+            null,
+            QueryPragmas.EMPTY,
+            EsqlFlags.DEFAULTS,
+            warnReservedColumnNames,
+            EsqlBaseParser::singleStatement,
+            AstBuilder::plan
+        );
+    }
+
     // testing utility
     public LogicalPlan parseQuery(String query, QueryParams params) {
         return parseQuery(query, params, new InferenceSettings(Settings.EMPTY));
@@ -136,6 +164,25 @@ public class EsqlParser {
     // testing utility
     public EsqlStatement createStatement(String query) {
         return createStatement(query, new QueryParams());
+    }
+
+    /**
+     * Like {@link #createStatement(String)}, but warns about column names starting with {@code _} only if
+     * {@code warnReservedColumnNames} is set, for tests that use such names without being about them.
+     */
+    // testing utility
+    public EsqlStatement createStatement(String query, boolean warnReservedColumnNames) {
+        var parsed = createStatement(
+            query,
+            new QueryParams(),
+            new InferenceSettings(Settings.EMPTY),
+            null,
+            QueryPragmas.EMPTY,
+            EsqlFlags.DEFAULTS,
+            warnReservedColumnNames
+        );
+        QuerySettings.validate(parsed, new SettingsValidationContext(false, config.isDevVersion())); // TODO: wire CPS in
+        return parsed;
     }
 
     // testing utility

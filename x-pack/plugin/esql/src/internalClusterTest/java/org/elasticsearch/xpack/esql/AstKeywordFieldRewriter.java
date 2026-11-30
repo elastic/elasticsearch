@@ -248,7 +248,8 @@ public final class AstKeywordFieldRewriter {
         }
         LogicalPlan plan;
         try {
-            plan = EsqlTestUtils.TEST_PARSER.parseQuery(query);
+            // Parse without warnings: they would be recorded in the thread contexts of the running nodes and show up in later responses.
+            plan = EsqlTestUtils.TEST_PARSER.parseQuery(query, false);
         } catch (Exception e) {
             // The query uses grammar this parser configuration rejects (or relies on bound params);
             // leave it unmodified so the unmodified spec runs and any failure is attributable to the

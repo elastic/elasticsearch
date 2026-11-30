@@ -1385,17 +1385,22 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
 
     @Override
     public Alias visitField(EsqlBaseParser.FieldContext ctx) {
-        return visitField(ctx, source(ctx));
+        return visitField(ctx, source(ctx), true);
     }
 
-    private Alias visitField(EsqlBaseParser.FieldContext ctx, Source source) {
+    /**
+     * @param unnamedDefinesColumn whether a field without a name defines a column named after its text, as it does in
+     *                             {@code EVAL}, {@code ROW} and {@code STATS}, as opposed to naming an input, like the fields
+     *                             {@code RERANK} works on; see {@link #warnIfReservedColumnName}
+     */
+    private Alias visitField(EsqlBaseParser.FieldContext ctx, Source source, boolean unnamedDefinesColumn) {
         UnresolvedAttribute id = visitQualifiedName(ctx.qualifiedName());
         if (id != null && id.qualifier() != null) {
             throw qualifiersUnsupportedInFieldDefinitions(source, ctx.qualifiedName().getText());
         }
         Expression value = expression(ctx.booleanExpression());
         String name = id == null ? source.text() : id.name();
-        if (id == null) {
+        if (id == null && unnamedDefinesColumn) {
             warnIfReservedColumnName(source, name);
         }
         return new Alias(source, name, value);
@@ -1406,10 +1411,24 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
         return ctx != null ? visitList(this, ctx.field(), Alias.class) : new ArrayList<>();
     }
 
+    /**
+     * Like {@link #visitFields(EsqlBaseParser.FieldsContext)} for fields that are inputs of a command: one without a name
+     * doesn't define a column, so a name starting with {@code _} isn't reported.
+     */
+    protected List<Alias> visitInputFields(EsqlBaseParser.FieldsContext ctx) {
+        List<Alias> fields = new ArrayList<>();
+        if (ctx != null) {
+            for (EsqlBaseParser.FieldContext field : ctx.field()) {
+                fields.add(visitField(field, source(field), false));
+            }
+        }
+        return fields;
+    }
+
     @Override
     public NamedExpression visitAggField(EsqlBaseParser.AggFieldContext ctx) {
         Source source = source(ctx);
-        Alias field = visitField(ctx.field(), source);
+        Alias field = visitField(ctx.field(), source, true);
         var filterExpression = ctx.booleanExpression();
 
         if (filterExpression != null) {

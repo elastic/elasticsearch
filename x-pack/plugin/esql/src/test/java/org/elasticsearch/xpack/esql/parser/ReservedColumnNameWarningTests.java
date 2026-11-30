@@ -272,6 +272,32 @@ public class ReservedColumnNameWarningTests extends AbstractStatementParserTests
     }
 
     /**
+     * Aggregations without a name, in STATS and INLINE STATS, and groupings without a name are named after their text, too.
+     */
+    public void testUnnamedExpressionInStats() {
+        assertWarnsAt("FROM foo | STATS _x + COUNT(*)", "_x + COUNT(*)", "_x + COUNT(*)");
+        assertWarnsAt("FROM foo | STATS _x + MAX(a) BY b", "_x + MAX(a)", "_x + MAX(a)");
+
+        String query = "FROM foo | STATS _x + MAX(a) BY _g = b, _h + 1";
+        TEST_PARSER.parseQuery(query);
+        assertWarnings(
+            warning(query, "_x + MAX(a)", "_x + MAX(a)")
+                + "; other column names starting with [_]: "
+                + String.join(", ", other(query, "_g", "_g"), other(query, "_h + 1", "_h + 1"))
+        );
+        assertWarnsAt("FROM foo | INLINE STATS _x + COUNT(*) BY a", "_x + COUNT(*)", "_x + COUNT(*)");
+        assertWarnsAt("FROM foo | INLINE STATS COUNT(*) BY _g + 1", "_g + 1", "_g + 1");
+    }
+
+    /**
+     * The fields RERANK works on are inputs, not columns the user defines, so a field starting with {@code _} doesn't warn.
+     */
+    public void testRerankInputFieldDoesNotWarn() {
+        query("FROM foo | RERANK \"q\" ON _title, _body WITH { \"inference_id\" : \"id\" }");
+        ensureNoWarnings();
+    }
+
+    /**
      * Only a column that is defined warns: an expression that merely contains a name starting with {@code _}, or a grouping that
      * reuses an existing column, doesn't.
      */

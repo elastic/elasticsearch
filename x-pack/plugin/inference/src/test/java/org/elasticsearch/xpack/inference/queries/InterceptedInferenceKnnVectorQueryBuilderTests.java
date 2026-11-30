@@ -10,9 +10,11 @@ package org.elasticsearch.xpack.inference.queries;
 import org.apache.lucene.search.join.ScoreMode;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.search.SearchRequest;
+import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.mapper.IndexFieldMapper;
+import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.MatchNoneQueryBuilder;
 import org.elasticsearch.index.query.MatchQueryBuilder;
@@ -23,21 +25,31 @@ import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.TermsQueryBuilder;
 import org.elasticsearch.inference.DataFormat;
 import org.elasticsearch.inference.DataType;
+import org.elasticsearch.inference.EndpointClusterState;
 import org.elasticsearch.inference.InferenceResults;
+import org.elasticsearch.inference.InferenceServiceResults;
 import org.elasticsearch.inference.InferenceString;
 import org.elasticsearch.inference.InferenceStringGroup;
+import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.SearchPlugin;
 import org.elasticsearch.plugins.internal.rewriter.QueryRewriteInterceptor;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
 import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.xpack.core.XPackPlugin;
+import org.elasticsearch.xpack.core.inference.results.EmbeddingByteResults;
+import org.elasticsearch.xpack.core.inference.results.EmbeddingFloatResults;
+import org.elasticsearch.xpack.core.inference.results.GenericDenseEmbeddingByteResults;
+import org.elasticsearch.xpack.core.inference.results.GenericDenseEmbeddingFloatResults;
+import org.elasticsearch.xpack.core.ml.inference.results.MlDenseEmbeddingResults;
 import org.elasticsearch.xpack.core.ml.inference.results.TextExpansionResults;
 import org.elasticsearch.xpack.core.ml.search.SparseVectorQueryBuilder;
 import org.elasticsearch.xpack.core.ml.search.TokenPruningConfigTests;
 import org.elasticsearch.xpack.core.ml.vectors.TextEmbeddingQueryVectorBuilder;
+import org.elasticsearch.xpack.inference.InferenceException;
 import org.elasticsearch.xpack.inference.mapper.SemanticFieldMapper;
 import org.elasticsearch.xpack.inference.mapper.SemanticTextField;
 import org.elasticsearch.xpack.inference.vectors.EmbeddingQueryVectorBuilder;
@@ -46,6 +58,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -510,6 +523,81 @@ public class InterceptedInferenceKnnVectorQueryBuilderTests extends AbstractInte
         assertQuery.accept(List.of(testIndex2));
     }
 
+    public void testCoordinatorNodeRewrite_CombineMultipleEmbeddings() throws Exception {
+        final String inferenceId = randomAlphaOfLength(8);
+        var multipleEmbeddings = new GenericDenseEmbeddingFloatResults(
+            List.of(
+                new EmbeddingFloatResults.Embedding(new float[] { 1.0f, 0.0f }),
+                new EmbeddingFloatResults.Embedding(new float[] { 0.0f, 1.0f })
+            )
+        );
+
+        CheckedBiConsumer<SimilarityMeasure, Double, Exception> assertCombined = (similarity, expectedValue) -> {
+            EndpointClusterState endpoint = new EndpointClusterState(
+                null,
+                TaskType.EMBEDDING,
+                2,
+                similarity,
+                DenseVectorFieldMapper.ElementType.FLOAT
+            );
+            QueryBuilder rewritten = coordinatorRewriteWithResults(inferenceId, endpoint, multipleEmbeddings);
+
+            // Use a serialization cycle to strip InterceptedQueryBuilderWrapper
+            rewritten = copyNamedWriteable(rewritten, writableRegistry(), QueryBuilder.class);
+            assertThat(rewritten, instanceOf(InterceptedInferenceKnnVectorQueryBuilder.class));
+            InterceptedInferenceKnnVectorQueryBuilder intercepted = (InterceptedInferenceKnnVectorQueryBuilder) rewritten;
+
+            InferenceResults inferenceResults = intercepted.inferenceResultsMap.get(
+                new FullyQualifiedInferenceId(LOCAL_CLUSTER_GROUP_KEY, inferenceId)
+            );
+            assertThat(inferenceResults, instanceOf(MlDenseEmbeddingResults.class));
+            assertArrayEquals(
+                new double[] { expectedValue, expectedValue },
+                ((MlDenseEmbeddingResults) inferenceResults).getInference(),
+                1e-6
+            );
+        };
+
+        // dot_product requires unit vectors, so the average is re-normalized
+        assertCombined.accept(SimilarityMeasure.DOT_PRODUCT, 1.0 / Math.sqrt(2.0));
+        assertCombined.accept(randomFrom(EnumSet.complementOf(EnumSet.of(SimilarityMeasure.DOT_PRODUCT))), 0.5);
+    }
+
+    public void testCoordinatorNodeRewrite_MultipleNonFloatEmbeddings() {
+        final String inferenceId = randomAlphaOfLength(8);
+        var multipleByteEmbeddings = new GenericDenseEmbeddingByteResults(
+            List.of(new EmbeddingByteResults.Embedding(new byte[] { 1, 2 }), new EmbeddingByteResults.Embedding(new byte[] { 3, 4 }))
+        );
+
+        EndpointClusterState endpoint = new EndpointClusterState(
+            null,
+            TaskType.EMBEDDING,
+            2,
+            randomFrom(SimilarityMeasure.values()),
+            DenseVectorFieldMapper.ElementType.BYTE
+        );
+
+        InferenceException e = assertThrows(
+            InferenceException.class,
+            () -> coordinatorRewriteWithResults(inferenceId, endpoint, multipleByteEmbeddings)
+        );
+
+        assertThat(e.getMessage(), equalTo("Inference ID [" + inferenceId + "] query inference error"));
+        assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(e.getCause(), instanceOf(IllegalArgumentException.class));
+        assertThat(
+            e.getCause().getMessage(),
+            equalTo(
+                "2 embeddings of type ["
+                    + GenericDenseEmbeddingByteResults.NAME
+                    + "] were returned for a single query input by inference ID ["
+                    + inferenceId
+                    + "]. Combining multiple embeddings is only supported for dense float embeddings."
+            )
+        );
+
+    }
+
     @Override
     public void testCcsSerializationWithMinimizeRoundTripsFalse() throws Exception {
         ccsSerializationWithMinimizeRoundTripsFalseTestCase(TaskType.TEXT_EMBEDDING, KnnVectorQueryBuilder.NAME);
@@ -526,6 +614,40 @@ public class InterceptedInferenceKnnVectorQueryBuilderTests extends AbstractInte
         assertCcsInputRejectedForOldRemoteTransportVersion(
             new InferenceStringGroup(List.of(InferenceString.ofText("first input"), InferenceString.ofText("second input")))
         );
+    }
+
+    /**
+     * Performs a coordinator node rewrite of a knn query over an inference field backed by an embedding endpoint with the given
+     * settings, where the endpoint responds to every request with the given results.
+     */
+    private QueryBuilder coordinatorRewriteWithResults(String inferenceId, EndpointClusterState endpoint, InferenceServiceResults results) {
+        Map<String, EndpointClusterState> endpoints = Map.of(inferenceId, endpoint);
+        MockInferenceGenerator generator = new MockInferenceGenerator(endpoints) {
+            @Override
+            public InferenceServiceResults generateServiceResults(String requestedInferenceId, String input) {
+                assertThat(requestedInferenceId, equalTo(inferenceId));
+                return results;
+            }
+        };
+
+        final String field = randomAlphaOfLength(8);
+        QueryRewriteContext queryRewriteContext = createQueryRewriteContext(
+            Map.of(randomAlphaOfLength(8), Map.of(field, inferenceId)),
+            TransportVersion.current(),
+            null,
+            Map.of(),
+            new MockInferenceClient(threadPool, endpoints, Map.of(), generator)
+        );
+        KnnVectorQueryBuilder knnQuery = new KnnVectorQueryBuilder(
+            field,
+            new EmbeddingQueryVectorBuilder(null, new InferenceStringGroup("foo"), null),
+            10,
+            100,
+            null,
+            null
+        );
+
+        return rewriteAndFetch(knnQuery, queryRewriteContext);
     }
 
     /**

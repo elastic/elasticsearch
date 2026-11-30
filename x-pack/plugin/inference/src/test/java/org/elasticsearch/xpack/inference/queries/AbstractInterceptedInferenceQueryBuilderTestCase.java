@@ -85,7 +85,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
 
 public abstract class AbstractInterceptedInferenceQueryBuilderTestCase<T extends AbstractQueryBuilder<T>> extends MapperServiceTestCase {
-    private static TestThreadPool threadPool;
+    protected static TestThreadPool threadPool;
     private static ModelRegistry modelRegistry;
 
     protected static final String SPARSE_INFERENCE_ID = "sparse-inference-id";
@@ -498,6 +498,22 @@ public abstract class AbstractInterceptedInferenceQueryBuilderTestCase<T extends
         Boolean ccsMinimizeRoundTrips,
         Map<String, MockInferenceRemoteClusterClient.RemoteClusterConfig> remoteClusterConfigs
     ) {
+        return createQueryRewriteContext(
+            localIndexInferenceFields,
+            minTransportVersion,
+            ccsMinimizeRoundTrips,
+            remoteClusterConfigs,
+            new MockInferenceClient(threadPool, INFERENCE_ENDPOINT_MAP, remoteClusterConfigs)
+        );
+    }
+
+    protected QueryRewriteContext createQueryRewriteContext(
+        Map<String, Map<String, String>> localIndexInferenceFields,
+        TransportVersion minTransportVersion,
+        Boolean ccsMinimizeRoundTrips,
+        Map<String, MockInferenceRemoteClusterClient.RemoteClusterConfig> remoteClusterConfigs,
+        MockInferenceClient inferenceClient
+    ) {
         Map<Index, IndexMetadata> indexMetadata = new HashMap<>();
         for (var indexEntry : localIndexInferenceFields.entrySet()) {
             String indexName = indexEntry.getKey();
@@ -545,7 +561,7 @@ public abstract class AbstractInterceptedInferenceQueryBuilderTestCase<T extends
 
         return new QueryRewriteContext(
             null,
-            new MockInferenceClient(threadPool, INFERENCE_ENDPOINT_MAP, remoteClusterConfigs),
+            inferenceClient,
             null,
             minTransportVersion,
             RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY,

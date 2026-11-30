@@ -12,9 +12,12 @@ import org.elasticsearch.cluster.routing.allocation.DataTier;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
+import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.core.ml.action.PreviewDatafeedAction;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
 import org.elasticsearch.xpack.core.ml.datafeed.DelayedDataCheckConfig;
@@ -24,6 +27,7 @@ import org.elasticsearch.xpack.core.ml.job.config.Detector;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.encryption.EncryptionPlugin;
 import org.elasticsearch.xpack.esql.core.plugin.EsqlCorePlugin;
+import org.elasticsearch.xpack.esql.plugin.ComputeService;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.ml.MachineLearning;
 import org.elasticsearch.xpack.ml.support.BaseMlIntegTestCase;
@@ -35,6 +39,7 @@ import java.util.Set;
 
 import static org.elasticsearch.test.NodeRoles.onlyRoles;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.emptyOrNullString;
 import static org.hamcrest.Matchers.not;
@@ -53,6 +58,9 @@ public class EsqlDatafeedPreviewTierIT extends BaseMlIntegTestCase {
     private static final String COLD_INDEX = "esql-tier-cold";
     private static final String NO_TIER_INDEX = "esql-tier-none";
 
+    /** The shards of every ES|QL compute request since the cluster started, as {@code [index][shard]} ids. */
+    private final Set<String> scannedShards = ConcurrentCollections.newConcurrentSet();
+
     @BeforeClass
     public static void checkFeatureFlagEnabled() {
         assumeTrue("ES|QL datafeeds feature flag must be enabled", MachineLearning.ESQL_DATAFEEDS_FEATURE_FLAG.isEnabled());
@@ -70,7 +78,8 @@ public class EsqlDatafeedPreviewTierIT extends BaseMlIntegTestCase {
             super.nodePlugins(),
             EsqlCorePlugin.class,
             EncryptionPlugin.class,
-            EsqlPlugin.class
+            EsqlPlugin.class,
+            MockTransportService.TestPlugin.class
         );
     }
 
@@ -82,6 +91,9 @@ public class EsqlDatafeedPreviewTierIT extends BaseMlIntegTestCase {
         assertThat(preview, containsString("hot-doc"));
         assertThat(preview, containsString("no-tier-doc"));
         assertThat(preview, not(containsString("cold-doc")));
+        // The rows alone cannot show it: the auto-chunking summary probe is a separate query that could still scan the cold index.
+        assertThat(scannedShards(), not(containsString(shardOf(COLD_INDEX))));
+        assertThat(scannedShards(), allOf(containsString(shardOf(HOT_INDEX)), containsString(shardOf(NO_TIER_INDEX))));
     }
 
     public void testPreviewWithTimeBoundsShouldReadEveryTier() throws Exception {
@@ -92,6 +104,19 @@ public class EsqlDatafeedPreviewTierIT extends BaseMlIntegTestCase {
         assertThat(preview, containsString("hot-doc"));
         assertThat(preview, containsString("no-tier-doc"));
         assertThat(preview, containsString("cold-doc"));
+        // Shows that the capture sees the cold index when nothing excludes it.
+        assertThat(
+            scannedShards(),
+            allOf(containsString(shardOf(HOT_INDEX)), containsString(shardOf(COLD_INDEX)), containsString(shardOf(NO_TIER_INDEX)))
+        );
+    }
+
+    private String scannedShards() {
+        return String.join(" ", scannedShards);
+    }
+
+    private static String shardOf(String index) {
+        return "[" + index + "][0]";
     }
 
     private void setUpCluster() throws Exception {
@@ -118,6 +143,15 @@ public class EsqlDatafeedPreviewTierIT extends BaseMlIntegTestCase {
             emptyOrNullString()
         );
         refresh(HOT_INDEX, COLD_INDEX, NO_TIER_INDEX);
+        for (TransportService transportService : internalCluster().getInstances(TransportService.class)) {
+            MockTransportService.getInstance(transportService.getLocalNode().getName())
+                .addRequestHandlingBehavior(ComputeService.DATA_ACTION_NAME, (handler, request, channel, task) -> {
+                    // The description starts with the shards; the plan that follows must not be searched for index names.
+                    String description = request.getDescription();
+                    scannedShards.add(description.substring(0, description.indexOf(" plan=")));
+                    handler.messageReceived(request, channel, task);
+                });
+        }
     }
 
     private void createIndex(String index, String tierPreference, String source) {

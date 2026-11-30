@@ -242,6 +242,13 @@ tasks.named("test").configure {
   inputs.file("${rootDir}/docs/reference/query-languages/esql/esql-data-federation-dataset-settings.md")
     .withPropertyName('datasetSettingsDoc')
     .withPathSensitivity(PathSensitivity.RELATIVE)
+  if (buildParams.ci) {
+    // In assert mode ArrowResponseTests compares generated output against the committed snippet.
+    // Declare it as an input only in CI so local write mode is not affected.
+    inputs.file("${rootDir}/docs/reference/query-languages/esql/_snippets/generated/x-pack-esql/syntax/arrow-types.md")
+      .withPropertyName('esqlArrowTypesDoc')
+      .withPathSensitivity(PathSensitivity.RELATIVE)
+  }
 }
 
 

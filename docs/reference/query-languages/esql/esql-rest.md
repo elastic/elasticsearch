@@ -127,7 +127,7 @@ Compact binary encoding. To be used by applications.
 | --- | --- | --- |
 | `cbor` | `application/cbor` | [Concise Binary Object Representation](https://cbor.io/) |
 | `smile` | `application/smile` | [Smile](https://en.wikipedia.org/wiki/Smile_(data_interchange_format)) binary data format similarto CBOR |
-| `arrow` | `application/vnd.apache.arrow.stream` | [Apache Arrow](https://arrow.apache.org/) dataframes. See [Arrow response format](/reference/query-languages/esql/esql-arrow.md). |
+| `arrow` | `application/vnd.apache.arrow.stream` | [Apache Arrow](https://arrow.apache.org/) dataframes. See [Arrow response format](/reference/query-languages/esql/esql-arrow.md). {applies_to}`stack: experimental 9.0+` {applies_to}`serverless: experimental` |
 
 
 ## Filter using {{es}} Query DSL [esql-rest-filtering]

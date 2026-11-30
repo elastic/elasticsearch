@@ -16,7 +16,7 @@
 | `date` | `TimeStampMilli` | yes |
 | `date_nanos` | `TimeStampNano` | yes |
 | `date_range` | `Struct{ ` <br>&nbsp;&nbsp;`from: TimeStampMilli?` <br>&nbsp;&nbsp;`to: TimeStampMilli?` <br>  `}` | yes |
-| `dense_vector` | `Float32` | always |
+| `dense_vector` | `List(Float32)` | no |
 | `double` | `Float64` | yes |
 | `double_range` | `Struct{ ` <br>&nbsp;&nbsp;`from: Float64?` <br>&nbsp;&nbsp;`to: Float64?` <br>  `}` | yes |
 | `exponential_histogram` | `Struct{ ` <br>&nbsp;&nbsp;`scale: Int32` <br>&nbsp;&nbsp;`sum: Float64?` <br>&nbsp;&nbsp;`min: Float64?` <br>&nbsp;&nbsp;`max: Float64?` <br>&nbsp;&nbsp;`zero: Struct{ ` <br>&nbsp;&nbsp;&nbsp;&nbsp;`count: Int64` <br>&nbsp;&nbsp;&nbsp;&nbsp;`threshold: Float64` <br> &nbsp;&nbsp; `}` <br>&nbsp;&nbsp;`positive: Struct{ ` <br>&nbsp;&nbsp;&nbsp;&nbsp;`indices: List(Int64)` <br>&nbsp;&nbsp;&nbsp;&nbsp;`counts: List(Int64)` <br> &nbsp;&nbsp; `}` <br>&nbsp;&nbsp;`negative: Struct{ ` <br>&nbsp;&nbsp;&nbsp;&nbsp;`indices: List(Int64)` <br>&nbsp;&nbsp;&nbsp;&nbsp;`counts: List(Int64)` <br> &nbsp;&nbsp; `}` <br>  `}` | yes |
@@ -31,11 +31,11 @@
 | `ip` | `VarBinary` | yes |
 | `keyword` | `VarChar` | yes |
 | `long` | `Int64` | yes |
-| `null` | `Null` | yes |
+| `null` | `Null` | no |
 | `tdigest` | `Struct{ ` <br>&nbsp;&nbsp;`min: Float64?` <br>&nbsp;&nbsp;`max: Float64?` <br>&nbsp;&nbsp;`sum: Float64?` <br>&nbsp;&nbsp;`centroids: List(Float64)` <br>&nbsp;&nbsp;`counts: List(Int64)` <br>  `}` | no |
 | `text` | `VarChar` | yes |
 | `unsigned_long` | `UInt64` | yes |
-| `unsupported` | `Null` | yes |
+| `unsupported` | `Null` | no |
 | `version` | `VarChar` | yes |
 
 ### Detailed type mappings
@@ -122,10 +122,6 @@
 
 ::::::{dropdown} aggregate_metric_double
 
-:::::{tab-set}
-
-::::{tab-item} Single value
-
 :::{schema-tree} Arrow schema
 
 * Type: `Struct` nullable
@@ -141,10 +137,6 @@
   * `value_count`: `Int32` nullable
 
 :::
-
-::::
-
-:::::
 
 ::::::
 
@@ -490,10 +482,6 @@
 
 ::::::{dropdown} dense_vector
 
-:::::{tab-set}
-
-::::{tab-item} Multivalue
-
 :::{schema-tree} Arrow schema
 
 * Type: `List` nullable
@@ -505,10 +493,6 @@
     Metadata: `elastic:type = "dense_vector"`
 
 :::
-
-::::
-
-:::::
 
 ::::::
 
@@ -1158,10 +1142,6 @@
 
 ::::::{dropdown} tdigest
 
-:::::{tab-set}
-
-::::{tab-item} Single value
-
 :::{schema-tree} Arrow schema
 
 * Type: `Struct` nullable
@@ -1183,10 +1163,6 @@
     * `$data$`: `Int64` non-null
 
 :::
-
-::::
-
-:::::
 
 ::::::
 

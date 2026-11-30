@@ -7,8 +7,6 @@
 
 package org.elasticsearch.xpack.esql.formatter.arrow;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-
 import org.apache.arrow.vector.types.Types;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
@@ -22,8 +20,6 @@ import java.util.Map;
 
 /** Generates the Arrow reference through the same write/assert callbacks as ES|QL function docs. */
 final class ArrowDocsSupport {
-    private static final ObjectMapper JACKSON = new ObjectMapper();
-
     private ArrowDocsSupport() {}
 
     static void renderDocs() throws IOException {
@@ -39,14 +35,9 @@ final class ArrowDocsSupport {
         reference.append("| ES\\|QL type | Arrow type for a single value | May be <br> multivalued |\n| --- | --- | --- |\n");
         for (var type : types) {
             var formatter = ArrowResponse.ESQL_FORMATTERS.get(type);
-            var multivalued = "yes";
-            if (formatter.alwaysList()) {
-                multivalued = "always";
-            } else if (ArrowResponseTests.SINGLE_VALUED_TYPES.contains(type)) {
-                multivalued = "no";
-            }
+            var multivalued = mayBeMultivalued(type, formatter) ? "yes" : "no";
             reference.append("| `").append(type.outputType()).append("` | `");
-            renderField(reference, formatter.arrowField("value"), 0, true);
+            renderField(reference, ArrowResponse.arrowField(formatter, "value", formatter.alwaysList()), 0, true);
             reference.append("` | ").append(multivalued).append(" |\n");
         }
         reference.append("\n");
@@ -54,27 +45,29 @@ final class ArrowDocsSupport {
         for (var type : types) {
             var formatter = ArrowResponse.ESQL_FORMATTERS.get(type);
             reference.append("::::::{dropdown} ").append(type.outputType()).append("\n\n");
-            if (type == DataType.NULL || type == DataType.UNSUPPORTED) {
-                appendSchema(reference, ArrowResponse.arrowField(formatter, "value", false));
-            } else {
-
+            if (mayBeMultivalued(type, formatter)) {
                 reference.append(":::::{tab-set}\n\n");
-                if (formatter.alwaysList() == false) {
-                    reference.append("::::{tab-item} Single value\n\n");
-                    appendSchema(reference, ArrowResponse.arrowField(formatter, "value", false));
-                    reference.append("::::\n\n");
-                }
-                if (ArrowResponseTests.SINGLE_VALUED_TYPES.contains(type) == false) {
-                    reference.append("::::{tab-item} Multivalue\n\n");
-                    appendSchema(reference, ArrowResponse.arrowField(formatter, "value", true));
-                    reference.append("::::\n\n");
-                }
+                reference.append("::::{tab-item} Single value\n\n");
+                appendSchema(reference, ArrowResponse.arrowField(formatter, "value", false));
+                reference.append("::::\n\n");
+                reference.append("::::{tab-item} Multivalue\n\n");
+                appendSchema(reference, ArrowResponse.arrowField(formatter, "value", true));
+                reference.append("::::\n\n");
                 reference.append(":::::\n\n");
+            } else {
+                appendSchema(reference, ArrowResponse.arrowField(formatter, "value", formatter.alwaysList()));
             }
             reference.append("::::::\n\n");
         }
         var dir = PathUtils.get(System.getProperty("java.io.tmpdir")).resolve("esql/_snippets/syntax");
         DocsV3Support.callbacksFromSystemProperty().write(dir, "arrow-types", "md", reference.toString(), false);
+    }
+
+    private static boolean mayBeMultivalued(DataType type, BlockArrowFormatter formatter) {
+        return formatter.alwaysList() == false
+            && ArrowResponseTests.SINGLE_VALUED_TYPES.contains(type) == false
+            && type != DataType.NULL
+            && type != DataType.UNSUPPORTED;
     }
 
     private static void appendSchema(StringBuilder reference, Field field) {

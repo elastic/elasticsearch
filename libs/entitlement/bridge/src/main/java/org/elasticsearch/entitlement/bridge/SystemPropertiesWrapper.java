@@ -21,8 +21,6 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Enumeration;
-import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
@@ -33,144 +31,115 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
- * A wrapper around the system properties that checks every write.
+ * A wrapper around the system properties. It only passes calls on and checks nothing itself.
  * <p>
- * Reads go to the real properties. A write to a key runs the write check for that key first.
+ * The write checks are entitlement rules on the write methods of this class.
+ * A method that writes many keys has a rule that checks all of them before anything is written.
+ * It then calls the methods that write one key, so each key is checked again as it is written.
  * The key set, value collection and entry set are read-only.
  * <p>
  * Every public method of {@link Properties} must be overridden here. A method that is not
- * overridden would use the empty state of this object, or write without a check.
+ * overridden would use the empty state of this object.
  */
 @SuppressWarnings("serial")
 public final class SystemPropertiesWrapper extends Properties {
 
     private final Supplier<Properties> properties;
-    private final InstrumentationRegistry registry;
 
     /**
      * @param properties returns the real system properties, asked on every call because they can be replaced
-     * @param registry checks each write, throws if the write is not allowed
      */
-    public SystemPropertiesWrapper(Supplier<Properties> properties, InstrumentationRegistry registry) {
+    public SystemPropertiesWrapper(Supplier<Properties> properties) {
         this.properties = properties;
-        this.registry = registry;
     }
 
     private Properties properties() {
         return properties.get();
     }
 
-    private void checkWrite(Object key) {
-        Objects.requireNonNull(key);
-        if (key instanceof String name) {
-            registry.checkWriteProperty$(name);
-        } else {
-            throw new IllegalArgumentException("system property keys must be strings");
-        }
-    }
-
-    // writes
+    // writes to one key
 
     @Override
     public Object setProperty(String key, String value) {
-        checkWrite(key);
         return properties().setProperty(key, value);
     }
 
     @Override
     public Object put(Object key, Object value) {
-        checkWrite(key);
         return properties().put(key, value);
     }
 
     @Override
     public Object remove(Object key) {
-        checkWrite(key);
         return properties().remove(key);
     }
 
     @Override
     public boolean remove(Object key, Object value) {
-        checkWrite(key);
         return properties().remove(key, value);
     }
 
     @Override
-    public void putAll(Map<?, ?> t) {
-        // the caller owns the map, so read it once and write only what was checked
-        Map<Object, Object> checked = new HashMap<>();
-        for (Map.Entry<?, ?> entry : t.entrySet()) {
-            Object key = entry.getKey();
-            checkWrite(key);
-            checked.put(key, entry.getValue());
-        }
-        properties().putAll(checked);
-    }
-
-    @Override
-    public void clear() {
-        // only allowed if every key may be written, and only the checked keys are removed
-        Properties properties = properties();
-        List<Object> keys = new ArrayList<>(properties.keySet());
-        for (Object key : keys) {
-            checkWrite(key);
-        }
-        for (Object key : keys) {
-            properties().remove(key);
-        }
-    }
-
-    @Override
-    public void replaceAll(BiFunction<? super Object, ? super Object, ?> function) {
-        properties().replaceAll((key, value) -> {
-            checkWrite(key);
-            return function.apply(key, value);
-        });
-    }
-
-    @Override
     public Object putIfAbsent(Object key, Object value) {
-        checkWrite(key);
         return properties().putIfAbsent(key, value);
     }
 
     @Override
     public boolean replace(Object key, Object oldValue, Object newValue) {
-        checkWrite(key);
         return properties().replace(key, oldValue, newValue);
     }
 
     @Override
     public Object replace(Object key, Object value) {
-        checkWrite(key);
         return properties().replace(key, value);
     }
 
     @Override
     public Object computeIfAbsent(Object key, Function<? super Object, ?> mappingFunction) {
-        checkWrite(key);
         return properties().computeIfAbsent(key, mappingFunction);
     }
 
     @Override
     public Object computeIfPresent(Object key, BiFunction<? super Object, ? super Object, ?> remappingFunction) {
-        checkWrite(key);
         return properties().computeIfPresent(key, remappingFunction);
     }
 
     @Override
     public Object compute(Object key, BiFunction<? super Object, ? super Object, ?> remappingFunction) {
-        checkWrite(key);
         return properties().compute(key, remappingFunction);
     }
 
     @Override
     public Object merge(Object key, Object value, BiFunction<? super Object, ? super Object, ?> remappingFunction) {
-        checkWrite(key);
         return properties().merge(key, value, remappingFunction);
     }
 
-    // loads read into a separate object first, so that each loaded key is checked
+    // writes to many keys, these go through the methods above so that a key that was not checked up front is still checked
+
+    @Override
+    public void putAll(Map<?, ?> t) {
+        // the caller owns the map, so read it once
+        for (Map.Entry<?, ?> entry : new ArrayList<>(t.entrySet())) {
+            put(entry.getKey(), entry.getValue());
+        }
+    }
+
+    @Override
+    public void clear() {
+        for (Object key : new ArrayList<>(properties().keySet())) {
+            remove(key);
+        }
+    }
+
+    @Override
+    public void replaceAll(BiFunction<? super Object, ? super Object, ?> function) {
+        Objects.requireNonNull(function);
+        for (Object key : new ArrayList<>(properties().keySet())) {
+            computeIfPresent(key, (k, v) -> Objects.requireNonNull(function.apply(k, v)));
+        }
+    }
+
+    // loads read into a separate object first
 
     @Override
     public void load(Reader reader) throws IOException {

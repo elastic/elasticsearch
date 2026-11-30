@@ -20,6 +20,7 @@ import java.lang.invoke.MethodType;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.charset.StandardCharsets;
 import java.util.AbstractMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
@@ -80,6 +81,11 @@ class SystemPropertiesActions {
         System.getProperties().put(UNLISTED, "true");
     }
 
+    @EntitlementTest(expectedAccess = ALWAYS_DENIED, expectedExceptionIfDenied = IllegalArgumentException.class)
+    static void putNonStringKey() {
+        System.getProperties().put(1, "true");
+    }
+
     @EntitlementTest(expectedAccess = ALWAYS_DENIED)
     static void setPropertyUnlisted() {
         System.getProperties().setProperty(UNLISTED, "true");
@@ -88,6 +94,32 @@ class SystemPropertiesActions {
     @EntitlementTest(expectedAccess = ALWAYS_DENIED)
     static void putAllWithUnlisted() {
         System.getProperties().putAll(Map.of(LISTED, "true", UNLISTED, "true"));
+    }
+
+    /**
+     * A putAll with one key that is not allowed must write nothing, also not the allowed key that comes first.
+     * The last write is there so that a plugin without the entitlement is denied as expected.
+     */
+    @EntitlementTest(expectedAccess = PLUGINS)
+    static void deniedPutAllWritesNothing() {
+        Properties properties = System.getProperties();
+        Map<Object, Object> map = new LinkedHashMap<>();
+        map.put(LISTED, "true");
+        map.put(UNLISTED, "true");
+        boolean denied = false;
+        try {
+            properties.putAll(map);
+        } catch (RuntimeException e) {
+            if (e.getClass().getSimpleName().equals("NotEntitledException") == false) {
+                throw e;
+            }
+            denied = true;
+        }
+        if (denied == false || System.getProperty(LISTED) != null || System.getProperty(UNLISTED) != null) {
+            throw new IllegalStateException("a putAll that is not allowed wrote a key");
+        }
+        properties.put(LISTED, "true");
+        properties.remove(LISTED);
     }
 
     /**

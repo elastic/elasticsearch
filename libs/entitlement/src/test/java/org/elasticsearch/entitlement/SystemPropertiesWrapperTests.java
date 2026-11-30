@@ -9,30 +9,59 @@
 
 package org.elasticsearch.entitlement;
 
-import org.elasticsearch.entitlement.bridge.InstrumentationRegistry;
-import org.elasticsearch.entitlement.bridge.NotEntitledException;
 import org.elasticsearch.entitlement.bridge.SystemPropertiesWrapper;
+import org.elasticsearch.entitlement.config.SystemInstrumentation;
+import org.elasticsearch.entitlement.instrumentation.MethodSignature;
+import org.elasticsearch.entitlement.runtime.policy.PolicyChecker;
+import org.elasticsearch.entitlement.runtime.registry.InstrumentationRegistryImpl;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.Before;
 
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.StringReader;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.nio.charset.StandardCharsets;
 import java.util.AbstractMap;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
-import java.util.function.Consumer;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 
+import static org.mockito.Mockito.mock;
+
+/**
+ * Tests the wrapper as a plain object. The write checks are entitlement rules, which do not run here.
+ * The entitlement QA tests cover denied writes.
+ */
 public class SystemPropertiesWrapperTests extends ESTestCase {
 
     private static final String ALLOWED = "allowed";
     private static final String DENIED = "denied";
+
+    // the write methods that must have a rule, the load methods are covered by putAll
+    private static final Set<MethodSignature> RULED_WRITES = Set.of(
+        signature("setProperty", String.class, String.class),
+        signature("put", Object.class, Object.class),
+        signature("remove", Object.class),
+        signature("remove", Object.class, Object.class),
+        signature("putIfAbsent", Object.class, Object.class),
+        signature("replace", Object.class, Object.class),
+        signature("replace", Object.class, Object.class, Object.class),
+        signature("computeIfAbsent", Object.class, Function.class),
+        signature("computeIfPresent", Object.class, BiFunction.class),
+        signature("compute", Object.class, BiFunction.class),
+        signature("merge", Object.class, Object.class, BiFunction.class),
+        signature("putAll", Map.class),
+        signature("clear"),
+        signature("replaceAll", BiFunction.class)
+    );
+
+    private static MethodSignature signature(String name, Class<?>... parameterTypes) {
+        return new MethodSignature(name, Arrays.stream(parameterTypes).map(Class::getName).toList());
+    }
 
     private Properties properties;
     private Properties wrapper;
@@ -42,29 +71,22 @@ public class SystemPropertiesWrapperTests extends ESTestCase {
         properties = new Properties();
         properties.setProperty(ALLOWED, "a");
         properties.setProperty(DENIED, "d");
-        wrapper = new SystemPropertiesWrapper(() -> properties, new InstrumentationRegistry() {
-            @Override
-            public void check$(String instrumentationId, Class<?> callingClass, Object... args) {
-                throw new AssertionError("not used by the wrapper");
-            }
-
-            @Override
-            public Object defaultValue$(String instrumentationId) {
-                throw new AssertionError("not used by the wrapper");
-            }
-
-            @Override
-            public void checkWriteProperty$(String key) {
-                if (ALLOWED.equals(key) == false) {
-                    throw new NotEntitledException("not entitled to write [" + key + "]");
-                }
-            }
-        });
+        wrapper = new SystemPropertiesWrapper(() -> properties);
     }
 
     /**
-     * A public method that the wrapper does not override would skip the write check or
-     * read the empty state of the wrapper. This fails when the JDK adds such a method.
+     * A write method without a rule would write without a check.
+     */
+    public void testEveryWriteHasARule() {
+        InstrumentationRegistryImpl registry = new InstrumentationRegistryImpl(mock(PolicyChecker.class));
+        new SystemInstrumentation().init(registry);
+        String wrapperClass = SystemPropertiesWrapper.class.getName().replace('.', '/');
+        assertEquals(RULED_WRITES, registry.getInstrumentedMethods().get(wrapperClass).keySet());
+    }
+
+    /**
+     * A public method that the wrapper does not override would read the empty state of the wrapper,
+     * or write without a rule. This fails when the JDK adds such a method.
      */
     public void testOverridesEveryPublicMethod() throws NoSuchMethodException {
         List<String> missing = new ArrayList<>();
@@ -97,7 +119,7 @@ public class SystemPropertiesWrapperTests extends ESTestCase {
         assertEquals(3, wrapper.size());
     }
 
-    public void testAllowedWritesReachRealProperties() throws Exception {
+    public void testWritesReachRealProperties() throws Exception {
         wrapper.setProperty(ALLOWED, "1");
         assertEquals("1", properties.getProperty(ALLOWED));
         wrapper.put(ALLOWED, "2");
@@ -108,65 +130,13 @@ public class SystemPropertiesWrapperTests extends ESTestCase {
         assertEquals("4", properties.getProperty(ALLOWED));
         wrapper.compute(ALLOWED, (k, v) -> "5");
         assertEquals("5", properties.getProperty(ALLOWED));
+        wrapper.replaceAll((k, v) -> v + "!");
+        assertEquals("5!", properties.getProperty(ALLOWED));
+        assertEquals("d!", properties.getProperty(DENIED));
         wrapper.remove(ALLOWED);
         assertNull(properties.getProperty(ALLOWED));
-    }
-
-    public void testDeniedWritesDoNotReachRealProperties() throws Exception {
-        ByteArrayOutputStream xml = new ByteArrayOutputStream();
-        Properties toLoad = new Properties();
-        toLoad.setProperty(DENIED, "x");
-        toLoad.storeToXML(xml, null);
-
-        List<Consumer<Properties>> writes = List.of(
-            p -> p.setProperty(DENIED, "x"),
-            p -> p.put(DENIED, "x"),
-            p -> p.remove(DENIED),
-            p -> p.remove(DENIED, "d"),
-            p -> p.putAll(Map.of(ALLOWED, "x", DENIED, "x")),
-            p -> p.clear(),
-            p -> p.replaceAll((k, v) -> "x"),
-            p -> p.putIfAbsent(DENIED, "x"),
-            p -> p.replace(DENIED, "d", "x"),
-            p -> p.replace(DENIED, "x"),
-            p -> p.computeIfAbsent(DENIED, k -> "x"),
-            p -> p.computeIfPresent(DENIED, (k, v) -> "x"),
-            p -> p.compute(DENIED, (k, v) -> "x"),
-            p -> p.merge(DENIED, "x", (a, b) -> "x"),
-            p -> {
-                try {
-                    p.load(new StringReader(DENIED + "=x"));
-                } catch (java.io.IOException e) {
-                    throw new AssertionError(e);
-                }
-            },
-            p -> {
-                try {
-                    p.load(new ByteArrayInputStream((DENIED + "=x").getBytes(StandardCharsets.ISO_8859_1)));
-                } catch (java.io.IOException e) {
-                    throw new AssertionError(e);
-                }
-            },
-            p -> {
-                try {
-                    p.loadFromXML(new ByteArrayInputStream(xml.toByteArray()));
-                } catch (java.io.IOException e) {
-                    throw new AssertionError(e);
-                }
-            }
-        );
-        for (int i = 0; i < writes.size(); i++) {
-            Consumer<Properties> write = writes.get(i);
-            expectThrows(NotEntitledException.class, "write " + i, () -> write.accept(wrapper));
-            assertEquals("write " + i, "d", properties.getProperty(DENIED));
-        }
-    }
-
-    public void testNonStringKeysAreRejected() {
-        expectThrows(IllegalArgumentException.class, () -> wrapper.put(1, "x"));
-        expectThrows(IllegalArgumentException.class, () -> wrapper.remove(1));
-        expectThrows(NullPointerException.class, () -> wrapper.put(null, "x"));
-        assertEquals(2, properties.size());
+        wrapper.clear();
+        assertTrue(properties.isEmpty());
     }
 
     public void testCollectionViewsAreReadOnly() {
@@ -193,7 +163,7 @@ public class SystemPropertiesWrapperTests extends ESTestCase {
     }
 
     public void testPutAllReadsTheMapOnce() {
-        // a map that shows no keys to a check, but has an entry to write
+        // a map that shows no keys, but has an entry to write
         Map<Object, Object> map = new AbstractMap<>() {
             @Override
             public Set<Object> keySet() {
@@ -202,21 +172,11 @@ public class SystemPropertiesWrapperTests extends ESTestCase {
 
             @Override
             public Set<Entry<Object, Object>> entrySet() {
-                return Set.of(Map.entry(DENIED, "changed"));
+                return Set.of(Map.entry(ALLOWED, "changed"));
             }
         };
-        expectThrows(NotEntitledException.class, () -> wrapper.putAll(map));
-        assertEquals("d", properties.getProperty(DENIED));
-    }
-
-    public void testClearNeedsEveryKey() {
-        expectThrows(NotEntitledException.class, () -> wrapper.clear());
-        assertEquals("a", properties.getProperty(ALLOWED));
-        assertEquals("d", properties.getProperty(DENIED));
-
-        properties.remove(DENIED);
-        wrapper.clear();
-        assertTrue(properties.isEmpty());
+        wrapper.putAll(map);
+        assertEquals("changed", properties.getProperty(ALLOWED));
     }
 
     public void testFollowsReplacedProperties() {

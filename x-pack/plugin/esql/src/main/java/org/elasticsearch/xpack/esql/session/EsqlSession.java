@@ -3812,9 +3812,10 @@ public class EsqlSession {
      * allowed to write to each of them. Fails with the denial a bulk would give otherwise. Nothing about a destination is reported
      * before this, so a caller who may not write cannot tell whether it exists.
      * <p>
-     * A destination that does not exist is an error, unless a composable index template matches it: the first bulk then creates it, and
-     * the caller is also authorized to create it. Only a caller who was authorized is told that it does not exist. An {@code EXPLAIN}
-     * never writes, so it does not need the destination to exist, creates nothing, and is only authorized to write.
+     * A destination that does not exist is an error, unless a composable index template matches it and does not forbid auto creation: the
+     * first bulk then creates it, and the caller is also authorized to create it. Only a caller who was authorized is told that it does
+     * not exist. {@code writes} is false for an {@code EXPLAIN}, which never writes, so it does not need the destination to exist,
+     * creates nothing, and is only authorized to write.
      * <p>
      * Date math is resolved here, once, and the resolved name replaces the typed one in the plan. The authorization, the planning
      * checks and the writer, on whichever node it runs, then all see one name, instead of each resolving the expression again and
@@ -3825,7 +3826,7 @@ public class EsqlSession {
         IntoDestinationAuthorizer authorizer,
         LogicalPlan parsed,
         ProjectMetadata project,
-        boolean requireExisting,
+        boolean writes,
         ActionListener<LogicalPlan> listener
     ) {
         if (parsed.noneMatch(Into.class::isInstance)) {
@@ -3839,20 +3840,22 @@ public class EsqlSession {
         );
         String target = resolved.collect(Into.class).getFirst().destination();
         IndexAbstraction abstraction = project.getIndicesLookup().get(target);
-        boolean exists = isWritableDestination(abstraction);
-        // A view or a dataset is not created over, whatever template matches its name: it does not exist as a destination, and it is
-        // not for the caller to learn that it exists as something else.
-        boolean createdByTemplate = abstraction == null && MetadataIndexTemplateService.findV2Template(project, target, false) != null;
-        authorizer.authorize(target, requireExisting && createdByTemplate, listener.map(ignored -> {
-            if (requireExisting && exists == false && createdByTemplate == false) {
-                throw new ElasticsearchStatusException(
-                    "INTO destination [{}] does not exist and no index template matches it",
-                    RestStatus.NOT_FOUND,
-                    target
-                );
+        // A view or a dataset is not created over whatever template matches its name, so only a name that is absent can be created.
+        // TODO: the cluster setting action.auto_create_index is not consulted. When it forbids the destination, a template that does not
+        // forbid it itself is let through here, and the first bulk fails.
+        boolean creates = writes && abstraction == null && matchedTemplateAllowsAutoCreate(project, target);
+        authorizer.authorize(target, creates, listener.map(ignored -> {
+            if (writes && creates == false && isWritableDestination(abstraction) == false) {
+                throw new ElasticsearchStatusException("INTO destination [{}] does not exist", RestStatus.NOT_FOUND, target);
             }
             return resolved;
         }));
+    }
+
+    /** Whether a composable template matches {@code target} and does not forbid that a bulk creates it, as the bulk itself checks. */
+    private static boolean matchedTemplateAllowsAutoCreate(ProjectMetadata project, String target) {
+        String name = MetadataIndexTemplateService.findV2Template(project, target, false);
+        return name != null && project.templatesV2().get(name).getAllowAutoCreate() != Boolean.FALSE;
     }
 
     /**

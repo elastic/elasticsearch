@@ -15,8 +15,7 @@ setup:
         body:
           persistent:
             indices.batch_indexing: true
-  # The destination exists, unless an index template describes it, which the tests below do. The mapping is explicit so that the rows are
-  # searchable right away.
+  # into-dest is the existing destination. The mapping is explicit so that the rows are searchable right away.
   # The replicas are left at their default: a stateless index with no replicas has no search shard, so it cannot be queried at all.
   - do:
       indices.create:
@@ -58,21 +57,13 @@ teardown:
   - match: { values: [["a", 1], ["b", 1], ["c", 1]] }
 
 ---
-"INTO a destination that does not exist and no template matches is an error, and does not create it":
-  - requires:
-      test_runner_features: capabilities
-      capabilities:
-        - method: POST
-          path: /_query
-          parameters: []
-          capabilities: [into_template_destination]
-      reason: "older nodes do not say that a template could have described the destination"
+"INTO a destination that does not exist is an error, and does not create it":
   - do:
       catch: missing
       esql.query:
         body:
           query: 'ROW k = "a" | INTO into-missing'
-  - match: { error.reason: "INTO destination [into-missing] does not exist and no index template matches it" }
+  - match: { error.reason: "INTO destination [into-missing] does not exist" }
 
   - do:
       catch: missing
@@ -121,6 +112,12 @@ teardown:
       indices.get_mapping:
         index: into-template-1
   - match: { into-template-1.mappings.properties.n.type: integer }
+
+  - do:
+      cluster.health:
+        index: into-template-1
+        wait_for_events: languid
+        wait_for_no_initializing_shards: true
 
   - do:
       esql.query:

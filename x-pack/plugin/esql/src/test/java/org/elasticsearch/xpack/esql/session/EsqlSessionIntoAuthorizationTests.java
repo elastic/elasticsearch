@@ -156,30 +156,19 @@ public class EsqlSessionIntoAuthorizationTests extends ESTestCase {
         assertThat(created, empty());
     }
 
-    public void testMissingDestinationThatNoTemplateMatchesIsNotFoundAfterTheAuthorization() {
+    /** The bulk does not create a destination that the template forbids to auto create, so it is not found, as with no template. */
+    public void testMissingDestinationThatATemplateForbidsToCreateIsNotFound() {
+        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault())
+            .put("a-template", ComposableIndexTemplate.builder().indexPatterns(List.of("logs-*")).allowAutoCreate(false).build())
+            .build();
         ElasticsearchStatusException e = expectThrows(
             ElasticsearchStatusException.class,
-            () -> authorize(grantingAuthorizer(), "ROW x = 1 | INTO elsewhere", true, projectWithTemplate("logs-*"))
+            () -> authorize(grantingAuthorizer(), "ROW x = 1 | INTO logs-ip", true, project)
         );
         assertThat(e.status(), equalTo(RestStatus.NOT_FOUND));
-        assertThat(e.getMessage(), containsString("INTO destination [elsewhere] does not exist and no index template matches it"));
-        assertThat(created, empty());
-    }
-
-    /** A caller who may write but not create gets the denial of the creation, before anything is read. */
-    public void testCallerWhoMayNotCreateTheDestinationIsDenied() {
-        IntoDestinationAuthorizer denyingCreation = (destination, createsDestination, listener) -> {
-            if (createsDestination) {
-                listener.onFailure(new ElasticsearchSecurityException("may not create", RestStatus.FORBIDDEN));
-            } else {
-                listener.onResponse(null);
-            }
-        };
-        ElasticsearchSecurityException e = expectThrows(
-            ElasticsearchSecurityException.class,
-            () -> authorize(denyingCreation, "ROW x = 1 | INTO logs-ip", true, projectWithTemplate("logs-*"))
-        );
-        assertThat(e.status(), equalTo(RestStatus.FORBIDDEN));
+        assertThat(e.getMessage(), containsString("INTO destination [logs-ip] does not exist"));
+        assertThat("the caller is authorized before being told", asked, contains("logs-ip"));
+        assertThat("nothing is created, so the caller needs no privilege for it", created, empty());
     }
 
     /** The template is matched against the name that the date math resolves to, which is also the name that is authorized. */
@@ -243,22 +232,18 @@ public class EsqlSessionIntoAuthorizationTests extends ESTestCase {
         return authorize(authorizer, query, true);
     }
 
-    private static LogicalPlan authorize(IntoDestinationAuthorizer authorizer, String query, boolean requireExisting) throws Exception {
+    private static LogicalPlan authorize(IntoDestinationAuthorizer authorizer, String query, boolean writes) throws Exception {
         ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault())
             .put(index(EXISTING), false)
             .put(index(DATE_MATH_RESOLVED), false)
             .build();
-        return authorize(authorizer, query, requireExisting, project);
+        return authorize(authorizer, query, writes, project);
     }
 
-    private static LogicalPlan authorize(
-        IntoDestinationAuthorizer authorizer,
-        String query,
-        boolean requireExisting,
-        ProjectMetadata project
-    ) throws Exception {
+    private static LogicalPlan authorize(IntoDestinationAuthorizer authorizer, String query, boolean writes, ProjectMetadata project)
+        throws Exception {
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
-        EsqlSession.authorizeIntoDestinations(authorizer, TEST_PARSER.parseQuery(query), project, requireExisting, future);
+        EsqlSession.authorizeIntoDestinations(authorizer, TEST_PARSER.parseQuery(query), project, writes, future);
         try {
             return future.get();
         } catch (ExecutionException e) {

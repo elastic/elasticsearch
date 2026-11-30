@@ -88,8 +88,9 @@ public class IntoDestinationAuthorizerTests extends ESTestCase {
     }
 
     /** A destination that exists is only written to, so the privilege to create one is not asked for. */
-    public void testWritingToAnExistingDestinationDoesNotAskForTheCreationPrivilege() {
+    public void testWritingToAnExistingDestinationDoesNotAskForTheCreationPrivilege() throws Exception {
         RecordingClient client = new RecordingClient(threadPool, null);
+        authenticateAs("alice");
         authorize(client, "dest", false).actionGet();
 
         assertThat(client.actions, equalTo(List.of(EsqlIntoDestinationAction.NAME)));
@@ -123,30 +124,30 @@ public class IntoDestinationAuthorizerTests extends ESTestCase {
      */
     public void testEveryDecisionIsDeliveredOnTheExecutor() throws Exception {
         authenticateAs("alice");
-        for (String granted : List.of("create_index", "none")) {
-            AtomicInteger deliveries = new AtomicInteger();
-            Executor counting = task -> {
-                deliveries.incrementAndGet();
-                task.run();
-            };
-            RecordingClient client = new RecordingClient(threadPool, null);
-            client.grantedPrivilege = granted;
+        // One scenario per run: the privilege to create is either granted, or the caller has none
+        String granted = randomBoolean() ? "create_index" : null;
+        AtomicInteger deliveries = new AtomicInteger();
+        Executor counting = task -> {
+            deliveries.incrementAndGet();
+            task.run();
+        };
+        RecordingClient client = new RecordingClient(threadPool, null);
+        client.grantedPrivilege = granted;
 
-            PlainActionFuture<Void> future = new PlainActionFuture<>();
-            IntoDestinationAuthorizer.create(client, counting).authorize("dest", true, future);
-            if (granted.equals("none")) {
-                expectThrows(ExecutionException.class, future::get);
-            } else {
-                future.actionGet();
-            }
-
-            assertThat(granted, deliveries.get(), equalTo(2));
+        PlainActionFuture<Void> future = new PlainActionFuture<>();
+        IntoDestinationAuthorizer.create(client, counting).authorize("dest", true, future);
+        if (granted == null) {
+            expectThrows(ExecutionException.class, future::get);
+        } else {
+            future.actionGet();
         }
+
+        assertThat(deliveries.get(), equalTo(2));
     }
 
     public void testCallerWithoutTheCreationPrivilegeIsDenied() throws Exception {
         RecordingClient client = new RecordingClient(threadPool, null);
-        client.grantedPrivilege = "none";
+        client.grantedPrivilege = null;
         authenticateAs("alice");
 
         ExecutionException e = expectThrows(ExecutionException.class, authorize(client, "dest", true)::get);
@@ -194,7 +195,8 @@ public class IntoDestinationAuthorizerTests extends ESTestCase {
         final List<ActionRequest> requests = new ArrayList<>();
         @Nullable
         private final Exception failure;
-        /** The one privilege to create that the caller has, or {@code none}. */
+        /** The one privilege to create that the caller has, or null if it has none. */
+        @Nullable
         String grantedPrivilege = "create_index";
 
         RecordingClient(ThreadPool threadPool, @Nullable Exception failure) {
@@ -219,8 +221,8 @@ public class IntoDestinationAuthorizerTests extends ESTestCase {
                 // As the API answers: for each privilege that was asked, whether the caller has it, so a caller with one of them has
                 // a complete match for none of the requests that ask for both
                 ResourcePrivileges.Builder resource = ResourcePrivileges.builder(has.indexPrivileges()[0].getIndices()[0]);
-                resource.addPrivilege("create_index", grantedPrivilege.equals("create_index"));
-                resource.addPrivilege("auto_configure", grantedPrivilege.equals("auto_configure"));
+                resource.addPrivilege("create_index", "create_index".equals(grantedPrivilege));
+                resource.addPrivilege("auto_configure", "auto_configure".equals(grantedPrivilege));
                 answer.onResponse(new HasPrivilegesResponse(has.username(), false, Map.of(), List.of(resource.build()), Map.of()));
             } else {
                 super.doExecute(action, request, listener);

@@ -302,7 +302,7 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
      * it on top of the one to write to it. A caller who lacks it is denied before anything is read, and nothing is created.
      */
     public void testTemplateDestinationNeedsThePrivilegeToCreateIt() throws IOException {
-        putTemplate("into-templated-*");
+        putTemplate();
 
         ResponseException denied = expectThrows(
             ResponseException.class,
@@ -311,12 +311,13 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
         String body = EntityUtils.toString(denied.getResponse().getEntity());
         assertThat(body, denied.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
         assertThat(body, containsString("indices:admin/auto_create"));
+        assertThat(body, containsString("INTO creates the destination from an index template"));
         assertThat(body, containsString(CREATE_DOC_TEMPLATED_USER));
         assertFalse("nothing was created", indexExists("into-templated-denied"));
     }
 
     public void testCallerWhoMayCreateTheDestinationWritesToItFromTheTemplate() throws IOException {
-        putTemplate("into-templated-*");
+        putTemplate();
 
         assertThat(
             intoDestination(CREATOR_TEMPLATED_USER, "into-templated-created").getStatusLine().getStatusCode(),
@@ -325,16 +326,16 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
         assertThat(countOf("into-templated-created"), equalTo(1));
     }
 
-    private static void putTemplate(String pattern) throws IOException {
+    private static void putTemplate() throws IOException {
         Request template = new Request("PUT", "_index_template/into-templated-template");
         template.setJsonEntity("""
             {
-              "index_patterns": ["%s"],
+              "index_patterns": ["into-templated-*"],
               "template": {
                 "settings": {"index.batch_indexing": true},
                 "mappings": {"properties": {"x": {"type": "long"}}}
               }
-            }""".formatted(pattern));
+            }""");
         assertOK(adminClient().performRequest(template));
     }
 

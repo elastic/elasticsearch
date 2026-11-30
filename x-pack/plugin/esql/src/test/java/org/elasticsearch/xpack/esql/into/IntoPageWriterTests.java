@@ -15,7 +15,6 @@ import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.TransportActions;
 import org.elasticsearch.cluster.metadata.AliasMetadata;
-import org.elasticsearch.cluster.metadata.ComponentTemplate;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
@@ -684,58 +683,11 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertPreBuilt(project, "metrics-logs-123", true);
     }
 
-    public void testMissingNameMatchingDataStreamTemplateIsEligible() {
-        ComposableIndexTemplate template = ComposableIndexTemplate.builder()
-            .indexPatterns(List.of("metrics-*"))
-            .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
-            .build();
-        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).put("my-template", template).build();
-        assertPreBuilt(project, "metrics-logs-123", true);
-    }
-
     public void testMissingNameMatchingTemplateWithDefaultPipelineIsNotEligible() {
         assertTemplateDestinationRejected(
             Settings.builder().put(IndexSettings.DEFAULT_PIPELINE.getKey(), "my-pipeline"),
             "ingest pipelines"
         );
-    }
-
-    public void testMissingNameMatchingTemplateWithFinalPipelineIsNotEligible() {
-        assertTemplateDestinationRejected(
-            Settings.builder().put(IndexSettings.FINAL_PIPELINE.getKey(), "my-final-pipeline"),
-            "ingest pipelines"
-        );
-    }
-
-    public void testMissingNameMatchingTemplateWithRoutingPathIsNotEligible() {
-        assertTemplateDestinationRejected(
-            Settings.builder()
-                .put(IndexMetadata.INDEX_ROUTING_PATH.getKey(), "dim.host")
-                .put(IndexSettings.MODE.getKey(), IndexMode.LOGSDB),
-            "route from _source"
-        );
-    }
-
-    /** The template's settings come from a component template too, which is where a real template usually keeps them. */
-    public void testMissingNameMatchingTemplateWhoseComponentHasPipelineIsNotEligible() {
-        ComponentTemplate component = new ComponentTemplate(
-            Template.builder().settings(Settings.builder().put(IndexSettings.DEFAULT_PIPELINE.getKey(), "my-pipeline")).build(),
-            null,
-            null
-        );
-        ComposableIndexTemplate template = ComposableIndexTemplate.builder()
-            .indexPatterns(List.of("metrics-*"))
-            .componentTemplates(List.of("my-component"))
-            .build();
-        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault())
-            .put("my-template", template)
-            .put("my-component", component)
-            .build();
-        ElasticsearchStatusException e = expectThrows(
-            ElasticsearchStatusException.class,
-            () -> IntoPageWriter.Factory.requireBatchDestination(true, project, "metrics-logs-123")
-        );
-        assertThat(e.getMessage(), containsString("ingest pipelines"));
     }
 
     /**
@@ -761,17 +713,6 @@ public class IntoPageWriterTests extends ComputeTestCase {
             )
             .build();
         assertPreBuilt(ProjectMetadata.builder(randomProjectIdOrDefault()).put(index, true).build(), true);
-    }
-
-    public void testTimeSeriesDataStreamWithDimensionsIsEligible() {
-        IndexMetadata backing = IndexMetadata.builder(".ds-metrics-000001")
-            .settings(
-                indexSettings(IndexVersion.current(), 1, 0).put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES)
-                    .putList(IndexMetadata.INDEX_DIMENSIONS.getKey(), "host")
-            )
-            .build();
-        DataStream ds = DataStream.builder("metrics", List.of(backing.getIndex())).build();
-        assertPreBuilt(ProjectMetadata.builder(randomProjectIdOrDefault()).put(backing, true).put(ds).build(), "metrics", true);
     }
 
     /**

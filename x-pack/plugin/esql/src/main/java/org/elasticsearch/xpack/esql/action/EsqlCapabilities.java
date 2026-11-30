@@ -5074,9 +5074,9 @@ public class EsqlCapabilities {
 
         /**
          * {@code INTO} writes to a destination that does not exist when a composable index template matches its name, which the first
-         * write creates, and the caller is also authorized to create it. A destination that no template matches is still a 404, with
-         * a message that says so. Nodes without this answer 404 for a name that only a template matches, so a mixed cluster must not
-         * run tests of the new behavior.
+         * write creates, and the caller is also authorized to create it. A destination that no template matches is still a 404. The same
+         * capability covers time series indices and data streams that have dimensions now being accepted as destinations. Nodes without
+         * this answer 404 for a name that only a template matches, so a mixed cluster must not run tests of the new behavior.
          */
         INTO_TEMPLATE_DESTINATION(Build.current().isSnapshot()),
 

@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 public class AutoPartitionDetectorTests extends ESTestCase {
@@ -110,6 +111,17 @@ public class AutoPartitionDetectorTests extends ESTestCase {
         // Hive should be detected first, so the column should be "year" not "col"
         assertTrue(result.partitionColumns().containsKey("year"));
         assertFalse(result.partitionColumns().containsKey("col"));
+    }
+
+    /** AUTO hands the declared types to whichever detector answers. */
+    public void testDeclaredTypesReachBothDetectors() {
+        Map<String, DataType> keyword = Map.of("year", DataType.KEYWORD);
+        PartitionDetector detector = AutoPartitionDetector.fromConfig(
+            new PartitionConfig(PartitionConfig.Strategy.AUTO, "{year}", keyword)
+        );
+        for (String path : List.of("s3://bucket/data/year=2024/file.parquet", "s3://bucket/data/2024/file.parquet")) {
+            assertEquals(keyword, detector.detect(List.of(entry(path)), WarningSinks.FAILING).partitionColumns());
+        }
     }
 
     /**

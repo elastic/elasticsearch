@@ -127,6 +127,17 @@ public class TemplatePartitionDetectorTests extends ESTestCase {
         assertEquals("sao_paulo", file1.get("city"));
     }
 
+    /** Declared types apply to template columns as to hive ones; an undeclared column is still inferred. */
+    public void testDeclaredTypeReplacesInference() {
+        TemplatePartitionDetector detector = new TemplatePartitionDetector("{account}/{month}", Map.of("account", DataType.KEYWORD));
+        List<StorageEntry> files = List.of(entry("s3://bucket/logs/012345678901/06/a.parquet"));
+
+        PartitionMetadata result = detector.detect(files, WarningSinks.FAILING);
+
+        assertEquals(Map.of("account", DataType.KEYWORD, "month", DataType.INTEGER), result.partitionColumns());
+        assertEquals(Map.of("account", "012345678901", "month", 6), result.valuesAsMap(0));
+    }
+
     /**
      * The rename is only true once the template binds: over mixed-depth files detection bails to
      * {@link PartitionMetadata#EMPTY}, no {@code _partition._index} column surfaces, and a notice raised before the

@@ -7,22 +7,27 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.TemplatePartitionDetector.TemplateSegment;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * Configuration for partition detection strategy, parsed from WITH clause parameters.
- * Controls which {@link PartitionDetector} is used and provides an optional path template
- * for template-based detection.
+ * Controls which {@link PartitionDetector} is used, provides an optional path template
+ * for template-based detection, and carries the partition column types the dataset declares
+ * instead of leaving them to inference.
  */
-public record PartitionConfig(Strategy strategy, @Nullable String pathTemplate) {
+public record PartitionConfig(Strategy strategy, @Nullable String pathTemplate, Map<String, DataType> declaredTypes) {
 
     public enum Strategy {
         AUTO,
@@ -45,6 +50,20 @@ public record PartitionConfig(Strategy strategy, @Nullable String pathTemplate) 
     public static final String CONFIG_PARTITIONING_PATH = "partition_path";
     public static final String CONFIG_PARTITIONING_HIVE = "hive_partitioning";
     public static final String CONFIG_PARTITION_SAMPLE_SIZE = "partition_sample_size";
+    public static final String CONFIG_PARTITION_TYPES = "partition_types";
+
+    /**
+     * The types a partition column can be declared as: the ones inference produces, so every layer already handles
+     * them. Not {@code unsigned_long}: its values are held sign-flip encoded, and a {@code partition_spec} hint on
+     * the same key is not, so pruning would compare the two and drop matching folders.
+     */
+    private static final List<DataType> DECLARABLE_TYPES = List.of(
+        DataType.KEYWORD,
+        DataType.INTEGER,
+        DataType.LONG,
+        DataType.DOUBLE,
+        DataType.BOOLEAN
+    );
 
     /**
      * The value of {@link #CONFIG_PARTITION_SAMPLE_SIZE} when a dataset sets none. It was chosen as one
@@ -63,7 +82,8 @@ public record PartitionConfig(Strategy strategy, @Nullable String pathTemplate) 
         CONFIG_PARTITIONING_DETECTION,
         CONFIG_PARTITIONING_PATH,
         CONFIG_PARTITIONING_HIVE,
-        CONFIG_PARTITION_SAMPLE_SIZE
+        CONFIG_PARTITION_SAMPLE_SIZE,
+        CONFIG_PARTITION_TYPES
     );
 
     public static final PartitionConfig DEFAULT = new PartitionConfig(Strategy.AUTO, null);
@@ -106,6 +126,74 @@ public record PartitionConfig(Strategy strategy, @Nullable String pathTemplate) 
         if (strategy == null) {
             throw new IllegalArgumentException("strategy cannot be null");
         }
+        declaredTypes = Map.copyOf(declaredTypes);
+    }
+
+    /** A config that declares no partition column type, so every column is inferred. */
+    public PartitionConfig(Strategy strategy, @Nullable String pathTemplate) {
+        this(strategy, pathTemplate, Map.of());
+    }
+
+    /**
+     * Parses {@code partition_types}: comma-separated {@code name:type} entries, split on the last colon. Names are
+     * keyed as the columns surface, so a reserved key can be written either way. Types go by their own name in any
+     * case, not by alias, to keep the accepted spellings the documented ones.
+     */
+    static Map<String, DataType> parseTypes(Object value) {
+        if (value instanceof String == false) {
+            throw new IllegalArgumentException("[" + CONFIG_PARTITION_TYPES + "] [" + value + "] must be a string of [name:type] entries");
+        }
+        Map<String, DataType> types = new LinkedHashMap<>();
+        for (String entry : Strings.tokenizeToStringArray((String) value, ",")) {
+            int colon = entry.lastIndexOf(':');
+            String name = colon < 0 ? "" : entry.substring(0, colon).trim();
+            String typeName = entry.substring(colon + 1).trim();
+            DataType type = DECLARABLE_TYPES.stream().filter(t -> t.typeName().equalsIgnoreCase(typeName)).findFirst().orElse(null);
+            if (name.isEmpty() || type == null) {
+                throw new IllegalArgumentException(
+                    "["
+                        + CONFIG_PARTITION_TYPES
+                        + "] entry ["
+                        + entry
+                        + "] must be [name:type], with a type among "
+                        + DECLARABLE_TYPES.stream().map(DataType::typeName).toList()
+                );
+            }
+            if (types.put(ReservedPartitionNames.surface(name), type) != null) {
+                throw new IllegalArgumentException("[" + CONFIG_PARTITION_TYPES + "] declares [" + name + "] more than once");
+            }
+        }
+        if (types.isEmpty()) {
+            throw new IllegalArgumentException("[" + CONFIG_PARTITION_TYPES + "] declares no column; expected [name:type] entries");
+        }
+        return types;
+    }
+
+    /**
+     * Query-time notices for {@code partition_types}: why a value is unusable, or which declared names are not among
+     * the {@code detected} partition columns ({@code null} when nothing was listed). Either way the declaration does
+     * nothing and the column, if any, is inferred, which must not happen quietly.
+     */
+    public static void emitTypesNotices(@Nullable Map<String, Object> config, @Nullable Set<String> detected, Consumer<String> sink) {
+        Object value = config == null ? null : config.get(CONFIG_PARTITION_TYPES);
+        if (value == null) {
+            return;
+        }
+        Map<String, DataType> declared;
+        try {
+            declared = parseTypes(value);
+        } catch (IllegalArgumentException e) {
+            sink.accept(e.getMessage() + "; the setting is ignored");
+            return;
+        }
+        if (detected == null) {
+            return;
+        }
+        for (String name : declared.keySet()) {
+            if (detected.contains(name) == false) {
+                sink.accept("[" + CONFIG_PARTITION_TYPES + "] declares [" + name + "], which is not a partition column; ignored");
+            }
+        }
     }
 
     /**
@@ -121,6 +209,8 @@ public record PartitionConfig(Strategy strategy, @Nullable String pathTemplate) 
      *
      * <p>{@code hive_partitioning} is accepted but ignored — it is a deprecated no-op. A deprecation warning is
      * emitted at CRUD time by {@code FileDataSourceValidator}; nothing reads the key here.
+     *
+     * <p>An unusable {@code partition_types} declares nothing; {@link #emitTypesNotices} reports it.
      */
     public static PartitionConfig fromConfig(Map<String, Object> config) {
         if (config == null || config.isEmpty()) {
@@ -156,7 +246,16 @@ public record PartitionConfig(Strategy strategy, @Nullable String pathTemplate) 
             strategy = Strategy.AUTO;
         }
 
-        return new PartitionConfig(strategy, template);
+        Map<String, DataType> declaredTypes = Map.of();
+        Object typesValue = config.get(CONFIG_PARTITION_TYPES);
+        if (typesValue != null) {
+            try {
+                declaredTypes = parseTypes(typesValue);
+            } catch (IllegalArgumentException e) {
+                // Reading must not fail on a stored value; see emitTypesNotices.
+            }
+        }
+        return new PartitionConfig(strategy, template, declaredTypes);
     }
 
     /**
@@ -228,6 +327,43 @@ public record PartitionConfig(Strategy strategy, @Nullable String pathTemplate) 
 
         if (hasTemplate) {
             validatePathTemplate(template);
+        }
+
+        Object typesValue = config.get(CONFIG_PARTITION_TYPES);
+        if (typesValue == null) {
+            return;
+        }
+        if (declared == Strategy.NONE) {
+            throw new IllegalArgumentException(
+                "["
+                    + CONFIG_PARTITION_TYPES
+                    + "] is set but partition detection is disabled, so the types would be ignored; remove ["
+                    + CONFIG_PARTITION_TYPES
+                    + "] or enable partition detection"
+            );
+        }
+        Set<String> typed = parseTypes(typesValue).keySet();
+        // Only an explicit template fixes the column set; hive keys are whatever the paths carry.
+        if (declared == Strategy.TEMPLATE) {
+            Set<String> placeholders = new HashSet<>();
+            for (String name : TemplatePartitionDetector.parseTemplateColumns(template)) {
+                placeholders.add(ReservedPartitionNames.surface(name));
+            }
+            for (String name : typed) {
+                if (placeholders.contains(name) == false) {
+                    throw new IllegalArgumentException(
+                        "["
+                            + CONFIG_PARTITION_TYPES
+                            + "] declares ["
+                            + name
+                            + "], which is not a column of ["
+                            + CONFIG_PARTITIONING_PATH
+                            + "] ["
+                            + template
+                            + "]"
+                    );
+                }
+            }
         }
     }
 

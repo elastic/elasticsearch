@@ -195,6 +195,29 @@ public class ExternalSourceResolutionWarningsIT extends AbstractExternalDataSour
         assertThat("cached listing", warningsOf(query), hasItem(containsString(notice)));
     }
 
+    /** A folder its declared type cannot hold, and a declared name no folder carries, are both reported. */
+    public void testPartitionTypesNoticesWarnOnColdAndCachedListing() throws Exception {
+        Path dir = createTempDir().resolve("types_notices");
+        for (String year : List.of("2024", "unknown")) {
+            Path part = dir.resolve("year=" + year);
+            Files.createDirectories(part);
+            Files.writeString(part.resolve("a.csv"), "id,note\n1,x\n", StandardCharsets.UTF_8);
+        }
+        String glob = StoragePath.fileUri(dir) + "/*" + "*/*.csv";
+        String dataset = registerDataset(
+            "types_notices",
+            glob,
+            Map.of("partition_detection", "hive", "partition_types", "year:integer, yaer:keyword")
+        );
+        String query = "FROM " + dataset + " | KEEP note";
+
+        for (String listing : List.of("cold listing", "cached listing")) {
+            List<String> warnings = warningsOf(query);
+            assertThat(listing, warnings, hasItem(containsString("folder values such as [unknown] do not fit it")));
+            assertThat(listing, warnings, hasItem(containsString("declares [yaer], which is not a partition column")));
+        }
+    }
+
     public void testKeywordWideningWarningReachesClient() throws Exception {
         Path dir = createTempDir().resolve("keyword_widening");
         Files.createDirectories(dir);

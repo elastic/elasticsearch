@@ -67,7 +67,7 @@ $$$partition-detection$$$
     - **Conflicts with:**
       - `partition_path` when set to `hive` or `none`
       - {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` `partition_spec` when set to `none`
-    - **Related:** `partition_path`, `partition_spec`, `partition_sample_size`
+    - **Related:** `partition_path`, `partition_spec`, `partition_types`, `partition_sample_size`
 
 $$$partition-path$$$
 
@@ -101,6 +101,26 @@ $$$partition-spec$$$
 
     :::{dropdown} Behavior at query time
     A binding whose key isn't detected in the folder paths is ignored, and the query returns a warning.<br><br>Transform and unit names are case-insensitive. Keys and column names are case-sensitive.
+
+    :::
+
+$$$partition-types$$$
+
+`partition_types` {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview`
+:   Declares the type of partition columns, instead of inferring it from the directory names.
+
+    - **Default:** None. Each partition column's type is inferred.
+    - **Valid values:** A comma-separated list of `column:type` entries, for example `aws-account-id:keyword, year:integer`. `type` is `keyword`, `integer`, `long`, `double`, or `boolean`, in any letter case.
+    - **Requires:** Each column to be a `{name}` placeholder in `partition_path`, when `partition_detection` is `template`
+    - **Conflicts with:** `partition_detection` set to `none`
+    - **Related:** `partition_detection`, `partition_path`
+
+    Inference types a column whose directory names are all digits as a number, which drops leading zeros: `aws-account-id=012345678901` reads as `12345678901`. Declare such a column as `keyword` to read the directory name as it is written, and to filter on it as text. Columns that aren't listed are still inferred. Partition columns can't be declared in the dataset's `mappings`.
+
+    A column name that contains a comma can't be declared.
+
+    :::{dropdown} Behavior at query time
+    A directory name that the declared type can't hold reads as null for that column, and the query returns a warning.<br><br>A declared column that isn't detected in the folder paths is ignored, and the query returns a warning.<br><br>The year, month, day, and hour keys that `partition_spec` binds are compared as numbers. Declaring one of them as `keyword` stops the filters derived for it from skipping folders.
 
     :::
 

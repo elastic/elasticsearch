@@ -98,7 +98,7 @@ FROM vpc_flow_text
 | STATS COUNT(*)
 ```
 
-All-digit folder names are inferred as numbers, so an account ID with a leading zero is stored without it. Filter on the inferred integer. See [Limitations](#known-limits).
+All-digit folder names are inferred as numbers, so an account ID with a leading zero is stored without it. Filter on the inferred integer, or declare the column's type. See [Limitations](#known-limits).
 
 ## CloudTrail [cloudtrail]
 
@@ -204,7 +204,7 @@ For heap and cores once the files are listed, refer to [Amazon S3 sizing](esql-d
 ## Limitations [known-limits]
 
 - Lag keeps the next day or hour folder in full. On a daily gzip layout, a one-day window can list roughly twice the in-window bytes. On an hourly layout, 20-minute lag adds one folder. {{es}} does not auto-narrow that folder from `@timestamp`. A `_file.name` LIKE can drop files whose names fall on the next calendar day while still containing in-window rows. See [Account for delivery lag](#delivery-lag).
-- Account IDs lose leading zeros. All-digit folder names are inferred as integers, so `AWSLogs/012345678901/...` becomes `account` / `aws-account-id` = `12345678901`. Declaring that partition column as `keyword` is rejected because partition columns are path-derived. Filter on the inferred integer so pruning still runs. After that filter, format a 12-digit string if you need the padded ID for display or a join. Declaring a type or format for a partition column is not supported.
+- Account IDs lose leading zeros unless the column's type is declared. All-digit folder names are inferred as integers, so `AWSLogs/012345678901/...` becomes `account` / `aws-account-id` = `12345678901`. {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` Set [`partition_types`](esql-data-federation-dataset-settings.md#partition-types) to `account:keyword` or `aws-account-id:keyword` to keep the ID as written, then filter on it as a string; pruning still runs. Declaring that partition column in the dataset's `mappings` is rejected because partition columns are path-derived. Without the declaration, filter on the inferred integer so pruning still runs. After that filter, format a 12-digit string if you need the padded ID for display or a join. Declaring a format for a partition column is not supported.
 - `_file.*` LIKE does not prune `max_listed_objects`. It does drop non-matching files before `max_discovered_files`.
 
 For the `partition_spec` syntax these examples use, refer to [Skip folders with file column filters](esql-data-federation-partition-spec.md).

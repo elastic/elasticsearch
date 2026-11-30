@@ -51,7 +51,16 @@ public final class PartitionValueMatcher {
      * matches) yet prunes {@code month=abc} (excluded either way). Keeping too much is always safe.
      */
     public static boolean[] matchesFolders(List<String> values, List<PartitionFilterHint> hints) {
-        DataType levelType = HivePartitionDetector.inferType(values);
+        return matchesFolders(values, hints, null);
+    }
+
+    /**
+     * {@link #matchesFolders(List, List)} for a column whose type the dataset may declare. A {@code declared} type is
+     * the read layer's type whatever the siblings hold, so a folder is typed under it alone; a value it cannot hold
+     * reads null and is kept, like the NULL partition.
+     */
+    public static boolean[] matchesFolders(List<String> values, List<PartitionFilterHint> hints, @Nullable DataType declared) {
+        DataType levelType = declared != null ? declared : HivePartitionDetector.inferType(values);
         boolean[] keep = new boolean[values.size()];
         for (int i = 0; i < values.size(); i++) {
             String raw = values.get(i);
@@ -59,8 +68,8 @@ public final class PartitionValueMatcher {
             if (raw == null) {
                 continue; // a NULL partition compares unknown against every hint — never pruned
             }
-            Object levelTyped = HivePartitionDetector.castValue(raw, levelType);
-            DataType aloneType = HivePartitionDetector.inferType(List.of(raw));
+            Object levelTyped = PartitionMetadata.under(raw, levelType);
+            DataType aloneType = declared != null ? declared : HivePartitionDetector.inferType(List.of(raw));
             Object aloneTyped = aloneType == levelType ? levelTyped : HivePartitionDetector.castValue(raw, aloneType);
             for (PartitionFilterHint hint : hints) {
                 if (excludes(levelTyped, hint) && (aloneType == levelType || excludes(aloneTyped, hint))) {
@@ -73,16 +82,16 @@ public final class PartitionValueMatcher {
     }
 
     /**
-     * Whether one decoded folder value survives {@code hints} when typed alone. {@code null} (the Hive NULL
+     * Whether one decoded folder value survives {@code hints} when typed alone, or as {@code declared}. {@code null} (the Hive NULL
      * partition) and an undecidable comparison are kept. Sibling folders are not consulted: the flat listing
      * decides per file, so a discovery cap counts only files that remain. Level-wide typing stays with
      * {@link #matchesFolders}, which the walk can afford because it already buffered the directory.
      */
-    public static boolean keepsIsolated(@Nullable String raw, List<PartitionFilterHint> hints) {
+    public static boolean keepsIsolated(@Nullable String raw, List<PartitionFilterHint> hints, @Nullable DataType declared) {
         if (raw == null || hints.isEmpty()) {
             return true;
         }
-        return matchesFolders(List.of(raw), hints)[0];
+        return matchesFolders(List.of(raw), hints, declared)[0];
     }
 
     /** Whether {@code hint} definitively excludes this typed value; unknown is not exclusion. */

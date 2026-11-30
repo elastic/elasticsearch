@@ -64,6 +64,47 @@ public class PartitionValueMatcherTests extends ESTestCase {
         assertTrue(keep[1]);
     }
 
+    // -- a declared type is the read layer's type, so folders are typed by it and not by what they look like --
+
+    /** Inferred, all-digit accounts are numbers and a text literal cannot decide; declared keyword, it prunes by spelling. */
+    public void testDeclaredKeywordPrunesOnText() {
+        List<String> values = Arrays.asList("012345678901", "12345678901", null);
+        List<PartitionFilterHint> hints = List.of(hint("account", Operator.EQUALS, new BytesRef("012345678901")));
+        assertArrayEquals(new boolean[] { true, true, true }, PartitionValueMatcher.matchesFolders(values, hints));
+        assertArrayEquals(new boolean[] { true, false, true }, PartitionValueMatcher.matchesFolders(values, hints, DataType.KEYWORD));
+        assertFalse(PartitionValueMatcher.keepsIsolated("12345678901", hints, DataType.KEYWORD));
+    }
+
+    /** The engine compares a double column as doubles, where 2^53 and 2^53+1 are one value; as inferred longs they are two. */
+    public void testDeclaredDoubleComparesAsDouble() {
+        List<String> values = List.of("9007199254740993", "1");
+        List<PartitionFilterHint> hints = List.of(hint("v", Operator.EQUALS, 9007199254740992L));
+        assertArrayEquals(new boolean[] { false, false }, PartitionValueMatcher.matchesFolders(values, hints));
+        assertArrayEquals(new boolean[] { true, false }, PartitionValueMatcher.matchesFolders(values, hints, DataType.DOUBLE));
+    }
+
+    /** {@code partition_spec} projects plain integer INs on its keys: every declarable type either decides them right or keeps. */
+    public void testDeclaredTypesAgainstPartitionSpecHints() {
+        List<String> values = List.of("2024", "2023");
+        List<PartitionFilterHint> hints = List.of(new PartitionFilterHint("year", Operator.IN, List.of(2024, 2025)));
+        for (DataType numeric : List.of(DataType.INTEGER, DataType.LONG, DataType.DOUBLE)) {
+            assertArrayEquals(new boolean[] { true, false }, PartitionValueMatcher.matchesFolders(values, hints, numeric));
+        }
+        for (DataType undecidable : List.of(DataType.KEYWORD, DataType.BOOLEAN)) {
+            assertArrayEquals(new boolean[] { true, true }, PartitionValueMatcher.matchesFolders(values, hints, undecidable));
+        }
+    }
+
+    /** A value its declared type cannot hold reads null, which no hint excludes. */
+    public void testValueThatDoesNotFitItsDeclaredTypeIsKept() {
+        boolean[] keep = PartitionValueMatcher.matchesFolders(
+            List.of("2024", "unknown", "2023"),
+            List.of(hint("year", Operator.EQUALS, 2024)),
+            DataType.INTEGER
+        );
+        assertArrayEquals(new boolean[] { true, true, false }, keep);
+    }
+
     public void testBooleanLiteralAgainstBooleanValuesPrunes() {
         boolean[] keep = PartitionValueMatcher.matchesFolders(
             Arrays.asList("True", "False"),

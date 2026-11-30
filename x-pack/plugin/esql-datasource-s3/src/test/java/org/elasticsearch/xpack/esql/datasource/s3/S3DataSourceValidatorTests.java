@@ -1096,7 +1096,7 @@ public class S3DataSourceValidatorTests extends AbstractDataSourceValidatorTests
                 containsString(
                     "known settings: [error_mode, file_exclusions, file_order, file_sort_by, format, hive_partitioning, "
                         + "max_error_ratio, max_errors, max_split_probes, partition_detection, partition_path, partition_sample_size, "
-                        + "partition_spec, schema_resolution, split_probe_window, target_split_size]"
+                        + "partition_spec, partition_types, schema_resolution, split_probe_window, target_split_size]"
                 )
             )
         );

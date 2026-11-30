@@ -8,12 +8,17 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.datasources.PartitionConfig.CONFIG_PARTITIONING_DETECTION;
 import static org.elasticsearch.xpack.esql.datasources.PartitionConfig.CONFIG_PARTITIONING_PATH;
+import static org.elasticsearch.xpack.esql.datasources.PartitionConfig.CONFIG_PARTITION_TYPES;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
 
@@ -295,6 +300,92 @@ public class PartitionConfigTests extends ESTestCase {
         );
         assertEquals(PartitionConfig.Strategy.TEMPLATE, stored.strategy());
         assertEquals("{year}/junk/{year}", stored.pathTemplate());
+    }
+
+    public void testDeclaredTypesParse() {
+        PartitionConfig config = PartitionConfig.fromConfig(
+            Map.of(CONFIG_PARTITION_TYPES, " aws-account-id:keyword, year : Integer ,a:b:long")
+        );
+        assertEquals(Map.of("aws-account-id", DataType.KEYWORD, "year", DataType.INTEGER, "a:b", DataType.LONG), config.declaredTypes());
+        assertEquals(Map.of(), PartitionConfig.DEFAULT.declaredTypes());
+    }
+
+    /** A reserved key is declared under either spelling and keyed as the column surfaces. */
+    public void testDeclaredTypesKeyReservedNamesAsSurfaced() {
+        for (String name : List.of("_index", "_partition._index")) {
+            PartitionConfig config = PartitionConfig.fromConfig(Map.of(CONFIG_PARTITION_TYPES, name + ":keyword"));
+            assertEquals(Map.of("_partition._index", DataType.KEYWORD), config.declaredTypes());
+        }
+    }
+
+    public void testValidateRejectsUnusableDeclaredTypes() {
+        Map<Object, String> bad = Map.of(
+            "year",
+            "must be [name:type]",
+            ":keyword",
+            "must be [name:type]",
+            "year:date",
+            "with a type among [keyword, integer, long, double, boolean]",
+            "year:int",
+            "must be [name:type]",
+            // Held sign-flip encoded, which a partition_spec hint on the same key is not: pruning would drop matches.
+            "year:unsigned_long",
+            "with a type among",
+            "year:integer,year:long",
+            "declares [year] more than once",
+            " , ",
+            "declares no column",
+            Map.of("year", "integer"),
+            "must be a string"
+        );
+        for (Map.Entry<Object, String> e : bad.entrySet()) {
+            Map<String, Object> config = Map.of(CONFIG_PARTITION_TYPES, e.getKey());
+            assertThat(
+                expectThrows(IllegalArgumentException.class, () -> PartitionConfig.validate(config)).getMessage(),
+                containsString(e.getValue())
+            );
+            // The read path never throws on a stored value: it declares nothing and says why.
+            assertEquals(Map.of(), PartitionConfig.fromConfig(config).declaredTypes());
+            List<String> notices = new ArrayList<>();
+            PartitionConfig.emitTypesNotices(config, Set.of("year"), notices::add);
+            assertThat(notices.toString(), containsString(e.getValue()));
+        }
+    }
+
+    public void testValidateRejectsDeclaredTypesWithoutDetection() {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> PartitionConfig.validate(Map.of(CONFIG_PARTITIONING_DETECTION, "none", CONFIG_PARTITION_TYPES, "year:integer"))
+        );
+        assertThat(e.getMessage(), containsString("partition detection is disabled"));
+    }
+
+    public void testValidateChecksDeclaredTypesAgainstTemplateColumns() {
+        Map<String, Object> template = Map.of(CONFIG_PARTITIONING_DETECTION, "template", CONFIG_PARTITIONING_PATH, "{_index}/{year}");
+        PartitionConfig.validate(withTypes(template, "year:keyword, _index:keyword"));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> PartitionConfig.validate(withTypes(template, "month:keyword"))
+        );
+        assertThat(e.getMessage(), containsString("declares [month], which is not a column of [partition_path]"));
+        // AUTO detects hive first, whose keys only the paths know.
+        PartitionConfig.validate(withTypes(Map.of(CONFIG_PARTITIONING_PATH, "{year}"), "month:keyword"));
+    }
+
+    public void testNoticeForDeclaredNameThatIsNotAPartitionColumn() {
+        Map<String, Object> config = Map.of(CONFIG_PARTITION_TYPES, "year:integer, acount:keyword");
+        List<String> notices = new ArrayList<>();
+        PartitionConfig.emitTypesNotices(config, Set.of("year", "account"), notices::add);
+        assertEquals(List.of("[partition_types] declares [acount], which is not a partition column; ignored"), notices);
+        // Nothing was listed, so nothing is known about the columns.
+        PartitionConfig.emitTypesNotices(config, null, WarningSinks.FAILING);
+        PartitionConfig.emitTypesNotices(Map.of(), Set.of(), WarningSinks.FAILING);
+    }
+
+    private static Map<String, Object> withTypes(Map<String, Object> config, String types) {
+        Map<String, Object> withTypes = new HashMap<>(config);
+        withTypes.put(CONFIG_PARTITION_TYPES, types);
+        return withTypes;
     }
 
     public void testSampleSizeDefaultsWhenAbsent() {

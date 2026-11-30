@@ -56,6 +56,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -1276,7 +1277,7 @@ public final class GlobExpander {
     public static PartitionDetector resolveDetector(PartitionConfig config) {
         return switch (config.strategy()) {
             case NONE -> null;
-            case HIVE -> HivePartitionDetector.INSTANCE;
+            case HIVE -> HivePartitionDetector.of(config.declaredTypes());
             case TEMPLATE -> {
                 String template = config.pathTemplate();
                 // A template that names no columns cannot build a detector: parseTemplateColumns matches a segment
@@ -1284,9 +1285,9 @@ public final class GlobExpander {
                 // that. Falling back to Hive is what such a dataset resolved to before the setting reached the read
                 // path, so a stored one keeps its columns instead of failing every query.
                 if (template == null || TemplatePartitionDetector.parseTemplateColumns(template).isEmpty()) {
-                    yield HivePartitionDetector.INSTANCE;
+                    yield HivePartitionDetector.of(config.declaredTypes());
                 }
-                yield new TemplatePartitionDetector(template);
+                yield new TemplatePartitionDetector(template, config.declaredTypes());
             }
             case AUTO -> AutoPartitionDetector.fromConfig(config);
         };
@@ -1723,6 +1724,7 @@ public final class GlobExpander {
                         maxDirectoryListings,
                         cancelled,
                         walkPathTemplate(partitionConfig),
+                        partitionConfig.declaredTypes(),
                         extents.maxFiles(),
                         diagnosticsOut
                     );
@@ -2485,6 +2487,7 @@ public final class GlobExpander {
                         }
                     },
                     walkPathTemplate(partitionConfig),
+                    partitionConfig.declaredTypes(),
                     extents.maxFiles(),
                     diagnosticsOut
                 );
@@ -4253,6 +4256,14 @@ public final class GlobExpander {
             appendLengthPrefixed(sb, partitionConfig.strategy().name());
             sb.append(partitionConfig.pathTemplate() == null ? '0' : '1');
             appendLengthPrefixed(sb, partitionConfig.pathTemplate() == null ? "" : partitionConfig.pathTemplate());
+            // Declared types decide the cached PartitionMetadata's types and which folders a hint prunes. Sorted, as
+            // the map is unordered.
+            Map<String, DataType> declaredTypes = new TreeMap<>(partitionConfig.declaredTypes());
+            sb.append(declaredTypes.size()).append(':');
+            for (Map.Entry<String, DataType> declared : declaredTypes.entrySet()) {
+                appendLengthPrefixed(sb, declared.getKey());
+                appendLengthPrefixed(sb, declared.getValue().typeName());
+            }
             appendLengthPrefixed(sb, effectivePattern);
             sb.append(encodedFileHints.size()).append(':');
             for (String encodedHint : encodedFileHints) {
@@ -4612,6 +4623,12 @@ public final class GlobExpander {
 
     public static String rewriteGlobWithHints(String pattern, List<PartitionFilterHint> hints, @Nullable PartitionConfig partitionConfig) {
         Map<String, PartitionFilterHint> rewritableHints = indexRewritableHints(hints);
+        if (partitionConfig != null) {
+            // A column declared other than keyword compares typed, so a string literal ("true") is one spelling of
+            // several ("TRUE"): leave its folders to PartitionValueMatcher.
+            Map<String, DataType> declared = partitionConfig.declaredTypes();
+            rewritableHints.keySet().removeIf(key -> declared.getOrDefault(key, DataType.KEYWORD) != DataType.KEYWORD);
+        }
         if (rewritableHints.isEmpty()) {
             return pattern;
         }
@@ -4994,7 +5011,7 @@ public final class GlobExpander {
             if (present == 0) {
                 continue;
             }
-            boolean[] keep = PartitionValueMatcher.matchesFolders(values, entry.getValue());
+            boolean[] keep = PartitionValueMatcher.matchesFolders(values, entry.getValue(), partitionConfig.declaredTypes().get(column));
             for (int i = 0; i < present; i++) {
                 if (keep[i] == false) {
                     drop[indexes[i]] = true;
@@ -5026,9 +5043,10 @@ public final class GlobExpander {
         boolean hive,
         @Nullable String template,
         Map<String, List<PartitionFilterHint>> byColumn,
-        @Nullable FolderRangePredicate folderRange
+        @Nullable FolderRangePredicate folderRange,
+        Map<String, DataType> declaredTypes
     ) {
-        static final PartitionValueFilter NONE = new PartitionValueFilter(false, null, Map.of(), null);
+        static final PartitionValueFilter NONE = new PartitionValueFilter(false, null, Map.of(), null, Map.of());
 
         static PartitionValueFilter forGlob(
             String glob,
@@ -5061,7 +5079,13 @@ public final class GlobExpander {
             for (PartitionFilterHint hint : pruning) {
                 grouped.computeIfAbsent(hint.columnName(), k -> new ArrayList<>()).add(hint);
             }
-            return new PartitionValueFilter(matchHiveFolders, matchHiveFolders ? null : config.pathTemplate(), grouped, folderRange);
+            return new PartitionValueFilter(
+                matchHiveFolders,
+                matchHiveFolders ? null : config.pathTemplate(),
+                grouped,
+                folderRange,
+                config.declaredTypes()
+            );
         }
 
         boolean excludes(StorageEntry entry) {
@@ -5081,7 +5105,7 @@ public final class GlobExpander {
                 if (hive == false && raw != null && HivePartitionDetector.HIVE_DEFAULT_PARTITION.equals(raw)) {
                     continue;
                 }
-                if (PartitionValueMatcher.keepsIsolated(raw, column.getValue()) == false) {
+                if (PartitionValueMatcher.keepsIsolated(raw, column.getValue(), declaredTypes.get(column.getKey())) == false) {
                     return true;
                 }
             }

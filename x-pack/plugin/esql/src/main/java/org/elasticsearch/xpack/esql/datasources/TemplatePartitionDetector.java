@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
-import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -49,12 +48,19 @@ public final class TemplatePartitionDetector implements PartitionDetector {
     private final List<String> columnNames;
     /** Original placeholder names that {@link ReservedPartitionNames#surface} renamed, for the per-detect warning. */
     private final List<String> renamedColumns;
+    private final Map<String, DataType> declaredTypes;
 
     public TemplatePartitionDetector(String template) {
+        this(template, Map.of());
+    }
+
+    /** @param declaredTypes column name to the type the dataset declares for it; a column absent from it is inferred */
+    public TemplatePartitionDetector(String template, Map<String, DataType> declaredTypes) {
         if (template == null || template.isEmpty()) {
             throw new IllegalArgumentException("template cannot be null or empty");
         }
         this.template = template;
+        this.declaredTypes = declaredTypes;
         // Reserved metadata names are dedicated; a template placeholder like {_index} cannot claim
         // one (the placeholder grammar accepts any \w+ name, including underscore-led standard
         // metadata names). Surface those columns under the _partition.* prefix — same contract as
@@ -126,24 +132,10 @@ public final class TemplatePartitionDetector implements PartitionDetector {
             }
         }
 
-        LinkedHashMap<String, DataType> partitionColumns = Maps.newLinkedHashMapWithExpectedSize(columnCount);
-        Object[][] valuesByColumn = new Object[columnCount][];
-        HivePartitionDetector.CastInterner interner = new HivePartitionDetector.CastInterner();
-        for (int c = 0; c < columnCount; c++) {
-            DataType type = HivePartitionDetector.inferType(Arrays.asList(rawValues[c]));
-            partitionColumns.put(columnNames.get(c), type);
-            Object[] column = new Object[fileCount];
-            String[] rawColumn = rawValues[c];
-            for (int i = 0; i < fileCount; i++) {
-                column[i] = HivePartitionDetector.castValue(rawColumn[i], type, interner);
-            }
-            valuesByColumn[c] = column;
-        }
-
         // Only now is the rename true: the bail-outs above surface no partition column at all, and a notice raised
         // before them would ride the cached listing into every later run.
         ReservedPartitionNames.warnRenamed(renamedColumns, warningSink);
-        return PartitionMetadata.columnar(partitionColumns, valuesByColumn, fileCount);
+        return HivePartitionDetector.typed(columnNames, rawValues, fileCount, declaredTypes, warningSink);
     }
 
     /**

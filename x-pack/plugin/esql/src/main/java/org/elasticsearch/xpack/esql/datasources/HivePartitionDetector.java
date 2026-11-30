@@ -59,7 +59,21 @@ public final class HivePartitionDetector implements PartitionDetector {
      */
     public static final String RESERVED_RENAME_PREFIX = ReservedPartitionNames.RESERVED_RENAME_PREFIX;
 
-    HivePartitionDetector() {}
+    /** Column name to the type the dataset declares for it; a column absent from here is inferred. */
+    private final Map<String, DataType> declaredTypes;
+
+    HivePartitionDetector() {
+        this(Map.of());
+    }
+
+    private HivePartitionDetector(Map<String, DataType> declaredTypes) {
+        this.declaredTypes = declaredTypes;
+    }
+
+    /** A detector that types the {@code declaredTypes} columns as declared rather than by inference. */
+    public static HivePartitionDetector of(Map<String, DataType> declaredTypes) {
+        return declaredTypes.isEmpty() ? INSTANCE : new HivePartitionDetector(declaredTypes);
+    }
 
     @Override
     public String name() {
@@ -86,23 +100,57 @@ public final class HivePartitionDetector implements PartitionDetector {
             return PartitionMetadata.EMPTY;
         }
 
-        int fileCount = files.size();
-        int cols = parsed.keys().size();
-        String[] rawKeys = parsed.keys().toArray(String[]::new);
-        String[][] rawValues = parsed.values();
+        // surfacedNames iterates in parsed.keys() order, which is the order of parsed.values().
+        return typed(List.copyOf(surfacedNames.values()), parsed.values(), files.size(), declaredTypes, warningSink);
+    }
 
+    /**
+     * Types each raw column, as declared or else by inference, and casts its values. The one typing pass of the
+     * hive and template detectors. A value its column's declared type cannot hold reads null, with one notice per
+     * column: the declaration is the user's, so the value is what is wrong, where an inferred type always fits.
+     */
+    static PartitionMetadata typed(
+        List<String> names,
+        String[][] rawValues,
+        int fileCount,
+        Map<String, DataType> declaredTypes,
+        Consumer<String> warningSink
+    ) {
+        int cols = names.size();
         LinkedHashMap<String, DataType> partitionColumns = Maps.newLinkedHashMapWithExpectedSize(cols);
         Object[][] valuesByColumn = new Object[cols][];
         // One interner for this detect pass so sibling files share Integer/Long/keyword instances.
         CastInterner interner = new CastInterner();
         for (int c = 0; c < cols; c++) {
-            String surface = surfacedNames.get(rawKeys[c]);
-            DataType type = inferType(Arrays.asList(rawValues[c]));
-            partitionColumns.put(surface, type);
-            Object[] column = new Object[fileCount];
+            String name = names.get(c);
             String[] rawColumn = rawValues[c];
+            DataType declared = declaredTypes.get(name);
+            DataType type = declared != null ? declared : inferType(Arrays.asList(rawColumn));
+            partitionColumns.put(name, type);
+            Object[] column = new Object[fileCount];
+            String unfit = null;
             for (int i = 0; i < fileCount; i++) {
-                column[i] = castValue(rawColumn[i], type, interner);
+                try {
+                    column[i] = castValue(rawColumn[i], type, interner);
+                } catch (RuntimeException e) {
+                    if (declared == null) {
+                        throw e;
+                    }
+                    unfit = unfit == null ? rawColumn[i] : unfit;
+                }
+            }
+            if (unfit != null) {
+                warningSink.accept(
+                    "partition column ["
+                        + name
+                        + "] is declared ["
+                        + type.typeName()
+                        + "] in ["
+                        + PartitionConfig.CONFIG_PARTITION_TYPES
+                        + "] but folder values such as ["
+                        + unfit
+                        + "] do not fit it; they read as null"
+                );
             }
             valuesByColumn[c] = column;
         }
@@ -438,6 +486,9 @@ public final class HivePartitionDetector implements PartitionDetector {
      * instance. {@code Integer.parseInt} already caches -128..127; the interner covers values outside
      * that range and every {@code Long}. Other types are left unshared. A null interner (filter
      * literals) allocates as before. Does not touch any map the caller already published.
+     * <p>
+     * Throws a {@link RuntimeException} for a token a declarable {@code type} cannot hold, which is every token
+     * inference would not have given that type: {@code NaN} is not a {@code double}.
      */
     static Object castValue(String value, DataType type, @Nullable CastInterner interner) {
         if (value == null) {
@@ -454,7 +505,7 @@ public final class HivePartitionDetector implements PartitionDetector {
         } else if (type == DataType.UNSIGNED_LONG) {
             cast = DeclaredTypeCoercions.coerceToUnsignedLong(value);
         } else if (type == DataType.DOUBLE) {
-            cast = Double.parseDouble(value);
+            cast = StringUtils.parseDouble(value);
         } else if (type == DataType.BOOLEAN) {
             // Match tryAllBoolean's case-insensitive inference: a folder typed BOOLEAN there (e.g. a standard
             // writer's flag=True/flag=False) must cast, so parse the same true/false-in-any-case token set.

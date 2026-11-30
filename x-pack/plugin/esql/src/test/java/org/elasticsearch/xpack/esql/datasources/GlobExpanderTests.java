@@ -2751,6 +2751,68 @@ public class GlobExpanderTests extends ESTestCase {
     }
 
     /**
+     * Declared {@code keyword}, an all-digit account is text: the listing prunes on its spelling and the leading zero
+     * survives. Inferred, it is a number a text literal cannot decide against, so nothing is pruned.
+     */
+    public void testDeclaredKeywordAccountPrunesAndKeepsItsSpelling() throws IOException {
+        List<StorageEntry> tree = List.of(
+            ListingWalkHarness.entry("s3://bucket/logs/account=012345678901/year=2026/a.parquet"),
+            ListingWalkHarness.entry("s3://bucket/logs/account=12345678901/year=2026/b.parquet")
+        );
+        var hints = List.of(hint("account", PartitionFilterHintExtractor.Operator.IN, "012345678901", "000000000000"));
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String glob = "s3://bucket/logs/**/*.parquet";
+        Map<String, Object> declared = Map.of(PartitionConfig.CONFIG_PARTITION_TYPES, "account:keyword");
+
+        FileList result = GlobExpander.expand(glob, new ListingWalkHarness(tree), hints, declared, MAX, MAX);
+
+        assertEquals(List.of("s3://bucket/logs/account=012345678901/year=2026/a.parquet"), paths(result));
+        assertEquals(Map.of("account", DataType.KEYWORD, "year", DataType.INTEGER), result.partitionMetadata().partitionColumns());
+        assertEquals("012345678901", result.partitionMetadata().getValue(0, "account"));
+        assertEquals(2, GlobExpander.expand(glob, new ListingWalkHarness(tree), hints, HIVE_ON, MAX, MAX).fileCount());
+    }
+
+    /**
+     * A declared non-keyword column compares typed, so a string literal is one of several spellings of its value
+     * and must not be spliced into the glob as the only folder to list.
+     */
+    public void testStringLiteralIsNotSplicedIntoADeclaredNonKeywordColumn() throws IOException {
+        List<StorageEntry> tree = List.of(
+            ListingWalkHarness.entry("s3://bucket/t/flag=true/a.parquet"),
+            ListingWalkHarness.entry("s3://bucket/t/flag=TRUE/b.parquet")
+        );
+        var hints = List.of(hint("flag", PartitionFilterHintExtractor.Operator.EQUALS, "true"));
+        String glob = "s3://bucket/t/flag=*/*.parquet";
+        Map<String, Object> declared = Map.of(PartitionConfig.CONFIG_PARTITION_TYPES, "flag:boolean");
+
+        assertEquals(2, GlobExpander.expand(glob, new ListingWalkHarness(tree), hints, declared, MAX, MAX).fileCount());
+        assertEquals(
+            "s3://bucket/t/flag=*/*.parquet",
+            GlobExpander.rewriteGlobWithHints(glob, hints, PartitionConfig.fromConfig(declared))
+        );
+        assertEquals("s3://bucket/t/flag=true/*.parquet", GlobExpander.rewriteGlobWithHints(glob, hints, PartitionConfig.DEFAULT));
+    }
+
+    /** The cached listing carries the partition types, so two declarations over one glob are two listings. */
+    public void testDiscriminatorMovesWithDeclaredPartitionTypes() {
+        String pattern = "s3://bucket/data/year=*/*.parquet";
+        String keyword = GlobExpander.listingCacheDiscriminator(
+            pattern,
+            null,
+            Map.of(PartitionConfig.CONFIG_PARTITION_TYPES, "a:keyword,b:long")
+        );
+        assertNotEquals(GlobExpander.listingCacheDiscriminator(pattern, null, Map.of()), keyword);
+        assertNotEquals(
+            GlobExpander.listingCacheDiscriminator(pattern, null, Map.of(PartitionConfig.CONFIG_PARTITION_TYPES, "a:long,b:long")),
+            keyword
+        );
+        assertEquals(
+            GlobExpander.listingCacheDiscriminator(pattern, null, Map.of(PartitionConfig.CONFIG_PARTITION_TYPES, "b:long, a:keyword")),
+            keyword
+        );
+    }
+
+    /**
      * Integer {@code month == 6} leaves {@code month=*}. Both {@code month=6} and {@code month=06} typed-match.
      */
     public void testUnpaddedAndPaddedMonthFoldersBothKept() throws IOException {
@@ -4009,7 +4071,7 @@ public class GlobExpanderTests extends ESTestCase {
                 if (raw == null) {
                     continue;
                 }
-                if (PartitionValueMatcher.keepsIsolated(raw, PartitionValueMatcher.hintsFor(column, hints)) == false) {
+                if (PartitionValueMatcher.keepsIsolated(raw, PartitionValueMatcher.hintsFor(column, hints), null) == false) {
                     keep = false;
                     break;
                 }

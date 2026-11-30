@@ -1656,6 +1656,7 @@ public class PartitionPruningWalkTests extends ESTestCase {
             maxDirectoryListings,
             cancelled,
             null,
+            Map.of(),
             maxFiles,
             null
         );
@@ -1837,6 +1838,7 @@ public class PartitionPruningWalkTests extends ESTestCase {
             executor,
             listener,
             null,
+            Map.of(),
             maxFiles,
             null
         );

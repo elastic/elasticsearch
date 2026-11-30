@@ -718,8 +718,25 @@ public class FileSplitProvider implements SplitProvider {
         }
         // Keyed on the columns rather than the example values: a dataset with many folders that do not fit would
         // otherwise pick a different example on each query and defeat the throttle.
+        // A declared column was not sampled, so a wider sample is not its answer; the detector's notice only covers
+        // the paths resolution listed.
+        Map<String, Object> declaredExamples = new LinkedHashMap<>(examples);
+        declaredExamples.keySet().retainAll(partitionConfig.declaredTypes().keySet());
+        examples.keySet().removeAll(declaredExamples.keySet());
+        List<String> responses = new ArrayList<>(2);
+        if (declaredExamples.isEmpty() == false) {
+            String response = Strings.format(
+                "partition values do not fit the type [%s] declares for them, so those rows read null for them: %s.",
+                PartitionConfig.CONFIG_PARTITION_TYPES,
+                declaredExamples
+            );
+            if (warnings.firstInWindow(location + "|does-not-fit-declared|" + declaredExamples.keySet())) {
+                LOGGER.warn("[{}]: {}", location, response);
+            }
+            responses.add(response);
+        }
         if (examples.isEmpty()) {
-            return List.of();
+            return responses;
         }
         String response = Strings.format(
             "partition values outside the sampled paths do not fit the type the sample produced, so those rows read "
@@ -736,7 +753,8 @@ public class FileSplitProvider implements SplitProvider {
                 PartitionConfig.CONFIG_PARTITION_SAMPLE_SIZE
             );
         }
-        return List.of(response);
+        responses.add(response);
+        return responses;
     }
 
     /**

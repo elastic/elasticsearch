@@ -495,16 +495,22 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
         static final Set<String> NO_MMAP_FILE_SUFFIXES = Set.of("fdt", "disi", "address-data", "block-addresses", "block-doc-ranges");
 
         /**
-         * Wraps {@code in} when merges may need an input of their own: to use direct I/O, or sequential advice when searches
-         * use the default one, which mmap considers efficient for any read. Preloaded files get no advice, so merges share them.
+         * Wraps {@code in} when merges may need an input of their own: to use direct I/O, which the mapping can turn on later,
+         * or sequential advice when searches use the default one, which mmap considers efficient for any read. Preloaded files
+         * get no advice.
          */
         private IndexInput contextSpecific(String name, IOContext context, IndexInput in) {
             if (isRawVectorFile(name) == false) {
                 return in;
             }
             DenseVectorIndexOptions options = FsDirectoryFactory.vectorIndexOptions(mappingLookup, context);
-            boolean defaultAdvice = rescoresFromPageCache(mappingLookup, context) && preload.test(name, context) == false;
-            if (options == null || (options.isOnDiskMerge() == false && defaultAdvice == false)) {
+            if (options == null) {
+                return in;
+            }
+            boolean defaultAdvice = MMapDirectory.supportsMadvise()
+                && rescoresFromPageCache(mappingLookup, context)
+                && preload.test(name, context) == false;
+            if (mergeDirectIODelegate == null && defaultAdvice == false) {
                 return in;
             }
             boolean direct = useDirectIO(name, context);

@@ -493,6 +493,49 @@ public class FsDirectoryFactoryTests extends ESTestCase {
         }
     }
 
+    /** Turning {@code on_disk_merge} on applies to the next merge, even for inputs that mmap considers efficient for any read. */
+    public void testOnDiskMergeAppliesToInputsAlreadyOpened() throws IOException {
+        VectorFieldHint field = new VectorFieldHint("vector");
+        // vectors kept to rescore, preloaded
+        assertOnDiskMergeAppliesToOpenInput(
+            true,
+            randomAccess().union(NoReuseHint.INSTANCE, field),
+            new IOContext.FileOpenHint[] { DataAccessHint.SEQUENTIAL, NoReuseHint.INSTANCE, field }
+        );
+        // vectors walked by a graph
+        assertOnDiskMergeAppliesToOpenInput(
+            false,
+            randomAccess().union(field),
+            new IOContext.FileOpenHint[] { DataAccessHint.SEQUENTIAL, field }
+        );
+    }
+
+    private void assertOnDiskMergeAppliesToOpenInput(boolean preload, IOContext search, IOContext.FileOpenHint[] mergeHints)
+        throws IOException {
+        boolean onDiskRescore = randomBoolean();
+        AtomicReference<MappingLookup> mapping = new AtomicReference<>(vectorField(onDiskRescore, false));
+        IOContext merge = IOContext.merge(new MergeInfo(1, 1L, false, 1)).withHints(mergeHints);
+        Settings settings = Settings.builder()
+            .put(IndexModule.INDEX_STORE_TYPE_SETTING.getKey(), "hybridfs")
+            .putList(IndexModule.INDEX_STORE_PRE_LOAD_SETTING.getKey(), preload ? List.of("vec") : List.of())
+            .build();
+        IndexSettings indexSettings = IndexSettingsModule.newIndexSettings("foo", settings);
+        Path path = createTempDir("openInput");
+        try (Directory dir = new FsDirectoryFactory().newFSDirectory(path, NativeFSLockFactory.INSTANCE, indexSettings, mapping::get)) {
+            assumeTrue("hybridfs", FsDirectoryFactory.isHybridFs(dir));
+            try (IndexOutput out = dir.createOutput("_0.vec", IOContext.DEFAULT)) {
+                out.writeBytes(new byte[1 << 16], 1 << 16);
+            }
+            try (IndexInput in = dir.openInput("_0.vec", search)) {
+                assertTrue("merges share the input", in.isEfficientFor(merge));
+                mapping.set(vectorField(onDiskRescore, true));
+                assertFalse("merges use direct I/O", in.isEfficientFor(merge));
+                mapping.set(vectorField(onDiskRescore, false));
+                assertTrue("merges share the input again", in.isEfficientFor(merge));
+            }
+        }
+    }
+
     private static IOContext randomAccess() {
         return IOContext.DEFAULT.withHints(DataAccessHint.RANDOM);
     }

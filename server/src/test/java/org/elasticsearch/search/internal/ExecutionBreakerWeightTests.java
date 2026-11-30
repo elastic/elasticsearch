@@ -40,6 +40,7 @@ import java.io.IOException;
 import java.util.List;
 
 import static org.elasticsearch.search.internal.BreakerWeightTestUtils.chargeAgainst;
+import static org.elasticsearch.search.internal.BreakerWeightTestUtils.conjunction;
 import static org.elasticsearch.search.internal.BreakerWeightTestUtils.isDocIdRange;
 import static org.elasticsearch.search.internal.BreakerWeightTestUtils.newContextIndexSearcher;
 import static org.hamcrest.Matchers.contains;
@@ -112,6 +113,27 @@ public class ExecutionBreakerWeightTests extends ESTestCase {
             assertThat(breaker.getUsed(), equalTo(retainedBytes(query)));
             scope.release();
             assertThat("the scope must release what is left after the settle", breaker.getUsed(), equalTo(0L));
+        }
+    }
+
+    /**
+     * Two clauses on one leaf each reserve and settle their own charge: the leaf ends up holding both retained sets, and since the
+     * first clause settles before the second reserves, the peak stays below two full reservations.
+     */
+    public void testClausesOnOneLeafSettleTheirOwnCharges() throws IOException {
+        Query first = polygonQuery();
+        Query second = polygonQuery();
+        long reserved = SpatialExecutionEstimator.peakBytes(leaf.reader().maxDoc());
+        try (ContextIndexSearcher searcher = newContextIndexSearcher(reader)) {
+            searcher.setCircuitBreaker(breaker);
+            chargeAgainst(searcher.createWeight(conjunction(first, second), ScoreMode.COMPLETE_NO_SCORES, 1f), leaf);
+            assertThat(breaker.charges(), equalTo(List.of(reserved, reserved)));
+            assertThat(
+                "each settle must leave the other clause's charge alone",
+                breaker.getUsed(),
+                equalTo(retainedBytes(first) + retainedBytes(second))
+            );
+            assertThat("the first clause must settle before the second reserves", breaker.peak(), lessThan(2 * reserved));
         }
     }
 

@@ -440,10 +440,10 @@ Inside `TS ... | STATS ...`, a bare field is implicitly wrapped in `last_over_ti
 
 ### Implicit union casts
 
-When a field is mapped as `aggregate_metric_double` in some indices and as a numeric in the others (the shape raw-versus-downsampled indices produce), field discovery reports the column as `unsupported` with both original types, but `avg`, `sum`, `min`, `max`, `count` and binary comparisons implicitly convert the field and run anyway; for example `AVG(metric)` reads the field as `double`. The conversions are published for Kibana in [`kibana/generated/x-pack-esql/definition/implicit_union_casts.json`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/kibana/generated/x-pack-esql/definition/implicit_union_casts.json) as entries `{ function, inputType, unionType }`: an entry applies when its function is called on a field whose original types include `inputType` (`aggregate_metric_double`) and at least one numeric type; the field is then read as `unionType`. To regenerate, run:
+When a field is mapped as `aggregate_metric_double` in some indices and as a numeric in the others (the shape raw-versus-downsampled indices produce), field discovery reports the column as `unsupported` with both original types, but most aggregations and binary comparisons implicitly convert the field and run anyway; for example `AVG(metric)` reads the field as `double`. The published aggregations are found by running the analyzer over every aggregation, so a new one is published as soon as the analyzer converts it; `earliest`, `first`, `last`, `latest`, `top` and `weighted_avg` convert only after `TS`, where the field is implicitly wrapped in `last_over_time`, so they are not published. The conversions are published for Kibana in [`kibana/generated/x-pack-esql/definition/implicit_union_casts.json`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/kibana/generated/x-pack-esql/definition/implicit_union_casts.json) as entries `{ function, inputType, unionType }`: an entry applies when its function is called on a field whose original types include `inputType` (`aggregate_metric_double`) and at least one numeric type; the field is then read as `unionType`. To regenerate, run:
 
 ```
-./gradlew :x-pack:plugin:esql:test --tests org.elasticsearch.xpack.esql.expression.function.aggregate.ImplicitUnionCastKibanaDefinitionTests
+./gradlew :x-pack:plugin:esql:test --tests org.elasticsearch.xpack.esql.analysis.ImplicitUnionCastKibanaDefinitionTests
 ```
 
 ### Profile response schema

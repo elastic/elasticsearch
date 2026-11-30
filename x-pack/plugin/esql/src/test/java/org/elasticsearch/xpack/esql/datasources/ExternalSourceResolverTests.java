@@ -64,6 +64,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.ReadConfigFingerprint;
 import org.elasticsearch.xpack.esql.datasources.cache.SchemaCacheEntry;
 import org.elasticsearch.xpack.esql.datasources.cache.SchemaCacheKey;
 import org.elasticsearch.xpack.esql.datasources.cache.TestDatasetIdentities;
+import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.FileOrderConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractMeteredStorageObject;
@@ -148,6 +149,7 @@ import java.util.function.IntPredicate;
 import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.hamcrest.Matchers.allOf;
@@ -1094,6 +1096,95 @@ public class ExternalSourceResolverTests extends ESTestCase {
     }
 
     // ===== FIRST_FILE_WINS tests (current behavior) =====
+
+    private static final String FOLDER = "s3://bucket/data/";
+
+    private static Map<String, List<Attribute>> parquetSchemas(String... paths) {
+        Map<String, List<Attribute>> schemas = new HashMap<>();
+        for (String path : paths) {
+            schemas.put(path, List.of(attr("emp_no", DataType.INTEGER)));
+        }
+        return schemas;
+    }
+
+    /**
+     * A folder under a declared format lists recursively and keeps only the names that format implies, whatever their
+     * case, and the resolver stamps the suffixes it derived. The derivation is pinned here, not just its effect: the
+     * reader's extension bare and followed by each registered compression extension, lower-cased, in a stable order.
+     */
+    public void testFolderUnderADeclaredFormatKeepsOnlyThatFormatAndStampsTheSuffixes() throws Exception {
+        Map<String, List<Attribute>> schemas = parquetSchemas("s3://bucket/data/file1.parquet", "s3://bucket/data/sub/file2.PARQUET");
+        List<StorageEntry> listing = List.of(
+            entry("s3://bucket/data/file1.parquet", 100),
+            entry("s3://bucket/data/file1.parquet.sha256", 64),
+            entry("s3://bucket/data/_SUCCESS", 0),
+            entry("s3://bucket/data/sub/file2.PARQUET", 200)
+        );
+
+        ExternalSourceResolution resolution = resolveResourceWithConfig(
+            FOLDER,
+            schemas,
+            Map.of(FOLDER, listing),
+            Map.of("format", "parquet")
+        );
+
+        ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(resolution, FOLDER);
+        assertEquals(
+            List.of("s3://bucket/data/file1.parquet", "s3://bucket/data/sub/file2.PARQUET"),
+            IntStream.range(0, resolved.fileList().fileCount()).mapToObj(i -> resolved.fileList().path(i).toString()).toList()
+        );
+        assertEquals(
+            "the reader's extension, bare and with the gzip codec's, lower-cased and sorted",
+            List.of(".parquet", ".parquet.gz"),
+            resolved.metadata().config().get(ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY)
+        );
+    }
+
+    /**
+     * A trailing slash is a folder only under a declared file format. With none, or with one no reader is registered
+     * for, the path stays an object reference, so the folder is never listed. Both cases fail either way (nothing
+     * implies a format), which is why the assertion is on the listing and not on the failure: the control lists, and
+     * these must not.
+     */
+    public void testATrailingSlashWithoutAFileFormatIsNeverListed() throws Exception {
+        Map<String, List<Attribute>> schemas = parquetSchemas("s3://bucket/data/file1.parquet");
+        List<StorageEntry> listing = List.of(entry("s3://bucket/data/file1.parquet", 100));
+        AtomicInteger listings = new AtomicInteger();
+        Map<String, List<StorageEntry>> listingsByPrefix = new HashMap<>() {
+            @Override
+            public List<StorageEntry> getOrDefault(Object key, List<StorageEntry> defaultValue) {
+                listings.incrementAndGet();
+                return super.getOrDefault(key, defaultValue);
+            }
+        };
+        listingsByPrefix.put(FOLDER, listing);
+
+        assertEquals(
+            "control: under a declared format the folder resolves",
+            1,
+            soleResolvedSource(resolveResourceWithConfig(FOLDER, schemas, listingsByPrefix, Map.of("format", "parquet")), FOLDER).fileList()
+                .fileCount()
+        );
+        assertThat("and is listed", listings.get(), greaterThan(0));
+
+        listings.set(0);
+        expectThrows(Exception.class, () -> resolveResourceWithConfig(FOLDER, schemas, listingsByPrefix, Map.of()));
+        expectThrows(Exception.class, () -> resolveResourceWithConfig(FOLDER, schemas, listingsByPrefix, Map.of("format", "iceberg")));
+        assertEquals("with no file format the folder is never listed", 0, listings.get());
+    }
+
+    /** The resolver refuses what registration refuses, for a source that skipped registration. */
+    public void testAListMixingAFolderWithAnObjectIsRefusedUnderADeclaredFormat() throws Exception {
+        String mixed = FOLDER + ",s3://bucket/other/file3.parquet";
+        Map<String, List<Attribute>> schemas = parquetSchemas("s3://bucket/data/file1.parquet", "s3://bucket/other/file3.parquet");
+        Map<String, List<StorageEntry>> listings = Map.of(FOLDER, List.of(entry("s3://bucket/data/file1.parquet", 100)));
+
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> resolveResourceWithConfig(mixed, schemas, listings, Map.of("format", "parquet"))
+        );
+        assertThat(e.getMessage(), containsString("cannot mix a folder"));
+    }
 
     /**
      * Multi-file glob with three files whose schemas widen across files: the anchor (file1) has

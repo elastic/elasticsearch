@@ -54,6 +54,7 @@ import org.elasticsearch.xpack.esql.datasource.csv.CsvFormatReader;
 import org.elasticsearch.xpack.esql.datasource.gzip.GzipDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonFormatReader;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
+import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
@@ -7888,6 +7889,20 @@ public class FileSplitProviderTests extends ESTestCase {
         );
     }
 
+    /** {@link #overAPrefixOf} for the folder {@code s3://b/} under a declared format, as the resolver stamps it. */
+    private static SplitDiscoveryContext overAFolderPrefix(List<StorageEntry> everyFile) {
+        SplitDiscoveryContext prefix = overAPrefixOf(everyFile);
+        return new SplitDiscoveryContext(
+            new SimpleSourceMetadata(prefix.metadata().schema(), "parquet", "s3://b/"),
+            GlobExpander.truncatedFileListOf(List.of(everyFile.get(0)), "s3://b/**"),
+            prefix.schemaMap(),
+            Map.of(ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY, List.of(".parquet")),
+            prefix.partitionInfo(),
+            prefix.filterHints(),
+            prefix.querySchema()
+        );
+    }
+
     /** {@link #overAPrefixOf} carrying a row demand, which is what lets discovery list a prefix of its own. */
     private static SplitDiscoveryContext overAPrefixOfDemanding(List<StorageEntry> everyFile, int rowLimit) {
         SplitDiscoveryContext prefix = overAPrefixOf(everyFile);
@@ -8159,6 +8174,39 @@ public class FileSplitProviderTests extends ESTestCase {
                 2 * FileList.LISTING_BYTES_PER_ENTRY + phase2For(everyFile, 2),
                 cold.get()
             );
+        }
+    }
+
+    /**
+     * A folder dataset's scan lists under the address of the pattern the folder means, the one the resolver listed. The
+     * entry the scan published is found by an invalidation aimed at that address; keyed by the folder as written, it
+     * sat at a different address, so a retry after an object changed under the dataset removed the resolver's entry
+     * and left this one stale.
+     */
+    public void testAFolderDatasetsScanListingIsAddressedByItsPattern() throws Exception {
+        Map<String, byte[]> payloads = new HashMap<>();
+        List<StorageEntry> everyFile = twoParquetFiles(payloads);
+        AtomicInteger listings = new AtomicInteger();
+        try (ExternalSourceCacheService cache = new ExternalSourceCacheService(Settings.EMPTY)) {
+            DatasetListingService listingService = new DatasetListingService(Settings.EMPTY, cache, null, null, null);
+            FileSplitProvider provider = rangeAwareProvider(
+                countingRowCountReader(new AtomicInteger(), 10),
+                null,
+                Settings.EMPTY,
+                createMultiFileStorageRegistry(payloads, null, everyFile, listings),
+                listingService
+            );
+            SplitDiscoveryContext folder = overAFolderPrefix(everyFile);
+
+            provider.discoverSplits(folder);
+            assertEquals("the scan listed the folder", 1, listings.get());
+            provider.discoverSplits(folder);
+            assertEquals("and a repeat was served from the cache", 1, listings.get());
+
+            cache.invalidateListingsAt(StoragePath.of("s3://b/**"), "");
+
+            provider.discoverSplits(folder);
+            assertEquals("the invalidation at the pattern's address removed the entry the scan had published", 2, listings.get());
         }
     }
 

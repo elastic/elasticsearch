@@ -144,6 +144,36 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
      * The descending index sort gives documents without a timestamp the key {@code Long.MIN_VALUE}. A document with that real
      * value ties with them, so it can be the last document, after the documents without a value.
      */
+    public void testDocumentsIndexedBeforeEnablingTheMapper() throws Exception {
+        createIndexWithoutDataStreamTimestamp(descendingTimestampSort(), "date");
+        List<Map<String, Object>> docs = new ArrayList<>();
+        docs.add(Map.of("@timestamp", List.of(1000L, 90_000L)));
+        for (long i = 0; i < 50; i++) {
+            docs.add(Map.of("@timestamp", 2000 + i));
+        }
+        for (long i = 0; i < 20; i++) {
+            docs.add(Map.of("@timestamp", 100_000 + i));
+        }
+        for (int i = 0; i < 20; i++) {
+            docs.add(Map.of());
+        }
+        indexBatch(docs);
+        assertAcked(
+            indicesAdmin().preparePutMapping(INDEX)
+                .setSource(
+                    XContentFactory.jsonBuilder()
+                        .startObject()
+                        .startObject("_data_stream_timestamp")
+                        .field("enabled", true)
+                        .endObject()
+                        .endObject()
+                )
+        );
+        assertNoFailures(indicesAdmin().prepareForceMerge(INDEX).setMaxNumSegments(1).get());
+
+        assertAscSortTimestamps(5, List.of(1000L, 2000L, 2001L, 2002L, 2003L));
+    }
+
     public void testMinValueTimestamp() {
         createIndexWithoutDataStreamTimestamp(descendingTimestampSort(), "long");
         List<Map<String, Object>> docs = new ArrayList<>();

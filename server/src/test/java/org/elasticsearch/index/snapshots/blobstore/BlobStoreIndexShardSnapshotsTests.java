@@ -19,17 +19,25 @@ import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreFileMetadata;
 import org.elasticsearch.snapshots.SnapshotId;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xcontent.ToXContent;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 
 import static org.elasticsearch.index.store.StoreFileMetadata.UNAVAILABLE_WRITER_UUID;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 
 public class BlobStoreIndexShardSnapshotsTests extends ESTestCase {
 
@@ -75,6 +83,65 @@ public class BlobStoreIndexShardSnapshotsTests extends ESTestCase {
             new SnapshotFiles("snap", List.of(blobFile("__a", Long.MAX_VALUE), blobFile("__b", 1)), null)
         );
         expectThrows(ArithmeticException.class, huge::retainedBlobBytes);
+    }
+
+    public void testFromXContentDeduplicatesFileNames() throws IOException {
+        // whether the to-be-parsed `BlobStoreIndexShardSnapshots` have `files` or `snapshots` first
+        final boolean filesFirst = randomBoolean();
+
+        // every file name given to the deduplicator
+        final List<String> names = new ArrayList<>();
+        // the distinct names that the deduplicator returned (note that we use an `IdentityHashMap`)
+        final Set<String> distinctNames = Collections.newSetFromMap(new IdentityHashMap<>());
+
+        final UnaryOperator<String> deduplicator = BlobStoreIndexShardSnapshots.newFileNameDeduplicator();
+
+        final BlobStoreIndexShardSnapshots parsed;
+        try (XContentBuilder builder = XContentFactory.smileBuilder()) {
+            final FileInfo a = blobFile("__a");
+            final FileInfo b = blobFile("__b");
+
+            builder.startObject();
+            if (filesFirst) {
+                writeFileTable(builder, List.of(a, b));
+            }
+            builder.startObject(BlobStoreIndexShardSnapshots.Fields.SNAPSHOTS);
+
+            // snapshots share file `a` so they have at least one in common
+            builder.startObject("snap-1").array(BlobStoreIndexShardSnapshots.Fields.FILES, a.name(), b.name()).endObject();
+            builder.startObject("snap-2").array(BlobStoreIndexShardSnapshots.Fields.FILES, a.name()).endObject();
+            builder.endObject();
+            if (!filesFirst) {
+                writeFileTable(builder, List.of(a, b));
+            }
+            builder.endObject();
+
+            try (var parser = createParser(builder)) {
+                parsed = BlobStoreIndexShardSnapshots.fromXContent(parser, name -> {
+                    names.add(name);
+                    final String deduplicated = deduplicator.apply(name);
+                    distinctNames.add(deduplicated);
+                    return deduplicated;
+                });
+            }
+        }
+
+        // `files` table: __a, __b, `snapshots` object: snap-1: __a, __b; snap-2: __a
+        assertThat(names, containsInAnyOrder("__a", "__b", "__a", "__b", "__a"));
+        assertThat(distinctNames, hasSize(2));
+
+        // verify the parsing was also correct
+        assertThat(parsed.snapshots().stream().map(SnapshotFiles::snapshot).toList(), equalTo(List.of("snap-1", "snap-2")));
+        assertThat(parsed.snapshots().get(0).indexFiles().stream().map(FileInfo::name).toList(), equalTo(List.of("__a", "__b")));
+        assertThat(parsed.snapshots().get(1).indexFiles().stream().map(FileInfo::name).toList(), equalTo(List.of("__a")));
+    }
+
+    private static void writeFileTable(XContentBuilder builder, List<FileInfo> files) throws IOException {
+        builder.startArray(BlobStoreIndexShardSnapshots.Fields.FILES);
+        for (FileInfo file : files) {
+            FileInfo.toXContent(file, builder, ToXContent.EMPTY_PARAMS);
+        }
+        builder.endArray();
     }
 
     private static long expectedRetainedBlobBytes(Map<String, List<FileInfo>> filesBySnapshot, List<SnapshotId> retained) {

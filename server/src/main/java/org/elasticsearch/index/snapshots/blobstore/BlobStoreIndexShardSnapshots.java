@@ -289,7 +289,20 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
         return INTEGRITY_ASSERTIONS_ENABLED;
     }
 
+    // creates a deduplicator of file names to use while parsing `BlobStoreIndexShardSnapshots`
+    static UnaryOperator<String> newFileNameDeduplicator() {
+        // every snapshot lists the names of all its files and most of them are shared with other snapshots of the same shard, so we
+        // deduplicate the names to avoid having a separate copy of the same `String` file name
+        final Map<String, String> internedFileNames = new HashMap<>();
+        return name -> internedFileNames.computeIfAbsent(name, Function.identity());
+    }
+
     public static BlobStoreIndexShardSnapshots fromXContent(XContentParser parser) throws IOException {
+        return fromXContent(parser, newFileNameDeduplicator());
+    }
+
+    static BlobStoreIndexShardSnapshots fromXContent(XContentParser parser, UnaryOperator<String> fileNameDeduplicator)
+        throws IOException {
         XContentParser.Token token = parser.currentToken();
         if (token == null) { // New parser
             token = parser.nextToken();
@@ -298,12 +311,6 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
         List<Tuple<String, List<String>>> snapshotsAndFiles = new ArrayList<>();
         Map<String, String> historyUUIDs = new HashMap<>();
         Map<String, FileInfo> files = new HashMap<>();
-
-        // every snapshot lists the names of all its files and most of them are shared with other snapshots of the same shard, so we
-        // deduplicate the names to avoid having a separate copy of the same `String` file name
-        final Map<String, String> internedFileNames = new HashMap<>();
-        final UnaryOperator<String> fileNameDeduplicator = name -> internedFileNames.computeIfAbsent(name, Function.identity());
-
         XContentParserUtils.ensureExpectedToken(XContentParser.Token.START_OBJECT, token, parser);
         String currentFieldName;
         while ((currentFieldName = parser.nextFieldName()) != null) {

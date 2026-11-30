@@ -435,16 +435,16 @@ public class HeapAttackUnmappedLoadAllIT extends HeapAttackTestCase {
      * </ul>
      * Query:
      * <ul>
-     *     <li>24 clients at once, each {@code LOAD_ALL} over every document, for up to three rounds, with each client sending to one
-     *     node only</li>
+     *     <li>12 clients at once, each {@code LOAD_ALL} over every document, with each client sending to one node only</li>
      * </ul>
      * Expected: every query either succeeds or circuit breaks, some break, and every node answers a query afterwards
      * <p>
      * The request breaker is shared by the queries of a node, and each of them builds about 110MB of rows, so two of them at once on a
-     * node need more than {@link #CONCURRENT_REQUEST_BREAKER}. Each node gets the queries of twelve clients, and the client of the
-     * suite allows ten connections to a node, so at least ten queries are in flight on each of them. The breaker has to reject some, with
-     * a 429, and nothing else may go wrong: no other status, no failed connection, and no node that stops answering. Each client talks
-     * to one node because the shared client retries on the other node after a dropped connection or a 502, 503 or 504, which would let a
+     * node need more than {@link #CONCURRENT_REQUEST_BREAKER}. Each node gets the queries of six clients, so up to six queries are in
+     * flight on each of them, and any two that overlap are enough. The breaker has to reject some, with a 429, and nothing else may go
+     * wrong: no other status, no failed connection, and no node that stops answering. More clients than that do not make the break more
+     * likely, only the node busier: on a machine short of CPU a node can miss its health checks and be dropped from the cluster, as in
+     * <a href="https://github.com/elastic/elasticsearch/issues/167378">#167378</a>. Each client talks to one node because the shared client retries on the other node after a dropped connection or a 502, 503 or 504, which would let a
      * query that lost its node count as a success. Those clients do not carry the project of a multi-project run, so the test is skipped
      * there. With 8 clients and the default breaker, nothing broke.
      */
@@ -455,7 +455,7 @@ public class HeapAttackUnmappedLoadAllIT extends HeapAttackTestCase {
         );
         String index = "load_all_concurrent";
         int docs = 5_000;
-        int clients = 24;
+        int clients = 12;
         indexManyDocsWithManyDistinctFields(index, docs, 1_000);
         setRequestBreakerLimit(CONCURRENT_REQUEST_BREAKER);
         assertLoadAllSingleColumn(index, docs);
@@ -466,49 +466,47 @@ public class HeapAttackUnmappedLoadAllIT extends HeapAttackTestCase {
                 nodes.add(buildClient(restClientSettings(), new HttpHost[] { host }));
             }
             boolean broke = false;
-            for (int round = 0; round < 3 && broke == false; round++) {
-                ExecutorService clientsPool = Executors.newFixedThreadPool(clients);
-                AtomicBoolean abandoned = new AtomicBoolean();
-                Throwable failure = null;
+            ExecutorService clientsPool = Executors.newFixedThreadPool(clients);
+            AtomicBoolean abandoned = new AtomicBoolean();
+            Throwable failure = null;
+            try {
+                CountDownLatch go = new CountDownLatch(1);
+                List<Future<Boolean>> outcomes = new ArrayList<>(clients);
+                boolean allSubmitted = false;
                 try {
-                    CountDownLatch go = new CountDownLatch(1);
-                    List<Future<Boolean>> outcomes = new ArrayList<>(clients);
-                    boolean allSubmitted = false;
-                    try {
-                        for (int c = 0; c < clients; c++) {
-                            RestClient node = nodes.get(c % nodes.size());
-                            outcomes.add(clientsPool.submit(() -> {
-                                go.await();
-                                // A worker that was still at the gate when another could not be submitted does not start its query.
-                                return abandoned.get() == false && loadAllBrokeTheCircuit(node, index, docs);
-                            }));
-                        }
-                        allSubmitted = true;
-                    } finally {
-                        // Whatever stopped the submission, also an Error, the workers at the gate are released only to give up.
-                        abandoned.set(allSubmitted == false);
-                        go.countDown();
+                    for (int c = 0; c < clients; c++) {
+                        RestClient node = nodes.get(c % nodes.size());
+                        outcomes.add(clientsPool.submit(() -> {
+                            go.await();
+                            // A worker that was still at the gate when another could not be submitted does not start its query.
+                            return abandoned.get() == false && loadAllBrokeTheCircuit(node, index, docs);
+                        }));
                     }
-                    for (Future<Boolean> outcome : outcomes) {
-                        try {
-                            broke |= outcome.get();
-                        } catch (ExecutionException e) {
-                            if (failure == null) {
-                                failure = e.getCause();
-                            }
-                        }
-                    }
+                    allSubmitted = true;
                 } finally {
-                    // Wait for every query that started to finish. shutdownNow() would not cancel their requests, and their reservations
-                    // would still be held when this test starts to tear down, with failures of their own that hide the first one.
-                    clientsPool.shutdown();
-                    assertTrue("the queries did not finish", clientsPool.awaitTermination(10, TimeUnit.MINUTES));
+                    // Whatever stopped the submission, also an Error, the workers at the gate are released only to give up.
+                    abandoned.set(allSubmitted == false);
+                    go.countDown();
                 }
-                if (failure != null) {
-                    throw new AssertionError("a concurrent query failed", failure);
+                for (Future<Boolean> outcome : outcomes) {
+                    try {
+                        broke |= outcome.get();
+                    } catch (ExecutionException e) {
+                        if (failure == null) {
+                            failure = e.getCause();
+                        }
+                    }
                 }
+            } finally {
+                // Wait for every query that started to finish. shutdownNow() would not cancel their requests, and their reservations
+                // would still be held when this test starts to tear down, with failures of their own that hide the first one.
+                clientsPool.shutdown();
+                assertTrue("the queries did not finish", clientsPool.awaitTermination(10, TimeUnit.MINUTES));
             }
-            assertTrue("no query circuit broke, with 24 of them at once", broke);
+            if (failure != null) {
+                throw new AssertionError("a concurrent query failed", failure);
+            }
+            assertTrue("no query circuit broke, with " + clients + " of them at once", broke);
             for (RestClient node : nodes) {
                 assertLoadAllSingleColumn(node, index, docs);
             }

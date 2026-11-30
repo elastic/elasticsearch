@@ -702,7 +702,7 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
             double randomDecay = randomDecayOpenUnitInterval();
             String randomType = getRandomType();
 
-            double scoreScriptNumericResult = intDecayWithScoreScript(
+            double scoreScriptNumericResult = numericDecayWithScoreScript(
                 randomValue,
                 randomOrigin,
                 randomScale,
@@ -730,7 +730,7 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
         return randomFrom("linear", "gauss", "exp");
     }
 
-    private static double intDecayWithScoreScript(int value, int origin, int scale, int offset, double decay, String type) {
+    private static double numericDecayWithScoreScript(double value, double origin, double scale, double offset, double decay, String type) {
         return switch (type) {
             case "linear" -> new ScoreScriptUtils.DecayNumericLinear(origin, scale, offset, decay).decayNumericLinear(value);
             case "gauss" -> new ScoreScriptUtils.DecayNumericGauss(origin, scale, offset, decay).decayNumericGauss(value);
@@ -776,7 +776,7 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
             double randomDecay = randomDecayOpenUnitInterval();
             String randomType = randomFrom("linear", "gauss", "exp");
 
-            double scoreScriptNumericResult = longDecayWithScoreScript(
+            double scoreScriptNumericResult = numericDecayWithScoreScript(
                 randomValue,
                 randomOrigin,
                 randomScale,
@@ -798,15 +798,6 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
                 decayValueMatcher(scoreScriptNumericResult)
             );
         }));
-    }
-
-    private static double longDecayWithScoreScript(long value, long origin, long scale, long offset, double decay, String type) {
-        return switch (type) {
-            case "linear" -> new ScoreScriptUtils.DecayNumericLinear(origin, scale, offset, decay).decayNumericLinear(value);
-            case "gauss" -> new ScoreScriptUtils.DecayNumericGauss(origin, scale, offset, decay).decayNumericGauss(value);
-            case "exp" -> new ScoreScriptUtils.DecayNumericExp(origin, scale, offset, decay).decayNumericExp(value);
-            default -> throw new IllegalArgumentException("Unknown decay function type [" + type + "]");
-        };
     }
 
     private static BigInteger ul(long v) {
@@ -943,7 +934,7 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
             double randomDecay = randomDecayOpenUnitInterval();
             String randomType = randomFrom("linear", "gauss", "exp");
 
-            double scoreScriptNumericResult = doubleDecayWithScoreScript(
+            double scoreScriptNumericResult = numericDecayWithScoreScript(
                 randomValue,
                 randomOrigin,
                 randomScale,
@@ -965,15 +956,6 @@ public class DecayTests extends AbstractScalarFunctionTestCase {
                 decayValueMatcher(scoreScriptNumericResult)
             );
         }));
-    }
-
-    private static double doubleDecayWithScoreScript(double value, double origin, double scale, double offset, double decay, String type) {
-        return switch (type) {
-            case "linear" -> new ScoreScriptUtils.DecayNumericLinear(origin, scale, offset, decay).decayNumericLinear(value);
-            case "gauss" -> new ScoreScriptUtils.DecayNumericGauss(origin, scale, offset, decay).decayNumericGauss(value);
-            case "exp" -> new ScoreScriptUtils.DecayNumericExp(origin, scale, offset, decay).decayNumericExp(value);
-            default -> throw new IllegalArgumentException("Unknown decay function type [" + type + "]");
-        };
     }
 
     private static List<TestCaseSupplier> geoPointTestCase(

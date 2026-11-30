@@ -45,7 +45,7 @@ import java.util.Objects;
 /**
  * A {@link NestedAny} lowered to one boolean per parent. Its only child is the predicate body, whose child fields are loaded
  * from the child documents. The parent {@code _doc} stays on the page through
- * {@link org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LoadNestedFromIndex} rather than as a column the
+ * {@link org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LoadNestedFromSource} rather than as a column the
  * query names.
  */
 public final class NestedPredicate extends EsqlConfigurationFunction {

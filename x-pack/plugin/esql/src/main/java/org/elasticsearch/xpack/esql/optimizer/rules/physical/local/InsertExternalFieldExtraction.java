@@ -101,7 +101,9 @@ public class InsertExternalFieldExtraction extends PhysicalOptimizerRules.Parame
         }
 
         ExternalSourceExec externalSource = findExternalSource(topN.child());
-        if (externalSource == null) {
+        // A scan carrying element columns for a NESTED_EXPAND keeps its projection whole: narrowing it would drop them.
+        // LoadNestedFromSource, earlier in this batch, has already added them, so this sees every such scan.
+        if (externalSource == null || externalSource.output().stream().anyMatch(LoadNestedFromSource::isElementColumn)) {
             return topN;
         }
 

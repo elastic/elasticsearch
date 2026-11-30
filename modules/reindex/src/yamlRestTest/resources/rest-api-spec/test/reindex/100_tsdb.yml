@@ -303,6 +303,46 @@ from standard with random _id to tsdb:
   - match: {hits.hits.3._source.@timestamp: 2021-04-28T18:51:03.142Z}
 
 ---
+from standard with a custom ID to a tsdb alias:
+  - requires:
+      cluster_features: ["gte_v8.2.0"]
+      reason: introduced in 8.2.0
+
+  - do:
+      index:
+        index: standard
+        id: custom-id
+        refresh: true
+        body:
+          "@timestamp": "2021-04-28T18:50:03.142Z"
+          metricset: pod
+          k8s:
+            pod:
+              uid: reindexed-pod
+
+  - do:
+      indices.put_alias:
+        index: tsdb_new
+        name: tsdb_alias
+
+  - do:
+      reindex:
+        refresh: true
+        body:
+          source:
+            index: standard
+          dest:
+            index: tsdb_alias
+  - match: { created: 1 }
+  - match: { failures: [] }
+
+  - do:
+      search:
+        index: tsdb_new
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._source.k8s.pod.uid: reindexed-pod }
+
+---
 from tsdb to tsdb modifying timestamp:
   - requires:
       cluster_features: ["gte_v8.2.0"]

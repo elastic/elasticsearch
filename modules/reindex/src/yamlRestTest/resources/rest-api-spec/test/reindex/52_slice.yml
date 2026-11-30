@@ -51,6 +51,50 @@ setup:
   - is_false: hits.hits.0._routing
 
 ---
+"Reindex into an alias preserves the source slice":
+  - do:
+      indices.create:
+        index: sliced_source
+        body:
+          settings:
+            index.slice.enabled: true
+  - do:
+      index:
+        index: sliced_source
+        id: "1"
+        _slice: tenant-a
+        refresh: true
+        body: { company: cat }
+
+  - do:
+      indices.create:
+        index: sliced_dest
+        body:
+          settings:
+            index.slice.enabled: true
+          aliases:
+            sliced_dest_alias: {}
+
+  - do:
+      reindex:
+        refresh: true
+        body:
+          source:
+            index: sliced_source
+            _slice: tenant-a
+          dest:
+            index: sliced_dest_alias
+  - match: { created: 1 }
+  - match: { failures: [] }
+
+  - do:
+      get:
+        index: sliced_dest
+        id: "1"
+        _slice: tenant-a
+  - match: { _source.company: cat }
+
+---
 "Reindex all source slices into a non-sliced index when no source slice is given":
   - do:
       indices.create:

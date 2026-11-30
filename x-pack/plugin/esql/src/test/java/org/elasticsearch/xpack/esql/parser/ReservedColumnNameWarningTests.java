@@ -227,6 +227,50 @@ public class ReservedColumnNameWarningTests extends AbstractStatementParserTests
         );
     }
 
+    /**
+     * Quoting a name with backticks doesn't hide it: the name is what's inside the backticks.
+     */
+    public void testQuotedName() {
+        assertWarnsAt("ROW `_x` = 1", "`_x`", "_x");
+        assertWarnsAt("ROW a = 1 | EVAL `_c d` = a", "`_c d`", "_c d");
+        assertWarnsAt("FROM foo | RENAME a AS `_b`", "`_b`", "_b");
+        assertWarnsAt("FROM foo | ENRICH policy ON a WITH `_x` = b", "`_x`", "_x");
+    }
+
+    /**
+     * Quoting can make a name look like it starts with {@code _} when it doesn't, and the other way round.
+     */
+    public void testQuotedNameThatDoesNotStartWithUnderscore() {
+        query("ROW `x_` = 1, `a b` = 2");
+        query("FROM foo | EVAL `a._b` = 1");
+        ensureNoWarnings();
+    }
+
+    /**
+     * A dotted name is a single name, which starts with {@code _} if its first part does, however its parts are quoted.
+     */
+    public void testDottedNames() {
+        assertWarnsAt("ROW _a.b = 1", "_a.b", "_a.b");
+        assertWarnsAt("ROW `_a`.b = 1", "`_a`.b", "_a.b");
+        assertWarnsAt("ROW `_a.b` = 1", "`_a.b`", "_a.b");
+
+        query("ROW a._b = 1");
+        query("ROW `a`.`_b` = 1");
+        ensureNoWarnings();
+    }
+
+    /**
+     * An identifier parameter can supply the whole name or a part of a dotted one.
+     */
+    public void testParametersInDottedNames() {
+        String query = "ROW a = 1 | EVAL ?n.b = a";
+        query(query, new QueryParams(List.of(paramAsIdentifier("n", "_x"))));
+        assertWarnings(warning(query, "?n.b", "_x.b"));
+
+        query("ROW a = 1 | EVAL b.?n = a", new QueryParams(List.of(paramAsIdentifier("n", "_x"))));
+        ensureNoWarnings();
+    }
+
     public void testParameterAsName() {
         String query = "ROW a = 1 | EVAL ?n = a";
         query(query, new QueryParams(List.of(paramAsIdentifier("n", "_x"))));

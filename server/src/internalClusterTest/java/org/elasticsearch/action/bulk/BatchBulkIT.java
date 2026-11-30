@@ -728,6 +728,14 @@ public class BatchBulkIT extends ESIntegTestCase {
                         "batch indexed [" + docsPerShard[shard] + "] operations on primary shard [[" + index + "][" + shard + "]]"
                     )
                 );
+                mockLog.addExpectation(
+                    new MockLog.SeenEventExpectation(
+                        "batch indexed on replica of shard " + shard,
+                        ShardBatchIndexer.class.getName(),
+                        Level.TRACE,
+                        "batch indexed [" + docsPerShard[shard] + "] operations on replica shard [[" + index + "][" + shard + "]]"
+                    )
+                );
             }
             // Also covers the replicas, which map the batch again.
             mockLog.addExpectation(

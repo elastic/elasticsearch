@@ -47,6 +47,7 @@ import org.junit.After;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -1141,6 +1142,49 @@ public class ShardBatchMapperParseTests extends IndexShardTestCase {
                         "mapColumnBatch: nullability=false field [f] has a null or absent value"
                     )
                 );
+            }
+        } finally {
+            closeShards(shard);
+        }
+    }
+
+    public void testRequiredMultiFieldOfFieldOnlyInDocsOfOtherShard() throws IOException {
+        final boolean ignore = randomBoolean();
+        final String mapping = Strings.format("""
+            {
+              "dynamic": "strict",
+              "properties": {
+                "f": {
+                  "type": "keyword",
+                  "fields": { "raw": { "type": "keyword", "nullability": false, "on_failure": "%s" } }
+                },
+                "g": { "type": "keyword" }
+              }
+            }""", ignore ? "ignore" : "fail");
+
+        IndexShard shard = newShardWithMapping(mapping, COLUMNAR_SETTINGS);
+        try {
+            final BulkItemRequest[] items = new BulkItemRequest[randomIntBetween(1, 5)];
+            try (SourceBatch batch = encodeWithOtherShardDoc(items, doc("f", "v", "g", "other"))) {
+                if (ignore) {
+                    final EngineBatch result = mapBatchWithKindGate(shard, items, batch);
+                    assertNotNull("on_failure=IGNORE must not cause columnar fallback", result);
+                    // the parent is nullable, so only the multi-field is recorded
+                    assertEquals(Collections.nCopies(items.length, Set.of("f.raw")), ignoredFieldsPerDoc(result));
+                } else {
+                    MockLog.assertThatLogger(
+                        () -> assertNull(mapBatchWithKindGate(shard, items, batch)),
+                        ShardBatchMapper.class,
+                        new MockLog.PatternAndExceptionSeenEventExpectation(
+                            "nullability fallback",
+                            ShardBatchMapper.class.getCanonicalName(),
+                            Level.WARN,
+                            "columnar batch mapping failed on .*",
+                            UnsupportedOperationException.class,
+                            "mapColumnBatch: nullability=false field [f.raw] has a null or absent value"
+                        )
+                    );
+                }
             }
         } finally {
             closeShards(shard);

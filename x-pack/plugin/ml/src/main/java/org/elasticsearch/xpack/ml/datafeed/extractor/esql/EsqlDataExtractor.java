@@ -123,7 +123,7 @@ public class EsqlDataExtractor implements DataExtractor {
     public DataSummary getSummary() {
         String summaryQuery = EsqlDataExtractorQueryUtils.summaryQuery(context.esqlQuery());
         long startMs = client.threadPool().relativeTimeInMillis();
-        try (EsqlQueryResponse response = runQueryWithSingleRetry(summaryQuery, buildTimeFilter(), timeFieldParam())) {
+        try (EsqlQueryResponse response = runQueryWithSingleRetry(summaryQuery, buildRequestFilter(), timeFieldParam())) {
             long durationMs = client.threadPool().relativeTimeInMillis() - startMs;
             timingStatsReporter.reportSearchDuration(TimeValue.timeValueMillis(durationMs));
             recordAndCheckClusters(response.response());
@@ -153,8 +153,8 @@ public class EsqlDataExtractor implements DataExtractor {
         return lastLinkedClusterStates;
     }
 
-    private QueryBuilder buildTimeFilter() {
-        return EsqlDataExtractorQueryUtils.timeRangeFilter(context.timeField(), context.start(), context.end());
+    private QueryBuilder buildRequestFilter() {
+        return EsqlDataExtractorQueryUtils.requestFilter(context.timeField(), context.start(), context.end(), context.extraFilters());
     }
 
     private static DataSummary parseSummaryResponse(EsqlResponse response) {
@@ -185,7 +185,7 @@ public class EsqlDataExtractor implements DataExtractor {
             return new Result(searchInterval, Optional.empty(), List.of());
         }
 
-        QueryBuilder timeFilter = buildTimeFilter();
+        QueryBuilder timeFilter = buildRequestFilter();
 
         String orderedQuery = EsqlDataExtractorQueryUtils.buildOrderedQuery(context.esqlQuery());
 

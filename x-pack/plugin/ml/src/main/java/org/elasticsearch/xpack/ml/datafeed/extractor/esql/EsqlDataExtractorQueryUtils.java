@@ -7,7 +7,9 @@
 
 package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 
 /**
@@ -32,6 +34,15 @@ final class EsqlDataExtractorQueryUtils {
 
     static QueryBuilder timeRangeFilter(String timeField, long start, long end) {
         return new RangeQueryBuilder(timeField).gte(start).lt(end).format(EPOCH_MILLIS);
+    }
+
+    /**
+     * The request filter of an extraction query: the time range, and also {@code extraFilters} when given. Combined as the DSL
+     * extractors combine them, with both as {@code filter} clauses of a {@code bool} query.
+     */
+    static QueryBuilder requestFilter(String timeField, long start, long end, @Nullable QueryBuilder extraFilters) {
+        QueryBuilder range = timeRangeFilter(timeField, start, end);
+        return extraFilters == null ? range : QueryBuilders.boolQuery().filter(range).filter(extraFilters);
     }
 
     /**

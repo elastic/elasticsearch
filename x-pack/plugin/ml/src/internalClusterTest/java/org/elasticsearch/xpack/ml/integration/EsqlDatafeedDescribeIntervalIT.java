@@ -168,6 +168,7 @@ public class EsqlDatafeedDescribeIntervalIT extends BaseMlIntegTestCase {
             datafeed,
             job,
             new DatafeedTimingStatsReporter(new DatafeedTimingStats(job.getId()), (stats, refreshPolicy, listener) -> {}),
+            null,
             factory
         );
         return factory.actionGet().timeBucketMillis();

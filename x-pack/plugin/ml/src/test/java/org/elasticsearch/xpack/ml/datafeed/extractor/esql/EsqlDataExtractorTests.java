@@ -23,6 +23,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.tasks.Task;
@@ -497,6 +498,35 @@ public class EsqlDataExtractorTests extends ESTestCase {
         assertThat(extractor.capturedParams, equalTo(List.of(new EsqlQueryParam("timeField", TIME_FIELD, IDENTIFIER))));
     }
 
+    public void testNextShouldCombineTheExtraFilterWithTheTimeRange() throws IOException {
+        QueryBuilder extra = QueryBuilders.boolQuery().mustNot(QueryBuilders.termsQuery("_tier", "data_frozen", "data_cold"));
+        RecordingSyncQuery extractor = createExtractor(1000L, 2000L, DEFAULT_QUERY, TIME_FIELD, null, extra);
+        extractor.enqueueRow(List.of(column(TIME_FIELD, DATE)), isoAtEpochMillis(1500L));
+
+        extractor.next();
+
+        assertThat(extractor.capturedTimeFilter, equalTo(expectedFilter(1000L, 2000L, extra)));
+    }
+
+    public void testSummaryShouldCombineTheExtraFilterWithTheTimeRange() {
+        QueryBuilder extra = QueryBuilders.boolQuery().mustNot(QueryBuilders.termsQuery("_tier", "data_frozen", "data_cold"));
+        RecordingSyncQuery extractor = createExtractor(1000L, 9000L, DEFAULT_QUERY, TIME_FIELD, null, extra);
+        extractor.enqueueRow(
+            List.of(column("earliest_time", DATE), column("latest_time", DATE), column("total_hits", LONG)),
+            "1970-01-01T00:00:01.500Z",
+            "1970-01-01T00:00:08.500Z",
+            42L
+        );
+
+        extractor.getSummary();
+
+        assertThat(extractor.capturedTimeFilter, equalTo(expectedFilter(1000L, 9000L, extra)));
+    }
+
+    private static QueryBuilder expectedFilter(long start, long end, QueryBuilder extra) {
+        return QueryBuilders.boolQuery().filter(new RangeQueryBuilder(TIME_FIELD).gte(start).lt(end).format("epoch_millis")).filter(extra);
+    }
+
     public void testNullTimeAfterValidRowsShouldFailNext() {
         RecordingSyncQuery extractor = createExtractor(1000L, 2000L, DEFAULT_QUERY, TIME_FIELD);
         List<Object> nullTime = new ArrayList<>();
@@ -786,14 +816,25 @@ public class EsqlDataExtractorTests extends ESTestCase {
     }
 
     private static EsqlDataExtractorContext context(long start, long end) {
-        return new EsqlDataExtractorContext(JOB_ID, DEFAULT_QUERY, TIME_FIELD, start, end, Map.of(), null, null);
+        return new EsqlDataExtractorContext(JOB_ID, DEFAULT_QUERY, TIME_FIELD, start, end, Map.of(), null, null, null);
     }
 
     private static EsqlDataExtractorContext contextWithHeaders(long start, long end, Map<String, String> headers) {
-        return new EsqlDataExtractorContext(JOB_ID, DEFAULT_QUERY, TIME_FIELD, start, end, headers, null, null);
+        return new EsqlDataExtractorContext(JOB_ID, DEFAULT_QUERY, TIME_FIELD, start, end, headers, null, null, null);
     }
 
     private RecordingSyncQuery createExtractor(long start, long end, String esqlQuery, String timeField, String requiredSummaryCountField) {
+        return createExtractor(start, end, esqlQuery, timeField, requiredSummaryCountField, null);
+    }
+
+    private RecordingSyncQuery createExtractor(
+        long start,
+        long end,
+        String esqlQuery,
+        String timeField,
+        String requiredSummaryCountField,
+        QueryBuilder extraFilters
+    ) {
         EsqlDataExtractorContext context = new EsqlDataExtractorContext(
             JOB_ID,
             esqlQuery,
@@ -802,7 +843,8 @@ public class EsqlDataExtractorTests extends ESTestCase {
             end,
             Collections.emptyMap(),
             requiredSummaryCountField,
-            null
+            null,
+            extraFilters
         );
         return new RecordingSyncQuery(client, context, timingStatsReporter);
     }

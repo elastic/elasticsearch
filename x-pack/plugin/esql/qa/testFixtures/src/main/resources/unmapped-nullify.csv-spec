@@ -654,6 +654,26 @@ emp_no:integer | x:null         | _fork:keyword
 10002          | null           | fork2
 ;
 
+// https://github.com/elastic/elasticsearch/issues/156415
+coalesceOfNullTypedColumnInConversionAfterFork
+required_capability: optional_fields_nullify_tech_preview
+required_capability: fork_v9
+required_capability: fix_fold_null
+
+SET unmapped_fields="nullify"\;
+FROM employees
+| FORK (WHERE emp_no == 10001 | EVAL x = does_not_exist)
+       (WHERE emp_no == 10002)
+| EVAL shape = TO_GEOSHAPE(COALESCE(x)), a = ABS(COALESCE(does_not_exist))
+| KEEP emp_no, shape, a
+| SORT emp_no
+;
+
+emp_no:integer | shape:geo_shape | a:null
+10001          | null            | null
+10002          | null            | null
+;
+
 inlinestatsCount
 required_capability: optional_fields_nullify_tech_preview
 required_capability: fix_sum_of_null_optimization
@@ -1322,8 +1342,9 @@ FROM partial_mapping_sample_data
 ;
 
 // Reproducer for https://github.com/elastic/elasticsearch/issues/142616
-flattenedSubfieldNullified
+flattenedSubfieldIsAKey
 required_capability: optional_fields_fix_nullify_flattened_subfield
+required_capability: flattened_keys
 
 SET unmapped_fields="nullify"\;
 FROM flattened_otel_logs
@@ -1332,9 +1353,9 @@ FROM flattened_otel_logs
 | LIMIT 3
 ;
 
-@timestamp:date          | resource.attributes.host.name:null
-2020-01-01T00:00:00.000Z | null
-2020-01-01T00:02:48.461Z | null
+@timestamp:date          | resource.attributes.host.name:keyword
+2020-01-01T00:00:00.000Z | equal-host
+2020-01-01T00:02:48.461Z | infra-filebeat-6vjxr
 2020-01-01T00:04:00.000Z | null
 ;
 

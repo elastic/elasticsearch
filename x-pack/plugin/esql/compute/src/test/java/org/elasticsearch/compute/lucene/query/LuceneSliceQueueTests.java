@@ -7,11 +7,17 @@
 
 package org.elasticsearch.compute.lucene.query;
 
+import org.apache.lucene.document.Document;
+import org.apache.lucene.document.SortedDocValuesField;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.ByteVectorValues;
+import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.FieldInfos;
 import org.apache.lucene.index.FloatVectorValues;
+import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafMetaData;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
@@ -25,24 +31,45 @@ import org.apache.lucene.index.StoredFields;
 import org.apache.lucene.index.TermVectors;
 import org.apache.lucene.index.Terms;
 import org.apache.lucene.search.AcceptDocs;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.KnnCollector;
+import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.Sort;
+import org.apache.lucene.search.SortField;
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.action.ActionRunnable;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.EsThreadPoolExecutor;
+import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.lucene.IndexedByShardIdFromList;
+import org.elasticsearch.compute.lucene.IndexedByShardIdFromSingleton;
 import org.elasticsearch.compute.lucene.PartialLeafReaderContext;
 import org.elasticsearch.compute.lucene.ShardContext;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
+import org.elasticsearch.index.codec.tsdb.PrefixedPartitionsWriter;
+import org.elasticsearch.index.codec.tsdb.es95.ES95TSDBDocValuesFormatFactory;
 import org.elasticsearch.index.fielddata.AbstractSortedDocValues;
+import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
+import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.hamcrest.Matchers;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -57,7 +84,9 @@ import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.sameInstance;
 
 public class LuceneSliceQueueTests extends ESTestCase {
@@ -242,6 +271,75 @@ public class LuceneSliceQueueTests extends ESTestCase {
             assertEquals(sliceList.get(12), second);
             assertNull(null, queue.nextSlice(randomFrom(sliceList)));
         }
+    }
+
+    /**
+     * Each shard counts its slices until they are read: a slice is read once the next one is asked for after it, or
+     * once it is given back unfinished.
+     */
+    public void testUnfinishedSlicesPerShard() {
+        var first = new LuceneSourceOperatorTests.MockShardContext(null);
+        var second = new LuceneSourceOperatorTests.MockShardContext(null);
+        LeafReaderContext leaf = new MockLeafReader(100).getContext();
+        List<LuceneSlice> sliceList = new ArrayList<>();
+        for (var shard : List.of(first, first, second)) {
+            sliceList.add(
+                new LuceneSlice(
+                    sliceList.size(),
+                    false,
+                    shard,
+                    List.of(new PartialLeafReaderContext(leaf, 0, 100)),
+                    null,
+                    null,
+                    LuceneSlice.NEVER_BLOCKED
+                )
+            );
+        }
+        LuceneSliceQueue queue = new LuceneSliceQueue(i -> first, sliceList, Map.of());
+        assertThat(first.unfinishedSlices(), equalTo(2));
+        assertThat(second.unfinishedSlices(), equalTo(1));
+
+        LuceneSlice slice = queue.nextSlice(null);
+        assertThat(first.unfinishedSlices() + second.unfinishedSlices(), equalTo(3));
+        int read = 0;
+        LuceneSlice next;
+        while ((next = queue.nextSlice(slice)) != null) {
+            read++;
+            assertThat(first.unfinishedSlices() + second.unfinishedSlices(), equalTo(3 - read));
+            slice = next;
+        }
+        assertThat(first.unfinishedSlices() + second.unfinishedSlices(), equalTo(0));
+
+        LuceneSliceQueue abandoned = new LuceneSliceQueue(i -> first, List.of(sliceList.get(0)), Map.of());
+        assertThat(first.unfinishedSlices(), equalTo(1));
+        abandoned.finished(abandoned.nextSlice(null));
+        assertThat(first.unfinishedSlices(), equalTo(0));
+    }
+
+    /**
+     * Once the last operator reading a queue stops, for example on reaching a limit, the slices nobody took count as read.
+     */
+    public void testSlicesLeftWhenTheLastReaderStopsCountAsRead() {
+        var shard = new LuceneSourceOperatorTests.MockShardContext(null);
+        LeafReaderContext leaf = new MockLeafReader(100).getContext();
+        List<LuceneSlice> sliceList = new ArrayList<>();
+        int numSlices = between(2, 10);
+        for (int i = 0; i < numSlices; i++) {
+            sliceList.add(
+                new LuceneSlice(i, false, shard, List.of(new PartialLeafReaderContext(leaf, 0, 100)), null, null, LuceneSlice.NEVER_BLOCKED)
+            );
+        }
+        LuceneSliceQueue queue = new LuceneSliceQueue(i -> shard, sliceList, Map.of());
+        queue.addReader();
+        queue.addReader();
+        LuceneSlice read = queue.nextSlice(null);
+        queue.finished(read);
+        assertThat(shard.unfinishedSlices(), equalTo(numSlices - 1));
+        queue.removeReader();
+        assertThat(shard.unfinishedSlices(), equalTo(numSlices - 1));
+        queue.removeReader();
+        assertThat(shard.unfinishedSlices(), equalTo(0));
+        assertNull(queue.nextSlice(null));
     }
 
     public void testRandom() throws Exception {
@@ -541,174 +639,55 @@ public class LuceneSliceQueueTests extends ESTestCase {
     }
 
     /**
-     * A lazy queue builds a shard's slices the first time a driver asks and nothing is published yet, keeps that shard's
-     * first slice for the asking driver and publishes the rest; concurrent drivers hand every slice out exactly once.
+     * Rewriting the queries is charged to the shard and to the load of the task that creates the slices, before the pool
+     * charges the task.
      */
-    public void testLazyQueue() throws IOException {
-        try (var directory = newDirectory()) {
-            try (var reader = simpleReader(directory, 20, 5)) {
-                int numShards = between(1, 8);
-                int queriesPerShard = between(1, 3);
-                List<ShardContext> shardContexts = new ArrayList<>();
-                for (int shard = 0; shard < numShards; shard++) {
-                    shardContexts.add(new LuceneSourceOperatorTests.MockShardContext(reader, shard));
-                }
-                List<LuceneSliceQueue.QueryAndTags> queries = new ArrayList<>();
-                for (int i = 0; i < queriesPerShard; i++) {
-                    queries.add(new LuceneSliceQueue.QueryAndTags(Queries.ALL_DOCS_INSTANCE, List.of(i)));
-                }
-                LuceneSliceQueue queue = LuceneSliceQueue.createLazy(
-                    new IndexedByShardIdFromList<>(shardContexts),
-                    context -> queries,
-                    DataPartitioning.SHARD,
-                    (ctx, query) -> LuceneSliceQueue.PartitioningStrategy.SHARD,
-                    LuceneOperator.SMALL_INDEX_BOUNDARY,
-                    between(1, 4),
-                    context -> ScoreMode.COMPLETE_NO_SCORES,
-                    LuceneSliceQueue.LeafSplitGuard.NEVER,
-                    LuceneSliceQueue.MIN_DOCS_PER_SLICE,
-                    QueryWarnings.NOOP
-                );
-                // Nothing is prepared before a driver asks, but the parallelism estimate is exact for SHARD partitioning.
-                assertThat(queue.totalSlices(), equalTo(0));
-                assertThat(queue.estimatedSlices(), equalTo(numShards * queriesPerShard));
-                assertThat(queue.partitioningStrategies().keySet(), empty());
-                // Mock shards share one identifier, so compare against the identifiers rather than the shard count.
-                Set<String> identifiers = new HashSet<>();
-                for (ShardContext shardContext : shardContexts) {
-                    identifiers.add(shardContext.shardIdentifier());
-                }
-                assertThat(queue.shardIdentifiers(), equalTo(identifiers));
-
-                // The first slice handed out is the first shard's query head; the rest of that shard is published.
-                LuceneSlice first = queue.nextSlice(null);
-                assertNotNull(first);
-                assertThat(first.shardContext(), sameInstance(shardContexts.get(0)));
-                assertThat(first.queryHead(), equalTo(true));
-                assertThat(queue.totalSlices(), equalTo(queriesPerShard));
-
-                // Concurrent drivers drain the rest, each slice exactly once, until every shard is prepared.
-                int drivers = between(1, 4);
-                Queue<LuceneSlice> taken = ConcurrentCollections.newQueue();
-                taken.add(first);
-                CyclicBarrier barrier = new CyclicBarrier(drivers);
-                Thread[] threads = new Thread[drivers];
-                for (int t = 0; t < drivers; t++) {
-                    threads[t] = new Thread(() -> {
-                        try {
-                            barrier.await(30, TimeUnit.SECONDS);
-                        } catch (Exception e) {
-                            throw new AssertionError(e);
-                        }
-                        LuceneSlice slice = null;
-                        while ((slice = queue.nextSlice(slice)) != null) {
-                            taken.add(slice);
-                        }
-                    });
-                    threads[t].start();
-                }
-                for (Thread thread : threads) {
-                    try {
-                        thread.join();
-                    } catch (InterruptedException e) {
-                        throw new AssertionError(e);
-                    }
-                }
-                assertThat(queue.totalSlices(), equalTo(numShards * queriesPerShard));
-                assertThat(taken, hasSize(numShards * queriesPerShard));
-                Set<Integer> positions = new HashSet<>();
-                for (LuceneSlice slice : taken) {
-                    assertTrue("slice handed out twice: " + slice.slicePosition(), positions.add(slice.slicePosition()));
-                }
-                assertThat(queue.partitioningStrategies().keySet(), equalTo(identifiers));
-                assertNull(queue.nextSlice(null));
-            }
-        }
-    }
-
-    /**
-     * A driver that finds every shard claimed while another driver is still preparing one must wait for that preparation
-     * ({@link LuceneSliceQueue#awaitPreparation}) rather than finish: the slices it publishes are for any driver to take.
-     */
-    public void testLazyQueueWaitsForInFlightPreparation() throws Exception {
-        try (var directory = newDirectory()) {
-            try (var reader = simpleReader(directory, 20, 5)) {
-                List<ShardContext> shardContexts = List.of(
-                    new LuceneSourceOperatorTests.MockShardContext(reader, 0),
-                    new LuceneSourceOperatorTests.MockShardContext(reader, 1)
-                );
-                java.util.concurrent.CountDownLatch preparingShard1 = new java.util.concurrent.CountDownLatch(1);
-                java.util.concurrent.CountDownLatch releaseShard1 = new java.util.concurrent.CountDownLatch(1);
-                List<LuceneSliceQueue.QueryAndTags> queries = List.of(
-                    new LuceneSliceQueue.QueryAndTags(Queries.ALL_DOCS_INSTANCE, List.of()),
-                    new LuceneSliceQueue.QueryAndTags(Queries.ALL_DOCS_INSTANCE, List.of())
-                );
-                LuceneSliceQueue queue = LuceneSliceQueue.createLazy(new IndexedByShardIdFromList<>(shardContexts), context -> {
-                    if (context.index() == 1) {
-                        preparingShard1.countDown();
-                        try {
-                            assertTrue(releaseShard1.await(30, TimeUnit.SECONDS));
-                        } catch (InterruptedException e) {
-                            throw new AssertionError(e);
-                        }
-                    }
-                    return queries;
+    public void testCreateSliceChargesTheLoadOfItsTask() throws Exception {
+        EsThreadPoolExecutor pool = EsExecutors.newFixed(
+            "test",
+            1,
+            -1,
+            EsExecutors.daemonThreadFactory("test", "load"),
+            new ThreadContext(Settings.EMPTY),
+            EsExecutors.TaskTrackingConfig.builder().trackExecutionTime(0.3).attributeTaskLoad().build()
+        );
+        try (var directory = newDirectory(); var reader = simpleReader(directory, 1, 1)) {
+            var shardContext = new LuceneSourceOperatorTests.MockShardContext(reader);
+            long rewriteNanos = TimeUnit.MILLISECONDS.toNanos(1);
+            QueryLoad queryLoad = new QueryLoad();
+            PlainActionFuture<Long> chargedInTask = new PlainActionFuture<>();
+            pool.execute(ActionRunnable.supply(chargedInTask, () -> {
+                TaskLoadAttribution.attribute(queryLoad.charging((nanos, cpuNanos, finishNanos) -> {}));
+                LuceneSliceQueue.create(new IndexedByShardIdFromList<>(List.of(shardContext)), context -> {
+                    spin(rewriteNanos);
+                    return List.of(new LuceneSliceQueue.QueryAndTags(Queries.ALL_DOCS_INSTANCE, List.of()));
                 },
-                    DataPartitioning.SHARD,
-                    (ctx, query) -> LuceneSliceQueue.PartitioningStrategy.SHARD,
+                    DataPartitioning.SEGMENT,
+                    (ctx, query) -> LuceneSliceQueue.PartitioningStrategy.SEGMENT,
                     LuceneOperator.SMALL_INDEX_BOUNDARY,
-                    2,
-                    context -> ScoreMode.COMPLETE_NO_SCORES,
-                    LuceneSliceQueue.LeafSplitGuard.NEVER,
-                    LuceneSliceQueue.MIN_DOCS_PER_SLICE,
-                    QueryWarnings.NOOP
+                    1,
+                    context -> ScoreMode.COMPLETE
                 );
-                assertNull(queue.awaitPreparation());
-                // Driver A takes shard 0 and the first of its two slices; the second is published.
-                LuceneSlice a = queue.nextSlice(null);
-                assertNotNull(a);
-                assertThat(a.shardContext(), sameInstance(shardContexts.get(0)));
-                // Driver B takes the published slice, then claims shard 1 and stalls inside its preparation.
-                LuceneSlice b = queue.nextSlice(null);
-                assertNotNull(b);
-                assertThat(b.shardContext(), sameInstance(shardContexts.get(0)));
-                Thread driverB = new Thread(() -> {
-                    // B keeps shard 1's first slice; the second is published for whoever asks next.
-                    LuceneSlice slice = queue.nextSlice(b);
-                    assertNotNull(slice);
-                    assertThat(slice.shardContext(), sameInstance(shardContexts.get(1)));
-                });
-                driverB.start();
-                assertTrue(preparingShard1.await(30, TimeUnit.SECONDS));
-                // Driver A finds nothing published and every shard claimed: it must be told to wait, not to finish.
-                assertNull(queue.nextSlice(a));
-                var preparing = queue.awaitPreparation();
-                assertNotNull(preparing);
-                assertFalse(preparing.isDone());
-                releaseShard1.countDown();
-                safeAwait(preparing);
-                driverB.join();
-                // Once published, shard 1's second slice is there for driver A, and then the queue is final.
-                LuceneSlice fromShard1 = queue.nextSlice(a);
-                assertNotNull(fromShard1);
-                assertThat(fromShard1.shardContext(), sameInstance(shardContexts.get(1)));
-                assertNull(queue.nextSlice(fromShard1));
-                assertNull(queue.awaitPreparation());
-            }
+                return queryLoad.snapshot().loadNanos();
+            }));
+            assertThat(chargedInTask.get(10, TimeUnit.SECONDS), greaterThanOrEqualTo(rewriteNanos));
+            assertThat(shardContext.stats().stats().getTotal().getSearchLoadRate(), greaterThan(0d));
+        } finally {
+            ThreadPool.terminate(pool, 10, TimeUnit.SECONDS);
         }
     }
 
     public void testTimeSeriesPartitionerSingleSegment() throws IOException {
         var prefixes = new PartitionedDocValues.PrefixPartitions(3, new int[] { 0, 2, 3 }, new int[] { 0, 100, 300 });
         MultiReader reader = new MultiReader(new MockLeafReader(500, prefixes));
-        var partitioner = new LuceneSliceQueue.TimeSeriesPartitioner();
+
         {
-            List<List<PartialLeafReaderContext>> slices = partitioner.partition(reader.leaves(), 1, 500);
+            List<List<PartialLeafReaderContext>> slices = LuceneSliceQueue.TimeSeriesPartitioner.partition(reader.leaves(), null, 1, 500);
             assertThat(slices, hasSize(1));
             assertThat(slices, contains(List.of(new PartialLeafReaderContext(reader.leaves().get(0), 0, 500))));
         }
         {
-            List<List<PartialLeafReaderContext>> slices = partitioner.partition(reader.leaves(), 3, 200);
+            List<List<PartialLeafReaderContext>> slices = LuceneSliceQueue.TimeSeriesPartitioner.partition(reader.leaves(), null, 3, 200);
             assertThat(slices, hasSize(2));
             assertThat(
                 slices,
@@ -719,7 +698,7 @@ public class LuceneSliceQueueTests extends ESTestCase {
             );
         }
         {
-            List<List<PartialLeafReaderContext>> slices = partitioner.partition(reader.leaves(), 5, 100);
+            List<List<PartialLeafReaderContext>> slices = LuceneSliceQueue.TimeSeriesPartitioner.partition(reader.leaves(), null, 5, 100);
             assertThat(slices, hasSize(3));
             assertThat(
                 slices,
@@ -732,6 +711,80 @@ public class LuceneSliceQueueTests extends ESTestCase {
         }
     }
 
+    public void testTimeSeriesPartitionerWithRange() throws IOException {
+        var prefixes = new PartitionedDocValues.PrefixPartitions(3, new int[] { 0, 2, 3 }, new int[] { 0, 100, 300 });
+        MultiReader reader = new MultiReader(new MockLeafReader(500, prefixes));
+        LeafReaderContext leaf = reader.leaves().get(0);
+        int bits = PrefixedPartitionsWriter.PARTITION_PREFIX_BITS;
+        assertThat(
+            LuceneSliceQueue.TimeSeriesPartitioner.partition(reader.leaves(), new TsidPrefixRange(bits, 1, 3), 1, 500),
+            contains(List.of(new PartialLeafReaderContext(leaf, 100, 300)))
+        );
+        assertThat(
+            LuceneSliceQueue.TimeSeriesPartitioner.partition(reader.leaves(), new TsidPrefixRange(bits - 1, 1, 2), 5, 100),
+            contains(List.of(new PartialLeafReaderContext(leaf, 100, 300)), List.of(new PartialLeafReaderContext(leaf, 300, 500)))
+        );
+        assertThat(LuceneSliceQueue.TimeSeriesPartitioner.partition(reader.leaves(), new TsidPrefixRange(bits, 4, 9), 5, 100), hasSize(0));
+        expectThrows(
+            IllegalStateException.class,
+            () -> LuceneSliceQueue.TimeSeriesPartitioner.partition(reader.leaves(), new TsidPrefixRange(bits + 1, 5, 6), 1, 500)
+        );
+    }
+
+    public void testCreateWithTsidRange() throws IOException {
+        IndexWriterConfig config = new IndexWriterConfig().setCodec(
+            TestUtil.alwaysDocValuesFormat(ES95TSDBDocValuesFormatFactory.create(randomBoolean(), randomBoolean(), true, null))
+        ).setIndexSort(new Sort(new SortField(TimeSeriesIdFieldMapper.NAME, SortField.Type.STRING)));
+        try (Directory directory = newDirectory(); IndexWriter writer = new IndexWriter(directory, config)) {
+            for (int firstByte = 1; firstByte <= 3; firstByte++) {
+                for (int i = 0; i < firstByte * 10; i++) {
+                    Document doc = new Document();
+                    doc.add(new SortedDocValuesField(TimeSeriesIdFieldMapper.NAME, new BytesRef(new byte[] { (byte) firstByte, 7, 7, 7 })));
+                    writer.addDocument(doc);
+                }
+            }
+            writer.forceMerge(1);
+            try (DirectoryReader reader = DirectoryReader.open(writer)) {
+                Query query = new BooleanQuery.Builder().add(Queries.ALL_DOCS_INSTANCE, BooleanClause.Occur.MUST)
+                    .add(new TsidPrefixRangeQuery(new TsidPrefixRange(Byte.SIZE, 2, 3)), BooleanClause.Occur.FILTER)
+                    .build();
+                List<LuceneSlice> slices = slices(createQueue(reader, query, LuceneSliceQueue.PartitioningStrategy.TIME_SERIES));
+                assertThat(ranges(slices), contains("10..30"));
+                assertNotNull("the query still filters", TsidPrefixRangeQuery.find(slices.getFirst().weight().getQuery()));
+            }
+        }
+    }
+
+    private static LuceneSliceQueue createQueue(IndexReader reader, Query query, LuceneSliceQueue.PartitioningStrategy strategy) {
+        return LuceneSliceQueue.create(
+            new IndexedByShardIdFromSingleton<>(new LuceneSourceOperatorTests.MockShardContext(reader, 0)),
+            ctx -> List.of(new LuceneSliceQueue.QueryAndTags(query, List.of())),
+            DataPartitioning.AUTO,
+            (ctx, q) -> strategy,
+            0,
+            between(1, 4),
+            ctx -> ScoreMode.COMPLETE_NO_SCORES
+        );
+    }
+
+    private static List<LuceneSlice> slices(LuceneSliceQueue queue) {
+        List<LuceneSlice> slices = new ArrayList<>();
+        for (LuceneSlice slice = queue.nextSlice(null); slice != null; slice = queue.nextSlice(slice)) {
+            slices.add(slice);
+        }
+        return slices;
+    }
+
+    private static List<String> ranges(List<LuceneSlice> slices) {
+        List<String> ranges = new ArrayList<>();
+        for (LuceneSlice slice : slices) {
+            for (PartialLeafReaderContext leaf : slice.leaves()) {
+                ranges.add(leaf.minDoc() + ".." + leaf.maxDoc());
+            }
+        }
+        return ranges;
+    }
+
     public void testTimeSeriesPartitionerMultipleSegments() throws IOException {
         var prefixes0 = new PartitionedDocValues.PrefixPartitions(2, new int[] { 0, 1 }, new int[] { 0, 100 });
         var prefixes1 = new PartitionedDocValues.PrefixPartitions(2, new int[] { 1, 6 }, new int[] { 0, 160 });
@@ -741,9 +794,9 @@ public class LuceneSliceQueueTests extends ESTestCase {
             new MockLeafReader(370, prefixes1),
             new MockLeafReader(801, prefixes2)
         );
-        var partitioner = new LuceneSliceQueue.TimeSeriesPartitioner();
+
         {
-            List<List<PartialLeafReaderContext>> slices = partitioner.partition(reader.leaves(), 1, 1371);
+            List<List<PartialLeafReaderContext>> slices = LuceneSliceQueue.TimeSeriesPartitioner.partition(reader.leaves(), null, 1, 1371);
             assertThat(slices, hasSize(1));
             assertThat(
                 slices.get(0),
@@ -755,7 +808,7 @@ public class LuceneSliceQueueTests extends ESTestCase {
             );
         }
         {
-            List<List<PartialLeafReaderContext>> slices = partitioner.partition(reader.leaves(), 2, 750);
+            List<List<PartialLeafReaderContext>> slices = LuceneSliceQueue.TimeSeriesPartitioner.partition(reader.leaves(), null, 2, 750);
             assertThat(slices, hasSize(2));
             assertThat(
                 slices.get(0),
@@ -774,7 +827,7 @@ public class LuceneSliceQueueTests extends ESTestCase {
             );
         }
         {
-            List<List<PartialLeafReaderContext>> slices = partitioner.partition(reader.leaves(), 3, 500);
+            List<List<PartialLeafReaderContext>> slices = LuceneSliceQueue.TimeSeriesPartitioner.partition(reader.leaves(), null, 3, 500);
             assertThat(slices, hasSize(2));
             assertThat(
                 slices.get(0),
@@ -793,7 +846,7 @@ public class LuceneSliceQueueTests extends ESTestCase {
             );
         }
         {
-            List<List<PartialLeafReaderContext>> slices = partitioner.partition(reader.leaves(), 5, 200);
+            List<List<PartialLeafReaderContext>> slices = LuceneSliceQueue.TimeSeriesPartitioner.partition(reader.leaves(), null, 5, 200);
             assertThat(slices, hasSize(3));
             assertThat(
                 slices.get(0),
@@ -812,6 +865,95 @@ public class LuceneSliceQueueTests extends ESTestCase {
                 )
             );
         }
+    }
+
+    public void testRandomTimeSeriesPartition() throws IOException {
+        int shift = PrefixedPartitionsWriter.PARTITION_PREFIX_BITS - Byte.SIZE;
+        int maxDocsPerPartition = 50;
+        List<PartitionedDocValues.PrefixPartitions> partitions = new ArrayList<>();
+        List<MockLeafReader> readers = new ArrayList<>();
+        int[] metricDocs = new int[1 << Byte.SIZE];
+        int totalDocs = 0;
+        int partitionBits = PrefixedPartitionsWriter.PARTITION_PREFIX_BITS;
+        TsidPrefixRange tsidRange = null;
+        if (randomBoolean()) {
+            int prefixBits = between(1, partitionBits);
+            int lower = between(0, (1 << prefixBits) - 1);
+            tsidRange = new TsidPrefixRange(prefixBits, lower, between(lower + 1, 1 << prefixBits));
+        }
+        for (int leaf = between(1, 6); leaf > 0; leaf--) {
+            List<Integer> prefixes = new ArrayList<>();
+            List<Integer> startDocs = new ArrayList<>();
+            int maxDoc = 0;
+            for (int metric : new int[] { 0, 3, 255 }) {
+                if (rarely()) {
+                    continue;
+                }
+                for (int low = between(0, 200); low < 1 << shift; low += between(1, 100)) {
+                    int docs = between(1, maxDocsPerPartition);
+                    int prefix = (metric << shift) + low;
+                    prefixes.add(prefix);
+                    startDocs.add(maxDoc);
+                    maxDoc += docs;
+                    if (inRange(tsidRange, prefix, partitionBits)) {
+                        metricDocs[metric] += docs;
+                        totalDocs += docs;
+                    }
+                }
+            }
+            var leafPartitions = new PartitionedDocValues.PrefixPartitions(
+                prefixes.size(),
+                prefixes.stream().mapToInt(Integer::intValue).toArray(),
+                startDocs.stream().mapToInt(Integer::intValue).toArray()
+            );
+            partitions.add(leafPartitions);
+            readers.add(new MockLeafReader(maxDoc, leafPartitions));
+        }
+        MultiReader reader = new MultiReader(readers.toArray(MockLeafReader[]::new));
+        int taskConcurrency = between(1, 8);
+        int maxDocsPerLeave = between(1, 2000);
+        var slices = LuceneSliceQueue.TimeSeriesPartitioner.partition(reader.leaves(), tsidRange, taskConcurrency, maxDocsPerLeave);
+        Map<Integer, List<PartialLeafReaderContext>> sliceOfPrefix = new HashMap<>();
+        int previousMetric = -1;
+        int previousDocs = 0;
+        for (List<PartialLeafReaderContext> slice : slices) {
+            int metric = -1;
+            int sliceDocs = 0;
+            for (PartialLeafReaderContext range : slice) {
+                assertThat(range.maxDoc() - range.minDoc(), lessThan(maxDocsPerLeave + maxDocsPerPartition));
+                sliceDocs += range.maxDoc() - range.minDoc();
+                var leafPartitions = partitions.get(range.leafReaderContext().ord);
+                int numPartitions = leafPartitions.numPartitions();
+                for (int i = 0; i < numPartitions; i++) {
+                    int startDoc = leafPartitions.startDocs()[i];
+                    int endDoc = i + 1 < numPartitions ? leafPartitions.startDocs()[i + 1] : range.leafReaderContext().reader().maxDoc();
+                    if (startDoc < range.maxDoc() && endDoc > range.minDoc()) {
+                        int prefix = leafPartitions.prefixes()[i];
+                        assertTrue("prefix outside the range", inRange(tsidRange, prefix, partitionBits));
+                        assertSame(slice, sliceOfPrefix.computeIfAbsent(prefix, p -> slice));
+                        assertTrue("slice mixes metrics", metric == -1 || metric == prefix >>> shift);
+                        metric = prefix >>> shift;
+                    }
+                }
+            }
+            int docsPerSlice = Math.max(Math.ceilDiv(metricDocs[metric], taskConcurrency), maxDocsPerLeave);
+            assertThat(sliceDocs, lessThan(docsPerSlice + readers.size() * maxDocsPerPartition));
+            if (metric == previousMetric) {
+                assertThat(previousDocs, greaterThanOrEqualTo(maxDocsPerLeave));
+            }
+            previousMetric = metric;
+            previousDocs = sliceDocs;
+            totalDocs -= sliceDocs;
+        }
+        assertThat(totalDocs, equalTo(0));
+    }
+
+    private static boolean inRange(TsidPrefixRange range, int prefix, int partitionBits) {
+        if (range == null) {
+            return true;
+        }
+        int scaled = prefix >>> (partitionBits - range.prefixBits());
+        return scaled >= range.lower() && scaled < range.upper();
     }
 
     static class MockLeafReader extends LeafReader {
@@ -992,7 +1134,157 @@ public class LuceneSliceQueueTests extends ESTestCase {
 
         @Override
         public int prefixPartitionBits() {
-            return 1;
+            return PrefixedPartitionsWriter.PARTITION_PREFIX_BITS;
+        }
+    }
+
+    public void testLazyQueue() throws IOException {
+        try (var directory = newDirectory()) {
+            try (var reader = simpleReader(directory, 20, 5)) {
+                int numShards = between(1, 8);
+                int queriesPerShard = between(1, 3);
+                List<ShardContext> shardContexts = new ArrayList<>();
+                for (int shard = 0; shard < numShards; shard++) {
+                    shardContexts.add(new LuceneSourceOperatorTests.MockShardContext(reader, shard));
+                }
+                List<LuceneSliceQueue.QueryAndTags> queries = new ArrayList<>();
+                for (int i = 0; i < queriesPerShard; i++) {
+                    queries.add(new LuceneSliceQueue.QueryAndTags(Queries.ALL_DOCS_INSTANCE, List.of(i)));
+                }
+                LuceneSliceQueue queue = LuceneSliceQueue.createLazy(
+                    new IndexedByShardIdFromList<>(shardContexts),
+                    context -> queries,
+                    DataPartitioning.SHARD,
+                    (ctx, query) -> LuceneSliceQueue.PartitioningStrategy.SHARD,
+                    LuceneOperator.SMALL_INDEX_BOUNDARY,
+                    between(1, 4),
+                    context -> ScoreMode.COMPLETE_NO_SCORES,
+                    LuceneSliceQueue.LeafSplitGuard.NEVER,
+                    LuceneSliceQueue.MIN_DOCS_PER_SLICE,
+                    QueryWarnings.NOOP
+                );
+                // Nothing is prepared before a driver asks, but the parallelism estimate is exact for SHARD partitioning.
+                assertThat(queue.totalSlices(), equalTo(0));
+                assertThat(queue.estimatedSlices(), equalTo(numShards * queriesPerShard));
+                assertThat(queue.partitioningStrategies().keySet(), empty());
+                // Mock shards share one identifier, so compare against the identifiers rather than the shard count.
+                Set<String> identifiers = new HashSet<>();
+                for (ShardContext shardContext : shardContexts) {
+                    identifiers.add(shardContext.shardIdentifier());
+                }
+                assertThat(queue.shardIdentifiers(), equalTo(identifiers));
+
+                // The first slice handed out is the first shard's query head; the rest of that shard is published.
+                LuceneSlice first = queue.nextSlice(null);
+                assertNotNull(first);
+                assertThat(first.shardContext(), sameInstance(shardContexts.get(0)));
+                assertThat(first.queryHead(), equalTo(true));
+                assertThat(queue.totalSlices(), equalTo(queriesPerShard));
+
+                // Concurrent drivers drain the rest, each slice exactly once, until every shard is prepared.
+                int drivers = between(1, 4);
+                Queue<LuceneSlice> taken = ConcurrentCollections.newQueue();
+                taken.add(first);
+                CyclicBarrier barrier = new CyclicBarrier(drivers);
+                Thread[] threads = new Thread[drivers];
+                for (int t = 0; t < drivers; t++) {
+                    threads[t] = new Thread(() -> {
+                        try {
+                            barrier.await(30, TimeUnit.SECONDS);
+                        } catch (Exception e) {
+                            throw new AssertionError(e);
+                        }
+                        LuceneSlice slice = null;
+                        while ((slice = queue.nextSlice(slice)) != null) {
+                            taken.add(slice);
+                        }
+                    });
+                    threads[t].start();
+                }
+                for (Thread thread : threads) {
+                    try {
+                        thread.join();
+                    } catch (InterruptedException e) {
+                        throw new AssertionError(e);
+                    }
+                }
+                assertThat(queue.totalSlices(), equalTo(numShards * queriesPerShard));
+                assertThat(taken, hasSize(numShards * queriesPerShard));
+                Set<Integer> positions = new HashSet<>();
+                for (LuceneSlice slice : taken) {
+                    assertTrue("slice handed out twice: " + slice.slicePosition(), positions.add(slice.slicePosition()));
+                }
+                assertThat(queue.partitioningStrategies().keySet(), equalTo(identifiers));
+                assertNull(queue.nextSlice(null));
+            }
+        }
+    }
+
+    public void testLazyQueueWaitsForInFlightPreparation() throws Exception {
+        try (var directory = newDirectory()) {
+            try (var reader = simpleReader(directory, 20, 5)) {
+                List<ShardContext> shardContexts = List.of(
+                    new LuceneSourceOperatorTests.MockShardContext(reader, 0),
+                    new LuceneSourceOperatorTests.MockShardContext(reader, 1)
+                );
+                java.util.concurrent.CountDownLatch preparingShard1 = new java.util.concurrent.CountDownLatch(1);
+                java.util.concurrent.CountDownLatch releaseShard1 = new java.util.concurrent.CountDownLatch(1);
+                List<LuceneSliceQueue.QueryAndTags> queries = List.of(
+                    new LuceneSliceQueue.QueryAndTags(Queries.ALL_DOCS_INSTANCE, List.of()),
+                    new LuceneSliceQueue.QueryAndTags(Queries.ALL_DOCS_INSTANCE, List.of())
+                );
+                LuceneSliceQueue queue = LuceneSliceQueue.createLazy(new IndexedByShardIdFromList<>(shardContexts), context -> {
+                    if (context.index() == 1) {
+                        preparingShard1.countDown();
+                        try {
+                            assertTrue(releaseShard1.await(30, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            throw new AssertionError(e);
+                        }
+                    }
+                    return queries;
+                },
+                    DataPartitioning.SHARD,
+                    (ctx, query) -> LuceneSliceQueue.PartitioningStrategy.SHARD,
+                    LuceneOperator.SMALL_INDEX_BOUNDARY,
+                    2,
+                    context -> ScoreMode.COMPLETE_NO_SCORES,
+                    LuceneSliceQueue.LeafSplitGuard.NEVER,
+                    LuceneSliceQueue.MIN_DOCS_PER_SLICE,
+                    QueryWarnings.NOOP
+                );
+                assertNull(queue.awaitPreparation());
+                // Driver A takes shard 0 and the first of its two slices; the second is published.
+                LuceneSlice a = queue.nextSlice(null);
+                assertNotNull(a);
+                assertThat(a.shardContext(), sameInstance(shardContexts.get(0)));
+                // Driver B takes the published slice, then claims shard 1 and stalls inside its preparation.
+                LuceneSlice b = queue.nextSlice(null);
+                assertNotNull(b);
+                assertThat(b.shardContext(), sameInstance(shardContexts.get(0)));
+                Thread driverB = new Thread(() -> {
+                    // B keeps shard 1's first slice; the second is published for whoever asks next.
+                    LuceneSlice slice = queue.nextSlice(b);
+                    assertNotNull(slice);
+                    assertThat(slice.shardContext(), sameInstance(shardContexts.get(1)));
+                });
+                driverB.start();
+                assertTrue(preparingShard1.await(30, TimeUnit.SECONDS));
+                // Driver A finds nothing published and every shard claimed: it must be told to wait, not to finish.
+                assertNull(queue.nextSlice(a));
+                var preparing = queue.awaitPreparation();
+                assertNotNull(preparing);
+                assertFalse(preparing.isDone());
+                releaseShard1.countDown();
+                safeAwait(preparing);
+                driverB.join();
+                // Once published, shard 1's second slice is there for driver A, and then the queue is final.
+                LuceneSlice fromShard1 = queue.nextSlice(a);
+                assertNotNull(fromShard1);
+                assertThat(fromShard1.shardContext(), sameInstance(shardContexts.get(1)));
+                assertNull(queue.nextSlice(fromShard1));
+                assertNull(queue.awaitPreparation());
+            }
         }
     }
 }

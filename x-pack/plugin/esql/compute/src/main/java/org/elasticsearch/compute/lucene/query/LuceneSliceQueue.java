@@ -20,6 +20,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
+import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.PartialLeafReaderContext;
 import org.elasticsearch.compute.lucene.ShardContext;
@@ -29,6 +30,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
 import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
+import org.elasticsearch.search.scheduling.QueryLoad;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -38,12 +40,10 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
@@ -176,6 +176,10 @@ public final class LuceneSliceQueue {
         QueryWarnings singleValueQueryWarnings
     ) {}
 
+    /** Operators reading this queue and not closed yet. */
+    private final AtomicInteger readers = new AtomicInteger();
+    /** Whether the last reader closed and the slices left were marked as read. Only checked by assertions. */
+    private volatile boolean drained;
     /**
      * Queue of slice IDs that are the primary entry point for a new query.
      * A driver should prioritize polling from this queue after failing to get a sequential
@@ -207,6 +211,9 @@ public final class LuceneSliceQueue {
     ) {
         this.maxShardIndex = sliceList.stream().mapToInt(l -> l.shardContext().index()).max().orElse(-1);
         this.shardContexts = shardContexts;
+        for (LuceneSlice slice : sliceList) {
+            slice.shardContext().addUnfinishedSlices(1);
+        }
         this.partitioningStrategies = partitioningStrategies;
         this.preparation = null;
         this.firstShardQueries = null;
@@ -228,6 +235,10 @@ public final class LuceneSliceQueue {
         this.queryHeads = ConcurrentCollections.newQueue();
         this.segmentHeads = ConcurrentCollections.newQueue();
         this.stealableSlices = ConcurrentCollections.newQueue();
+        // A shard that is not prepared yet has slices nobody read, however many they turn out to be.
+        for (ShardContext shard : preparation.shards()) {
+            shard.addUnfinishedSlices(1);
+        }
     }
 
     /** Makes the slices available to {@link #nextSlice}: into the map first, so a polled id always finds its slice. */
@@ -296,6 +307,7 @@ public final class LuceneSliceQueue {
     @Nullable
     public LuceneSlice nextSlice(LuceneSlice prev) {
         if (prev != null) {
+            finished(prev);
             var slice = slices.remove(prev.slicePosition() + 1);
             if (slice != null) {
                 return slice;
@@ -310,7 +322,15 @@ public final class LuceneSliceQueue {
         while ((shard = nextShard.getAndIncrement()) < preparation.shards().size()) {
             startPreparing();
             try {
-                List<LuceneSlice> prepared = prepareShard(preparation.shards().get(shard));
+                ShardContext shardContext = preparation.shards().get(shard);
+                List<LuceneSlice> prepared;
+                try {
+                    prepared = prepareShard(shardContext);
+                    // The real slices replace the one the unprepared shard stood for.
+                    shardContext.addUnfinishedSlices(prepared.size());
+                } finally {
+                    shardContext.addUnfinishedSlices(-1);
+                }
                 if (prepared.isEmpty()) {
                     continue; // the query matches nothing on this shard
                 }
@@ -409,6 +429,44 @@ public final class LuceneSliceQueue {
             );
         }
         return renumbered;
+    }
+
+    /**
+     * Marks a slice as read. {@link #nextSlice} does it for the slice it is passed, so this is for the last one.
+     */
+    public void finished(LuceneSlice slice) {
+        slice.shardContext().addUnfinishedSlices(-1);
+    }
+
+    /**
+     * Registers an operator reading this queue, before any operator reads it.
+     */
+    void addReader() {
+        assert drained == false : "reader added after the last reader closed";
+        readers.incrementAndGet();
+    }
+
+    /**
+     * Unregisters an operator reading this queue. Once the last one is closed, for example on a limit, the slices left
+     * are never read, so they are taken out and marked as read. So are the shards of a lazy queue that no driver got to
+     * prepare, which count as one unread slice each until they are prepared.
+     */
+    void removeReader() {
+        if (readers.decrementAndGet() == 0) {
+            drained = true;
+            for (Integer position : List.copyOf(slices.keySet())) {
+                LuceneSlice slice = slices.remove(position);
+                if (slice != null) {
+                    finished(slice);
+                }
+            }
+            if (preparation != null) {
+                int shards = preparation.shards().size();
+                for (int shard = Math.min(shards, nextShard.getAndSet(shards)); shard < shards; shard++) {
+                    preparation.shards().get(shard).addUnfinishedSlices(-1);
+                }
+            }
+        }
     }
 
     /**
@@ -614,7 +672,7 @@ public final class LuceneSliceQueue {
             return List.of();
         }
         List<LuceneSlice> slices = new ArrayList<>();
-        long startShard = System.nanoTime();
+        long startShard = TaskLoadAttribution.startPart();
         try {
             for (QueryAndTags queryAndExtra : queryFunction.apply(ctx)) {
                 var scoreMode = scoreModeFunction.apply(ctx);
@@ -684,7 +742,10 @@ public final class LuceneSliceQueue {
              * load attribution.
              */
             long now = System.nanoTime();
-            ctx.stats().accumulateSearchLoad(now - startShard, now);
+            TaskLoadAttribution.Target shardLoad = ctx.stats().searchLoadTarget();
+            // the load of the task counts it too, as it would if its pool charged it
+            QueryLoad.Charging running = QueryLoad.Charging.running();
+            TaskLoadAttribution.charge(running == null ? shardLoad : running.load().charging(shardLoad), now - startShard, now);
         }
         return slices;
     }
@@ -758,6 +819,14 @@ public final class LuceneSliceQueue {
          * {@link Weight} (e.g. {@link LuceneCountOperator}'s
          * {@link Weight#count(LeafReaderContext)} shortcut), that leaf is emitted as a single
          * full-leaf slice and skipped by both the splitter and the bin-packer.
+         *
+         * <p>If the query has a range filter on the primary index-sort field, the matching docs of a leaf are one
+         * contiguous range (see {@link PrimarySortRange}). A large leaf, one the splitter would cut into slices, is then
+         * cut only over that range, with the same size rule using the range length in place of {@code totalDocs}.
+         * Without this a narrow range falls into a few slices of the whole leaf and most drivers have nothing to do.
+         * The range is never longer than the leaf, so these slices are never larger than the ones the whole leaf would
+         * get. Kept-whole leaves, small leaves, and large leaves that cannot say which range matches, are sliced as
+         * before.
          */
         DOC(2) {
             @Override
@@ -770,14 +839,7 @@ public final class LuceneSliceQueue {
             ) {
                 final List<LeafReaderContext> leaves = searcher.getLeafContexts();
                 final int totalDocCount = searcher.getIndexReader().maxDoc();
-                // Aim for ~taskConcurrency slices, clamped to [minDocsPerSlice, MAX_DOCS_PER_SLICE]. The
-                // MAX_DOCS_PER_SLICE cap keeps a single driver from owning one large contiguous region of a segment
-                // (data clustering in logs/time-series workloads); minDocsPerSlice (overridable per query via the
-                // min_docs_per_slice pragma) avoids over-splitting tiny indices.
-                int desiredSliceSize = Math.min(
-                    MAX_DOCS_PER_SLICE,
-                    Math.max(minDocsPerSlice, Math.ceilDiv(totalDocCount, taskConcurrency))
-                );
+                int desiredSliceSize = desiredDocsPerSlice(totalDocCount, taskConcurrency, minDocsPerSlice);
                 // Cap parallelism so each slice still carries ~minDocsPerSlice docs. Without this,
                 // balancedBinPack would open one bin per segment (up to taskConcurrency) even when
                 // totalDocs ≪ minDocsPerSlice — over-splitting tiny multi-segment indices.
@@ -794,7 +856,16 @@ public final class LuceneSliceQueue {
                     return balancedBinPack(leaves, keepWhole, sliceTarget);
                 }
                 int maxSegmentsPerSlice = Math.max(MAX_SEGMENTS_PER_SLICE, Math.ceilDiv(leaves.size(), sliceTarget));
-                return new AdaptivePartitioner(desiredSliceSize, maxSegmentsPerSlice).partition(leaves, keepWhole);
+                AdaptivePartitioner partitioner = new AdaptivePartitioner(desiredSliceSize, maxSegmentsPerSlice);
+                Map<LeafReaderContext, PrimarySortRange.DocRange> ranges = primarySortRanges(leaves, weight, partitioner, keepWhole);
+                if (ranges.isEmpty()) {
+                    return partitioner.partition(leaves, keepWhole);
+                }
+                // A filter on the primary sort field limits a large leaf to a doc range.
+                // The range is cut like a whole leaf would be, but into slices sized for the matching docs, not for all docs.
+                long rangeDocs = ranges.values().stream().mapToLong(PrimarySortRange.DocRange::length).sum();
+                int rangeDesiredDocsPerSlice = desiredDocsPerSlice(rangeDocs, taskConcurrency, minDocsPerSlice);
+                return partitioner.partition(leaves, keepWhole, ranges, rangeDesiredDocsPerSlice);
             }
         },
         /**
@@ -809,8 +880,9 @@ public final class LuceneSliceQueue {
                 LeafSplitGuard guard,
                 int minDocsPerSlice
             ) {
+                final TsidPrefixRange tsidRange = weight == null ? null : TsidPrefixRangeQuery.find(weight.getQuery());
                 try {
-                    return new TimeSeriesPartitioner().partition(searcher.getLeafContexts(), taskConcurrency, MAX_DOCS_PER_SLICE);
+                    return TimeSeriesPartitioner.partition(searcher.getLeafContexts(), tsidRange, taskConcurrency, MAX_DOCS_PER_SLICE);
                 } catch (IOException e) {
                     throw new UncheckedIOException(e);
                 }
@@ -911,6 +983,37 @@ public final class LuceneSliceQueue {
             return results;
         }
 
+        /**
+         * Aim for ~taskConcurrency slices of the {@code docs} docs, clamped to [minDocsPerSlice, MAX_DOCS_PER_SLICE]. The
+         * MAX_DOCS_PER_SLICE cap keeps a single driver from owning one large contiguous region of a segment
+         * (data clustering in logs/time-series workloads); minDocsPerSlice (overridable per query via the
+         * min_docs_per_slice pragma) avoids over-splitting tiny indices.
+         */
+        private static int desiredDocsPerSlice(long docs, int taskConcurrency, int minDocsPerSlice) {
+            return (int) Math.min(MAX_DOCS_PER_SLICE, Math.max(minDocsPerSlice, Math.ceilDiv(docs, taskConcurrency)));
+        }
+
+        /**
+         * The doc range of each large leaf of {@code partitioner} that can match a range filter on the primary index-sort
+         * field. A leaf that is not in the result is sliced as usual: it is kept whole, it is small, the query has no such
+         * filter, or the leaf cannot say which range matches. A leaf with no matching docs has an empty range and gets no
+         * slices.
+         */
+        private static Map<LeafReaderContext, PrimarySortRange.DocRange> primarySortRanges(
+            List<LeafReaderContext> leaves,
+            Weight weight,
+            AdaptivePartitioner partitioner,
+            Set<LeafReaderContext> keepWhole
+        ) {
+            if (weight == null) {
+                return Map.of();
+            }
+            List<LeafReaderContext> largeLeaves = leaves.stream()
+                .filter(leaf -> keepWhole.contains(leaf) == false && partitioner.isLarge(leaf))
+                .toList();
+            return PrimarySortRange.find(largeLeaves, weight.getQuery());
+        }
+
         private static Set<LeafReaderContext> wholeLeaves(List<LeafReaderContext> leaves, Weight weight, LeafSplitGuard guard) {
             if (guard == LeafSplitGuard.NEVER || weight == null) {
                 return Set.of();
@@ -988,8 +1091,16 @@ public final class LuceneSliceQueue {
 
         AdaptivePartitioner(int desiredDocsPerSlice, int maxSegmentsPerSlice) {
             this.desiredDocsPerSlice = desiredDocsPerSlice;
-            this.maxDocsPerSlice = desiredDocsPerSlice * 5 / 4;
+            this.maxDocsPerSlice = maxDocsPerSliceFor(desiredDocsPerSlice);
             this.maxSegmentsPerSlice = maxSegmentsPerSlice;
+        }
+
+        /**
+         * The largest slice accepted for a desired size: 25% above it. A leaf or range is only cut into more slices if
+         * its slices would be larger than this. It is also the size limit when small segments are grouped.
+         */
+        private static int maxDocsPerSliceFor(int desiredDocs) {
+            return desiredDocs * 5 / 4;
         }
 
         List<List<PartialLeafReaderContext>> partition(List<LeafReaderContext> leaves) {
@@ -1002,13 +1113,27 @@ public final class LuceneSliceQueue {
          * are split as in {@link #partition(List)}.
          */
         List<List<PartialLeafReaderContext>> partition(List<LeafReaderContext> leaves, Set<LeafReaderContext> keepWhole) {
+            return partition(leaves, keepWhole, Map.of(), desiredDocsPerSlice);
+        }
+
+        /**
+         * Like {@link #partition(List, Set)}, but a large leaf with an entry in {@code ranges} is cut only over that
+         * doc range, into slices of about {@code rangeDesiredDocsPerSlice} docs. The range can be empty, then the leaf
+         * gets no slices.
+         */
+        List<List<PartialLeafReaderContext>> partition(
+            List<LeafReaderContext> leaves,
+            Set<LeafReaderContext> keepWhole,
+            Map<LeafReaderContext, PrimarySortRange.DocRange> ranges,
+            int rangeDesiredDocsPerSlice
+        ) {
             List<LeafReaderContext> smallSegments = new ArrayList<>();
             List<LeafReaderContext> largeSegments = new ArrayList<>();
             List<List<PartialLeafReaderContext>> results = new ArrayList<>();
             for (LeafReaderContext leaf : leaves) {
                 if (keepWhole.contains(leaf)) {
                     results.add(List.of(new PartialLeafReaderContext(leaf)));
-                } else if (leaf.reader().maxDoc() >= 5 * desiredDocsPerSlice) {
+                } else if (isLarge(leaf)) {
                     largeSegments.add(leaf);
                 } else {
                     smallSegments.add(leaf);
@@ -1016,35 +1141,56 @@ public final class LuceneSliceQueue {
             }
             largeSegments.sort(Collections.reverseOrder(Comparator.comparingInt(l -> l.reader().maxDoc())));
             for (LeafReaderContext segment : largeSegments) {
-                results.addAll(partitionOneLargeSegment(segment));
+                PrimarySortRange.DocRange range = ranges.get(segment);
+                if (range == null) {
+                    results.addAll(partitionOneLargeSegment(segment));
+                } else {
+                    results.addAll(partitionRange(segment, range.minDoc(), range.maxDoc(), rangeDesiredDocsPerSlice));
+                }
             }
             results.addAll(partitionSmallSegments(smallSegments));
             return results;
         }
 
+        /**
+         * Whether {@link #partition} cuts {@code leaf} into slices, instead of grouping it with other leaves.
+         */
+        boolean isLarge(LeafReaderContext leaf) {
+            return leaf.reader().maxDoc() >= 5 * desiredDocsPerSlice;
+        }
+
         List<List<PartialLeafReaderContext>> partitionOneLargeSegment(LeafReaderContext leaf) {
-            int numDocsInLeaf = leaf.reader().maxDoc();
-            int numSlices = Math.max(1, numDocsInLeaf / desiredDocsPerSlice);
-            while (Math.ceilDiv(numDocsInLeaf, numSlices) > maxDocsPerSlice) {
+            return partitionRange(leaf, 0, leaf.reader().maxDoc(), desiredDocsPerSlice);
+        }
+
+        /**
+         * Cuts {@code [minDocInRange, maxDocInRange)} of {@code leaf} into equal slices of about
+         * {@code desiredDocs} docs.
+         */
+        List<List<PartialLeafReaderContext>> partitionRange(LeafReaderContext leaf, int minDocInRange, int maxDocInRange, int desiredDocs) {
+            int maxDocs = maxDocsPerSliceFor(desiredDocs);
+            int numDocsInRange = maxDocInRange - minDocInRange;
+            int numSlices = Math.max(1, numDocsInRange / desiredDocs);
+            while (Math.ceilDiv(numDocsInRange, numSlices) > maxDocs) {
                 numSlices++;
             }
-            int docPerSlice = numDocsInLeaf / numSlices;
-            int leftoverDocs = numDocsInLeaf % numSlices;
-            int minDoc = 0;
+            int docPerSlice = numDocsInRange / numSlices;
+            int leftoverDocs = numDocsInRange % numSlices;
+            int minDoc = minDocInRange;
             List<List<PartialLeafReaderContext>> results = new ArrayList<>();
-            while (minDoc < numDocsInLeaf) {
+            while (minDoc < maxDocInRange) {
                 int docsToUse = docPerSlice;
                 if (leftoverDocs > 0) {
                     --leftoverDocs;
                     docsToUse++;
                 }
-                int maxDoc = Math.min(minDoc + docsToUse, numDocsInLeaf);
+                int maxDoc = Math.min(minDoc + docsToUse, maxDocInRange);
                 results.add(List.of(new PartialLeafReaderContext(leaf, minDoc, maxDoc)));
                 minDoc = maxDoc;
             }
             assert leftoverDocs == 0 : leftoverDocs;
             assert results.stream().allMatch(s -> s.size() == 1) : "must have one partial leaf per slice";
-            assert results.stream().flatMapToInt(ss -> ss.stream().mapToInt(s -> s.maxDoc() - s.minDoc())).sum() == numDocsInLeaf;
+            assert results.stream().flatMapToInt(ss -> ss.stream().mapToInt(s -> s.maxDoc() - s.minDoc())).sum() == numDocsInRange;
             return results;
         }
 
@@ -1055,63 +1201,58 @@ public final class LuceneSliceQueue {
     }
 
     static final class TimeSeriesPartitioner {
+        private static final int NO_MORE_PREFIXES = Integer.MAX_VALUE;
+        private static final int NUM_METRICS = 1 << Byte.SIZE;
 
-        private static class PrefixGroup {
-            final List<PartialLeafReaderContext> leaves;
-            int numDocs = 0;
+        private static final class LeafPartitions {
+            final LeafReaderContext leaf;
+            final int[] prefixes;
+            final int[] startDocs;
+            final int numPartitions;
+            final int endDoc;
+            final int[] metricStarts = new int[NUM_METRICS + 1];
+            int sliceStart;
+            int next;
+            int metricEnd;
 
-            PrefixGroup(int size) {
-                leaves = new ArrayList<>(size);
-            }
-
-            void add(LeafReaderContext context, int minDoc, int maxDoc) {
-                leaves.add(new PartialLeafReaderContext(context, minDoc, maxDoc));
-                numDocs += (maxDoc - minDoc);
-            }
-        }
-
-        List<List<PartialLeafReaderContext>> partition(List<LeafReaderContext> leaves, int taskConcurrency, int maxDocsPerLeave)
-            throws IOException {
-            int prefixBitsShift = -1;
-            final Map<Integer, Map<Integer, PrefixGroup>> firstByteGroups = new TreeMap<>();
-            PartitionedDocValues.PrefixPartitions prefixPartitions = null;
-            for (LeafReaderContext leaf : leaves) {
-                var tsidValues = leaf.reader().getSortedDocValues(TimeSeriesIdFieldMapper.NAME);
-                if (tsidValues == null) {
-                    continue; // empty
+            LeafPartitions(
+                LeafReaderContext leaf,
+                PartitionedDocValues.PrefixPartitions partitions,
+                int partitionBits,
+                @Nullable TsidPrefixRange range
+            ) {
+                this.leaf = leaf;
+                if (range != null) {
+                    final int from = range.startPartition(partitions, partitionBits);
+                    final int to = range.endPartition(partitions, partitionBits, from);
+                    this.prefixes = from > 0 ? Arrays.copyOfRange(partitions.prefixes(), from, to) : partitions.prefixes();
+                    this.startDocs = from > 0 ? Arrays.copyOfRange(partitions.startDocs(), from, to) : partitions.startDocs();
+                    this.numPartitions = to - from;
+                    this.endDoc = to < partitions.numPartitions() ? partitions.startDocs()[to] : leaf.reader().maxDoc();
+                } else {
+                    this.prefixes = partitions.prefixes();
+                    this.startDocs = partitions.startDocs();
+                    this.numPartitions = partitions.numPartitions();
+                    this.endDoc = leaf.reader().maxDoc();
                 }
-                var partitionedDV = (PartitionedDocValues) tsidValues;
-                if (prefixBitsShift == -1) {
-                    prefixBitsShift = partitionedDV.prefixPartitionBits() - Byte.SIZE;
-                }
-                prefixPartitions = partitionedDV.prefixPartitions(prefixPartitions);
-                assert prefixPartitions != null;
-                int pendingPrefix = -1;
-                int pendingStartDoc = -1;
-                int numPartitions = prefixPartitions.numPartitions();
-                final int shift = prefixBitsShift;
-                for (int i = 0; i < numPartitions; i++) {
-                    int startDoc = prefixPartitions.startDocs()[i];
-                    int prefix = prefixPartitions.prefixes()[i];
-                    if (pendingPrefix != -1) {
-                        firstByteGroups.computeIfAbsent(pendingPrefix >>> shift, k -> new TreeMap<>())
-                            .computeIfAbsent(pendingPrefix, k -> new PrefixGroup(leaves.size()))
-                            .add(leaf, pendingStartDoc, startDoc);
+                final int shift = partitionBits - Byte.SIZE;
+                int partition = 0;
+                for (int metric = 0; metric < NUM_METRICS; metric++) {
+                    metricStarts[metric] = partition;
+                    while (partition < numPartitions && prefixes[partition] >>> shift == metric) {
+                        partition++;
                     }
-                    pendingStartDoc = startDoc;
-                    pendingPrefix = prefix;
                 }
-                if (pendingPrefix >= 0) {
-                    firstByteGroups.computeIfAbsent(pendingPrefix >>> shift, k -> new TreeMap<>())
-                        .computeIfAbsent(pendingPrefix, k -> new PrefixGroup(leaves.size()))
-                        .add(leaf, pendingStartDoc, leaf.reader().maxDoc());
-                }
+                metricStarts[NUM_METRICS] = numPartitions;
             }
-            List<List<PartialLeafReaderContext>> results = new ArrayList<>();
-            for (Map<Integer, PrefixGroup> prefixGroups : firstByteGroups.values()) {
-                results.addAll(combineSlices(prefixGroups.values().stream().toList(), taskConcurrency, maxDocsPerLeave));
+
+            int nextPrefix() {
+                return next < metricEnd ? prefixes[next] : NO_MORE_PREFIXES;
             }
-            return results;
+
+            int startDoc(int partition) {
+                return partition < numPartitions ? startDocs[partition] : endDoc;
+            }
         }
 
         /**
@@ -1121,37 +1262,98 @@ public final class LuceneSliceQueue {
          * single leaf within a slice reaches {@code maxDocsPerLeave} docs to bound per-leaf
          * processing cost.
          */
-        private List<List<PartialLeafReaderContext>> combineSlices(List<PrefixGroup> slices, int taskConcurrency, int maxDocsPerLeave) {
-            final int totalDocs = slices.stream().mapToInt(s -> s.numDocs).sum();
-            final int docsPerSlice = Math.max(Math.ceilDiv(totalDocs, taskConcurrency), maxDocsPerLeave);
-            Map<LeafReaderContext, PartialLeafReaderContext> current = new IdentityHashMap<>();
-            List<List<PartialLeafReaderContext>> results = new ArrayList<>();
-            int pendingDocs = 0;
-            boolean anyLeafExceedsMaxDocs = false;
-            for (PrefixGroup slice : slices) {
-                if (pendingDocs >= docsPerSlice || anyLeafExceedsMaxDocs) {
-                    results.add(current.values().stream().toList());
-                    current.clear();
-                    pendingDocs = 0;
-                    anyLeafExceedsMaxDocs = false;
-                }
-                for (PartialLeafReaderContext leaf : slice.leaves) {
-                    final LeafReaderContext ctx = leaf.leafReaderContext();
-                    current.merge(ctx, leaf, (curr, next) -> {
-                        assert curr.maxDoc() == leaf.minDoc() : "current=" + curr + "; next=" + leaf;
-                        return new PartialLeafReaderContext(ctx, curr.minDoc(), next.maxDoc());
-                    });
-                    PartialLeafReaderContext merged = current.get(ctx);
-                    if ((merged.maxDoc() - merged.minDoc()) >= maxDocsPerLeave) {
-                        anyLeafExceedsMaxDocs = true;
+        static List<List<PartialLeafReaderContext>> partition(
+            List<LeafReaderContext> leaves,
+            @Nullable TsidPrefixRange range,
+            int taskConcurrency,
+            int maxDocsPerLeave
+        ) throws IOException {
+            final LeafPartitions[] allPartitions = loadPartitions(leaves, range);
+            final List<List<PartialLeafReaderContext>> slices = new ArrayList<>();
+            final LeafPartitions[] metricLeaves = new LeafPartitions[allPartitions.length];
+            for (int metric = 0; metric < NUM_METRICS; metric++) {
+                int metricDocs = 0;
+                int prefix = NO_MORE_PREFIXES;
+                int numMetricPartitions = 0;
+                for (LeafPartitions leaf : allPartitions) {
+                    assert leaf.next == leaf.metricStarts[metric];
+                    leaf.metricEnd = leaf.metricStarts[metric + 1];
+                    final int docCount = leaf.startDoc(leaf.metricEnd) - leaf.startDoc(leaf.next);
+                    if (docCount > 0) {
+                        metricLeaves[numMetricPartitions++] = leaf;
+                        metricDocs += docCount;
+                        prefix = Math.min(prefix, leaf.nextPrefix());
                     }
                 }
-                pendingDocs += slice.numDocs;
+                final int docsPerSlice = Math.max(Math.ceilDiv(metricDocs, taskConcurrency), maxDocsPerLeave);
+                int pendingDocs = 0;
+                while (prefix != NO_MORE_PREFIXES) {
+                    boolean anyLeafExceedsMaxDocs = false;
+                    int nextPrefix = NO_MORE_PREFIXES;
+                    for (int i = 0; i < numMetricPartitions; i++) {
+                        final LeafPartitions leaf = metricLeaves[i];
+                        if (leaf.nextPrefix() == prefix) {
+                            final int startDoc = leaf.startDocs[leaf.next++];
+                            final int endDoc = leaf.startDoc(leaf.next);
+                            pendingDocs += endDoc - startDoc;
+                            if (endDoc - leaf.startDocs[leaf.sliceStart] >= maxDocsPerLeave) {
+                                anyLeafExceedsMaxDocs = true; // only flush after including all partitions for this prefix
+                            }
+                        }
+                        nextPrefix = Math.min(nextPrefix, leaf.nextPrefix());
+                    }
+                    if (anyLeafExceedsMaxDocs || pendingDocs >= docsPerSlice) {
+                        flushSlice(metricLeaves, numMetricPartitions, slices);
+                        pendingDocs = 0;
+                    }
+                    prefix = nextPrefix;
+                }
+                if (pendingDocs > 0) {
+                    flushSlice(metricLeaves, numMetricPartitions, slices);
+                }
             }
-            if (current.isEmpty() == false) {
-                results.add(current.values().stream().toList());
+            return slices;
+        }
+
+        static LeafPartitions[] loadPartitions(List<LeafReaderContext> leaves, @Nullable TsidPrefixRange range) throws IOException {
+            int partitionBits = -1;
+            final List<LeafPartitions> leafPartitions = new ArrayList<>(leaves.size());
+            for (LeafReaderContext leaf : leaves) {
+                var tsidValues = leaf.reader().getSortedDocValues(TimeSeriesIdFieldMapper.NAME);
+                if (tsidValues == null) {
+                    continue; // empty
+                }
+                var partitionedDV = (PartitionedDocValues) tsidValues;
+                final PartitionedDocValues.PrefixPartitions prefixPartitions = partitionedDV.prefixPartitions(null);
+                assert prefixPartitions != null;
+                final int leafBits = partitionedDV.prefixPartitionBits();
+                assert partitionBits == -1 || partitionBits == leafBits;
+                partitionBits = leafBits;
+                final LeafPartitions partitions = new LeafPartitions(leaf, prefixPartitions, partitionBits, range);
+                if (partitions.numPartitions > 0) {
+                    leafPartitions.add(partitions);
+                }
             }
-            return results;
+            return leafPartitions.toArray(LeafPartitions[]::new);
+        }
+
+        private static void flushSlice(LeafPartitions[] partitions, int numPartitions, List<List<PartialLeafReaderContext>> slices) {
+            int numLeaves = 0;
+            for (int i = 0; i < numPartitions; i++) {
+                if (partitions[i].next > partitions[i].sliceStart) {
+                    numLeaves++;
+                }
+            }
+            assert numLeaves > 0 : numLeaves;
+            final List<PartialLeafReaderContext> slice = new ArrayList<>(numLeaves);
+            for (int i = 0; i < numPartitions; i++) {
+                final LeafPartitions leaf = partitions[i];
+                if (leaf.next > leaf.sliceStart) {
+                    slice.add(new PartialLeafReaderContext(leaf.leaf, leaf.startDocs[leaf.sliceStart], leaf.startDoc(leaf.next)));
+                    leaf.sliceStart = leaf.next;
+                }
+            }
+            slices.add(slice);
         }
     }
 }

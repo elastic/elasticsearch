@@ -31,6 +31,9 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
@@ -95,6 +98,14 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * tests shorten that interval to a few seconds, which is shorter than a data-node request can take to arrive.
      */
     private final Map<String, Long> sourcesFinishedSinks = ConcurrentCollections.newConcurrentMap();
+    /**
+     * Exchange ids removed because a fetch for them was cancelled. A compute request that has not yet resolved its sink fails with
+     * the cancellation, as it would on the aborted sink. This is not the graceful end that {@link #sourcesFinishedSinks} records: a
+     * fetch can be cancelled while its query goes on, and a compute request that completed empty would then report its shards as
+     * successful without any of their rows. A close that the coordinator sends afterwards is still recorded in
+     * {@link #sourcesFinishedSinks}, and that one wins. Entries expire like those of {@link #sourcesFinishedSinks}.
+     */
+    private final Map<String, Long> fetchCancelledSinks = ConcurrentCollections.newConcurrentMap();
     private static final long SOURCES_FINISHED_REMEMBER_NANOS = TimeUnit.MINUTES.toNanos(5);
     /**
      * From this version on, a coordinator does not open the exchange sink on a data node ahead of its compute request:
@@ -203,7 +214,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * @throws IllegalStateException if a sink handler for the given id already exists
      */
     public ExchangeSinkHandler createSinkHandler(String exchangeId, int maxBufferSize) {
-        ExchangeSinkHandler sinkHandler = new ExchangeSinkHandler(blockFactory, maxBufferSize, threadPool.relativeTimeInMillisSupplier());
+        ExchangeSinkHandler sinkHandler = new ExchangeSinkHandler(maxBufferSize, threadPool.relativeTimeInMillisSupplier());
         if (sinks.putIfAbsent(exchangeId, sinkHandler) != null) {
             throw new IllegalStateException("sink exchanger for id [" + exchangeId + "] already exists");
         }
@@ -227,7 +238,12 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             finishPendingFetches(exchangeId);
             return null;
         }
-        ExchangeSinkHandler sinkHandler = new ExchangeSinkHandler(blockFactory, maxBufferSize, threadPool.relativeTimeInMillisSupplier());
+        if (fetchCancelledSinks.containsKey(exchangeId)) {
+            // As in getSinkHandlerIfOpen: the coordinator may still count on the results, so the request fails rather than
+            // run on a sink that no fetch will read.
+            throw new TaskCancelledException("exchange [" + exchangeId + "] was removed because a fetch for it was cancelled");
+        }
+        ExchangeSinkHandler sinkHandler = new ExchangeSinkHandler(maxBufferSize, threadPool.relativeTimeInMillisSupplier());
         ExchangeSinkHandler raced = sinks.putIfAbsent(exchangeId, sinkHandler);
         if (raced != null) {
             return raced;
@@ -266,13 +282,16 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                 return;
             }
             if (mustWaitForSink(exchangeId) == false) {
-                once.onResponse(new ExchangeResponse(blockFactory, null, true));
+                once.onResponse(new ExchangeResponse(null, true));
                 return;
             }
             pendingFetches.computeIfAbsent(exchangeId, k -> new ArrayList<>()).add(fetch);
         }
         task.addListener(() -> {
             if (removePendingFetch(exchangeId, fetch)) {
+                // No fetch will read the sink that the compute request is about to create, so that request is told of the
+                // cancellation instead, see fetchCancelledSinks.
+                rememberFetchCancelled(exchangeId);
                 once.onFailure(new TaskCancelledException("request cancelled " + task.getReasonCancelled()));
             }
         });
@@ -286,7 +305,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
         }
         if (waiting != null) {
             for (PendingFetch fetch : waiting) {
-                fetch.listener().onResponse(new ExchangeResponse(blockFactory, null, true));
+                fetch.listener().onResponse(new ExchangeResponse(null, true));
             }
         }
     }
@@ -332,7 +351,9 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * yes unless the sink has already finished, or the coordinator finished the exchange before the sink was created.
      */
     private boolean mustWaitForSink(String exchangeId) {
-        return finishedSinks.containsKey(exchangeId) == false && sourcesFinishedSinks.containsKey(exchangeId) == false;
+        return finishedSinks.containsKey(exchangeId) == false
+            && sourcesFinishedSinks.containsKey(exchangeId) == false
+            && fetchCancelledSinks.containsKey(exchangeId) == false;
     }
 
     /**
@@ -354,6 +375,10 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * <p>
      * A sink that was never opened still throws {@link ResourceNotFoundException}. The marker is left in place
      * until it expires, so a transport retry of the same compute request also completes empty.
+     * <p>
+     * A sink that was removed because a fetch for it was cancelled throws {@link TaskCancelledException}, unless the coordinator
+     * also finished the exchange, before or after that: the caller must fail its compute request, since the coordinator may still
+     * count on its results.
      */
     @Nullable
     public ExchangeSinkHandler getSinkHandlerIfOpen(String exchangeId) {
@@ -364,6 +389,9 @@ public final class ExchangeService extends AbstractLifecycleComponent {
         if (sourcesFinishedSinks.containsKey(exchangeId)) {
             return null;
         }
+        if (fetchCancelledSinks.containsKey(exchangeId)) {
+            throw new TaskCancelledException("exchange [" + exchangeId + "] was removed because a fetch for it was cancelled");
+        }
         throw new ResourceNotFoundException("sink exchanger for id [{}] doesn't exist", exchangeId);
     }
 
@@ -372,10 +400,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * This is useful when the sink handler may have been pre-registered (e.g., for test setup coordination).
      */
     public ExchangeSinkHandler getOrCreateSinkHandler(String exchangeId, int maxBufferSize) {
-        return sinks.computeIfAbsent(
-            exchangeId,
-            id -> new ExchangeSinkHandler(blockFactory, maxBufferSize, threadPool.relativeTimeInMillisSupplier())
-        );
+        return sinks.computeIfAbsent(exchangeId, id -> new ExchangeSinkHandler(maxBufferSize, threadPool.relativeTimeInMillisSupplier()));
     }
 
     /**
@@ -498,23 +523,48 @@ public final class ExchangeService extends AbstractLifecycleComponent {
         @Override
         public void messageReceived(ExchangeRequest request, TransportChannel channel, Task exchangeTask) {
             final String exchangeId = request.exchangeId();
-            ActionListener<ExchangeResponse> listener = new ChannelActionListener<>(channel);
+            ActionListener<ExchangeResponse> listener = new ActionListener<>() {
+                @Override
+                public void onResponse(ExchangeResponse response) {
+                    // The serialized page is charged to its query until it is written, so a page waiting for a slow reader is charged.
+                    new ChannelActionListener<ExchangeResponse>(channel, response.pageBreaker()).onResponse(response);
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    new ChannelActionListener<ExchangeResponse>(channel).onFailure(e);
+                }
+            };
             final ExchangeSinkHandler sinkHandler = sinks.get(exchangeId);
             if (sinkHandler == null) {
-                if (request.waitForSink() && request.sourcesFinished()) {
-                    // The coordinator is done before the compute request created the sink: the request must not create it
-                    // (createSinkHandlerIfNotFinished), and fetches parked for it are finished right here.
+                if (request.sourcesFinished() && (request.waitForSink() || fetchCancelledSinks.containsKey(exchangeId))) {
+                    // The coordinator has stopped reading. Either it is done before the compute request created the sink, and the
+                    // request must not create it (createSinkHandlerIfNotFinished), or a cancelled fetch removed the sink before
+                    // this close, and the close is recorded as it is for a sink that is still there. In both cases a late compute
+                    // request completes empty, and fetches parked for the sink are finished right here. A close for any other id
+                    // leaves nothing behind.
                     rememberSourcesFinished(exchangeId);
                     finishPendingFetches(exchangeId);
-                    listener.onResponse(new ExchangeResponse(blockFactory, null, true));
+                    listener.onResponse(new ExchangeResponse(null, true));
                 } else if (request.waitForSink() && mustWaitForSink(exchangeId)) {
                     parkFetch(exchangeId, listener, (CancellableTask) exchangeTask);
                 } else {
-                    listener.onResponse(new ExchangeResponse(blockFactory, null, true));
+                    listener.onResponse(new ExchangeResponse(null, true));
                 }
             } else {
                 final CancellableTask task = (CancellableTask) exchangeTask;
-                task.addListener(() -> sinkHandler.onFailure(new TaskCancelledException("request cancelled " + task.getReasonCancelled())));
+                task.addListener(() -> {
+                    // The fetch now answers that the sink is finished, so the coordinator sends no sourcesFinished for it, and the ban
+                    // on its cancelled task can keep the compute request, which would remove the sink, from ever running here. Remove
+                    // the sink, so that it does not stay until the reaper. A compute request that still arrives is told of the
+                    // cancellation, as the aborted sink would tell it, see fetchCancelledSinks. The marker comes first for the same
+                    // reason as on the sourcesFinished path below: the abort runs the completion listeners on this thread, and one of
+                    // them can remove the sink.
+                    rememberFetchCancelled(exchangeId);
+                    sinkHandler.onFailure(new TaskCancelledException("request cancelled " + task.getReasonCancelled()));
+                    // Null failure: aborted above.
+                    finishSinkHandler(exchangeId, null);
+                });
                 // Remember the id before the fetch runs. fetchPageAsync(sourcesFinished) finishes the buffer and can
                 // remove the handler from a completion listener on this thread; a compute request arriving in that
                 // window must still see the marker rather than a sink that was never opened.
@@ -537,10 +587,15 @@ public final class ExchangeService extends AbstractLifecycleComponent {
         sourcesFinishedSinks.put(exchangeId, System.nanoTime() + SOURCES_FINISHED_REMEMBER_NANOS);
     }
 
+    private void rememberFetchCancelled(String exchangeId) {
+        fetchCancelledSinks.put(exchangeId, System.nanoTime() + SOURCES_FINISHED_REMEMBER_NANOS);
+    }
+
     private void expireSourcesFinishedSinks() {
         long now = System.nanoTime();
         sourcesFinishedSinks.entrySet().removeIf(entry -> entry.getValue() <= now);
         finishedSinks.entrySet().removeIf(entry -> entry.getValue() <= now);
+        fetchCancelledSinks.entrySet().removeIf(entry -> entry.getValue() <= now);
     }
 
     private final class InactiveSinksReaper extends AbstractRunnable {
@@ -600,43 +655,92 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     }
 
     /**
+     * Asks the remote node to remove the sink of an exchange that the caller opened there but will not use, e.g. because its query was
+     * cancelled before the compute request was sent. No {@link RemoteSink} exists for the exchange at that point, so this sends the
+     * {@code sourcesFinished} request that {@link RemoteSink#close} would. That request carries no parent task
+     * ({@link ExchangeRequest#getParentTask()}), so it reaches the remote node even though the query's task is cancelled. Best effort:
+     * if the request fails, the remote node's inactive-sink reaper removes the sink.
+     */
+    public void finishUnusedRemoteSink(TransportService transportService, Transport.Connection connection, String exchangeId) {
+        transportService.sendRequest(
+            connection,
+            EXCHANGE_ACTION_NAME,
+            new ExchangeRequest(exchangeId, true),
+            TransportRequestOptions.EMPTY,
+            new ActionListenerResponseHandler<>(ActionListener.wrap(r -> {
+                final Page page = r.takePage();
+                if (page != null) {
+                    page.releaseBlocks();
+                }
+            },
+                e -> logger.debug(
+                    () -> Strings.format("failed to finish unused exchange sink [%s] on [%s]", exchangeId, connection.getNode()),
+                    e
+                )
+            ), in -> {
+                try (BlockStreamInput bsi = new BlockStreamInput(in, blockFactory)) {
+                    return new ExchangeResponse(bsi);
+                }
+            }, executor)
+        );
+    }
+
+    /**
+     * Like {@link #newRemoteSink(Task, String, TransportService, Transport.Connection, BlockFactory)}, but reads and charges the
+     * pages through the block factory of this service.
+     */
+    RemoteSink newRemoteSink(Task parentTask, String exchangeId, TransportService transportService, Transport.Connection conn) {
+        return newRemoteSink(parentTask, exchangeId, transportService, conn, blockFactory);
+    }
+
+    /**
+     * Like {@link #newRemoteSink(Task, String, TransportService, Transport.Connection, BlockFactory, boolean, boolean)}, but reads
+     * and charges the pages through the block factory of this service.
+     */
+    RemoteSink newRemoteSink(
+        Task parentTask,
+        String exchangeId,
+        TransportService transportService,
+        Transport.Connection conn,
+        boolean inProcessIfLocal,
+        boolean sinkCreatedByCompute
+    ) {
+        return newRemoteSink(parentTask, exchangeId, transportService, conn, blockFactory, inProcessIfLocal, sinkCreatedByCompute);
+    }
+
+    /**
      * Creates a new {@link RemoteSink} that fetches pages from an exchange sink located on the remote node.
      *
      * @param parentTask       the parent task that initialized the ESQL request
      * @param exchangeId       the exchange ID
      * @param transportService the transport service
      * @param conn             the connection to the remote node where the remote exchange sink is located
-     */
-    public RemoteSink newRemoteSink(Task parentTask, String exchangeId, TransportService transportService, Transport.Connection conn) {
-        return newRemoteSink(parentTask, exchangeId, transportService, conn, false);
-    }
-
-    /**
-     * Same as {@link #newRemoteSink(Task, String, TransportService, Transport.Connection)}, except that when {@code inProcessIfLocal}
-     * is set and the connection targets this node, pages are fetched from the sink directly instead of through the transport layer.
-     * Callers keep the transport path when they need every fetch to be visible to the transport layer, for instance when a
-     * query pragma turns the same-node shortcuts off.
+     * @param blockFactory     reads and charges the pages
      */
     public RemoteSink newRemoteSink(
         Task parentTask,
         String exchangeId,
         TransportService transportService,
         Transport.Connection conn,
-        boolean inProcessIfLocal
+        BlockFactory blockFactory
     ) {
-        return newRemoteSink(parentTask, exchangeId, transportService, conn, inProcessIfLocal, false);
+        return newRemoteSink(parentTask, exchangeId, transportService, conn, blockFactory, false, false);
     }
 
     /**
-     * Same as {@link #newRemoteSink(Task, String, TransportService, Transport.Connection, boolean)}; {@code sinkCreatedByCompute}
-     * flags the fetches with {@link ExchangeRequest#waitForSink()} because the remote sink is created by the compute request
-     * rather than opened ahead of it (see {@link #SINK_CREATED_BY_DATA_REQUEST}).
+     * Same as {@link #newRemoteSink(Task, String, TransportService, Transport.Connection, BlockFactory)} with two shortcuts.
+     * When {@code inProcessIfLocal} is set and the connection targets this node, pages are fetched from the sink directly instead
+     * of through the transport layer. Callers keep the transport path when they need every fetch to be visible to the transport
+     * layer, for instance when a query pragma turns the same-node shortcuts off. {@code sinkCreatedByCompute} flags the fetches
+     * with {@link ExchangeRequest#waitForSink()} because the remote sink is created by the compute request rather than opened
+     * ahead of it (see {@link #SINK_CREATED_BY_DATA_REQUEST}).
      */
     public RemoteSink newRemoteSink(
         Task parentTask,
         String exchangeId,
         TransportService transportService,
         Transport.Connection conn,
+        BlockFactory blockFactory,
         boolean inProcessIfLocal,
         boolean sinkCreatedByCompute
     ) {
@@ -663,7 +767,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
     void fetchPageLocally(String exchangeId, boolean sourcesFinished, ActionListener<ExchangeResponse> listener) {
         final ExchangeSinkHandler sinkHandler = sinks.get(exchangeId);
         if (sinkHandler == null) {
-            listener.onResponse(new ExchangeResponse(blockFactory, null, true));
+            listener.onResponse(new ExchangeResponse(null, true));
             return;
         }
         if (sourcesFinished) {
@@ -734,7 +838,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
             // and let their eventual responses go.
             completionListenerRef.compareAndSet(null, SubscribableListener.nullSuccess());
             for (ActionListener<ExchangeResponse> l : toFinish) {
-                l.onResponse(new ExchangeResponse(blockFactory, null, true));
+                l.onResponse(new ExchangeResponse(null, true));
             }
         }
 
@@ -764,7 +868,7 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                     return;
                 }
                 if (lastPage && r.finished() == false) {
-                    target.onResponse(new ExchangeResponse(blockFactory, r.takePage(), true));
+                    target.onResponse(new ExchangeResponse(r.takePage(), true));
                 } else {
                     target.onResponse(r);
                 }
@@ -782,13 +886,13 @@ public final class ExchangeService extends AbstractLifecycleComponent {
         @Override
         public void fetchPageAsync(boolean allSourcesFinished, ActionListener<ExchangeResponse> listener) {
             if (allSourcesFinished) {
-                close(listener.map(unused -> new ExchangeResponse(blockFactory, null, true)));
+                close(listener.map(unused -> new ExchangeResponse(null, true)));
                 return;
             }
             // already finished
             SubscribableListener<Void> completionListener = completionListenerRef.get();
             if (completionListener != null) {
-                completionListener.addListener(listener.map(unused -> new ExchangeResponse(blockFactory, null, true)));
+                completionListener.addListener(listener.map(unused -> new ExchangeResponse(null, true)));
                 return;
             }
             doFetchPageAsync(false, trackFetch(ActionListener.wrap(r -> {
@@ -853,7 +957,25 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                         transportService.getThreadPool().getThreadContext().takeResponseHeaders("Warning");
                         return resp;
                     }
-                }, responseExecutor)
+                }, responseExecutor) {
+                    /** The bytes of the response that have arrived. Its pieces arrive one after another on a transport worker. */
+                    private long arrivedBytes;
+
+                    @Override
+                    public Releasable reserveResponseBytes(int bytes) {
+                        // The fetch reserved an estimate of the page, which is zero for the first page. Charge what arrives beyond it,
+                        // until the page is read and its blocks are charged.
+                        final long covered = Math.clamp(reservedBytes - arrivedBytes, 0L, bytes);
+                        arrivedBytes += bytes;
+                        final long uncovered = bytes - covered;
+                        if (uncovered == 0) {
+                            // Not NO_RESERVATION, which would stop the reservations for the rest of the response.
+                            return () -> {};
+                        }
+                        blockFactory.breaker().addEstimateBytesAndMaybeBreak(uncovered, "fetch page");
+                        return Releasables.assertOnce(() -> blockFactory.breaker().addWithoutBreaking(-uncovered));
+                    }
+                }
             );
         }
 

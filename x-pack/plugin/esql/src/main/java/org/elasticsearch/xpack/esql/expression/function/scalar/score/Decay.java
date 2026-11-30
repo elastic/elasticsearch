@@ -136,9 +136,13 @@ public class Decay extends EsqlScalarFunction
     @FunctionInfo(
         returnType = "double",
         signatures = {
+            @Signature(params = { "NUMERIC", "NUMERIC", "NUMERIC" }, returnType = "double"),
             @Signature(params = { "NUMERIC", "NUMERIC", "NUMERIC", "named_parameters" }, returnType = "double"),
+            @Signature(params = { "geo_point", "geo_point", "STRING" }, returnType = "double"),
             @Signature(params = { "geo_point", "geo_point", "STRING", "named_parameters" }, returnType = "double"),
+            @Signature(params = { "cartesian_point", "cartesian_point", "NUMERIC" }, returnType = "double"),
             @Signature(params = { "cartesian_point", "cartesian_point", "NUMERIC", "named_parameters" }, returnType = "double"),
+            @Signature(params = { "date|date_nanos", "date|date_nanos", "date_period|time_duration" }, returnType = "double"),
             @Signature(
                 params = { "date|date_nanos", "date|date_nanos", "date_period|time_duration", "named_parameters" },
                 returnType = "double"

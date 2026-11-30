@@ -66,7 +66,7 @@ public final class RangeWithinDoublePointEvaluator implements ExpressionEvaluato
     try(BooleanBlock.Builder result = driverContext.blockFactory().newBooleanBlockBuilder(positionCount)) {
       DoubleRangeBlockBuilder.DoubleRange rangeScratch = new DoubleRangeBlockBuilder.DoubleRange();
       position: for (int p = 0; p < positionCount; p++) {
-        if (pointBlock.isNull(p)) {
+        if (pointBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -78,7 +78,7 @@ public final class RangeWithinDoublePointEvaluator implements ExpressionEvaluato
               result.appendNull();
               continue position;
         }
-        if (rangeBlock.isNull(p)) {
+        if (rangeBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

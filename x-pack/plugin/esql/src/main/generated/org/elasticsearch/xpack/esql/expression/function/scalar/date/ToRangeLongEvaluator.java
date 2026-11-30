@@ -63,7 +63,7 @@ public final class ToRangeLongEvaluator implements ExpressionEvaluator {
   public LongRangeBlock eval(int positionCount, LongBlock fromBlock, LongBlock toBlock) {
     try(LongRangeBlock.Builder result = driverContext.blockFactory().newLongRangeBlockBuilder(positionCount)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (fromBlock.isNull(p)) {
+        if (fromBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -75,7 +75,7 @@ public final class ToRangeLongEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (toBlock.isNull(p)) {
+        if (toBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

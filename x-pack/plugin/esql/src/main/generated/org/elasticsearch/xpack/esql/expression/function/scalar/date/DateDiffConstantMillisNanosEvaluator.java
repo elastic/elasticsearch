@@ -82,7 +82,7 @@ public final class DateDiffConstantMillisNanosEvaluator implements ExpressionEva
       LongBlock endTimestampNanosBlock) {
     try(IntBlock.Builder result = driverContext.blockFactory().newIntBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (startTimestampMillisBlock.isNull(p)) {
+        if (startTimestampMillisBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -94,7 +94,7 @@ public final class DateDiffConstantMillisNanosEvaluator implements ExpressionEva
               result.appendNull();
               continue position;
         }
-        if (endTimestampNanosBlock.isNull(p)) {
+        if (endTimestampNanosBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

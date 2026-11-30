@@ -185,7 +185,8 @@ public record StandardArgument(TypeName type, String name) implements Argument {
     }
 
     static void skipNull(MethodSpec.Builder builder, String value) {
-        builder.beginControlFlow("if ($N.isNull(p))", value);
+        // null, or a lone null element: Block#isNullOrLoneNullElement owns that rule
+        builder.beginControlFlow("if ($N.isNullOrLoneNullElement(p))", value);
         {
             builder.addStatement("result.appendNull()");
             builder.addStatement("continue position");

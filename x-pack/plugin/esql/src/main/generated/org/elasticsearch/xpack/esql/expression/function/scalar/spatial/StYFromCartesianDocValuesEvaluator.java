@@ -74,6 +74,7 @@ public final class StYFromCartesianDocValuesEvaluator extends AbstractConvertFun
     LongBlock block = (LongBlock) b;
     int positionCount = block.getPositionCount();
     try (DoubleBlock.Builder builder = driverContext.blockFactory().newDoubleBlockBuilder(positionCount, true)) {
+      boolean nullElements = block.mayHaveNullElements();
       for (int p = 0; p < positionCount; p++) {
         int valueCount = block.getValueCount(p);
         int start = block.getFirstValueIndex(p);
@@ -81,6 +82,15 @@ public final class StYFromCartesianDocValuesEvaluator extends AbstractConvertFun
         boolean positionOpened = false;
         boolean valuesAppended = false;
         for (int i = start; i < end; i++) {
+          if (nullElements && block.isNullElement(i)) {
+            if (positionOpened == false) {
+              builder.beginPositionEntry();
+              positionOpened = true;
+            }
+            builder.appendNullElement();
+            valuesAppended = true;
+            continue;
+          }
           try {
             double value = evalValue(block, i);
             if (positionOpened == false && valueCount > 1) {

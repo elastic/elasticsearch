@@ -75,7 +75,7 @@ public final class ChickenEvaluator implements ExpressionEvaluator {
     try(BytesRefBlock.Builder result = driverContext.blockFactory().newBytesRefBlockBuilder(positionCount)) {
       BytesRef messageScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (messageBlock.isNull(p)) {
+        if (messageBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

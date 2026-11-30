@@ -74,7 +74,7 @@ public final class GreatestDoubleEvaluator implements ExpressionEvaluator {
       double[] valuesValues = new double[values.length];
       position: for (int p = 0; p < positionCount; p++) {
         for (int i = 0; i < valuesBlocks.length; i++) {
-          if (valuesBlocks[i].isNull(p)) {
+          if (valuesBlocks[i].isNullOrLoneNullElement(p)) {
             result.appendNull();
             continue position;
           }

@@ -71,7 +71,7 @@ public final class NotEqualsBoolsEvaluator implements ExpressionEvaluator {
   public BooleanBlock eval(int positionCount, BooleanBlock lhsBlock, BooleanBlock rhsBlock) {
     try(BooleanBlock.Builder result = driverContext.blockFactory().newBooleanBlockBuilder(positionCount)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (lhsBlock.isNull(p)) {
+        if (lhsBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -83,7 +83,7 @@ public final class NotEqualsBoolsEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (rhsBlock.isNull(p)) {
+        if (rhsBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

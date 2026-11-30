@@ -71,7 +71,7 @@ public final class ClampMaxDoubleEvaluator implements ExpressionEvaluator {
   public DoubleBlock eval(int positionCount, DoubleBlock fieldBlock, DoubleBlock maxBlock) {
     try(DoubleBlock.Builder result = driverContext.blockFactory().newDoubleBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (fieldBlock.isNull(p)) {
+        if (fieldBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -83,7 +83,7 @@ public final class ClampMaxDoubleEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (maxBlock.isNull(p)) {
+        if (maxBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

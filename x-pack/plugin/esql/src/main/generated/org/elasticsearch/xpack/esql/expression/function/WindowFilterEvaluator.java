@@ -75,7 +75,7 @@ public final class WindowFilterEvaluator implements ExpressionEvaluator {
   public BooleanBlock eval(int positionCount, LongBlock timestampBlock) {
     try(BooleanBlock.Builder result = driverContext.blockFactory().newBooleanBlockBuilder(positionCount)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (timestampBlock.isNull(p)) {
+        if (timestampBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

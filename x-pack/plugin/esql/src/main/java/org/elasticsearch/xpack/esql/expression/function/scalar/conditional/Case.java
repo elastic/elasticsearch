@@ -751,7 +751,7 @@ public final class Case extends EsqlScalarFunction implements Reproducible {
                                 int p = remaining[j];
                                 int idx = fullPage ? p : j;
                                 boolean selected;
-                                if (b.isNull(idx)) {
+                                if (b.isNullOrLoneNullElement(idx)) {
                                     selected = false;
                                 } else if (b.getValueCount(idx) > 1) {
                                     sawMultivalue = true;

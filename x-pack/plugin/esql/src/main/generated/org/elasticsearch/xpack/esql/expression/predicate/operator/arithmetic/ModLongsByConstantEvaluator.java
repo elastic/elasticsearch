@@ -74,7 +74,7 @@ public abstract class ModLongsByConstantEvaluator implements ExpressionEvaluator
   public LongBlock eval(int positionCount, LongBlock lhsBlock) {
     try(LongBlock.Builder result = driverContext.blockFactory().newLongBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (lhsBlock.isNull(p)) {
+        if (lhsBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

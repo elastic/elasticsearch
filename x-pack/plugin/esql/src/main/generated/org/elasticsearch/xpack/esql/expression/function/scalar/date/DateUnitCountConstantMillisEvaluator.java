@@ -72,7 +72,7 @@ public final class DateUnitCountConstantMillisEvaluator implements ExpressionEva
   public LongBlock eval(int positionCount, LongBlock dateBlock) {
     try(LongBlock.Builder result = driverContext.blockFactory().newLongBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (dateBlock.isNull(p)) {
+        if (dateBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

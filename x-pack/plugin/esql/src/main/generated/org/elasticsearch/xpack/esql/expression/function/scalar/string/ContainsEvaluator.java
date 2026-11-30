@@ -76,7 +76,7 @@ public final class ContainsEvaluator implements ExpressionEvaluator {
       BytesRef strScratch = new BytesRef();
       BytesRef substrScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (strBlock.isNull(p)) {
+        if (strBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -88,7 +88,7 @@ public final class ContainsEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (substrBlock.isNull(p)) {
+        if (substrBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

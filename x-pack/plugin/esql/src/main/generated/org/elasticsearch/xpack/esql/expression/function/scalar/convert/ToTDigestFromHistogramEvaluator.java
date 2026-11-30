@@ -85,6 +85,7 @@ public final class ToTDigestFromHistogramEvaluator extends AbstractConvertFuncti
     int positionCount = block.getPositionCount();
     try (TDigestBlock.Builder builder = driverContext.blockFactory().newTDigestBlockBuilder(positionCount)) {
       BytesRef scratchPad = new BytesRef();
+      boolean nullElements = block.mayHaveNullElements();
       for (int p = 0; p < positionCount; p++) {
         int valueCount = block.getValueCount(p);
         int start = block.getFirstValueIndex(p);
@@ -92,6 +93,10 @@ public final class ToTDigestFromHistogramEvaluator extends AbstractConvertFuncti
         boolean positionOpened = false;
         boolean valuesAppended = false;
         for (int i = start; i < end; i++) {
+          if (nullElements && block.isNullElement(i)) {
+            registerException(new IllegalArgumentException("null elements are not supported by the result type"));
+            continue;
+          }
           try {
             TDigestHolder value = evalValue(block, i, scratchPad);
             if (positionOpened == false && valueCount > 1) {

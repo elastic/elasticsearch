@@ -83,7 +83,7 @@ public final class LeftEvaluator implements ExpressionEvaluator {
     try(BytesRefBlock.Builder result = driverContext.blockFactory().newBytesRefBlockBuilder(positionCount)) {
       BytesRef strScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (strBlock.isNull(p)) {
+        if (strBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -95,7 +95,7 @@ public final class LeftEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (lengthBlock.isNull(p)) {
+        if (lengthBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

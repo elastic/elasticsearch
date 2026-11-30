@@ -63,7 +63,7 @@ public final class CastIntToUnsignedLongEvaluator implements ExpressionEvaluator
   public LongBlock eval(int positionCount, IntBlock vBlock) {
     try(LongBlock.Builder result = driverContext.blockFactory().newLongBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (vBlock.isNull(p)) {
+        if (vBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

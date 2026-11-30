@@ -74,7 +74,7 @@ public final class ScalbLongEvaluator implements ExpressionEvaluator {
   public DoubleBlock eval(int positionCount, DoubleBlock dBlock, LongBlock scaleFactorBlock) {
     try(DoubleBlock.Builder result = driverContext.blockFactory().newDoubleBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (dBlock.isNull(p)) {
+        if (dBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -86,7 +86,7 @@ public final class ScalbLongEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (scaleFactorBlock.isNull(p)) {
+        if (scaleFactorBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

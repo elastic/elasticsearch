@@ -52,7 +52,12 @@ public sealed interface FloatBlock extends Block permits FloatArrayBlock, FloatV
             return binarySearch(this, position, count, value) >= 0;
         }
 
+        final boolean nullElements = mayHaveNullElements();
         for (int index = startIndex; index < startIndex + count; index++) {
+            if (nullElements && isNullElement(index)) {
+                // a null element is not equal to any value
+                continue;
+            }
             if (value == getFloat(index)) {
                 return true;
             }

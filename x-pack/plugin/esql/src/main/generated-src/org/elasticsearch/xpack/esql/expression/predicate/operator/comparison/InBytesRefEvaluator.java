@@ -87,7 +87,7 @@ public class InBytesRefEvaluator implements ExpressionEvaluator {
             BitSet mvs = new BitSet(rhs.length);
             boolean foundMatch;
             for (int p = 0; p < positionCount; p++) {
-                if (lhsBlock.isNull(p)) {
+                if (lhsBlock.isNullOrLoneNullElement(p)) {
                     result.appendNull();
                     continue;
                 }
@@ -102,7 +102,7 @@ public class InBytesRefEvaluator implements ExpressionEvaluator {
                 nulls.clear();
                 mvs.clear();
                 for (int i = 0; i < rhsBlocks.length; i++) {
-                    if (rhsBlocks[i].isNull(p)) {
+                    if (rhsBlocks[i].isNullOrLoneNullElement(p)) {
                         nulls.set(i);
                         continue;
                     }

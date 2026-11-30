@@ -74,7 +74,7 @@ public abstract class ModNonFiniteDoublesByConstantEvaluator implements Expressi
   public DoubleBlock eval(int positionCount, DoubleBlock lhsBlock) {
     try(DoubleBlock.Builder result = driverContext.blockFactory().newDoubleBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (lhsBlock.isNull(p)) {
+        if (lhsBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

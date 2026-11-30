@@ -81,7 +81,7 @@ public final class ReplaceConstantEvaluator implements ExpressionEvaluator {
       BytesRef strScratch = new BytesRef();
       BytesRef newStrScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (strBlock.isNull(p)) {
+        if (strBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -93,7 +93,7 @@ public final class ReplaceConstantEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (newStrBlock.isNull(p)) {
+        if (newStrBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

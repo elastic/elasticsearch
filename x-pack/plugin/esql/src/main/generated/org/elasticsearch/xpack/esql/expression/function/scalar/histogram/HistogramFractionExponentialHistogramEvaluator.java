@@ -75,7 +75,7 @@ public final class HistogramFractionExponentialHistogramEvaluator implements Exp
       ExponentialHistogramScratch histogramScratch = new ExponentialHistogramScratch();
       DoubleRangeBlockBuilder.DoubleRange bucketScratch = new DoubleRangeBlockBuilder.DoubleRange();
       position: for (int p = 0; p < positionCount; p++) {
-        if (histogramBlock.isNull(p)) {
+        if (histogramBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -87,7 +87,7 @@ public final class HistogramFractionExponentialHistogramEvaluator implements Exp
               result.appendNull();
               continue position;
         }
-        if (bucketBlock.isNull(p)) {
+        if (bucketBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

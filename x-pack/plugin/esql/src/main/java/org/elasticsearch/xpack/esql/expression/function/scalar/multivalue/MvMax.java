@@ -84,7 +84,9 @@ public class MvMax extends AbstractMultivalueFunction implements BlockLoaderExpr
     }
 
     @Override
-    protected ExpressionEvaluator.Factory evaluator(ExpressionEvaluator.Factory fieldEval) {
+    protected ExpressionEvaluator.Factory evaluator(ExpressionEvaluator.Factory raw) {
+        // Skips null elements, as MAX skips null rows.
+        ExpressionEvaluator.Factory fieldEval = nonNullValues(raw);
         return switch (PlannerUtils.toSortableElementType(field().dataType())) {
             case BOOLEAN -> new MvMaxBooleanEvaluator.Factory(fieldEval);
             case BYTES_REF -> new MvMaxBytesRefEvaluator.Factory(fieldEval);

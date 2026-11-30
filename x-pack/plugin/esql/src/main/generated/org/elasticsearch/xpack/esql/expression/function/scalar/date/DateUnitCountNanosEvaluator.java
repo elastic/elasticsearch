@@ -92,7 +92,7 @@ public final class DateUnitCountNanosEvaluator implements ExpressionEvaluator {
       BytesRef toUnitScratch = new BytesRef();
       BytesRef fromUnitScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (toUnitBlock.isNull(p)) {
+        if (toUnitBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -104,7 +104,7 @@ public final class DateUnitCountNanosEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (fromUnitBlock.isNull(p)) {
+        if (fromUnitBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -116,7 +116,7 @@ public final class DateUnitCountNanosEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (dateBlock.isNull(p)) {
+        if (dateBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

@@ -71,7 +71,7 @@ public final class ClampMaxIntegerEvaluator implements ExpressionEvaluator {
   public IntBlock eval(int positionCount, IntBlock fieldBlock, IntBlock maxBlock) {
     try(IntBlock.Builder result = driverContext.blockFactory().newIntBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (fieldBlock.isNull(p)) {
+        if (fieldBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -83,7 +83,7 @@ public final class ClampMaxIntegerEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (maxBlock.isNull(p)) {
+        if (maxBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

@@ -66,7 +66,7 @@ public final class RangeIntersectsPointEvaluator implements ExpressionEvaluator 
     try(BooleanBlock.Builder result = driverContext.blockFactory().newBooleanBlockBuilder(positionCount)) {
       LongRangeBlockBuilder.LongRange rangeScratch = new LongRangeBlockBuilder.LongRange();
       position: for (int p = 0; p < positionCount; p++) {
-        if (pointBlock.isNull(p)) {
+        if (pointBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -78,7 +78,7 @@ public final class RangeIntersectsPointEvaluator implements ExpressionEvaluator 
               result.appendNull();
               continue position;
         }
-        if (rangeBlock.isNull(p)) {
+        if (rangeBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

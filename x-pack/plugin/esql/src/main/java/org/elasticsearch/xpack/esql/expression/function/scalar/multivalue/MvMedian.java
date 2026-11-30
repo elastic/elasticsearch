@@ -87,7 +87,9 @@ public class MvMedian extends AbstractMultivalueFunction implements AnyNullIsNul
     }
 
     @Override
-    protected ExpressionEvaluator.Factory evaluator(ExpressionEvaluator.Factory fieldEval) {
+    protected ExpressionEvaluator.Factory evaluator(ExpressionEvaluator.Factory raw) {
+        // Skips null elements, as MEDIAN skips null rows.
+        ExpressionEvaluator.Factory fieldEval = nonNullValues(raw);
         return switch (PlannerUtils.toElementType(field().dataType())) {
             case DOUBLE -> new MvMedianDoubleEvaluator.Factory(fieldEval);
             case INT -> new MvMedianIntEvaluator.Factory(fieldEval);

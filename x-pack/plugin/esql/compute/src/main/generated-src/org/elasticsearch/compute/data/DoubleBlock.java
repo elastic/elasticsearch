@@ -52,7 +52,12 @@ public sealed interface DoubleBlock extends Block permits DoubleArrayBlock, Doub
             return binarySearch(this, position, count, value) >= 0;
         }
 
+        final boolean nullElements = mayHaveNullElements();
         for (int index = startIndex; index < startIndex + count; index++) {
+            if (nullElements && isNullElement(index)) {
+                // a null element is not equal to any value
+                continue;
+            }
             if (value == getDouble(index)) {
                 return true;
             }

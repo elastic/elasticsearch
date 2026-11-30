@@ -86,7 +86,7 @@ public final class ReplaceEvaluator implements ExpressionEvaluator {
       BytesRef regexScratch = new BytesRef();
       BytesRef newStrScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (strBlock.isNull(p)) {
+        if (strBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -98,7 +98,7 @@ public final class ReplaceEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (regexBlock.isNull(p)) {
+        if (regexBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -110,7 +110,7 @@ public final class ReplaceEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (newStrBlock.isNull(p)) {
+        if (newStrBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

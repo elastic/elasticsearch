@@ -125,7 +125,8 @@ public class EvaluatorProcessor implements Processor {
                                 env.getTypeUtils(),
                                 (ExecutableElement) evaluatorMethod,
                                 convertEvaluatorAnn.extraName(),
-                                warnExceptionsTypes
+                                warnExceptionsTypes,
+                                convertEvaluatorAnn.rejectsNullElements()
                             ).sourceFile(),
                             env
                         );

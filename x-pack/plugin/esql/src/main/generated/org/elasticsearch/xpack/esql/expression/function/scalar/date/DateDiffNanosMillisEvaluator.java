@@ -93,7 +93,7 @@ public final class DateDiffNanosMillisEvaluator implements ExpressionEvaluator {
     try(IntBlock.Builder result = driverContext.blockFactory().newIntBlockBuilder(positionCount, true)) {
       BytesRef unitScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (unitBlock.isNull(p)) {
+        if (unitBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -105,7 +105,7 @@ public final class DateDiffNanosMillisEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (startTimestampNanosBlock.isNull(p)) {
+        if (startTimestampNanosBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -117,7 +117,7 @@ public final class DateDiffNanosMillisEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (endTimestampMillisBlock.isNull(p)) {
+        if (endTimestampMillisBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

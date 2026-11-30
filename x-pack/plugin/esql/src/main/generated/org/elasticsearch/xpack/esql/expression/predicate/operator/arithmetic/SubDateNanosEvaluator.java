@@ -71,7 +71,7 @@ public final class SubDateNanosEvaluator implements ExpressionEvaluator {
   public LongBlock eval(int positionCount, LongBlock dateNanosBlock) {
     try(LongBlock.Builder result = driverContext.blockFactory().newLongBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (dateNanosBlock.isNull(p)) {
+        if (dateNanosBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

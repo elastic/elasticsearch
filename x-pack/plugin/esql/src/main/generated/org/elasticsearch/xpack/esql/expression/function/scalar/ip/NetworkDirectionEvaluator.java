@@ -81,7 +81,7 @@ public final class NetworkDirectionEvaluator implements ExpressionEvaluator {
       BytesRef destinationIpScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
         boolean allBlocksAreNulls = true;
-        if (sourceIpBlock.isNull(p)) {
+        if (sourceIpBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -93,7 +93,7 @@ public final class NetworkDirectionEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (destinationIpBlock.isNull(p)) {
+        if (destinationIpBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

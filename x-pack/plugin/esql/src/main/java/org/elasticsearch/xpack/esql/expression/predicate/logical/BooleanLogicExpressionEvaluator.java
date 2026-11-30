@@ -80,8 +80,8 @@ public record BooleanLogicExpressionEvaluator(BinaryLogic bl, ExpressionEvaluato
                 }
                 Boolean v = bl.function()
                     .apply(
-                        lhs.isNull(p) ? null : ((BooleanBlock) lhs).getBoolean(lhs.getFirstValueIndex(p)),
-                        rhs.isNull(p) ? null : ((BooleanBlock) rhs).getBoolean(rhs.getFirstValueIndex(p))
+                        lhs.isNullOrLoneNullElement(p) ? null : ((BooleanBlock) lhs).getBoolean(lhs.getFirstValueIndex(p)),
+                        rhs.isNullOrLoneNullElement(p) ? null : ((BooleanBlock) rhs).getBoolean(rhs.getFirstValueIndex(p))
                     );
                 if (v == null) {
                     result.appendNull();

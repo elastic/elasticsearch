@@ -71,7 +71,7 @@ public final class HypotEvaluator implements ExpressionEvaluator {
   public DoubleBlock eval(int positionCount, DoubleBlock n1Block, DoubleBlock n2Block) {
     try(DoubleBlock.Builder result = driverContext.blockFactory().newDoubleBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (n1Block.isNull(p)) {
+        if (n1Block.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -83,7 +83,7 @@ public final class HypotEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (n2Block.isNull(p)) {
+        if (n2Block.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

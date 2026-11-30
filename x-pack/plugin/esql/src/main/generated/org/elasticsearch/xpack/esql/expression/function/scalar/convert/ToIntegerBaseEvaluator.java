@@ -76,7 +76,7 @@ public final class ToIntegerBaseEvaluator implements ExpressionEvaluator {
     try(IntBlock.Builder result = driverContext.blockFactory().newIntBlockBuilder(positionCount, true)) {
       BytesRef stringScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (stringBlock.isNull(p)) {
+        if (stringBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -88,7 +88,7 @@ public final class ToIntegerBaseEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (baseBlock.isNull(p)) {
+        if (baseBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

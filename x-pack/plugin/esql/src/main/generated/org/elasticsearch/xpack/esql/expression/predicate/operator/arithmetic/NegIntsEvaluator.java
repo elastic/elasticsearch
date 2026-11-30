@@ -61,7 +61,7 @@ public final class NegIntsEvaluator implements ExpressionEvaluator {
   public IntBlock eval(int positionCount, IntBlock vBlock) {
     try(IntBlock.Builder result = driverContext.blockFactory().newIntBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (vBlock.isNull(p)) {
+        if (vBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

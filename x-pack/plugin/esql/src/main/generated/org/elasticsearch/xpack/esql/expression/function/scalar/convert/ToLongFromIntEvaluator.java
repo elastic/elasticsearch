@@ -62,6 +62,7 @@ public final class ToLongFromIntEvaluator extends AbstractConvertFunction.Abstra
     IntBlock block = (IntBlock) b;
     int positionCount = block.getPositionCount();
     try (LongBlock.Builder builder = driverContext.blockFactory().newLongBlockBuilder(positionCount, true)) {
+      boolean nullElements = block.mayHaveNullElements();
       for (int p = 0; p < positionCount; p++) {
         int valueCount = block.getValueCount(p);
         int start = block.getFirstValueIndex(p);
@@ -69,6 +70,15 @@ public final class ToLongFromIntEvaluator extends AbstractConvertFunction.Abstra
         boolean positionOpened = false;
         boolean valuesAppended = false;
         for (int i = start; i < end; i++) {
+          if (nullElements && block.isNullElement(i)) {
+            if (positionOpened == false) {
+              builder.beginPositionEntry();
+              positionOpened = true;
+            }
+            builder.appendNullElement();
+            valuesAppended = true;
+            continue;
+          }
           long value = evalValue(block, i);
           if (positionOpened == false && valueCount > 1) {
             builder.beginPositionEntry();

@@ -79,7 +79,7 @@ public final class DateExtractMillisEvaluator implements ExpressionEvaluator {
     try(LongBlock.Builder result = driverContext.blockFactory().newLongBlockBuilder(positionCount, true)) {
       BytesRef chronoFieldScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (valueBlock.isNull(p)) {
+        if (valueBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -91,7 +91,7 @@ public final class DateExtractMillisEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (chronoFieldBlock.isNull(p)) {
+        if (chronoFieldBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

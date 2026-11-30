@@ -328,6 +328,9 @@ public abstract class AbstractScalarFunctionTestCase extends AbstractFunctionTes
                 "element type can't hold null elements",
                 NullElementTestUtils.canHoldNullElements(PlannerUtils.toElementType(d.type()))
             );
+            // A dense vector is one value whose components are stored as a multivalue, and every component is a number:
+            // the mapper rejects a null component, so no such input exists.
+            assumeTrue("a dense vector holds no null elements", d.type() != DataType.DENSE_VECTOR);
         }
         BlockFactory blockFactory = driverContext().blockFactory();
         Page onePositionPage = row(testCase.getDataValues());

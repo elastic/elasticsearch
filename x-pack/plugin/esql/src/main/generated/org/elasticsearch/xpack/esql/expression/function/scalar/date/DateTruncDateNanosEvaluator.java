@@ -65,7 +65,7 @@ public final class DateTruncDateNanosEvaluator implements ExpressionEvaluator {
   public LongBlock eval(int positionCount, LongBlock fieldValBlock) {
     try(LongBlock.Builder result = driverContext.blockFactory().newLongBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (fieldValBlock.isNull(p)) {
+        if (fieldValBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

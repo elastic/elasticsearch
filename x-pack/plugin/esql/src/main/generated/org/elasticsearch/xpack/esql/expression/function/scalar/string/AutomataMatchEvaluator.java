@@ -72,7 +72,7 @@ public final class AutomataMatchEvaluator implements ExpressionEvaluator {
     try(BooleanBlock.Builder result = driverContext.blockFactory().newBooleanBlockBuilder(positionCount)) {
       BytesRef inputScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (inputBlock.isNull(p)) {
+        if (inputBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

@@ -60,7 +60,7 @@ public final class NotEvaluator implements ExpressionEvaluator {
   public BooleanBlock eval(int positionCount, BooleanBlock vBlock) {
     try(BooleanBlock.Builder result = driverContext.blockFactory().newBooleanBlockBuilder(positionCount)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (vBlock.isNull(p)) {
+        if (vBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

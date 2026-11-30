@@ -75,7 +75,7 @@ public final class MvSliceBooleanEvaluator implements ExpressionEvaluator {
         if (!fieldBlock.isNull(p)) {
           allBlocksAreNulls = false;
         }
-        if (startBlock.isNull(p)) {
+        if (startBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -87,7 +87,7 @@ public final class MvSliceBooleanEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (endBlock.isNull(p)) {
+        if (endBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

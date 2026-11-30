@@ -58,7 +58,7 @@ public final class RangeMinEvaluator implements ExpressionEvaluator {
     try(LongBlock.Builder result = driverContext.blockFactory().newLongBlockBuilder(positionCount, true)) {
       LongRangeBlockBuilder.LongRange rangeScratch = new LongRangeBlockBuilder.LongRange();
       position: for (int p = 0; p < positionCount; p++) {
-        if (rangeBlock.isNull(p)) {
+        if (rangeBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

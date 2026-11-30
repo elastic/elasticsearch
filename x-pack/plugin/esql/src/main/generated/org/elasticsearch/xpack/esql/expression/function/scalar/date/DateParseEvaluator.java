@@ -83,7 +83,7 @@ public final class DateParseEvaluator implements ExpressionEvaluator {
       BytesRef valScratch = new BytesRef();
       BytesRef formatterScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (valBlock.isNull(p)) {
+        if (valBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -95,7 +95,7 @@ public final class DateParseEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (formatterBlock.isNull(p)) {
+        if (formatterBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

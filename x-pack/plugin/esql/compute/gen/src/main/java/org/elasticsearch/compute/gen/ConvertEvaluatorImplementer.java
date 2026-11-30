@@ -19,6 +19,7 @@ import org.elasticsearch.compute.gen.argument.StandardArgument;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import javax.lang.model.element.ExecutableElement;
@@ -32,12 +33,18 @@ import static org.elasticsearch.compute.gen.Methods.buildResultFromFactory;
 import static org.elasticsearch.compute.gen.Methods.getMethod;
 import static org.elasticsearch.compute.gen.Types.ABSTRACT_CONVERT_FUNCTION_EVALUATOR;
 import static org.elasticsearch.compute.gen.Types.BLOCK;
+import static org.elasticsearch.compute.gen.Types.BOOLEAN_BLOCK_BUILDER;
 import static org.elasticsearch.compute.gen.Types.BYTES_REF;
+import static org.elasticsearch.compute.gen.Types.BYTES_REF_BLOCK_BUILDER;
 import static org.elasticsearch.compute.gen.Types.BYTES_REF_VECTOR_BUILDER;
+import static org.elasticsearch.compute.gen.Types.DOUBLE_BLOCK_BUILDER;
 import static org.elasticsearch.compute.gen.Types.DRIVER_CONTEXT;
 import static org.elasticsearch.compute.gen.Types.EXPRESSION_EVALUATOR;
 import static org.elasticsearch.compute.gen.Types.EXPRESSION_EVALUATOR_FACTORY;
+import static org.elasticsearch.compute.gen.Types.FLOAT_BLOCK_BUILDER;
+import static org.elasticsearch.compute.gen.Types.INT_BLOCK_BUILDER;
 import static org.elasticsearch.compute.gen.Types.INT_VECTOR;
+import static org.elasticsearch.compute.gen.Types.LONG_BLOCK_BUILDER;
 import static org.elasticsearch.compute.gen.Types.ORDINALS_BYTES_REF_VECTOR;
 import static org.elasticsearch.compute.gen.Types.SOURCE;
 import static org.elasticsearch.compute.gen.Types.VECTOR;
@@ -47,6 +54,15 @@ import static org.elasticsearch.compute.gen.Types.vectorFixedBuilderType;
 import static org.elasticsearch.compute.gen.Types.vectorType;
 
 public class ConvertEvaluatorImplementer {
+    /** The result builders that can hold {@code null} elements: the typed array builders. */
+    private static final Set<TypeName> NULL_ELEMENT_BUILDERS = Set.of(
+        BOOLEAN_BLOCK_BUILDER,
+        BYTES_REF_BLOCK_BUILDER,
+        INT_BLOCK_BUILDER,
+        LONG_BLOCK_BUILDER,
+        DOUBLE_BLOCK_BUILDER,
+        FLOAT_BLOCK_BUILDER
+    );
 
     private final TypeElement declarationType;
     private final EvaluatorImplementer.ProcessFunction processFunction;
@@ -54,13 +70,15 @@ public class ConvertEvaluatorImplementer {
     private final ClassName implementation;
     private final StandardArgument argument;
     private final List<TypeMirror> warnExceptions;
+    private final boolean rejectsNullElements;
 
     public ConvertEvaluatorImplementer(
         Elements elements,
         javax.lang.model.util.Types types,
         ExecutableElement processFunction,
         String extraName,
-        List<TypeMirror> warnExceptions
+        List<TypeMirror> warnExceptions,
+        boolean rejectsNullElements
     ) {
         this.declarationType = (TypeElement) processFunction.getEnclosingElement();
         this.processFunction = new EvaluatorImplementer.ProcessFunction(types, processFunction, warnExceptions);
@@ -81,6 +99,7 @@ public class ConvertEvaluatorImplementer {
         }
 
         this.warnExceptions = warnExceptions;
+        this.rejectsNullElements = rejectsNullElements;
 
         this.implementation = ClassName.get(
             elements.getPackageOf(declarationType).toString(),
@@ -265,6 +284,8 @@ public class ConvertEvaluatorImplementer {
         }
 
         String appendMethod = processFunction.appendMethod();
+        // Checked once per block, as the block templates do, so a block without null elements runs the loop unchanged.
+        builder.addStatement("boolean nullElements = block.mayHaveNullElements()");
         builder.beginControlFlow("for (int p = 0; p < positionCount; p++)");
         {
             builder.addStatement("int valueCount = block.getValueCount(p)");
@@ -272,8 +293,23 @@ public class ConvertEvaluatorImplementer {
             builder.addStatement("int end = start + valueCount");
             builder.addStatement("boolean positionOpened = false");
             builder.addStatement("boolean valuesAppended = false");
+            if (rejectsNullElements) {
+                // The result's one value is the whole multivalue, so a null element in it nulls the position.
+                builder.beginControlFlow("if (nullElements && block.nullElementCount(p) > 0)");
+                builder.addStatement(
+                    "registerException(new $T($S))",
+                    IllegalArgumentException.class,
+                    "a null element cannot be part of the result value"
+                );
+                builder.addStatement("builder.appendNull()");
+                builder.addStatement("continue");
+                builder.endControlFlow();
+            }
             builder.beginControlFlow("for (int i = start; i < end; i++)");
             {
+                if (rejectsNullElements == false) {
+                    nullElementInPlace(builder, NULL_ELEMENT_BUILDERS.contains(resultBuilderType));
+                }
                 catchingWarnExceptions(builder, () -> {
                     builder.addStatement("$T value = $N", processFunction.returnType(), evalValueCall("block", "i", scratchPadName));
                     builder.beginControlFlow("if (positionOpened == false && valueCount > 1)");
@@ -303,6 +339,34 @@ public class ConvertEvaluatorImplementer {
         builder.endControlFlow();
 
         return builder.build();
+    }
+
+    /**
+     * Emits the handling of a {@code null} element at slot {@code i}: kept in place when the result builder can hold
+     * one, otherwise dropped with a warning, as a value that fails to convert.
+     */
+    private static void nullElementInPlace(MethodSpec.Builder builder, boolean builderHoldsNullElements) {
+        builder.beginControlFlow("if (nullElements && block.isNullElement(i))");
+        if (builderHoldsNullElements) {
+            // A null element converts to a null element, in its position: [null] stays [null], not null.
+            builder.beginControlFlow("if (positionOpened == false)");
+            {
+                builder.addStatement("builder.beginPositionEntry()");
+                builder.addStatement("positionOpened = true");
+            }
+            builder.endControlFlow();
+            builder.addStatement("builder.appendNullElement()");
+            builder.addStatement("valuesAppended = true");
+        } else {
+            // The result type holds no null elements: dropped with a warning, as a value that fails to convert.
+            builder.addStatement(
+                "registerException(new $T($S))",
+                IllegalArgumentException.class,
+                "null elements are not supported by the result type"
+            );
+        }
+        builder.addStatement("continue");
+        builder.endControlFlow();
     }
 
     private String evalValueCall(String container, String index, String scratchPad) {

@@ -71,7 +71,7 @@ public final class ClampMinDoubleEvaluator implements ExpressionEvaluator {
   public DoubleBlock eval(int positionCount, DoubleBlock fieldBlock, DoubleBlock minBlock) {
     try(DoubleBlock.Builder result = driverContext.blockFactory().newDoubleBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (fieldBlock.isNull(p)) {
+        if (fieldBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -83,7 +83,7 @@ public final class ClampMinDoubleEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (minBlock.isNull(p)) {
+        if (minBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

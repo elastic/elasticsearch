@@ -68,7 +68,7 @@ public final class NaturalSortKeyEvaluator implements ExpressionEvaluator {
     try(BytesRefBlock.Builder result = driverContext.blockFactory().newBytesRefBlockBuilder(positionCount)) {
       BytesRef vScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (vBlock.isNull(p)) {
+        if (vBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

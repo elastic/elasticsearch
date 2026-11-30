@@ -68,7 +68,7 @@ public final class ToExponentialHistogramFromHistogramEvaluator implements Expre
     try(ExponentialHistogramBlock.Builder result = driverContext.blockFactory().newExponentialHistogramBlockBuilder(positionCount)) {
       BytesRef inScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (inBlock.isNull(p)) {
+        if (inBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

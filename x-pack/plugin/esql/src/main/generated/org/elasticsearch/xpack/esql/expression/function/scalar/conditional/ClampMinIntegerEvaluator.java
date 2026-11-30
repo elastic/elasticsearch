@@ -71,7 +71,7 @@ public final class ClampMinIntegerEvaluator implements ExpressionEvaluator {
   public IntBlock eval(int positionCount, IntBlock fieldBlock, IntBlock minBlock) {
     try(IntBlock.Builder result = driverContext.blockFactory().newIntBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (fieldBlock.isNull(p)) {
+        if (fieldBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }
@@ -83,7 +83,7 @@ public final class ClampMinIntegerEvaluator implements ExpressionEvaluator {
               result.appendNull();
               continue position;
         }
-        if (minBlock.isNull(p)) {
+        if (minBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

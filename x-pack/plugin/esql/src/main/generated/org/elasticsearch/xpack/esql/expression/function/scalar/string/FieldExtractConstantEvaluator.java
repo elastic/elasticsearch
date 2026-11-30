@@ -66,7 +66,7 @@ public final class FieldExtractConstantEvaluator implements ExpressionEvaluator 
     try(BytesRefBlock.Builder result = driverContext.blockFactory().newBytesRefBlockBuilder(positionCount)) {
       BytesRef flattenedJsonScratch = new BytesRef();
       position: for (int p = 0; p < positionCount; p++) {
-        if (flattenedJsonBlock.isNull(p)) {
+        if (flattenedJsonBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

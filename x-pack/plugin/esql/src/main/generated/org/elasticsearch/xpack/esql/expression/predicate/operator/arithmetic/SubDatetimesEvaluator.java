@@ -71,7 +71,7 @@ public final class SubDatetimesEvaluator implements ExpressionEvaluator {
   public LongBlock eval(int positionCount, LongBlock datetimeBlock) {
     try(LongBlock.Builder result = driverContext.blockFactory().newLongBlockBuilder(positionCount, true)) {
       position: for (int p = 0; p < positionCount; p++) {
-        if (datetimeBlock.isNull(p)) {
+        if (datetimeBlock.isNullOrLoneNullElement(p)) {
           result.appendNull();
           continue position;
         }

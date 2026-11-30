@@ -238,6 +238,11 @@ tests:
   - :qa:mixed-cluster:v8.9.2#yamlRestTest
   method: test {yaml=aggregations/terms/Unmapped doubles}
   issue: https://github.com/elastic/elasticsearch/issues/167957
+- class: org.elasticsearch.xpack.security.transport.netty4.SimpleSecurityNetty4ServerTransportTests
+  tasks:
+  - :x-pack:plugin:security:test
+  method: testTcpHandshakeTimeout
+  issue: https://github.com/elastic/elasticsearch/issues/168012
 
 # Examples:
 #

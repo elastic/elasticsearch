@@ -17,10 +17,12 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.ActionLoggingFields;
 import org.elasticsearch.index.ActionLoggingFieldsProvider;
 import org.elasticsearch.logging.Level;
+import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.ToXContent;
 import org.junit.Before;
+import org.mockito.ArgumentCaptor;
 
 import java.util.List;
 import java.util.Optional;
@@ -28,6 +30,7 @@ import java.util.Optional;
 import static org.hamcrest.Matchers.equalTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -108,6 +111,41 @@ public class QueryLoggerTests extends ESTestCase {
         interceptor.notifySinks(context);
 
         verify(writer).write(Level.INFO, randomMessage);
+    }
+
+    public void testVectorFormatSettingIsPassedToProducer() {
+        enableLogger();
+        when(producer.produce(any(), any(), any())).thenReturn(Optional.of(randomMessage()));
+
+        // elided is the default
+        assertThat(producedFormat(), equalTo("elided"));
+
+        updateVectorFormat("base64");
+        assertThat(producedFormat(), equalTo("base64"));
+
+        updateVectorFormat("array");
+        assertThat(producedFormat(), equalTo("array"));
+
+        // removing the setting restores the default
+        clusterSettings.applySettings(Settings.builder().put(QueryLogger.QUERY_LOGGER_ENABLED.getKey(), true).build());
+        assertThat(producedFormat(), equalTo("elided"));
+    }
+
+    private void updateVectorFormat(String format) {
+        clusterSettings.applySettings(
+            Settings.builder()
+                .put(QueryLogger.QUERY_LOGGER_ENABLED.getKey(), true)
+                .put(QueryLogger.QUERY_LOGGER_VECTOR_FORMAT.getKey(), format)
+                .build()
+        );
+    }
+
+    /** Logs a query and returns the vector format of the params the logger asked the producer to serialize with. */
+    private String producedFormat() {
+        ArgumentCaptor<ToXContent.Params> params = ArgumentCaptor.forClass(ToXContent.Params.class);
+        interceptor.notifySinks(new TestContext(100));
+        verify(producer, atLeastOnce()).produce(any(), any(), params.capture());
+        return params.getValue().param(VectorData.TOXCONTENT_FLOAT_VECTOR_FORMAT);
     }
 
     public void testSinkDescriptionNamesTheProducer() {

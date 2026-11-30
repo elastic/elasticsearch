@@ -44,7 +44,10 @@ public record VectorData(float[] floatVector, byte[] byteVector, String stringVe
         ARRAY,
         /** A base64 string of the big endian float bytes, about half the size of the array. */
         BASE64,
-        /** An empty array, for when the vector contents are not wanted, e.g. to keep logged queries small. */
+        /**
+         * An empty array (or empty string for an encoded string vector), for when the vector contents are not wanted,
+         * e.g. to keep logged queries small.
+         */
         ELIDED;
 
         public String paramValue() {
@@ -60,6 +63,11 @@ public record VectorData(float[] floatVector, byte[] byteVector, String stringVe
                     e
                 );
             }
+        }
+
+        static FloatFormat fromParams(Params params) {
+            String format = params.param(TOXCONTENT_FLOAT_VECTOR_FORMAT);
+            return format == null ? ARRAY : fromString(format);
         }
 
         private static String[] paramValues() {
@@ -180,9 +188,9 @@ public record VectorData(float[] floatVector, byte[] byteVector, String stringVe
 
     @Override
     public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
+        FloatFormat floatFormat = FloatFormat.fromParams(params);
         if (floatVector != null) {
-            String format = params.param(TOXCONTENT_FLOAT_VECTOR_FORMAT);
-            switch (format == null ? FloatFormat.ARRAY : FloatFormat.fromString(format)) {
+            switch (floatFormat) {
                 case BASE64 -> builder.value(DecodedVector.floatsToBase64(floatVector));
                 case ELIDED -> builder.startArray().endArray();
                 case ARRAY -> {
@@ -194,7 +202,8 @@ public record VectorData(float[] floatVector, byte[] byteVector, String stringVe
                 }
             }
         } else if (stringVector != null) {
-            builder.value(stringVector);
+            // an unresolved string may be a base64 encoded float vector, so it is elided with the float vectors
+            builder.value(floatFormat == FloatFormat.ELIDED ? "" : stringVector);
         } else {
             builder.value(HexFormat.of().formatHex(byteVector));
         }

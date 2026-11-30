@@ -14,6 +14,8 @@ import org.apache.lucene.analysis.core.KeywordTokenizer;
 import org.apache.lucene.analysis.core.WhitespaceTokenizer;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.IOUtils;
@@ -33,12 +35,14 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -63,6 +67,13 @@ public final class AnalysisRegistry implements Closeable {
     public static final String INDEX_ANALYSIS_ANALYZER = "index.analysis.analyzer";
     public static final String INDEX_ANALYSIS_TOKENIZER = "index.analysis.tokenizer";
 
+    /**
+     * Prefix of the name given to analysis components that are defined inline in a request (for example in an
+     * {@code _analyze} request) rather than in index settings. Index settings don't reserve this prefix, so factories
+     * must not use it to detect inline definitions; implement {@link DefinitionValidatingFactory} instead.
+     */
+    public static final String ANONYMOUS_COMPONENT_PREFIX = "__anonymous__";
+
     public static final String DEFAULT_ANALYZER_NAME = "default";
     public static final String DEFAULT_SEARCH_ANALYZER_NAME = "default_search";
     public static final String DEFAULT_SEARCH_QUOTED_ANALYZER_NAME = "default_search_quoted";
@@ -76,6 +87,26 @@ public final class AnalysisRegistry implements Closeable {
      */
     public static final FeatureFlag SHARED_ANALYZERS_FEATURE_FLAG = new FeatureFlag("shared_analyzers");
     private static final boolean SHARED_ANALYZERS_ENABLED = SHARED_ANALYZERS_FEATURE_FLAG.isEnabled();
+
+    /**
+     * Escape hatch: {@code false} makes subsequently built index analyzers private, as if the feature flag
+     * were off. Deliberately {@link Setting.Property#Dynamic}, not operator-only: it can only restore legacy
+     * per-index behavior (losing the memory dedup), so cluster admins may self-serve a rollback.
+     * <p>
+     * Only registered while {@link #SHARED_ANALYZERS_FEATURE_FLAG} is enabled.
+     * <p>
+     * Indices that are already open keep their shared analyzers. To drop sharing completely, close and reopen the
+     * affected indices or do a rolling restart (a persisted value is applied before indices are built on restart).
+     * Re-enabling does not re-share analyzers built while sharing was off.
+     */
+    public static final Setting<Boolean> SHARED_ANALYZERS_ENABLED_SETTING = Setting.boolSetting(
+        "indices.analysis.shared_analyzers.enabled",
+        true,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    private volatile boolean sharingEnabled = true;
 
     private final PrebuiltAnalysis prebuiltAnalysis;
     private final Map<String, Analyzer> cachedAnalyzer = new ConcurrentHashMap<>();
@@ -127,6 +158,10 @@ public final class AnalysisRegistry implements Closeable {
         // Written once by the builder thread before completing the future, so it is safely visible
         // to every thread that joins the future (and to shutdown, which runs after all builds).
         volatile NamedAnalyzer evictable;
+        // Set by the builder, before completing the future, when the build is degraded (see
+        // AnalysisRegistry#isDegraded). The entry is then removed from the cache, so its holders
+        // release it themselves rather than through the cache.
+        volatile boolean detached;
 
         /**
          * Acquire one additional reference if the entry is still live. Returns false if it has
@@ -154,6 +189,10 @@ public final class AnalysisRegistry implements Closeable {
 
     private final LongAdder cacheHits = new LongAdder();
     private final LongAdder cacheMisses = new LongAdder();
+
+    // Entries removed from their cache because their build was degraded (CacheEntry#detached) but still held by indices.
+    // Tracked so close() and assertNoCachedEntries() still see them. Whoever removes an entry from here closes it.
+    private final Set<CacheEntry> detachedEntries = ConcurrentHashMap.newKeySet();
 
     private final Environment environment;
     private final Map<String, AnalysisProvider<CharFilterFactory>> charFilters;
@@ -188,6 +227,20 @@ public final class AnalysisRegistry implements Closeable {
         );
     }
 
+    /**
+     * Tracks {@link #SHARED_ANALYZERS_ENABLED_SETTING}, applying its current value immediately.
+     */
+    public void watchSharingSetting(ClusterSettings clusterSettings) {
+        if (SHARED_ANALYZERS_ENABLED == false) {
+            return; // the setting is not registered without the feature flag
+        }
+        clusterSettings.initializeAndWatch(SHARED_ANALYZERS_ENABLED_SETTING, enabled -> this.sharingEnabled = enabled);
+    }
+
+    private boolean sharingActive() {
+        return SHARED_ANALYZERS_ENABLED && sharingEnabled;
+    }
+
     private static Settings getSettingsFromIndexSettings(IndexSettings indexSettings, String groupName) {
         Settings settings = indexSettings.getSettings().getAsSettings(groupName);
         if (settings.isEmpty()) {
@@ -213,7 +266,7 @@ public final class AnalysisRegistry implements Closeable {
         Function<String, AnalysisProvider<T>> prebuiltComponentProvider,
         BiFunction<String, IndexSettings, AnalysisProvider<T>> indexComponentProvider
     ) throws IOException {
-        if (nod.definition != null) {
+        if (nod.isInline()) {
             // custom component, so we build it from scratch
             String type = nod.definition.get("type");
             if (type == null) {
@@ -226,7 +279,10 @@ public final class AnalysisRegistry implements Closeable {
             if (settings == null) {
                 settings = NO_INDEX_SETTINGS;
             }
-            return factory.get(settings, environment, "__anonymous__" + type, nod.definition);
+            return validateInlineDefinition(
+                factory.get(settings, environment, ANONYMOUS_COMPONENT_PREFIX + type, nod.definition),
+                settings
+            );
         }
         if (settings == null) {
             // no index provided, so we use prebuilt analysis components
@@ -246,8 +302,22 @@ public final class AnalysisRegistry implements Closeable {
                 throw new IllegalArgumentException("failed to find " + componentType + " under [" + nod.name + "]");
             }
             Settings s = getSettingsFromIndexSettings(settings, "index.analysis." + componentType + "." + nod.name);
-            return factory.get(settings, environment, nod.name, s);
+            return validateIndexDefinition(factory.get(settings, environment, nod.name, s), settings);
         }
+    }
+
+    private static <T> T validateIndexDefinition(T component, IndexSettings settings) {
+        if (component instanceof DefinitionValidatingFactory v) {
+            v.validateIndexDefinition(settings);
+        }
+        return component;
+    }
+
+    private static <T> T validateInlineDefinition(T component, IndexSettings settings) {
+        if (component instanceof DefinitionValidatingFactory v) {
+            v.validateInlineDefinition(settings);
+        }
+        return component;
     }
 
     /**
@@ -296,7 +366,7 @@ public final class AnalysisRegistry implements Closeable {
     /**
      * @return number of unique cached analyzer instances (sharing target). Together with the total
      *         live references across {@code IndexAnalyzers} this gives the per-node sharing factor
-     *         (references / unique).
+     *         (references / unique). Excludes detached entries, which are not shared (see CacheEntry#detached).
      */
     public int analyzerCacheSize() {
         return analyzerCache.size();
@@ -319,7 +389,8 @@ public final class AnalysisRegistry implements Closeable {
      *         reference per analyzer cache entry it uses, so this is the numerator of the analyzer
      *         sharing factor (total references / {@link #analyzerCacheSize() unique entries}); a ratio
      *         of 1.0 means no sharing, higher means more indices share each instance. Keeping the
-     *         numerator and denominator over the same cache makes that ratio meaningful.
+     *         numerator and denominator over the same cache makes that ratio meaningful. Excludes detached
+     *         entries, like {@link #analyzerCacheSize()}.
      */
     public long totalReferences() {
         long total = 0;
@@ -347,17 +418,20 @@ public final class AnalysisRegistry implements Closeable {
      * should invoke it in {@code @After} to guard against regressions in their own setup or in
      * the code under test.
      *
-     * @throws AssertionError if any of the three caches still contains entries, with a message
-     *         enumerating the leaked recipes.
+     * @throws AssertionError if any of the three caches still contains entries, or a detached entry
+     *         is still held, with a message enumerating the leaked recipes.
      */
     public void assertNoCachedEntries() {
-        if (analyzerCache.isEmpty() && normalizerCache.isEmpty() && whitespaceNormalizerCache.isEmpty()) {
+        if (analyzerCache.isEmpty() && normalizerCache.isEmpty() && whitespaceNormalizerCache.isEmpty() && detachedEntries.isEmpty()) {
             return;
         }
         StringBuilder msg = new StringBuilder("AnalysisRegistry has cached entries that were never released:\n");
         leakedEntries(msg, "  analyzer", analyzerCache);
         leakedEntries(msg, "  normalizer", normalizerCache);
         leakedEntries(msg, "  whitespace-normalizer", whitespaceNormalizerCache);
+        for (CacheEntry e : detachedEntries) {
+            msg.append("  detached refCount=").append(e.refCount.get()).append('\n');
+        }
         throw new AssertionError(msg.toString());
     }
 
@@ -400,6 +474,11 @@ public final class AnalysisRegistry implements Closeable {
                             toClose.add(a);
                         }
                     }
+                }
+            }
+            for (CacheEntry entry : detachedEntries) {
+                if (detachedEntries.remove(entry) && entry.evictable != null) {
+                    toClose.add(entry.evictable);
                 }
             }
             IOUtils.close(toClose);
@@ -746,7 +825,7 @@ public final class AnalysisRegistry implements Closeable {
             if (type == null) {
                 throw new IllegalArgumentException("Unknown " + component + " type [" + typeName + "] for [" + name + "]");
             }
-            final T factory = type.get(settings, environment, name, currentSettings);
+            final T factory = validateIndexDefinition(type.get(settings, environment, name, currentSettings), settings);
             factories.put(name, factory);
 
         }
@@ -992,11 +1071,14 @@ public final class AnalysisRegistry implements Closeable {
         // analyzer's settings, BEFORE calling provider.build(). When the cache hits, we return the
         // shared analyzer without running provider.build() — which for synonym chains is the
         // expensive step that reads from the .synonyms system index or from the synonyms file.
-        // For inline _analyze calls (indexSettings == null), or when the sharing feature flag is
-        // disabled (release builds without the flag set), we bypass the cache entirely and build a
-        // fresh per-index analyzer.
-        if (indexSettings != null && SHARED_ANALYZERS_ENABLED) {
+        // For inline _analyze calls (indexSettings == null), or when sharing is inactive (feature
+        // flag or escape-hatch setting off), we bypass the cache and build a fresh per-index analyzer.
+        if (indexSettings != null && sharingActive()) {
             AnalyzerKey key = computeAnalyzerKey(analyzerFactory, analyzerSettings, tokenizers, charFilters, tokenFilters);
+            if (key == null) {
+                // Reloadable chain with a component whose key does not survive an in-place reload.
+                return buildNamedAnalyzer(context, name, analyzerFactory, tokenFilters, charFilters, tokenizers);
+            }
             CacheEntry cached = analyzerCache.get(key);
             if (cached != null) {
                 InternedAnalyzer acquired = acquireIfLive(key, cached, analyzerCache);
@@ -1144,6 +1226,13 @@ public final class AnalysisRegistry implements Closeable {
             // analyzers `raw` is INDEX-scoped so its close() cascades to the underlying analyzer,
             // whereas the INDICES `scoped` wrapper we hand out would not.
             entry.evictable = raw;
+            if (isDegraded(raw)) {
+                // A lenient fallback (e.g. a synonym map that tripped the circuit breaker) must not be served to
+                // indices built later, which may build the full analyzer. Concurrent joiners of this build keep it.
+                entry.detached = true;
+                detachedEntries.add(entry);
+                cache.remove(key, entry);
+            }
             entry.futureAnalyzer.complete(scoped);
         } else {
             // We adopted a sibling's entry — count as a coalesced hit, not a build.
@@ -1158,7 +1247,7 @@ public final class AnalysisRegistry implements Closeable {
      * entry has been retired. Used by the fast-path cache hit where the entry is already
      * (typically) materialized.
      */
-    private static InternedAnalyzer acquireIfLive(AnalyzerKey key, CacheEntry entry, Map<AnalyzerKey, CacheEntry> cache) {
+    private InternedAnalyzer acquireIfLive(AnalyzerKey key, CacheEntry entry, Map<AnalyzerKey, CacheEntry> cache) {
         if (entry.tryAcquire() == false) {
             return null;
         }
@@ -1172,7 +1261,7 @@ public final class AnalysisRegistry implements Closeable {
      * RuntimeException — the cache entry has already been removed by the failing builder, so a
      * retry will rebuild.
      */
-    private static InternedAnalyzer materialize(AnalyzerKey key, CacheEntry entry, Map<AnalyzerKey, CacheEntry> cache) {
+    private InternedAnalyzer materialize(AnalyzerKey key, CacheEntry entry, Map<AnalyzerKey, CacheEntry> cache) {
         NamedAnalyzer analyzer;
         try {
             analyzer = entry.futureAnalyzer.join();
@@ -1191,7 +1280,33 @@ public final class AnalysisRegistry implements Closeable {
             }
             throw new RuntimeException(cause);
         }
+        if (entry.detached) {
+            return new InternedAnalyzer(analyzer, () -> releaseDetached(key, entry));
+        }
         return new InternedAnalyzer(analyzer, () -> releaseFromCache(key, entry, cache));
+    }
+
+    /**
+     * Whether a freshly built analyzer holds a filter that fell back after a lenient load failed. A
+     * {@link ReloadableCustomAnalyzer} retries such a load itself and must stay shared so reloads reach
+     * every sharer, so only other analyzers count.
+     */
+    private static boolean isDegraded(NamedAnalyzer analyzer) {
+        return analyzer.analyzer() instanceof CustomAnalyzer custom
+            && Arrays.stream(custom.getComponents().getTokenFilters()).anyMatch(TokenFilterFactory::isDegraded);
+    }
+
+    /** Releases a reference on an entry no longer in the cache, closing its analyzer with the last one. */
+    private void releaseDetached(AnalyzerKey key, CacheEntry entry) {
+        // Skip the close if close() already claimed the entry.
+        if (entry.refCount.decrementAndGet() > 0 || detachedEntries.remove(entry) == false) {
+            return;
+        }
+        try {
+            entry.evictable.close();
+        } catch (Exception e) {
+            logger.debug(() -> "failed to close detached analyzer [" + key + "]", e);
+        }
     }
 
     /**
@@ -1234,6 +1349,11 @@ public final class AnalysisRegistry implements Closeable {
         });
     }
 
+    /**
+     * Derives the cache key for one analyzer recipe, or {@code null} when the analyzer must not be
+     * shared at all (a reloadable chain containing a filter whose key does not survive an in-place
+     * reload).
+     */
     private static AnalyzerKey computeAnalyzerKey(
         AnalyzerProvider<?> provider,
         Settings analyzerSettings,
@@ -1253,10 +1373,18 @@ public final class AnalysisRegistry implements Closeable {
                 .stream()
                 .map(n -> sharingKey(charFilterFactories.get(n)))
                 .toList();
-            List<Object> tokenFilterKeys = recipeSettings.getAsList("filter")
+            List<TokenFilterFactory> chainTokenFilters = recipeSettings.getAsList("filter")
                 .stream()
-                .map(n -> sharingKey(tokenFilterFactories.get(n)))
+                .map(tokenFilterFactories::get)
                 .toList();
+            // A chain with any SEARCH_TIME filter becomes a ReloadableCustomAnalyzer, rebuilt in place from
+            // current resource state on reload. Sharing one is only sound when every filter's key stays true
+            // across that rebuild (see TokenFilterFactory#sharingKeyStableOnReload); otherwise build privately.
+            if (chainTokenFilters.stream().anyMatch(f -> f != null && f.getAnalysisMode() == AnalysisMode.SEARCH_TIME)
+                && chainTokenFilters.stream().anyMatch(f -> f != null && f.sharingKeyStableOnReload() == false)) {
+                return null;
+            }
+            List<Object> tokenFilterKeys = chainTokenFilters.stream().map(AnalysisRegistry::sharingKey).toList();
             int gap = recipeSettings.getAsInt("position_increment_gap", TextFieldMapper.Defaults.POSITION_INCREMENT_GAP);
             // offset_gap is baked per-index into the (Reloadable)CustomAnalyzer just like the
             // position gap, so it must be part of the key or indices differing only in offset_gap
@@ -1351,10 +1479,15 @@ public final class AnalysisRegistry implements Closeable {
         }
         // Check-then-build, mirroring {@link #produceAnalyzer}. The tokenizer map is intentionally
         // empty in the key derivation: keyword vs whitespace normalizers use separate caches
-        // (passed in), so they cannot collide despite sharing the recipe. When the sharing feature
-        // flag is disabled we build a fresh per-index normalizer and never touch the cache.
-        if (indexSettings != null && SHARED_ANALYZERS_ENABLED) {
+        // (passed in), so they cannot collide despite sharing the recipe. When sharing is inactive
+        // we build a fresh per-index normalizer and never touch the cache.
+        if (indexSettings != null && sharingActive()) {
             AnalyzerKey key = computeAnalyzerKey(normalizerFactory, normalizerSettings, Map.of(), charFilters, tokenFilters);
+            if (key == null) {
+                // Unreachable for normalizers today (no SEARCH_TIME normalizer filters), but mirror produceAnalyzer.
+                normalizers.put(name, buildNamedNormalizer(name, normalizerFactory, tokenizerFactory, tokenFilters, charFilters));
+                return;
+            }
             CacheEntry cached = cache.get(key);
             if (cached != null) {
                 InternedAnalyzer acquired = acquireIfLive(key, cached, cache);
@@ -1385,7 +1518,9 @@ public final class AnalysisRegistry implements Closeable {
         if (normalizerFactory instanceof CustomNormalizerProvider) {
             ((CustomNormalizerProvider) normalizerFactory).build(tokenizerFactory, charFilters, tokenFilters);
         }
-        Analyzer normalizerF = normalizerFactory.get();
+        Analyzer normalizerF = normalizerFactory instanceof LowercaseNormalizerProvider lowercase
+            ? lowercase.build(tokenizerFactory)
+            : normalizerFactory.get();
         if (normalizerF == null) {
             throw new IllegalArgumentException("normalizer [" + normalizerFactory.name() + "] created null normalizer");
         }

@@ -481,6 +481,118 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         sameRows("WHERE k == \"x\" AND a > 10 AND a * b > 400");
     }
 
+    public void testAnEvalOverTwoFieldsBeforeAStats() {
+        samePipeline("WHERE a > b | EVAL x = a + b | STATS c = COUNT(*), s = SUM(x)");
+    }
+
+    public void testAnEvalAndAFieldTheStatsReadsToo() {
+        samePipeline("WHERE a > b | EVAL x = a + b | STATS s = SUM(x), m = MAX(a), t = SUM(b)");
+    }
+
+    public void testAFieldOnlyTheEvalReadsAndTheStatsReadsToo() {
+        samePipeline("WHERE a > b | EVAL x = id + 1 | STATS s = SUM(x), m = MAX(id)");
+    }
+
+    public void testAnEvalBesideALuceneQuery() {
+        samePipeline("WHERE k == \"x\" AND a > b | EVAL x = a + b | STATS s = SUM(x)");
+    }
+
+    public void testAnEvalOverNullsAndMultivalues() {
+        samePipeline("WHERE a > b | EVAL x = mv + 1, y = a - b | STATS sx = SUM(x), cx = COUNT(x), sy = SUM(y)");
+    }
+
+    public void testADivisionByZeroInAnEvalIsNull() {
+        samePipeline("WHERE a > b | EVAL x = a / (a - a) | STATS c = COUNT(x), n = COUNT(*)");
+    }
+
+    public void testSeveralAliasesOfOneEval() {
+        samePipeline("WHERE a > b | EVAL x = a + 1, y = b * 2 | STATS sx = SUM(x), sy = SUM(y)");
+    }
+
+    public void testAnEvalThatShadowsAField() {
+        samePipeline("WHERE a > b | EVAL a = a + 100 | STATS s = SUM(a), c = COUNT(*)");
+    }
+
+    public void testAnEvalBeforeAGroupedStats() {
+        samePipeline("WHERE a > b | EVAL x = a + b | STATS s = SUM(x), c = COUNT(*) BY k | SORT k");
+    }
+
+    public void testAnEvalBeforeATopN() {
+        samePipeline("WHERE a > b | EVAL x = a * b | SORT x DESC, id | LIMIT 20 | KEEP id, x");
+    }
+
+    public void testAnEvalThatComputesAKeyword() {
+        samePipeline("WHERE a > b | EVAL u = TO_UPPER(k) | STATS c = COUNT(*) BY u | SORT u");
+    }
+
+    public void testAnEvalThatFieldExtractionRunsAsABlockLoaderFunction() {
+        samePipeline("WHERE a > b | EVAL n = LENGTH(k) | STATS s = SUM(n)");
+    }
+
+    public void testAnEvalOverRowsThatNeverPass() {
+        samePipeline("WHERE a > b AND a < b | EVAL x = a + b | STATS c = COUNT(x), s = SUM(x)");
+    }
+
+    public void testAnEvalOverEveryRow() {
+        samePipeline("WHERE a >= 0 AND b >= 0 AND a + b >= 0 | EVAL x = a + b | STATS c = COUNT(*), s = SUM(x)");
+    }
+
+    public void testAFilterOverAnEvalAboveTheSource() {
+        samePipeline("WHERE a > b | EVAL x = a + b | WHERE x > 40 | STATS c = COUNT(*), s = SUM(x)");
+    }
+
+    public void testASecondEvalOverTheFirst() {
+        samePipeline("WHERE a > b | EVAL x = a + b | EVAL y = x * 2 | STATS s = SUM(y)");
+    }
+
+    public void testTheSourceComputesTheEval() {
+        String query = "FROM " + INDEX + " | WHERE a > b | EVAL x = a + b | SORT x DESC, id | LIMIT 20 | KEEP id, x";
+        assertTrue(operators(query, false).stream().anyMatch(operator -> operator.startsWith("EvalOperator")));
+        List<String> withTheTree = operators(query, true);
+        assertTrue(withTheTree.stream().anyMatch(operator -> operator.startsWith("LuceneSourceOperator")));
+        assertTrue(withTheTree.stream().noneMatch(operator -> operator.startsWith("EvalOperator")));
+    }
+
+    public void testAFilterFreeEvalBeforeAStats() {
+        samePipeline("EVAL x = a + b | STATS c = COUNT(*), s = SUM(x), m = MAX(a)");
+    }
+
+    public void testAFilterFreeEvalBeforeAGroupedStats() {
+        samePipeline("EVAL x = a + b | STATS s = SUM(x), c = COUNT(*) BY k | SORT k");
+    }
+
+    public void testAFilterFreeEvalOverNullsAndMultivalues() {
+        samePipeline("EVAL x = mv + 1, y = a - b | STATS sx = SUM(x), cx = COUNT(x), sy = SUM(y)");
+    }
+
+    public void testADivisionByZeroInAFilterFreeEvalIsNull() {
+        samePipeline("EVAL x = a / (a - a) | STATS c = COUNT(x), n = COUNT(*)");
+    }
+
+    public void testAFilterFreeEvalBesideALuceneQuery() {
+        samePipeline("WHERE k == \"x\" | EVAL x = a + b | STATS s = SUM(x), m = MAX(id)");
+    }
+
+    public void testAFilterFreeEvalBeforeATopN() {
+        samePipeline("EVAL x = a * b | SORT x DESC, id | LIMIT 20 | KEEP id, x");
+    }
+
+    public void testACountAboveAFilterFreeEvalIsUnchanged() {
+        samePipeline("EVAL x = a + b | STATS c = COUNT(*)");
+    }
+
+    public void testAFilterFreeEvalOverDeletedDocs() {
+        assertCountSource("EVAL x = a + b | STATS c = COUNT(*), s = SUM(x)", false);
+    }
+
+    public void testTheSourceComputesAFilterFreeEval() {
+        String query = "FROM " + INDEX + " | EVAL x = a + b | STATS s = SUM(x)";
+        assertTrue(operators(query, false).stream().anyMatch(operator -> operator.startsWith("EvalOperator")));
+        List<String> withThePass = operators(query, true);
+        assertTrue(withThePass.stream().anyMatch(operator -> operator.startsWith("LuceneSourceOperator")));
+        assertTrue(withThePass.stream().noneMatch(operator -> operator.startsWith("EvalOperator")));
+    }
+
     public void testNestedDocsAreNotReturnedByAFilterTheSourceEvaluates() {
         String nested = "nested_docs";
         client().admin()
@@ -531,6 +643,65 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         List<List<Object>> expected = List.of(List.of(Math.min(7L, matching)));
         assertThat(rows(query, false), equalTo(expected));
         assertThat(rows(query, true), equalTo(expected));
+    }
+
+    /**
+     * Random pipelines over the fields of the index: comparisons, arithmetic that can divide by zero, null checks, keyword functions,
+     * multivalued and missing fields, and nested {@code AND}, {@code OR} and {@code NOT}, alone, behind an {@code EVAL} or in front of
+     * a {@code COUNT}. With the pass each returns the rows it returns without, and raises no warning it does not raise without.
+     */
+    public void testRandomPipelinesMatchTheSeparateOperators() throws Exception {
+        for (int i = 0; i < 25; i++) {
+            String query = "FROM " + INDEX + " | " + randomPipeline();
+            assertThat(query, rows(query, true), equalTo(rows(query, false)));
+            assertThat(query, warnings(query, true), everyItem(is(in(warnings(query, false)))));
+        }
+    }
+
+    private static String randomPipeline() {
+        return switch (between(0, 2)) {
+            case 0 -> "WHERE " + randomPredicate(3, List.of()) + " | KEEP id | SORT id | LIMIT 1000";
+            case 1 -> "EVAL c = " + randomNumber(2, List.of()) + " | WHERE " + randomPredicate(3, List.of("c")) + " | KEEP id, c | SORT id";
+            case 2 -> "WHERE " + randomPredicate(3, List.of()) + " | STATS n = COUNT(*)";
+            default -> throw new AssertionError();
+        };
+    }
+
+    private static String randomPredicate(int depth, List<String> computed) {
+        if (depth > 0 && randomBoolean()) {
+            return switch (between(0, 2)) {
+                case 0 -> "(" + randomPredicate(depth - 1, computed) + " AND " + randomPredicate(depth - 1, computed) + ")";
+                case 1 -> "(" + randomPredicate(depth - 1, computed) + " OR " + randomPredicate(depth - 1, computed) + ")";
+                case 2 -> "NOT (" + randomPredicate(depth - 1, computed) + ")";
+                default -> throw new AssertionError();
+            };
+        }
+        return switch (between(0, 4)) {
+            case 0 -> randomNumber(1, computed) + randomFrom(" > ", " >= ", " < ", " <= ", " == ", " != ") + randomNumber(1, computed);
+            case 1 -> randomNumber(1, computed) + randomFrom(" IS NULL", " IS NOT NULL");
+            case 2 -> "k " + randomFrom("== \"x\"", "!= \"zz\"", "IN (\"x\", \"wwww\")", "LIKE \"w*\"", "IS NULL", "IS NOT NULL");
+            case 3 -> "STARTS_WITH(k, \"w\")";
+            case 4 -> "LENGTH(k) " + randomFrom("> 1", "== 2");
+            default -> throw new AssertionError();
+        };
+    }
+
+    private static String randomNumber(int depth, List<String> computed) {
+        if (depth > 0 && randomBoolean()) {
+            return switch (between(0, 2)) {
+                case 0 -> "("
+                    + randomNumber(depth - 1, computed)
+                    + randomFrom(" + ", " - ", " * ", " / ", " % ")
+                    + randomNumber(depth - 1, computed)
+                    + ")";
+                case 1 -> "ABS(" + randomNumber(depth - 1, computed) + ")";
+                case 2 -> "COALESCE(" + randomNumber(depth - 1, computed) + ", " + between(0, 50) + ")";
+                default -> throw new AssertionError();
+            };
+        }
+        List<String> leaves = new ArrayList<>(List.of("a", "b", "mv", "id", Integer.toString(between(0, 50))));
+        leaves.addAll(computed);
+        return randomFrom(leaves);
     }
 
     public void testAConjunctNeverRaisesAWarningTheSeparateFilterDoesNot() throws Exception {
@@ -721,6 +892,12 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
             getValuesList(response).forEach(rows::add);
             return rows;
         }
+    }
+
+    private void samePipeline(String pipeline) {
+        String query = "FROM " + INDEX + " | " + pipeline;
+        List<List<Object>> expected = rows(query, false);
+        assertThat(rows(query, true), equalTo(expected));
     }
 
     private List<List<Object>> rows(String query, boolean pass) {

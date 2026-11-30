@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LoadNestedFro
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushCountByKeywordToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushCountQueryAndTagsToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushCountToSourcePass;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushEvalToSourcePass;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushExpressionsToFieldLoad;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushFiltersToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushLimitToExternalSource;
@@ -123,6 +124,7 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
             "Push residual filter to source",
             Limiter.ONCE,
             new PushResidualToSourcePass(),
+            new PushEvalToSourcePass(),
             new PushLimitToSource(),
             new PushCountToSourcePass()
         );

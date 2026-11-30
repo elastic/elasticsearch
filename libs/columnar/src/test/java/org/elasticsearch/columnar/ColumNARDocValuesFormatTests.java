@@ -29,12 +29,16 @@ import org.elasticsearch.columnar.numeric.NumericBinaryPayload;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.numeric.NumericPipelineSelector;
 import org.elasticsearch.columnar.string.DictionaryPolicy;
+import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.columnar.string.SummaryPolicy;
 import org.elasticsearch.lucene.store.DocValuesDiskUsage;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
@@ -105,7 +109,7 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
         final BytesRefBuilder builder = new BytesRefBuilder();
         final IndexWriterConfig config = new IndexWriterConfig().setCodec(ColumnarTestUtils.columnarCodec(format))
             .setUseCompoundFile(false);
-        final String padding = "x".repeat(150);
+        long nextSorted = 0;
         try (IndexWriter writer = new IndexWriter(dir, config)) {
             for (int doc = 0; doc < 4000; doc++) {
                 final Document document = new Document();
@@ -117,8 +121,14 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
                     document.add(new Field("long_sparse", BytesRef.deepCopyOf(NumericBinaryPayload.encode(values, 2, builder)), type));
                 }
                 document.add(new Field("string_few_terms", ColumnarTestUtils.stringPayload(randomFrom("head", "torso", "tail")), type));
-                final String sorted = String.format(Locale.ROOT, "value-%08d-%s", doc, padding);
-                document.add(new Field(PLAIN_SORTED_FIELD, ColumnarTestUtils.stringPayload(sorted), type));
+                // Values of differing lengths, and several in a document, so the column has lengths and slot addressing.
+                final List<BytesRef> slots = new ArrayList<>();
+                for (int slot = between(1, 3); slot > 0; slot--) {
+                    final String padding = "x".repeat(between(40, 240));
+                    slots.add(new BytesRef(String.format(Locale.ROOT, "value-%08d-%s", nextSorted++, padding)));
+                }
+                final BytesRef payload = BytesRef.deepCopyOf(new StringBinaryPayload.Builder().encode(slots));
+                document.add(new Field(PLAIN_SORTED_FIELD, payload, type));
                 writer.addDocument(document);
             }
             writer.commit();
@@ -145,9 +155,11 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
     private static final class DiskUsageTotals implements DocValuesDiskUsage.Visitor {
         long attributedBytes;
         long skipperBytes;
+        final Map<String, Long> dataComponents = new HashMap<>();
 
         @Override
         public void docValuesData(String component, long bytes) {
+            dataComponents.merge(component, bytes, Long::sum);
             attributedBytes += bytes;
         }
 
@@ -196,6 +208,8 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
                     assertThat(field, fieldTotals.attributedBytes, greaterThan(0L));
                     if (field.equals(PLAIN_SORTED_FIELD)) {
                         assertThat("the plain column has a skipper", fieldTotals.skipperBytes, greaterThan(0L));
+                        assertThat("the plain column has lengths", fieldTotals.dataComponents.get("lengths"), greaterThan(0L));
+                        assertThat("the plain column has slot addressing", fieldTotals.dataComponents.get("addressing"), greaterThan(0L));
                     }
                     totals.attributedBytes += fieldTotals.attributedBytes;
                 }

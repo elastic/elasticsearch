@@ -160,7 +160,10 @@ public class AnyParamGroupingParserTests extends ESTestCase {
     public void testNameOfADroppedKeyIsRejectedAsAName() {
         for (String command : List.of("KEEP ??g", "DROP ??g", "RENAME a AS ??g", "EVAL ??g = 1", "KEEP t.??g")) {
             String query = "FROM t | STATS c = COUNT(*) BY ??g | " + command;
-            ParsingException e = expectThrows(ParsingException.class, () -> TEST_PARSER.parseQuery(query, params(paramAsConstant("g", ANY))));
+            ParsingException e = expectThrows(
+                ParsingException.class,
+                () -> TEST_PARSER.parseQuery(query, params(paramAsConstant("g", ANY)))
+            );
             assertThat(query, e.getMessage(), containsString("as an identifier or pattern"));
             assertThat(query, e.getMessage(), not(containsString("dropped BY key")));
         }

@@ -580,11 +580,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testUnpromotableRegisterCommitForRecoveryTracksAllBlobsPessimisticallyAndWaitsUntilShardStarts
   issue: https://github.com/elastic/elasticsearch/issues/162175
-- class: org.elasticsearch.xpack.stateless.recovery.IndexingShardRelocationSourceThrottleIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testSourceNodeShutdown
-  issue: https://github.com/elastic/elasticsearch/issues/162540
 - class: org.elasticsearch.painless.heappressure.RuntimeFieldHighlightHeapPressureIT
   tasks:
   - :modules:lang-painless:heapPressureTest
@@ -758,11 +753,6 @@ tests:
   - :x-pack:plugin:esql:compute:test
   method: testSourcesFinishedUnregistersSink
   issue: https://github.com/elastic/elasticsearch/issues/165591
-- class: org.elasticsearch.xpack.stateless.commits.StatelessFileDeletionIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testDeleteIndexAfterRecovery
-  issue: https://github.com/elastic/elasticsearch/issues/167803
 - class: org.elasticsearch.xpack.ml.integration.TestFeatureResetIT
   tasks:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest

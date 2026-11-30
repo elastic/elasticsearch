@@ -384,8 +384,8 @@ public class NativePrivilegeStoreCacheTests extends SecuritySingleNodeTestCase {
     /**
      * Deleting an application privilege that does not exist changes nothing, so it must not clear the role cache: a cached
      * role whose backing document is gone keeps working, where a real privilege change would evict it (see
-     * {@link #testRolesCacheIsClearedWhenPrivilegesIsChanged}). This also guards against no-op deletes, which only require
-     * the scoped manage privilege for one application, being usable to force cluster-wide role cache clears.
+     * {@link #testRolesCacheIsClearedWhenPrivilegesIsChanged}). This keeps retried deletes that find nothing from repeatedly
+     * clearing the role cache on every node.
      */
     public void testRolesCacheIsNotClearedWhenNothingWasDeleted() {
         final Client client = client();

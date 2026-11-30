@@ -1,5 +1,8 @@
 area: Authorization
 issues: []
 pr: 165671
-summary: Scope privilege cache clears to actual changes
+summary: |-
+  Scope privilege cache clears to actual changes.
+  With `search.allow_expensive_queries` set to `false`, application name patterns in the get privileges API other than an exact name or a trailing `*` are now treated as literal names, matching the behavior with default settings.
+  Application privilege PUT and DELETE now handle application names that contain `:` correctly. Previously a successful DELETE could return 404 and a PUT could clear the cache for the wrong application.
 type: enhancement

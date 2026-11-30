@@ -869,6 +869,102 @@ decay_result:double
 ;
 
 ###############################################
+# exp and gauss with an offset and a non-default decay of 0.25. Where (d - offset) / scale = 1.5, exp is 0.25 ^ 1.5
+# and gauss is 0.25 ^ 2.25.
+#
+
+longWithOffsetAndDecay
+required_capability: decay_function
+
+// (|25e9 - 10e9| - 3e9) / 8e9 = 1.5
+ROW value = 25000000000
+| EVAL exp_result = round(decay(value, 10000000000, 8000000000, {"offset": 3000000000, "decay": 0.25, "type": "exp"}), 7)
+| EVAL gauss_result = round(decay(value, 10000000000, 8000000000, {"offset": 3000000000, "decay": 0.25, "type": "gauss"}), 7)
+| KEEP exp_result, gauss_result;
+
+exp_result:double | gauss_result:double
+0.125             | 0.0441942
+;
+
+unsignedLongWithOffsetAndDecay
+required_capability: decay_function_unsigned_long
+
+// (|12e18 - 10e18| - 5e17) / 1e18 = 1.5; every value is exact as a double
+ROW value = 12000000000000000000::unsigned_long
+| EVAL exp_result = round(decay(value, 10000000000000000000::unsigned_long, 1000000000000000000, {"offset": 500000000000000000, "decay": 0.25, "type": "exp"}), 7)
+| EVAL gauss_result = round(decay(value, 10000000000000000000::unsigned_long, 1000000000000000000, {"offset": 500000000000000000, "decay": 0.25, "type": "gauss"}), 7)
+| KEEP exp_result, gauss_result;
+
+exp_result:double | gauss_result:double
+0.125             | 0.0441942
+;
+
+doubleWithOffsetAndDecay
+required_capability: decay_function
+
+// (|5.5 - 1.25| - 0.5) / 2.5 = 1.5
+ROW value = 5.5
+| EVAL exp_result = round(decay(value, 1.25, 2.5, {"offset": 0.5, "decay": 0.25, "type": "exp"}), 7)
+| EVAL gauss_result = round(decay(value, 1.25, 2.5, {"offset": 0.5, "decay": 0.25, "type": "gauss"}), 7)
+| KEEP exp_result, gauss_result;
+
+exp_result:double | gauss_result:double
+0.125             | 0.0441942
+;
+
+cartesianPointWithOffsetAndDecay
+required_capability: decay_function
+
+// distance 5, (5 - 0.5) / 3 = 1.5
+ROW value = TO_CARTESIANPOINT("POINT(3 4)")
+| EVAL exp_result = round(decay(value, TO_CARTESIANPOINT("POINT(0 0)"), 3.0, {"offset": 0.5, "decay": 0.25, "type": "exp"}), 7)
+| EVAL gauss_result = round(decay(value, TO_CARTESIANPOINT("POINT(0 0)"), 3.0, {"offset": 0.5, "decay": 0.25, "type": "gauss"}), 7)
+| KEEP exp_result, gauss_result;
+
+exp_result:double | gauss_result:double
+0.125             | 0.0441942
+;
+
+geoPointWithOffsetAndDecay
+required_capability: decay_geo_point_origin_lat_lon_fix
+
+// Paris to London is 343530.338 m, so (d - 50km) / 200km = 1.4676517
+ROW value = TO_GEOPOINT("POINT(-0.1276 51.5072)")
+| EVAL exp_result = round(decay(value, TO_GEOPOINT("POINT(2.3522 48.8566)"), "200km", {"offset": "50km", "decay": 0.25, "type": "exp"}), 7)
+| EVAL gauss_result = round(decay(value, TO_GEOPOINT("POINT(2.3522 48.8566)"), "200km", {"offset": "50km", "decay": 0.25, "type": "gauss"}), 7)
+| KEEP exp_result, gauss_result;
+
+exp_result:double | gauss_result:double
+0.1307331         | 0.0504849
+;
+
+datetimeWithOffsetAndDecay
+required_capability: decay_function
+
+// (15 hours - 3 hours) / 8 hours = 1.5
+ROW value = TO_DATETIME("2023-01-01T15:00:00Z")
+| EVAL exp_result = round(decay(value, TO_DATETIME("2023-01-01T00:00:00Z"), 8 hours, {"offset": 3 hours, "decay": 0.25, "type": "exp"}), 7)
+| EVAL gauss_result = round(decay(value, TO_DATETIME("2023-01-01T00:00:00Z"), 8 hours, {"offset": 3 hours, "decay": 0.25, "type": "gauss"}), 7)
+| KEEP exp_result, gauss_result;
+
+exp_result:double | gauss_result:double
+0.125             | 0.0441942
+;
+
+dateNanosWithOffsetAndDecay
+required_capability: decay_function
+
+// (15 hours - 3 hours) / 8 hours = 1.5
+ROW value = TO_DATE_NANOS("2023-01-01T15:00:00Z")
+| EVAL exp_result = round(decay(value, TO_DATE_NANOS("2023-01-01T00:00:00Z"), 8 hours, {"offset": 3 hours, "decay": 0.25, "type": "exp"}), 7)
+| EVAL gauss_result = round(decay(value, TO_DATE_NANOS("2023-01-01T00:00:00Z"), 8 hours, {"offset": 3 hours, "decay": 0.25, "type": "gauss"}), 7)
+| KEEP exp_result, gauss_result;
+
+exp_result:double | gauss_result:double
+0.125             | 0.0441942
+;
+
+###############################################
 # nulls and multivalues
 #
 

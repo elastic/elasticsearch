@@ -814,8 +814,9 @@ class KibanaOwnedReservedRoleDescriptors {
                         "indices:admin/data_stream/lifecycle/put"
                     )
                     .build(),
-                // Nightshift detection engine. Kibana system user manages the engine's own state index and
-                // signals data stream, which hold no customer data.
+                // Nightshift detection engine. Kibana system user manages the engine's activity log and run
+                // summaries data streams, which hold no customer data. Kibana doesn't write to them yet; the
+                // detection engine that does is coming next.
                 RoleDescriptor.IndicesPrivileges.builder()
                     .indices(".nightshift-detection_engine-*")
                     .privileges(

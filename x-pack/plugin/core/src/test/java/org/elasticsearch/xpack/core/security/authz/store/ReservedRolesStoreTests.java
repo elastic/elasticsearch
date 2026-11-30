@@ -1705,8 +1705,8 @@ public class ReservedRolesStoreTests extends ESTestCase {
             );
         });
 
-        // Nightshift detection engine: kibana_system manages the engine's own state index and signals data
-        // stream, with the same grant as significant events.
+        // Nightshift detection engine: kibana_system manages the engine's activity log and run summaries
+        // data streams, with the same grant as significant events.
         Arrays.asList(".nightshift-detection_engine-" + randomAlphaOfLength(randomIntBetween(0, 13))).forEach((index) -> {
             final IndexAbstraction indexAbstraction = mockIndexAbstraction(index);
 

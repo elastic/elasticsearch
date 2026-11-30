@@ -185,12 +185,12 @@ public class EsqlDataExtractor implements DataExtractor {
             return new Result(searchInterval, Optional.empty(), List.of());
         }
 
-        QueryBuilder timeFilter = buildRequestFilter();
+        QueryBuilder requestFilter = buildRequestFilter();
 
         String orderedQuery = EsqlDataExtractorQueryUtils.buildOrderedQuery(context.esqlQuery());
 
         long startMs = client.threadPool().relativeTimeInMillis();
-        try (EsqlQueryResponse response = runQueryWithSingleRetry(orderedQuery, timeFilter, timeFieldParam())) {
+        try (EsqlQueryResponse response = runQueryWithSingleRetry(orderedQuery, requestFilter, timeFieldParam())) {
             long durationMs = client.threadPool().relativeTimeInMillis() - startMs;
             timingStatsReporter.reportSearchDuration(TimeValue.timeValueMillis(durationMs));
             Optional<InputStream> data = Optional.empty();
@@ -223,13 +223,13 @@ public class EsqlDataExtractor implements DataExtractor {
         }
     }
 
-    private EsqlQueryResponse runQueryWithSingleRetry(String query, QueryBuilder timeFilter, List<EsqlQueryParam> params) {
-        return EsqlQueryRunner.runWithSingleRetry(syncQueryRunner, query, timeFilter, params, () -> isCancelled, context.jobId());
+    private EsqlQueryResponse runQueryWithSingleRetry(String query, QueryBuilder requestFilter, List<EsqlQueryParam> params) {
+        return EsqlQueryRunner.runWithSingleRetry(syncQueryRunner, query, requestFilter, params, () -> isCancelled, context.jobId());
     }
 
-    private EsqlQueryResponse executeDefaultSyncQuery(String orderedQuery, QueryBuilder timeFilter, List<EsqlQueryParam> params) {
+    private EsqlQueryResponse executeDefaultSyncQuery(String orderedQuery, QueryBuilder requestFilter, List<EsqlQueryParam> params) {
         return execute(
-            EsqlQueryExecutor.newRequest(client, orderedQuery, timeFilter, params, context.projectRouting(), ExecutionMetadata.CCS_ONLY)
+            EsqlQueryExecutor.newRequest(client, orderedQuery, requestFilter, params, context.projectRouting(), ExecutionMetadata.CCS_ONLY)
         );
     }
 

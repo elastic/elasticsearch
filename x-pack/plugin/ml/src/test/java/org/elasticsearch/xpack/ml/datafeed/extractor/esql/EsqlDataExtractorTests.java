@@ -285,7 +285,10 @@ public class EsqlDataExtractorTests extends ESTestCase {
 
         extractor.next();
 
-        assertThat(extractor.capturedTimeFilter, equalTo(new RangeQueryBuilder("timestamp").gte(1000L).lt(2000L).format("epoch_millis")));
+        assertThat(
+            extractor.capturedRequestFilter,
+            equalTo(new RangeQueryBuilder("timestamp").gte(1000L).lt(2000L).format("epoch_millis"))
+        );
     }
 
     public void testMultiValuedEmittedTimeShouldFailWholeBatchOnNext() {
@@ -396,7 +399,7 @@ public class EsqlDataExtractorTests extends ESTestCase {
         QueryBuilder expectedFilter = new RangeQueryBuilder(TIME_FIELD).gte(1000L).lt(2000L).format("epoch_millis");
         List<EsqlQueryParam> expectedParams = List.of(new EsqlQueryParam("timeField", TIME_FIELD, IDENTIFIER));
         assertThat(extractor.capturedQueries, equalTo(List.of(expectedQuery, expectedQuery)));
-        assertThat(extractor.capturedTimeFilters, equalTo(List.of(expectedFilter, expectedFilter)));
+        assertThat(extractor.capturedRequestFilters, equalTo(List.of(expectedFilter, expectedFilter)));
         assertThat(extractor.capturedParameterLists, equalTo(List.of(expectedParams, expectedParams)));
     }
 
@@ -494,7 +497,7 @@ public class EsqlDataExtractorTests extends ESTestCase {
 
         extractor.next();
 
-        assertThat(extractor.capturedTimeFilter, equalTo(new RangeQueryBuilder(TIME_FIELD).gte(1000L).lt(2000L).format("epoch_millis")));
+        assertThat(extractor.capturedRequestFilter, equalTo(new RangeQueryBuilder(TIME_FIELD).gte(1000L).lt(2000L).format("epoch_millis")));
         assertThat(extractor.capturedParams, equalTo(List.of(new EsqlQueryParam("timeField", TIME_FIELD, IDENTIFIER))));
     }
 
@@ -505,7 +508,7 @@ public class EsqlDataExtractorTests extends ESTestCase {
 
         extractor.next();
 
-        assertThat(extractor.capturedTimeFilter, equalTo(expectedFilter(1000L, 2000L, extra)));
+        assertThat(extractor.capturedRequestFilter, equalTo(expectedFilter(1000L, 2000L, extra)));
     }
 
     public void testSummaryShouldCombineTheExtraFilterWithTheTimeRange() {
@@ -520,7 +523,7 @@ public class EsqlDataExtractorTests extends ESTestCase {
 
         extractor.getSummary();
 
-        assertThat(extractor.capturedTimeFilter, equalTo(expectedFilter(1000L, 9000L, extra)));
+        assertThat(extractor.capturedRequestFilter, equalTo(expectedFilter(1000L, 9000L, extra)));
     }
 
     private static QueryBuilder expectedFilter(long start, long end, QueryBuilder extra) {
@@ -603,7 +606,7 @@ public class EsqlDataExtractorTests extends ESTestCase {
             equalTo(DEFAULT_QUERY + "\n| STATS earliest_time = MIN(??timeField), latest_time = MAX(??timeField), total_hits = COUNT(*)")
         );
         assertThat(extractor.capturedParams, equalTo(List.of(new EsqlQueryParam("timeField", TIME_FIELD, IDENTIFIER))));
-        assertThat(extractor.capturedTimeFilter, equalTo(new RangeQueryBuilder(TIME_FIELD).gte(1000L).lt(9000L).format("epoch_millis")));
+        assertThat(extractor.capturedRequestFilter, equalTo(new RangeQueryBuilder(TIME_FIELD).gte(1000L).lt(9000L).format("epoch_millis")));
 
         verify(timingStatsReporter).reportSearchDuration(any());
     }
@@ -651,7 +654,7 @@ public class EsqlDataExtractorTests extends ESTestCase {
 
         assertThat(summary.totalHits(), equalTo(42L));
         assertThat(extractor.capturedParams, equalTo(List.of(new EsqlQueryParam("timeField", TIME_FIELD, IDENTIFIER))));
-        assertThat(extractor.capturedTimeFilter, equalTo(new RangeQueryBuilder(TIME_FIELD).gte(1000L).lt(9000L).format("epoch_millis")));
+        assertThat(extractor.capturedRequestFilter, equalTo(new RangeQueryBuilder(TIME_FIELD).gte(1000L).lt(9000L).format("epoch_millis")));
         // Aggregating or not, the summary is exactly one query over the user's output.
         assertThat(extractor.capturedQueries.size(), equalTo(1));
     }
@@ -900,21 +903,21 @@ public class EsqlDataExtractorTests extends ESTestCase {
         private final EsqlDataExtractor extractor;
         private final Queue<Object> responses = new ArrayDeque<>();
         final List<String> capturedQueries = new ArrayList<>();
-        final List<QueryBuilder> capturedTimeFilters = new ArrayList<>();
+        final List<QueryBuilder> capturedRequestFilters = new ArrayList<>();
         final List<List<EsqlQueryParam>> capturedParameterLists = new ArrayList<>();
         private boolean cancelBeforeNextFailure;
         String capturedOrderedQuery;
-        QueryBuilder capturedTimeFilter;
+        QueryBuilder capturedRequestFilter;
         List<EsqlQueryParam> capturedParams;
 
         RecordingSyncQuery(Client client, EsqlDataExtractorContext context, DatafeedTimingStatsReporter timingStatsReporter) {
             EsqlDataExtractor[] extractorRef = new EsqlDataExtractor[1];
-            EsqlSyncQueryRunner runner = (orderedQuery, timeFilter, params) -> {
+            EsqlSyncQueryRunner runner = (orderedQuery, requestFilter, params) -> {
                 capturedOrderedQuery = orderedQuery;
-                capturedTimeFilter = timeFilter;
+                capturedRequestFilter = requestFilter;
                 capturedParams = params;
                 capturedQueries.add(orderedQuery);
-                capturedTimeFilters.add(timeFilter);
+                capturedRequestFilters.add(requestFilter);
                 capturedParameterLists.add(params);
                 Object response = responses.poll();
                 if (cancelBeforeNextFailure) {

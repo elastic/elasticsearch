@@ -276,12 +276,11 @@ public class TriangleTreeTests extends ESTestCase {
     public void testEmptyPartsReconstruction() throws IOException, ParseException {
         for (String wkt : List.of(
             "GEOMETRYCOLLECTION (LINESTRING EMPTY, POINT (181 0))",
-            "GEOMETRYCOLLECTION (LINESTRING EMPTY, LINESTRING (170 0, 190 0))",
+            "GEOMETRYCOLLECTION (LINESTRING EMPTY, LINESTRING (190 0, 200 1))",
             "GEOMETRYCOLLECTION (POINT EMPTY, POINT (1 1))",
             "GEOMETRYCOLLECTION (BBOX EMPTY, POINT (1 1))",
             "GEOMETRYCOLLECTION (MULTIPOINT EMPTY, LINESTRING (0 0, 1 1))",
-            "MULTILINESTRING (EMPTY, (190 0, 200 1))",
-            "MULTILINESTRING (EMPTY, (170 0, 190 0))"
+            "MULTILINESTRING (EMPTY, (190 0, 200 1))"
         )) {
             Geometry geometry = WellKnownText.fromWKT(StandardValidator.instance(true), false, wkt);
             GeoShapeIndexer indexer = new GeoShapeIndexer(Orientation.CCW, "test");
@@ -294,6 +293,46 @@ public class TriangleTreeTests extends ESTestCase {
             reader.reset(bytesRef);
             assertSameStructure(wkt, geometry, reader.getGeometry(CoordinateEncoder.GEO));
         }
+    }
+
+    /**
+     * A line with longitudes beyond the dateline is indexed as crossing it, but its vertices are encoded one at a time,
+     * so the line is stored split at the dateline. The reconstructed geometry must index to the same triangles.
+     */
+    public void testDatelineLinesReindexIdentically() throws IOException, ParseException {
+        assertReindexesIdentically("LINESTRING (170 0, 190 0)", ShapeType.MULTILINESTRING);
+        assertReindexesIdentically("LINESTRING (-170 0, -190 0)", ShapeType.MULTILINESTRING);
+        assertReindexesIdentically("LINESTRING (170 0, 190 0, 170 10, 190 10)", ShapeType.MULTILINESTRING);
+        assertReindexesIdentically("LINESTRING (190 0, 200 1)", ShapeType.LINESTRING);
+        assertReindexesIdentically("LINESTRING (170 0, -170 0)", ShapeType.LINESTRING);
+        assertReindexesIdentically("MULTILINESTRING ((170 0, 190 0), (0 0, 1 1))", ShapeType.MULTILINESTRING);
+        assertReindexesIdentically("MULTILINESTRING ((0 0, 1 1), (1 1, 2 0))", ShapeType.MULTILINESTRING);
+        assertReindexesIdentically("GEOMETRYCOLLECTION (LINESTRING (170 0, 190 0), POINT (0 0))", ShapeType.GEOMETRYCOLLECTION);
+        assertReindexesIdentically("POLYGON ((170 0, 190 0, 190 10, 170 10, 170 0))", ShapeType.POLYGON);
+    }
+
+    private static void assertReindexesIdentically(String wkt, ShapeType expectedType) throws IOException, ParseException {
+        Geometry geometry = WellKnownText.fromWKT(StandardValidator.instance(true), false, wkt);
+        GeoShapeIndexer indexer = new GeoShapeIndexer(Orientation.CCW, "test");
+        List<IndexableField> fieldList = indexer.indexShape(geometry);
+        CentroidCalculator centroidCalculator = new CentroidCalculator();
+        centroidCalculator.add(geometry);
+
+        BytesRef bytesRef = GeometryDocValueWriter.write(fieldList, CoordinateEncoder.GEO, centroidCalculator, List.of(geometry));
+        GeometryDocValueReader reader = new GeometryDocValueReader(GeometryDocValueFormat.V2);
+        reader.reset(bytesRef);
+        Geometry reconstructed = reader.getGeometry(CoordinateEncoder.GEO);
+        assertThat(wkt, reconstructed.type(), equalTo(expectedType));
+        assertThat(wkt, triangles(indexer.indexShape(reconstructed)), equalTo(triangles(fieldList)));
+    }
+
+    private static List<BytesRef> triangles(List<IndexableField> fields) {
+        List<BytesRef> triangles = new ArrayList<>(fields.size());
+        for (IndexableField field : fields) {
+            triangles.add(BytesRef.deepCopyOf(field.binaryValue()));
+        }
+        triangles.sort(BytesRef::compareTo);
+        return triangles;
     }
 
     /** Multiple values are wrapped in a collection, which must not exceed the nesting depth that each value is within. */

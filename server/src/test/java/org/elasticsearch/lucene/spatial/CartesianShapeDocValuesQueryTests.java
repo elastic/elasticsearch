@@ -131,7 +131,7 @@ public class CartesianShapeDocValuesQueryTests extends ESTestCase {
             for (IndexableField field : fields) {
                 doc.add(field);
             }
-            BinaryShapeDocValuesField docVal = new BinaryShapeDocValuesField(FIELD_NAME, CoordinateEncoder.GEO, format);
+            BinaryShapeDocValuesField docVal = new BinaryShapeDocValuesField(FIELD_NAME, CoordinateEncoder.CARTESIAN, format);
             docVal.add(fields, geometry);
             doc.add(docVal);
             w.addDocument(doc);
@@ -174,7 +174,7 @@ public class CartesianShapeDocValuesQueryTests extends ESTestCase {
             for (IndexableField field : fields) {
                 doc.add(field);
             }
-            BinaryShapeDocValuesField docVal = new BinaryShapeDocValuesField(FIELD_NAME, CoordinateEncoder.GEO, format);
+            BinaryShapeDocValuesField docVal = new BinaryShapeDocValuesField(FIELD_NAME, CoordinateEncoder.CARTESIAN, format);
             docVal.add(fields, geometry);
             doc.add(docVal);
             w.addDocument(doc);

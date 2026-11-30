@@ -10,6 +10,8 @@
 package org.elasticsearch.lucene.spatial;
 
 import org.elasticsearch.common.geo.GeoUtils;
+import org.elasticsearch.common.geo.GeometryNormalizer;
+import org.elasticsearch.common.geo.Orientation;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.geometry.Circle;
 import org.elasticsearch.geometry.Geometry;
@@ -25,6 +27,7 @@ import org.elasticsearch.geometry.Polygon;
 import org.elasticsearch.geometry.Rectangle;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -83,6 +86,8 @@ public class GeometryConnectivityWriter {
      * from normalized geometries when crossing the dateline, in which case the normalization
      * splits the geometry before we create and store the triangle tree. For these cases,
      * the vertex table will contain some additional vertices only referenced by the triangle tree.
+     * Lines with coordinates out of range are the exception: they are stored split at the dateline,
+     * as the indexer splits them, since their original path cannot be encoded.
      */
     public static void writeTo(
         StreamOutput out,
@@ -151,9 +156,33 @@ public class GeometryConnectivityWriter {
 
         @Override
         public Void visit(Line line) throws IOException {
+            if (needsSplitting(line)) {
+                Geometry split = split(line);
+                if (split instanceof MultiLine lines) {
+                    writeMultiLine(lines, lines.size());
+                    return null;
+                }
+                line = (Line) split;
+            }
             out.writeByte(TYPE_LINE);
             writeLine(line);
             return null;
+        }
+
+        /**
+         * Whether a geographic line has coordinates out of range, which the indexer reads as crossing the dateline. Each
+         * vertex is normalized on its own when encoded, which loses that path, so such a line is split at the dateline
+         * as the indexer splits it. Polygons and rectangles keep their original form, since normalizing their vertices
+         * gives the same shape when indexed again.
+         */
+        private boolean needsSplitting(Line line) {
+            return encoder == CoordinateEncoder.GEO && GeometryNormalizer.needsNormalize(Orientation.CCW, line);
+        }
+
+        /** Splits a line at the dateline into a {@link Line}, or a {@link MultiLine} if it crosses it. */
+        private static Geometry split(Line line) {
+            // Orientation only applies to polygons
+            return GeometryNormalizer.apply(Orientation.CCW, line);
         }
 
         private void writeLine(Line line) throws IOException {
@@ -199,12 +228,34 @@ public class GeometryConnectivityWriter {
 
         @Override
         public Void visit(MultiLine multiLine) throws IOException {
+            for (Line line : multiLine) {
+                if (needsSplitting(line)) {
+                    List<Line> lines = new ArrayList<>();
+                    for (Line part : multiLine) {
+                        Geometry split = needsSplitting(part) ? split(part) : part;
+                        if (split instanceof MultiLine parts) {
+                            for (Line splitPart : parts) {
+                                lines.add(splitPart);
+                            }
+                        } else {
+                            lines.add((Line) split);
+                        }
+                    }
+                    writeMultiLine(lines, lines.size());
+                    return null;
+                }
+            }
+            writeMultiLine(multiLine, multiLine.size());
+            return null;
+        }
+
+        private void writeMultiLine(Iterable<Line> lines, int numLines) throws IOException {
             out.writeByte(TYPE_MULTILINE);
-            out.writeVInt(multiLine.size());
+            out.writeVInt(numLines);
             Line previous = null;
             int prevEndX = 0;
             int prevEndY = 0;
-            for (Line line : multiLine) {
+            for (Line line : lines) {
                 if (line.isEmpty()) {
                     out.writeVInt(0);
                     previous = null;
@@ -221,7 +272,6 @@ public class GeometryConnectivityWriter {
                 prevEndY = encodedPoint[1];
                 previous = line;
             }
-            return null;
         }
 
         @Override

@@ -5,19 +5,22 @@ mapped_pages:
 
 # How DLS works [es-dls-overview]
 
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
+
 :::{important}
-This page pertains to a specific implementation of DLS for Elastic content connectors.
+This page pertains to a specific implementation of DLS for Elastic content crawlers.
 Refer to [Controlling access at the document and field level](docs-content://deploy-manage/users-roles/cluster-or-deployment-auth/controlling-access-at-document-field-level.md) to learn about the {{es}} DLS feature.
 :::
 
 Document level security (DLS) enables you to control access to content at the document level. Access to each document in an index can be managed independently, based on the identities (such as usernames, emails, groups etc.) that are allowed to view it.
 
-This feature works with the help of special access control documents that are indexed by a connector into a hidden Elasticsearch index, associated with the standard content index. If your content documents have access control fields that match the criteria defined in your access control documents, Elasticsearch will apply DLS to the documents synced by the connector.
+This feature works with the help of special access control documents that are indexed by a content crawler into a hidden Elasticsearch index, associated with the standard content index. If your content documents have access control fields that match the criteria defined in your access control documents, Elasticsearch will apply DLS to the documents synced by the content crawler.
 
 
 ## Core concepts [es-dls-overview-core-concepts]
 
-At a very high level, there are two essential components that enable document level security with connectors:
+At a very high level, there are two essential components that enable document level security with content crawlers:
 
 * **Access control documents**: These documents define the access control policy for documents from your third party source. They live in a hidden index named with the following pattern: `.search-acl-filter-<INDEX-NAME>`. See [access control documents](#es-dls-overview-access-control-documents) for more details and an example.
 * **Content documents with access control fields**: The documents that contain the synced content from your third party source must have **access control fields** that match the criteria defined in your access control documents. These documents live in an index named with the following pattern: `search-<INDEX-NAME>`.
@@ -33,9 +36,9 @@ At a very high level, there are two essential components that enable document le
 
 To enable DLS, you need to perform the following steps:
 
-1. First **enable DLS** for your connector as part of the connector configuration.
+1. First **enable DLS** for your content crawler as part of the content crawler configuration.
 2. Run an **Access control** sync.
-3. This creates a hidden access control index prefixed with `.search-acl-filter-`. For example, if you named your connector index `search-sharepoint`, the access control index would be named `.search-acl-filter-search-sharepoint`.
+3. This creates a hidden access control index prefixed with `.search-acl-filter-`. For example, if you named your content crawler index `search-sharepoint`, the access control index would be named `.search-acl-filter-search-sharepoint`.
 4. The [access control documents](#es-dls-overview-access-control-documents) on the hidden index define which identities are allowed to view documents with access control fields.
 5. The access control document uses a search template to define how to filter search results based on identities.
 6. Schedule recurring **Access control** syncs to update the access control documents in the hidden index.
@@ -48,7 +51,7 @@ Note the following details about content documents and syncs:
 4. Run **Content** syncs to sync your third party data source to Elasticsearch. A specific field (or fields) within these documents correlates with the query parameters in the access control documents enabling document-level security (DLS).
 
 ::::{note}
-You must enable DLS for your connector *before* running the first content sync. If you have already run a content sync, you’ll need to delete all documents on the index, enable DLS, and run a new content sync.
+You must enable DLS for your content crawler *before* running the first content sync. If you have already run a content sync, you’ll need to delete all documents on the index, enable DLS, and run a new content sync.
 
 ::::
 
@@ -88,7 +91,7 @@ In this example, the identity object specifies the identity of the user that thi
 
 ### Content documents [es-dls-overview-content-documents]
 
-Content documents contain the actual data from your 3rd party source. A specific field (or fields) within these documents correlates with the query parameters in the access control documents enabling document-level security (DLS). Please note, the field names used to implement DLS may vary across different connectors. In the following example we’ll use the field `_allow_access_control` for specifying the access control for a user identity.
+Content documents contain the actual data from your 3rd party source. A specific field (or fields) within these documents correlates with the query parameters in the access control documents enabling document-level security (DLS). Please note, the field names used to implement DLS may vary across different content crawlers. In the following example we’ll use the field `_allow_access_control` for specifying the access control for a user identity.
 
 ```js
 {
@@ -113,7 +116,7 @@ The ingestion of documents into an Elasticsearch index is known as a sync. DLS i
 * **Content sync**: Ingests content into an index that starts with `search-`.
 * **Access control sync**: Separate, additional sync which ingests access control documents into index that starts with `.search-acl-filter-`.
 
-During a sync, the connector ingests the documents into the relevant index based on their type (content or access control). The access control documents determine the access control policy for the content documents.
+During a sync, the content crawler ingests the documents into the relevant index based on their type (content or access control). The access control documents determine the access control policy for the content documents.
 
 By leveraging DLS, you can ensure that your Elasticsearch data is securely accessible to the right users or groups, based on the permissions defined in the access control documents.
 
@@ -313,7 +316,7 @@ POST /_security/api_key
 
 #### Workflow guidance [es-dls-overview-multiple-connectors-workflow-guidance]
 
-We recommend relying on the connector access control sync to automate and keep documents in sync with changes to the original content source’s user permissions.
+We recommend relying on the content crawler access control sync to automate and keep documents in sync with changes to the original content source’s user permissions.
 
 Consider setting an `expiration` time when creating an Elasticsearch API key. When `expiration` is not set, the Elasticsearch API will never expire.
 

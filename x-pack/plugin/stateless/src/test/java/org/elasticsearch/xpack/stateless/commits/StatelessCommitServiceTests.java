@@ -2971,6 +2971,39 @@ public class StatelessCommitServiceTests extends ESTestCase {
         }
     }
 
+    public void testInstallUploadBoundListenerOnDeregisteredShardBeforeClose() throws Exception {
+        try (var testHarness = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm)) {
+            final var shardId = testHarness.shardId;
+            final var commitService = testHarness.commitService;
+            final var commit = uploadSingleCommit(testHarness);
+            // The shard is deregistered but not yet closed, so the commit state is still running
+            if (randomBoolean()) {
+                // Index removal: IndicesService#removeIndex deregisters the IndexService before closing its shards
+                when(testHarness.indicesService.indexService(shardId.getIndex())).thenReturn(null);
+            } else {
+                // Shard removal: IndexService#removeShard deregisters the shard before closing it
+                final var indexService = testHarness.indicesService.indexService(shardId.getIndex());
+                when(indexService.getShardOrNull(shardId.id())).thenReturn(null);
+            }
+
+            final var uploadBoundListener = new SubscribableListener<Long>();
+            when(testHarness.indexShard.getActiveOperationsCount()).thenReturn(IndexShard.OPERATIONS_BLOCKED);
+            commitService.installUploadBoundListener(testHarness.indexShard, uploadBoundListener);
+            assertTrue(commitService.relocationUploadBoundIsInstalled(shardId));
+            assertFalse(uploadBoundListener.isDone());
+
+            // The removal then closes the shard, so markRelocating throws and the relocation source fails the listener
+            commitService.closeShard(shardId);
+            final var closed = expectThrows(
+                AlreadyClosedException.class,
+                () -> commitService.markRelocating(shardId, commit.getGeneration(), new PlainActionFuture<>())
+            );
+            uploadBoundListener.onFailure(closed);
+            assertFalse(commitService.relocationUploadBoundIsInstalled(shardId));
+            assertThat(commitService.getMaxGenerationToUpload(shardId), equalTo(Long.MAX_VALUE));
+        }
+    }
+
     public void testNewRelocationAfterUploadBoundListenerFailedBeforeMarkRelocating() throws Exception {
         try (var testHarness = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm)) {
             final var shardId = testHarness.shardId;

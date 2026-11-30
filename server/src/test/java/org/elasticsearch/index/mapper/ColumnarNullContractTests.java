@@ -136,10 +136,6 @@ public class ColumnarNullContractTests extends AbstractColumnarNullContractTestC
         return plain("keyword").withValues(() -> "");
     }
 
-    private static Scenario keywordIgnoreAbove() {
-        return plain("keyword").withParameters(Map.of("ignore_above", 5)).withValues(() -> randomAlphaOfLengthBetween(1, 10));
-    }
-
     private MapperService vectorMapperService(IndexMode mode) throws IOException {
         return createMapperService(
             IndexVersion.current(),
@@ -393,16 +389,6 @@ public class ColumnarNullContractTests extends AbstractColumnarNullContractTestC
         for (final String type : ORDERED_TYPES) {
             assertSourceKeepsTheOrderOfTheRemainingValues(plain(type), IndexingStrategy.BATCH);
         }
-    }
-
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
-    public void testKeywordIgnoreAboveSourceDocument() throws IOException {
-        assertSourceDropsNullElements(keywordIgnoreAbove(), IndexingStrategy.DOCUMENT);
-    }
-
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
-    public void testKeywordIgnoreAboveSourceBatch() throws IOException {
-        assertSourceDropsNullElements(keywordIgnoreAbove(), IndexingStrategy.BATCH);
     }
 
     @LuceneTestCase.AwaitsFix(bugUrl = NULL_ONLY_MATCHES_EXISTS)

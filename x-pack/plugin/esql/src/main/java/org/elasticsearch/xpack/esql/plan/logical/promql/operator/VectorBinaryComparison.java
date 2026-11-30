@@ -66,15 +66,20 @@ public final class VectorBinaryComparison extends VectorBinaryOperator {
         boolean boolMode,
         ComparisonOp op
     ) {
+        this(source, left, right, match, boolMode, PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG.isEnabled(), op);
+    }
+
+    public VectorBinaryComparison(
+        Source source,
+        LogicalPlan left,
+        LogicalPlan right,
+        VectorMatch match,
+        boolean boolMode,
+        boolean enableTsMetaFunctions,
+        ComparisonOp op
+    ) {
         // A filter comparison keeps the left series as they are; with bool the result is a number and drops the metric name.
-        super(
-            source,
-            left,
-            right,
-            match,
-            PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG.isEnabled() ? boolMode : boolMode == false,
-            op
-        );
+        super(source, left, right, match, enableTsMetaFunctions ? boolMode : boolMode == false, enableTsMetaFunctions, op);
         this.op = op;
         this.boolMode = boolMode;
     }
@@ -93,12 +98,17 @@ public final class VectorBinaryComparison extends VectorBinaryOperator {
 
     @Override
     public VectorBinaryOperator replaceChildren(LogicalPlan newLeft, LogicalPlan newRight) {
-        return new VectorBinaryComparison(source(), newLeft, newRight, match(), boolMode, op());
+        return new VectorBinaryComparison(source(), newLeft, newRight, match(), boolMode, enableTsMetaFunctions(), op());
+    }
+
+    @Override
+    public VectorBinaryComparison withEnableTsMetaFunctions(boolean enableTsMetaFunctions) {
+        return new VectorBinaryComparison(source(), left(), right(), match(), boolMode, enableTsMetaFunctions, op());
     }
 
     @Override
     protected NodeInfo<VectorBinaryComparison> info() {
-        return NodeInfo.create(this, VectorBinaryComparison::new, left(), right(), match(), boolMode(), op());
+        return NodeInfo.create(this, VectorBinaryComparison::new, left(), right(), match(), boolMode(), enableTsMetaFunctions(), op());
     }
 
     @Override

@@ -46,14 +46,8 @@ public final class PromqlLabels {
         return name.startsWith(PROMETHEUS_LABELS_PREFIX) ? name.substring(PROMETHEUS_LABELS_PREFIX.length()) : name;
     }
 
-    /**
-     * {@code labels} without the metric name, for a node whose result drops it; unchanged where results keep it, see
-     * {@link PromqlCommand#TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG}.
-     */
+    /** {@code labels} without the metric name, for a node whose result drops it. */
     public static List<Attribute> withoutMetricName(List<Attribute> labels) {
-        if (PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG.isEnabled() == false) {
-            return labels;
-        }
         return labels.stream().filter(label -> LabelMatcher.NAME.equals(labelName(label)) == false).toList();
     }
 }

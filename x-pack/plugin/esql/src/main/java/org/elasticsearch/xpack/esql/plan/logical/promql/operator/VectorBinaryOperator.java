@@ -68,6 +68,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     private final VectorMatch match;
     private final boolean dropMetricName;
+    private final boolean enableTsMetaFunctions;
     private final BinaryOp binaryOp;
     private volatile List<Attribute> output;
 
@@ -94,11 +95,13 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         LogicalPlan right,
         VectorMatch match,
         boolean dropMetricName,
+        boolean enableTsMetaFunctions,
         BinaryOp binaryOp
     ) {
         super(source, left, right);
         this.match = Objects.requireNonNull(match, "match must be VectorMatch.NONE rather than null");
         this.dropMetricName = dropMetricName;
+        this.enableTsMetaFunctions = enableTsMetaFunctions;
         this.binaryOp = binaryOp;
     }
 
@@ -110,6 +113,17 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     public boolean dropMetricName() {
         return dropMetricName;
     }
+
+    /**
+     * Whether the plan uses the label container functions, see {@link PromqlCommand#enableTsMetaFunctions}: analysis resolves it
+     * once for the whole command. Only then does the operator drop the metric name as Prometheus does.
+     */
+    public boolean enableTsMetaFunctions() {
+        return enableTsMetaFunctions;
+    }
+
+    /** This operator under the analysis' decision on the label container functions. */
+    public abstract VectorBinaryOperator withEnableTsMetaFunctions(boolean enableTsMetaFunctions);
 
     public BinaryOp binaryOp() {
         return binaryOp;
@@ -130,10 +144,10 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         // If both the left and right are a scalar, this works, too
         // as both outputs will be empty (scalars don't have any grouping attributes).
         if (PromqlPlan.returnsScalar(left())) {
-            return dropMetricName ? PromqlLabels.withoutMetricName(right().output()) : right().output();
+            return dropMetricName && enableTsMetaFunctions ? PromqlLabels.withoutMetricName(right().output()) : right().output();
         }
         if (PromqlPlan.returnsScalar(right())) {
-            return dropMetricName ? PromqlLabels.withoutMetricName(left().output()) : left().output();
+            return dropMetricName && enableTsMetaFunctions ? PromqlLabels.withoutMetricName(left().output()) : left().output();
         }
         Set<String> outputLabels;
         // Labels the translation guarantees as result columns even when no operand declares them as attributes (an
@@ -256,14 +270,17 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         if (o == null || getClass() != o.getClass()) return false;
         if (super.equals(o)) {
             VectorBinaryOperator that = (VectorBinaryOperator) o;
-            return dropMetricName == that.dropMetricName && Objects.equals(match, that.match) && Objects.equals(binaryOp, that.binaryOp);
+            return dropMetricName == that.dropMetricName
+                && enableTsMetaFunctions == that.enableTsMetaFunctions
+                && Objects.equals(match, that.match)
+                && Objects.equals(binaryOp, that.binaryOp);
         }
         return false;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), match, dropMetricName, binaryOp);
+        return Objects.hash(super.hashCode(), match, dropMetricName, enableTsMetaFunctions, binaryOp);
     }
 
     @Override
@@ -526,7 +543,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
                 NamedExpression packed = context.packing(input, skip);
                 assert packed != null : "invariant: packing " + skip + " must be carried by the operand";
                 key.add(packed);
-                if (context.containerFunctions()) {
+                if (context.enableTsMetaFunctions()) {
                     // every coarser packing is the finest one with more labels left out: it adds nothing to the key
                     break;
                 }

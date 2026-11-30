@@ -44,6 +44,7 @@ import org.elasticsearch.xpack.esql.plan.logical.promql.UnresolvedPromqlFunction
 import org.elasticsearch.xpack.esql.plan.logical.promql.ValueTransformationFunction;
 import org.elasticsearch.xpack.esql.plan.logical.promql.VectorConversionFunction;
 import org.elasticsearch.xpack.esql.plan.logical.promql.WithinSeriesAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.promql.operator.VectorBinaryOperator;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.InstantSelector;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LiteralSelector;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.RangeSelector;
@@ -63,12 +64,20 @@ public class ResolvePromqlFunctions extends ParameterizedAnalyzerRule<PromqlComm
     @Override
     protected LogicalPlan rule(PromqlCommand promql, AnalyzerContext context) {
         PromqlFunctionRegistry registry = context.promqlFunctionRegistry();
+        // Decided once for the whole command: the nodes dropping the metric name declare their labels by it, and the
+        // translation reads the same decision.
+        boolean enableTsMetaFunctions = PromqlCommand.enableTsMetaFunctions(context.minimumVersion());
         LogicalPlan resolved = promql.promqlPlan()
-            .transformUp(UnresolvedPromqlFunction.class, unresolved -> resolveFunction(unresolved, registry));
+            .transformUp(UnresolvedPromqlFunction.class, unresolved -> resolveFunction(unresolved, registry, enableTsMetaFunctions))
+            .transformUp(VectorBinaryOperator.class, operator -> operator.withEnableTsMetaFunctions(enableTsMetaFunctions));
         return promql.withPromqlPlan(resolved);
     }
 
-    static LogicalPlan resolveFunction(UnresolvedPromqlFunction unresolved, PromqlFunctionRegistry registry) {
+    static LogicalPlan resolveFunction(
+        UnresolvedPromqlFunction unresolved,
+        PromqlFunctionRegistry registry,
+        boolean enableTsMetaFunctions
+    ) {
         String name = unresolved.functionName();
 
         PromqlFunctionDefinition metadata = registry.functionMetadata(name);
@@ -177,16 +186,22 @@ public class ResolvePromqlFunctions extends ParameterizedAnalyzerRule<PromqlComm
             case HISTOGRAM -> {
                 var classicHistogramHandler = metadata.classicHistogramHandler();
                 yield classicHistogramHandler == null
-                    ? new ValueTransformationFunction(unresolved.source(), child, metadata, extraParams)
+                    ? new ValueTransformationFunction(unresolved.source(), child, metadata, extraParams, enableTsMetaFunctions)
                     : classicHistogramHandler.build(unresolved.source(), child, metadata, extraParams);
             }
             case WITHIN_SERIES_AGGREGATION -> new WithinSeriesAggregate(unresolved.source(), child, metadata, extraParams);
-            case VALUE_TRANSFORMATION -> new ValueTransformationFunction(unresolved.source(), child, metadata, extraParams);
+            case VALUE_TRANSFORMATION -> new ValueTransformationFunction(
+                unresolved.source(),
+                child,
+                metadata,
+                extraParams,
+                enableTsMetaFunctions
+            );
             case VECTOR_CONVERSION -> new VectorConversionFunction(unresolved.source(), child, metadata, extraParams);
             case SCALAR_CONVERSION -> new ScalarConversionFunction(unresolved.source(), child, metadata, extraParams);
             case SCALAR, TIME_EXTRACTION -> child == null
                 ? new ScalarFunction(unresolved.source(), metadata)
-                : new ValueTransformationFunction(unresolved.source(), child, metadata, extraParams);
+                : new ValueTransformationFunction(unresolved.source(), child, metadata, extraParams, enableTsMetaFunctions);
             case METADATA_MANIPULATION -> metadata == PromqlBuiltinFunctionDefinitions.ABSENT
                 ? new AbsentFunction(unresolved.source(), child, metadata, extraParams)
                 : resolveMetadataManipulation(unresolved, child, metadata, extraParams);

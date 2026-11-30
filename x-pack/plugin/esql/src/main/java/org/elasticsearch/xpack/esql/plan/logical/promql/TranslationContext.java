@@ -154,7 +154,7 @@ public record TranslationContext(
         Set<String> from = table.schema().finestSkip();
         Set<String> to = schema.finestSkip();
         Attribute container = from == null ? null : table.packed(from);
-        if (containerFunctions() == false || container == null || to != null && to.equals(from)) {
+        if (enableTsMetaFunctions() == false || container == null || to != null && to.equals(from)) {
             return table.with(table.plan(), schema, table.value());
         }
         if (to == null) {
@@ -175,7 +175,7 @@ public record TranslationContext(
      * and only with the label container functions, as an {@code or} matches its branches on the labels without it.
      */
     public boolean dropsMetricName() {
-        return cmd.storesMetricName() && containerFunctions();
+        return cmd.storesMetricName() && enableTsMetaFunctions();
     }
 
     /** Translate an independent child without changing the enclosing branch's timing or aggregation state. */
@@ -214,10 +214,10 @@ public record TranslationContext(
 
     /**
      * Whether the translation may read and rewrite labels in a {@code _timeseries} with the label container functions: only
-     * in a snapshot build, and only when every node knows them. See {@link PromqlCommand#containerFunctions}.
+     * in a snapshot build, and only when every node knows them. See {@link PromqlCommand#enableTsMetaFunctions}.
      */
-    public boolean containerFunctions() {
-        return PromqlCommand.containerFunctions(analyzer.minimumVersion());
+    public boolean enableTsMetaFunctions() {
+        return PromqlCommand.enableTsMetaFunctions(analyzer.minimumVersion());
     }
 
     public Attribute stepAttr() {
@@ -274,13 +274,13 @@ public record TranslationContext(
      */
     private LogicalPlan emitTimeSeriesAlias(IntermediateResult table, NameId id) {
         Set<String> skip = table.schema().finestSkip();
-        if (skip == null || (skip.isEmpty() && containerFunctions() == false)) {
+        if (skip == null || (skip.isEmpty() && enableTsMetaFunctions() == false)) {
             return table.plan();
         }
         Attribute packed = table.packed(skip);
         assert packed != null : "invariant: packing " + skip + " must be carried by the finished table, got " + table.plan().output();
         Expression value = packed;
-        if (containerFunctions()) {
+        if (enableTsMetaFunctions()) {
             // A label the table outputs as a column of its own is left out of _timeseries, so each label shows once; a
             // sort_by_label key is a column only to sort by. A label the command outputs that the table holds in its packing
             // alone stays there: a union fills its column with null in this branch.
@@ -597,7 +597,7 @@ public record TranslationContext(
         var derived = new ArrayList<Alias>();
         Set<String> finest = null;
         for (Set<String> skip : finestFirst(schema.skips())) {
-            if (finest != null && containerFunctions()) {
+            if (finest != null && enableTsMetaFunctions()) {
                 assert skip.containsAll(finest) : "invariant: packing " + skip + " must leave out the labels of " + finest;
                 continue;
             }
@@ -643,7 +643,7 @@ public record TranslationContext(
      */
     public NamedExpression packing(IntermediateResult table, Set<String> skip) {
         Attribute carried = table.packed(skip);
-        if (carried != null || containerFunctions() == false) {
+        if (carried != null || enableTsMetaFunctions() == false) {
             return carried;
         }
         Set<String> finest = table.schema().finestSkip();
@@ -711,7 +711,7 @@ public record TranslationContext(
                 defined.add(alias);
             }
             keys.add(packing.toAttribute());
-            if (containerFunctions()) {
+            if (enableTsMetaFunctions()) {
                 // the finest packing is the result's one label container
                 break;
             }

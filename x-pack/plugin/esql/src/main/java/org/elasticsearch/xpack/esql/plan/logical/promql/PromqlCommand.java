@@ -77,7 +77,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
 
     /**
      * Lets PromQL plans read and rewrite labels in {@code _timeseries} with the label container functions. Off in a release
-     * build until they are ready to ship; see {@link #containerFunctions}.
+     * build until they are ready to ship; see {@link #enableTsMetaFunctions}.
      */
     public static final FeatureFlag TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG = new FeatureFlag(
         "esql_promql_timeseries_metadata_functions"
@@ -420,7 +420,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * Whether a translation may use the label container functions: only with {@link #TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG},
      * and only when every node, as of {@code minimumVersion}, knows them.
      */
-    public static boolean containerFunctions(TransportVersion minimumVersion) {
+    public static boolean enableTsMetaFunctions(TransportVersion minimumVersion) {
         return TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG.isEnabled()
             && minimumVersion.supports(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
     }

@@ -17,6 +17,7 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.logging.HeaderWarning;
+import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.MockBigArrays;
@@ -868,6 +869,57 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         assertThat(channel.errorResponses, equalTo(1));
     }
 
+    /** The outcome of an empty result is decided before it is sent, but the send fails, so the response is a failure. */
+    public void testMetricsForAFailedSendOfAnEmptyResult() {
+        PageStreamPublisher publisher = new PageStreamPublisher();
+        PageStreamPublisher.Producer producer = publisher.registerProducer();
+        ThrowingOkChannel channel = new ThrowingOkChannel();
+        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(
+            channel,
+            new ThreadContext(Settings.EMPTY),
+            null,
+            null,
+            null,
+            null,
+            StreamOptions.NONE,
+            streamMetrics
+        );
+        listener.resultStreamListener()
+            .onResponse(new EsqlStreamQueryAction.ResultStream(simpleColumns(), publisher, null, ZoneOffset.UTC, null, () -> false));
+
+        producer.finish();
+        publisher.completeWithFooter(0L, List.of(), false);
+
+        assertThat(channel.okAttempts, equalTo(1));
+        assertThat(channel.errorResponses, equalTo(1));
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, false, false, 0);
+    }
+
+    /** The limit is decided before the columns line is sent, but the send fails, so the response is a failure and not a limit. */
+    public void testMetricsForAFailedSendWithMaxRowsZero() {
+        PageStreamPublisher publisher = new PageStreamPublisher();
+        PageStreamPublisher.Producer producer = publisher.registerProducer();
+        ThrowingOkChannel channel = new ThrowingOkChannel();
+        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(
+            channel,
+            new ThreadContext(Settings.EMPTY),
+            null,
+            null,
+            null,
+            null,
+            new StreamOptions(StreamOptions.Store.NONE, 0, StreamOptions.NO_LIMIT),
+            streamMetrics
+        );
+        listener.resultStreamListener()
+            .onResponse(new EsqlStreamQueryAction.ResultStream(simpleColumns(), publisher, null, ZoneOffset.UTC, null, () -> false));
+
+        producer.addPage(buildLargePage(2, 1));
+
+        assertThat(channel.okAttempts, equalTo(1));
+        assertThat(channel.errorResponses, equalTo(1));
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, true, false, 0);
+    }
+
     private static class ThrowingOkChannel extends AbstractRestChannel {
         int okAttempts;
         int errorResponses;
@@ -1317,6 +1369,11 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
 
         sendOnePageEndingAtLimit(new StreamOptions(StreamOptions.Store.NONE, 4, bytesFor2Rows), 5);
         assertResponseRecorded(StreamMetrics.Termination.LIMIT_BYTES, true, true, 2);
+        meterRegistry.getRecorder().resetCalls();
+
+        // Both limits are filled by the same row, so the row limit is the one recorded.
+        sendOnePageEndingAtLimit(new StreamOptions(StreamOptions.Store.NONE, 2, bytesFor2Rows), 5);
+        assertResponseRecorded(StreamMetrics.Termination.LIMIT_ROWS, true, true, 2);
     }
 
     /** The query is cancelled once the response ends at a limit; that failure must not replace the limit as the way it ended. */
@@ -1329,6 +1386,31 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         s.response().close();
 
         assertResponseRecorded(StreamMetrics.Termination.LIMIT_ROWS, true, false, 2);
+    }
+
+    /** A store failure turns the last line of a response that hit a limit into an error, so it is recorded as a failure. */
+    public void testMetricsForAStoreFailureThatEndsAtALimit() throws IOException {
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 3, StreamOptions.NO_LIMIT));
+        s.listener().onStoreFailure(new IllegalStateException("store failed"));
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(5, 1));
+        assertThat(decodeRows(pagePart).size(), equalTo(3));
+        assertThat(decodeLine(nextPart(pagePart, () -> {})), hasKey("error"));
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, true, false, 3);
+    }
+
+    /** Same as above when the response ends before any row is sent, which takes the other branch of the response. */
+    public void testMetricsForAStoreFailureWithMaxRowsZero() throws IOException {
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 0, StreamOptions.NO_LIMIT));
+        s.listener().onStoreFailure(new IllegalStateException("store failed"));
+        RestResponse response = s.response();
+        ChunkedRestResponseBodyPart columnsPart = response.chunkedContent();
+        encodeBodyPart(columnsPart);
+        assertTrue(nextPart(columnsPart, () -> {}).isLastPart());
+        response.close();
+
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, true, false, 0);
     }
 
     public void testMetricsForAFailureAfterRowsWereSent() throws IOException {
@@ -1376,6 +1458,92 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         s.response().close();
 
         assertResponseRecorded(StreamMetrics.Termination.CLIENT_CLOSED, false, false, 3);
+    }
+
+    /**
+     * A server-side failure while encoding the columns line is a failed response, not a client that went away. The recycler
+     * stub is needed because the real recyclers never fail.
+     */
+    public void testMetricsForAColumnsEncodingFailure() throws IOException {
+        Subscribed s = subscribe(simpleColumns(), null);
+        s.producer().addPage(buildLargePage(3, 100));
+        ChunkedRestResponseBodyPart columnsPart = s.response().chunkedContent();
+
+        expectThrows(IllegalStateException.class, () -> columnsPart.encodeChunk(1024, new FailingRecycler()));
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, false, false, 0);
+        assertThat("all page blocks must be released after close", blockFactory.breaker().getUsed(), equalTo(0L));
+    }
+
+    /** A server-side failure while encoding a row is a failed response, not a client that went away. */
+    public void testMetricsForARowEncodingFailure() throws IOException {
+        Subscribed s = subscribe(simpleColumns(), null);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(3, 100));
+
+        expectThrows(IllegalStateException.class, () -> pagePart.encodeChunk(1024, new FailingRecycler()));
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, false, false, 0);
+        assertThat("all page blocks must be released after close", blockFactory.breaker().getUsed(), equalTo(0L));
+    }
+
+    /**
+     * A success footer that fails to encode is a failed response even though the stream completed: the outcome decided when the
+     * footer was published must not stand, because the client never got a valid last line.
+     */
+    public void testMetricsForAFooterEncodingFailureAfterCompletion() throws IOException {
+        Subscribed s = subscribe(simpleColumns(), null);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(3, 1));
+        encodeBodyPart(pagePart);
+        ChunkedRestResponseBodyPart footerPart = nextPart(pagePart, () -> {
+            s.producer().finish();
+            s.publisher().completeWithFooter(0L, List.of(), false);
+        });
+        assertTrue(footerPart.isLastPart());
+
+        expectThrows(IllegalStateException.class, () -> footerPart.encodeChunk(1024, new FailingRecycler()));
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, false, false, 3);
+        assertThat("all page blocks must be released after close", blockFactory.breaker().getUsed(), equalTo(0L));
+    }
+
+    /**
+     * Test stub: a recycler with tiny pages that hands out its first page, which a {@code RecyclerBytesStreamOutput} takes when it
+     * is created, and throws on the next. Any line wider than a page therefore fails while it is being encoded. The real
+     * recyclers never fail, so there is no other way to make encoding throw.
+     */
+    private static final class FailingRecycler implements Recycler<BytesRef> {
+        private static final int PAGE_SIZE = 32;
+        private int obtained = 0;
+
+        @Override
+        public Recycler.V<BytesRef> obtain() {
+            if (obtained++ > 0) {
+                throw new IllegalStateException("simulated failure while encoding a chunk");
+            }
+            BytesRef page = new BytesRef(new byte[PAGE_SIZE]);
+            return new Recycler.V<>() {
+                @Override
+                public BytesRef v() {
+                    return page;
+                }
+
+                @Override
+                public boolean isRecycled() {
+                    return false;
+                }
+
+                @Override
+                public void close() {}
+            };
+        }
+
+        @Override
+        public int pageSize() {
+            return PAGE_SIZE;
+        }
     }
 
     private Drained drainStream(Subscribed s, List<Page> pages, long tookMillis, List<String> warnings) throws IOException {

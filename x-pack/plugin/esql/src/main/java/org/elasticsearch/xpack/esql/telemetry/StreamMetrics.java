@@ -19,12 +19,17 @@ import java.util.Map;
 
 /**
  * APM metrics for {@code POST /_query/stream}, covering what the generic REST and ES|QL query metrics cannot see in a streamed
- * response: why the response ended, when its first row was sent, how long it stayed open, and how much it sent.
+ * response: why the response ended, when its first row was encoded, how long it stayed open, and how much was encoded into it.
  *
  * <p>The shared ES|QL metrics ({@code es.esql.query.*} and the {@code _xpack/usage} counters) are deliberately not touched: a stream
  * query still counts in them like any other query, and a response that ends at {@code max_rows} or {@code max_bytes} shows up there
  * as a cancellation, because that is how the query is ended. {@link Termination} is what tells those apart from a client that went
  * away.</p>
+ *
+ * <p>The row, byte and first-row measurements are taken on the encoding side: they are counted as each chunk of the response is
+ * encoded, before the chunk is handed to the HTTP layer to be written. If the connection closes during that write, the chunk is
+ * still counted, and so is the first-row sample if it was that chunk's. These values are therefore an upper bound on what reached
+ * the client and not a delivery guarantee. This is the same meaning as {@code next_offset} in the last line of the response.</p>
  *
  * <p>Every metric carries the {@link #STORE} attribute, which is {@code none} until the stored modes launch. That way the stored modes
  * show up as new values of the same attribute rather than as new metrics.</p>
@@ -45,8 +50,9 @@ public class StreamMetrics {
     public static final String REQUESTS_TOTAL = "es.esql.stream.requests.total";
 
     /**
-     * Milliseconds from the start of the response handling to the first row written to the client, by {@link #STORE}. A response that
-     * wrote no rows has no sample, so the count of this histogram is the number of responses that sent at least one row.
+     * Milliseconds from the start of the response handling to the first chunk with a row being encoded for the client, by
+     * {@link #STORE}. A response that encoded no rows has no sample, so the count of this histogram is the number of responses that
+     * encoded at least one row. The client may never have received that row, because the sample is taken before the HTTP write.
      */
     public static final String TIME_TO_FIRST_ROW_HISTOGRAM = "es.esql.stream.time_to_first_row.histogram";
 
@@ -57,12 +63,16 @@ public class StreamMetrics {
      */
     public static final String RESPONSE_DURATION_HISTOGRAM = "es.esql.stream.response.duration.histogram";
 
-    /** Rows written to the client in one response, by {@link #STORE} and {@link #TERMINATION}. */
+    /**
+     * Rows encoded into one response, by {@link #STORE} and {@link #TERMINATION}. Rows in a chunk whose HTTP write failed are
+     * included, so this is not a count of rows the client received.
+     */
     public static final String ROWS_SENT_HISTOGRAM = "es.esql.stream.rows_sent.histogram";
 
     /**
-     * Bytes written to the client in one response, by {@link #STORE} and {@link #TERMINATION}. This counts the columns line and the
-     * rows, which is what {@code max_bytes} counts, and not the last line.
+     * Bytes encoded into one response, by {@link #STORE} and {@link #TERMINATION}. This counts the columns line and the rows, which is
+     * what {@code max_bytes} counts, and not the last line. Bytes in a chunk whose HTTP write failed are included, so this is not a
+     * count of bytes the client received.
      */
     public static final String BYTES_SENT_HISTOGRAM = "es.esql.stream.bytes_sent.histogram";
 
@@ -153,7 +163,7 @@ public class StreamMetrics {
         );
         timeToFirstRowHistogram = meterRegistry.registerLongHistogram(
             TIME_TO_FIRST_ROW_HISTOGRAM,
-            "Time from the start of an ES|QL streaming response to its first row, by store mode",
+            "Time from the start of an ES|QL streaming response to the encoding of its first row, by store mode",
             "ms",
             MILLIS_BUCKET_BOUNDARIES
         );
@@ -165,13 +175,13 @@ public class StreamMetrics {
         );
         rowsSentHistogram = meterRegistry.registerLongHistogram(
             ROWS_SENT_HISTOGRAM,
-            "Rows an ES|QL streaming response sent, by store mode and how it ended",
+            "Rows an ES|QL streaming response encoded, by store mode and how it ended",
             "unit",
             ROWS_BUCKET_BOUNDARIES
         );
         bytesSentHistogram = meterRegistry.registerLongHistogram(
             BYTES_SENT_HISTOGRAM,
-            "Bytes an ES|QL streaming response sent, by store mode and how it ended",
+            "Bytes an ES|QL streaming response encoded, by store mode and how it ended",
             "bytes",
             BYTES_BUCKET_BOUNDARIES
         );
@@ -185,10 +195,10 @@ public class StreamMetrics {
      * @param termination            how the response ended
      * @param maxRowsSet             whether the request set {@code max_rows}
      * @param maxBytesSet            whether the request set {@code max_bytes}
-     * @param rowsSent               rows written to the client
-     * @param bytesSent              bytes written to the client
+     * @param rowsSent               rows encoded into the response, whether or not the write to the client succeeded
+     * @param bytesSent              bytes encoded into the response, whether or not the write to the client succeeded
      * @param responseMillis         how long the response was open
-     * @param timeToFirstRowMillis   time to the first row, or a negative value if the response wrote no rows
+     * @param timeToFirstRowMillis   time until the first row was encoded, or a negative value if no row was encoded
      */
     public void recordResponse(
         String store,

@@ -126,10 +126,15 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
      * How the response ended. It is set once, by whichever path wins {@link #terminalEmitted}, so it names what the response did
      * and not what the query did afterwards: a response that ends at a limit cancels the query, which fails with a cancellation
      * that must not overwrite the limit. Still {@code null} when the response is released before any of those paths ran.
+     * The exceptions are a failure while encoding a chunk, see {@link #onEncodingFailure()}, and a failed send of the first part,
+     * see {@link #onDeferredSendFailure}: in both the response fails after an outcome may already have been set.
      */
     private final AtomicReference<StreamMetrics.Termination> termination = new AtomicReference<>();
     private final AtomicBoolean metricsRecorded = new AtomicBoolean(false);
-    /** Milliseconds after {@link #startNanos} at which the first row was written, or {@code -1} while none has been. */
+    /**
+     * Milliseconds after {@link #startNanos} at which the first chunk with a row was encoded (before the HTTP write), or {@code -1}
+     * while none has been.
+     */
     private final AtomicLong firstRowMillis = new AtomicLong(-1);
     private volatile boolean subscribed = false;
     private final StreamingSubscriber subscriber = new StreamingSubscriber();
@@ -188,6 +193,16 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     }
 
     /**
+     * Records that encoding a chunk failed on the server. The connection is closed right after, so the client gets a body with no
+     * valid last line: the response failed, whatever was decided before. This overwrites an outcome that was already set (for
+     * example {@code COMPLETED}, set when the success footer was published but not yet encoded), where the other paths only set
+     * it if none was set. Without it a failure here would be recorded as a client that went away, or as a success.
+     */
+    private void onEncodingFailure() {
+        termination.set(StreamMetrics.Termination.FAILED);
+    }
+
+    /**
      * Reports the response to the metrics, once: this runs from {@link #release()}, which can run more than once, and after the
      * last row and byte are counted. A response released with no outcome decided was cut off by the client.
      */
@@ -216,10 +231,10 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     /**
      * The last line of a response that ended at {@code max_rows} or {@code max_bytes}. The query did not finish, so there is
      * no completion info, {@code _clusters} or profile, and {@code complete} is false. The warnings come from the query's
-     * captured context, so the line is the same whichever thread ends the response.
+     * captured context, so the line is the same whichever thread ends the response. If the store failed ({@code failure} is not
+     * null), the line is an error footer instead.
      */
-    private ChunkedRestResponseBodyPart limitFooterPart() {
-        Exception failure = storeFailure;
+    private ChunkedRestResponseBodyPart limitFooterPart(Exception failure) {
         if (failure != null) {
             return new NdjsonFooterBodyPart(fallbackFailureFooter(failure), false);
         }
@@ -240,17 +255,22 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     /**
      * Ends the response at a limit. The caller has already seen that the result has more rows (a page, or the rest of the
      * current page), so the response is incomplete. Only one last line is ever written: if the response already ended some
-     * other way, this does nothing. The query is cancelled when the response is released.
+     * other way, this does nothing. The query is cancelled when the response is released. If the store failed, the last line is an
+     * error, so the response is recorded as {@code FAILED} (as {@code onComplete} does) and not as ending at a limit.
      */
     private void finishAtLimit() {
         if (terminalEmitted.compareAndSet(false, true) == false) {
             return;
         }
+        // Read once, so the metric and the last line agree even if the store fails while this runs.
+        Exception failure = storeFailure;
         termination.compareAndSet(
             null,
-            options.rowLimitReached(rowsWritten.get()) ? StreamMetrics.Termination.LIMIT_ROWS : StreamMetrics.Termination.LIMIT_BYTES
+            failure != null ? StreamMetrics.Termination.FAILED
+                : options.rowLimitReached(rowsWritten.get()) ? StreamMetrics.Termination.LIMIT_ROWS
+                : StreamMetrics.Termination.LIMIT_BYTES
         );
-        ChunkedRestResponseBodyPart footerPart = limitFooterPart();
+        ChunkedRestResponseBodyPart footerPart = limitFooterPart(failure);
         if (responseSent == false) {
             // Nothing was sent yet (max_rows is 0): the response is the columns line and this last line.
             responseSent = true;
@@ -455,10 +475,16 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         }
     }
 
+    /**
+     * Handles a failed send of the first part. This overwrites the outcome with {@code set}, where most paths only set it if none
+     * was set: {@code onComplete}, {@code finishAtLimit} and {@code onError} decide the outcome before they send, but when the
+     * send fails an error response replaces whatever they decided, so the response must not be recorded as completed or as ended
+     * at a limit.
+     */
     private void onDeferredSendFailure(RestStatus status, Exception e) {
         logger.warn("failed to send streaming response", e);
         terminalEmitted.set(true);
-        termination.compareAndSet(null, terminationOf(e));
+        termination.set(terminationOf(e));
         synchronized (continuationMonitor) {
             pendingPagePart = null;
             pendingTerminalPart = null;
@@ -681,6 +707,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 bytesWritten.addAndGet(out.size());
                 return out.moveToBytesReference();
             } catch (Exception e) {
+                onEncodingFailure();
                 logger.error("failure encoding columns chunk", e);
                 IOUtils.closeWhileHandlingException(out);
                 throw e;
@@ -759,6 +786,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 }
                 return chunkStream.moveToBytesReference();
             } catch (Exception e) {
+                onEncodingFailure();
                 logger.error("failure encoding page chunk", e);
                 encoded = true; // part is dead; never re-enter it
                 IOUtils.closeWhileHandlingException(chunkStream);
@@ -889,10 +917,16 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 target = null;
                 return result;
             } catch (Exception e) {
+                onEncodingFailure();
                 logger.error("failure encoding footer chunk", e);
                 encoded = true;
                 if (builder != null) {
-                    IOUtils.closeWhileHandlingException(builder);
+                    // The footer object is half written, so skip the check that the JSON is well-formed.
+                    try {
+                        builder.closeAllowIllFormed();
+                    } catch (Exception closeFailure) {
+                        e.addSuppressed(closeFailure);
+                    }
                     builder = null;
                 }
                 IOUtils.closeWhileHandlingException(chunkStream);

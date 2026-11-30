@@ -17,7 +17,7 @@ import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.IOSupplier;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.PostingVisitor;
-import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.QuantizedQuery;
+import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.QueryQuantizerResult;
 import org.elasticsearch.search.vectors.BulkKnnCollector;
 
 import java.io.IOException;
@@ -52,7 +52,7 @@ public final class IVFSegmentScan {
     private static final Plan NOTHING_TO_SEARCH = new Plan(new PostingMetadata[0], null, 0, 0, 0f, null);
 
     private final int parts;
-    private final ConcurrentMap<Integer, QuantizedQuery> quantizedQueries = new ConcurrentHashMap<>();
+    private final ConcurrentMap<Integer, QueryQuantizerResult> quantizedQueries = new ConcurrentHashMap<>();
     private volatile boolean preparing;
     private final AtomicReference<Plan> plan = new AtomicReference<>();
 
@@ -73,7 +73,7 @@ public final class IVFSegmentScan {
     }
 
     /** The query quantized per centroid, shared so that each centroid's is computed once. */
-    public ConcurrentMap<Integer, QuantizedQuery> quantizedQueries() {
+    public ConcurrentMap<Integer, QueryQuantizerResult> quantizedQueries() {
         return quantizedQueries;
     }
 

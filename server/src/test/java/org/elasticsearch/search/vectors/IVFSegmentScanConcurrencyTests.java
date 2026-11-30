@@ -116,6 +116,41 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
         }
     }
 
+    /**
+     * A block of docs whose best score ties the collector's worst hit is still offered to it. The collector breaks the tie by
+     * doc id, so which of the tied docs it keeps does not depend on which was visited first, as it would if the block were skipped.
+     */
+    public void testABlockThatTiesTheWorstHitIsOffered() throws Exception {
+        int dims = randomIntBetween(32, 64);
+        float[] repeated = randomVector(dims);
+        KnnVectorsFormat format = randomBoolean()
+            ? new ES950DiskBBQVectorsFormat(64, randomIntBetween(2, 4))
+            : new ESNextDiskBBQVectorsFormat(64, randomIntBetween(2, 4), null);
+        try (Directory dir = newDirectory(); IndexWriter writer = new IndexWriter(dir, config(format))) {
+            for (int i = 0; i < 4_000; i++) {
+                Document doc = new Document();
+                // the copies score alike, and fill many blocks of their posting lists
+                doc.add(new KnnFloatVectorField(FIELD, i % 4 == 0 ? repeated : randomVector(dims), DOT_PRODUCT));
+                writer.addDocument(doc);
+            }
+            writer.forceMerge(1);
+            try (DirectoryReader reader = DirectoryReader.open(writer)) {
+                LeafReader leaf = getOnlyLeafReader(reader);
+                int tiedBlocksOffered = 0;
+                // several searches: compiled and interpreted code can round a score differently, and a tie needs equal scores
+                for (int q = 0; q < 10; q++) {
+                    // a single hit: once it is a copy, every later block of copies ties it
+                    IVFKnnSearchStrategy strategy = new IVFKnnSearchStrategy(1f, 1, 1, null, QueryTransformCache.NONE, null);
+                    TieCountingCollector collector = new TieCountingCollector(strategy);
+                    strategy.setCollector(collector);
+                    leaf.searchNearestVectors(FIELD, repeated, collector, acceptDocs(leaf, null));
+                    tiedBlocksOffered += collector.tiedBlocksOffered;
+                }
+                assertTrue("no block that ties the worst hit was offered", tiedBlocksOffered > 0);
+            }
+        }
+    }
+
     public void testNestedPartsMatchASinglePart() throws Exception {
         int dims = randomIntBetween(8, 64);
         float[] repeated = randomVector(dims);
@@ -441,6 +476,23 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
         @Override
         public PrefetchRecordingInput clone() {
             return new PrefetchRecordingInput(file, start, in.clone(), prefetched);
+        }
+    }
+
+    /** Keeps one hit, and counts the blocks offered to it whose best score equals that hit's. */
+    private static final class TieCountingCollector extends MaxScoreTopKnnCollector {
+        int tiedBlocksOffered;
+
+        TieCountingCollector(IVFKnnSearchStrategy strategy) {
+            super(1, Long.MAX_VALUE, strategy);
+        }
+
+        @Override
+        public int bulkCollect(int[] docs, float[] scores, int count, float bestScore) {
+            if (bestScore == minCompetitiveSimilarity()) {
+                tiedBlocksOffered++;
+            }
+            return super.bulkCollect(docs, scores, count, bestScore);
         }
     }
 

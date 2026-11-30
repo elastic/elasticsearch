@@ -862,14 +862,14 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
     ) throws IOException;
 
     /** The query quantized against one centroid. Computed once per centroid, and shared by the parts of a segment's search. */
-    public record QuantizedQuery(OptimizedScalarQuantizer.QuantizationResult queryCorrections, ScoringQuery quantizedTarget) {}
+    public record QueryQuantizerResult(OptimizedScalarQuantizer.QuantizationResult queryCorrections, ScoringQuery quantizedTarget) {}
 
     public interface PostingVisitor {
         /** returns the number of documents in the posting list */
         int resetPostingsScorer(PostingMetadata metadata) throws IOException;
 
         /** Uses, and adds to, the other parts' query quantizations by centroid. Formats that don't quantize per centroid ignore it. */
-        default void shareQuantizedQueries(Map<Integer, QuantizedQuery> shared) {}
+        default void shareQuantizedQueries(Map<Integer, QueryQuantizerResult> shared) {}
 
         /** returns the number of scored documents */
         int visit(KnnCollector collector) throws IOException;

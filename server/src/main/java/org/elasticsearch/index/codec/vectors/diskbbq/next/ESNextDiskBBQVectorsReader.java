@@ -516,7 +516,7 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
     private static final int QUERY_CACHE_SIZE = 16;
 
     private static class QueryQuantizer {
-        private Map<Integer, QuantizedQuery> cache;
+        private Map<Integer, QueryQuantizerResult> cache;
         private final QuantEncoding quantEncoding;
         private final float[] target;
         private final float[] scratch;
@@ -529,7 +529,7 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
         private int currentCentroidOrdinal = -2;
         private int nextCentroidOrdinal = -1;
         private byte[] evictedQuantizedQuery = null;
-        private QuantizedQuery result = null;
+        private QueryQuantizerResult result = null;
 
         QueryQuantizer(QuantEncoding quantEncoding, FieldInfo fieldInfo, float[] target, IndexInput parentsSlice, float[] globalCentroid) {
             this.quantEncoding = quantEncoding;
@@ -543,7 +543,7 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
 
             this.cache = new LinkedHashMap<>(QUERY_CACHE_SIZE, 0.75f, true) {
                 @Override
-                protected boolean removeEldestEntry(Map.Entry<Integer, QuantizedQuery> eldest) {
+                protected boolean removeEldestEntry(Map.Entry<Integer, QueryQuantizerResult> eldest) {
                     if (size() > QUERY_CACHE_SIZE) {
                         evictedQuantizedQuery = eldest.getValue().quantizedTarget().bytes();
                         return true;
@@ -558,7 +558,7 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
         }
 
         /** Caches quantizations in the segment's shared map, which never evicts: no array another part reads is reused. */
-        void share(Map<Integer, QuantizedQuery> shared) {
+        void share(Map<Integer, QueryQuantizerResult> shared) {
             this.cache = shared;
         }
 
@@ -596,8 +596,8 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
                 );
                 quantEncoding.packQuery(quantizationScratch, quantizedQuery);
                 currentCentroidOrdinal = nextCentroidOrdinal;
-                result = new QuantizedQuery(queryCorrections, new ScoringQuery(quantizedQuery));
-                QuantizedQuery published = cache.putIfAbsent(nextCentroidOrdinal, result);
+                result = new QueryQuantizerResult(queryCorrections, new ScoringQuery(quantizedQuery));
+                QueryQuantizerResult published = cache.putIfAbsent(nextCentroidOrdinal, result);
                 if (published != null) {
                     result = published; // another part of the segment quantized it first
                 }
@@ -765,7 +765,7 @@ public class ESNextDiskBBQVectorsReader extends IVFVectorsReader<ESNextDiskBBQVe
         }
 
         @Override
-        public void shareQuantizedQueries(Map<Integer, QuantizedQuery> shared) {
+        public void shareQuantizedQueries(Map<Integer, QueryQuantizerResult> shared) {
             queryQuantizer.share(shared);
         }
 

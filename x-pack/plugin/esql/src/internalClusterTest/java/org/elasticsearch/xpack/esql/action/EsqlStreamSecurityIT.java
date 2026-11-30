@@ -19,7 +19,9 @@ import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
@@ -29,6 +31,8 @@ import org.elasticsearch.test.SecuritySettingsSource;
 import org.elasticsearch.test.SecuritySettingsSourceField;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.XPackSettings;
+import org.elasticsearch.xpack.core.async.AsyncSearchSecurity;
+import org.elasticsearch.xpack.core.security.SecurityContext;
 import org.elasticsearch.xpack.core.security.action.apikey.CreateApiKeyAction;
 import org.elasticsearch.xpack.core.security.action.apikey.CreateApiKeyRequest;
 import org.elasticsearch.xpack.core.security.action.apikey.CreateApiKeyResponse;
@@ -49,6 +53,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -206,6 +211,54 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
             ).actionGet();
             assertThat(invalidated.getInvalidatedApiKeys(), equalTo(List.of(apiKey.getId())));
         }
+    }
+
+    /**
+     * The stored headers are what the ownership check of the stream GET and DELETE will read. That check is the one async uses,
+     * {@link AsyncSearchSecurity#currentUserHasAccessToTaskWithHeaders}, so what the POST stores has to work with it: the user who
+     * started the stream has access, and nobody else has.
+     */
+    public void testStoredOwnerWorksWithTheOwnershipCheckOfAsync() throws Exception {
+        indexDocs();
+        Map<String, String> streamOfUser1 = storedSecurityHeaders(USER_1);
+        Map<String, String> streamOfUser2 = storedSecurityHeaders(USER_2);
+        // The authentications the security plugin made for the two users, which a later request of theirs has too.
+        Authentication user1 = AuthenticationContextSerializer.decode(streamOfUser1.get(AuthenticationField.AUTHENTICATION_KEY));
+        Authentication user2 = AuthenticationContextSerializer.decode(streamOfUser2.get(AuthenticationField.AUTHENTICATION_KEY));
+
+        assertThat(hasAccess(user1, streamOfUser1), equalTo(true));
+        assertThat(hasAccess(user2, streamOfUser2), equalTo(true));
+        assertThat(hasAccess(user1, streamOfUser2), equalTo(false));
+        assertThat(hasAccess(user2, streamOfUser1), equalTo(false));
+        // a request that is not authenticated is nobody's
+        assertThat(hasAccess(null, streamOfUser1), equalTo(false));
+    }
+
+    /** The security headers stored with a stream that this user starts. */
+    private Map<String, String> storedSecurityHeaders(String user) throws Exception {
+        Map<String, String> headers = new HashMap<>();
+        storedHeaders(storeStream(Map.of("Authorization", basicAuthHeaderValue(user, PASSWORD)))).forEach(
+            (name, value) -> headers.put(name, (String) value)
+        );
+        return headers;
+    }
+
+    /**
+     * Whether a request with this authentication, or without one, may access a stream that was stored with these headers,
+     * according to the ownership check of async.
+     */
+    private static boolean hasAccess(@Nullable Authentication current, Map<String, String> storedHeaders) throws IOException {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        if (current != null) {
+            current.writeToContext(threadContext);
+        }
+        AsyncSearchSecurity security = new AsyncSearchSecurity(
+            INDEX,
+            new SecurityContext(Settings.EMPTY, threadContext),
+            internalCluster().getInstance(Client.class),
+            ESQL_ORIGIN
+        );
+        return security.currentUserHasAccessToTaskWithHeaders(storedHeaders);
     }
 
     private void indexDocs() {

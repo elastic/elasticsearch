@@ -57,24 +57,29 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
     @Override
     public void postIndex(ShardId shardId, Engine.Index index, Exception ex) {
         if (LOGGER.isWarnEnabled()) {
-            Supplier<Object> message = () -> format(
-                "index-fail [%s] seq# [%s] allocation-id [%s] primaryTerm [%s] operationPrimaryTerm [%s] origin [%s] "
-                    + "index [%s] index-mode [%s]",
-                index.id(),
-                index.seqNo(),
-                indexShard.routingEntry().allocationId(),
-                index.primaryTerm(),
-                indexShard.getOperationPrimaryTerm(),
-                index.origin(),
-                indexShard.indexSettings().getIndex().getName(),
-                indexShard.indexSettings().getMode()
-            );
             if (isUserError(ex)) {
-                LOGGER.debug(message, ex);
-            } else {
-                logWarnOncePerWindow(message, ex);
+                if (LOGGER.isTraceEnabled()) {
+                    LOGGER.trace(getMessageSupplier(index), ex);
+                }
+            } else if (isRealFailureLoggable()) {
+                logWarnOncePerWindow(getMessageSupplier(index), ex);
             }
         }
+    }
+
+    private Supplier<Object> getMessageSupplier(Engine.Index index) {
+        return () -> format(
+            "index-fail [%s] seq# [%s] allocation-id [%s] primaryTerm [%s] operationPrimaryTerm [%s] origin [%s] "
+                + "index [%s] index-mode [%s]",
+            index.id(),
+            index.seqNo(),
+            indexShard.routingEntry().allocationId(),
+            index.primaryTerm(),
+            indexShard.getOperationPrimaryTerm(),
+            index.origin(),
+            indexShard.indexSettings().getIndex().getName(),
+            indexShard.indexSettings().getMode()
+        );
     }
 
     @Override
@@ -101,17 +106,26 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
 
     @Override
     public void postIndexBatch(ShardId shardId, IndexOperationBatch batch, Exception ex) {
-        if (LOGGER.isWarnEnabled()) {
+        if (LOGGER.isWarnEnabled() && isRealFailureLoggable()) {
             logEntireBatchFailure(batch, ex);
         }
     }
 
     private void logBatchOpFailure(IndexOperationBatch batch, int i, Exception ex) {
         if (isUserError(ex)) {
-            LOGGER.trace(getMessageSupplier("index-fail", batch, i), ex);
-        } else {
+            if (LOGGER.isTraceEnabled()) {
+                LOGGER.trace(getMessageSupplier("index-fail", batch, i), ex);
+            }
+        } else if (isRealFailureLoggable()) {
             logWarnOncePerWindow(getMessageSupplier("real-index-fail", batch, i), ex);
         }
+    }
+
+    /**
+     * Cheap check that lets callers skip building a message supplier for a real failure that would not be logged.
+     */
+    private boolean isRealFailureLoggable() {
+        return LOGGER.isDebugEnabled() || nowMillis.getAsLong() >= nextWarnMillis.get();
     }
 
     /**
@@ -145,7 +159,7 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
 
     /**
      * Returns true if the exception is a user error, false otherwise.
-     * User errors are logged at trace level, while other errors such as codec issues or lucene errors are logged at debug level.
+     * User errors are never logged at warn level, while other errors such as codec issues or lucene errors log at warn once per window.
      * @return true if the exception is a user error, false otherwise
      */
     private boolean isUserError(Exception ex) {

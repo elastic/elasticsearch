@@ -94,10 +94,10 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
         );
     }
 
-    public void testPostIndexExceptionInfoLevel() {
+    public void testPostIndexExceptionWarnDisabled() {
         var previousLevel = testLogger1.getLevel();
         try {
-            Loggers.setLevel(testLogger1, randomBoolean() ? Level.INFO : Level.WARN);
+            Loggers.setLevel(testLogger1, Level.ERROR);
             var shardId = ShardId.fromString("[index][123]");
             var mockShard = mock(IndexShard.class);
             var shardRouting = TestShardRouting.newShardRouting(shardId, "node-id", true, ShardRoutingState.STARTED);
@@ -236,24 +236,26 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
         assertThat(postIndexBatchFailure(Level.DEBUG, randomUserError()), nullValue());
     }
 
-    public void testPostIndexBatchRealErrorLoggedAtDebug() {
+    public void testPostIndexBatchRealErrorFirstLoggedAtWarn() {
         Exception realError = randomFrom(
             new RuntimeException("test exception"),
             new IllegalArgumentException("other message"),
             new IllegalArgumentException()
         );
-        LogEvent event = postIndexBatchFailure(Level.TRACE, realError);
-        assertThat(event.getLevel(), equalTo(Level.DEBUG));
+        LogEvent event = postIndexBatchFailure(randomFrom(Level.TRACE, Level.DEBUG, Level.INFO, Level.WARN), realError);
+        assertThat(event.getLevel(), equalTo(Level.WARN));
         assertThat(event.getMessage().getFormattedMessage(), startsWith("real-index-fail [doc-0]"));
     }
 
     /**
-     * A real failure logs at debug until the window elapses, then once at warn, then at debug again until the next window.
+     * The first real failure of each window logs at warn. Other failures in the same window log at debug, or not at all
+     * when debug is disabled.
      */
     public void testRealFailureWarnsOncePerWindow() {
         var previousLevel = testLogger1.getLevel();
         try {
-            Loggers.setLevel(testLogger1, Level.DEBUG);
+            boolean debugEnabled = randomBoolean();
+            Loggers.setLevel(testLogger1, debugEnabled ? Level.DEBUG : Level.WARN);
             var shardId = ShardId.fromString("[index][123]");
             var mockShard = mock(IndexShard.class);
             when(mockShard.routingEntry()).thenReturn(
@@ -276,14 +278,21 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
             );
             appender.getLastEventAndReset();
 
-            logFailure.run();
-            assertThat(appender.getLastEventAndReset().getLevel(), equalTo(Level.DEBUG));
+            for (int window = 0; window < 2; window++) {
+                logFailure.run();
+                assertThat(appender.getLastEventAndReset().getLevel(), equalTo(Level.WARN));
 
-            now.addAndGet(IndexingFailuresDiagnosticListener.WARN_WINDOW_MILLIS + randomLongBetween(0, 1000));
-            logFailure.run();
-            assertThat(appender.getLastEventAndReset().getLevel(), equalTo(Level.WARN));
-            logFailure.run();
-            assertThat(appender.getLastEventAndReset().getLevel(), equalTo(Level.DEBUG));
+                now.addAndGet(randomLongBetween(0, IndexingFailuresDiagnosticListener.WARN_WINDOW_MILLIS - 1));
+                logFailure.run();
+                LogEvent inWindowEvent = appender.getLastEventAndReset();
+                if (debugEnabled) {
+                    assertThat(inWindowEvent.getLevel(), equalTo(Level.DEBUG));
+                } else {
+                    assertThat(inWindowEvent, nullValue());
+                }
+
+                now.addAndGet(IndexingFailuresDiagnosticListener.WARN_WINDOW_MILLIS);
+            }
         } finally {
             Loggers.setLevel(testLogger1, previousLevel);
         }

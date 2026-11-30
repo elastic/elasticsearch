@@ -98,6 +98,21 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         assertThat(extractor.getContext().extraFilters(), sameInstance(extra));
     }
 
+    public void testCreateShouldKeepTheExtraFilterAndPassItToTheExtractors() {
+        QueryBuilder extra = QueryBuilders.boolQuery().mustNot(QueryBuilders.termsQuery("_tier", "data_frozen", "data_cold"));
+        StubRunner runner = new StubRunner(describeResponse(row(TIME_FIELD, "date", "time", TIME_FIELD, "mapped", null)));
+
+        EsqlDataExtractorFactory factory = createFactory(
+            runner,
+            buildDatafeed("datafeed-1", "job-1", null, null),
+            buildJob("job-1", TIME_FIELD, null),
+            extra
+        );
+
+        assertThat(factory.extraFilters(), sameInstance(extra));
+        assertThat(((EsqlDataExtractor) factory.newExtractor(0L, 1000L)).getContext().extraFilters(), sameInstance(extra));
+    }
+
     public void testDelayedDataCheckEnabledShouldSetRequiredSummaryCountFieldOnNewExtractor() {
         Job job = buildJob("job-1", TIME_FIELD, SUMMARY_COUNT_FIELD);
         DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", DelayedDataCheckConfig.defaultDelayedDataCheckConfig(), null);
@@ -275,6 +290,10 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
     }
 
     private EsqlDataExtractorFactory createFactory(StubRunner runner, DatafeedConfig datafeed, Job job) {
+        return createFactory(runner, datafeed, job, null);
+    }
+
+    private EsqlDataExtractorFactory createFactory(StubRunner runner, DatafeedConfig datafeed, Job job, QueryBuilder extraFilters) {
         AtomicReference<DataExtractorFactory> onResponse = new AtomicReference<>();
         AtomicReference<Exception> onFailure = new AtomicReference<>();
         EsqlDataExtractorFactory.create(
@@ -283,7 +302,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
             datafeed,
             job,
             timingStatsReporter,
-            null,
+            extraFilters,
             ActionListener.wrap(onResponse::set, onFailure::set)
         );
         assertThat(onFailure.get(), nullValue());

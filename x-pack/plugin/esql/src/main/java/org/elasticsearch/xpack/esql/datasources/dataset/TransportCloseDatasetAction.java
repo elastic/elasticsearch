@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources.dataset;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ActionFilters;
+import org.elasticsearch.action.support.DestructiveOperations;
 import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.action.support.master.AcknowledgedTransportMasterNodeProjectAction;
 import org.elasticsearch.cluster.ProjectState;
@@ -31,6 +32,7 @@ import java.util.List;
 public class TransportCloseDatasetAction extends AcknowledgedTransportMasterNodeProjectAction<CloseDatasetAction.Request> {
     private final DatasetService datasetService;
     private final DatasetResolutionService datasetResolutionService;
+    private final DestructiveOperations destructiveOperations;
 
     @Inject
     public TransportCloseDatasetAction(
@@ -40,7 +42,8 @@ public class TransportCloseDatasetAction extends AcknowledgedTransportMasterNode
         ActionFilters actionFilters,
         DatasetService datasetService,
         ProjectResolver projectResolver,
-        IndexNameExpressionResolver indexNameExpressionResolver
+        IndexNameExpressionResolver indexNameExpressionResolver,
+        DestructiveOperations destructiveOperations
     ) {
         super(
             CloseDatasetAction.NAME,
@@ -54,6 +57,17 @@ public class TransportCloseDatasetAction extends AcknowledgedTransportMasterNode
         );
         this.datasetService = datasetService;
         this.datasetResolutionService = new DatasetResolutionService(indexNameExpressionResolver);
+        this.destructiveOperations = destructiveOperations;
+    }
+
+    /**
+     * Closing every dataset with one wildcard takes them all out of service, so it follows {@code action.destructive_requires_name}
+     * like closing an index and deleting a dataset do. Opening is not guarded: it restores service.
+     */
+    @Override
+    protected void doExecute(Task task, CloseDatasetAction.Request request, ActionListener<AcknowledgedResponse> listener) {
+        destructiveOperations.failDestructive(request.names());
+        super.doExecute(task, request, listener);
     }
 
     @Override

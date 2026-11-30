@@ -1006,6 +1006,8 @@ public class DataSourceCrudIT extends ESIntegTestCase {
      */
     public void testCloseOpenDatasetResolution() throws Exception {
         final String dsName = "toggle_resolution_ds";
+        // Closing with a wildcard needs the setting that production keeps on by default, see the guard test below
+        updateClusterSettings(Settings.builder().put(DestructiveOperations.REQUIRES_NAME_SETTING.getKey(), false));
         assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest(dsName, Map.of("region", "us-east-1"))));
         assertAcked(client().execute(PutDatasetAction.INSTANCE, putDatasetRequest("toggle_res_a", dsName, "test://a/", Map.of())));
         assertAcked(client().execute(PutDatasetAction.INSTANCE, putDatasetRequest("toggle_res_b", dsName, "test://b/", Map.of())));
@@ -1038,6 +1040,51 @@ public class DataSourceCrudIT extends ESIntegTestCase {
         } finally {
             assertAcked(client().execute(DeleteDatasetAction.INSTANCE, deleteDatasetRequest("toggle_res_*")));
             assertAcked(client().execute(DeleteDataSourceAction.INSTANCE, deleteDataSourceRequest(dsName)));
+            updateClusterSettings(Settings.builder().putNull(DestructiveOperations.REQUIRES_NAME_SETTING.getKey()));
+        }
+    }
+
+    /**
+     * With {@code action.destructive_requires_name=true} (the production default) closing datasets with a wildcard is rejected
+     * before any dataset is touched, as closing an index and deleting a dataset are. A named close, and a wildcard open, still work.
+     */
+    public void testCloseWildcardGuardedByDestructiveRequiresName() throws Exception {
+        final String dsName = "close_guard_ds";
+        final String datasetName = "close_guard_dataset";
+        updateClusterSettings(Settings.builder().put(DestructiveOperations.REQUIRES_NAME_SETTING.getKey(), true));
+        try {
+            assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest(dsName, Map.of("region", "us-east-1"))));
+            assertAcked(client().execute(PutDatasetAction.INSTANCE, putDatasetRequest(datasetName, dsName, "test://x/", Map.of())));
+
+            for (String wildcard : new String[] { "*", "close_guard_*", "_all" }) {
+                ExecutionException guarded = expectThrows(
+                    ExecutionException.class,
+                    () -> client().execute(CloseDatasetAction.INSTANCE, closeDatasetRequest(wildcard)).get()
+                );
+                assertThat(guarded.getCause(), instanceOf(IllegalArgumentException.class));
+                assertThat(guarded.getCause().getMessage(), containsString("Wildcard expressions or all indices are not allowed"));
+            }
+            // Nothing was closed, and a named close works
+            assertThat(
+                client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get().getDatasets().iterator().next().enabled(),
+                equalTo(true)
+            );
+            assertAcked(client().execute(CloseDatasetAction.INSTANCE, closeDatasetRequest(datasetName)));
+            assertThat(
+                client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get().getDatasets().iterator().next().enabled(),
+                equalTo(false)
+            );
+            // Opening restores service, so a wildcard open is not guarded
+            assertAcked(client().execute(OpenDatasetAction.INSTANCE, openDatasetRequest("close_guard_*")));
+            assertThat(
+                client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get().getDatasets().iterator().next().enabled(),
+                equalTo(true)
+            );
+
+            assertAcked(client().execute(DeleteDatasetAction.INSTANCE, deleteDatasetRequest(datasetName)));
+            assertAcked(client().execute(DeleteDataSourceAction.INSTANCE, deleteDataSourceRequest(dsName)));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(DestructiveOperations.REQUIRES_NAME_SETTING.getKey()));
         }
     }
 

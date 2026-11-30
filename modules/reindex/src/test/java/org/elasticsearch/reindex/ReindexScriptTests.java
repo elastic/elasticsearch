@@ -142,6 +142,57 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
     }
 
     /**
+     * The slice analogue of {@link #testSetRoutingSameValueDoesNotOverrideDestinationRouting}: writing the slice the hit already has is
+     * not a change, so the destination slice wins. A different slice is applied.
+     */
+    public void testSetSliceSameValueDoesNotOverrideDestinationSlice() throws Exception {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        ReindexRequest request = request();
+        PaginatedHitSource.Hit doc = new PaginatedHitSource.BasicHit("test", "id", 0).setRouting("tenant-a").setRoutingFromSlice(true);
+
+        IndexRequest index = new IndexRequest("index").id("1")
+            .source(Map.of("foo", "bar"))
+            .routing("destination-slice")
+            .setRoutingFromSlice(true);
+        IndexRequest result = applyScriptToRequest(
+            (Map<String, Object> ctx) -> ctx.put(SliceIndexing.FIELD_NAME, "tenant-a"),
+            request,
+            index,
+            doc
+        );
+        assertEquals("destination-slice", result.routing());
+        assertTrue(result.isRoutingFromSlice());
+
+        index = new IndexRequest("index").id("1").source(Map.of("foo", "bar")).routing("destination-slice").setRoutingFromSlice(true);
+        result = applyScriptToRequest((Map<String, Object> ctx) -> ctx.put(SliceIndexing.FIELD_NAME, "tenant-b"), request, index, doc);
+        assertEquals("tenant-b", result.routing());
+        assertTrue(result.isRoutingFromSlice());
+    }
+
+    /**
+     * Nulling {@code _slice} clears the slice just as nulling {@code _routing} does, so the request is not left slice-routed with no
+     * slice value.
+     */
+    public void testSetSliceToNullClearsTheSlice() throws Exception {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        ReindexRequest request = request();
+        IndexRequest index = new IndexRequest("sliced-destination").id("1")
+            .source(Map.of("foo", "bar"))
+            .routing("tenant-a")
+            .setRoutingFromSlice(true);
+        // no routing on the hit, so only the provenance tells the destination slice apart from the script's null
+        PaginatedHitSource.Hit doc = new PaginatedHitSource.BasicHit("source", "id", 0);
+
+        IndexRequest result = applyScriptToRequest((Map<String, Object> ctx) -> {
+            ctx.put("_index", "plain-destination");
+            ctx.put(SliceIndexing.FIELD_NAME, null);
+        }, request, index, doc);
+        assertEquals("plain-destination", result.index());
+        assertNull(result.routing());
+        assertFalse(result.isRoutingFromSlice());
+    }
+
+    /**
      * A script that only edits the source must not disturb the slice that copying the hit's routing left on the request.
      */
     public void testScriptThatLeavesRoutingAloneKeepsSliceProvenance() throws Exception {

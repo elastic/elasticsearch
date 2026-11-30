@@ -110,7 +110,8 @@ public class ReindexMetadata extends Metadata {
         if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() && (ROUTING.equals(key) || SLICE.equals(key))) {
             final Object previous = super.put(ROUTING, value);
             super.put(SLICE, value);
-            routingFromSlice = SLICE.equals(key);
+            // A null value clears the routing whichever alias it is written through; no routing is never slice routing.
+            routingFromSlice = SLICE.equals(key) && value != null;
             return previous;
         }
         return super.put(key, value);

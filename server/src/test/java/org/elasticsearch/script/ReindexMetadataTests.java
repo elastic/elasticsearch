@@ -210,6 +210,40 @@ public class ReindexMetadataTests extends ESTestCase {
     }
 
     /**
+     * Writing null through either alias clears the routing, so neither leaves the slice provenance set on a value that is gone.
+     */
+    public void testNullSliceClearsProvenanceLikeNullRouting() {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        for (String key : new String[] { "_routing", SliceIndexing.FIELD_NAME }) {
+            // a copied source slice
+            metadata = new ReindexMetadata(INDEX, ID, VERSION, ROUTING, true, OP, TIMESTAMP);
+            metadata.put(key, null);
+            assertNull(metadata.getRouting());
+            assertFalse(metadata.isRoutingFromSlice());
+            assertTrue(metadata.routingChangedWithSlice());
+
+            // a destination slice on a hit without routing: the value does not change, the provenance does
+            metadata = new ReindexMetadata(INDEX, ID, VERSION, null, true, OP, TIMESTAMP);
+            metadata.put(key, null);
+            assertFalse(metadata.routingChanged());
+            assertFalse(metadata.isRoutingFromSlice());
+            assertTrue(metadata.routingChangedWithSlice());
+        }
+    }
+
+    /**
+     * The routing value is compared against the hit, so writing the slice the hit already has is not a change when the request is
+     * slice-routed, even if the request was prepared with a different slice.
+     */
+    public void testSameValueSliceWriteIsNotAChangeOnSliceRoutedRequest() {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        metadata = new ReindexMetadata(INDEX, ID, VERSION, ROUTING, true, OP, TIMESTAMP);
+        metadata.put(SliceIndexing.FIELD_NAME, ROUTING);
+        assertFalse(metadata.routingChanged());
+        assertFalse(metadata.routingChangedWithSlice());
+    }
+
+    /**
      * A script may catch the error from assigning a non-string routing. The rejected write leaves the metadata untouched, so it is not
      * a routing change either.
      */

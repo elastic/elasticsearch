@@ -148,7 +148,8 @@ public class KnnSemanticTextTestCase extends ESRestTestCase {
     }
 
     private Map<String, Object> runEsqlQuery(String query) throws IOException {
-        RestEsqlTestCase.RequestObjectBuilder builder = requestObjectBuilder().query(query);
+        // Partial results hide shard failures when empty shards succeed.
+        RestEsqlTestCase.RequestObjectBuilder builder = requestObjectBuilder().query(query).allowPartialResults(false);
         return runEsqlSync(builder, new AssertWarnings.NoWarnings(), profileLogger);
     }
 }

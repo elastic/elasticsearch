@@ -185,6 +185,7 @@ id:keyword
 
 anyThroughAnAlias
 required_capability: fn_nested_any
+required_capability: nested_collection_column
 
 FROM nested_orders
 | EVAL o = items
@@ -200,6 +201,7 @@ id:keyword
 
 anyAfterFork
 required_capability: fn_nested_any
+required_capability: nested_collection_column
 required_capability: fork_v9
 
 FROM nested_orders
@@ -252,6 +254,7 @@ id:keyword
 
 anyThroughARename
 required_capability: fn_nested_any
+required_capability: nested_collection_column
 
 FROM nested_orders
 | RENAME items AS i
@@ -267,6 +270,7 @@ id:keyword
 
 anyAfterSubqueries
 required_capability: fn_nested_any
+required_capability: nested_collection_column
 required_capability: subquery_in_from_command
 
 FROM (FROM nested_orders | WHERE id == "1"), (FROM nested_orders | WHERE id == "3")
@@ -296,6 +300,7 @@ id:keyword
 
 anyInEvalAfterFork
 required_capability: fn_nested_any
+required_capability: nested_collection_column
 required_capability: fork_v9
 
 FROM nested_orders
@@ -312,6 +317,7 @@ id:keyword | hit:boolean | _fork:keyword
 
 anyWithAConjunctOnAColumnOfTheForkAfterFork
 required_capability: fn_nested_any
+required_capability: nested_collection_column
 required_capability: fork_v9
 
 FROM nested_orders
@@ -326,6 +332,7 @@ id:keyword | _fork:keyword
 
 anyAfterKeepingTheAlias
 required_capability: fn_nested_any
+required_capability: nested_collection_column
 
 FROM nested_orders
 | EVAL o = items
@@ -342,6 +349,7 @@ id:keyword
 
 anyAfterAFilterAfterFork
 required_capability: fn_nested_any
+required_capability: nested_collection_column
 required_capability: fork_v9
 
 FROM nested_orders

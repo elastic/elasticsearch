@@ -1974,7 +1974,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     "NESTED_EXPAND cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
                 );
             }
-            if (childrenOutput.stream().anyMatch(a -> a.synthetic() == false && a.name().equals(path))
+            if (referenced == null
+                && childrenOutput.stream().anyMatch(a -> a.synthetic() == false && a.name().equals(path))
                 && NestedReference.referencedPath(expand.child(), path) == null) {
                 throw nestedExpandError(target, "NESTED_EXPAND cannot use [" + path + "]: a column of that name replaces it here");
             }

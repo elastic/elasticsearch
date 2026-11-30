@@ -11,7 +11,9 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
@@ -27,9 +29,12 @@ import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.in
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.resolution;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.startsWith;
 
 /**
  * {@code NESTED_EXPAND} and {@code NESTED_ANY} after a command that merges branches, {@code FORK} or a subquery, read each
@@ -52,7 +57,7 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
     }
 
     public void testExpandAfterFork() {
-        LogicalPlan plan = nestedAnalyzer().query(
+        LogicalPlan plan = nestedAnalyzer().statement(
             "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | KEEP id, items.sku, _fork"
         );
         assertThat(expands(plan), hasSize(2));
@@ -61,14 +66,14 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
 
     public void testExpandAfterSubqueries() {
         for (String source : List.of("(FROM ne), (FROM ne)", "ne, (FROM ne)", "(FROM ne | WHERE id == \"1\"), (FROM ne)")) {
-            LogicalPlan plan = nestedAnalyzer().query("FROM " + source + " | NESTED_EXPAND items | KEEP id, items.sku");
+            LogicalPlan plan = nestedAnalyzer().statement("FROM " + source + " | NESTED_EXPAND items | KEEP id, items.sku");
             assertThat(source, expands(plan), hasSize(2));
             assertThat(source, names(plan.output()), contains("id", "items.sku"));
         }
     }
 
     public void testExpandAfterAForkReadsThroughAnAlias() {
-        LogicalPlan plan = nestedAnalyzer().query(
+        LogicalPlan plan = nestedAnalyzer().statement(
             "FROM ne | EVAL o = items | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND o | KEEP id, o.sku"
         );
         assertThat(expands(plan), hasSize(2));
@@ -76,7 +81,7 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
     }
 
     public void testAnyAfterFork() {
-        LogicalPlan plan = nestedAnalyzer().query(
+        LogicalPlan plan = nestedAnalyzer().statement(
             "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | WHERE NESTED_ANY(items.qty > 1) | KEEP id, _fork"
         );
         assertThat(predicates(plan), hasSize(2));
@@ -84,12 +89,12 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
     }
 
     public void testAnyAfterSubqueries() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM (FROM ne), (FROM ne) | WHERE NESTED_ANY(items, items.qty > 1) | KEEP id");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM (FROM ne), (FROM ne) | WHERE NESTED_ANY(items, items.qty > 1) | KEEP id");
         assertThat(predicates(plan), hasSize(2));
     }
 
     public void testAnyInEvalAfterFork() {
-        LogicalPlan plan = nestedAnalyzer().query(
+        LogicalPlan plan = nestedAnalyzer().statement(
             "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL hit = NESTED_ANY(items.qty > 1) | KEEP id, hit"
         );
         assertThat(predicates(plan), hasSize(2));
@@ -98,25 +103,25 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
 
     public void testExpandAfterAViewAndASubquery() {
         LogicalPlan plan = nestedAnalyzer().addView("v", "FROM ne | WHERE id == \"1\"")
-            .query("FROM v, (FROM ne) | NESTED_EXPAND items | KEEP id, items.sku");
+            .statement("FROM v, (FROM ne) | NESTED_EXPAND items | KEEP id, items.sku");
         assertThat(expands(plan), hasSize(2));
     }
 
     public void testExpandInsideEveryBranchStillWorks() {
-        LogicalPlan plan = nestedAnalyzer().query(
+        LogicalPlan plan = nestedAnalyzer().statement(
             "FROM (FROM ne | NESTED_EXPAND items), (FROM ne | NESTED_EXPAND items) | KEEP id, items.sku"
         );
         assertThat(expands(plan), hasSize(2));
     }
 
     public void testNoMergePlanIsUntouched() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | KEEP id, items.sku");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | NESTED_EXPAND items | KEEP id, items.sku");
         assertThat(expands(plan), hasSize(1));
         assertThat(plan.anyMatch(MergePlan.class::isInstance), is(false));
     }
 
     public void testFilterKeepsTheConjunctsThatAreNotNestedAfterTheMerge() {
-        LogicalPlan plan = withColumnOnlyInOneBranch().query(
+        LogicalPlan plan = withColumnOnlyInOneBranch().statement(
             "FROM (FROM ne_x), (FROM ne) | WHERE x > 1 AND NESTED_ANY(items.qty > 1) | KEEP id"
         );
         assertThat(predicates(plan), hasSize(2));
@@ -124,7 +129,7 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
     }
 
     public void testEvalKeepsTheFieldsThatAreNotNestedAfterTheMerge() {
-        LogicalPlan plan = withColumnOnlyInOneBranch().query(
+        LogicalPlan plan = withColumnOnlyInOneBranch().statement(
             "FROM (FROM ne_x), (FROM ne) | EVAL hit = NESTED_ANY(items.qty > 1), y = x + 1 | KEEP id, hit, y"
         );
         assertThat(predicates(plan), hasSize(2));
@@ -132,7 +137,7 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
     }
 
     public void testEvalReadingTheNestedFieldMovesWholeIntoEveryBranch() {
-        LogicalPlan plan = withColumnOnlyInOneBranch().query(
+        LogicalPlan plan = withColumnOnlyInOneBranch().statement(
             "FROM (FROM ne_x), (FROM ne_x) | EVAL hit = NESTED_ANY(items.qty > 1), y = hit | KEEP id, hit, y"
         );
         assertThat(predicates(plan), hasSize(2));
@@ -140,14 +145,14 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
     }
 
     public void testFilterWithOnlyNestedConjunctsMovesCompletely() {
-        LogicalPlan plan = withColumnOnlyInOneBranch().query(
+        LogicalPlan plan = withColumnOnlyInOneBranch().statement(
             "FROM (FROM ne_x), (FROM ne) | WHERE NESTED_ANY(items.qty > 1) AND NESTED_ANY(items.qty < 9) | KEEP id"
         );
         assertThat(predicates(plan), hasSize(4));
     }
 
     public void testExpandAfterAFilterAfterAMerge() {
-        LogicalPlan plan = nestedAnalyzer().query(
+        LogicalPlan plan = nestedAnalyzer().statement(
             "FROM (FROM ne), (FROM ne) | WHERE id != \"x\" | NESTED_EXPAND items | KEEP id, items.sku"
         );
         assertThat(expands(plan), hasSize(2));
@@ -155,13 +160,15 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
     }
 
     public void testExpandAfterAnEvalAfterAMerge() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM (FROM ne), (FROM ne) | EVAL z = 1 | NESTED_EXPAND items | KEEP id, z, items.sku");
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "FROM (FROM ne), (FROM ne) | EVAL z = 1 | NESTED_EXPAND items | KEEP id, z, items.sku"
+        );
         assertThat(expands(plan), hasSize(2));
         assertThat(names(plan.output()), contains("id", "z", "items.sku"));
     }
 
     public void testAnyAfterAFilterAfterAFork() {
-        LogicalPlan plan = nestedAnalyzer().query(
+        LogicalPlan plan = nestedAnalyzer().statement(
             "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | WHERE id != \"x\" | WHERE NESTED_ANY(items.qty > 1) | KEEP id"
         );
         assertThat(predicates(plan), hasSize(2));
@@ -173,17 +180,63 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
             "(FROM (FROM ne), (FROM ne) | EVAL z = 1), (FROM ne)",
             "(FROM (FROM ne), (FROM ne) | WHERE id != \"x\" | EVAL z = 1), (FROM ne)"
         )) {
-            LogicalPlan plan = nestedAnalyzer().query("FROM " + source + " | NESTED_EXPAND items | KEEP id, items.sku");
+            LogicalPlan plan = nestedAnalyzer().statement("FROM " + source + " | NESTED_EXPAND items | KEEP id, items.sku");
             assertThat(source, expands(plan), hasSize(3));
             assertThat(source, names(plan.output()), contains("id", "items.sku"));
         }
     }
 
     public void testAnyReachesAMergeInsideASubqueryBehindAFilter() {
-        LogicalPlan plan = nestedAnalyzer().query(
+        LogicalPlan plan = nestedAnalyzer().statement(
             "FROM (FROM (FROM ne), (FROM ne) | WHERE id != \"x\"), (FROM ne) | WHERE NESTED_ANY(items, items.qty > 1) | KEEP id"
         );
         assertThat(predicates(plan), hasSize(3));
+    }
+
+    public void testAMovedEvalIsNotOverriddenByAnEarlierEvalOfTheSameName() {
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL hit = 1 | EVAL hit = NESTED_ANY(items.qty > 1) | KEEP id, hit"
+        );
+        assertThat(names(plan.output()), contains("id", "hit"));
+        assertThat(predicates(plan), hasSize(2));
+        Attribute hit = plan.output().get(1);
+        List<Alias> producers = new ArrayList<>();
+        plan.forEachExpressionDown(Alias.class, alias -> {
+            if (alias.id().equals(hit.id())) {
+                producers.add(alias);
+            }
+        });
+        assertThat(producers, hasSize(1));
+        assertThat(producers.getFirst().child() instanceof Literal, is(false));
+    }
+
+    public void testAConditionMixingNestedAnyWithAColumnOfOneBranchKeepsTheColumnAfterTheMerge() {
+        for (String condition : List.of("x > 1 OR NESTED_ANY(items.qty > 1)", "NOT (x > 1 AND NESTED_ANY(items.qty > 1))")) {
+            LogicalPlan plan = withColumnOnlyInOneBranch().statement("FROM (FROM ne_x), (FROM ne) | WHERE " + condition + " | KEEP id");
+            assertThat(condition, predicates(plan), hasSize(2));
+            assertThat(condition, names(plan.output()), contains("id"));
+        }
+    }
+
+    public void testAnEvalFieldMixingNestedAnyWithAColumnOfOneBranchKeepsTheColumnAfterTheMerge() {
+        LogicalPlan plan = withColumnOnlyInOneBranch().statement(
+            "FROM (FROM ne_x), (FROM ne) | EVAL hit = x > 1 OR NESTED_ANY(items.qty > 1) | KEEP id, hit"
+        );
+        assertThat(predicates(plan), hasSize(2));
+        assertThat(names(plan.output()), contains("id", "hit"));
+    }
+
+    public void testTheValueOfAMixedConditionLeavesNoHelperColumn() {
+        LogicalPlan plan = withColumnOnlyInOneBranch().statement("FROM (FROM ne_x), (FROM ne) | WHERE x > 1 OR NESTED_ANY(items.qty > 1)");
+        assertThat(names(plan.output()), everyItem(not(startsWith("$$"))));
+    }
+
+    public void testANegatedNestedAnyMovesWhole() {
+        LogicalPlan plan = withColumnOnlyInOneBranch().statement(
+            "FROM (FROM ne_x), (FROM ne) | WHERE NOT NESTED_ANY(items.qty > 1) | KEEP id"
+        );
+        assertThat(predicates(plan), hasSize(2));
+        assertThat(names(plan.output()), contains("id"));
     }
 
     public void testFilterOnAChildColumnBeforeTheExpandIsRejectedAsWithoutAMerge() {

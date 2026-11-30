@@ -98,6 +98,14 @@ teardown:
 
 ---
 "nested any after a rename and an enrich":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [nested_collection_column]
+      reason: "a nested collection column is not known to older nodes"
   - do:
       esql.query:
         body:

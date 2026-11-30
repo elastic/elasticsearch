@@ -414,7 +414,7 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
                     LeafReader leafReader = ctx.reader();
                     FieldInfo fieldInfo = leafReader.getFieldInfos().fieldInfo("f");
                     AshProjectionMatrix matrix = ashReader(leafReader, "f").getProjectionMatrix(fieldInfo);
-                    assertTrue(matrix.isLearned());
+                    assertThat(matrix.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
                     assertEquals(Math.min(maxSample, leafReader.maxDoc()), matrix.trainingSampleSize());
                     ids.add(matrix.id());
                 }
@@ -464,7 +464,7 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
                 LeafReader sourceLeaf = sourceReader.leaves().get(0).reader();
                 FieldInfo sourceField = sourceLeaf.getFieldInfos().fieldInfo("f");
                 AshProjectionMatrix sourceMatrix = ashReader(sourceLeaf, "f").getProjectionMatrix(sourceField);
-                assertThat(sourceMatrix.isLearned(), equalTo(true));
+                assertThat(sourceMatrix.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
 
                 Document doc = new Document();
                 doc.add(new KnnFloatVectorField("f", VectorTestUtils.randomFloatVector(dims), VectorSimilarityFunction.EUCLIDEAN));
@@ -532,8 +532,11 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
                     LeafReader leafReader = ctx.reader();
                     AshProjectionMatrix matrix = ashReader(leafReader, "f").getProjectionMatrix(leafReader.getFieldInfos().fieldInfo("f"));
                     boolean small = leafReader.maxDoc() < 2 * nDims;
-                    assertThat("segment of " + leafReader.maxDoc() + " docs", matrix.isSeeded(), equalTo(small));
-                    assertThat(matrix.isLearned(), equalTo(small == false));
+                    assertThat(
+                        "segment of " + leafReader.maxDoc() + " docs",
+                        matrix.kind(),
+                        equalTo(small ? AshProjectionMatrix.Kind.SEEDED : AshProjectionMatrix.Kind.LEARNED)
+                    );
                     if (small) {
                         seededIds.add(matrix.id());
                     }

@@ -303,7 +303,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         InheritanceCandidate best = null;
         for (InheritanceCandidate candidate : candidates) {
             AshProjectionMatrix.Header header = candidate.header();
-            if (header.learned() == false || header.hasShape(expectedDim, expectedProjectedDims) == false) {
+            if (header.kind() != AshProjectionMatrix.Kind.LEARNED || header.hasShape(expectedDim, expectedProjectedDims) == false) {
                 continue;
             }
             if (best == null || candidate.size() > best.size()) {

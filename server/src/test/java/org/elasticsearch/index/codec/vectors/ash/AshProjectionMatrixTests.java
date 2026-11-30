@@ -40,7 +40,7 @@ public class AshProjectionMatrixTests extends ESTestCase {
         int originalDim = 768;
         int nDims = 384;
         float[] wT = new float[originalDim * nDims];
-        AshProjectionMatrix pm = matrix(wT, originalDim, nDims, true);
+        AshProjectionMatrix pm = matrix(wT, originalDim, nDims);
         assertEquals(originalDim, pm.originalDim());
         assertEquals(nDims, pm.nDims());
     }
@@ -50,7 +50,7 @@ public class AshProjectionMatrixTests extends ESTestCase {
         int nDims = randomIntBetween(2, originalDim);
         float[] wT = AshUtils.randomGaussians(random(), originalDim * nDims);
 
-        AshProjectionMatrix original = matrix(wT, originalDim, nDims, true);
+        AshProjectionMatrix original = matrix(wT, originalDim, nDims);
 
         AshProjectionMatrix restored = writeAndRead(original);
 
@@ -64,7 +64,7 @@ public class AshProjectionMatrixTests extends ESTestCase {
         int nDims = randomIntBetween(32, originalDim);
         float[] wT = AshUtils.randomGaussians(random(), originalDim * nDims);
         AshUtils.qrOrthogonalize(wT, originalDim, nDims);
-        AshProjectionMatrix pm = matrix(wT, originalDim, nDims, true);
+        AshProjectionMatrix pm = matrix(wT, originalDim, nDims);
         float[] query = VectorTestUtils.randomFloatVector(originalDim);
 
         float[] expected = ESVectorUtil.matrixVectorMultiply(wT, nDims, originalDim, query);
@@ -84,7 +84,7 @@ public class AshProjectionMatrixTests extends ESTestCase {
         int originalDim = randomIntBetween(4, 100);
         int nDims = randomIntBetween(2, originalDim);
         float[] wT = AshUtils.randomGaussians(random(), originalDim * nDims);
-        AshProjectionMatrix pm = matrix(wT, originalDim, nDims, true);
+        AshProjectionMatrix pm = matrix(wT, originalDim, nDims);
 
         assertThat(AshProjectionMatrix.readQueryProjection(serialize(pm)).projectQuery(new float[originalDim]), equalTo(new float[nDims]));
     }
@@ -94,31 +94,17 @@ public class AshProjectionMatrixTests extends ESTestCase {
         int nDims = randomIntBetween(2, originalDim);
         float[] wT = AshUtils.randomGaussians(random(), originalDim * nDims);
 
-        AshProjectionMatrix pm = matrix(wT, originalDim, nDims, true);
+        AshProjectionMatrix pm = matrix(wT, originalDim, nDims);
 
         ByteBuffersDataOutput dataOut = new ByteBuffersDataOutput();
         try (ByteBuffersIndexOutput out = new ByteBuffersIndexOutput(dataOut, "test", "test")) {
             pm.write(out);
         }
 
-        // dims, learned flag, id, training sample size, then W^T
+        // dims, kind, id, training sample size, then W^T
         long expectedSize = Integer.BYTES * 2L + Byte.BYTES + Long.BYTES * 2L + Integer.BYTES + (long) originalDim * nDims * Float.BYTES;
         assertEquals(expectedSize, pm.byteSize());
         assertEquals(pm.byteSize(), dataOut.size());
-    }
-
-    public void testLearnedFlagRoundTrips() throws IOException {
-        int originalDim = randomIntBetween(4, 50);
-        int nDims = randomIntBetween(2, originalDim);
-        float[] wT = AshUtils.randomGaussians(random(), originalDim * nDims);
-
-        for (boolean learned : new boolean[] { true, false }) {
-            AshProjectionMatrix original = matrix(wT, originalDim, nDims, learned);
-            assertEquals(learned, original.isLearned());
-            AshProjectionMatrix restored = writeAndRead(original);
-            assertEquals(learned, restored.isLearned());
-            assertArrayEquals(wT, restored.wT(), 0f);
-        }
     }
 
     public void testIdentityRoundTrips() throws IOException {
@@ -128,8 +114,9 @@ public class AshProjectionMatrixTests extends ESTestCase {
         UUID id = UUID.randomUUID();
         int trainingSampleSize = randomIntBetween(0, 100_000);
 
-        AshProjectionMatrix original = AshProjectionMatrix.of(wT, originalDim, nDims, true, id, trainingSampleSize);
+        AshProjectionMatrix original = AshProjectionMatrix.of(wT, originalDim, nDims, id, trainingSampleSize);
         AshProjectionMatrix restored = writeAndRead(original);
+        assertThat(restored.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
         assertEquals(id, restored.id());
         assertEquals(trainingSampleSize, restored.trainingSampleSize());
         assertEquals(originalDim, restored.originalDim());
@@ -138,11 +125,11 @@ public class AshProjectionMatrixTests extends ESTestCase {
     }
 
     public void testRejectsNegativeTrainingSampleSize() {
-        expectThrows(IllegalArgumentException.class, () -> AshProjectionMatrix.of(new float[8], 4, 2, true, UUID.randomUUID(), -1));
+        expectThrows(IllegalArgumentException.class, () -> AshProjectionMatrix.of(new float[8], 4, 2, UUID.randomUUID(), -1));
     }
 
     public void testEmptyMatrix() throws IOException {
-        AshProjectionMatrix pm = matrix(new float[0], 0, 0, true);
+        AshProjectionMatrix pm = matrix(new float[0], 0, 0);
         assertEquals(0, pm.originalDim());
         assertEquals(0, pm.nDims());
 
@@ -154,7 +141,7 @@ public class AshProjectionMatrixTests extends ESTestCase {
     public void testReadQueryProjectionQuantizesRowsAsTheyAreRead() throws IOException {
         int originalDim = randomIntBetween(4, 100);
         int nDims = randomIntBetween(2, originalDim);
-        AshProjectionMatrix pm = matrix(AshUtils.randomGaussians(random(), originalDim * nDims), originalDim, nDims, randomBoolean());
+        AshProjectionMatrix pm = matrix(AshUtils.randomGaussians(random(), originalDim * nDims), originalDim, nDims);
 
         AshQueryProjection read = AshProjectionMatrix.readQueryProjection(serialize(pm));
         AshQueryProjection expected = AshQueryProjection.quantize(pm.id(), pm.wT(), originalDim, nDims);
@@ -169,15 +156,13 @@ public class AshProjectionMatrixTests extends ESTestCase {
         int originalDim = randomIntBetween(4, 100);
         int nDims = randomIntBetween(2, originalDim);
         AshProjectionMatrix seeded = seeded(originalDim, nDims, randomLong());
-        assertThat(seeded.isSeeded(), equalTo(true));
-        assertThat("nothing is learned into a seeded projection", seeded.isLearned(), equalTo(false));
+        assertThat(seeded.kind(), equalTo(AshProjectionMatrix.Kind.SEEDED));
         assertThat(seeded.trainingSampleSize(), equalTo(0));
         assertThat(serialize(seeded).length(), equalTo(seeded.byteSize()));
         assertThat("the header, then the seed", seeded.byteSize(), equalTo((long) headerSize() + Long.BYTES));
 
         AshProjectionMatrix restored = AshProjectionMatrix.read(serialize(seeded));
-        assertThat(restored.isSeeded(), equalTo(true));
-        assertThat(restored.isLearned(), equalTo(false));
+        assertThat(restored.kind(), equalTo(AshProjectionMatrix.Kind.SEEDED));
         assertThat(restored.id(), equalTo(seeded.id()));
         assertThat(restored.wT(), equalTo(seeded.wT()));
     }
@@ -254,21 +239,12 @@ public class AshProjectionMatrixTests extends ESTestCase {
         }
     }
 
-    public void testRejectsLearnedAndSeeded() throws IOException {
+    public void testRejectsUnknownKind() throws IOException {
         int originalDim = randomIntBetween(4, 50);
         int nDims = randomIntBetween(2, originalDim);
-        byte[] bytes = bytes(matrix(AshUtils.randomGaussians(random(), originalDim * nDims), originalDim, nDims, randomBoolean()));
-        // the flags follow the two dimensions: learned is 1, seeded is 2
-        bytes[2 * Integer.BYTES] = 3;
-        expectThrows(CorruptIndexException.class, () -> AshProjectionMatrix.readHeader(input(bytes)));
-    }
-
-    public void testRejectsUnknownFlags() throws IOException {
-        int originalDim = randomIntBetween(4, 50);
-        int nDims = randomIntBetween(2, originalDim);
-        byte[] bytes = bytes(matrix(AshUtils.randomGaussians(random(), originalDim * nDims), originalDim, nDims, randomBoolean()));
-        // the flags follow the two dimensions
-        bytes[2 * Integer.BYTES] |= 4;
+        byte[] bytes = bytes(matrix(AshUtils.randomGaussians(random(), originalDim * nDims), originalDim, nDims));
+        // the kind follows the two dimensions: learned is 1, seeded is 2
+        bytes[2 * Integer.BYTES] = randomValueOtherThanMany(b -> b == 1 || b == 2, ESTestCase::randomByte);
         expectThrows(CorruptIndexException.class, () -> AshProjectionMatrix.readHeader(input(bytes)));
     }
 
@@ -291,7 +267,6 @@ public class AshProjectionMatrixTests extends ESTestCase {
             AshUtils.randomGaussians(random(), originalDim * nDims),
             originalDim,
             nDims,
-            randomBoolean(),
             UUID.randomUUID(),
             randomIntBetween(0, 1000)
         );
@@ -299,7 +274,7 @@ public class AshProjectionMatrixTests extends ESTestCase {
         AshProjectionMatrix.Header header = AshProjectionMatrix.readHeader(in);
         assertThat(
             header,
-            equalTo(new AshProjectionMatrix.Header(originalDim, nDims, pm.isLearned(), false, pm.id(), pm.trainingSampleSize()))
+            equalTo(new AshProjectionMatrix.Header(originalDim, nDims, AshProjectionMatrix.Kind.LEARNED, pm.id(), pm.trainingSampleSize()))
         );
         assertThat("only the header was read", in.getFilePointer(), equalTo((long) headerSize()));
     }
@@ -313,9 +288,9 @@ public class AshProjectionMatrixTests extends ESTestCase {
         return AshProjectionMatrix.seeded(originalDim, nDims, seed, null);
     }
 
-    /** A matrix with a new id and no recorded sample. */
-    private static AshProjectionMatrix matrix(float[] wT, int originalDim, int nDims, boolean learned) {
-        return AshProjectionMatrix.of(wT, originalDim, nDims, learned, UUID.randomUUID(), 0);
+    /** A learned matrix with a new id and no recorded sample. */
+    private static AshProjectionMatrix matrix(float[] wT, int originalDim, int nDims) {
+        return AshProjectionMatrix.of(wT, originalDim, nDims, UUID.randomUUID(), 0);
     }
 
     private AshProjectionMatrix writeAndRead(AshProjectionMatrix pm) throws IOException {

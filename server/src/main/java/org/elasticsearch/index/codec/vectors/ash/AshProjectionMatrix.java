@@ -31,13 +31,13 @@ import java.util.UUID;
  * <pre>
  *   [int] originalDim (number of rows in W)
  *   [int] nDims (number of columns in W, i.e. projected dimensions)
- *   [byte] flags: 1 if learned, 2 if seeded
+ *   [byte] kind: 1 if learned, 2 if seeded, see {@link Kind}
  *   [long, long] id
  *   [int] trainingSampleSize
+ *   if learned:
+ *     [float[originalDim * nDims]] WT matrix in row-major order (little-endian)
  *   if seeded:
  *     [long] seed
- *   otherwise:
- *     [float[originalDim * nDims]] WT matrix in row-major order (little-endian)
  * </pre>
  * <p>
  * The id identifies the content of W: a newly trained matrix gets a new random (version 4) UUID, and a matrix that is reused as-is,
@@ -52,29 +52,39 @@ import java.util.UUID;
  */
 public final class AshProjectionMatrix {
 
-    private static final byte LEARNED = 1;
-    private static final byte SEEDED = 2;
+    /** How W was made, which decides what is stored of it and whether a merge may inherit it. */
+    public enum Kind {
+        /** Learned from data, via PCA and a rotation, and stored as its W^T. A merge may inherit or warm-start from it. */
+        LEARNED((byte) 1),
+        /** A random orthonormal projection generated from a seed, which is all that is stored. A merge never inherits it. */
+        SEEDED((byte) 2);
+
+        private final byte id;
+
+        Kind(byte id) {
+            this.id = id;
+        }
+
+        private static Kind fromId(byte id, IndexInput in) throws CorruptIndexException {
+            for (Kind kind : values()) {
+                if (kind.id == id) {
+                    return kind;
+                }
+            }
+            throw new CorruptIndexException("unknown ASH projection matrix kind [" + id + "]", in);
+        }
+    }
 
     private final float[] wT;
     private final int originalDim;
     private final int nDims;
-    private final boolean learned;
+    private final Kind kind;
     private final UUID id;
     private final int trainingSampleSize;
-    private final boolean seeded;
-    // only meaningful if seeded
+    // only meaningful if the kind is SEEDED
     private final long seed;
 
-    private AshProjectionMatrix(
-        float[] wT,
-        int originalDim,
-        int nDims,
-        boolean learned,
-        UUID id,
-        int trainingSampleSize,
-        boolean seeded,
-        long seed
-    ) {
+    private AshProjectionMatrix(float[] wT, int originalDim, int nDims, Kind kind, UUID id, int trainingSampleSize, long seed) {
         if (wT.length != originalDim * nDims) {
             throw new IllegalArgumentException("wT.length " + wT.length + " != originalDim * nDims " + (originalDim * nDims));
         }
@@ -84,27 +94,23 @@ public final class AshProjectionMatrix {
         this.wT = wT;
         this.originalDim = originalDim;
         this.nDims = nDims;
-        this.learned = learned;
+        this.kind = Objects.requireNonNull(kind);
         this.id = Objects.requireNonNull(id);
         this.trainingSampleSize = trainingSampleSize;
-        this.seeded = seeded;
         this.seed = seed;
     }
 
     /**
-     * Returns a projection matrix stored as its W^T.
+     * Returns a {@link Kind#LEARNED} projection matrix, stored as its W^T.
      *
      * @param wT          the transposed projection matrix in row-major order, length originalDim*nDims
      * @param originalDim number of rows (original vector dimensionality)
      * @param nDims       number of columns (projected dimensionality)
-     * @param learned     whether W may be inherited or warm-started at merge: {@code true} if it was learned via PCA +
-     *                    rotation from at least twice as many vectors as projected dimensions; {@code false} otherwise,
-     *                    for which merge should learn a full W instead
      * @param id          the identity of W's content, see {@link AshProjectionMatrix}
      * @param trainingSampleSize the number of vectors W's subspace was estimated from, 0 if none
      */
-    public static AshProjectionMatrix of(float[] wT, int originalDim, int nDims, boolean learned, UUID id, int trainingSampleSize) {
-        return new AshProjectionMatrix(wT, originalDim, nDims, learned, id, trainingSampleSize, false, 0L);
+    public static AshProjectionMatrix of(float[] wT, int originalDim, int nDims, UUID id, int trainingSampleSize) {
+        return new AshProjectionMatrix(wT, originalDim, nDims, Kind.LEARNED, id, trainingSampleSize, 0L);
     }
 
     /**
@@ -117,25 +123,16 @@ public final class AshProjectionMatrix {
             SeededProjections.wT(originalDim, nDims, seed, executor),
             originalDim,
             nDims,
-            false,
+            Kind.SEEDED,
             SeededProjections.id(originalDim, nDims, seed),
             0,
-            true,
             seed
         );
     }
 
-    /**
-     * Returns whether W was learned (PCA + rotation) from enough vectors to be inherited at merge time, rather than being
-     * a random orthonormal projection or learned from too few vectors.
-     */
-    public boolean isLearned() {
-        return learned;
-    }
-
-    /** Returns whether W is a random orthonormal projection generated from a seed, which is all that is stored of it. */
-    public boolean isSeeded() {
-        return seeded;
+    /** Returns how W was made, see {@link Kind}. */
+    public Kind kind() {
+        return kind;
     }
 
     /** Returns the identity of W's content. */
@@ -181,17 +178,18 @@ public final class AshProjectionMatrix {
     public void write(IndexOutput out) throws IOException {
         out.writeInt(originalDim);
         out.writeInt(nDims);
-        out.writeByte((byte) ((learned ? LEARNED : 0) | (seeded ? SEEDED : 0)));
+        out.writeByte(kind.id);
         out.writeLong(id.getMostSignificantBits());
         out.writeLong(id.getLeastSignificantBits());
         out.writeInt(trainingSampleSize);
-        if (seeded) {
-            out.writeLong(seed);
-            return;
+        switch (kind) {
+            case LEARNED -> {
+                ByteBuffer buffer = ByteBuffer.allocate(wT.length * Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+                buffer.asFloatBuffer().put(wT);
+                out.writeBytes(buffer.array(), buffer.capacity());
+            }
+            case SEEDED -> out.writeLong(seed);
         }
-        ByteBuffer buffer = ByteBuffer.allocate(wT.length * Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
-        buffer.asFloatBuffer().put(wT);
-        out.writeBytes(buffer.array(), buffer.capacity());
     }
 
     /**
@@ -203,12 +201,14 @@ public final class AshProjectionMatrix {
      */
     public static AshProjectionMatrix read(IndexInput in) throws IOException {
         Header header = readHeader(in);
-        if (header.seeded()) {
-            return seeded(header.originalDim(), header.nDims(), readSeed(in, header), null);
-        }
-        float[] wT = new float[header.originalDim() * header.nDims()];
-        in.readFloats(wT, 0, wT.length);
-        return of(wT, header.originalDim(), header.nDims(), header.learned(), header.id(), header.trainingSampleSize());
+        return switch (header.kind()) {
+            case LEARNED -> {
+                float[] wT = new float[header.originalDim() * header.nDims()];
+                in.readFloats(wT, 0, wT.length);
+                yield of(wT, header.originalDim(), header.nDims(), header.id(), header.trainingSampleSize());
+            }
+            case SEEDED -> seeded(header.originalDim(), header.nDims(), readSeed(in, header), null);
+        };
     }
 
     /**
@@ -222,17 +222,22 @@ public final class AshProjectionMatrix {
     public static AshQueryProjection readQueryProjection(IndexInput in) throws IOException {
         Header header = readHeader(in);
         int originalDim = header.originalDim();
-        if (header.seeded()) {
-            return SeededProjections.queryProjection(originalDim, header.nDims(), readSeed(in, header));
-        }
-        return AshQueryProjection.quantize(header.id(), originalDim, header.nDims(), (j, row) -> in.readFloats(row, 0, originalDim));
+        return switch (header.kind()) {
+            case LEARNED -> AshQueryProjection.quantize(
+                header.id(),
+                originalDim,
+                header.nDims(),
+                (j, row) -> in.readFloats(row, 0, originalDim)
+            );
+            case SEEDED -> SeededProjections.queryProjection(originalDim, header.nDims(), readSeed(in, header));
+        };
     }
 
     /**
      * What is stored of a projection matrix before its W^T or seed: enough to decide whether to read the matrix, for
      * instance to choose which input segment's matrix a merge inherits.
      */
-    public record Header(int originalDim, int nDims, boolean learned, boolean seeded, UUID id, int trainingSampleSize) {
+    public record Header(int originalDim, int nDims, Kind kind, UUID id, int trainingSampleSize) {
         /** Returns whether the matrix projects vectors of {@code expectedOriginalDim} dimensions to {@code expectedNDims}. */
         public boolean hasShape(int expectedOriginalDim, int expectedNDims) {
             return originalDim == expectedOriginalDim && nDims == expectedNDims;
@@ -243,16 +248,10 @@ public final class AshProjectionMatrix {
     public static Header readHeader(IndexInput in) throws IOException {
         int originalDim = in.readInt();
         int nDims = in.readInt();
-        byte flags = in.readByte();
-        if ((flags & ~(LEARNED | SEEDED)) != 0) {
-            throw new CorruptIndexException("unknown ASH projection matrix flags [" + flags + "]", in);
-        }
-        if ((flags & LEARNED) != 0 && (flags & SEEDED) != 0) {
-            throw new CorruptIndexException("ASH projection matrix flags [" + flags + "] mark it both learned and seeded", in);
-        }
+        Kind kind = Kind.fromId(in.readByte(), in);
         UUID id = new UUID(in.readLong(), in.readLong());
         int trainingSampleSize = in.readInt();
-        return new Header(originalDim, nDims, (flags & LEARNED) != 0, (flags & SEEDED) != 0, id, trainingSampleSize);
+        return new Header(originalDim, nDims, kind, id, trainingSampleSize);
     }
 
     private static long readSeed(IndexInput in, Header header) throws IOException {
@@ -271,6 +270,9 @@ public final class AshProjectionMatrix {
      */
     public long byteSize() {
         long header = Integer.BYTES * 2L + Byte.BYTES + Long.BYTES * 2L + Integer.BYTES;
-        return header + (seeded ? Long.BYTES : (long) originalDim * nDims * Float.BYTES);
+        return header + switch (kind) {
+            case LEARNED -> (long) originalDim * nDims * Float.BYTES;
+            case SEEDED -> Long.BYTES;
+        };
     }
 }

@@ -170,13 +170,13 @@ public final class AsymmetricHashingQuantizer {
 
         /** Whether W may be inherited or warm-started at merge. */
         boolean learned() {
-            return matrix.isLearned();
+            return matrix.kind() == AshProjectionMatrix.Kind.LEARNED;
         }
     }
 
     /** A newly learned projection, with a new id. */
     private static TrainedProjection newProjection(float[] wT, int originalDim, int nDims, int trainingSampleSize) {
-        return withW(AshProjectionMatrix.of(wT, originalDim, nDims, true, UUID.randomUUID(), trainingSampleSize));
+        return withW(AshProjectionMatrix.of(wT, originalDim, nDims, UUID.randomUUID(), trainingSampleSize));
     }
 
     /**
@@ -316,9 +316,9 @@ public final class AsymmetricHashingQuantizer {
      * @param centroids     cluster centroids, fetched by vector ordinal
      * @param inherited     the inherited projection matrix, projecting {@code originalDim} to {@code nDims} dimensions
      * @param refineIterations most multiplications by the second-moment matrix to run
-     * @return the refined projection (W^T plus {@code learned=true}), or the inherited matrix unchanged if there is nothing
-     *         to refine it with: too few vectors, or no variance in the merged vectors. The inherited matrix is always a
-     *         learned matrix (the caller only warm-starts from learned inputs), so the result is always learned.
+     * @return the refined projection, a new learned matrix, or the inherited matrix unchanged if there is nothing to refine
+     *         it with: too few vectors, or no variance in the merged vectors. The inherited matrix is always a learned matrix
+     *         (the caller only warm-starts from learned inputs), so the result is always learned.
      * @throws IllegalArgumentException if {@code inherited} does not project {@code originalDim} to this quantizer's
      *         projected dimensions, or if there is nothing to warm-start: without dimensionality reduction or Procrustes
      *         iterations, W is the seeded rotation, which merges do not inherit

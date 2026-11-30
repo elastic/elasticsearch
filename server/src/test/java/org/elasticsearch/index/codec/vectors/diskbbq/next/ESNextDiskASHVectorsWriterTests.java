@@ -27,13 +27,11 @@ public class ESNextDiskASHVectorsWriterTests extends ESTestCase {
     private static AshProjectionMatrix learned(int originalDim, int nDims, float fill) {
         float[] wT = new float[originalDim * nDims];
         Arrays.fill(wT, fill);
-        return AshProjectionMatrix.of(wT, originalDim, nDims, true, UUID.randomUUID(), 0);
+        return AshProjectionMatrix.of(wT, originalDim, nDims, UUID.randomUUID(), 0);
     }
 
-    private static AshProjectionMatrix random(int originalDim, int nDims, float fill) {
-        float[] wT = new float[originalDim * nDims];
-        Arrays.fill(wT, fill);
-        return AshProjectionMatrix.of(wT, originalDim, nDims, false, UUID.randomUUID(), 0);
+    private static AshProjectionMatrix seeded(int originalDim, int nDims) {
+        return AshProjectionMatrix.seeded(originalDim, nDims, randomLong(), null);
     }
 
     /** An input segment of {@code size} vectors whose projection matrix is {@code matrix}. */
@@ -41,8 +39,7 @@ public class ESNextDiskASHVectorsWriterTests extends ESTestCase {
         AshProjectionMatrix.Header header = new AshProjectionMatrix.Header(
             matrix.originalDim(),
             matrix.nDims(),
-            matrix.isLearned(),
-            matrix.isSeeded(),
+            matrix.kind(),
             matrix.id(),
             matrix.trainingSampleSize()
         );
@@ -71,19 +68,19 @@ public class ESNextDiskASHVectorsWriterTests extends ESTestCase {
         assertEquals(large.id(), selected(4, 2, candidates));
     }
 
-    public void testSkipsRandomProjections() {
-        AshProjectionMatrix largeRandom = random(4, 2, 9.0f);
+    public void testSkipsSeededProjections() {
+        AshProjectionMatrix largeSeeded = seeded(4, 2);
         AshProjectionMatrix smallLearned = learned(4, 2, 1.0f);
         var candidates = List.of(
-            // The random one is bigger but must be skipped so a random rotation is not inherited.
-            candidate(largeRandom, 1000),
+            // The seeded one is bigger but must be skipped so a random projection is not inherited.
+            candidate(largeSeeded, 1000),
             candidate(smallLearned, 10)
         );
         assertEquals(smallLearned.id(), selected(4, 2, candidates));
     }
 
-    public void testReturnsNullWhenAllRandom() {
-        var candidates = List.of(candidate(random(4, 2, 1.0f), 10), candidate(random(4, 2, 2.0f), 20));
+    public void testReturnsNullWhenAllSeeded() {
+        var candidates = List.of(candidate(seeded(4, 2), 10), candidate(seeded(4, 2), 20));
         assertNull(selected(4, 2, candidates));
     }
 

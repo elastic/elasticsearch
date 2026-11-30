@@ -458,7 +458,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         // Too few vectors for the projection to be inherited/warm-started at merge
         assertFalse(trained.learned());
         // nor is it learned from them: it is the seeded projection, stored as its seed and shared with other segments
-        assertTrue(trained.matrix().isSeeded());
+        assertThat(trained.matrix().kind(), equalTo(AshProjectionMatrix.Kind.SEEDED));
         assertEquals(0, trained.matrix().trainingSampleSize());
         assertEquals(AshProjectionMatrix.seeded(dim, nDims, 42L, executor()).id(), trained.matrix().id());
     }
@@ -584,7 +584,6 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             inheritedProjection.wT(),
             dim,
             rank,
-            true,
             UUID.randomUUID(),
             inheritedSampleSize
         );
@@ -673,7 +672,11 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
 
         assertFalse("nothing is learned into a full-dimension rotation, and merges do not inherit it", trained.learned());
         assertEquals("a random rotation is not learned from a sample", 0, trained.matrix().trainingSampleSize());
-        assertTrue("the rotation is seeded, so segments store only its seed", trained.matrix().isSeeded());
+        assertThat(
+            "the rotation is seeded, so segments store only its seed",
+            trained.matrix().kind(),
+            equalTo(AshProjectionMatrix.Kind.SEEDED)
+        );
         assertOrthonormalRows(trained.wT(), dim, dim, 1e-4f);
     }
 
@@ -699,10 +702,10 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         // below twice as many vectors as projected dimensions, the seeded projection, which is not learned
         var belowBoundary = quantizer.train(ord -> vectors[ord], 2 * nDims - 1, dim, centroidGetter);
         assertFalse(belowBoundary.learned());
-        assertTrue(belowBoundary.matrix().isSeeded());
+        assertThat(belowBoundary.matrix().kind(), equalTo(AshProjectionMatrix.Kind.SEEDED));
         var atBoundary = quantizer.train(ord -> vectors[ord], 2 * nDims, dim, centroidGetter);
         assertTrue(atBoundary.learned());
-        assertFalse(atBoundary.matrix().isSeeded());
+        assertThat(atBoundary.matrix().kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
         // a single vector has nothing to learn from either
         var tiny = quantizer.train(ord -> vectors[ord], 1, dim, centroidGetter);
         assertFalse(tiny.learned());
@@ -840,7 +843,6 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             train(quantizer, vectors, i -> zero).wT(),
             dim,
             quantizer.nDims(dim),
-            true,
             UUID.randomUUID(),
             inheritedSampleSize
         );
@@ -878,7 +880,6 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             AshUtils.randomGaussians(random(), nDims * dim),
             dim,
             nDims,
-            true,
             UUID.randomUUID(),
             inheritedSampleSize
         );
@@ -909,7 +910,6 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             AshUtils.randomOrthogonal(random(), dim, executor()),
             dim,
             dim,
-            true,
             UUID.randomUUID(),
             0
         );
@@ -940,7 +940,6 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             AshUtils.randomOrthogonal(random(), dim, executor()),
             dim,
             dim,
-            true,
             UUID.randomUUID(),
             0
         );
@@ -1050,7 +1049,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         var trained = train(quantizer, vectors, i -> centroid);
 
         assertFalse(trained.learned());
-        assertTrue(trained.matrix().isSeeded());
+        assertThat(trained.matrix().kind(), equalTo(AshProjectionMatrix.Kind.SEEDED));
         assertOrthonormalRows(trained.wT(), quantizer.nDims(dim), dim, 1e-4f);
         for (float v : trained.wT()) {
             assertTrue(Float.isFinite(v));

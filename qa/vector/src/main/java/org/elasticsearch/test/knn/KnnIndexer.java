@@ -81,6 +81,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
+import java.util.function.Supplier;
 
 import static org.elasticsearch.test.knn.KnnIndexTester.logger;
 
@@ -300,18 +301,18 @@ public class KnnIndexer {
     }
 
     static Directory getDirectory(Path indexPath) throws IOException {
-        return getDirectory(indexPath, false);
+        return getDirectory(indexPath, DenseVectorFieldMapper.DEFAULT_ON_DISK_RESCORE);
     }
 
     /**
-     * @param onDiskRescore whether searches rescore the vector field from disk, as {@code on_disk_rescore} in its mapping says
+     * @param onDiskRescore the {@code on_disk_rescore} option of the vector field
      */
     static Directory getDirectory(Path indexPath, boolean onDiskRescore) throws IOException {
         Directory dir = FSDirectory.open(indexPath);
         if (dir instanceof MMapDirectory mmapDir) {
-            mmapDir.setReadAdvice(getReadAdviceFunc()); // enable madvise
             MappingLookup mapping = vectorFieldMapping(onDiskRescore);
-            return new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmapDir, 64, () -> mapping);
+            mmapDir.setReadAdvice(getReadAdviceFunc(() -> mapping)); // enable madvise
+            return new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmapDir, () -> mapping);
         }
         return dir;
     }
@@ -455,12 +456,13 @@ public class KnnIndexer {
         }
     }
 
-    private static BiFunction<String, IOContext, Optional<ReadAdvice>> getReadAdviceFunc() {
+    private static BiFunction<String, IOContext, Optional<ReadAdvice>> getReadAdviceFunc(Supplier<MappingLookup> mappingLookup) {
+        var readAdvice = FsDirectoryFactory.getReadAdviceFunc(mappingLookup);
         return (name, context) -> {
             if (context.hints().contains(StandardIOBehaviorHint.INSTANCE) || name.endsWith(".cfs")) {
                 return Optional.of(ReadAdvice.NORMAL);
             }
-            return FsDirectoryFactory.getReadAdviceFunc().apply(name, context);
+            return readAdvice.apply(name, context);
         };
     }
 

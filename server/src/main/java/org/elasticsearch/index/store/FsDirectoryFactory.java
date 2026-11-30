@@ -33,7 +33,6 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.core.IOUtils;
-import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.index.IndexModule;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.StandardIOBehaviorHint;
@@ -88,15 +87,15 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
         }; // can we set on both - node and index level, some nodes might be running on NFS so they might need simple rather than native
     }, Property.IndexScope, Property.NodeScope);
 
+    /** Has no effect, only registered for the nodes and indices that set it. */
     public static final Setting<Integer> ASYNC_PREFETCH_LIMIT = Setting.intSetting(
         "index.store.fs.directio_async_prefetch_limit",
         64,
-        // 0 disables async prefetching
         0,
-        // creates 256 * 8k buffers, which is 2MB
         256,
         Property.IndexScope,
-        Property.NodeScope
+        Property.NodeScope,
+        Property.DeprecatedWarning
     );
 
     @Override
@@ -127,7 +126,6 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
         IndexSettings indexSettings,
         Supplier<MappingLookup> mappingLookup
     ) throws IOException {
-        final int asyncPrefetchLimit = indexSettings.getValue(ASYNC_PREFETCH_LIMIT);
         final String storeType = indexSettings.getSettings()
             .get(IndexModule.INDEX_STORE_TYPE_SETTING.getKey(), IndexModule.Type.FS.getSettingsKey());
         IndexModule.Type type;
@@ -145,8 +143,8 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
                     mMapDirectory = adjustSharedArenaGrouping(mMapDirectory);
                     return new HybridDirectory(
                         lockFactory,
-                        setMMapFunctions(mMapDirectory, preLoadExtensions),
-                        asyncPrefetchLimit,
+                        setMMapFunctions(mMapDirectory, preLoadExtensions, mappingLookup),
+                        getPreloadFunc(preLoadExtensions),
                         mappingLookup
                     );
                 } else {
@@ -154,7 +152,7 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
                 }
             case MMAPFS:
                 MMapDirectory mMapDirectory = adjustSharedArenaGrouping(new MMapDirectory(location, lockFactory));
-                return setMMapFunctions(mMapDirectory, preLoadExtensions);
+                return setMMapFunctions(mMapDirectory, preLoadExtensions, mappingLookup);
             case SIMPLEFS:
             case NIOFS:
                 return new NIOFSDirectory(location, lockFactory);
@@ -163,11 +161,18 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
         }
     }
 
-    /** Sets the preload, if any, on the given directory based on the extensions. Returns the same directory instance. */
+    /**
+     * Sets the preload, if any, on the given directory based on the extensions, and the read advice based on the mapping.
+     * Returns the same directory instance.
+     */
     // visibility and extensibility for testing
-    public MMapDirectory setMMapFunctions(MMapDirectory mMapDirectory, Set<String> preLoadExtensions) {
+    public MMapDirectory setMMapFunctions(
+        MMapDirectory mMapDirectory,
+        Set<String> preLoadExtensions,
+        Supplier<MappingLookup> mappingLookup
+    ) {
         mMapDirectory.setPreload(getPreloadFunc(preLoadExtensions));
-        mMapDirectory.setReadAdvice(getReadAdviceFunc());
+        mMapDirectory.setReadAdvice(getReadAdviceFunc(mappingLookup));
         return mMapDirectory;
     }
 
@@ -190,14 +195,24 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
         return MMapDirectory.NO_FILES;
     }
 
+    /** Like {@link #getReadAdviceFunc(Supplier)}, without a mapping. */
+    public static BiFunction<String, IOContext, Optional<ReadAdvice>> getReadAdviceFunc() {
+        return getReadAdviceFunc(() -> MappingLookup.EMPTY);
+    }
+
     /**
      * The advice a mapping is opened with. Random and sequential advice take pages out of the kernel's recency tracking, so
-     * only files that are not reused (a no-reuse or read-once hint) get them, following the access hint.
+     * only files that are not reused (a no-reuse or read-once hint) get them, following the access hint. Outside merges, raw
+     * vectors of a field with {@code on_disk_rescore} off get the default advice. The context says the field, so this also
+     * applies within compound files.
      */
-    public static BiFunction<String, IOContext, Optional<ReadAdvice>> getReadAdviceFunc() {
+    public static BiFunction<String, IOContext, Optional<ReadAdvice>> getReadAdviceFunc(Supplier<MappingLookup> mappingLookup) {
         return (name, context) -> {
             if (context.hints().contains(StandardIOBehaviorHint.INSTANCE)) {
                 return Optional.of(ReadAdvice.NORMAL);
+            }
+            if (rescoresFromPageCache(mappingLookup, context)) {
+                return Optional.of(Constants.DEFAULT_READADVICE);
             }
             if (context.hints().contains(NoReuseHint.INSTANCE) || context.hints().contains(ReadOnceHint.INSTANCE)) {
                 if (context.hints().contains(DataAccessHint.RANDOM)) {
@@ -211,6 +226,24 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
         };
     }
 
+    /** Whether {@code context} reads raw vectors of a field with {@code on_disk_rescore} off, outside a merge. */
+    private static boolean rescoresFromPageCache(Supplier<MappingLookup> mappingLookup, IOContext context) {
+        if (context.context() == IOContext.Context.MERGE || context.hints().contains(NoReuseHint.INSTANCE) == false) {
+            return false;
+        }
+        DenseVectorIndexOptions options = vectorIndexOptions(mappingLookup, context);
+        return options != null && options.isOnDiskRescore() == false;
+    }
+
+    /** The current index options of the dense vector field in {@code context}, or null if there is none. */
+    private static DenseVectorIndexOptions vectorIndexOptions(Supplier<MappingLookup> mappingLookup, IOContext context) {
+        return context.hints(VectorFieldHint.class).findFirst().map(hint -> vectorIndexOptions(mappingLookup, hint.field())).orElse(null);
+    }
+
+    private static DenseVectorIndexOptions vectorIndexOptions(Supplier<MappingLookup> mappingLookup, String field) {
+        return mappingLookup.get().getFieldType(field) instanceof DenseVectorFieldType vectorField ? vectorField.getIndexOptions() : null;
+    }
+
     /**
      * Returns true iff the directory is a hybrid fs directory
      */
@@ -219,82 +252,55 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
         return unwrap instanceof HybridDirectory;
     }
 
-    @SuppressForbidden(reason = "requires Files.getFileStore for blockSize")
-    private static int getBlockSize(Path path) throws IOException {
-        return Math.toIntExact(Files.getFileStore(path).getBlockSize());
-    }
-
     public static final class HybridDirectory extends NIOFSDirectory {
         private final MMapDirectory delegate;
-        private final DirectIODirectory directIODelegate;
         private final DirectIODirectory mergeDirectIODelegate;
         /** set once a direct I/O create has succeeded in this directory, see {@link #mergeDirectIOCreates(String)} */
         private volatile boolean mergeDirectIOCreatesWork;
         private static final AtomicInteger DIRECT_IO_PROBE_ID = new AtomicInteger();
         private final AtomicLong nextDirectIOTempFile = new AtomicLong();
+        private final BiPredicate<String, IOContext> preload;
         private final Supplier<MappingLookup> mappingLookup;
 
-        public HybridDirectory(LockFactory lockFactory, MMapDirectory delegate, int asyncPrefetchLimit) throws IOException {
-            this(lockFactory, delegate, asyncPrefetchLimit, () -> MappingLookup.EMPTY);
+        public HybridDirectory(LockFactory lockFactory, MMapDirectory delegate, Supplier<MappingLookup> mappingLookup) throws IOException {
+            this(lockFactory, delegate, MMapDirectory.NO_FILES, mappingLookup);
         }
 
         /**
+         * @param preload       the files {@code delegate} preloads
          * @param mappingLookup the shard's current mapping, read each time a vectors file is opened so that a mapping update
          *                      applies to the next one
          */
         public HybridDirectory(
             LockFactory lockFactory,
             MMapDirectory delegate,
-            int asyncPrefetchLimit,
+            BiPredicate<String, IOContext> preload,
             Supplier<MappingLookup> mappingLookup
         ) throws IOException {
             super(delegate.getDirectory(), lockFactory);
             this.delegate = delegate;
+            this.preload = preload;
             this.mappingLookup = mappingLookup;
 
-            DirectIODirectory directIO = null;
             DirectIODirectory mergeDirectIO = null;
             try {
-                // rescore reads: small random reads, two-page buffer, async prefetch
-                directIO = new AlwaysDirectIODirectory(
-                    delegate,
-                    AlwaysDirectIODirectory.RANDOM_ACCESS_BUFFER_SIZE,
-                    DirectIODirectory.DEFAULT_MIN_BYTES_DIRECT,
-                    asyncPrefetchLimit
-                );
-            } catch (Exception e) {
-                // directio not supported
-                Log.warn("Could not initialize DirectIO access for rescoring", e);
-            }
-            // independent of the rescore delegate: the two differ in buffer size and prefetch, and
-            // a failure on either side must not take the other down
-            try {
-                // a merge streams whole files, reading and writing: one delegate, with Lucene's merge buffer
-                // size and no async prefetch, does both
-                mergeDirectIO = new AlwaysDirectIODirectory(
-                    delegate,
-                    DirectIODirectory.DEFAULT_MERGE_BUFFER_SIZE,
-                    DirectIODirectory.DEFAULT_MIN_BYTES_DIRECT,
-                    0
-                );
+                mergeDirectIO = new AlwaysDirectIODirectory(delegate);
             } catch (Exception e) {
                 // directio not supported: merges read and write through the page cache
                 Log.warn("Could not initialize DirectIO access for vector merges", e);
             }
-            this.directIODelegate = directIO;
             this.mergeDirectIODelegate = mergeDirectIO;
         }
 
         @Override
         public IndexInput openInput(String name, IOContext context) throws IOException {
             Throwable directIOException = null;
-            DirectIODirectory dio = directIOFor(name, context);
-            if (dio != null) {
+            if (useDirectIO(name, context)) {
                 ensureOpen();
                 ensureCanRead(name);
                 try {
                     Log.debug("Opening {} with direct IO", name);
-                    return contextSpecific(name, context, dio.openInput(name, context));
+                    return contextSpecific(name, context, mergeDirectIODelegate.openInput(name, context));
                 } catch (FileSystemException | UnsupportedOperationException e) {
                     Log.debug(() -> Strings.format("Could not open %s with direct IO", name), e);
                     directIOException = e;
@@ -334,14 +340,9 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
             // retry. getPendingDeletions() retries the pending deletes first; a name still pending after
             // that goes down the buffered path below, which takes it off the pending set before creating.
             // Segment file names are not normally reused.
-            if (mergeDirectIODelegate != null
-                && context.context() == IOContext.Context.MERGE
-                && useDirectIO(name, context)
-                && getPendingDeletions().contains(name) == false) {
-                if (mergeDirectIOCreates(name)) {
-                    Log.debug("Creating {} with direct IO", name);
-                    return mergeDirectIODelegate.createOutput(name, context);
-                }
+            if (useDirectIO(name, context) && getPendingDeletions().contains(name) == false && mergeDirectIOCreates(name)) {
+                Log.debug("Creating {} with direct IO", name);
+                return mergeDirectIODelegate.createOutput(name, context);
             }
             return super.createOutput(name, context);
         }
@@ -350,10 +351,7 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
         @Override
         public IndexOutput createTempOutput(String prefix, String suffix, IOContext context) throws IOException {
             ensureOpen();
-            if (mergeDirectIODelegate != null
-                && context.context() == IOContext.Context.MERGE
-                && useDirectIO(getTempFileName(prefix, suffix, 0), context)
-                && mergeDirectIOCreates(prefix)) {
+            if (useDirectIO(getTempFileName(prefix, suffix, 0), context) && mergeDirectIOCreates(prefix)) {
                 while (true) {
                     String name = getTempFileName(prefix, suffix, nextDirectIOTempFile.getAndIncrement());
                     if (getPendingDeletions().contains(name)) {
@@ -496,63 +494,55 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
 
         static final Set<String> NO_MMAP_FILE_SUFFIXES = Set.of("fdt", "disi", "address-data", "block-addresses", "block-doc-ranges");
 
-        /** The direct I/O delegate this directory reads {@code name} with, or null if neither. */
-        private DirectIODirectory directIOFor(String name, IOContext context) {
-            // a merge streams and a rescore reads at random, each with a buffer of its own
-            DirectIODirectory dio = context.context() == IOContext.Context.MERGE ? mergeDirectIODelegate : directIODelegate;
-            return dio != null && useDirectIO(name, context) ? dio : null;
+        /**
+         * Wraps {@code in} when merges may need an input of their own: to use direct I/O, or sequential advice when searches
+         * use the default one, which mmap considers efficient for any read. Preloaded files get no advice, so merges share them.
+         */
+        private IndexInput contextSpecific(String name, IOContext context, IndexInput in) {
+            if (isRawVectorFile(name) == false) {
+                return in;
+            }
+            DenseVectorIndexOptions options = FsDirectoryFactory.vectorIndexOptions(mappingLookup, context);
+            boolean defaultAdvice = rescoresFromPageCache(mappingLookup, context) && preload.test(name, context) == false;
+            if (options == null || (options.isOnDiskMerge() == false && defaultAdvice == false)) {
+                return in;
+            }
+            boolean direct = useDirectIO(name, context);
+            return ContextSpecificIndexInput.wrap(
+                in,
+                other -> useDirectIO(name, other) == direct && (defaultAdvice && isMergeStream(other)) == false
+            );
         }
 
-        /** Wraps {@code in} in a {@link ContextSpecificIndexInput} when the field can use direct I/O. */
-        private IndexInput contextSpecific(String name, IOContext context, IndexInput in) {
-            if ((directIODelegate == null && mergeDirectIODelegate == null) || isRawVectorFile(name) == false) {
-                return in;
-            }
-            var field = context.hints(VectorFieldHint.class).findFirst().orElse(null);
-            DenseVectorIndexOptions options = field == null ? null : vectorIndexOptions(field.field());
-            if (options == null || (options.isOnDiskMerge() == false && options.isOnDiskRescore() == false)) {
-                return in;
-            }
-            DirectIODirectory served = directIOFor(name, context);
-            return ContextSpecificIndexInput.wrap(in, other -> directIOFor(name, other) == served);
+        /** Whether a merge streams a file that is not reused. */
+        private static boolean isMergeStream(IOContext context) {
+            return context.context() == IOContext.Context.MERGE
+                && context.hints().contains(DataAccessHint.SEQUENTIAL)
+                && context.hints().contains(NoReuseHint.INSTANCE);
         }
 
         /**
-         * Whether to read or write this file with direct I/O: only raw vectors of a field whose mapping asks for it. A merge
-         * streams them with direct I/O ({@code on_disk_merge}), reading or writing, and refuses it when it reads them at random;
-         * a search reads them at random with it ({@code on_disk_rescore}) only if they are not reused; a flush never uses it.
-         * A merge's temp files only get it when they are not reused.
+         * Whether to use direct I/O: only for merges that stream the raw vectors of a field with {@code on_disk_merge}. Temp
+         * files must also not be reused.
          */
         private boolean useDirectIO(String name, IOContext context) {
+            if (mergeDirectIODelegate == null
+                || context.context() != IOContext.Context.MERGE
+                || context.hints().contains(DataAccessHint.SEQUENTIAL) == false) {
+                return false;
+            }
             // the raw vectors: the field's file, or the copy a merge keeps while it runs
-            if (isRawVectorFile(name) == false && isTemporaryVectorFile(name, context) == false) {
+            if (isRawVectorFile(name) == false && (isTemporaryVectorFile(name, context) && isMergeStream(context)) == false) {
                 return false;
             }
-            var field = context.hints(VectorFieldHint.class).findFirst().orElse(null);
-            if (field == null) {
-                // the file holds several fields, or its field is not known yet: no one mapping applies
-                return false;
-            }
-            DenseVectorIndexOptions options = vectorIndexOptions(field.field());
-            if (options == null) {
-                return false;
-            }
-            boolean notReused = context.hints().contains(NoReuseHint.INSTANCE);
-            return switch (context.context()) {
-                case MERGE -> context.hints().contains(DataAccessHint.SEQUENTIAL)
-                    && (notReused || isRawVectorFile(name))
-                    && options.isOnDiskMerge();
-                case DEFAULT -> notReused && context.hints().contains(DataAccessHint.RANDOM) && options.isOnDiskRescore();
-                case FLUSH -> false;
-            };
+            DenseVectorIndexOptions options = FsDirectoryFactory.vectorIndexOptions(mappingLookup, context);
+            return options != null && options.isOnDiskMerge();
         }
 
         /** The index options the mapping currently gives {@code field}, or null if it is not a dense vector field. */
         // visible for testing
         DenseVectorIndexOptions vectorIndexOptions(String field) {
-            return mappingLookup.get().getFieldType(field) instanceof DenseVectorFieldType vectorField
-                ? vectorField.getIndexOptions()
-                : null;
+            return FsDirectoryFactory.vectorIndexOptions(mappingLookup, field);
         }
 
         MMapDirectory getDelegate() {
@@ -560,36 +550,16 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
         }
     }
 
-    public static final class AlwaysDirectIODirectory extends DirectIODirectory {
-        // two pages, guaranteeing a single buffer can load all of an un-page-aligned 1024-dim float vector
-        public static final int RANDOM_ACCESS_BUFFER_SIZE = 8192;
+    /** Always uses direct I/O, with a buffer sized for merges. */
+    static final class AlwaysDirectIODirectory extends DirectIODirectory {
 
-        private final int blockSize;
-        private final int bufferSize;
-        private final int asyncPrefetchLimit;
-
-        public AlwaysDirectIODirectory(FSDirectory delegate, int bufferSize, long minBytesDirect, int asyncPrefetchLimit)
-            throws IOException {
-            super(delegate, bufferSize, minBytesDirect);
-            blockSize = getBlockSize(delegate.getDirectory());
-            this.bufferSize = bufferSize;
-            this.asyncPrefetchLimit = asyncPrefetchLimit;
+        AlwaysDirectIODirectory(FSDirectory delegate) throws IOException {
+            super(delegate, DEFAULT_MERGE_BUFFER_SIZE, DEFAULT_MIN_BYTES_DIRECT);
         }
 
         @Override
         protected boolean useDirectIO(String name, IOContext context, OptionalLong fileLength) {
             return true;
-        }
-
-        @Override
-        public IndexInput openInput(String name, IOContext context) throws IOException {
-            ensureOpen();
-            if (asyncPrefetchLimit > 0) {
-                return new AsyncDirectIOIndexInput(getDirectory().resolve(name), blockSize, bufferSize, asyncPrefetchLimit);
-            } else {
-                // no async prefetching: a plain direct-IO input at this instance's buffer size
-                return super.openInput(name, context);
-            }
         }
     }
 }

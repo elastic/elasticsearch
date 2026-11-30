@@ -272,6 +272,10 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
      *         named parameters or {@code LET}, have a plain {@code identifier} on the left.
      *     </li>
      *     <li>
+     *         For an expression without a name, like {@code EVAL _x + 1}: its column is named after its text, which
+     *         {@link #visitField} and {@link #visitGrouping} check when it starts with {@code _}.
+     *     </li>
+     *     <li>
      *         Explicitly, by calling this method, for column names that a command defines in another way: {@code RENAME old AS
      *         new}, {@code CHANGE_POINT ... AS type, pvalue}, the keys of {@code GROK} and {@code DISSECT} patterns, the
      *         {@code HIGHLIGHT} prefix and the {@code PROMQL} value column.
@@ -1391,6 +1395,9 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
         }
         Expression value = expression(ctx.booleanExpression());
         String name = id == null ? source.text() : id.name();
+        if (id == null) {
+            warnIfReservedColumnName(source, name);
+        }
         return new Alias(source, name, value);
     }
 
@@ -1449,6 +1456,7 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
                         ne = a;
                     } else {
                         name = source(field).text();
+                        warnIfReservedColumnName(source(field), name);
                     }
                 } else {
                     if (id.qualifier() != null) {

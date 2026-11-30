@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.parser;
 
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
@@ -260,6 +261,37 @@ public class ReservedColumnNameWarningTests extends AbstractStatementParserTests
     }
 
     /**
+     * An expression without a name defines a column named after its text, which is a name the user chose when the text starts
+     * with {@code _}.
+     */
+    public void testUnnamedExpression() {
+        assertWarnsAt("FROM foo | EVAL _x + 1", "_x + 1", "_x + 1");
+        assertWarnsAt("FROM foo | EVAL _score::long", "_score::long", "_score::long");
+        assertWarnsAt("FROM foo | STATS MAX(a) BY _x + 1", "_x + 1", "_x + 1");
+        assertWarnsAt("ROW a = 1 | EVAL _x", "_x", "_x");
+    }
+
+    /**
+     * Only a column that is defined warns: an expression that merely contains a name starting with {@code _}, or a grouping that
+     * reuses an existing column, doesn't.
+     */
+    public void testUnnamedExpressionThatDoesNotStartWithUnderscore() {
+        query("FROM foo METADATA _index, _score | EVAL a + _score | EVAL -_score | STATS MAX(_score), COUNT(_index) BY _index");
+        ensureNoWarnings();
+    }
+
+    /**
+     * The name of an identifier parameter may be anonymous or positional, like a named one.
+     */
+    public void testAnonymousAndPositionalParametersAsNames() {
+        for (String parameter : List.of("?", "?1", "??", "??1")) {
+            String query = "ROW a = 1 | EVAL " + parameter + " = a";
+            query(query, new QueryParams(List.of(new QueryParam(null, "_x", DataType.NULL, ParserUtils.ParamClassification.IDENTIFIER))));
+            assertWarnings(warning(query, parameter, "_x"));
+        }
+    }
+
+    /**
      * An identifier parameter can supply the whole name or a part of a dotted one.
      */
     public void testParametersInDottedNames() {
@@ -284,7 +316,6 @@ public class ReservedColumnNameWarningTests extends AbstractStatementParserTests
     public void testNoWarning() {
         query("FROM foo METADATA _score, _index | EVAL x = _score | KEEP _score, _index | STATS m = MAX(_score) BY _index");
         query("FROM foo | EVAL a._b = 1");
-        query("FROM foo | EVAL _x + 1");
         query("FROM foo | ENRICH policy ON a WITH _x");
         query("FROM foo | RERANK \"q\" ON a WITH { \"inference_id\" : \"id\" }");
         query("FROM foo | COMPLETION a WITH { \"inference_id\" : \"id\" }");

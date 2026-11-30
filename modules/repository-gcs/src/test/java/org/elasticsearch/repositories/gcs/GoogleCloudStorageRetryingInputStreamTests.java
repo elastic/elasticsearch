@@ -24,6 +24,7 @@ import com.google.cloud.storage.StorageException;
 import com.google.cloud.storage.StorageOptions;
 
 import org.elasticsearch.common.blobstore.OperationPurpose;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.repositories.blobstore.RequestedRangeNotSatisfiedException;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
@@ -132,7 +133,7 @@ public class GoogleCloudStorageRetryingInputStreamTests extends ESTestCase {
         HttpResponse httpResponse = httpRequest.execute();
         when(get.executeMedia()).thenReturn(httpResponse);
         final GoogleCloudStorageBlobStore mockBlobStore = mock(GoogleCloudStorageBlobStore.class);
-        when(mockBlobStore.client()).thenReturn(meteredStorage);
+        when(mockBlobStore.client()).thenReturn(new StorageReference(meteredStorage, () -> {}));
         when(mockBlobStore.getMaxRetries()).thenReturn(6);
 
         return new GoogleCloudStorageRetryingInputStream(mockBlobStore, OperationPurpose.SNAPSHOT_DATA, blobId);
@@ -152,7 +153,7 @@ public class GoogleCloudStorageRetryingInputStreamTests extends ESTestCase {
         }
 
         final GoogleCloudStorageBlobStore mockBlobStore = mock(GoogleCloudStorageBlobStore.class);
-        when(mockBlobStore.client()).thenReturn(meteredStorage);
+        when(mockBlobStore.client()).thenReturn(new StorageReference(meteredStorage, () -> {}));
         when(mockBlobStore.getMaxRetries()).thenReturn(6);
 
         return new GoogleCloudStorageRetryingInputStream(

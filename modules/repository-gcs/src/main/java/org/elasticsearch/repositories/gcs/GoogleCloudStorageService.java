@@ -11,6 +11,7 @@ package org.elasticsearch.repositories.gcs;
 
 import com.google.api.client.googleapis.GoogleUtils;
 import com.google.api.client.http.HttpRequestInitializer;
+import com.google.api.client.http.HttpTransport;
 import com.google.api.client.http.apache.v5.Apache5HttpTransport;
 import com.google.api.gax.retrying.ResultRetryAlgorithm;
 import com.google.auth.oauth2.GoogleCredentials;
@@ -79,8 +80,8 @@ import static java.util.Collections.emptyMap;
 import static org.elasticsearch.core.Strings.format;
 
 public class GoogleCloudStorageService {
-
     private static final Logger logger = LogManager.getLogger(GoogleCloudStorageService.class);
+
     private final GoogleCloudStorageClientsManager clientsManager;
 
     private final boolean isServerless;
@@ -124,12 +125,12 @@ public class GoogleCloudStorageService {
      * @return a cached client storage instance that can be used to manage objects
      *         (blobs)
      */
-    public MeteredStorage client(
+    public StorageReference client(
         @Nullable final ProjectId projectId,
         final String clientName,
         final String repositoryName,
         final GcsRepositoryStatsCollector statsCollector
-    ) throws IOException {
+    ) {
         return clientsManager.client(projectId, clientName, repositoryName, statsCollector);
     }
 
@@ -159,16 +160,11 @@ public class GoogleCloudStorageService {
      * @return a new client storage instance that can be used to manage objects
      *         (blobs)
      */
-    private MeteredStorage createClient(GoogleCloudStorageClientSettings gcsClientSettings, GcsRepositoryStatsCollector statsCollector)
-        throws IOException {
-
-        final Apache5HttpTransport httpTransport;
-        try {
-            httpTransport = createHttpTransport(gcsClientSettings);
-        } catch (GeneralSecurityException e) {
-            throw new RuntimeException(e);
-        }
-
+    private MeteredStorage createClient(
+        HttpTransport httpTransport,
+        GoogleCloudStorageClientSettings gcsClientSettings,
+        GcsRepositoryStatsCollector statsCollector
+    ) {
         try {
             final HttpTransportOptions httpTransportOptions = new HttpTransportOptions(
                 HttpTransportOptions.newBuilder()
@@ -189,7 +185,7 @@ public class GoogleCloudStorageService {
             };
 
             final StorageOptions storageOptions = createStorageOptions(gcsClientSettings, httpTransportOptions);
-            return new MeteredStorage(storageOptions.getService(), statsCollector, httpTransport);
+            return new MeteredStorage(storageOptions.getService(), statsCollector);
         } catch (RuntimeException e) {
             try {
                 httpTransport.shutdown();
@@ -234,16 +230,17 @@ public class GoogleCloudStorageService {
 
         final HttpClientBuilder httpClientBuilder = HttpClientBuilder.create()
             .setConnectionManager(connectionManager)
+            // Evict expired connections (those closed by the server) but don't evict idle.
+            // We use a limited number of connections and won't save much by evicting idle ones.
+            .evictExpiredConnections()
             /*
              * Google client library specifically requests some options to be configured.
              * See https://docs.cloud.google.com/java/docs/reference/google-http-client/latest/com.google.api.client.http.apache.v5.Apache5HttpTransport
              */
-            // Disabled since the Google library code handles those as per above.
             .disableRedirectHandling()
-            // Disabled since the Google library code handles those as per above.
             .disableAutomaticRetries()
-            // Similarly, Google library manages this as well (it uses gzip for request and responses).
-            // We don't use gzip for actual file contents so this has no effect.
+            // Google library manages this internally as well (it uses gzip for requests and responses).
+            // We don't use gzip for actual file contents ever so this has no effect on our logic.
             // See usage of `setReturnRawInputStream` in `GoogleCloudStorageRetryingInputStream`.
             .disableContentCompression();
 
@@ -358,26 +355,15 @@ public class GoogleCloudStorageService {
         );
     }
 
-    /**
-     * Whether the throwable (or one of its causes) is a transport failure reported by Apache HttpClient that the Google SDK does
-     * not classify as retryable because it is neither a {@link SocketException} nor a {@link SocketTimeoutException}. The JDK
-     * {@code HttpURLConnection} transport reported the same failures as retryable exception types:
-     * <ul>
-     * <li>{@link NoHttpResponseException}: the (pooled) connection was closed by the server before the response started, typically a
-     * keep-alive connection that went stale. {@code HttpURLConnection} either retried this transparently or threw a
-     * {@code SocketException}.</li>
-     * <li>{@link ConnectionClosedException}: the connection was closed in the middle of a response, for example a body shorter than
-     * its {@code Content-Length}. {@code HttpURLConnection} threw {@code IOException("Premature EOF")} which the SDK translates to a
-     * retryable {@code connectionClosedPrematurely} error.</li>
-     * <li>{@link ConnectionRequestTimeoutException}: no pooled connection became available within the connect timeout. This has no
-     * {@code HttpURLConnection} equivalent since it did not limit the number of connections. It is a transient congestion condition
-     * like a connect timeout, which is retried.</li>
-     * </ul>
-     * Connect timeouts ({@code ConnectTimeoutException}) and connection refusals ({@code HttpHostConnectException}) extend
-     * {@link SocketTimeoutException} and {@link SocketException} respectively and are already classified correctly by the SDK.
-     */
+    /// GCP client retries `SocketException` and `SocketTimeoutException`,
+    /// see [com.google.cloud.BaseServiceException#isRetryable(boolean, IOException)].
+    /// However, there are exceptions that Apache client uses that are outside of that hierarchy.
+    /// This method captures those.
     static boolean isRetryableHttpClientException(Throwable throwable) {
-        return ExceptionsHelper.unwrap(throwable, NoHttpResponseException.class) != null
+        return
+        // This usually means that connection that we thought was open is actually closed, e.g. a stale pooled connection.
+        ExceptionsHelper.unwrap(throwable, NoHttpResponseException.class) != null
+            // Connection was closed before full response was produced.
             || ExceptionsHelper.unwrap(throwable, ConnectionClosedException.class) != null
             || ExceptionsHelper.unwrap(throwable, ConnectionRequestTimeoutException.class) != null;
     }
@@ -521,8 +507,7 @@ public class GoogleCloudStorageService {
             clusterClientsHolder.refreshAndClearCache(clientsSettings);
         }
 
-        MeteredStorage client(ProjectId projectId, String clientName, String repositoryName, GcsRepositoryStatsCollector statsCollector)
-            throws IOException {
+        StorageReference client(ProjectId projectId, String clientName, String repositoryName, GcsRepositoryStatsCollector statsCollector) {
             if (projectId == null || ProjectId.DEFAULT.equals(projectId)) {
                 return clusterClientsHolder.client(clientName, repositoryName, statsCollector);
             } else {
@@ -583,7 +568,7 @@ public class GoogleCloudStorageService {
          * Dictionary of client instances. Client instances are built lazily from the
          * latest settings. Clients are cached by a composite repositoryName key.
          */
-        protected volatile Map<String, MeteredStorage> clientCache = emptyMap();
+        protected volatile Map<String, RefCountedStorage> clientCache = emptyMap();
 
         /**
          * Get the current client settings for all clients in this holder.
@@ -602,27 +587,39 @@ public class GoogleCloudStorageService {
          * @return a cached client storage instance that can be used to manage objects
          *         (blobs)
          */
-        MeteredStorage client(final String clientName, final String repositoryName, final GcsRepositoryStatsCollector statsCollector)
-            throws IOException {
+        StorageReference client(final String clientName, final String repositoryName, final GcsRepositoryStatsCollector statsCollector) {
             {
-                final MeteredStorage storage = clientCache.get(repositoryName);
-                if (storage != null) {
-                    return storage;
+                final StorageReference reference;
+                final RefCountedStorage storage = clientCache.get(repositoryName);
+                if (storage != null && (reference = storage.getReference()) != null) {
+                    return reference;
                 }
             }
             synchronized (this) {
-                final MeteredStorage existing = clientCache.get(repositoryName);
+                final RefCountedStorage existing = clientCache.get(repositoryName);
 
                 if (existing != null) {
-                    return existing;
+                    var reference = existing.getReference();
+                    // We are synchronized with client close and settings refresh,
+                    // so it should be impossible that this instance is closed here.
+                    assert reference != null;
+
+                    return reference;
                 }
 
                 final GoogleCloudStorageClientSettings settings = clientSettings(clientName);
 
                 logger.debug(() -> format("creating GCS client with client_name [%s], endpoint [%s]", clientName, settings.getHost()));
-                final MeteredStorage storage = createClient(settings, statsCollector);
-                clientCache = Maps.copyMapWithAddedEntry(clientCache, repositoryName, storage);
-                return storage;
+                final Apache5HttpTransport httpTransport;
+                try {
+                    httpTransport = createHttpTransport(settings);
+                } catch (GeneralSecurityException | IOException e) {
+                    throw new RuntimeException(e);
+                }
+                final MeteredStorage storage = createClient(httpTransport, settings, statsCollector);
+                final RefCountedStorage refCountedStorage = new RefCountedStorage(httpTransport, storage);
+                clientCache = Maps.copyMapWithAddedEntry(clientCache, repositoryName, refCountedStorage);
+                return refCountedStorage.getReference();
             }
         }
 
@@ -639,7 +636,8 @@ public class GoogleCloudStorageService {
         }
 
         synchronized void closeRepositoryClients(String repositoryName) {
-            final MeteredStorage removed = clientCache.get(repositoryName);
+            final RefCountedStorage removed = clientCache.get(repositoryName);
+            // TODO rework
             clientCache = clientCache.entrySet()
                 .stream()
                 .filter(entry -> entry.getKey().equals(repositoryName) == false)

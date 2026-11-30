@@ -188,9 +188,9 @@ import org.elasticsearch.xpack.esql.plan.logical.Explain;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.Keep;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
-import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
@@ -233,8 +233,8 @@ import org.elasticsearch.xpack.esql.plugin.TransportActionServices;
 import org.elasticsearch.xpack.esql.telemetry.FeatureMetric;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetry;
-import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import org.elasticsearch.xpack.esql.telemetry.QuerySourceCommand;
+import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import org.elasticsearch.xpack.esql.view.IndexViewOrigins;
 import org.elasticsearch.xpack.esql.view.ViewBoundaryPreservation;
 import org.elasticsearch.xpack.esql.view.ViewCompaction;
@@ -246,8 +246,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
-import java.util.BitSet;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -797,7 +797,9 @@ public class EsqlSession {
         if (fastQuery.keep() == null) {
             fieldNames = IndexResolver.ALL_FIELDS;
         } else {
-            fieldNames = fastQuery.referencedFields();
+            // The parents of dotted names are asked for too: a name under a flattened field is one of its keys in that index,
+            // which only the full pipeline resolves (see fastPathLogical).
+            fieldNames = withParentPaths(fastQuery.referencedFields());
             if (fieldNames.isEmpty()) {
                 fieldNames = IndexResolver.INDEX_METADATA_FIELD; // only _source is kept: ask for the lightest field, like the full pipeline
             }
@@ -1014,6 +1016,17 @@ public class EsqlSession {
         }
     }
 
+    /** The names plus every parent path of the dotted ones, e.g. {@code a.b.c} adds {@code a} and {@code a.b}. */
+    private static Set<String> withParentPaths(Set<String> names) {
+        Set<String> all = new LinkedHashSet<>(names);
+        for (String name : names) {
+            for (int dot = name.indexOf('.'); dot > 0; dot = name.indexOf('.', dot + 1)) {
+                all.add(name.substring(0, dot));
+            }
+        }
+        return all;
+    }
+
     private Configuration fastPathConfiguration(EsqlQueryRequest request, ResolvedSettings resolved) {
         ZoneId timeZone = QuerySettings.TIME_ZONE.get(resolved);
         return new Configuration(
@@ -1060,6 +1073,19 @@ public class EsqlSession {
         Source source = Source.EMPTY;
         List<Attribute> mapped = Analyzer.mappingAsAttributes(source, esIndex.mapping());
         Map<String, FieldAttribute> byName = new HashMap<>();
+        Set<String> flattened = new HashSet<>();
+        for (Attribute attribute : mapped) {
+            if (attribute.dataType() == DataType.FLATTENED) {
+                flattened.add(attribute.name());
+            }
+        }
+        for (String name : fastQuery.referencedFields()) {
+            for (int dot = name.indexOf('.'); dot > 0; dot = name.indexOf('.', dot + 1)) {
+                if (flattened.contains(name.substring(0, dot))) {
+                    return null; // a key of a flattened field in some index: the full pipeline knows how to read it
+                }
+            }
+        }
         for (Attribute attribute : mapped) {
             if (attribute instanceof FieldAttribute fieldAttribute) {
                 if (isPlainField(fieldAttribute.field()) == false) {

@@ -295,7 +295,8 @@ final class ColumnChunkPrefetcher {
      *
      * <p>Dictionary pages are included via {@link #dictionaryPageRange} when encodings
      * advertise one and the OffsetIndex leaves a positive gap before the first data page.
-     * Only adjacent pages are merged here; holes are left to the read, which bounds them.
+     * Nothing is merged here: a hole would pass for useful bytes when the read bounds its waste, and
+     * a run of adjacent pages could no longer be split across reads at the merged-range cap.
      *
      * @param block metadata for the row group
      * @param rowRanges selected row ranges (null = fall back to whole chunks)
@@ -303,7 +304,7 @@ final class ColumnChunkPrefetcher {
      * @param rowGroupOrdinal ordinal of the row group in the file
      * @param projectedColumns column paths to include (null = all columns)
      * @param rowGroupRowCount total rows in the row group
-     * @return the ranges to read (surviving pages, dictionary pages, whole chunks lacking an OffsetIndex), adjacent ones merged
+     * @return the ranges to read: surviving pages, dictionary pages, whole chunks lacking an OffsetIndex
      */
     static List<CoalescedRangeReader.ByteRange> computeFilteredPageRanges(
         BlockMetaData block,
@@ -349,17 +350,7 @@ final class ColumnChunkPrefetcher {
                 }
             }
         }
-
-        if (ranges.isEmpty()) {
-            return ranges;
-        }
-        // Gap 0: a hole merged here would count as useful bytes when the read bounds its waste.
-        List<CoalescedRangeReader.MergedRange> merged = CoalescedRangeReader.mergeRanges(ranges, 0);
-        List<CoalescedRangeReader.ByteRange> result = new ArrayList<>(merged.size());
-        for (CoalescedRangeReader.MergedRange mr : merged) {
-            result.add(new CoalescedRangeReader.ByteRange(mr.offset(), mr.length()));
-        }
-        return result;
+        return ranges;
     }
 
     /**
@@ -763,7 +754,7 @@ final class ColumnChunkPrefetcher {
      */
     private static PrefetchedChunks buildPrefetched(CoalescedRangeReader.CoalescedRangeResult fetched) {
         // Keyed by file offset. Column chunks in a valid Parquet file have unique start positions;
-        // duplicate offsets would indicate a corrupt or pathological file.
+        // duplicate offsets would indicate a corrupt or pathological file, where the longest range wins.
         NavigableMap<Long, PrefetchedChunk> prefetched = new TreeMap<>();
         try {
             for (var entry : fetched.ranges().entrySet()) {
@@ -772,7 +763,11 @@ final class ColumnChunkPrefetcher {
                 // merged range, not 0. PrefetchedSource.slice() treats offsetInChunk as a 0-based
                 // index into chunk.data(), so normalise position here via slice().
                 ByteBuffer data = entry.getValue().slice();
-                prefetched.put(range.offset(), new PrefetchedChunk(range.offset(), range.length(), data));
+                prefetched.merge(
+                    range.offset(),
+                    new PrefetchedChunk(range.offset(), range.length(), data),
+                    (a, b) -> a.length() >= b.length() ? a : b
+                );
             }
         } catch (Throwable t) {
             // Release the read result before re-throwing so the caller sees a clean failure with

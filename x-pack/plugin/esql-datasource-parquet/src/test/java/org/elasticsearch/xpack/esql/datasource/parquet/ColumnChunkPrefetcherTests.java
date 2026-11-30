@@ -913,25 +913,15 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
      */
     public void testFilteredPageRangesDoNotCountHolesAsUseful() {
         BlockMetaData block = createBlockWithColumns(new ColMeta("col", 1000, 7000));
-        ColumnChunkMetaData column = block.getColumns().getFirst();
         // Pages of 20 rows; the row ranges skip the second (1000 bytes) and the fourth (3000 bytes).
-        OffsetIndex offsetIndex = ParquetMetadataConverter.fromParquetOffsetIndex(
-            new org.apache.parquet.format.OffsetIndex(
-                List.of(
-                    new PageLocation(1000, 1000, 0),
-                    new PageLocation(2000, 1000, 20),
-                    new PageLocation(3000, 1000, 40),
-                    new PageLocation(4000, 3000, 60),
-                    new PageLocation(7000, 1000, 80)
-                )
-            )
-        );
-        var schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("col").named("test");
         try (
-            PreloadedRowGroupMetadata metadata = new PreloadedRowGroupMetadata(
-                Map.of(),
-                Map.of(PreloadedRowGroupMetadata.key(0, column), offsetIndex),
-                schema
+            PreloadedRowGroupMetadata metadata = offsetIndexMetadata(
+                block,
+                new PageLocation(1000, 1000, 0),
+                new PageLocation(2000, 1000, 20),
+                new PageLocation(3000, 1000, 40),
+                new PageLocation(4000, 3000, 60),
+                new PageLocation(7000, 1000, 80)
             )
         ) {
             RowRanges rowRanges = RowRanges.ofSorted(new long[] { 0, 40, 80 }, new long[] { 20, 60, 100 }, block.getRowCount());
@@ -972,6 +962,77 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
                 fetched.release().close();
             }
         }
+    }
+
+    /**
+     * Surviving pages reach the read unmerged, so a run of adjacent pages too long for one GET tops up the GET
+     * before it: merged first, the run would leave the page ahead of it in a GET of its own.
+     */
+    public void testFilteredPageRangesLetLongRunFillPrecedingRead() {
+        long page = CoalescedRangeReader.MAX_MERGED_RANGE_BYTES / 8;
+        BlockMetaData block = createBlockWithColumns(new ColMeta("col", 1000, 1500 + 9 * page));
+        // Eleven pages of 9 rows, the last taking the rest; the row ranges skip the second (500 bytes).
+        PageLocation[] pages = new PageLocation[11];
+        pages[0] = new PageLocation(1000, 1000, 0);
+        pages[1] = new PageLocation(2000, 500, 9);
+        for (int p = 2; p < pages.length; p++) {
+            pages[p] = new PageLocation(2500 + (p - 2) * page, (int) page, 9L * p);
+        }
+        try (PreloadedRowGroupMetadata metadata = offsetIndexMetadata(block, pages)) {
+            List<CoalescedRangeReader.ByteRange> ranges = ColumnChunkPrefetcher.computeFilteredPageRanges(
+                block,
+                RowRanges.ofSorted(new long[] { 0, 18 }, new long[] { 9, 100 }, block.getRowCount()),
+                metadata,
+                0,
+                Set.of("col"),
+                block.getRowCount()
+            );
+            // The first page, the hole and seven large pages fill one read; the last two large pages share the next.
+            assertEquals(2, CoalescedRangeReader.mergeRanges(ranges, CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP, true).size());
+        }
+    }
+
+    /** Pages sharing an offset (corrupt OffsetIndex) are all served by the longest, whatever order the read returns them in. */
+    public void testFilteredFetchKeepsLongestRangeAtSharedOffset() {
+        BlockMetaData block = createBlockWithColumns(new ColMeta("col", 1000, 400));
+        try (
+            PreloadedRowGroupMetadata metadata = offsetIndexMetadata(
+                block,
+                new PageLocation(1000, 100, 0),
+                new PageLocation(1000, 300, 20),
+                new PageLocation(1000, 200, 40),
+                new PageLocation(1300, 100, 60)
+            )
+        ) {
+            ColumnChunkPrefetcher.PrefetchedChunks fetched = ColumnChunkPrefetcher.fetchSync(
+                new TestStorageObject(),
+                block,
+                Set.of("col"),
+                RowRanges.of(0, 60, block.getRowCount()),
+                metadata,
+                0,
+                block.getRowCount(),
+                breaker
+            );
+            try {
+                assertEquals(300, fetched.chunks().get(1000L).length());
+            } finally {
+                fetched.release().close();
+            }
+        }
+    }
+
+    /** Metadata holding an OffsetIndex of {@code pages} for the only column of {@code block}. */
+    private static PreloadedRowGroupMetadata offsetIndexMetadata(BlockMetaData block, PageLocation... pages) {
+        ColumnChunkMetaData column = block.getColumns().getFirst();
+        return new PreloadedRowGroupMetadata(
+            Map.of(),
+            Map.of(
+                PreloadedRowGroupMetadata.key(0, column),
+                ParquetMetadataConverter.fromParquetOffsetIndex(new org.apache.parquet.format.OffsetIndex(List.of(pages)))
+            ),
+            Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named(column.getPath().toDotString()).named("test")
+        );
     }
 
     public void testPrefetchedChunkCovers() {

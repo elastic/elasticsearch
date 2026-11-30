@@ -2221,8 +2221,8 @@ public class IndicesService extends AbstractLifecycleComponent
     }
 
     /**
-     * Supplies the cumulative bytes read from the store directory on the current thread, as tracked by store metrics,
-     * or always 0 if {@link Store#STORE_METRICS_ENABLED_SETTING} is disabled.
+     * Supplies the cumulative bytes read from the store directory on the current thread,
+     * or 0 if {@link Store#STORE_METRICS_ENABLED_SETTING} is disabled.
      */
     public LongSupplier storeBytesReadSupplier() {
         return directoryMetricHolderMap.containsKey(StoreMetrics.NAME) ? () -> storeMetricHolder.instance().getBytesRead() : () -> 0L;

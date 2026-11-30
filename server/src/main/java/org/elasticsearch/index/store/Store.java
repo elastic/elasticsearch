@@ -147,9 +147,7 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
         Property.IndexScope
     );
 
-    /**
-     * Whether to count the bytes read from the store. Disabled by default on stateful nodes, where each read of an input is counted.
-     */
+    /** Whether to track the bytes read from the store. Defaults to {@code true} on stateless nodes only. */
     public static final Setting<Boolean> STORE_METRICS_ENABLED_SETTING = Setting.boolSetting(
         "indices.store.metrics.enabled",
         settings -> Boolean.toString(DiscoveryNode.isStateless(settings)),

@@ -1255,7 +1255,6 @@ public class StoreTests extends ESTestCase {
                 try (IndexInput in = store.directory().openInput("file", IOContext.DEFAULT)) {
                     for (IndexInput input : List.of(in, in.clone(), in.slice("slice", 128, 512))) {
                         assertEquals(enabled, input instanceof StoreMetricsIndexInput);
-                        // mapped inputs are only visible to Lucene when they are not wrapped
                         assertEquals(enabled == false, input instanceof MemorySegmentAccessInput);
                     }
                 }

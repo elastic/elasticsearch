@@ -144,7 +144,23 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
      * The descending index sort gives documents without a timestamp the key {@code Long.MIN_VALUE}. A document with that real
      * value ties with them, so it can be the last document, after the documents without a value.
      */
-    public void testDocumentsIndexedBeforeEnablingTheMapper() throws Exception {
+    public void testMissingTimestampsIndexedBeforeEnablingTheMapper() throws Exception {
+        createIndexWithoutDataStreamTimestamp(descendingTimestampSort(), "date");
+        List<Map<String, Object>> docs = new ArrayList<>();
+        for (long i = 0; i < 50; i++) {
+            docs.add(Map.of("@timestamp", 1000 + i));
+        }
+        for (int i = 0; i < 20; i++) {
+            docs.add(Map.of());
+        }
+        indexBatch(docs);
+        enableDataStreamTimestamp();
+        assertNoFailures(indicesAdmin().prepareForceMerge(INDEX).setMaxNumSegments(1).get());
+
+        assertAscSortTimestamps(5, List.of(1000L, 1001L, 1002L, 1003L, 1004L));
+    }
+
+    public void testMultiValuedTimestampIndexedBeforeEnablingTheMapper() throws Exception {
         createIndexWithoutDataStreamTimestamp(descendingTimestampSort(), "date");
         List<Map<String, Object>> docs = new ArrayList<>();
         docs.add(Map.of("@timestamp", List.of(1000L, 90_000L)));
@@ -154,10 +170,15 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
         for (long i = 0; i < 20; i++) {
             docs.add(Map.of("@timestamp", 100_000 + i));
         }
-        for (int i = 0; i < 20; i++) {
-            docs.add(Map.of());
-        }
         indexBatch(docs);
+        enableDataStreamTimestamp();
+        assertNoFailures(indicesAdmin().prepareForceMerge(INDEX).setMaxNumSegments(1).get());
+
+        assertAscSortTimestamps(5, List.of(1000L, 2000L, 2001L, 2002L, 2003L));
+    }
+
+    /** Enabling the mapper does not check the documents that are already in the index. */
+    private void enableDataStreamTimestamp() throws IOException {
         assertAcked(
             indicesAdmin().preparePutMapping(INDEX)
                 .setSource(
@@ -169,9 +190,6 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
                         .endObject()
                 )
         );
-        assertNoFailures(indicesAdmin().prepareForceMerge(INDEX).setMaxNumSegments(1).get());
-
-        assertAscSortTimestamps(5, List.of(1000L, 2000L, 2001L, 2002L, 2003L));
     }
 
     public void testMinValueTimestamp() {

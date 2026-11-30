@@ -446,10 +446,19 @@ public class FsDirectoryFactoryTests extends ESTestCase {
 
     /** With {@code on_disk_rescore} off, brute-force reads share the rescoring input but merges do not. */
     public void testMergesOpenTheirOwnInputWithoutOnDiskRescore() throws IOException {
+        assertMergesOpenTheirOwnInput(false);
+    }
+
+    /** With {@code on_disk_rescore} on, neither brute-force reads nor merges share the rescoring input. */
+    public void testMergesOpenTheirOwnInputWithOnDiskRescore() throws IOException {
+        assertMergesOpenTheirOwnInput(true);
+    }
+
+    private void assertMergesOpenTheirOwnInput(boolean onDiskRescore) throws IOException {
         assumeTrue("an input is shared only for contexts its mapping is advised the same way", MMapDirectory.supportsMadvise());
         VectorFieldHint field = new VectorFieldHint("vector");
-        boolean onDiskRescore = randomBoolean();
-        MappingLookup mapping = vectorField(onDiskRescore, randomBoolean());
+        // without on_disk_merge, so that only the advice keeps merges from sharing the input
+        MappingLookup mapping = vectorField(onDiskRescore, false);
         MMapDirectory mmap = new MMapDirectory(createTempDir("ownMergeInput"));
         mmap.setReadAdvice(FsDirectoryFactory.getReadAdviceFunc(() -> mapping));
         try (var dir = new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmap, () -> mapping)) {
@@ -459,6 +468,34 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             }
             try (IndexInput in = dir.openInput("_0.vec", randomAccess().union(NoReuseHint.INSTANCE, field))) {
                 assertEquals(onDiskRescore == false, in.isEfficientFor(sequentialAccess().union(NoReuseHint.INSTANCE, field)));
+                assertFalse(
+                    in.isEfficientFor(
+                        IOContext.merge(new MergeInfo(1, 1L, false, 1)).withHints(DataAccessHint.SEQUENTIAL, NoReuseHint.INSTANCE, field)
+                    )
+                );
+            }
+        }
+    }
+
+    /** Merges open their own input even if {@code on_disk_rescore} is turned on while the rescoring input is being opened. */
+    public void testMergesOpenTheirOwnInputWhenMappingChangesDuringOpen() throws IOException {
+        assumeTrue("an input is shared only for contexts its mapping is advised the same way", MMapDirectory.supportsMadvise());
+        VectorFieldHint field = new VectorFieldHint("vector");
+        AtomicReference<MappingLookup> mapping = new AtomicReference<>(vectorField(false, false));
+        var readAdvice = FsDirectoryFactory.getReadAdviceFunc(mapping::get);
+        MMapDirectory mmap = new MMapDirectory(createTempDir("mappingChange"));
+        mmap.setReadAdvice((name, context) -> {
+            var advice = readAdvice.apply(name, context);
+            mapping.set(vectorField(true, false));
+            return advice;
+        });
+        try (var dir = new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmap, mapping::get)) {
+            try (IndexOutput out = dir.createOutput("_0.vec", IOContext.DEFAULT)) {
+                out.writeBytes(new byte[1 << 16], 1 << 16);
+            }
+            mapping.set(vectorField(false, false));
+            try (IndexInput in = dir.openInput("_0.vec", randomAccess().union(NoReuseHint.INSTANCE, field))) {
+                assertTrue("changed while opening", dir.vectorIndexOptions("vector").isOnDiskRescore());
                 assertFalse(
                     in.isEfficientFor(
                         IOContext.merge(new MergeInfo(1, 1L, false, 1)).withHints(DataAccessHint.SEQUENTIAL, NoReuseHint.INSTANCE, field)

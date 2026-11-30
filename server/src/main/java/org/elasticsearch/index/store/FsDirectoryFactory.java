@@ -503,13 +503,14 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
             if (isRawVectorFile(name) == false) {
                 return in;
             }
-            DenseVectorIndexOptions options = FsDirectoryFactory.vectorIndexOptions(mappingLookup, context);
-            if (options == null) {
+            if (FsDirectoryFactory.vectorIndexOptions(mappingLookup, context) == null) {
                 return in;
             }
             boolean defaultAdvice = MMapDirectory.supportsMadvise()
-                && rescoresFromPageCache(mappingLookup, context)
-                && preload.test(name, context) == false;
+                && context.context() != IOContext.Context.MERGE
+                && context.hints().contains(NoReuseHint.INSTANCE)
+                && preload.test(name, context) == false
+                && isEfficientForAnyRead(in);
             if (mergeDirectIODelegate == null && defaultAdvice == false) {
                 return in;
             }
@@ -518,6 +519,12 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
                 in,
                 other -> useDirectIO(name, other) == direct && (defaultAdvice && isMergeStream(other)) == false
             );
+        }
+
+        /** Asks the input rather than the mapping, which can change while the file is opened. */
+        private static boolean isEfficientForAnyRead(IndexInput in) {
+            return in.isEfficientFor(IOContext.DEFAULT.withHints(DataAccessHint.RANDOM, NoReuseHint.INSTANCE))
+                && in.isEfficientFor(IOContext.DEFAULT.withHints(DataAccessHint.SEQUENTIAL, NoReuseHint.INSTANCE));
         }
 
         /** Whether a merge streams a file that is not reused. */

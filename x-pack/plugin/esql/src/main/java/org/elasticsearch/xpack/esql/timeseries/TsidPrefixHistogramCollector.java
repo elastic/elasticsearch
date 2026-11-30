@@ -262,6 +262,15 @@ public final class TsidPrefixHistogramCollector {
             if (doc >= endDoc) {
                 continue;
             }
+            if (filter != null) {
+                int next = filter.advanceApproximation(doc);
+                if (next == DocIdSetIterator.NO_MORE_DOCS) {
+                    break;
+                }
+                if (next >= endDoc) {
+                    continue;
+                }
+            }
             final int startOrd = startDoc == lastDoc ? lastOrd : tsidOrd(tsid, startDoc, maxDoc);
             final int endOrd = tsidOrd(tsid, endDoc, maxDoc);
             lastDoc = endDoc;
@@ -327,6 +336,11 @@ public final class TsidPrefixHistogramCollector {
         static DocFilter of(Scorer scorer) {
             TwoPhaseIterator twoPhase = scorer.twoPhaseIterator();
             return new DocFilter(twoPhase == null ? scorer.iterator() : twoPhase.approximation(), twoPhase);
+        }
+
+        int advanceApproximation(int target) throws IOException {
+            int current = approximation.docID();
+            return current < target ? approximation.advance(target) : current;
         }
 
         boolean matches(int doc) throws IOException {

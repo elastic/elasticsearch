@@ -50,22 +50,14 @@ public class ShardCodecStateDirectoryTests extends ESTestCase {
         Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current()).build()
     );
 
-    public void testWrapIfEnabledIdempotent() throws IOException {
-        assumeTrue("feature flag must be enabled for this test", ShardCodecStateDirectory.FEATURE_FLAG.isEnabled());
+    public void testWrapIdempotent() throws IOException {
         try (Directory raw = newDirectory()) {
-            Directory wrapped = ShardCodecStateDirectory.wrapIfEnabled(raw);
+            Directory wrapped = ShardCodecStateDirectory.wrap(raw);
             assertThat(wrapped, not(sameInstance(raw)));
             assertThat(DelegatingByteSizeDirectory.unwrap(wrapped, ShardCodecStateDirectory.class), notNullValue());
 
             Directory outer = new FilterDirectory(wrapped) {};
-            assertThat(ShardCodecStateDirectory.wrapIfEnabled(outer), sameInstance(outer));
-        }
-    }
-
-    public void testWrapIfEnabledNoOpWhenFlagDisabled() throws IOException {
-        assumeFalse("only meaningful when feature flag is off", ShardCodecStateDirectory.FEATURE_FLAG.isEnabled());
-        try (Directory raw = newDirectory()) {
-            assertThat(ShardCodecStateDirectory.wrapIfEnabled(raw), sameInstance(raw));
+            assertThat(ShardCodecStateDirectory.wrap(outer), sameInstance(outer));
         }
     }
 
@@ -113,7 +105,6 @@ public class ShardCodecStateDirectoryTests extends ESTestCase {
      * {@code SegmentInfo.dir}, which is the only handle a codec has on its shard.
      */
     public void testSegmentsOfStoreReachState() throws IOException {
-        assumeTrue("feature flag must be enabled for this test", ShardCodecStateDirectory.FEATURE_FLAG.isEnabled());
         ShardId shardId = new ShardId("index", "_na_", 1);
         Store store = new Store(shardId, INDEX_SETTINGS, newDirectory(), new DummyShardLock(shardId));
         try {

@@ -140,7 +140,6 @@ public class SearchEngineTests extends AbstractEngineTestCase {
      * {@code SegmentInfo.dir}.
      */
     public void testSegmentsReachShardCodecStateOfTheirOwnStore() throws IOException {
-        assumeTrue("requires the per-shard codec state feature flag", ShardCodecStateDirectory.FEATURE_FLAG.isEnabled());
         final var indexConfig = indexConfig();
         final var searchTaskQueue = new DeterministicTaskQueue();
 

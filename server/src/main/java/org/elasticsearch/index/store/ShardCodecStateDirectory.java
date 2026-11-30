@@ -13,7 +13,6 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.RamUsageEstimator;
-import org.elasticsearch.common.util.FeatureFlag;
 
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -30,21 +29,17 @@ import java.util.function.Supplier;
  *
  * <p>Like {@link FieldInfoCachingDirectory}, this wrapper sits inside the {@code Store}'s Directory chain, between the
  * underlying {@code ByteSizeDirectory} and the outer {@code StoreDirectory}, so that {@code store.directory()} continues to
- * return the same {@code StoreDirectory}. The two are separate layers as they are separate features, each behind its own
- * feature flag.
+ * return the same {@code StoreDirectory}. The two are separate layers as they are separate features.
  *
  * <p>The state is only held in memory, for the lifetime of the shard's {@code Store}, and is never persisted: it starts empty
  * whenever a new {@code Store} is created, for instance after a node restart, on a relocation target or on recovery. It must
  * therefore only ever be a hint: segments stay self-describing, and a codec must behave correctly, if less efficiently, when
- * the directory is not wrapped (the feature flag is off, tests, tools reading a shard outside of a {@code Store}) or its
- * state is empty. {@link #getOrCreate} handles a directory that is not wrapped by returning a state of its own to each
- * caller.
+ * the directory is not wrapped (tests, tools reading a shard outside of a {@code Store}) or its state is empty.
+ * {@link #getOrCreate} handles a directory that is not wrapped by returning a state of its own to each caller.
  *
  * <p>Each state reports the heap it holds, as {@link Accountable}, and this directory reports their sum.
  */
 public final class ShardCodecStateDirectory extends DelegatingByteSizeDirectory implements Accountable {
-
-    public static final FeatureFlag FEATURE_FLAG = new FeatureFlag("shard_codec_state_directory");
 
     private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(ShardCodecStateDirectory.class)
         + RamUsageEstimator.shallowSizeOfInstance(ConcurrentHashMap.class);
@@ -56,13 +51,10 @@ public final class ShardCodecStateDirectory extends DelegatingByteSizeDirectory 
     }
 
     /**
-     * Wraps the given directory with a {@link ShardCodecStateDirectory} if the feature flag is enabled and the directory is not
-     * already wrapped. Otherwise returns the directory unchanged. Idempotent.
+     * Wraps the given directory with a {@link ShardCodecStateDirectory}, unless it is already wrapped, in which case it is
+     * returned unchanged. Idempotent.
      */
-    public static Directory wrapIfEnabled(Directory directory) {
-        if (FEATURE_FLAG.isEnabled() == false) {
-            return directory;
-        }
+    public static Directory wrap(Directory directory) {
         if (unwrap(directory, ShardCodecStateDirectory.class) != null) {
             return directory;
         }

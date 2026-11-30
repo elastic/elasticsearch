@@ -9,7 +9,10 @@ mapped_pages:
 
 # Connector APIs [es-connectors-apis]
 
-In 8.12 we introduced a set of APIs to create and manage Elastic connectors and sync jobs. Learn more in the {{es}} REST API documentation:
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
+
+In 8.12 we introduced a set of APIs to create and manage Elastic content crawlers and sync jobs. Learn more in the {{es}} REST API documentation:
 
 * [Connector APIs](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector)
 * [Sync job APIs](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector#sync-job-apis)
@@ -25,6 +28,6 @@ Check out this concrete [tutorial](/reference/search-connectors/api-tutorial.md)
 
 We also provide a command-line interface. Learn more in the [`elastic/connectors` repo](https://github.com/elastic/connectors/blob/main/docs/CLI.md).
 
-Use these tools if you’d like to work with connectors and sync jobs programmatically, without using the UI.
+Use these tools if you’d like to work with content crawlers and sync jobs programmatically, without using the UI.
 
 

@@ -5,15 +5,18 @@ mapped_pages:
 
 # Running from a Docker container [es-connectors-run-from-docker]
 
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
+
 ::::{tip}
-Use our [Docker Compose quickstart](/reference/search-connectors/es-connectors-docker-compose-quickstart.md) to quickly get started with a full Elastic Stack deployment using Connectors.
+Use our [Docker Compose quickstart](/reference/search-connectors/es-connectors-docker-compose-quickstart.md) to quickly get started with a full Elastic Stack deployment using Content crawlers.
 ::::
 
-Instead of running the Connectors Service from source, you can use the official Docker image to run the service in a container.
+Instead of running the Content crawlers Service from source, you can use the official Docker image to run the service in a container.
 
 As a prerequisite, you need to have an Elasticsearch and Kibana instance running. From inside your Kibana UI, You will need to [follow the initial setup](/reference/search-connectors/es-connectors-run-from-source.md#es-connectors-run-from-source-setup-kibana) in the same manner as if you are running the service from source.
 
-When you are ready to run Connectors:
+When you are ready to run Content crawlers:
 
 **Step 1: Download sample configuration file**
 
@@ -26,7 +29,7 @@ curl https://raw.githubusercontent.com/elastic/connectors/main/app/connectors_se
 
 Don’t forget to change the `--output` argument value to the path where you want to save the `config.yml` file on your local system. But keep note of where you wrote this file, as it is required in the `docker run` step below.
 
-**Step 2: Update the configuration file for your self-managed connector**
+**Step 2: Update the configuration file for your self-managed content crawler**
 
 Update the configuration file with the following settings to match your environment:
 
@@ -34,7 +37,7 @@ Update the configuration file with the following settings to match your environm
 * `elasticsearch.api_key`
 * `connectors`
 
-If you’re running the connector service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
+If you’re running the content crawler service against a Dockerized version of Elasticsearch and Kibana, your config file will look like this:
 
 ```yaml
 # When connecting to your cloud deployment you should edit the host value
@@ -50,7 +53,7 @@ connectors:
 
 **Step 3: Run the Docker image**
 
-Run the Docker image with the Connector Service using the following command:
+Run the Docker image with the Content crawler service using the following command:
 
 ::::{tab-set}
 :::{tab-item} Latest
@@ -97,9 +100,9 @@ Find all available Docker images in the [official registry](https://www.docker.e
 
 ## Enter data source details in Kibana [es-build-connector-finalizes-kibana]
 
-Once the connector service is running, it’s time to head back to the Kibana UI to finalize the connector configuration. In this step, you need to add the specific connection details about your data source instance, like URL, authorization credentials, etc. As mentioned above, these details will vary based on the third-party data source you’re connecting to.
+Once the content crawler service is running, it’s time to head back to the Kibana UI to finalize the content crawler configuration. In this step, you need to add the specific connection details about your data source instance, like URL, authorization credentials, etc. As mentioned above, these details will vary based on the third-party data source you’re connecting to.
 
-For example, the PostgreSQL connector requires the following details:
+For example, the PostgreSQL content crawler requires the following details:
 
 * **Host**
 * **Port**

@@ -20,7 +20,10 @@ import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.aggregation.GroupingAggregator;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
 import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
+import org.elasticsearch.compute.lucene.pass.PassSource;
+import org.elasticsearch.compute.lucene.pass.ReaderDocColumns;
 import org.elasticsearch.compute.lucene.query.LuceneCountOperator;
 import org.elasticsearch.compute.lucene.query.LuceneOperator;
 import org.elasticsearch.compute.lucene.query.LuceneSliceQueue;
@@ -35,6 +38,11 @@ import org.elasticsearch.compute.operator.HashAggregationOperator;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.operator.TimeSeriesAggregationOperator;
+import org.elasticsearch.compute.pass.AndStage;
+import org.elasticsearch.compute.pass.BatchColumns;
+import org.elasticsearch.compute.pass.ExpressionStage;
+import org.elasticsearch.compute.pass.PassStage;
+import org.elasticsearch.compute.pass.SourcePass;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Nullable;
@@ -89,10 +97,12 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
+import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.expression.function.BlockLoaderWarnings;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
+import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
@@ -114,8 +124,11 @@ import org.elasticsearch.xpack.esql.type.EsqlDataTypeRegistry;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -130,6 +143,9 @@ import static org.elasticsearch.index.get.ShardGetService.maybeExcludeVectorFiel
 
 public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProviders {
     private static final Logger logger = LogManager.getLogger(EsPhysicalOperationProviders.class);
+
+    /** How many docs of a segment a residual filter reads and evaluates at once. */
+    private static final int SOURCE_PASS_WINDOW_SIZE = 4096;
 
     /**
      * Context of each shard we're operating against. Note these objects are shared across multiple operators as
@@ -292,6 +308,15 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         int docChannel,
         int docSequenceThreshold
     ) {
+        return valuesSourceReader(fields, docChannel, docSequenceThreshold, plannerSettings.valuesLoadingJumboSize());
+    }
+
+    private ValuesSourceReaderOperator.Factory valuesSourceReader(
+        List<ValuesSourceReaderOperator.FieldInfo> fields,
+        int docChannel,
+        int docSequenceThreshold,
+        ByteSizeValue jumboSize
+    ) {
         IndexedByShardId<ValuesSourceReaderOperator.ShardContext> readers = shardContexts.map(
             s -> new ValuesSourceReaderOperator.ShardContext(
                 s.searcher().getIndexReader(),
@@ -300,7 +325,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             )
         );
         return new ValuesSourceReaderOperator.Factory(
-            plannerSettings.valuesLoadingJumboSize(),
+            jumboSize,
             fields,
             readers,
             fields.size() <= plannerSettings.reuseColumnLoadersThreshold(),
@@ -564,6 +589,95 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         }).toList();
     }
 
+    /** An expression a pass evaluates: how to evaluate it, and the fields it reads, in the order the evaluator expects them. */
+    private record PassExpression(ExpressionEvaluator.Factory evaluator, List<String> fields) {}
+
+    /**
+     * The pass a source runs over the docs its Lucene query matches: it evaluates the residual filter, if the source has one, on each
+     * batch of docs and loads the carried columns for the docs that pass. Every driver builds its own pass, with its own evaluators
+     * and column readers.
+     */
+    private PassSource passSource(EsQueryExec esQueryExec, LocalExecutionPlannerContext context) {
+        QueryBuilder queryBuilder = esQueryExec.query();
+        List<FieldAttribute> carriedColumns = esQueryExec.carriedColumns();
+        // One stage for each conjunct, the ones that read fewer fields first, so a field a later conjunct reads is loaded only for the docs
+        // the earlier ones kept. The result is the same: a doc passes only when every conjunct is a single true value. A conjunct is
+        // evaluated only for the docs the earlier ones kept, so it can raise fewer warnings than a separate filter, which evaluates every
+        // conjunct for every doc its source emits, but never more.
+        Expression residual = esQueryExec.residualFilter();
+        List<Expression> conjuncts = new ArrayList<>(residual == null ? List.of() : Predicates.splitAnd(residual));
+        conjuncts.sort(Comparator.comparingInt(conjunct -> conjunct.references().size()));
+        Set<String> nullsFiltered = nullsFilteredFieldsAfterSourceQueries(
+            List.of(new EsQueryExec.QueryBuilderAndTags(queryBuilder, List.of()))
+        );
+        Map<String, Operator.OperatorFactory> readers = new HashMap<>();
+        List<PassExpression> conjunctStages = new ArrayList<>();
+        for (Expression conjunct : conjuncts) {
+            conjunctStages.add(passExpression(conjunct, readers, nullsFiltered, context));
+        }
+        List<String> carriedNames = new ArrayList<>(carriedColumns.size());
+        for (FieldAttribute attribute : carriedColumns) {
+            carriedNames.add(registerReader(attribute, readers, nullsFiltered));
+        }
+        List<ElementType> carriedTypes = carriedColumns.stream()
+            .map(attribute -> PlannerUtils.toElementType(attribute.dataType(), MappedFieldType.FieldExtractPreference.NONE))
+            .toList();
+        return new PassSource((driverContext, shardIndex) -> {
+            BatchColumns reader = new ReaderDocColumns(driverContext, shardIndex, readers);
+            PassStage[] stages = new PassStage[conjunctStages.size()];
+            for (int i = 0; i < stages.length; i++) {
+                PassExpression conjunct = conjunctStages.get(i);
+                stages[i] = new ExpressionStage(conjunct.evaluator().get(driverContext), conjunct.fields());
+            }
+            return new SourcePass(new AndStage(stages), reader, carriedNames, carriedTypes);
+        }, SOURCE_PASS_WINDOW_SIZE, residual == null ? "no residual filter" : residual.toString());
+    }
+
+    /** Registers, once, the reader that loads {@code attribute} for a pass, and returns the name the pass asks for it by. */
+    private String registerReader(FieldAttribute attribute, Map<String, Operator.OperatorFactory> readers, Set<String> nullsFiltered) {
+        var fieldInfos = extractFields(List.of(attribute), attr -> MappedFieldType.FieldExtractPreference.NONE, nullsFiltered);
+        String name = fieldInfos.get(0).name();
+        readers.computeIfAbsent(
+            name,
+            ignored -> valuesSourceReader(
+                fieldInfos,
+                0,
+                plannerSettings.docSequenceBytesRefFieldThreshold(),
+                ByteSizeValue.ofBytes(Long.MAX_VALUE)
+            )
+        );
+        return name;
+    }
+
+    /** Builds the evaluator of {@code expression} over the fields it reads, and registers a reader for each of those fields. */
+    private PassExpression passExpression(
+        Expression expression,
+        Map<String, Operator.OperatorFactory> readers,
+        Set<String> nullsFiltered,
+        LocalExecutionPlannerContext context
+    ) {
+        Layout.Builder layout = new Layout.Builder();
+        List<FieldAttribute> fieldAttributes = new ArrayList<>();
+        for (Attribute attribute : expression.references()) {
+            FieldAttribute field = (FieldAttribute) attribute;
+            fieldAttributes.add(field);
+            layout.append(field);
+        }
+        ExpressionEvaluator.Factory evaluatorFactory = EvalMapper.toEvaluator(
+            context.foldCtx(),
+            expression,
+            layout.build(),
+            shardContexts,
+            context.analysisRegistry(),
+            context.plannerSettings()
+        );
+        List<String> fieldNames = new ArrayList<>();
+        for (FieldAttribute attribute : fieldAttributes) {
+            fieldNames.add(registerReader(attribute, readers, nullsFiltered));
+        }
+        return new PassExpression(evaluatorFactory, fieldNames);
+    }
+
     /**
      * Like {@link #querySupplier(QueryBuilder)} but skips shards where {@code fieldName} is not
      * extractable. Flattened fields store terms for their sub-keys in Lucene even though those
@@ -596,6 +710,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         logger.trace("Query Exec is {}", esQueryExec);
 
         List<Sort> sorts = esQueryExec.sorts();
+        if (esQueryExec.runsPass() && ((sorts != null && sorts.isEmpty() == false) || esQueryExec.indexMode().isTsdb())) {
+            throw new IllegalStateException("a source that runs a pass cannot sort or read a time series: " + esQueryExec);
+        }
         assert esQueryExec.estimatedRowSize() != null : "estimated row size not initialized";
         int rowEstimatedSize = esQueryExec.estimatedRowSize();
         int limit = esQueryExec.limit() != null ? (Integer) esQueryExec.limit().fold(context.foldCtx()) : NO_LIMIT;
@@ -673,6 +790,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 singleValueQueryWarnings,
                 planMinCompetitive(context.luceneMinCompetitivePilot().get())
             );
+            if (esQueryExec.runsPass()) {
+                ((LuceneSourceOperator.Factory) luceneFactory).runPass(passSource(esQueryExec, context));
+            }
         }
         Layout.Builder layout = new Layout.Builder();
         layout.append(esQueryExec.output());

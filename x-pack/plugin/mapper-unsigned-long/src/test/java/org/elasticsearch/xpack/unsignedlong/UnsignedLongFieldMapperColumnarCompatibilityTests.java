@@ -402,8 +402,16 @@ public class UnsignedLongFieldMapperColumnarCompatibilityTests extends AbstractC
 
     // A null among scalar values makes the column a UNION.
     public void testExplicitNull() throws IOException {
+        assertExplicitNullMatchesXContent(unsignedLong());
+    }
+
+    public void testExplicitNullUsesNullValue() throws IOException {
+        assertExplicitNullMatchesXContent(unsignedLong(b -> b.field("null_value", randomFrom("17", "18446744073709551614"))));
+    }
+
+    private void assertExplicitNullMatchesXContent(XContentBuilder mapping) throws IOException {
         assertColumnarMatchesXContent(
-            randomBoolean() ? unsignedLong() : unsignedLong(b -> b.field("null_value", randomFrom("17", "18446744073709551614"))),
+            mapping,
             randomFrom(columnarSettings(), singleValueColumnarSettings()),
             randomFrom(SourceEncoder.available()),
             batch("null with long", 1L, doc("d1", 1L, "{\"f\":15}"), doc("d2", 2L, "{\"f\":null}"), doc("d3", 3L, "{}")),

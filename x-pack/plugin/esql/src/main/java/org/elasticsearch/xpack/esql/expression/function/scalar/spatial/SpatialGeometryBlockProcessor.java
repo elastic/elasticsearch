@@ -104,11 +104,20 @@ class SpatialGeometryBlockProcessor {
     /**
      * Snap coordinates to the Lucene encoding grid in place, so results match whether the input came from source or
      * from (already quantized) doc-values. A no-op for {@link SpatialCoordinateTypes#UNSPECIFIED}.
+     * <p>
+     * Source can hold coordinates the grid cannot encode, such as the longitude 190 of a line that crosses the dateline,
+     * which the indexer splits at the dateline. Those coordinates are left as they are, since the doc-values form of such
+     * a shape differs anyway, and failing would turn a valid shape into a null.
      */
     Geometry quantize(Geometry jtsGeometry) {
         if (spatialCoordinateType != UNSPECIFIED) {
             jtsGeometry.apply((CoordinateFilter) coord -> {
-                long encoded = spatialCoordinateType.pointAsLong(coord.x, coord.y);
+                long encoded;
+                try {
+                    encoded = spatialCoordinateType.pointAsLong(coord.x, coord.y);
+                } catch (IllegalArgumentException e) {
+                    return;
+                }
                 coord.x = spatialCoordinateType.decodeX(encoded);
                 coord.y = spatialCoordinateType.decodeY(encoded);
             });

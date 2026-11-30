@@ -1232,6 +1232,11 @@ public class EsqlCapabilities {
         JOIN_LOOKUP_V12,
 
         /**
+         * {@code LEFT OUTER JOIN} on a subquery, as in {@code FROM a | LEFT OUTER JOIN (FROM b | ...) ON key}.
+         */
+        JOIN_ON_SUBQUERY(Build.current().isSnapshot()),
+
+        /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
          */
         LOOKUP_JOIN_TEXT(JOIN_LOOKUP_V12.isEnabled()),
@@ -5039,6 +5044,14 @@ public class EsqlCapabilities {
          * The {@code INTO} command, which writes a query's rows into an index and returns a summary row of total and created counts.
          */
         INTO_COMMAND(Build.current().isSnapshot()),
+
+        /**
+         * Does the usage information for ESQL count datasource/dataset close and open operations
+         * ({@code datasources.config.datasources.changes.by_op.opened}, {@code .closed} and the same under
+         * {@code datasources.config.datasets}), and have a failure category for queries refused because a dataset is closed
+         * ({@code datasources.queries.failures.by_error_type.closed})? Only operations that change the state are counted.
+         */
+        USAGE_CONTAINS_DATASOURCE_OPEN_CLOSE,
 
         /**
          * {@code INTO} authorizes its destination before planning, and a destination that does not exist is a 404 instead of being

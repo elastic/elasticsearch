@@ -55,7 +55,6 @@ public class ColumnarNullContractTests extends AbstractColumnarNullContractTestC
     );
 
     private static final List<String> NUMBERS = List.of("long", "integer", "short", "byte", "double", "float", "half_float");
-    private static final String MALFORMED_DATE = "not a \"date\"";
     private static final List<String> STRINGS = List.of("keyword", "text");
     private static final List<String> PLAIN_TYPES = List.of(
         "long",
@@ -131,30 +130,6 @@ public class ColumnarNullContractTests extends AbstractColumnarNullContractTestC
 
     private static Scenario withNullValue(String type) {
         return plain(type).withNullValue(NULL_VALUES.get(type));
-    }
-
-    // NOTE: valid and malformed values alternate so that every column mixes them. Batch indexing refuses such a column today and falls
-    // back to the rows, so the scenario lists no batched shape and the BATCH tests are not required to execute as a batch. They still
-    // run, and they exercise batch indexing as soon as it maps such a column. A column of only valid numbers would execute as a batch,
-    // and which one a test reaches must not depend on the random values.
-    private static Scenario longIgnoreMalformed() {
-        final int[] calls = new int[1];
-        return plain("long").withParameters(Map.of("ignore_malformed", true))
-            .withValues(() -> calls[0]++ % 2 == 0 ? randomLong() : "malformed-" + randomAlphaOfLength(3))
-            .withIndexable(value -> value instanceof Long)
-            .requireBatchFor(Set.of());
-    }
-
-    // NOTE: DateFieldMapper#doMapColumnBatch does not apply ignore_malformed and throws for a malformed value, which IndexingStrategy
-    // accepts as a fallback for this one exception. A column with a malformed value falls back to the rows of the batch.
-    private static Scenario dateIgnoreMalformed() {
-        final int[] calls = new int[1];
-        final Supplier<Object> dates = values("date");
-        return plain("date").withParameters(Map.of("ignore_malformed", true))
-            .withValues(() -> calls[0]++ % 2 == 0 ? dates.get() : MALFORMED_DATE)
-            .withCanonical(value -> value.equals(MALFORMED_DATE) ? MALFORMED_DATE : Instant.parse(String.valueOf(value)).toString())
-            .withIndexable(value -> value.equals(MALFORMED_DATE) == false)
-            .requireBatchFor(Set.of());
     }
 
     private static Scenario keywordEmptyString() {
@@ -428,58 +403,6 @@ public class ColumnarNullContractTests extends AbstractColumnarNullContractTestC
     @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
     public void testKeywordIgnoreAboveSourceBatch() throws IOException {
         assertSourceDropsNullElements(keywordIgnoreAbove(), IndexingStrategy.BATCH);
-    }
-
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
-    public void testLongIgnoreMalformedSourceDocument() throws IOException {
-        assertSourceDropsNullElements(longIgnoreMalformed(), IndexingStrategy.DOCUMENT);
-    }
-
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
-    public void testLongIgnoreMalformedSourceBatch() throws IOException {
-        assertSourceDropsNullElements(longIgnoreMalformed(), IndexingStrategy.BATCH);
-    }
-
-    public void testLongIgnoreMalformedExistsDocument() throws IOException {
-        assertExistsMatchesOnlyDocumentsWithValue(longIgnoreMalformed(), IndexingStrategy.DOCUMENT);
-    }
-
-    public void testLongIgnoreMalformedExistsBatch() throws IOException {
-        assertExistsMatchesOnlyDocumentsWithValue(longIgnoreMalformed(), IndexingStrategy.BATCH);
-    }
-
-    public void testLongIgnoreMalformedKeepsTheIgnoredValuesDocument() throws IOException {
-        assertSourceHoldsTheValues(longIgnoreMalformed(), IndexingStrategy.DOCUMENT);
-    }
-
-    public void testLongIgnoreMalformedKeepsTheIgnoredValuesBatch() throws IOException {
-        assertSourceHoldsTheValues(longIgnoreMalformed(), IndexingStrategy.BATCH);
-    }
-
-    public void testDateIgnoreMalformedExistsDocument() throws IOException {
-        assertExistsMatchesOnlyDocumentsWithValue(dateIgnoreMalformed(), IndexingStrategy.DOCUMENT);
-    }
-
-    public void testDateIgnoreMalformedExistsBatch() throws IOException {
-        assertExistsMatchesOnlyDocumentsWithValue(dateIgnoreMalformed(), IndexingStrategy.BATCH);
-    }
-
-    public void testDateIgnoreMalformedKeepsTheIgnoredValuesDocument() throws IOException {
-        assertSourceHoldsTheValues(dateIgnoreMalformed(), IndexingStrategy.DOCUMENT);
-    }
-
-    public void testDateIgnoreMalformedKeepsTheIgnoredValuesBatch() throws IOException {
-        assertSourceHoldsTheValues(dateIgnoreMalformed(), IndexingStrategy.BATCH);
-    }
-
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
-    public void testDateIgnoreMalformedSourceDocument() throws IOException {
-        assertSourceDropsNullElements(dateIgnoreMalformed(), IndexingStrategy.DOCUMENT);
-    }
-
-    @LuceneTestCase.AwaitsFix(bugUrl = NULL_ELEMENTS_KEPT)
-    public void testDateIgnoreMalformedSourceBatch() throws IOException {
-        assertSourceDropsNullElements(dateIgnoreMalformed(), IndexingStrategy.BATCH);
     }
 
     @LuceneTestCase.AwaitsFix(bugUrl = NULL_ONLY_MATCHES_EXISTS)

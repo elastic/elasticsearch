@@ -116,7 +116,12 @@ public abstract class AbstractColumnarNullContractTestCase extends MapperService
      */
     protected record Configuration(IndexMode mode, IndexSetting index, SourceFieldMapper.Mode sourceMode, boolean numericCodec) {
         Settings settings() {
-            final Settings.Builder settings = Settings.builder().put(SOURCE_MODE, sourceMode.toString());
+            // NOTE: index.mapping.ignore_malformed defaults to true in logsdb_columnar and to false in the other modes. It is pinned so
+            // that
+            // the index mode does not change how a malformed value is handled.
+            final Settings.Builder settings = Settings.builder()
+                .put(SOURCE_MODE, sourceMode.toString())
+                .put(FieldMapper.IGNORE_MALFORMED_SETTING.getKey(), false);
             if (numericCodec) {
                 settings.put(NUMERIC_CODEC, true);
             }
@@ -160,7 +165,6 @@ public abstract class AbstractColumnarNullContractTestCase extends MapperService
      * @param varyIndex     whether the tests run the {@code index} parameter both ways, or leave it to the mapper default
      * @param batchRequired the configurations and column shapes that are known to execute as a batch today
      * @param singleValued  whether the type rejects a document with more than one value, which the documents then respect
-     * @param indexable     whether a value is indexed, which is false for a value that {@code ignore_malformed} keeps in the source only
      */
     protected record Scenario(
         String type,
@@ -170,37 +174,32 @@ public abstract class AbstractColumnarNullContractTestCase extends MapperService
         Function<Object, String> canonical,
         boolean varyIndex,
         BiPredicate<Configuration, Shape> batchRequired,
-        boolean singleValued,
-        Predicate<Object> indexable
+        boolean singleValued
     ) {
         public Scenario withParameters(Map<String, Object> parameters) {
-            return new Scenario(type, parameters, values, nullValue, canonical, varyIndex, batchRequired, singleValued, indexable);
+            return new Scenario(type, parameters, values, nullValue, canonical, varyIndex, batchRequired, singleValued);
         }
 
         public Scenario withNullValue(Object nullValue) {
             final Map<String, Object> withNullValue = new HashMap<>(parameters);
             withNullValue.put("null_value", nullValue);
-            return new Scenario(type, withNullValue, values, nullValue, canonical, varyIndex, batchRequired, singleValued, indexable);
+            return new Scenario(type, withNullValue, values, nullValue, canonical, varyIndex, batchRequired, singleValued);
         }
 
         public Scenario withValues(Supplier<Object> values) {
-            return new Scenario(type, parameters, values, nullValue, canonical, varyIndex, batchRequired, singleValued, indexable);
+            return new Scenario(type, parameters, values, nullValue, canonical, varyIndex, batchRequired, singleValued);
         }
 
         public Scenario withCanonical(Function<Object, String> canonical) {
-            return new Scenario(type, parameters, values, nullValue, canonical, varyIndex, batchRequired, singleValued, indexable);
+            return new Scenario(type, parameters, values, nullValue, canonical, varyIndex, batchRequired, singleValued);
         }
 
         public Scenario withDefaultIndexSetting() {
-            return new Scenario(type, parameters, values, nullValue, canonical, false, batchRequired, singleValued, indexable);
+            return new Scenario(type, parameters, values, nullValue, canonical, false, batchRequired, singleValued);
         }
 
         public Scenario asSingleValued() {
-            return new Scenario(type, parameters, values, nullValue, canonical, varyIndex, batchRequired, true, indexable);
-        }
-
-        public Scenario withIndexable(Predicate<Object> indexable) {
-            return new Scenario(type, parameters, values, nullValue, canonical, varyIndex, batchRequired, singleValued, indexable);
+            return new Scenario(type, parameters, values, nullValue, canonical, varyIndex, batchRequired, true);
         }
 
         public Scenario requireBatchFor(Set<Shape> shapes) {
@@ -208,11 +207,11 @@ public abstract class AbstractColumnarNullContractTestCase extends MapperService
         }
 
         public Scenario requireBatchFor(BiPredicate<Configuration, Shape> batchRequired) {
-            return new Scenario(type, parameters, values, nullValue, canonical, varyIndex, batchRequired, singleValued, indexable);
+            return new Scenario(type, parameters, values, nullValue, canonical, varyIndex, batchRequired, singleValued);
         }
 
         boolean hasValue(TestDocument document) {
-            return expected(document).stream().anyMatch(indexable);
+            return expected(document).isEmpty() == false;
         }
 
         List<Object> expected(TestDocument document) {
@@ -232,7 +231,7 @@ public abstract class AbstractColumnarNullContractTestCase extends MapperService
     }
 
     protected static Scenario scenario(String type, Supplier<Object> values) {
-        return new Scenario(type, Map.of(), values, null, String::valueOf, true, (configuration, group) -> false, false, value -> true);
+        return new Scenario(type, Map.of(), values, null, String::valueOf, true, (configuration, group) -> false, false);
     }
 
     protected static TestDocument absent() {

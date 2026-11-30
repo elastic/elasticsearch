@@ -14,7 +14,6 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.lucene.index.IndexWriter;
-import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.action.bulk.BulkItemRequest;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.common.bytes.BytesArray;
@@ -22,7 +21,6 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.logging.Loggers;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
-import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexSettings;
@@ -38,15 +36,9 @@ import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.time.DateTimeException;
 import java.util.Arrays;
-import java.util.Collection;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * How a test indexes its documents. {@link #DOCUMENT} adds each parsed document with {@code IndexWriter#addDocuments}. {@link #BATCH}
@@ -137,9 +129,7 @@ public enum IndexingStrategy {
                 }
             }
             if (engineBatch == null) {
-                if (failure.thrown instanceof UnsupportedOperationException
-                    || isIgnoredMalformedDateFallback(lookup, failure.thrown, sources)
-                    || isIgnoredMalformedNumberFallback(lookup, failure.thrown, sources)) {
+                if (failure.thrown instanceof UnsupportedOperationException) {
                     return indexRows(mapperService, indexWriter, escfBatch, firstSeqNo, String.valueOf(failure.thrown.getMessage()));
                 }
                 throw new AssertionError("the mappers failed to map a batch, which is not a request to fall back", failure.thrown);
@@ -154,83 +144,6 @@ public enum IndexingStrategy {
                 indexWriter.addBatch(columns.toColumnBatch());
             }
             return new Outcome(true, null);
-        }
-    }
-
-    private static final Pattern DATE_PARSE_FAILURE = Pattern.compile("failed to parse date field \\[(.*?)\\] with format");
-
-    // NOTE: DateFieldMapper#doMapColumnBatch does not apply ignore_malformed. It throws the parse failure of a malformed value and relies
-    // on the engine falling back after logging it. That one exception is accepted as a fallback only when the value it names is one of
-    // the input values and a date field with ignore_malformed cannot parse it, so a failure on a valid value, such as the timestamp, still
-    // fails the test. The exception names the value and not the field, so two date fields that differ in their format and share an
-    // ignore_malformed one cannot be told apart.
-    private static boolean isIgnoredMalformedDateFallback(MappingLookup lookup, Throwable thrown, List<String> sources) {
-        if (thrown instanceof IllegalArgumentException == false) {
-            return false;
-        }
-        final Matcher matcher = DATE_PARSE_FAILURE.matcher(String.valueOf(thrown.getMessage()));
-        if (matcher.find() == false) {
-            return false;
-        }
-        final String value = matcher.group(1);
-        if (decodedStrings(sources).contains(value) == false) {
-            return false;
-        }
-        for (final Mapper mapper : lookup.fieldMappers()) {
-            if (mapper instanceof DateFieldMapper date && date.ignoreMalformed()) {
-                try {
-                    date.fieldType().parse(value);
-                } catch (IllegalArgumentException | DateTimeException | ElasticsearchParseException e) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    private static final Pattern NUMBER_PARSE_FAILURE = Pattern.compile("For input string: \"(.*?)\"");
-
-    // NOTE: NumberFieldMapper#doMapColumnBatch maps a UNION column through NumberColumnTransform, which does not apply ignore_malformed.
-    // It throws the parse failure of a malformed string and relies on the engine falling back. The same restrictions as for dates apply.
-    private static boolean isIgnoredMalformedNumberFallback(MappingLookup lookup, Throwable thrown, List<String> sources) {
-        if (thrown instanceof IllegalArgumentException == false) {
-            return false;
-        }
-        final Matcher matcher = NUMBER_PARSE_FAILURE.matcher(String.valueOf(thrown.getMessage()));
-        if (matcher.find() == false) {
-            return false;
-        }
-        final String value = matcher.group(1);
-        if (decodedStrings(sources).contains(value) == false) {
-            return false;
-        }
-        for (final Mapper mapper : lookup.fieldMappers()) {
-            if (mapper instanceof NumberFieldMapper number && number.ignoreMalformed()) {
-                try {
-                    number.type().parse(value, true);
-                } catch (IllegalArgumentException | ElasticsearchParseException e) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    private static Set<String> decodedStrings(List<String> sources) {
-        final Set<String> strings = new HashSet<>();
-        for (final String source : sources) {
-            collectStrings(XContentHelper.convertToMap(XContentType.JSON.xContent(), source, false), strings);
-        }
-        return strings;
-    }
-
-    private static void collectStrings(Object node, Set<String> strings) {
-        if (node instanceof String string) {
-            strings.add(string);
-        } else if (node instanceof Map<?, ?> map) {
-            map.values().forEach(value -> collectStrings(value, strings));
-        } else if (node instanceof Collection<?> collection) {
-            collection.forEach(value -> collectStrings(value, strings));
         }
     }
 

@@ -5041,6 +5041,14 @@ public class EsqlCapabilities {
         INTO_COMMAND(Build.current().isSnapshot()),
 
         /**
+         * Does the usage information for ESQL count datasource/dataset close and open operations
+         * ({@code datasources.config.datasources.changes.by_op.opened}, {@code .closed} and the same under
+         * {@code datasources.config.datasets}), and have a failure category for queries refused because a dataset is closed
+         * ({@code datasources.queries.failures.by_error_type.closed})? Only operations that change the state are counted.
+         */
+        USAGE_CONTAINS_DATASOURCE_OPEN_CLOSE,
+
+        /**
          * {@code INTO} authorizes its destination before planning, and a destination that does not exist is a 404 instead of being
          * created. Nodes without this create the destination on the first write, so a mixed cluster must not run tests of the new
          * behavior.

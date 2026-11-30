@@ -151,11 +151,6 @@ tests:
   - :x-pack:plugin:transform:qa:multi-node-tests:javaRestTest
   method: testTransformLifecycleInALoop
   issue: https://github.com/elastic/elasticsearch/issues/155844
-- class: org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingServiceIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testCacheIsWarmedBeforeSearchShardRecoveryWhenVBCCGetsUploaded
-  issue: https://github.com/elastic/elasticsearch/issues/153406
 - class: org.elasticsearch.client.RestClientSingleHostIntegTests
   tasks:
   - :client:rest:test
@@ -835,11 +830,6 @@ tests:
   - :x-pack:plugin:stateless:test
   method: testNextUploadProceedsWhileCopyToSplitTargetIsSlow
   issue: https://github.com/elastic/elasticsearch/issues/167871
-- class: org.elasticsearch.index.store.BytesReadHeaderIT
-  tasks:
-  - :server:internalClusterTest
-  method: testTerminateAfterReadsFewerBytes
-  issue: https://github.com/elastic/elasticsearch/issues/167884
 - class: org.elasticsearch.xpack.esql.datasource.grpc.FlightSplitProviderTests
   tasks:
   - :x-pack:plugin:esql-datasource-grpc:test
@@ -850,3 +840,13 @@ tests:
   - :x-pack:plugin:esql:test
   method: testBalancedOperatorTreeFailsMaxLeftParentheses
   issue: https://github.com/elastic/elasticsearch/issues/167941
+- class: org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinatorTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testTryAdvanceOrParkDoesNotDropRowsAcrossDeterministicPoisonGap
+  issue: https://github.com/elastic/elasticsearch/issues/164484
+- class: org.elasticsearch.compute.operator.DriverTests
+  tasks:
+  - :x-pack:plugin:esql:compute:test
+  method: testDriverFailingWhileBlockedClosesItsSleep
+  issue: https://github.com/elastic/elasticsearch/issues/167990

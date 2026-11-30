@@ -5623,6 +5623,39 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
     }
 
     /**
+     * A geo_shape field loaded from doc-values is still WKB, so a non-spatial aggregation like VALUES can consume it too, and
+     * then returns geometries at index precision. Such an aggregation does not nominate the field for doc-values by itself,
+     * so on its own it still reads from source.
+     */
+    public void testValuesOnShapeLoadedFromDocValues() {
+        var testData = airportsCityBoundaries;
+        for (boolean withNPoints : new boolean[] { true, false }) {
+            var query = withNPoints ? """
+                FROM airport_city_boundaries
+                | EVAL n = ST_NPOINTS(city_boundary)
+                | STATS boundaries = VALUES(city_boundary), points = SUM(n)
+                """ : """
+                FROM airport_city_boundaries
+                | STATS boundaries = VALUES(city_boundary)
+                """;
+            var plan = physicalPlan(query.replace("airport_city_boundaries", testData.index.name()), testData);
+            var optimized = optimizedPlan(plan, testData.stats);
+            Set<String> extracted = new HashSet<>();
+            Set<String> docValuesFields = new HashSet<>();
+            optimized.forEachDown(FieldExtractExec.class, extract -> {
+                extracted.addAll(Expressions.names(extract.attributesToExtract()));
+                docValuesFields.addAll(Expressions.names(extract.docValuesAttributes()));
+            });
+            assertThat(extracted, hasItem("city_boundary"));
+            if (withNPoints) {
+                assertThat(docValuesFields, hasItem("city_boundary"));
+            } else {
+                assertThat(docValuesFields, not(hasItem("city_boundary")));
+            }
+        }
+    }
+
+    /**
      * Test that ST_SIMPLIFYPRESERVETOPOLOGY and ST_BUFFER on a geo_shape field are fused into loading its doc values like
      * ST_SIMPLIFY, and that buffers of the same field with different options are loaded as separate fused fields.
      */

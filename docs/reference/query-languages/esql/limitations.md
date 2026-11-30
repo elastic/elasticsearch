@@ -146,6 +146,8 @@ FROM airport_city_boundaries
 
 Functions that transform geometries, such as `ST_SIMPLIFY` and `ST_BUFFER`, round their input to the index grid even when it is read from the source document, so this query returns the same result if you also keep `city_boundary`, only more slowly. Constant geometries written in the query are not rounded. Shapes in indices created before 9.7 are always read from the source document.
 
+When a spatial function reads a shape field from doc values, other functions and aggregations that consume the same field, such as `VALUES`, also receive it at index precision. To get the original geometries, return the field itself, without applying any function or aggregation to it.
+
 #### Partial support in 9.2.0
 
 * {applies_to}`stack: preview 9.2.0` The following types are only partially supported on 9.2.0. This is fixed in 9.2.1:

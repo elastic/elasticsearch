@@ -88,8 +88,14 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
         ColumNARDocValuesFormat.NAVIGATION_CODEC
     );
 
-    private static final String PLAIN_SORTED_FIELD = "string_sorted_plain";
-    private static final String[] COLUMN_FIELDS = { "long_dense", "long_sparse", "string_few_terms", PLAIN_SORTED_FIELD };
+    private static final String PLAIN_VARIABLE_FIELD = "string_plain_variable";
+    private static final String PLAIN_FIXED_FIELD = "string_plain_fixed";
+    private static final String[] COLUMN_FIELDS = {
+        "long_dense",
+        "long_sparse",
+        "string_few_terms",
+        PLAIN_VARIABLE_FIELD,
+        PLAIN_FIXED_FIELD };
 
     /**
      * Writes a segment of every kind of column, and answers the format that wrote it. The sorted plain column is large enough
@@ -102,7 +108,9 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
             (fieldName, type) -> NumericPipeline::defaultPipeline,
             field -> field.name.startsWith("string") ? ColumnarFieldType.STRING : ColumnarFieldType.LONG,
             ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
-            (fieldName, type) -> fieldName.equals(PLAIN_SORTED_FIELD) ? plainWithSkipper : StringColumnOptions.DEFAULT,
+            (fieldName, type) -> fieldName.equals(PLAIN_VARIABLE_FIELD) || fieldName.equals(PLAIN_FIXED_FIELD)
+                ? plainWithSkipper
+                : StringColumnOptions.DEFAULT,
             writeVersion
         );
         final FieldType type = ColumnarTestUtils.columnarBinaryFieldType();
@@ -128,7 +136,10 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
                     slots.add(new BytesRef(String.format(Locale.ROOT, "value-%08d-%s", nextSorted++, padding)));
                 }
                 final BytesRef payload = BytesRef.deepCopyOf(new StringBinaryPayload.Builder().encode(slots));
-                document.add(new Field(PLAIN_SORTED_FIELD, payload, type));
+                document.add(new Field(PLAIN_VARIABLE_FIELD, payload, type));
+                // One value of the same length in every document, so the column has no lengths and no slot addressing.
+                final BytesRef fixed = ColumnarTestUtils.stringPayload(String.format(Locale.ROOT, "fixed-%08d", doc));
+                document.add(new Field(PLAIN_FIXED_FIELD, fixed, type));
                 writer.addDocument(document);
             }
             writer.commit();
@@ -206,10 +217,19 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
                     final DiskUsageTotals fieldTotals = new DiskUsageTotals();
                     assertTrue(field, diskUsage.visitDiskUsage(segment.getFieldInfos().fieldInfo(field), fieldTotals));
                     assertThat(field, fieldTotals.attributedBytes, greaterThan(0L));
-                    if (field.equals(PLAIN_SORTED_FIELD)) {
+                    if (field.equals(PLAIN_VARIABLE_FIELD)) {
                         assertThat("the plain column has a skipper", fieldTotals.skipperBytes, greaterThan(0L));
                         assertThat("the plain column has lengths", fieldTotals.dataComponents.get("lengths"), greaterThan(0L));
                         assertThat("the plain column has slot addressing", fieldTotals.dataComponents.get("addressing"), greaterThan(0L));
+                    }
+                    if (field.equals(PLAIN_FIXED_FIELD)) {
+                        assertThat("the fixed-width column has values", fieldTotals.dataComponents.get("data"), greaterThan(0L));
+                        assertThat("the fixed-width column has no lengths", fieldTotals.dataComponents.get("lengths"), equalTo(0L));
+                        assertThat(
+                            "the fixed-width column has no slot addressing",
+                            fieldTotals.dataComponents.get("addressing"),
+                            equalTo(0L)
+                        );
                     }
                     totals.attributedBytes += fieldTotals.attributedBytes;
                 }

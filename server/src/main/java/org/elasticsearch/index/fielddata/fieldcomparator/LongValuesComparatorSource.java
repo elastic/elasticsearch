@@ -296,6 +296,8 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
      * The tail holds the best hits only then. Documents without a value sort last, so they can fill the end of the segment. And the
      * segment order uses one value of a multi-valued document while the sort can use another. The data stream timestamp mapper rejects
      * both for new documents, but an index that got the mapper later can have old documents with no value or with many.
+     * A runtime field that shadows {@code @timestamp} is never single-valued, so its values, which are not in index sort order, are
+     * rejected here too.
      */
     private boolean allDocsHaveExactlyOneValue(LeafReaderContext context, String field) throws IOException {
         LeafReader reader = context.reader();

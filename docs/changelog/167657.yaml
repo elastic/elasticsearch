@@ -1,6 +1,6 @@
 area: Security
-issues:
- - 165924
+issues: []
 pr: 167657
-summary: Create the cluster state encryption key only once every node can persist it
+summary: Create the cluster state encryption key only once every node can persist
+  it
 type: bug

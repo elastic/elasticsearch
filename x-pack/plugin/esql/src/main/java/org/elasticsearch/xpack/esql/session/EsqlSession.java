@@ -102,6 +102,7 @@ import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.util.Holder;
+import org.elasticsearch.xpack.esql.datasources.DatasetClosedException;
 import org.elasticsearch.xpack.esql.datasources.DatasetResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
@@ -2104,34 +2105,51 @@ public class EsqlSession {
             indexViewOrigins,
             configuration.pragmas(),
             flags,
-            planningCpu.meteredCpu(logicalPlanListener.delegateFailureAndWrap((delegate, rewritten) -> {
-                datasetResolutionProfile.stop();
-                // Once per query: index resolution may be retried without the filter, but the destination does not change.
-                // Nothing reads the destination before this, since the checks that do read cluster state, which security does not
-                // filter, and a ROW source needs no index privilege that would stop the caller first.
-                authorizeIntoDestinations(
-                    intoDestinationAuthorizer,
-                    scopeIndexPatternsInViews(rewritten, unmappedResolution, viewSettings),
-                    projectMetadata,
-                    configuration.explainOnly() == false,
-                    planningCpu.meteredCpu(
-                        delegate.delegateFailureAndWrap(
-                            (authorizedListener, authorized) -> analyzedPlanAfterDatasetResolution(
-                                authorized,
-                                unmappedResolution,
-                                viewSettings,
-                                configuration,
-                                executionInfo,
-                                requestFilter,
-                                timestampBounds,
-                                indexViewOrigins,
-                                authorizedListener
+            planningCpu.meteredCpu(
+                markExternalSourceOnClosedRefusal(logicalPlanListener, executionInfo).delegateFailureAndWrap((delegate, rewritten) -> {
+                    datasetResolutionProfile.stop();
+                    // Once per query: index resolution may be retried without the filter, but the destination does not change.
+                    // Nothing reads the destination before this, since the checks that do read cluster state, which security does not
+                    // filter, and a ROW source needs no index privilege that would stop the caller first.
+                    authorizeIntoDestinations(
+                        intoDestinationAuthorizer,
+                        scopeIndexPatternsInViews(rewritten, unmappedResolution, viewSettings),
+                        projectMetadata,
+                        configuration.explainOnly() == false,
+                        planningCpu.meteredCpu(
+                            delegate.delegateFailureAndWrap(
+                                (authorizedListener, authorized) -> analyzedPlanAfterDatasetResolution(
+                                    authorized,
+                                    unmappedResolution,
+                                    viewSettings,
+                                    configuration,
+                                    executionInfo,
+                                    requestFilter,
+                                    timestampBounds,
+                                    indexViewOrigins,
+                                    authorizedListener
+                                )
                             )
                         )
-                    )
-                );
-            }))
+                    );
+                })
+            )
         );
+    }
+
+    /**
+     * A query refused because the dataset it names is closed fails in dataset resolution, before the analyzed plan could flag it as
+     * an external-source query. Flag it here, or its failure would be recorded nowhere, not even under the {@code closed} category.
+     */
+    static <T> ActionListener<T> markExternalSourceOnClosedRefusal(ActionListener<T> listener, EsqlExecutionInfo executionInfo) {
+        // delegateResponse only intercepts failures. ActionListener.wrap would also catch an exception thrown by the response
+        // handler, which here is the whole analysis pipeline, and complete the listener a second time with it.
+        return listener.delegateResponse((l, e) -> {
+            if (DatasetClosedException.isClosedRefusal(e)) {
+                executionInfo.markExternalSource();
+            }
+            l.onFailure(e);
+        });
     }
 
     private void analyzedPlanAfterDatasetResolution(

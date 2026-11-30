@@ -168,6 +168,11 @@ public class ReplaceAnyParamsTests extends ESTestCase {
         }
     }
 
+    /**
+     * A key that is a condition is a general expression, not a field: it is a column with its own name that the commands after the
+     * {@code STATS} can use, and with "Any" it is {@code true} for every row, which is one group. It is not dropped as a key that
+     * is a parameter for a field ({@code BY ??g}) is, as that one stands for the field to group by, and "Any" is no group.
+     */
     public void testAGroupingThatIsAConditionBecomesAConstantKey() {
         LogicalPlan plan = analyzer().query("FROM test | STATS c = COUNT(*) BY emp_no == ?x", anyParams());
         Aggregate aggregate = (Aggregate) plan.collect(Aggregate.class::isInstance).getFirst();

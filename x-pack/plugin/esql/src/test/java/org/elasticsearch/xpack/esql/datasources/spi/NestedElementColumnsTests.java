@@ -164,7 +164,7 @@ public class NestedElementColumnsTests extends ESTestCase {
             block(ElementType.INT, List.of(1, 3), 9),
             blockFactory.newConstantNullBlock(2) };
         try {
-            NestedElementColumns.Cursor cursor = new NestedElementColumns.Cursor(blocks, 0, 1);
+            NestedElementColumns.Cursor cursor = NestedElementColumnsFixture.cursor(blocks, 0, 1);
             IllegalStateException e = expectThrows(IllegalStateException.class, () -> cursor.row(0));
             assertThat(e.getMessage(), containsString("2 values for 3 elements without counts"));
             assertThat(cursor.row(1), equalTo(1));
@@ -180,7 +180,7 @@ public class NestedElementColumnsTests extends ESTestCase {
             block(ElementType.INT, List.of(1, 2), List.of(1, 2), List.of(1, 2), 4),
             block(ElementType.INT, List.of(1, 1, 0), List.of(2, 1), List.of(-1, 3), null) };
         try {
-            NestedElementColumns.Cursor cursor = new NestedElementColumns.Cursor(blocks, 0, 1);
+            NestedElementColumns.Cursor cursor = NestedElementColumnsFixture.cursor(blocks, 0, 1);
             assertThat(
                 expectThrows(IllegalStateException.class, () -> cursor.row(0)).getMessage(),
                 containsString("3 counts for 2 elements")
@@ -248,7 +248,13 @@ public class NestedElementColumnsTests extends ESTestCase {
                 assertThat(block.getPositionCount(), equalTo(rows));
             }
             try (
-                NestedElementColumns.Unfolded unfolded = NestedElementColumns.unfold(folded, 0, elementValues.length, rows, blockFactory)
+                NestedElementColumnsFixture.Unfolded unfolded = NestedElementColumnsFixture.unfold(
+                    folded,
+                    0,
+                    elementValues.length,
+                    rows,
+                    blockFactory
+                )
             ) {
                 assertThat(unfolded.elementParents(), equalTo(parents));
                 for (int l = 0; l < elementValues.length; l++) {
@@ -270,7 +276,10 @@ public class NestedElementColumnsTests extends ESTestCase {
             blockFactory.newConstantNullBlock(2) };
         try {
             assertThat(unfoldedRows(blocks, 1, 1, 2), equalTo(List.of(List.of(0, 1.5), List.of(1, 2.5), List.of(1, 3.5))));
-            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> new NestedElementColumns.Cursor(blocks, 2, 1));
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> NestedElementColumnsFixture.cursor(blocks, 2, 1)
+            );
             assertThat(e.getMessage(), containsString("does not fit"));
         } finally {
             Releasables.closeExpectNoException(blocks);
@@ -280,7 +289,7 @@ public class NestedElementColumnsTests extends ESTestCase {
     public void testCursorOffAnElementThrows() {
         Block[] blocks = new Block[] { block(ElementType.INT, 0) };
         try {
-            NestedElementColumns.Cursor cursor = new NestedElementColumns.Cursor(blocks, 0, 0);
+            NestedElementColumns.Cursor cursor = NestedElementColumnsFixture.cursor(blocks, 0, 0);
             expectThrows(IllegalStateException.class, cursor::nextElement);
             assertThat(cursor.row(0), equalTo(0));
             expectThrows(IllegalStateException.class, cursor::nextElement);
@@ -297,14 +306,16 @@ public class NestedElementColumnsTests extends ESTestCase {
         }
     }
 
-    /** Every element of the layout as {@code [row, leaf values...]}, through {@link NestedElementColumns#unfold}. */
+    /** Every element of the layout as {@code [row, leaf values...]}, through {@link NestedElementColumnsFixture#unfold}. */
     private List<List<Object>> unfoldedRows(Block[] blocks, int leaves, int rows) {
         return unfoldedRows(blocks, 0, leaves, rows);
     }
 
     private List<List<Object>> unfoldedRows(Block[] blocks, int offset, int leaves, int rows) {
         List<List<Object>> result = new ArrayList<>();
-        try (NestedElementColumns.Unfolded unfolded = NestedElementColumns.unfold(blocks, offset, leaves, rows, blockFactory)) {
+        try (
+            NestedElementColumnsFixture.Unfolded unfolded = NestedElementColumnsFixture.unfold(blocks, offset, leaves, rows, blockFactory)
+        ) {
             for (int e = 0; e < unfolded.elementParents().getPositionCount(); e++) {
                 List<Object> element = new ArrayList<>();
                 element.add(unfolded.elementParents().getInt(e));
@@ -366,7 +377,6 @@ public class NestedElementColumnsTests extends ESTestCase {
                     ElementType.BOOLEAN,
                     ElementType.INT,
                     ElementType.LONG,
-                    ElementType.FLOAT,
                     ElementType.DOUBLE,
                     ElementType.BYTES_REF
                 );
@@ -399,7 +409,6 @@ public class NestedElementColumnsTests extends ESTestCase {
             case BOOLEAN -> randomBoolean();
             case INT -> randomInt();
             case LONG -> randomLong();
-            case FLOAT -> randomFloat();
             case DOUBLE -> randomDouble();
             case BYTES_REF -> new BytesRef(randomAlphaOfLength(between(0, 5)));
             default -> throw new AssertionError(type);

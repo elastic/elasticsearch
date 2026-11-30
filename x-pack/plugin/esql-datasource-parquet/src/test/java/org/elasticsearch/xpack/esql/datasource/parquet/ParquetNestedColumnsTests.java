@@ -1763,10 +1763,34 @@ public class ParquetNestedColumnsTests extends ESTestCase {
 
     /** The elements of the one-leaf layout at {@code offset}, as {@code [row, value]}. */
     private static List<List<Object>> elements(Block[] blocks, int offset, int rows) {
+        return elementRows(blocks, offset, 1, rows);
+    }
+
+    /** Every element of the layout of {@code leaves} leaves at {@code offset}, as {@code [row, leaf values...]}. */
+    private static List<List<Object>> elementRows(Block[] blocks, int offset, int leaves, int rows) {
+        Block[] values = new Block[leaves];
+        Block[] counts = new Block[leaves];
+        for (int l = 0; l < leaves; l++) {
+            values[l] = blocks[offset + 1 + 2 * l];
+            counts[l] = blocks[offset + 2 + 2 * l];
+        }
+        NestedElementColumns.Cursor cursor = new NestedElementColumns.Cursor(blocks[offset], values, counts);
         List<List<Object>> elements = new ArrayList<>();
-        try (NestedElementColumns.Unfolded unfolded = NestedElementColumns.unfold(blocks, offset, 1, rows, UNFOLD_FACTORY)) {
-            for (int e = 0; e < unfolded.elementParents().getPositionCount(); e++) {
-                elements.add(List.of(unfolded.elementParents().getInt(e), BlockUtils.toJavaObject(unfolded.elementValues()[0], e)));
+        for (int r = 0; r < rows; r++) {
+            int count = cursor.row(r);
+            for (int e = 0; e < count; e++) {
+                List<Object> element = new ArrayList<>();
+                element.add(r);
+                for (int l = 0; l < leaves; l++) {
+                    try (Block.Builder builder = values[l].elementType().newBlockBuilder(1, UNFOLD_FACTORY)) {
+                        cursor.appendElement(l, builder);
+                        try (Block value = builder.build()) {
+                            element.add(BlockUtils.toJavaObject(value, 0));
+                        }
+                    }
+                }
+                elements.add(element);
+                cursor.nextElement();
             }
         }
         return elements;
@@ -1933,37 +1957,26 @@ public class ParquetNestedColumnsTests extends ESTestCase {
             blocks[b] = page.getBlock(b);
         }
         List<List<Object>> rows = new ArrayList<>();
-        try (
-            NestedElementColumns.Unfolded elements = NestedElementColumns.unfold(
-                blocks,
-                columns,
-                leaves,
-                page.getPositionCount(),
-                UNFOLD_FACTORY
-            )
-        ) {
-            int e = 0;
-            for (int p = 0; p < page.getPositionCount(); p++) {
-                List<Object> row = new ArrayList<>();
-                for (int b = 0; b < columns; b++) {
-                    row.add(BlockUtils.toJavaObject(blocks[b], p));
+        List<List<Object>> elements = elementRows(blocks, columns, leaves, page.getPositionCount());
+        int e = 0;
+        for (int p = 0; p < page.getPositionCount(); p++) {
+            List<Object> row = new ArrayList<>();
+            for (int b = 0; b < columns; b++) {
+                row.add(BlockUtils.toJavaObject(blocks[b], p));
+            }
+            boolean any = false;
+            while (e < elements.size() && (Integer) elements.get(e).getFirst() == p) {
+                List<Object> element = new ArrayList<>(row);
+                element.addAll(elements.get(e).subList(1, elements.get(e).size()));
+                rows.add(element);
+                any = true;
+                e++;
+            }
+            if (any == false) {
+                for (int l = 0; l < leaves; l++) {
+                    row.add(null);
                 }
-                boolean any = false;
-                while (e < elements.elementParents().getPositionCount() && elements.elementParents().getInt(e) == p) {
-                    List<Object> element = new ArrayList<>(row);
-                    for (Block leaf : elements.elementValues()) {
-                        element.add(BlockUtils.toJavaObject(leaf, e));
-                    }
-                    rows.add(element);
-                    any = true;
-                    e++;
-                }
-                if (any == false) {
-                    for (int l = 0; l < leaves; l++) {
-                        row.add(null);
-                    }
-                    rows.add(row);
-                }
+                rows.add(row);
             }
         }
         return rows;

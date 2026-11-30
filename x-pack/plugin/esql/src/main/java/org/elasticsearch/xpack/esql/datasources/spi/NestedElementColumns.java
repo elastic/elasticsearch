@@ -12,11 +12,9 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DoubleBlock;
-import org.elasticsearch.compute.data.FloatBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.LongBlock;
-import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 
 /**
@@ -197,13 +195,6 @@ public final class NestedElementColumns {
                     to.appendLong(from.getLong(i));
                 }
             }
-            case FLOAT -> {
-                FloatBlock from = (FloatBlock) source;
-                FloatBlock.Builder to = (FloatBlock.Builder) builder;
-                for (int i = first; i < end; i++) {
-                    to.appendFloat(from.getFloat(i));
-                }
-            }
             case DOUBLE -> {
                 DoubleBlock from = (DoubleBlock) source;
                 DoubleBlock.Builder to = (DoubleBlock.Builder) builder;
@@ -239,24 +230,18 @@ public final class NestedElementColumns {
         private int element;
 
         /**
-         * @param blocks the page's blocks
-         * @param offset where the layout starts in {@code blocks}
-         * @param leaves the number of leaves the layout holds
+         * @param elements the element counts
+         * @param values   per leaf, its values block
+         * @param counts   per leaf, its counts block
          */
-        public Cursor(Block[] blocks, int offset, int leaves) {
-            if (offset < 0 || offset + blocks(leaves) > blocks.length) {
-                throw new IllegalArgumentException(
-                    "a layout of [" + leaves + "] leaves at [" + offset + "] does not fit in [" + blocks.length + "] blocks"
-                );
+        public Cursor(Block elements, Block[] values, Block[] counts) {
+            if (values.length != counts.length) {
+                throw new IllegalArgumentException("[" + values.length + "] values blocks for [" + counts.length + "] counts blocks");
             }
-            this.elements = blocks[offset];
-            this.values = new Block[leaves];
-            this.counts = new Block[leaves];
-            for (int l = 0; l < leaves; l++) {
-                values[l] = blocks[offset + 1 + 2 * l];
-                counts[l] = blocks[offset + 2 + 2 * l];
-            }
-            this.nextValue = new int[leaves];
+            this.elements = elements;
+            this.values = values;
+            this.counts = counts;
+            this.nextValue = new int[values.length];
         }
 
         /**
@@ -358,58 +343,6 @@ public final class NestedElementColumns {
             if (row < 0 || element >= rowElements) {
                 throw new IllegalStateException("the cursor is not on an element");
             }
-        }
-    }
-
-    /**
-     * Element grain again: what {@link #unfold} returns, which the caller owns.
-     *
-     * @param elementParents per element, the row it belongs to
-     * @param elementValues  per leaf, one position per element
-     */
-    public record Unfolded(IntVector elementParents, Block[] elementValues) implements Releasable {
-        @Override
-        public void close() {
-            Releasables.closeExpectNoException(elementParents);
-            Releasables.closeExpectNoException(elementValues);
-        }
-    }
-
-    /**
-     * Reads the layout at {@code offset} of {@code blocks}, over {@code rows} rows, back to element grain; each leaf's
-     * block is of the element type of its values block.
-     */
-    public static Unfolded unfold(Block[] blocks, int offset, int leaves, int rows, BlockFactory blockFactory) {
-        Cursor cursor = new Cursor(blocks, offset, leaves);
-        IntVector.Builder parents = null;
-        Block.Builder[] builders = new Block.Builder[leaves];
-        Block[] built = new Block[leaves];
-        try {
-            parents = blockFactory.newIntVectorBuilder(rows);
-            for (int l = 0; l < leaves; l++) {
-                builders[l] = blocks[offset + 1 + 2 * l].elementType().newBlockBuilder(rows, blockFactory);
-            }
-            for (int r = 0; r < rows; r++) {
-                int elements = cursor.row(r);
-                for (int e = 0; e < elements; e++) {
-                    parents.appendInt(r);
-                    for (int l = 0; l < leaves; l++) {
-                        cursor.appendElement(l, builders[l]);
-                    }
-                    cursor.nextElement();
-                }
-            }
-            for (int l = 0; l < leaves; l++) {
-                built[l] = builders[l].build();
-            }
-            IntVector elementParents = parents.build();
-            return new Unfolded(elementParents, built);
-        } catch (RuntimeException e) {
-            Releasables.closeExpectNoException(built);
-            throw e;
-        } finally {
-            Releasables.closeExpectNoException(parents);
-            Releasables.closeExpectNoException(builders);
         }
     }
 }

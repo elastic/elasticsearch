@@ -3701,13 +3701,6 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     /**
-     * Returns the names of declared columns that are absent from the file (null columnInfo) and
-     * warrant an informational warning. Empty array when there is nothing to warn about.
-     * Used by {@link DeferredWarnProducer} and {@link ParquetColumnIterator} to defer the warning
-     * to the first page produced so that row-group-pruned files (zero rows) do not emit spurious
-     * absent-column warnings.
-     */
-    /**
      * {@code columns} and the parts of a nested read this file lacks, a collection or some of its leaves: they read as
      * null like an absent column, and are announced the same way, on the first page.
      */
@@ -3720,6 +3713,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return names.toArray(String[]::new);
     }
 
+    /**
+     * Returns the names of declared columns that are absent from the file (null columnInfo) and
+     * warrant an informational warning. Empty array when there is nothing to warn about.
+     * Used by {@link DeferredWarnProducer} and {@link ParquetColumnIterator} to defer the warning
+     * to the first page produced so that row-group-pruned files (zero rows) do not emit spurious
+     * absent-column warnings.
+     */
     private static String[] buildAbsentColumnWarnings(List<Attribute> attributes, ColumnInfo[] columnInfos) {
         List<String> names = null;
         for (int i = 0; i < columnInfos.length; i++) {

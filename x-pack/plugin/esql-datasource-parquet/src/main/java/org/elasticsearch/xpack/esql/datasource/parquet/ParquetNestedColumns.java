@@ -111,11 +111,7 @@ final class ParquetNestedColumns {
 
         /** The blocks the reads add to each page. */
         int blocks() {
-            int blocks = 0;
-            for (CollectionSpec collection : collections) {
-                blocks += collection.read().blocks();
-            }
-            return blocks;
+            return NestedRead.blocks(collections.stream().map(CollectionSpec::read).toList());
         }
     }
 
@@ -385,7 +381,8 @@ final class ParquetNestedColumns {
         Block[] kept = new Block[parentColumns + nested];
         System.arraycopy(blocks, 0, kept, 0, parentColumns);
         System.arraycopy(blocks, columns, kept, parentColumns, nested);
-        Page page = kept.length == 0 ? new Page(positions) : new Page(positions, kept);
+        // Never empty: each read adds at least its element counts
+        Page page = new Page(positions, kept);
         Releasables.closeExpectNoException(Arrays.copyOfRange(blocks, parentColumns, columns));
         return page;
     }

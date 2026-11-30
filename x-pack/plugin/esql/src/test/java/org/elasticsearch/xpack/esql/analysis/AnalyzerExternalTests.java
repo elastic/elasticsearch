@@ -14,15 +14,19 @@ import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
@@ -39,14 +43,32 @@ import org.elasticsearch.xpack.esql.datasources.spi.NestedColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
+import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LoadNestedFromSource;
+import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
+import org.elasticsearch.xpack.esql.plan.logical.Dissect;
+import org.elasticsearch.xpack.esql.plan.logical.Enrich;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Grok;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
+import org.elasticsearch.xpack.esql.plan.logical.join.Join;
+import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
+import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
+import org.elasticsearch.xpack.esql.plan.physical.LookupJoinExec;
+import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
+import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.planner.mapper.LocalMapper;
+import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
+import org.elasticsearch.xpack.esql.session.Versioned;
 import org.hamcrest.Matcher;
 
 import java.time.Instant;
@@ -56,10 +78,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.logicalOptimizerContext;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecured;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
@@ -849,24 +873,86 @@ public class AnalyzerExternalTests extends ESTestCase {
         assertThat(output.stream().map(Attribute::name).toList(), equalTo(List.of("question")));
     }
 
-    /** A list of structures whose files disagree is hidden, as an index's nested field is. */
-    public void testConflictedNestedColumnIsHidden() {
+    /** NESTED_EXPAND binds the element fields schema discovery recorded, at their types. */
+    public void testNestedExpandOverDatasetBindsElementColumns() {
+        assumeNestedDatasets();
+        var plan = analyzeDataset(
+            nestedDataset(null),
+            S3_PATH,
+            "FROM " + DATASET_NAME + " | NESTED_EXPAND answers | KEEP question, answers.*"
+        );
+        assertThat(
+            plan.output().stream().map(a -> a.name() + ":" + a.dataType().typeName()).toList(),
+            equalTo(List.of("question:keyword", "answers.ttl:long", "answers.type:keyword"))
+        );
+    }
+
+    /**
+     * A list of structures whose files disagree is hidden, as an index's nested field is; NESTED_EXPAND of it says why it
+     * cannot read it, at the command, through the scope's conflict.
+     */
+    public void testConflictedNestedColumnIsHiddenAndRefusedAtTheExpansion() {
         assumeNestedDatasets();
         String conflict = "[answers] is a list of structures in [f1.parquet] but not in [f2.parquet]";
         var output = externalLeafOutput(analyzeDataset(nestedDataset(conflict), S3_PATH, "FROM " + DATASET_NAME));
         assertThat(output.stream().map(Attribute::name).toList(), equalTo(List.of("question")));
+        datasetError(
+            nestedDataset(conflict),
+            S3_PATH,
+            "FROM " + DATASET_NAME + " | NESTED_EXPAND answers",
+            containsString("1:33: NESTED_EXPAND cannot read [answers]: " + conflict)
+        );
     }
 
     /**
      * A list of structures in one file and a plain column in another merge, under {@code union_by_name}, to a column that is not
-     * unsupported; the column is still the nested one the files disagree about, so it is hidden.
+     * unsupported; the column is still the nested one the files disagree about, so it is hidden and NESTED_EXPAND of it says
+     * why.
      */
-    public void testConflictedNestedColumnOfAnotherTypeIsHidden() {
+    public void testConflictedNestedColumnOfAnotherTypeIsHiddenAndRefusedAtTheExpansion() {
         assumeNestedDatasets();
         String conflict = "[answers] is a list of structures in [f1.parquet] but not in [f2.parquet]";
         List<Attribute> schema = List.of(referenceAttribute("question", KEYWORD), referenceAttribute("answers", KEYWORD));
         var output = externalLeafOutput(analyzeDataset(nestedDataset(conflict, schema), S3_PATH, "FROM " + DATASET_NAME));
         assertThat(output.stream().map(Attribute::name).toList(), equalTo(List.of("question")));
+        datasetError(
+            nestedDataset(conflict, schema),
+            S3_PATH,
+            "FROM " + DATASET_NAME + " | NESTED_EXPAND answers",
+            containsString("1:33: NESTED_EXPAND cannot read [answers]: " + conflict)
+        );
+    }
+
+    /**
+     * An element field of a type the reader cannot read, such as a map inside the element, binds as an index's unsupported
+     * nested field does ({@code ne_unsupported} in {@link AnalyzerNestedExpandTests}): an {@link UnsupportedAttribute}, kept
+     * by name and by the expansion's every column.
+     */
+    public void testUnsupportedElementFieldBindsAsAnIndexUnsupportedNestedField() {
+        assumeNestedDatasets();
+        TestAnalyzer dataset = nestedDatasetWith(
+            List.of(new NestedColumns.NestedColumn("items", Map.of("qty", LONG, "span", DataType.UNSUPPORTED), null)),
+            List.of(referenceAttribute("id", KEYWORD), referenceAttribute("items", DataType.UNSUPPORTED))
+        );
+        TestAnalyzer index = AnalyzerNestedExpandTests.nestedAnalyzer(TransportVersion.current());
+        for (String expansion : List.of(" | NESTED_EXPAND items | KEEP items.span", " | NESTED_EXPAND items")) {
+            List<Attribute> fromDataset = analyzeDataset(dataset, S3_PATH, "FROM " + DATASET_NAME + expansion).output();
+            List<Attribute> fromIndex = index.query("FROM ne_unsupported" + expansion).output();
+            assertThat(expansion, describe(fromDataset), equalTo(describe(fromIndex)));
+            Attribute span = fromDataset.stream().filter(a -> a.name().equals("items.span")).findFirst().orElseThrow();
+            assertThat(expansion, span, instanceOf(UnsupportedAttribute.class));
+        }
+    }
+
+    /**
+     * Each expanded column's name, class and type. The parent's columns are left out: a dataset's are reference attributes, an
+     * index's field attributes, whatever the expansion does.
+     */
+    private static List<String> describe(List<Attribute> attributes) {
+        return attributes.stream()
+            .filter(a -> a.name().startsWith("items."))
+            .map(a -> a.name() + ":" + a.getClass().getSimpleName() + ":" + a.dataType().typeName())
+            .toList();
     }
 
     /**
@@ -885,15 +971,246 @@ public class AnalyzerExternalTests extends ESTestCase {
         assertThat(output.stream().map(Attribute::name).toList(), equalTo(List.of("question", "answers")));
     }
 
-    /** A hidden list of structures is no column a query can name, so NESTED_EXPAND over it is told it does not exist. */
-    public void testNestedExpandOverAHiddenColumnIsUnknown() {
+    /**
+     * NESTED_EXPAND over a list of structures the reader cannot read is refused with the reader's reason at the command, and
+     * only where the expansion binds it: the same query expanding another collection of the dataset runs.
+     */
+    public void testNestedExpandOverAnUnreadableColumnIsRefused() {
+        assumeNestedDatasets();
+        String unreadable = "[answers] holds more than [2] fields in each element, which cannot be read";
+        TestAnalyzer dataset = nestedDatasetWith(
+            List.of(
+                new NestedColumns.NestedColumn("answers", Map.of("type", KEYWORD), null, unreadable),
+                new NestedColumns.NestedColumn("hops", Map.of("ip", KEYWORD), null)
+            ),
+            List.of(
+                referenceAttribute("question", KEYWORD),
+                referenceAttribute("answers", DataType.UNSUPPORTED),
+                referenceAttribute("hops", DataType.UNSUPPORTED)
+            )
+        );
+        datasetError(
+            dataset,
+            S3_PATH,
+            "FROM " + DATASET_NAME + " | NESTED_EXPAND answers",
+            containsString("NESTED_EXPAND cannot read [answers]: " + unreadable)
+        );
+        var plan = analyzeDataset(dataset, S3_PATH, "FROM " + DATASET_NAME + " | NESTED_EXPAND hops | KEEP question, hops.ip");
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("question", "hops.ip")));
+    }
+
+    /**
+     * A collection inside another's element, as an index's nested field inside another: NESTED_EXPAND of the outer one
+     * binds its own fields without the inner one's, as the index's {@code testBindsChildColumns} does.
+     */
+    public void testNestedExpandOmitsAnInnerCollection() {
+        assumeNestedDatasets();
+        var plan = analyzeDataset(innerCollectionDataset(), S3_PATH, "FROM " + DATASET_NAME + " | NESTED_EXPAND items | KEEP id, items.*");
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("id", "items.qty", "items.sku")));
+    }
+
+    /** NESTED_EXPAND of an inner collection directly is refused as on an index ({@code testOneNestingLevel}). */
+    public void testNestedExpandOfAnInnerCollectionIsOneLevelTooDeep() {
+        assumeNestedDatasets();
+        datasetError(
+            innerCollectionDataset(),
+            S3_PATH,
+            "FROM " + DATASET_NAME + " | NESTED_EXPAND items.discounts",
+            containsString("NESTED_EXPAND supports one nesting level")
+        );
+    }
+
+    /**
+     * A second NESTED_EXPAND of the inner collection after the outer one finds no such column, as on an index: the outer
+     * expansion removed every scope under its path ({@code NestedExpand.expandedScope}).
+     */
+    public void testSecondExpansionOfAnInnerCollectionIsUnknown() {
+        assumeNestedDatasets();
+        datasetError(
+            innerCollectionDataset(),
+            S3_PATH,
+            "FROM " + DATASET_NAME + " | NESTED_EXPAND items | NESTED_EXPAND items.discounts",
+            containsString("Unknown column [items.discounts]")
+        );
+    }
+
+    /** {@code items} holding {@code qty} and {@code sku}, and inside its element the collection {@code items.discounts}. */
+    private static TestAnalyzer innerCollectionDataset() {
+        return nestedDatasetWith(
+            List.of(
+                new NestedColumns.NestedColumn("items", Map.of("qty", LONG, "sku", KEYWORD), null),
+                new NestedColumns.NestedColumn("items.discounts", Map.of("code", KEYWORD, "pct", LONG), null)
+            ),
+            List.of(referenceAttribute("id", LONG), referenceAttribute("items", DataType.UNSUPPORTED))
+        );
+    }
+
+    /** NESTED_ANY over a dataset is not supported, also in a plan whose NESTED_EXPAND gives the dataset its nested scope. */
+    public void testNestedAnyOverDatasetRefused() {
         assumeNestedDatasets();
         datasetError(
             nestedDataset(null),
             S3_PATH,
-            "FROM " + DATASET_NAME + " | NESTED_EXPAND answers",
+            "FROM " + DATASET_NAME + " | WHERE NESTED_ANY(answers, answers.ttl < 60) | NESTED_EXPAND answers",
+            containsString("NESTED_ANY cannot read [answers] from a dataset")
+        );
+        datasetError(
+            nestedDataset(null),
+            S3_PATH,
+            "FROM " + DATASET_NAME + " | WHERE NESTED_ANY(answers, answers.ttl < 60)",
             containsString("Unknown column [answers]")
         );
+    }
+
+    /**
+     * Every node must be able to run NESTED_EXPAND over a dataset. The refusal is the collection's scope conflict, so it is
+     * raised at the command that binds the dataset's collection, on a cluster whose nodes all run NESTED_EXPAND on an index.
+     */
+    public void testNestedExpandOverDatasetRequiresAllNodes() {
+        assumeNestedDatasets();
+        TransportVersion beforeDatasets = TransportVersionUtils.getPreviousVersion(NestedExpand.DATASET_VERSION);
+        assertTrue(beforeDatasets.supports(NestedExpand.VERSION));
+        datasetError(
+            nestedDataset(null).minimumTransportVersion(beforeDatasets),
+            S3_PATH,
+            "FROM " + DATASET_NAME + " | NESTED_EXPAND answers",
+            containsString("1:33: NESTED_EXPAND cannot read [answers]: NESTED_EXPAND over a dataset requires all nodes to support it")
+        );
+        // A plan that only reads the dataset runs on those nodes
+        analyzeDataset(nestedDataset(null).minimumTransportVersion(beforeDatasets), S3_PATH, "FROM " + DATASET_NAME);
+    }
+
+    /**
+     * Commands that may sit under the expansion, before it in a query planned as a query is: analyzed, optimized and
+     * mapped. The {@link Mapper} sees the optimized plan, where a command may have become another node, as
+     * {@code LOOKUP JOIN} becomes a plain {@link Join}; each case first finds its command's node in that plan, so a case
+     * that maps is one whose node was admitted, not one the optimizer removed.
+     */
+    public void testCommandsBeforeNestedExpandOverDatasetMap() {
+        assumeNestedDatasets();
+        record Case(String command, Class<? extends LogicalPlan> node, String by) {}
+        List<Case> cases = List.of(
+            new Case("EVAL x = language_code + 1", Eval.class, "x"),
+            new Case("WHERE language_code > 1", Filter.class, "language_code"),
+            new Case("RENAME name AS n", Project.class, "n"),
+            new Case("DISSECT name \"%{a} %{b}\"", Dissect.class, "a"),
+            new Case("GROK name \"%{WORD:w}\"", Grok.class, "w"),
+            new Case("URI_PARTS p = name", CompoundOutputEval.class, "p.domain"),
+            new Case("REGISTERED_DOMAIN rd = name", CompoundOutputEval.class, "rd.registered_domain"),
+            new Case("ENRICH languages ON language_code", Enrich.class, "language_name"),
+            new Case("MV_EXPAND name", MvExpand.class, "name"),
+            new Case("LOOKUP JOIN languages_lookup ON language_code", Join.class, "language_name")
+        );
+        for (Case c : cases) {
+            String query = "FROM " + DATASET_NAME + " | " + c.command() + " | NESTED_EXPAND items | STATS c = COUNT(*) BY " + c.by();
+            LogicalPlan optimized = optimizeDataset(itemsDataset(), query);
+            NestedExpand expand = optimized.collect(NestedExpand.class).getFirst();
+            assertTrue(query, expand.child().anyMatch(c.node()::isInstance));
+            assertNotNull(query, map(optimized));
+        }
+    }
+
+    /**
+     * {@code LOOKUP JOIN} before NESTED_EXPAND over a dataset, all the way to the data node: the optimizer turns the
+     * {@link LookupJoin} into a plain {@link Join}, which the {@link Mapper} admits and leaves in the fragment, and the data
+     * node maps to a {@link LookupJoinExec} over the dataset scan, through which {@link LoadNestedFromSource} carries the
+     * element columns it asks the scan for.
+     */
+    public void testLookupJoinBeforeNestedExpandOverDatasetCarriesTheElementColumns() {
+        assumeNestedDatasets();
+        LogicalPlan optimized = optimizeDataset(
+            itemsDataset(),
+            "FROM "
+                + DATASET_NAME
+                + " | LOOKUP JOIN languages_lookup ON language_code | NESTED_EXPAND items | STATS c = COUNT(*) BY language_name"
+        );
+        assertThat(optimized.anyMatch(LookupJoin.class::isInstance), equalTo(false));
+        Join join = optimized.collect(Join.class).getFirst();
+        assertThat(join.getClass(), equalTo(Join.class));
+
+        FragmentExec fragment = map(optimized).collect(FragmentExec.class).getFirst();
+        PhysicalPlan local = LocalMapper.INSTANCE.map(fragment.fragment());
+        NestedExpandExec expandExec = local.collect(NestedExpandExec.class).getFirst();
+        as(expandExec.child(), LookupJoinExec.class);
+
+        NestedExpandExec kept = new LoadNestedFromSource().apply(local).collect(NestedExpandExec.class).getFirst();
+        LookupJoinExec lookup = as(kept.child(), LookupJoinExec.class);
+        assertThat(kept.elementColumns(lookup.output()).size(), equalTo(1 + 2 * kept.paths().size()));
+    }
+
+    /**
+     * {@code INLINE STATS} before NESTED_EXPAND over a dataset is refused when the query is analyzed, as over an index: it
+     * replaces each row's value by its group's, which no element row has. The join it plans as never reaches the
+     * {@link Mapper}.
+     */
+    public void testInlineStatsBeforeNestedExpandOverDatasetIsRefused() {
+        assumeNestedDatasets();
+        datasetError(
+            itemsDataset(),
+            S3_PATH,
+            "FROM " + DATASET_NAME + " | INLINE STATS m = MAX(language_code) BY name | NESTED_EXPAND items",
+            containsString(
+                "NESTED_EXPAND reads each row's nested documents, so it cannot follow [INLINE STATS m = MAX(language_code) BY name]"
+            )
+        );
+    }
+
+    /**
+     * A dataset of {@code language_code}, {@code name} and a list of structures {@code items}, with the {@code languages_lookup}
+     * lookup index and the {@code languages} enrich policy, both keyed on {@code language_code}.
+     */
+    private static TestAnalyzer itemsDataset() {
+        return nestedDatasetWith(
+            List.of(new NestedColumns.NestedColumn("items", Map.of("qty", LONG, "sku", KEYWORD), null)),
+            List.of(
+                referenceAttribute("language_code", INTEGER),
+                referenceAttribute("name", KEYWORD),
+                referenceAttribute("items", DataType.UNSUPPORTED)
+            )
+        ).addLanguagesLookup().addAnalysisTestsEnrichResolution();
+    }
+
+    /** {@code query} over the dataset, analyzed and then optimized by the {@link LogicalPlanOptimizer}, as the session does. */
+    private static LogicalPlan optimizeDataset(TestAnalyzer testAnalyzer, String query) {
+        LogicalPlan analyzed = analyzeDataset(testAnalyzer, S3_PATH, query);
+        return new LogicalPlanOptimizer(logicalOptimizerContext(TEST_CFG, FoldContext.small(), TransportVersion.current())).optimize(
+            analyzed
+        );
+    }
+
+    /** The coordinator's physical plan for the optimized {@code plan}, where the commands an expansion cannot follow are refused. */
+    private static PhysicalPlan map(LogicalPlan plan) {
+        return new Mapper().map(new Versioned<>(plan, TransportVersion.current()));
+    }
+
+    /**
+     * The path of an expanded collection is its name in the files, which no declared rename reaches, so a rename to or
+     * from it is the collection's scope conflict, raised at the command; the dataset still reads without expanding.
+     */
+    public void testDeclaredRenameOfTheCollectionIsRefusedAtTheExpansion() {
+        assumeNestedDatasets();
+        for (Map<String, String> renames : List.of(Map.of("answers", "replies"), Map.of("q", "answers"))) {
+            TestAnalyzer dataset = nestedDatasetWith(
+                List.of(new NestedColumns.NestedColumn("answers", Map.of("type", KEYWORD, "ttl", LONG), null)),
+                List.of(referenceAttribute("question", KEYWORD), referenceAttribute("answers", DataType.UNSUPPORTED)),
+                Map.of(),
+                DeclaredReadSpec.of(renames)
+            );
+            Map.Entry<String, String> rename = renames.entrySet().iterator().next();
+            datasetError(
+                dataset,
+                S3_PATH,
+                "FROM " + DATASET_NAME + " | NESTED_EXPAND answers",
+                containsString(
+                    "1:33: NESTED_EXPAND cannot read [answers]: the dataset declares a rename of ["
+                        + rename.getKey()
+                        + "] to ["
+                        + rename.getValue()
+                        + "]"
+                )
+            );
+            analyzeDataset(dataset, S3_PATH, "FROM " + DATASET_NAME);
+        }
     }
 
     private static void assumeNestedDatasets() {
@@ -932,6 +1249,16 @@ public class AnalyzerExternalTests extends ESTestCase {
         List<Attribute> schema,
         Map<String, Object> extra
     ) {
+        return nestedDatasetWith(columns, schema, extra, DeclaredReadSpec.NONE);
+    }
+
+    /** As {@link #nestedDatasetWith(List, List, Map)}, read as the dataset's {@code declared} read instructions say. */
+    private static TestAnalyzer nestedDatasetWith(
+        List<NestedColumns.NestedColumn> columns,
+        List<Attribute> schema,
+        Map<String, Object> extra,
+        DeclaredReadSpec declared
+    ) {
         Map<String, Object> metadata = NestedColumns.of(columns).writeTo(extra);
         var source = new ExternalSourceResolution.ResolvedSource(new ExternalSourceMetadata() {
             @Override
@@ -953,7 +1280,7 @@ public class AnalyzerExternalTests extends ESTestCase {
             public Map<String, Object> sourceMetadata() {
                 return metadata;
             }
-        }, FileList.UNRESOLVED, Map.of());
+        }, FileList.UNRESOLVED, Map.of(), declared);
         return analyzer().minimumTransportVersion(TransportVersion.current())
             .externalSourceResolution(externalResolutionFor(datasetProject(S3_PATH), Map.of(S3_PATH, source)));
     }

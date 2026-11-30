@@ -310,7 +310,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 TransportVersion.current(),
                 this::onStoreFailure
             );
-            streamId = writer.createStarted(resultStream.taskId(), null, List.copyOf(columns), Map.of(), List.of());
+            streamId = writer.createStarted(resultStream.taskId(), null, zoneId, List.copyOf(columns), Map.of(), List.of());
         }
         resultStream.publisher().subscribe(subscriber);
         subscribed = true;

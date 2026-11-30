@@ -32,6 +32,7 @@ import org.elasticsearch.common.util.concurrent.ThrottledTaskRunner;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -63,7 +64,9 @@ import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.ClosedShardService;
+import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
+import org.elasticsearch.xpack.stateless.commits.TimestampFieldValueRange;
 import org.elasticsearch.xpack.stateless.lucene.FileCacheKey;
 import org.elasticsearch.xpack.stateless.lucene.SearchDirectory;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
@@ -630,6 +633,27 @@ public class SearchEngine extends Engine {
                 }
             })
             .addListener(listener);
+    }
+
+    /// Process a merge blob notification from the primary, sent after a large merged segment is uploaded as a [MergeBlob] and complete the
+    /// provided `listener` once the merge blob has been prefetched.
+    public void onMergeBlobNotification(
+        MergeBlob mergeBlob,
+        long mergeBlobLengthBytes,
+        @Nullable TimestampFieldValueRange timestampFieldValueRange,
+        ActionListener<Void> listener
+    ) {
+        if (store.isClosing() || store.tryIncRef() == false) {
+            // If the store is closed just skip prefetching
+            listener.onResponse(null);
+            return;
+        }
+        try {
+            commitPrefetcher.prefetchMergeBlob(mergeBlob, mergeBlobLengthBytes, timestampFieldValueRange, listener);
+        } finally {
+            // We're just interested in ensuring that the store is not closing, we don't need to hold a reference while the prefetch runs
+            store.decRef();
+        }
     }
 
     private void maybePreFetchLatestCommit(NewCommitNotification newCommitNotification, ActionListener<Void> listener) {

@@ -104,33 +104,8 @@ public class TransportNewCommitNotificationAction extends TransportBroadcastUnpr
 
         final IndexShard shard = indicesService.indexServiceSafe(request.shardId().getIndex()).getShard(request.shardId().id());
 
-        SubscribableListener
-
-            // Step 1: wait to ensure the shard is no longer in the process of starting up: when this step completes the shard either now
-            // has an engine, or it closed without ever creating an engine.
-            .newForked(shard::waitForEngineOrClosedShard)
-
-            // Step 2: grab the shard's SearchEngine engine, failing if the engine is absent or closed instead
-            .andThenApply(ignored -> {
-                if (shard.indexSettings().getIndexMetadata().getState() == IndexMetadata.State.CLOSE) {
-                    throw new IndexClosedException(request.shardId().getIndex());
-                }
-
-                final Engine engineOrNull = shard.getEngineOrNull();
-                if (engineOrNull == null) {
-                    throw new EngineException(shard.shardId(), ENGINE_NOT_STARTED_MESSAGE);
-                }
-
-                if (engineOrNull instanceof SearchEngine searchEngine) {
-                    return searchEngine;
-                } else {
-                    final var exception = new ElasticsearchException("expecting SearchEngine but got " + engineOrNull);
-                    logger.error("unexpected", exception);
-                    assert false : exception;
-                    throw exception;
-                }
-            })
-
+        // Steps 1 and 2: wait for the shard to start up and grab its SearchEngine
+        waitForSearchEngine(shard)
             // Step 3: notify the engine of the new commit, and wait for it to finish processing this notification
             .<SearchEngine>andThen((l, searchEngine) -> {
                 assert assertRequestNodeIdMatchesParentTaskNodeId(request, task);
@@ -190,6 +165,36 @@ public class TransportNewCommitNotificationAction extends TransportBroadcastUnpr
 
             // Step 5: send the response back to the primary
             .addListener(listener);
+    }
+
+    /// Completes with the shard's [SearchEngine] once the shard has finished starting up, or an exception if the index is closed or the
+    /// engine is absent.
+    ///
+    /// N.b. the listener is completed after the shard recovers, which includes offline warming which can take more than 10 minutes.
+    static SubscribableListener<SearchEngine> waitForSearchEngine(IndexShard shard) {
+        // Step 1: wait to ensure the shard is no longer in the process of starting up: when this step completes the shard either now
+        // has an engine, or it closed without ever creating an engine.
+        return SubscribableListener.newForked(shard::waitForEngineOrClosedShard)
+            // Step 2: grab the shard's SearchEngine engine, failing if the engine is absent or closed instead
+            .andThenApply(ignored -> {
+                if (shard.indexSettings().getIndexMetadata().getState() == IndexMetadata.State.CLOSE) {
+                    throw new IndexClosedException(shard.shardId().getIndex());
+                }
+
+                final Engine engineOrNull = shard.getEngineOrNull();
+                if (engineOrNull == null) {
+                    throw new EngineException(shard.shardId(), ENGINE_NOT_STARTED_MESSAGE);
+                }
+
+                if (engineOrNull instanceof SearchEngine searchEngine) {
+                    return searchEngine;
+                } else {
+                    final var exception = new ElasticsearchException("expecting SearchEngine but got " + engineOrNull);
+                    logger.error("unexpected", exception);
+                    assert false : exception;
+                    throw exception;
+                }
+            });
     }
 
     @Override

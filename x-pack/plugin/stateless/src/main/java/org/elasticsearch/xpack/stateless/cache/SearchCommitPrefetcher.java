@@ -17,6 +17,7 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.ThrottledTaskRunner;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.logging.LogManager;
@@ -30,7 +31,9 @@ import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.Blob;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
+import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
+import org.elasticsearch.xpack.stateless.commits.TimestampFieldValueRange;
 import org.elasticsearch.xpack.stateless.engine.NewCommitNotification;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.FileCacheKey;
@@ -405,6 +408,25 @@ public class SearchCommitPrefetcher {
                 }
             }
         }
+    }
+
+    /// Prefetches an uploaded [MergeBlob] from the object store into the cache, so that searches do not hit a cold merged segment
+    /// once the shard refreshes onto the commit that contains it.
+    public void prefetchMergeBlob(
+        MergeBlob mergeBlob,
+        long mergeBlobLengthBytes,
+        @Nullable TimestampFieldValueRange timestampFieldValueRange,
+        ActionListener<Void> listener
+    ) {
+        // TODO(merge-blobs) Implement prefetching (elasticsearch-team#5709):
+        // - fork off the transport/recovery thread, as cache eviction may take a lock
+        // - read from the object store only, via cacheBlobReaderSupplier.getCacheBlobReaderForPreFetching(mergeBlob, true)
+        // - fetch at least the first region, which holds the headers and footers of every file so the segment opens warm
+        // - fetch more according to the shard's warming ratio and the timestamp field value range
+        // - stamp cache regions with the timestamp resolved from the timestamp field value range
+        // - skip when prefetching is disabled or the shard is search-idle (elasticsearch-team#5711)
+        // - decide how merge prefetches share the prefetch executor with commit prefetches (prioritization scheme?)
+        listener.onResponse(null);
     }
 
     private void recordPrefetchResult(PrefetchResult result, boolean uploaded) {

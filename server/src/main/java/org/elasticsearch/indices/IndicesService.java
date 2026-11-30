@@ -1764,14 +1764,17 @@ public class IndicesService extends AbstractLifecycleComponent
 
     /**
      * For tests: analyzer cache references held by something other than this node's indices, such as a {@link MapperService}
-     * that was never closed. Zero once in-flight operations finish. Empty if an index was created or closed while counting,
+     * that was never closed. Zero once in-flight operations finish. Empty if the cache's reference count changed while counting,
      * since the difference would then be meaningless; callers retry.
      */
     public OptionalLong leakedAnalyzerReferences() {
         long inRegistry = analysisRegistry.heldReferences();
         long heldByIndices = 0;
         for (IndexService indexService : this) {
-            heldByIndices += indexService.getIndexAnalyzers().heldReferences();
+            // a closed index has no mapper service, and so no analyzers
+            if (indexService.mapperService() != null) {
+                heldByIndices += indexService.getIndexAnalyzers().heldReferences();
+            }
         }
         return analysisRegistry.heldReferences() == inRegistry ? OptionalLong.of(inRegistry - heldByIndices) : OptionalLong.empty();
     }

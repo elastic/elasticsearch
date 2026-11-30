@@ -396,12 +396,22 @@ public class PageColumnReaderDictionaryCacheTests extends ESTestCase {
     }
 
     /**
-     * Producer does not hop the page: wrap-time T1 is what makes the shared dict safe for
-     * {@code next()} vs concurrent {@code releaseBlocks()}. Consumer hops a random subset
-     * (T3) and always releases in {@code finally}. Iterator stays open until produce finishes.
+     * Neither thread hops. Wrap-time T1 is the only promotion, so {@code next()} vs concurrent
+     * {@code releaseBlocks()} fails if the reader stops making the dict thread-safe at wrap.
      */
     public void testCrossDriverCloseDuringDecode() throws Exception {
-        int iterations = 200;
+        runCrossDriverClose(200, false);
+    }
+
+    /**
+     * Consumer hops a random subset after wrap-time T1 (T3). Separate from
+     * {@link #testCrossDriverCloseDuringDecode} so a consumer hop cannot mask a missing wrap.
+     */
+    public void testCrossDriverCloseWithConsumerHop() throws Exception {
+        runCrossDriverClose(50, true);
+    }
+
+    private void runCrossDriverClose(int iterations, boolean consumerHop) throws Exception {
         int numRows = 1_500;
         int batchSize = 64;
         int dictSize = 32;
@@ -437,7 +447,7 @@ public class PageColumnReaderDictionaryCacheTests extends ESTestCase {
                                     Thread.currentThread().interrupt();
                                     break;
                                 }
-                                if (jitter.nextBoolean()) {
+                                if (consumerHop && jitter.nextBoolean()) {
                                     page.allowPassingToDifferentDriver();
                                 }
                             } finally {

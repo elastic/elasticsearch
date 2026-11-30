@@ -94,8 +94,9 @@ public final class EsqlBucketEventCounter implements BucketEventCounter {
         this.jobId = Objects.requireNonNull(jobId);
         this.bucketSpan = bucketSpan;
         this.timeField = Objects.requireNonNull(timeField);
-        // A blank name is unset, as for the PUT validation: count rows instead of summing an empty identifier.
-        this.summaryCountFieldName = summaryCountFieldName == null || summaryCountFieldName.isBlank() ? null : summaryCountFieldName;
+        // An empty name is unset, as for autodetect and DatafeedJobValidator: count rows instead of summing an empty identifier.
+        // A whitespace-only name is a column name that autodetect uses as the row weight, so it is summed.
+        this.summaryCountFieldName = summaryCountFieldName == null || summaryCountFieldName.isEmpty() ? null : summaryCountFieldName;
         this.esqlQuery = Objects.requireNonNull(esqlQuery);
         this.queryRunner = Objects.requireNonNull(queryRunner);
     }

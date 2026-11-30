@@ -144,29 +144,46 @@ public class EsqlBucketEventCounterTests extends ESTestCase {
         );
     }
 
-    public void testBlankSummaryCountFieldShouldCountRowsLikeAnUnsetOne() {
-        for (String blank : new String[] { "", "  " }) {
-            AtomicReference<String> capturedQuery = new AtomicReference<>();
-            AtomicReference<List<EsqlQueryParam>> params = new AtomicReference<>();
-            EsqlBucketEventCounter counter = new EsqlBucketEventCounter(
-                "test-job",
-                BUCKET_SPAN_MS,
-                TIME_FIELD,
-                blank,
-                USER_QUERY,
-                (query, filter, queryParams) -> {
-                    capturedQuery.set(query);
-                    params.set(queryParams);
-                    return responseWithRows(List.of());
-                }
-            );
+    public void testEmptySummaryCountFieldShouldCountRowsLikeAnUnsetOne() {
+        AtomicReference<String> capturedQuery = new AtomicReference<>();
+        AtomicReference<List<EsqlQueryParam>> params = new AtomicReference<>();
+        EsqlBucketEventCounter counter = counterWithSummaryCountField("", capturedQuery, params);
 
-            counter.currentBucketEventCounts(START_MS, END_MS);
+        counter.currentBucketEventCounts(START_MS, END_MS);
 
-            assertThat(capturedQuery.get().contains("COUNT(*)"), is(true));
-            assertThat(capturedQuery.get().contains("SUM("), is(false));
-            assertThat(params.get().stream().map(EsqlQueryParam::name).toList(), equalTo(List.of("timeField", "bucketSpan")));
-        }
+        assertThat(capturedQuery.get().contains("COUNT(*)"), is(true));
+        assertThat(capturedQuery.get().contains("SUM("), is(false));
+        assertThat(params.get().stream().map(EsqlQueryParam::name).toList(), equalTo(List.of("timeField", "bucketSpan")));
+    }
+
+    public void testWhitespaceSummaryCountFieldShouldBeSummedAsAColumnName() {
+        AtomicReference<String> capturedQuery = new AtomicReference<>();
+        AtomicReference<List<EsqlQueryParam>> params = new AtomicReference<>();
+        EsqlBucketEventCounter counter = counterWithSummaryCountField("  ", capturedQuery, params);
+
+        counter.currentBucketEventCounts(START_MS, END_MS);
+
+        assertThat(capturedQuery.get().contains("SUM(??countField)"), is(true));
+        assertThat(params.get().get(0), equalTo(new EsqlQueryParam("countField", "  ", IDENTIFIER)));
+    }
+
+    private static EsqlBucketEventCounter counterWithSummaryCountField(
+        String summaryCountField,
+        AtomicReference<String> capturedQuery,
+        AtomicReference<List<EsqlQueryParam>> params
+    ) {
+        return new EsqlBucketEventCounter(
+            "test-job",
+            BUCKET_SPAN_MS,
+            TIME_FIELD,
+            summaryCountField,
+            USER_QUERY,
+            (query, filter, queryParams) -> {
+                capturedQuery.set(query);
+                params.set(queryParams);
+                return responseWithRows(List.of());
+            }
+        );
     }
 
     public void testNodeFailureShouldBeRetriedOnce() {

@@ -20,7 +20,7 @@ import org.elasticsearch.search.retriever.StandardRetrieverBuilder;
 import org.elasticsearch.search.vectors.KnnSearchBuilder;
 import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
 import org.elasticsearch.search.vectors.VectorData;
-import org.elasticsearch.search.vectors.VectorData.FloatFormat;
+import org.elasticsearch.search.vectors.VectorData.VectorFormat;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
@@ -35,7 +35,7 @@ import static org.hamcrest.Matchers.not;
 public class SearchCaptureContextTests extends ESTestCase {
 
     private static final ToXContent.Params BASE64_PARAMS = new ToXContent.MapParams(
-        Map.of(VectorData.TOXCONTENT_FLOAT_VECTOR_FORMAT, FloatFormat.BASE64.paramValue())
+        Map.of(VectorData.TOXCONTENT_VECTOR_FORMAT, VectorFormat.BASE64.paramValue())
     );
 
     private static final float[] VECTOR = new float[] { 0.1f, -1.5f, 3.25f, 42.125f };

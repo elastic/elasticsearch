@@ -37,30 +37,32 @@ import static org.hamcrest.Matchers.containsString;
 public class VectorDataTests extends ESTestCase {
     private static final float DELTA = 1e-5f;
 
-    private static final ToXContent.Params BASE64_PARAMS = new ToXContent.MapParams(
-        Map.of(VectorData.TOXCONTENT_FLOAT_VECTOR_FORMAT, "base64")
-    );
+    private static final ToXContent.Params BASE64_PARAMS = new ToXContent.MapParams(Map.of(VectorData.TOXCONTENT_VECTOR_FORMAT, "base64"));
 
-    private static final ToXContent.Params ELIDED_PARAMS = new ToXContent.MapParams(
-        Map.of(VectorData.TOXCONTENT_FLOAT_VECTOR_FORMAT, "elided")
-    );
+    private static final ToXContent.Params ELIDED_PARAMS = new ToXContent.MapParams(Map.of(VectorData.TOXCONTENT_VECTOR_FORMAT, "elided"));
 
     public void testFloatVectorFormats() throws IOException {
         VectorData vector = VectorData.fromFloats(new float[] { 1f, -1.5f });
         assertEquals("[1.0,-1.5]", vectorAsString(vector, ToXContent.EMPTY_PARAMS));
-        assertEquals(
-            "[1.0,-1.5]",
-            vectorAsString(vector, new ToXContent.MapParams(Map.of(VectorData.TOXCONTENT_FLOAT_VECTOR_FORMAT, "array")))
-        );
+        assertEquals("[1.0,-1.5]", vectorAsString(vector, new ToXContent.MapParams(Map.of(VectorData.TOXCONTENT_VECTOR_FORMAT, "full"))));
         assertEquals("\"" + encodeToBase64(new float[] { 1f, -1.5f }) + "\"", vectorAsString(vector, BASE64_PARAMS));
         assertEquals("[]", vectorAsString(vector, ELIDED_PARAMS));
-        // only float vectors are affected
-        assertEquals("\"01ff\"", vectorAsString(VectorData.fromBytes(new byte[] { 1, -1 }), ELIDED_PARAMS));
     }
 
-    public void testUnknownFloatFormat() {
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> VectorData.FloatFormat.fromString("bogus"));
-        assertThat(e.getMessage(), containsString("[array, base64, elided]"));
+    public void testNonFloatVectorFormats() throws IOException {
+        VectorData bytes = VectorData.fromBytes(new byte[] { 1, -1 });
+        // base64 only changes float vectors
+        assertEquals("\"01ff\"", vectorAsString(bytes, ToXContent.EMPTY_PARAMS));
+        assertEquals("\"01ff\"", vectorAsString(bytes, BASE64_PARAMS));
+        assertEquals("\"AAAAAA==\"", vectorAsString(new VectorData("AAAAAA=="), BASE64_PARAMS));
+        // elided applies to every kind of vector, an encoded string may hold a float vector
+        assertEquals("\"\"", vectorAsString(bytes, ELIDED_PARAMS));
+        assertEquals("\"\"", vectorAsString(new VectorData("AAAAAA=="), ELIDED_PARAMS));
+    }
+
+    public void testUnknownVectorFormat() {
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> VectorData.VectorFormat.fromString("bogus"));
+        assertThat(e.getMessage(), containsString("[full, base64, elided]"));
     }
 
     public void testBase64XContentRoundTrip() throws IOException {

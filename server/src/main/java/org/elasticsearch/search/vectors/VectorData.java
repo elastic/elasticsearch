@@ -34,36 +34,44 @@ import static org.elasticsearch.common.Strings.format;
 
 public record VectorData(float[] floatVector, byte[] byteVector, String stringVector) implements Writeable, ToXContentFragment {
 
-    public static final String TOXCONTENT_FLOAT_VECTOR_FORMAT = "float_vector_format";
+    public static final String TOXCONTENT_VECTOR_FORMAT = "vector_format";
 
     /**
-     * How float vectors are written by {@link #toXContent}.
+     * How vectors are written by {@link #toXContent}, e.g. when a query is logged.
      */
-    public enum FloatFormat {
-        /** A JSON array of numbers. */
-        ARRAY,
-        /** A base64 string of the big endian float bytes, about half the size of the array. */
+    public enum VectorFormat {
+        /** The vector as it is, float vectors as a JSON array of numbers and byte vectors and encoded strings as strings. */
+        FULL,
+        /** Float vectors as a base64 string of the big endian float bytes, about half the size of the array. Other vectors are unchanged. */
         BASE64,
-        /** An empty array, for when the vector contents are not wanted, e.g. to keep logged queries small. */
+        /**
+         * No vector contents at all, for every kind of vector: an empty array for a float vector and an empty string for the rest.
+         * For when the vectors are not wanted, e.g. to keep logged queries small.
+         */
         ELIDED;
 
         public String paramValue() {
             return name().toLowerCase(Locale.ROOT);
         }
 
-        public static FloatFormat fromString(String value) {
+        public static VectorFormat fromString(String value) {
             try {
                 return valueOf(value.toUpperCase(Locale.ROOT));
             } catch (IllegalArgumentException e) {
                 throw new IllegalArgumentException(
-                    "unknown float vector format [" + value + "], expected one of " + Arrays.toString(paramValues()),
+                    "unknown vector format [" + value + "], expected one of " + Arrays.toString(paramValues()),
                     e
                 );
             }
         }
 
+        static VectorFormat fromParams(Params params) {
+            String format = params.param(TOXCONTENT_VECTOR_FORMAT);
+            return format == null ? FULL : fromString(format);
+        }
+
         private static String[] paramValues() {
-            return Arrays.stream(values()).map(FloatFormat::paramValue).toArray(String[]::new);
+            return Arrays.stream(values()).map(VectorFormat::paramValue).toArray(String[]::new);
         }
     }
 
@@ -180,12 +188,12 @@ public record VectorData(float[] floatVector, byte[] byteVector, String stringVe
 
     @Override
     public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
+        VectorFormat vectorFormat = VectorFormat.fromParams(params);
         if (floatVector != null) {
-            String format = params.param(TOXCONTENT_FLOAT_VECTOR_FORMAT);
-            switch (format == null ? FloatFormat.ARRAY : FloatFormat.fromString(format)) {
+            switch (vectorFormat) {
                 case BASE64 -> builder.value(DecodedVector.floatsToBase64(floatVector));
                 case ELIDED -> builder.startArray().endArray();
-                case ARRAY -> {
+                case FULL -> {
                     builder.startArray();
                     for (float v : floatVector) {
                         builder.value(v);
@@ -194,9 +202,9 @@ public record VectorData(float[] floatVector, byte[] byteVector, String stringVe
                 }
             }
         } else if (stringVector != null) {
-            builder.value(stringVector);
+            builder.value(vectorFormat == VectorFormat.ELIDED ? "" : stringVector);
         } else {
-            builder.value(HexFormat.of().formatHex(byteVector));
+            builder.value(vectorFormat == VectorFormat.ELIDED ? "" : HexFormat.of().formatHex(byteVector));
         }
         return builder;
     }

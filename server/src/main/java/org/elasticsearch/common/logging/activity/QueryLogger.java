@@ -18,7 +18,7 @@ import org.elasticsearch.index.ActionLoggingFieldsContext;
 import org.elasticsearch.index.ActionLoggingFieldsProvider;
 import org.elasticsearch.logging.Level;
 import org.elasticsearch.search.vectors.VectorData;
-import org.elasticsearch.search.vectors.VectorData.FloatFormat;
+import org.elasticsearch.search.vectors.VectorData.VectorFormat;
 import org.elasticsearch.xcontent.ToXContent;
 
 import java.util.Map;
@@ -79,26 +79,26 @@ public class QueryLogger<Context extends QueryCaptureContext> extends QuerySink<
         Setting.Property.NodeScope
     );
 
-    // By default the vectors are not written
-    static final FloatFormat DEFAULT_FLOAT_FORMAT = FloatFormat.ELIDED;
+    // By default the vectors are written in full, as they were before the setting was added
+    static final VectorFormat DEFAULT_VECTOR_FORMAT = VectorFormat.FULL;
 
     /**
-     * How float vectors in logged queries are written: {@code elided} (an empty array, so the vector contents are not
-     * logged, the default), {@code array} (JSON numbers) or {@code base64} (compact: the big-endian float32
-     * bytes of the vector, base64 encoded). Only the float vectors of the query DSL are covered; ES|QL named parameters, ES|QL literal
-     * vectors and {@code script_score} params are logged as written.
+     * How vectors in logged queries are written: {@code full} (the default) writes them as they are, {@code base64} writes float
+     * vectors as the base64 encoded big-endian float32 bytes, which is more compact, and leaves other vectors as they are, and
+     * {@code elided} writes no vector contents at all, for any kind of vector. Only the vectors of the query DSL are covered; ES|QL named
+     * parameters, ES|QL literal vectors and {@code script_score} params are logged as written.
      */
-    public static final Setting<FloatFormat> QUERY_LOGGER_VECTOR_FORMAT = new Setting<>(
+    public static final Setting<VectorFormat> QUERY_LOGGER_VECTOR_FORMAT = new Setting<>(
         QUERY_LOGGER_SETTINGS_PREFIX + "vector_format",
-        DEFAULT_FLOAT_FORMAT.paramValue(),
-        FloatFormat::fromString,
+        DEFAULT_VECTOR_FORMAT.paramValue(),
+        VectorFormat::fromString,
         Setting.Property.Dynamic,
         Setting.Property.NodeScope
     );
 
-    /** The params to serialize a query with, so that float vectors are written in {@code floatFormat}. */
-    static ToXContent.Params formatParams(FloatFormat floatFormat) {
-        return new ToXContent.MapParams(Map.of(VectorData.TOXCONTENT_FLOAT_VECTOR_FORMAT, floatFormat.paramValue()));
+    /** The params to serialize a query with, so that vectors are written in {@code vectorFormat}. */
+    static ToXContent.Params formatParams(VectorFormat vectorFormat) {
+        return new ToXContent.MapParams(Map.of(VectorData.TOXCONTENT_VECTOR_FORMAT, vectorFormat.paramValue()));
     }
 
     private final ActivityLogProducer<Context> producer;
@@ -110,7 +110,7 @@ public class QueryLogger<Context extends QueryCaptureContext> extends QuerySink<
     private volatile long threshold = -1;
     private volatile Level logLevel = Level.INFO;
     private volatile boolean logSystemSearches = false;
-    private volatile ToXContent.Params formatParams = formatParams(DEFAULT_FLOAT_FORMAT);
+    private volatile ToXContent.Params formatParams = formatParams(DEFAULT_VECTOR_FORMAT);
 
     public QueryLogger(
         ClusterSettings settings,

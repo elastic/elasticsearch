@@ -27,6 +27,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.elasticsearch.cluster.routing.IndexRouting;
+import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.lucene.search.Queries;
@@ -236,7 +237,7 @@ public class IpFieldMapper extends FieldMapper {
 
         private IndexType indexType() {
             if (indexSettings.getIndexVersionCreated().isLegacyIndexVersion()) {
-                return docValuesParameters.get().enabled() ? IndexType.archivedPoints() : IndexType.NONE;
+                return IndexType.archivedPoints(docValuesParameters.get().enabled());
             }
             if (usesBinaryDocValues()) {
                 // Disable skippers if using binary doc values
@@ -338,6 +339,12 @@ public class IpFieldMapper extends FieldMapper {
     public static final TypeParser PARSER = createTypeParserWithLegacySupport(
         (n, c) -> new Builder(n, c.scriptCompiler(), c.getIndexSettings())
     );
+
+    // The recorded value is the encoded (sortable) address; format it like the offsets-aware loader does.
+    private static final CheckedBiConsumer<XContentBuilder, Comparable<?>, IOException> OFFSETS_FALLBACK = (b, v) -> {
+        BytesRef formatted = convert((BytesRef) v);
+        b.utf8Value(formatted.bytes, formatted.offset, formatted.length);
+    };
 
     public static final class IpFieldType extends SimpleMappedFieldType {
 
@@ -989,15 +996,15 @@ public class IpFieldMapper extends FieldMapper {
 
                 BytesRef utf8Value = cursor.value();
 
-                // Explicit JSON null: apply null_value substitution if configured; otherwise record a
-                // null doc-values slot (no ignore check), mirroring the row-path's
-                // ArrayOrderInlineNull.recordNull for an absent value with no null_value.
+                // Explicit JSON null: apply null_value substitution if configured; otherwise record a null doc-values slot (no ignore
+                // check) for a null inside the field's own array, mirroring the row path's ArrayOrderInlineNull.recordNull. A bare
+                // null is the field being absent and records nothing, as on the row path (see keepsNullSlot).
                 if (utf8Value == null) {
                     if (nullValueEncoded != null) {
                         pos = MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.appendSlot(docBlob, pos, nullValueEncoded);
                         docSlotCount++;
                         hasNonNull = true;
-                    } else {
+                    } else if (source.isNull(currentDoc) == false) {
                         pos = MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.appendSlot(docBlob, pos, null);
                         docSlotCount++;
                         // hasNonNull stays false: null slots do not produce a binary dv blob.
@@ -1116,7 +1123,7 @@ public class IpFieldMapper extends FieldMapper {
                 context.addIgnoredField(fieldType().name());
                 if (storeIgnored) {
                     // Save a copy of the field so synthetic source can load it
-                    FallbackPostMapper.capture(context, fullPath(), FallbackPostMapper.Reason.MALFORMED);
+                    FallbackPostMapper.captureMalformed(context, fullPath(), offsetsFieldName, docValuesParameters.multiValue());
                 }
                 return;
             } else {
@@ -1128,16 +1135,17 @@ public class IpFieldMapper extends FieldMapper {
         }
         if (fieldType().usesArrayOrderBinaryDocValues()) {
             // In-order path: non-null values are recorded in indexValue (in document order); here we record null slots so their position
-            // is preserved. Non-null values record no slot here as they are already recorded above.
-            if (address == null) {
+            // is preserved. Non-null values record no slot here as they are already recorded above. A null that is not an element of
+            // the field's own array has no position to preserve and is the field being absent; see keepsNullSlot.
+            if (address == null && MultiValuedBinaryDocValuesField.keepsNullSlot(context, indexSettings.getMode())) {
                 MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.recordNull(context.doc(), fieldType().name());
             }
         } else if (FieldArrayContext.shouldRecordOffsets(context, offsetsFieldName, docValuesParameters.multiValue())) {
             if (address != null) {
                 BytesRef sortableValue = address.binaryValue();
-                context.getOffSetContext().recordOffset(offsetsFieldName, sortableValue);
+                context.getOffSetContext().recordOffset(offsetsFieldName, sortableValue, OFFSETS_FALLBACK);
             } else {
-                context.getOffSetContext().recordNull(offsetsFieldName);
+                context.getOffSetContext().recordNull(context, offsetsFieldName, OFFSETS_FALLBACK);
             }
         }
     }

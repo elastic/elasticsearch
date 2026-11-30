@@ -2153,15 +2153,15 @@ public class VerifierTests extends AnalyzerTestCase {
                    (where true)
             | where match(t, "cat")
             """);
-        // an explicit null column is the same shape, and equally empty
-        fullText().query("""
+        // an explicit null column is null-typed, and nothing widens it to the merged type, so it conflicts on data type
+        fullText().error("""
             from test
             | fork (eval t = to_text(concat(title, body), {"analyzer": "whitespace"}))
                    (eval t = null)
             | where match(t, "cat")
-            """);
-        // ... but only in this order. A null-typed branch coming first represents the column in the merged output
-        // and nothing widens it, so the populated branch conflicts on data type before the analyzers are compared.
+            """, containsString("Column [t] has conflicting data types in FORK branches: [NULL] and [TEXT]"));
+        // ... in either order. A null-typed branch coming first represents the column in the merged output, so it is
+        // the populated branch that is reported.
         fullText().error("""
             from test
             | fork (eval t = null)
@@ -4020,7 +4020,7 @@ public class VerifierTests extends AnalyzerTestCase {
     }
 
     private static int filledColumns(LogicalPlan plan) {
-        return plan.collect(FillNull.class).stream().mapToInt(fillNull -> fillNull.fields().size()).sum();
+        return plan.collect(FillNull.class).stream().mapToInt(fillNull -> fillNull.fillAliases().size()).sum();
     }
 
     private static String fillNullLimitError(int filled, int limit) {
@@ -4096,6 +4096,43 @@ public class VerifierTests extends AnalyzerTestCase {
         fullText().query("from test | FILLNULL \"\" ON title | where title : \"data\"");
     }
 
+    public void testFillNullThenToTextAnalyzerOnAFilledColumn() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        fullText().query("from test | FILLNULL \"x\" ON title | eval t = to_text(title, {\"analyzer\": \"whitespace\"})");
+        fullText().query("from test | rename title as m | FILLNULL \"x\" ON m | eval t = to_text(m, {\"analyzer\": \"whitespace\"})");
+    }
+
+    public void testFillNullThenFullTextAfterLimitIsRuntimeSearch() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        fullText().query("from test | limit 10 | FILLNULL \"\" ON title | where match(title, \"data\")");
+        fullText().query("from test | mv_expand title | FILLNULL \"\" ON title | where title : \"data\"");
+    }
+
+    public void testFillNullThenFullTextOnAFilledLookupFieldIsRuntimeSearch() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        fullText().addLanguagesLookup().query("""
+            from test
+            | eval language_code = 1
+            | lookup join languages_lookup on language_code
+            | FILLNULL "" ON language_name
+            | where match(language_name, "English")""");
+        fullText().addLanguagesLookup().query("""
+            from test
+            | eval language_code = 1
+            | lookup join languages_lookup on language_code
+            | rename language_name as ln
+            | FILLNULL "" ON ln
+            | where match(ln, "English")""");
+    }
+
+    public void testFillNullThenTimeSeriesGroupingByAFilledMetric() {
+        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        tsdb().query(
+            "TS test | FILLNULL 0 ON network.connections | STATS avg(rate(network.bytes_in)) BY bucket(@timestamp, 1 minute), "
+                + "network.connections"
+        );
+    }
+
     public void testFullTextFunctionsInStats() {
         checkFullTextFunctionsInStats("match(title, \"Meditation\")");
         checkFullTextFunctionsInStats("title : \"Meditation\"");
@@ -4103,6 +4140,56 @@ public class VerifierTests extends AnalyzerTestCase {
         checkFullTextFunctionsInStats("kql(\"title: Meditation\")");
         checkFullTextFunctionsInStats("match_phrase(title, \"Meditation\")");
         checkFullTextFunctionsInStats("knn(vector, [0, 1, 2])");
+    }
+
+    /**
+     * A full-text function in the filter of an aggregate function is evaluated by the aggregation, against the Lucene document
+     * of each row. With more aggregate functions that don't share the filter it can't be turned into a {@code WHERE}, so it must
+     * be rejected after the commands that make the aggregation run on rows no longer tied to a document.
+     */
+    public void testFullTextFunctionsInStatsFilterAfterCommands() {
+        checkFullTextFunctionsInStatsFilterAfterCommands("MATCH", "function", "match(title, \"Meditation\")");
+        checkFullTextFunctionsInStatsFilterAfterCommands(":", "operator", "title : \"Meditation\"");
+        checkFullTextFunctionsInStatsFilterAfterCommands("QSTR", "function", "qstr(\"title: Meditation\")");
+        checkFullTextFunctionsInStatsFilterAfterCommands("KQL", "function", "kql(\"title: Meditation\")");
+        checkFullTextFunctionsInStatsFilterAfterCommands("MATCH_PHRASE", "function", "match_phrase(title, \"Meditation\")");
+        checkFullTextFunctionsInStatsFilterAfterCommands("KNN", "function", "knn(vector, [0, 1, 2])");
+
+        // QSTR and KQL have no field to tell that the rows are not read from an index
+        for (String function : List.of("QSTR", "KQL")) {
+            String stats = " | stats c = max(id) where " + function + "(\"title: Meditation\"), d = count(*)";
+            String error = "[" + function + "] function cannot be used after ";
+            fullText().error("row title = \"Meditation\", id = 1" + stats, containsString(error + "ROW"));
+            // a filter shared by all the aggregate functions can be pushed into the branches, the optimized plan tells
+            fullText().query("from test | fork (where id > 0) (where id > 1)" + stats);
+        }
+    }
+
+    private void checkFullTextFunctionsInStatsFilterAfterCommands(String functionName, String functionType, String functionInvocation) {
+        String stats = " | stats c = max(id) where " + functionInvocation + ", d = count(*)";
+        String error = "[" + functionName + "] " + functionType + " cannot be used after ";
+        String fieldName = "KNN".equals(functionName) ? "vector" : "title";
+
+        fullText().error("from test | limit 10" + stats, containsString(error + "LIMIT"));
+        fullText().error("from test | sort id | limit 10" + stats, containsString(error + "LIMIT"));
+        fullText().error("from test | limit 1 by id" + stats, containsString(error + "LIMIT"));
+        fullText().error("from test | stats id = max(id) by " + fieldName + stats, containsString(error + "STATS"));
+        // a command that runs on the coordinator is left to the optimized plan: a filter can be pushed below some of them
+        fullText().query("from test | change_point id on id" + stats);
+        // the filter doesn't have to be the only one
+        fullText().error(
+            "from test | limit 10 | stats c = max(id) where " + functionInvocation + ", d = count(*) where id > 10",
+            containsString(error + "LIMIT")
+        );
+
+        // these commands only stop a WHERE from being pushed to Lucene, the rows are still tied to their documents
+        fullText().query("from test | mv_expand id" + stats);
+        fullText().query("from test | eval x = id + 1" + stats);
+        fullText().query("from test | keep id, title, vector" + stats);
+        fullText().query("from test | where id > 10 | sort id" + stats);
+        if (EsqlCapabilities.Cap.INLINE_STATS.isEnabled()) {
+            fullText().query("from test | inline stats m = max(id) by category" + stats);
+        }
     }
 
     public void testDecayArgs() {
@@ -4614,6 +4701,35 @@ public class VerifierTests extends AnalyzerTestCase {
         assertInvalidEmbeddingSecondArgument("EMBEDDING");
     }
 
+    public void testEmbeddingFunctionNonFoldableArguments() {
+        assumeTrue("Embedding function must be enabled", EsqlCapabilities.Cap.EMBEDDING_FUNCTION.isEnabled());
+        defaultAnalyzer().addInferenceResolution(EMBEDDING_INFERENCE_ID, TaskType.EMBEDDING)
+            .error(
+                "from test | EVAL embedding = EMBEDDING(first_name, ?)",
+                equalTo("1:30: first argument of [EMBEDDING(first_name, ?)] must be a constant, received [first_name]"),
+                EMBEDDING_INFERENCE_ID
+            );
+
+        defaultAnalyzer().error(
+            "from test | EVAL embedding = EMBEDDING(?, first_name)",
+            equalTo("1:30: second argument of [EMBEDDING(?, first_name)] must be a constant, received [first_name]"),
+            "query text"
+        );
+
+        defaultAnalyzer().addInferenceResolution(EMBEDDING_INFERENCE_ID, TaskType.EMBEDDING)
+            .error(
+                "row text = \"My text value\" | EVAL embedding = EMBEDDING(text, ?)",
+                equalTo("1:47: first argument of [EMBEDDING(text, ?)] must be a constant, received [text]"),
+                EMBEDDING_INFERENCE_ID
+            );
+
+        defaultAnalyzer().error(
+            "row id = \"my-inference-id\" | EVAL embedding = EMBEDDING(?, id)",
+            equalTo("1:47: second argument of [EMBEDDING(?, id)] must be a constant, received [id]"),
+            "query text"
+        );
+    }
+
     private void assertInvalidEmbeddingFirstArgument(String functionName, String inferenceId, TaskType taskType) {
         defaultAnalyzer().addInferenceResolution(inferenceId, taskType)
             .error(
@@ -4680,16 +4796,12 @@ public class VerifierTests extends AnalyzerTestCase {
 
         TestAnalyzer analyzer = defaultAnalyzer().addInferenceResolution(EMBEDDING_INFERENCE_ID, TaskType.EMBEDDING);
         analyzer.query("""
-            row text = "My text value"
-            | EVAL embedding = EMBEDDING(text, ?)
-            """, EMBEDDING_INFERENCE_ID);
-        analyzer.query("""
             from test
             | EVAL embedding = EMBEDDING(CONCAT("hello", "world"), ?)
             """, EMBEDDING_INFERENCE_ID);
         analyzer.query("""
-            row text = "My text value"
-            | EVAL embedding = EMBEDDING(text, CONCAT("embedding-", "inference-id"))
+            from test
+            | EVAL embedding = EMBEDDING("My text value", CONCAT("embedding-", "inference-id"))
             """);
     }
 
@@ -4872,6 +4984,72 @@ public class VerifierTests extends AnalyzerTestCase {
                 )
             )
         );
+    }
+
+    /**
+     * A {@code FORK} between the time-series source and the first aggregation is not supported. It used to fail later in the planner
+     * with "optimized incorrectly due to missing references [_tsid]".
+     * See <a href="https://github.com/elastic/elasticsearch/issues/160269">#160269</a>.
+     */
+    public void testForkBeforeTSStatsNotAllowed() {
+        assumeTrue("requires FORK before TS STATS check", EsqlCapabilities.Cap.TS_FORK_BEFORE_STATS_NOT_SUPPORTED.isEnabled());
+        tsdb().addK8s()
+            .error(
+                "TS k8s | FORK (WHERE cluster == \"prod\") (WHERE cluster != \"prod\") | STATS m = MAX(network.total_bytes_in) BY cluster",
+                equalTo(
+                    "1:10: fork [FORK (WHERE cluster == \"prod\") (WHERE cluster != \"prod\")] in the time-series before the first "
+                        + "aggregation [STATS m = MAX(network.total_bytes_in) BY cluster] is not supported"
+                )
+            );
+
+        for (String stats : List.of(
+            "STATS r = SUM(RATE(network.total_bytes_in)) BY cluster",
+            "STATS m = MAX(network.cost) BY WITHOUT(pod)",
+            "STATS m = MAX(network.cost) BY _tsid"
+        )) {
+            tsdb().addK8s()
+                .error(
+                    "TS k8s METADATA _tsid | FORK (WHERE cluster == \"prod\") (WHERE cluster != \"prod\") | KEEP * | " + stats,
+                    containsString("in the time-series before the first aggregation [" + stats + "] is not supported")
+                );
+        }
+
+        // a FORK deeper below the aggregation, under other commands
+        tsdb().addK8s().error("""
+            TS k8s
+            | WHERE network.cost > 0
+            | EVAL c = TO_STRING(cluster)
+            | FORK (WHERE c == "prod") (WHERE c != "prod")
+            | EVAL d = 1
+            | KEEP *
+            | STATS m = MAX(network.cost) BY c""", containsString("4:3: fork [FORK (WHERE c == \"prod\") (WHERE c != \"prod\")]"));
+
+        // a FORK on the main side of an IN subquery
+        tsdb().addK8s().error("""
+            TS k8s
+            | FORK (WHERE cluster == "prod") (WHERE cluster != "prod")
+            | WHERE cluster IN (TS k8s | STATS m = MAX(network.cost) BY cluster | KEEP cluster)
+            | STATS m = MAX(network.cost) BY cluster""", containsString("2:3: fork [FORK (WHERE cluster == \"prod\")"));
+
+        // a FORK before the first aggregation of the TS query inside an IN subquery
+        tsdb().addK8s().error("""
+            TS k8s
+            | WHERE cluster IN (TS k8s | FORK (WHERE pod == "one") (WHERE pod != "one") | STATS m = MAX(network.cost) BY cluster
+                                | KEEP cluster)
+            | STATS m = MAX(network.cost) BY cluster""", containsString("2:30: fork [FORK (WHERE pod == \"one\") (WHERE pod != \"one\")]"));
+
+        // a FORK after the first aggregation, or with the aggregations inside its branches, is fine
+        tsdb().addK8s().query("TS k8s | STATS m = MAX(network.total_bytes_in) BY cluster | FORK (WHERE m > 0) (WHERE m <= 0)");
+        tsdb().addK8s().query("""
+            TS k8s
+            | FORK (STATS m = MAX(network.total_bytes_in) BY cluster) (STATS m = MIN(network.total_bytes_in) BY cluster)
+            | STATS x = MAX(m) BY cluster""");
+
+        // a FORK inside an IN subquery that is not time-series does not affect the main TS aggregation
+        tsdb().addK8s().query("""
+            TS k8s
+            | WHERE cluster IN (FROM k8s | FORK (WHERE pod == "one") (WHERE pod != "one") | KEEP cluster)
+            | STATS m = MAX(network.cost) BY cluster""");
     }
 
     public void testMvExpandBeforeTSStatsNotAllowed() {
@@ -5151,6 +5329,18 @@ public class VerifierTests extends AnalyzerTestCase {
                     + values.get(j).v2()
                     + "]";
                 tsdb().error(query, containsString(expected));
+            }
+        }
+    }
+
+    /** METRICS_INFO and TS_INFO return a row per metric or time series: there is no document to run a Lucene query against. */
+    public void testFullTextInStatsFilterAfterMetricsInfo() {
+        for (String command : List.of("METRICS_INFO", "TS_INFO")) {
+            for (String function : List.of("QSTR", "KQL")) {
+                k8s().error(
+                    "TS k8s | " + command + " | STATS c = COUNT(*) WHERE " + function + "(\"metric_name: network\"), d = COUNT(*)",
+                    containsString("[" + function + "] function cannot be used after " + command)
+                );
             }
         }
     }

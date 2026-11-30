@@ -138,6 +138,7 @@ public class MapperFeatures implements FeatureSpecification {
     public static final NodeFeature DOC_VALUES_ON_FAILURE = new NodeFeature("mapper.doc_values.on_failure");
     public static final NodeFeature DOC_VALUES_TOP_LEVEL_ATTRIBUTES = new NodeFeature("mapper.doc_values.top_level_attributes");
     public static final NodeFeature COLUMNAR_BARE_NULL_IS_ABSENCE = new NodeFeature("mapper.columnar.bare_null_is_absence");
+    public static final NodeFeature FLATTENED_COLUMNAR_ROOT_VALUES = new NodeFeature("mapper.flattened.columnar_root_values");
     public static final NodeFeature DENSE_VECTOR_DYNAMIC_TEMPLATE_NESTED_OBJECT_FIX = new NodeFeature(
         "mapper.dense_vector.dynamic_template_nested_object_fix"
     );
@@ -193,6 +194,13 @@ public class MapperFeatures implements FeatureSpecification {
     );
     public static final NodeFeature BBQ_DISK_UPDATABLE_AUTO_CALIBRATE = new NodeFeature(
         "mapper.dense_vector.bbq_disk.updatable_auto_calibrate"
+    );
+    /**
+     * Arrays whose encoded offsets exceed the sorted doc values limit are stored in {@code _ignored_source} instead of failing
+     * the document.
+     */
+    public static final NodeFeature OVERSIZED_ARRAY_OFFSETS_IGNORED_SOURCE_FALLBACK = new NodeFeature(
+        "mapper.oversized_array_offsets_ignored_source_fallback"
     );
 
     @Override
@@ -305,6 +313,7 @@ public class MapperFeatures implements FeatureSpecification {
             DOC_VALUES_ON_FAILURE,
             DOC_VALUES_TOP_LEVEL_ATTRIBUTES,
             COLUMNAR_BARE_NULL_IS_ABSENCE,
+            FLATTENED_COLUMNAR_ROOT_VALUES,
             DISK_BBQ_STABLE_FORMAT_SELECTION,
             PUT_MAPPING_NO_TYPES_CHECK,
             MAPPING_LIMIT_CHECKS_AT_PARSE_TIME,
@@ -312,7 +321,8 @@ public class MapperFeatures implements FeatureSpecification {
             FIX_SORTED_NUMERIC_WITH_OFFSETS_EMPTY_ARRAY,
             MULTI_VALUED_BINARY_INDEX_SORT_SPARSE_FIX,
             RANGE_DOCVALUE_FIELDS_FIX,
-            TEXT_FIELD_DOC_VALUES_WITHOUT_FEATURE_FLAG
+            TEXT_FIELD_DOC_VALUES_WITHOUT_FEATURE_FLAG,
+            OVERSIZED_ARRAY_OFFSETS_IGNORED_SOURCE_FALLBACK
         );
     }
 }

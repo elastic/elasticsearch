@@ -1,0 +1,158 @@
+###########################################################
+# These tests were created specifically to satisfy the needs
+# of the docs, and the esql-decay-scoring.md guide in particular.
+# The tagged queries and results are rendered into the guide by
+# CommandDocsTests, so keep them readable.
+###########################################################
+
+decaySalary
+required_capability: fn_decay_ga_fixes
+
+// tag::decaySalary[]
+FROM employees
+| EVAL score = ROUND(DECAY(salary, 50000, 10000), 3) // A salary 10,000 away from 50,000 scores 0.5
+| SORT score DESC, emp_no
+| KEEP emp_no, salary, score
+| LIMIT 3
+// end::decaySalary[]
+;
+
+// tag::decaySalary-result[]
+emp_no:integer | salary:integer | score:double
+10046          | 50064          | 0.997
+10081          | 50128          | 0.994
+10082          | 49818          | 0.991
+// end::decaySalary-result[]
+;
+
+decayCurves
+required_capability: fn_decay_ga_fixes
+
+// tag::decayCurves[]
+ROW distance = [0, 5, 10, 15, 20, 30]
+| MV_EXPAND distance
+| EVAL linear = ROUND(DECAY(distance, 0, 10), 3),
+       exp = ROUND(DECAY(distance, 0, 10, {"type": "exp"}), 3),
+       gauss = ROUND(DECAY(distance, 0, 10, {"type": "gauss"}), 3)
+// end::decayCurves[]
+;
+
+// tag::decayCurves-result[]
+distance:integer | linear:double | exp:double | gauss:double
+0                | 1.0           | 1.0        | 1.0
+5                | 0.75          | 0.707      | 0.841
+10               | 0.5           | 0.5        | 0.5
+15               | 0.25          | 0.354      | 0.21
+20               | 0.0           | 0.25       | 0.063
+30               | 0.0           | 0.125      | 0.002
+// end::decayCurves-result[]
+;
+
+decayOffset
+required_capability: fn_decay_ga_fixes
+
+// tag::decayOffset[]
+ROW distance = [0, 5, 10, 15, 20]
+| MV_EXPAND distance
+| EVAL linear = ROUND(DECAY(distance, 0, 10, {"offset": 5}), 3)
+// end::decayOffset[]
+;
+
+// tag::decayOffset-result[]
+distance:integer | linear:double
+0                | 1.0
+5                | 1.0
+10               | 0.75
+15               | 0.5
+20               | 0.25
+// end::decayOffset-result[]
+;
+
+decayRecent
+required_capability: fn_decay_ga_fixes
+required_capability: metadata_score
+required_capability: match_function
+required_capability: routing_function_update
+
+// The three messages are one minute apart and match equally well, so only their age sets the boosted score.
+// tag::decayRecent[]
+FROM logs METADATA _score
+| WHERE MATCH(message, "cats")
+| EVAL recency = DECAY(@timestamp, TO_DATETIME("2023-10-23T13:57:01.544Z"), 1 minute, {"offset": 30 seconds}) // Use NOW() as the origin on live data
+| EVAL boosted = _score * recency
+| SORT boosted DESC
+| KEEP @timestamp, message, _score, recency, boosted
+// end::decayRecent[]
+;
+
+// tag::decayRecent-result[]
+@timestamp:date          | message:text           | _score:double      | recency:double | boosted:double
+2023-10-23T13:57:01.544Z | Running cats (cycle 3) | 0.7739119529724121 | 1.0            | 0.7739119529724121
+2023-10-23T13:56:01.544Z | Running cats (cycle 2) | 0.7739119529724121 | 0.75           | 0.5804339647293091
+2023-10-23T13:55:01.544Z | Running cats (cycle 1) | 0.7739119529724121 | 0.25           | 0.19347798824310303
+// end::decayRecent-result[]
+;
+
+decayNearby
+required_capability: fn_decay_ga_fixes
+
+// tag::decayNearby[]
+FROM airports
+| EVAL proximity = ROUND(DECAY(location, TO_GEOPOINT("POINT(2.3522 48.8566)"), "100km"), 3) // The longitude of Paris comes first
+| WHERE proximity > 0.1
+| SORT proximity DESC, abbrev
+| KEEP abbrev, name, proximity
+// end::decayNearby[]
+;
+
+// tag::decayNearby-result[]
+abbrev:keyword | name:text               | proximity:double
+ORY            | Paris Orly              | 0.93
+CDG            | Charles de Gaulle Int'l | 0.888
+XCR            | Châlons Vatry           | 0.325
+DOL            | St Gatien               | 0.154
+// end::decayNearby-result[]
+;
+
+decaySeveralFactors
+required_capability: fn_decay_ga_fixes
+
+// tag::decaySeveralFactors[]
+FROM airports
+| EVAL proximity = ROUND(DECAY(location, TO_GEOPOINT("POINT(2.3522 48.8566)"), "100km", {"type": "gauss"}), 3), // Halves the score at 100 km from Paris
+       importance = ROUND(DECAY(scalerank, 1, 4), 3) // Halves the score at a rank of 5
+| EVAL score = ROUND(proximity * importance, 3)
+| SORT score DESC, abbrev
+| KEEP abbrev, name, scalerank, proximity, importance, score
+| LIMIT 3
+// end::decaySeveralFactors[]
+;
+
+// tag::decaySeveralFactors-result[]
+abbrev:keyword | name:text               | scalerank:integer | proximity:double | importance:double | score:double
+CDG            | Charles de Gaulle Int'l | 2                 | 0.966            | 0.875             | 0.845
+ORY            | Paris Orly              | 4                 | 0.987            | 0.625             | 0.617
+XCR            | Châlons Vatry           | 7                 | 0.283            | 0.25              | 0.071
+// end::decaySeveralFactors-result[]
+;
+
+decayMultivalued
+required_capability: fn_decay_ga_fixes
+
+// tag::decayMultivalued[]
+FROM employees
+| KEEP emp_no, salary_change
+| MV_EXPAND salary_change
+| STATS score = ROUND(MAX(DECAY(salary_change, 10, 5)), 3) BY emp_no
+| SORT score DESC NULLS LAST, emp_no
+| LIMIT 3
+// end::decayMultivalued[]
+;
+
+// tag::decayMultivalued-result[]
+score:double | emp_no:integer
+0.998        | 10078
+0.965        | 10011
+0.963        | 10075
+// end::decayMultivalued-result[]
+;

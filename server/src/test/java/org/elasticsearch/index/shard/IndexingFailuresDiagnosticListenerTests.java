@@ -236,6 +236,20 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
         assertThat(postIndexBatchFailure(Level.DEBUG, randomUserError()), nullValue());
     }
 
+    /**
+     * User errors on the single document path log at trace only, and never at debug or warn.
+     */
+    public void testPostIndexUserErrorLoggedAtTraceOnly() {
+        Level level = randomFrom(Level.TRACE, Level.DEBUG, Level.INFO, Level.WARN);
+        LogEvent event = postIndexFailure(level, randomUserError());
+        if (level == Level.TRACE) {
+            assertThat(event.getLevel(), equalTo(Level.TRACE));
+            assertThat(event.getMessage().getFormattedMessage(), startsWith("index-fail [1]"));
+        } else {
+            assertThat(event, nullValue());
+        }
+    }
+
     public void testPostIndexBatchRealErrorFirstLoggedAtWarn() {
         Exception realError = randomFrom(
             new RuntimeException("test exception"),
@@ -305,6 +319,36 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
             new VersionConflictEngineException(shardId, "[doc-0]", "explanation"),
             new IllegalArgumentException("Number of documents in the shard cannot exceed [1]; for more information, see [url]")
         );
+    }
+
+    /**
+     * Reports the failure through a randomly chosen single document overload: as a thrown exception or as a failed result.
+     */
+    private static LogEvent postIndexFailure(Level level, Exception failure) {
+        var previousLevel = testLogger1.getLevel();
+        try {
+            Loggers.setLevel(testLogger1, level);
+            var shardId = ShardId.fromString("[index][123]");
+            var mockShard = mock(IndexShard.class);
+            var shardRouting = TestShardRouting.newShardRouting(shardId, "node-id", true, ShardRoutingState.STARTED);
+            when(mockShard.routingEntry()).thenReturn(shardRouting);
+            when(mockShard.getOperationPrimaryTerm()).thenReturn(1L);
+            when(mockShard.indexSettings()).thenReturn(INDEX_SETTINGS);
+            var listener = new IndexingFailuresDiagnosticListener(mockShard);
+            Engine.Index index = new Engine.Index(Uid.encodeId("doc_id"), 1, EngineTestCase.createParsedDoc("1", null));
+            appender.getLastEventAndReset();
+            if (randomBoolean()) {
+                listener.postIndex(shardId, index, failure);
+            } else {
+                Engine.IndexResult indexResult = mock(Engine.IndexResult.class);
+                when(indexResult.getResultType()).thenReturn(Engine.Result.Type.FAILURE);
+                when(indexResult.getFailure()).thenReturn(failure);
+                listener.postIndex(shardId, index, indexResult);
+            }
+            return appender.getLastEventAndReset();
+        } finally {
+            Loggers.setLevel(testLogger1, previousLevel);
+        }
     }
 
     private static LogEvent postIndexBatchFailure(Level level, Exception failure) {

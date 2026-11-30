@@ -373,7 +373,8 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
                     throw exception;
                 }
                 // we keep a single `String` per file name
-                assert file == fileInfo.name() || file == fileNamesSeenBeforeFileTable.get(file) : "file name [" + file + "] not deduplicated";
+                assert file == fileInfo.name() || file == fileNamesSeenBeforeFileTable.get(file)
+                    : "file name [" + file + "] not deduplicated";
                 fileInfosBuilder.add(fileInfo);
             }
             snapshots.add(new SnapshotFiles(entry.v1(), Collections.unmodifiableList(fileInfosBuilder), historyUUIDs.get(entry.v1())));

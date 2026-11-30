@@ -290,7 +290,7 @@ public final class FetchService {
             this.task = task;
             this.listener = listener;
             this.contexts = new ArrayList<>(request.shards().size());
-            this.part = searchService.queryScheduler().part(task.getParentTaskId(), task.getId());
+            this.part = searchService.queryPart(task);
             this.queryBlockFactory = blockFactory.newQueryFactory(part.breaker(), part.bigArrays(bigArrays));
         }
 

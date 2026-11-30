@@ -1742,17 +1742,11 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     // plan and pass it in reducePlan. We don't need any additional optimizations.
                     LocalPhysicalOptimization.DISABLED,
                     planTimeProfile,
-                    ActionListener.wrap(resp -> {
-                        // don't return until all pages are fetched
-                        externalSink.addCompletionListener(ActionListener.running(() -> {
-                            exchangeService.finishSinkHandler(externalId, null);
-                            reductionListener.onResponse(resp);
-                        }));
-                    }, e -> {
-                        LOGGER.debug("Error in node-level reduction", e);
-                        exchangeService.finishSinkHandler(externalId, e);
-                        reductionListener.onFailure(e);
-                    })
+                    nodeReduceListener(
+                        reductionListener,
+                        externalSink::addCompletionListener,
+                        e -> exchangeService.finishSinkHandler(externalId, e)
+                    )
                 );
                 parentListener.onResponse(null);
             } catch (Exception e) {
@@ -1763,6 +1757,40 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 parentListener.onFailure(e);
             }
         }
+    }
+
+    /**
+     * Completes {@code reduction} with the outcome of the node-level reduction, with what it did also when it fails.
+     *
+     * @param onPagesFetched adds a listener that completes once all the pages of the node are fetched
+     * @param finishSink     finishes the sink of the node, with the failure if there is one
+     */
+    static ComputeCompletionListener nodeReduceListener(
+        ComputeCompletionListener reduction,
+        Consumer<ActionListener<Void>> onPagesFetched,
+        Consumer<Exception> finishSink
+    ) {
+        return new ComputeCompletionListener() {
+            @Override
+            public void onResponse(DriverCompletionInfo info) {
+                try {
+                    // don't return until all pages are fetched
+                    onPagesFetched.accept(ActionListener.running(() -> {
+                        finishSink.accept(null);
+                        reduction.onResponse(info);
+                    }));
+                } catch (Exception e) {
+                    onFailure(e, info);
+                }
+            }
+
+            @Override
+            public void onFailure(Exception e, DriverCompletionInfo usage) {
+                LOGGER.debug("Error in node-level reduction", e);
+                finishSink.accept(e);
+                reduction.onFailure(e, usage);
+            }
+        };
     }
 
     /**

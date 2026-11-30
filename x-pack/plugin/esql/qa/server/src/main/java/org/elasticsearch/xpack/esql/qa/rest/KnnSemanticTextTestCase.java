@@ -50,7 +50,7 @@ public class KnnSemanticTextTestCase extends ESRestTestCase {
             | LIMIT 10
             """;
 
-        Map<String, Object> response = runEsqlQuery(knnQuery);
+        Map<String, Object> response = runEsqlQuery(knnQuery, true);
         List<Map<String, Object>> columns = (List<Map<String, Object>>) response.get("columns");
         assertThat(columns.size(), is(3));
         List<List<Object>> rows = (List<List<Object>>) response.get("values");
@@ -71,7 +71,7 @@ public class KnnSemanticTextTestCase extends ESRestTestCase {
             | LIMIT 10
             """;
 
-        ResponseException re = expectThrows(ResponseException.class, () -> runEsqlQuery(knnQuery));
+        ResponseException re = expectThrows(ResponseException.class, () -> runEsqlQuery(knnQuery, false));
         assertThat(re.getResponse().getStatusLine().getStatusCode(), is(BAD_REQUEST.getStatus()));
         assertThat(re.getMessage(), containsString("[knn] queries are only supported on [dense_vector] fields"));
     }
@@ -85,7 +85,7 @@ public class KnnSemanticTextTestCase extends ESRestTestCase {
             | LIMIT 10
             """;
 
-        ResponseException re = expectThrows(ResponseException.class, () -> runEsqlQuery(knnQuery));
+        ResponseException re = expectThrows(ResponseException.class, () -> runEsqlQuery(knnQuery, false));
         assertThat(re.getResponse().getStatusLine().getStatusCode(), is(BAD_REQUEST.getStatus()));
         assertThat(re.getMessage(), containsString("Field [sparse_semantic] requires an embedding or text embedding model"));
     }
@@ -147,9 +147,9 @@ public class KnnSemanticTextTestCase extends ESRestTestCase {
         CsvTestsDataLoader.deleteInferenceEndpoint(client(), "test_sparse_inference");
     }
 
-    private Map<String, Object> runEsqlQuery(String query) throws IOException {
+    private Map<String, Object> runEsqlQuery(String query, boolean allowPartialResults) throws IOException {
         // Partial results hide shard failures when empty shards succeed.
-        RestEsqlTestCase.RequestObjectBuilder builder = requestObjectBuilder().query(query).allowPartialResults(false);
+        RestEsqlTestCase.RequestObjectBuilder builder = requestObjectBuilder().query(query).allowPartialResults(allowPartialResults);
         return runEsqlSync(builder, new AssertWarnings.NoWarnings(), profileLogger);
     }
 }

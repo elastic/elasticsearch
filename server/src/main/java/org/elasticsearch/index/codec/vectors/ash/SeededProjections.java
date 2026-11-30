@@ -33,6 +33,9 @@ final class SeededProjections {
 
     private record Key(int originalDim, int nDims, long seed) {}
 
+    // the namespace of the name-based ids of seeded projections, so that they are not the ids of other names
+    private static final UUID ID_NAMESPACE = UUID.fromString("a2ae795e-8054-4f07-a9b6-1d78b2b70f64");
+
     private static final ConcurrentHashMap<Key, Shared<float[]>> W_T = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Key, Shared<AshQueryProjection>> QUERY_PROJECTIONS = new ConcurrentHashMap<>();
 
@@ -40,11 +43,13 @@ final class SeededProjections {
 
     /**
      * Returns the id of the seeded projection of the given shape and seed: a name-based (version 3) UUID, the same for
-     * every segment and node, so that segments using the projection can be recognized as sharing it.
+     * every segment and node, so that segments using the projection can be recognized as sharing it. As RFC 9562 defines
+     * version 3, it is the MD5 hash of a namespace id followed by the name, here the shape and seed.
      */
     static UUID id(int originalDim, int nDims, long seed) {
-        ByteBuffer name = ByteBuffer.allocate(Integer.BYTES * 3 + Long.BYTES)
-            .putInt(0x41534853) // "ASHS", so that the id is not one of another name-based UUID of the same bytes
+        ByteBuffer name = ByteBuffer.allocate(Long.BYTES * 2 + Integer.BYTES * 2 + Long.BYTES)
+            .putLong(ID_NAMESPACE.getMostSignificantBits())
+            .putLong(ID_NAMESPACE.getLeastSignificantBits())
             .putInt(originalDim)
             .putInt(nDims)
             .putLong(seed);
@@ -75,7 +80,6 @@ final class SeededProjections {
      * {@link AshUtils#randomGaussians} or {@link AshUtils#orthonormalizeRows}, requires a new format version.
      */
     private static float[] generate(Key key, TaskExecutor executor) {
-        // orthonormalizeRows orthonormalizes rows, so it produces W^T (nDims x originalDim)
         float[] wT = AshUtils.randomGaussians(new Random(key.seed()), key.originalDim() * key.nDims());
         AshUtils.orthonormalizeRows(wT, key.originalDim(), key.nDims(), executor);
         return wT;
@@ -87,19 +91,25 @@ final class SeededProjections {
     }
 
     /**
-     * The value of one key, generated under this key's lock rather than the map's, so that generating it does not hold up
-     * lookups of other keys.
+     * The value of one key. Looking up a cached value takes no lock; generating one does, under this key's lock rather than
+     * the map's, so that generating it does not hold up lookups of other keys, and it is generated once.
      */
     private static final class Shared<V> {
-        private WeakReference<V> value = new WeakReference<>(null);
+        private volatile WeakReference<V> value = new WeakReference<>(null);
 
-        synchronized V get(Supplier<V> generator) {
+        V get(Supplier<V> generator) {
             V v = value.get();
-            if (v == null) {
-                v = generator.get();
-                value = new WeakReference<>(v);
+            if (v != null) {
+                return v;
             }
-            return v;
+            synchronized (this) {
+                v = value.get();
+                if (v == null) {
+                    v = generator.get();
+                    value = new WeakReference<>(v);
+                }
+                return v;
+            }
         }
     }
 }

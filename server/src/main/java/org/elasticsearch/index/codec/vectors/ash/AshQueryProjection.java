@@ -9,7 +9,6 @@
 
 package org.elasticsearch.index.codec.vectors.ash;
 
-import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.simdvec.ESVectorUtil;
 
 import java.util.Objects;
@@ -50,20 +49,21 @@ public final class AshQueryProjection {
      * Quantizes W^T row by row, as {@code readRow} supplies its rows in order, so that the float W^T need not be held in
      * memory: {@code readRow} fills the given buffer with the row of the given index.
      */
-    static <E extends Exception> AshQueryProjection quantize(
-        UUID id,
-        int originalDim,
-        int nDims,
-        CheckedBiConsumer<Integer, float[], E> readRow
-    ) throws E {
+    static <E extends Exception> AshQueryProjection quantize(UUID id, int originalDim, int nDims, RowReader<E> readRow) throws E {
         byte[] values = new byte[originalDim * nDims];
         float[] rowScales = new float[nDims];
         float[] row = new float[originalDim];
         for (int j = 0; j < nDims; j++) {
-            readRow.accept(j, row);
+            readRow.read(j, row);
             rowScales[j] = AshUtils.quantizeInt8(row, 0, originalDim, values, j * originalDim);
         }
         return new AshQueryProjection(id, originalDim, nDims, values, rowScales);
+    }
+
+    /** Fills {@code buffer} with the row of W^T of the given index. */
+    @FunctionalInterface
+    interface RowReader<E extends Exception> {
+        void read(int row, float[] buffer) throws E;
     }
 
     /** Returns the identity of W's content, see {@link AshProjectionMatrix}. */

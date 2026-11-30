@@ -207,7 +207,7 @@ public class AshProjectionMatrixTests extends ESTestCase {
         int nDims = 160;
         assertThat(nDims, greaterThan(AshUtils.ORTHONORMALIZE_BLOCK));
         AshProjectionMatrix seeded = seeded(originalDim, nDims, 42L);
-        assertThat(seeded.id(), equalTo(UUID.fromString("08fd6b50-199a-38f9-a091-5369c5f2bde0")));
+        assertThat(seeded.id(), equalTo(UUID.fromString("b05ce603-1141-3c55-a436-335a3ebb859b")));
         float[] wT = seeded.wT();
         int[] entries = {
             0,

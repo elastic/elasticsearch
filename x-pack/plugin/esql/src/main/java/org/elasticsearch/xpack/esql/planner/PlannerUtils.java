@@ -397,6 +397,20 @@ public class PlannerUtils {
         SearchStats searchStats,
         PlanTimeProfile planTimeProfile
     ) {
+        return localPlanWithLogical(plannerSettings, flags, configuration, foldCtx, plan, searchStats, planTimeProfile, true);
+    }
+
+    /** See {@link #localPlanWithLogical(PhysicalPlan, LocalLogicalPlanOptimizer, LocalPhysicalPlanOptimizer, PlanTimeProfile, boolean)}. */
+    public static LocalPlanResult localPlanWithLogical(
+        PlannerSettings plannerSettings,
+        EsqlFlags flags,
+        Configuration configuration,
+        FoldContext foldCtx,
+        PhysicalPlan plan,
+        SearchStats searchStats,
+        PlanTimeProfile planTimeProfile,
+        boolean captureLogicalPlan
+    ) {
         final var logicalOptimizer = new LocalLogicalPlanOptimizer(
             new LocalLogicalOptimizerContext(configuration, foldCtx, searchStats, flags)
         );

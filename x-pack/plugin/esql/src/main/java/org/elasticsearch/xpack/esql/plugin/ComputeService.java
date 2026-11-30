@@ -2290,6 +2290,7 @@ public class ComputeService {
                     logicalPlanJson = null;
                     approximationApplied = false;
                 } else {
+                    // The logical plan string only ends up in the profile, so skip rendering it otherwise.
                     var localPlanResult = PlannerUtils.localPlanWithLogical(
                         plannerSettings,
                         context.flags(),
@@ -2649,8 +2650,31 @@ public class ComputeService {
      * A remote sink that charges the pages it receives to the query through {@code part}.
      */
     RemoteSink newRemoteSink(Task task, String exchangeId, Transport.Connection connection, QueryScheduler.QueryPart part) {
+        return newRemoteSink(task, exchangeId, connection, part, false, false);
+    }
+
+    /**
+     * Same, with the shortcuts of
+     * {@link ExchangeService#newRemoteSink(Task, String, TransportService, Transport.Connection, BlockFactory, boolean, boolean)}.
+     */
+    RemoteSink newRemoteSink(
+        Task task,
+        String exchangeId,
+        Transport.Connection connection,
+        QueryScheduler.QueryPart part,
+        boolean inProcessIfLocal,
+        boolean sinkCreatedByCompute
+    ) {
         BlockFactory queryFactory = blockFactory.newQueryFactory(part.breaker(), part.bigArrays(bigArrays));
-        return exchangeService.newRemoteSink(task, exchangeId, transportService, connection, queryFactory);
+        return exchangeService.newRemoteSink(
+            task,
+            exchangeId,
+            transportService,
+            connection,
+            queryFactory,
+            inProcessIfLocal,
+            sinkCreatedByCompute
+        );
     }
 
     /**

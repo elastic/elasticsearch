@@ -426,7 +426,7 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
 
             case DOUBLE, COUNTER_DOUBLE -> new BlockArrowFormatter.AsFloat64(type);
 
-            case KEYWORD, TEXT -> new BlockArrowFormatter.BytesReFormatter(type, MinorType.VARCHAR);
+            case KEYWORD, TEXT -> new BlockArrowFormatter.BytesRefFormatter(type, MinorType.VARCHAR);
 
             case DATETIME -> new BlockArrowFormatter.AsInt64(type, MinorType.TIMESTAMPMILLI);
             case DATE_NANOS -> new BlockArrowFormatter.AsInt64(type, MinorType.TIMESTAMPNANO);
@@ -449,7 +449,7 @@ public class ArrowResponse implements ChunkedRestResponseBodyPart, Releasable {
             case DATE_RANGE -> BlockArrowFormatter.AsRange.dateRange(type);
             case DOUBLE_RANGE -> BlockArrowFormatter.AsRange.doubleRange(type);
 
-            case TSID_DATA_TYPE -> new BlockArrowFormatter.BytesReFormatter(type, MinorType.VARBINARY);
+            case TSID_DATA_TYPE -> new BlockArrowFormatter.BytesRefFormatter(type, MinorType.VARBINARY);
             case DENSE_VECTOR -> new BlockArrowFormatter.AsDenseVector(type);
 
             case AGGREGATE_METRIC_DOUBLE -> new BlockArrowFormatter.AsAggregateMetricDouble(type);

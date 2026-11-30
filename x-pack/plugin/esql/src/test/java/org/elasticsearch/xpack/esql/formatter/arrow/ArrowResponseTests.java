@@ -89,6 +89,7 @@ import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.ResponseValueUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
+import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.versionfield.Version;
 import org.junit.After;
 import org.junit.AfterClass;
@@ -1805,6 +1806,178 @@ public class ArrowResponseTests extends ESTestCase {
 
                 assertFalse(reader.loadNextBatch());
             }
+        }
+    }
+
+    public void testTransformedBytesRefSkipsConverterOnEmptyValues() {
+        AtomicInteger conversionCount = new AtomicInteger();
+        var formatter = new BlockArrowFormatter.TransformedBytesRef(DataType.KEYWORD, Types.MinorType.VARCHAR, (value, scratch) -> {
+            assertTrue("Converter should not be called for zero-length values", value.length > 0);
+            conversionCount.incrementAndGet();
+            return value;
+        });
+
+        BytesRefBlock singleValued;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(4)) {
+            singleValued = builder.appendBytesRef(new BytesRef())
+                .appendBytesRef(new BytesRef("a"))
+                .appendNull()
+                .appendBytesRef(new BytesRef())
+                .build();
+        }
+        BytesRefBlock multivalued;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(4)) {
+            builder.beginPositionEntry()
+                .appendBytesRef(new BytesRef())
+                .appendBytesRef(new BytesRef("a"))
+                .appendBytesRef(new BytesRef())
+                .endPositionEntry();
+            builder.beginPositionEntry().appendBytesRef(new BytesRef()).appendBytesRef(new BytesRef()).endPositionEntry();
+            builder.appendNull();
+            builder.appendBytesRef(new BytesRef());
+            multivalued = builder.build();
+        }
+
+        try (singleValued; multivalued) {
+            assertFieldNodes(formatter, singleValued, false, new ArrowFieldNode(4, 1));
+            assertEquals(1, conversionCount.get());
+
+            assertFieldNodes(formatter, multivalued, true, new ArrowFieldNode(4, 1), new ArrowFieldNode(6, 0));
+            assertEquals(2, conversionCount.get());
+        }
+    }
+
+    public void testIpAndVersionEmptyBytesRefPassedThroughUnconverted() throws IOException {
+        BytesRef ipv4 = StringUtils.parseIP("192.0.2.1");
+        byte[] expectedIpv4 = new byte[] { (byte) 192, 0, 2, 1 };
+        BytesRef version = new Version("1.2.3").toBytesRef();
+
+        // Single-valued
+        BytesRefBlock singleIp;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(3)) {
+            singleIp = builder.appendBytesRef(new BytesRef()).appendBytesRef(ipv4).appendNull().build();
+        }
+        BytesRefBlock singleVersion;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(3)) {
+            singleVersion = builder.appendBytesRef(new BytesRef()).appendBytesRef(version).appendNull().build();
+        }
+        ArrowResponse singleResponse = new ArrowResponse(
+            List.of(new ArrowResponse.Column(DataType.IP, "ip"), new ArrowResponse.Column(DataType.VERSION, "version")),
+            List.of(new Page(singleIp, singleVersion))
+        );
+        try (
+            singleIp;
+            singleVersion;
+            ReleasableBytesReference bytes = serializeBlocksDirectly(singleResponse);
+            ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+            VectorSchemaRoot root = reader.getVectorSchemaRoot()
+        ) {
+            assertFieldNodes(ArrowResponse.ESQL_FORMATTERS.get(DataType.IP), singleIp, false, new ArrowFieldNode(3, 1));
+            assertFieldNodes(ArrowResponse.ESQL_FORMATTERS.get(DataType.VERSION), singleVersion, false, new ArrowFieldNode(3, 1));
+
+            assertTrue(reader.loadNextBatch());
+            VarBinaryVector ipVector = (VarBinaryVector) root.getVector("ip");
+            assertEquals(3, ipVector.getValueCount());
+            assertEquals(1, ipVector.getNullCount());
+            assertFalse(ipVector.isNull(0));
+            assertArrayEquals(new byte[0], ipVector.get(0));
+            assertFalse(ipVector.isNull(1));
+            assertArrayEquals(expectedIpv4, ipVector.get(1));
+            assertTrue(ipVector.isNull(2));
+
+            VarCharVector versionVector = (VarCharVector) root.getVector("version");
+            assertEquals(3, versionVector.getValueCount());
+            assertEquals(1, versionVector.getNullCount());
+            assertFalse(versionVector.isNull(0));
+            assertEquals("", new String(versionVector.get(0), StandardCharsets.UTF_8));
+            assertFalse(versionVector.isNull(1));
+            assertEquals("1.2.3", new String(versionVector.get(1), StandardCharsets.UTF_8));
+            assertTrue(versionVector.isNull(2));
+
+            assertFalse(reader.loadNextBatch());
+        }
+
+        // Multivalued
+        BytesRefBlock mvIp;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(4)) {
+            builder.beginPositionEntry().appendBytesRef(new BytesRef()).appendBytesRef(ipv4).endPositionEntry();
+            builder.beginPositionEntry().appendBytesRef(new BytesRef()).appendBytesRef(new BytesRef()).endPositionEntry();
+            builder.appendNull();
+            builder.appendBytesRef(new BytesRef());
+            mvIp = builder.build();
+        }
+        BytesRefBlock mvVersion;
+        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(4)) {
+            builder.beginPositionEntry().appendBytesRef(new BytesRef()).appendBytesRef(version).endPositionEntry();
+            builder.beginPositionEntry().appendBytesRef(new BytesRef()).appendBytesRef(new BytesRef()).endPositionEntry();
+            builder.appendNull();
+            builder.appendBytesRef(new BytesRef());
+            mvVersion = builder.build();
+        }
+        ArrowResponse mvResponse = new ArrowResponse(
+            List.of(new ArrowResponse.Column(DataType.IP, "ip"), new ArrowResponse.Column(DataType.VERSION, "version")),
+            List.of(new Page(mvIp, mvVersion))
+        );
+        try (
+            mvIp;
+            mvVersion;
+            ReleasableBytesReference bytes = serializeBlocksDirectly(mvResponse);
+            ArrowStreamReader reader = new ArrowStreamReader(bytes.streamInput(), ALLOCATOR);
+            VectorSchemaRoot root = reader.getVectorSchemaRoot()
+        ) {
+            assertFieldNodes(
+                ArrowResponse.ESQL_FORMATTERS.get(DataType.IP),
+                mvIp,
+                true,
+                new ArrowFieldNode(4, 1),
+                new ArrowFieldNode(5, 0)
+            );
+            assertFieldNodes(
+                ArrowResponse.ESQL_FORMATTERS.get(DataType.VERSION),
+                mvVersion,
+                true,
+                new ArrowFieldNode(4, 1),
+                new ArrowFieldNode(5, 0)
+            );
+
+            assertTrue(reader.loadNextBatch());
+            ListVector ipList = (ListVector) root.getVector("ip");
+            assertEquals(4, ipList.getValueCount());
+            assertEquals(1, ipList.getNullCount());
+            assertListLayout(ipList, 0, 2, 4, 4, 5);
+            assertFalse(ipList.isNull(0));
+            assertFalse(ipList.isNull(1));
+            assertTrue(ipList.isNull(2));
+            assertFalse(ipList.isNull(3));
+
+            VarBinaryVector ipData = (VarBinaryVector) ipList.getDataVector();
+            assertEquals(5, ipData.getValueCount());
+            assertEquals(0, ipData.getNullCount());
+            assertArrayEquals(new byte[0], ipData.get(0));
+            assertArrayEquals(expectedIpv4, ipData.get(1));
+            assertArrayEquals(new byte[0], ipData.get(2));
+            assertArrayEquals(new byte[0], ipData.get(3));
+            assertArrayEquals(new byte[0], ipData.get(4));
+
+            ListVector versionList = (ListVector) root.getVector("version");
+            assertEquals(4, versionList.getValueCount());
+            assertEquals(1, versionList.getNullCount());
+            assertListLayout(versionList, 0, 2, 4, 4, 5);
+            assertFalse(versionList.isNull(0));
+            assertFalse(versionList.isNull(1));
+            assertTrue(versionList.isNull(2));
+            assertFalse(versionList.isNull(3));
+
+            VarCharVector versionData = (VarCharVector) versionList.getDataVector();
+            assertEquals(5, versionData.getValueCount());
+            assertEquals(0, versionData.getNullCount());
+            assertEquals("", new String(versionData.get(0), StandardCharsets.UTF_8));
+            assertEquals("1.2.3", new String(versionData.get(1), StandardCharsets.UTF_8));
+            assertEquals("", new String(versionData.get(2), StandardCharsets.UTF_8));
+            assertEquals("", new String(versionData.get(3), StandardCharsets.UTF_8));
+            assertEquals("", new String(versionData.get(4), StandardCharsets.UTF_8));
+
+            assertFalse(reader.loadNextBatch());
         }
     }
 

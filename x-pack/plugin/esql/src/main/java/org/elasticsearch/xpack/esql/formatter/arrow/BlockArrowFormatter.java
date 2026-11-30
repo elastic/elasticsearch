@@ -457,13 +457,13 @@ abstract class BlockArrowFormatter {
     /**
      * Conversion of ByteRef blocks
      */
-    public static class BytesReFormatter extends BlockArrowFormatter {
+    public static class BytesRefFormatter extends BlockArrowFormatter {
 
-        BytesReFormatter(DataType esqlType, Types.MinorType minorType) {
+        BytesRefFormatter(DataType esqlType, Types.MinorType minorType) {
             super(esqlType, minorType);
         }
 
-        protected BytesReFormatter(DataType esqlType, Types.MinorType minorType, Map<String, String> extraMetadata) {
+        protected BytesRefFormatter(DataType esqlType, Types.MinorType minorType, Map<String, String> extraMetadata) {
             super(esqlType, minorType, extraMetadata);
         }
 
@@ -563,7 +563,7 @@ abstract class BlockArrowFormatter {
     /**
      * Conversion of ByteRefs where each value is itself converted to a different format.
      */
-    public static class TransformedBytesRef extends BytesReFormatter {
+    public static class TransformedBytesRef extends BytesRefFormatter {
 
         private final BiFunction<BytesRef, BytesRef, BytesRef> valueConverter;
 
@@ -617,15 +617,15 @@ abstract class BlockArrowFormatter {
                     int start = block.getFirstValueIndex(position);
                     int end = start + block.getValueCount(position);
                     if (end - start == 1) {
-                        BytesRef bytes = block.getBytesRef(start, scratch);
-                        if (bytes.length == 0) {
-                            if (emptyAsNull()) {
+                        if (emptyAsNull()) {
+                            BytesRef bytes = block.getBytesRef(start, scratch);
+                            if (bytes.length == 0) {
                                 builder.appendNull();
                             } else {
-                                builder.appendBytesRef(bytes);
+                                builder.appendBytesRef(valueConverter.apply(bytes, scratch));
                             }
                         } else {
-                            builder.appendBytesRef(valueConverter.apply(bytes, scratch));
+                            convertAndAppend(builder, block, start, scratch);
                         }
                     } else if (emptyAsNull()) {
                         appendNonEmptyMultivaluedPosition(builder, block, start, end, scratch);
@@ -721,7 +721,7 @@ abstract class BlockArrowFormatter {
      * Geometries stored as WKB in a {@code BytesRefBlock}, exposed as a variable-size binary vector tagged with the
      * <a href="https://geoarrow.org/extension-types.html#wkb">{@code geoarrow.wkb}</a> Arrow extension type.
      */
-    public static class AsGeoArrowWkb extends BytesReFormatter {
+    public static class AsGeoArrowWkb extends BytesRefFormatter {
         public static final String GEOARROW_WKB = "geoarrow.wkb";
 
         /**

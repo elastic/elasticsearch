@@ -572,19 +572,61 @@ public class SplitTargetService {
             State.StartSplitRpcComplete, State.Handoff, State.SearchShardsOnline, State.Split, State.SplitApplied, State.UnownedDataDeleted,
             State.Done, State.RecoveringInHandoff, State.RecoveringInSplit, State.StartSplitFailed, State.FailedInRecovery, State.Failed {
             // Corresponds to CLONE state of a target shard.
-            record Clone(StartSplitRetryState retryState, ActionListener<Void> recoveryListener) implements State {}
+            record Clone(StartSplitRetryState retryState, ActionListener<Void> recoveryListener) implements State {
+                @Override
+                public String toString() {
+                    return String.format(Locale.ROOT, "Clone {startTimeMillis=%d}", retryState.startedMillis);
+                }
+            }
 
             record ReadyForSplit(
                 StartSplitRetryState retryState,
                 ActionListener<Void> recoveryListener,
                 ActiveSourceShard activeSourceShard
-            ) implements State {}
+            ) implements State {
+                @Override
+                public String toString() {
+                    return String.format(
+                        Locale.ROOT,
+                        "ReadyForSplit {startTimeMillis=%d, activeSourceShard={node=%s, primaryTerm=%d}}",
+                        retryState.startedMillis,
+                        activeSourceShard.sourceShardNode.getName(),
+                        activeSourceShard.sourcePrimaryTerm
+                    );
+                }
+            }
 
-            record WaitingForHandoff(StartSplitRetryState retryState, ActiveSourceShard activeSourceShard) implements State {}
+            record WaitingForHandoff(StartSplitRetryState retryState, ActiveSourceShard activeSourceShard) implements State {
+                @Override
+                public String toString() {
+                    return String.format(
+                        Locale.ROOT,
+                        "WaitingForHandoff {startTimeMillis=%d, activeSourceShard={node=%s, primaryTerm=%d}}",
+                        retryState.startedMillis,
+                        activeSourceShard.sourceShardNode.getName(),
+                        activeSourceShard.sourcePrimaryTerm
+                    );
+                }
+            }
 
-            record HandoffReceived(ActiveSourceShard activeSourceShard, ActionListener<Void> handoffRpcListener) implements State {}
+            record HandoffReceived(ActiveSourceShard activeSourceShard, ActionListener<Void> handoffRpcListener) implements State {
+                @Override
+                public String toString() {
+                    return String.format(
+                        Locale.ROOT,
+                        "HandoffReceived {activeSourceShard={node=%s, primaryTerm=%d}}",
+                        activeSourceShard.sourceShardNode.getName(),
+                        activeSourceShard.sourcePrimaryTerm
+                    );
+                }
+            }
 
-            record StartSplitRpcComplete(ActionListener<Void> recoveryListener) implements State {}
+            record StartSplitRpcComplete(ActionListener<Void> recoveryListener) implements State {
+                @Override
+                public String toString() {
+                    return "StartSplitRpcComplete";
+                }
+            }
 
             // Corresponds to HANDOFF state of a target shard.
             record Handoff() implements State {}
@@ -616,11 +658,26 @@ public class SplitTargetService {
 
             record StartSplitFailed(StartSplitRetryState retryState, Exception exception, ActionListener<Void> recoveryListener)
                 implements
-                    State {}
+                    State {
+                @Override
+                public String toString() {
+                    return String.format(
+                        Locale.ROOT,
+                        "StartSplitFailed {startTimeMillis=%d, exception=%s}",
+                        retryState.startedMillis,
+                        exception
+                    );
+                }
+            }
 
             // We distinguish these failed states because the shard state is different
             // (it's not started during recovery) and failure handling is different as a result.
-            record FailedInRecovery(Exception exception, ActionListener<Void> recoveryListener) implements State {}
+            record FailedInRecovery(Exception exception, ActionListener<Void> recoveryListener) implements State {
+                @Override
+                public String toString() {
+                    return String.format(Locale.ROOT, "FailedInRecovery {exception=%s}", exception);
+                }
+            }
 
             /// @param destinationState next state that we attempted to transition to but failed
             record Failed(Exception exception, State destinationState) implements State {}

@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.NestedContainerField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
@@ -62,7 +63,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     public void testWhereBindsToANestedPredicate() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | WHERE NESTED_ANY(items.sku == \"a\")");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | WHERE NESTED_ANY(items.sku == \"a\")");
         NestedPredicate predicate = predicate(plan);
         assertThat(predicate.path(), equalTo("items"));
         assertThat(predicate.dataType(), equalTo(DataType.BOOLEAN));
@@ -70,14 +71,14 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     public void testEvalBindsToABooleanColumn() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | EVAL hit = NESTED_ANY(items.qty > 1) | KEEP id, hit");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | EVAL hit = NESTED_ANY(items.qty > 1) | KEEP id, hit");
         assertThat(names(plan.output()), contains("id", "hit"));
         assertThat(types(plan.output()), contains(DataType.KEYWORD, DataType.BOOLEAN));
         assertThat(predicate(plan).path(), equalTo("items"));
     }
 
     public void testOutputHasNoNestedScope() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | WHERE NESTED_ANY(items.sku == \"a\")");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | WHERE NESTED_ANY(items.sku == \"a\")");
         assertThat(names(plan.output()), hasItems("id"));
         assertThat(names(plan.output()), everyItem(not(startsWith(NestedScopeField.PREFIX))));
         plan.forEachDown(
@@ -94,17 +95,17 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     public void testCollectionFormBindsToANestedPredicate() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | EVAL hit = NESTED_ANY(items, true) | KEEP id, hit");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | EVAL hit = NESTED_ANY(items, true) | KEEP id, hit");
         assertThat(predicate(plan).path(), equalTo("items"));
     }
 
     public void testCollectionFormWithAPredicateOverTheCollection() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | WHERE NESTED_ANY(items, items.sku == \"a\")");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | WHERE NESTED_ANY(items, items.sku == \"a\")");
         assertThat(predicate(plan).path(), equalTo("items"));
     }
 
     public void testSeveralCallsOverDifferentCollections() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | WHERE NESTED_ANY(items.sku == \"a\") AND NESTED_ANY(events.start > 1)");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | WHERE NESTED_ANY(items.sku == \"a\") AND NESTED_ANY(events.start > 1)");
         List<String> paths = new ArrayList<>();
         plan.forEachExpressionDown(NestedPredicate.class, p -> paths.add(p.path()));
         assertThat(paths, contains("items", "events"));
@@ -258,7 +259,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
 
     public void testParentColumnBesideTheCallIsNotInTheBody() {
         NestedPredicate predicate = predicate(
-            nestedAnalyzer().query("FROM ne | WHERE id == \"1\" AND NESTED_ANY(items.sku == \"a\") | LIMIT 10")
+            nestedAnalyzer().statement("FROM ne | WHERE id == \"1\" AND NESTED_ANY(items.sku == \"a\") | LIMIT 10")
         );
         assertThat(predicate.inputs(), hasSize(1));
     }
@@ -286,13 +287,13 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
 
     public void testColumnWithAnotherNameDoesNotReplaceTheChild() {
         NestedPredicate predicate = predicate(
-            nestedAnalyzer().query("FROM ne | EVAL sku = \"z\" | WHERE NESTED_ANY(items.sku == \"a\") | LIMIT 10")
+            nestedAnalyzer().statement("FROM ne | EVAL sku = \"z\" | WHERE NESTED_ANY(items.sku == \"a\") | LIMIT 10")
         );
         assertThat(predicate.inputs(), hasSize(1));
     }
 
     public void testSpatialChildIsReadLikeAnyOtherColumn() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | WHERE NESTED_ANY(items.loc IS NOT NULL)");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | WHERE NESTED_ANY(items.loc IS NOT NULL)");
         assertThat(predicate(plan).inputs().stream().map(Attribute::dataType).toList(), equalTo(List.of(DataType.GEO_POINT)));
     }
 
@@ -318,7 +319,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     public void testCollectionOfALookupIndexIsRejected() {
-        nestedAnalyzer().error(
+        nestedAnalyzer(TransportVersionUtils.getPreviousVersion(NestedContainerField.VERSION)).error(
             "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | WHERE NESTED_ANY(items.qty > 1)",
             containsString("NESTED_ANY cannot read [items.qty] from a LOOKUP JOIN index")
         );
@@ -339,24 +340,24 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     public void testAssignmentLaterInTheSameEvalDoesNotReplaceTheChild() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | EVAL h = NESTED_ANY(items.sku == \"a\"), items.sku = \"z\" | KEEP id, h");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | EVAL h = NESTED_ANY(items.sku == \"a\"), items.sku = \"z\" | KEEP id, h");
         assertThat(predicate(plan).path(), equalTo("items"));
     }
 
     public void testUnrelatedAssignmentEarlierInTheSameEvalDoesNotReplaceTheChild() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | EVAL k = 1, h = NESTED_ANY(items.sku == \"a\") | KEEP id, h");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | EVAL k = 1, h = NESTED_ANY(items.sku == \"a\") | KEEP id, h");
         assertThat(predicate(plan).path(), equalTo("items"));
     }
 
     public void testNamedCollectionOfALookupIndexIsRejected() {
-        nestedAnalyzer().error(
+        nestedAnalyzer(TransportVersionUtils.getPreviousVersion(NestedContainerField.VERSION)).error(
             "FROM ne_orders | LOOKUP JOIN ne_lookup ON id | WHERE NESTED_ANY(items, true)",
             containsString("NESTED_ANY cannot read [items] from a LOOKUP JOIN index")
         );
     }
 
     public void testCollectionOfTheDrivingIndexAfterALookupJoin() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne | LOOKUP JOIN ne_lookup_note ON id | WHERE NESTED_ANY(items.sku == \"a\")");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | LOOKUP JOIN ne_lookup_note ON id | WHERE NESTED_ANY(items.sku == \"a\")");
         assertThat(predicate(plan).path(), equalTo("items"));
     }
 
@@ -385,7 +386,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     public void testCastOfConflictingChildReadsEachIndexsType() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne_types | WHERE NESTED_ANY(TO_LONG(items.v) == 1) | KEEP id");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne_types | WHERE NESTED_ANY(TO_LONG(items.v) == 1) | KEEP id");
         NestedPredicate predicate = predicate(plan);
         assertThat(predicate.path(), equalTo("items"));
         assertThat(predicate.relativePaths(), equalTo(List.of("v")));
@@ -400,12 +401,12 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     public void testSameCastOfConflictingChildIsReadOnce() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne_types | WHERE NESTED_ANY(TO_LONG(items.v) > 1 AND TO_LONG(items.v) < 5)");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne_types | WHERE NESTED_ANY(TO_LONG(items.v) > 1 AND TO_LONG(items.v) < 5)");
         assertThat(predicate(plan).inputs(), hasSize(1));
     }
 
     public void testCastOfConflictingChildInTheNestedCollectionForm() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne_types | WHERE NESTED_ANY(items, TO_LONG(items.v) == 1)");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne_types | WHERE NESTED_ANY(items, TO_LONG(items.v) == 1)");
         assertThat(predicate(plan).relativePaths(), equalTo(List.of("v")));
     }
 
@@ -417,7 +418,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     public void testSmallNumericChildIsWidenedLikeAnOrdinaryColumn() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne_types | WHERE NESTED_ANY(items.small > 1)");
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne_types | WHERE NESTED_ANY(items.small > 1)");
         assertThat(predicate(plan).inputs().stream().map(Attribute::dataType).toList(), equalTo(List.of(DataType.INTEGER)));
     }
 

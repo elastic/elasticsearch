@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.type.NestedContainerField;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
@@ -174,6 +175,34 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         assertThat(expand.paths(), empty());
     }
 
+    public void testALookupExpansionIsNotPrunedWhenNoChildColumnIsRead() {
+        LogicalPlan plan = lookupPlan("FROM ne_orders | LOOKUP JOIN ne_lookup ON id | NESTED_EXPAND items | KEEP id");
+        List<NestedExpand> expands = new ArrayList<>();
+        plan.forEachDown(NestedExpand.class, expands::add);
+        assertThat(expands.size(), equalTo(1));
+        assertThat(names(expands.getFirst().expanded()), contains("items.qty"));
+        assertThat(expands.getFirst().container() != null, equalTo(true));
+    }
+
+    public void testALookupExpansionIsNotPrunedWhenSomeChildColumnsAreRead() {
+        LogicalPlan plan = lookupPlan("FROM ne_orders | LOOKUP JOIN ne_lookup_two ON id | NESTED_EXPAND items | KEEP id, items.qty");
+        List<NestedExpand> expands = new ArrayList<>();
+        plan.forEachDown(NestedExpand.class, expands::add);
+        assertThat(expands.size(), equalTo(1));
+        assertThat(names(expands.getFirst().expanded()), containsInAnyOrder("items.qty", "items.sku"));
+        assertThat(expands.getFirst().container() != null, equalTo(true));
+    }
+
+    public void testALookupExpansionAfterARenameKeepsItsContainer() {
+        LogicalPlan plan = lookupPlan(
+            "FROM ne_orders | LOOKUP JOIN ne_lookup_two ON id | RENAME items AS i | NESTED_EXPAND i | KEEP id, i.qty, i.sku"
+        );
+        List<NestedExpand> expands = new ArrayList<>();
+        plan.forEachDown(NestedExpand.class, expands::add);
+        assertThat(expands.size(), equalTo(1));
+        assertThat(expands.getFirst().container() != null, equalTo(true));
+    }
+
     public void testChildOfAnyTypeIsAColumn() {
         LogicalPlan plan = nestedPlan("FROM ne | NESTED_EXPAND items | KEEP items.qty, items.loc");
         var project = as(plan, Project.class);
@@ -224,6 +253,10 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
 
     private LogicalPlan nestedPlan(String query) {
         return optimize(analyze(query));
+    }
+
+    private LogicalPlan lookupPlan(String query) {
+        return optimize(nestedAnalyzer(NestedContainerField.VERSION).query(query));
     }
 
     private String error(String query) {

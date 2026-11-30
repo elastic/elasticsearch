@@ -7,12 +7,16 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.apache.lucene.util.SetOnce;
+import org.elasticsearch.action.bulk.BatchIndexingEnabled;
+import org.elasticsearch.action.bulk.EscfBulkService;
+import org.elasticsearch.action.bulk.ShardBatchIndexer;
 import org.elasticsearch.cluster.metadata.DatasetMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata;
 import org.elasticsearch.cluster.metadata.ViewMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
@@ -87,6 +91,7 @@ import org.elasticsearch.xpack.esql.action.EsqlAsyncGetResultAction;
 import org.elasticsearch.xpack.esql.action.EsqlAsyncStopAction;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlGetQueryAction;
+import org.elasticsearch.xpack.esql.action.EsqlIntoDestinationAction;
 import org.elasticsearch.xpack.esql.action.EsqlListQueriesAction;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequestBuilder;
@@ -136,18 +141,24 @@ import org.elasticsearch.xpack.esql.datasources.dataset.RestPutDatasetAction;
 import org.elasticsearch.xpack.esql.datasources.dataset.TransportDeleteDatasetAction;
 import org.elasticsearch.xpack.esql.datasources.dataset.TransportGetDatasetAction;
 import org.elasticsearch.xpack.esql.datasources.dataset.TransportPutDatasetAction;
+import org.elasticsearch.xpack.esql.datasources.datasource.CloseDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.DataSourceService;
 import org.elasticsearch.xpack.esql.datasources.datasource.DeleteDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.GetDataSourceAction;
+import org.elasticsearch.xpack.esql.datasources.datasource.OpenDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.PutDataSourceAction;
+import org.elasticsearch.xpack.esql.datasources.datasource.RestCloseDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.RestDeleteDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.RestGetDataSourceAction;
+import org.elasticsearch.xpack.esql.datasources.datasource.RestOpenDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.RestPutDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.RestTestDataSourceConnectionAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.TestDataSourceConnectionAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.TestDataSourceNodeAction;
+import org.elasticsearch.xpack.esql.datasources.datasource.TransportCloseDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.TransportDeleteDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.TransportGetDataSourceAction;
+import org.elasticsearch.xpack.esql.datasources.datasource.TransportOpenDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.TransportPutDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.TransportTestDataSourceConnectionAction;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
@@ -175,10 +186,12 @@ import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.querydsl.query.SingleValueQuery;
+import org.elasticsearch.xpack.esql.querydsl.query.TsidPrefixRangeQueryBuilder;
 import org.elasticsearch.xpack.esql.querylog.EsqlQueryLog;
 import org.elasticsearch.xpack.esql.session.EsqlLicenseChecker;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
+import org.elasticsearch.xpack.esql.timeseries.TransportTsidPrefixHistogramAction;
 import org.elasticsearch.xpack.esql.view.DeleteViewAction;
 import org.elasticsearch.xpack.esql.view.GetViewAction;
 import org.elasticsearch.xpack.esql.view.MlAnomaliesView;
@@ -208,6 +221,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -282,7 +296,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
 
     /**
      * Bounds how long a sender waits for newer routing after every currently eligible copy has failed as unavailable.
-     * Zero disables the wait and restores the previous active-copy routing retry, while retaining node-failure classification.
+     * Zero disables the wait and restores the previous routing retry: on active copies only, leaving out a node that could not be
+     * reached for the shard.
      */
     public static final Setting<TimeValue> SHARD_ROUTING_WAIT_TIMEOUT = Setting.timeSetting(
         "esql.query.shard_routing_wait_timeout",
@@ -410,6 +425,9 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
     private final List<QueryMetricsListener> metricsCollectors = new ArrayList<>();
 
     private final SetOnce<EsqlCapabilities> capabilities = new SetOnce<>();
+    private final SetOnce<BooleanSupplier> batchIndexingSupported = new SetOnce<>();
+    private final SetOnce<EscfBulkService> escfBulkService = new SetOnce<>();
+    private final SetOnce<CircuitBreaker> storedStreamBreaker = new SetOnce<>();
 
     /** Closed by {@link #close()} on node shutdown to release S3/Azure workload-identity resources. */
     private volatile DataSourceModule dataSourceModule;
@@ -426,6 +444,12 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
     public Collection<?> createComponents(PluginServices services) {
         Settings settings = services.clusterService().getSettings();
         BigArrays bigArrays = services.indicesService().getBigArrays().withCircuitBreaking();
+        this.escfBulkService.set(
+            new EscfBulkService(services.indexingPressure(), services.threadPool().generic(), services.bigArrays().bytesRefRecycler())
+        );
+        this.storedStreamBreaker.set(services.bigArrays().breakerService().getBreaker(CircuitBreaker.REQUEST));
+        BatchIndexingEnabled batchIndexingEnabled = new BatchIndexingEnabled(services.clusterService().getClusterSettings());
+        this.batchIndexingSupported.set(() -> ShardBatchIndexer.isBatchIndexingSupported(batchIndexingEnabled, services.clusterService()));
         var blockFactoryProvider = blockFactoryProvider(
             BlockFactory.builder(bigArrays)
                 .maxPrimitiveArraySize(
@@ -846,6 +870,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             new ActionHandler(XPackInfoFeatureAction.ESQL, EsqlInfoTransportAction.class),
             new ActionHandler(EsqlResolveFieldsAction.TYPE, EsqlResolveFieldsAction.class),
             new ActionHandler(EsqlSearchShardsAction.TYPE, EsqlSearchShardsAction.class),
+            new ActionHandler(TransportTsidPrefixHistogramAction.TYPE, TransportTsidPrefixHistogramAction.class),
             new ActionHandler(EsqlAsyncStopAction.INSTANCE, TransportEsqlAsyncStopAction.class),
             new ActionHandler(EsqlListQueriesAction.INSTANCE, TransportEsqlListQueriesAction.class),
             new ActionHandler(EsqlGetQueryAction.INSTANCE, TransportEsqlGetQueryAction.class),
@@ -855,11 +880,14 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             new ActionHandler(EsqlResolveViewAction.TYPE, EsqlResolveViewAction.class),
             new ActionHandler(GetViewAction.INSTANCE, TransportGetViewAction.class),
             new ActionHandler(EsqlResolveDatasetAction.TYPE, EsqlResolveDatasetAction.class),
+            new ActionHandler(EsqlIntoDestinationAction.TYPE, EsqlIntoDestinationAction.class),
             new ActionHandler(PutDataSourceAction.INSTANCE, TransportPutDataSourceAction.class),
             new ActionHandler(GetDataSourceAction.INSTANCE, TransportGetDataSourceAction.class),
             new ActionHandler(DeleteDataSourceAction.INSTANCE, TransportDeleteDataSourceAction.class),
             new ActionHandler(TestDataSourceConnectionAction.INSTANCE, TransportTestDataSourceConnectionAction.class),
             new ActionHandler(TestDataSourceNodeAction.TYPE, TestDataSourceNodeAction.TransportAction.class),
+            new ActionHandler(OpenDataSourceAction.INSTANCE, TransportOpenDataSourceAction.class),
+            new ActionHandler(CloseDataSourceAction.INSTANCE, TransportCloseDataSourceAction.class),
             new ActionHandler(PutDatasetAction.INSTANCE, TransportPutDatasetAction.class),
             new ActionHandler(GetDatasetAction.INSTANCE, TransportGetDatasetAction.class),
             new ActionHandler(DeleteDatasetAction.INSTANCE, TransportDeleteDatasetAction.class)
@@ -922,7 +950,15 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         );
         // Streaming is unreleased: on release builds the route is not registered, as if it had never been added.
         if (RestEsqlStreamQueryAction.ENABLED) {
-            handlers.add(new RestEsqlStreamQueryAction(capabilities));
+            handlers.add(
+                new RestEsqlStreamQueryAction(
+                    capabilities,
+                    batchIndexingSupported.get(),
+                    escfBulkService.get(),
+                    storedStreamBreaker.get(),
+                    restHandlersServices.projectResolver()
+                )
+            );
             // A stream can be read or deleted only where it can be created, and only when its results are stored.
             if (EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled()) {
                 handlers.add(new RestEsqlGetStreamResultAction());
@@ -940,6 +976,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             if (RestTestDataSourceConnectionAction.ESQL_DATA_SOURCE_TEST_CONNECTION_FEATURE_FLAG.isEnabled()) {
                 handlers.add(new RestTestDataSourceConnectionAction(dataSourceSecretSettingNames));
             }
+            handlers.add(new RestOpenDataSourceAction());
+            handlers.add(new RestCloseDataSourceAction());
             handlers.add(new RestPutDatasetAction(dataSourceSecretSettingNames));
             handlers.add(new RestGetDatasetAction());
             handlers.add(new RestDeleteDatasetAction());
@@ -972,6 +1010,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         entries.add(MvExpandOperator.Status.ENTRY);
         entries.add(ValuesSourceReaderOperatorStatus.ENTRY);
         entries.add(SingleValueQuery.ENTRY);
+        entries.add(TsidPrefixRangeQueryBuilder.ENTRY);
         entries.add(AsyncOperator.Status.ENTRY);
         entries.add(EnrichQuerySourceOperator.Status.ENTRY);
         entries.add(LookupQueryOperator.Status.ENTRY);
@@ -1045,13 +1084,20 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             // consume their output. Max is the heap- and CPU-scaled concurrency knob (memory-capped,
             // ceiling 100, or a max_concurrent_requests override still clipped by the memory term) that also
             // sizes the permit semaphore, so pool capacity tracks the concurrency the reads are permitted.
-            // Scales from 0 so idle nodes pay nothing.
+            // Scales from 0 so idle nodes pay nothing. Tracks execution time so TaskLoadAttribution.charging
+            // can attribute I/O wall as busy and CPU as compute, same as shards.
             new ScalingExecutorBuilder(
                 EXTERNAL_IO_THREAD_POOL_NAME,
                 0,
                 ExternalSourceSettings.externalIoThreads(settings),
                 TimeValue.timeValueSeconds(30),
-                false
+                false,
+                "thread_pool." + EXTERNAL_IO_THREAD_POOL_NAME,
+                EsExecutors.TaskTrackingConfig.builder()
+                    .trackExecutionTime(ESQL_WORKER_EXECUTION_TIME_EWMA_ALPHA)
+                    .attributeTaskLoad()
+                    .build(),
+                EsExecutors.HotThreadsOnLargeQueueConfig.DISABLED
             )
         );
     }

@@ -45,7 +45,6 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
-import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.tasks.CancellableTask;
@@ -53,7 +52,6 @@ import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.ConnectTransportException;
-import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.transport.SendRequestTransportException;
 import org.elasticsearch.transport.TransportException;
 import org.elasticsearch.transport.TransportRequestOptions;
@@ -136,7 +134,14 @@ abstract class DataNodeRequestSender {
     private final Queue<ShardId> pendingShardIds = ConcurrentCollections.newQueue();
     private final Map<DiscoveryNode, Semaphore> nodePermits = new HashMap<>();
     private final Map<ShardId, ShardFailure> shardFailures = ConcurrentCollections.newConcurrentMap();
-    private final Set<DiscoveryNode> refusedNodes = ConcurrentCollections.newConcurrentSet();
+    /**
+     * For each shard, the nodes that were {@link NodeFailure#UNREACHABLE unreachable} for a request that held it. Read only when
+     * the routing wait is switched off, where it is what {@link #triedCopies} is otherwise. Such a node is left out when that shard
+     * is resolved again, also where the routing still places a copy on it: nothing waits between two passes then, so a request to
+     * a node that is still not connected fails at once, and asking it again in every pass would only use up the resolution attempts
+     * that other shards need. The node is not left out for other shards, since a lost connection may be transient.
+     */
+    private final Map<ShardId, Set<DiscoveryNode>> unreachableNodes = ConcurrentCollections.newConcurrentMap();
     /**
      * The copies of a shard that failed as unavailable, by {@link AllocationId#getId}. The value says whether the routing showed
      * the copy active when the request was sent: a copy tried while initializing is untried again once active.
@@ -279,6 +284,12 @@ abstract class DataNodeRequestSender {
         assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SEARCH)
             || (rootTask.isCancelled() && Transports.isTransportThread(Thread.currentThread()));
         changed.set(true);
+        if (sendingLock.isHeldByCurrentThread()) {
+            // A request completed while it was being sent, e.g. because its node is not connected. The loop that is sending, further
+            // up this stack, reads the flag once it has released the lock and runs another pass, and it holds a reference of the
+            // compute listener until then. Entering the loop from here would nest one pass per request that fails this way.
+            return;
+        }
         final ActionListener<Void> listener = computeListener.acquireAvoid();
         try {
             while (sendingLock.tryLock()) {
@@ -293,98 +304,13 @@ abstract class DataNodeRequestSender {
                                 }
                             }
                         }
-                        Set<ShardId> parkedThisPass = new HashSet<>();
-                        ResolvedShards resolved = null;
-                        boolean counted = false;
-                        final boolean cancelled = rootTask.isCancelled();
-                        final boolean finished = cancelled == false && isQueryFinished();
-                        // Zero restores the old routing retry, which preserves the shard failure that may have cancelled the query.
-                        if ((cancelled || finished) && routingWaitTimeout.millis() != 0) {
-                            // Apply the reading only to the retry candidates. Shards still holding a node go to sendRequest
-                            // and are handled via onSkip, as on main; a fatal failure recorded elsewhere is not turned into a
-                            // skip here.
-                            for (ShardId shardId : pendingRetries) {
-                                if (cancelled) {
-                                    // The shard ends as cancelled, as a parked one does in applyEndedWaits. Its entry is removed
-                                    // first: tracking a cancellation on top of it would keep the earlier exception.
-                                    shardFailures.remove(shardId);
-                                    trackShardLevelFailure(
-                                        shardId,
-                                        true,
-                                        new TaskCancelledException(rootTask.getReasonCancelled()),
-                                        null,
-                                        NodeFailure.OTHER
-                                    );
-                                } else {
-                                    skipShard(shardId);
-                                }
-                            }
-                        } else if (pendingRetries.isEmpty() == false) {
-                            final boolean budgetLeft = remainingUnavailableShardResolutionAttempts.get() > 0;
-                            Set<ShardId> shardsToResolve = new HashSet<>();
-                            for (ShardId shardId : pendingRetries) {
-                                ShardFailure failure = shardFailures.get(shardId);
-                                if (routingWaitTimeout.millis() != 0 || budgetLeft || failure.lastRefused || stallExpired(shardId)) {
-                                    shardsToResolve.add(shardId);
-                                } else {
-                                    countAttemptsExhausted();
-                                }
-                            }
-                            if (shardsToResolve.isEmpty() == false) {
-                                resolved = resolveShards(shardsToResolve);
-                            }
-                            final long now = threadPool.relativeTimeInMillis();
-                            for (ShardId shardId : shardsToResolve) {
-                                ShardFailure failure = shardFailures.get(shardId);
-                                List<DiscoveryNode> remainingNodes = targetShards.getShard(shardId).remainingNodes;
-                                List<ShardCopy> copies = resolved.copies.get(shardId);
-                                if (routingWaitTimeout.millis() == 0) {
-                                    List<DiscoveryNode> nodes = eligibleActiveCopies(copies);
-                                    if (nodes.isEmpty() == false && (failure.lastRefused || budgetLeft)) {
-                                        remainingNodes.addAll(nodes);
-                                        counted |= failure.lastRefused == false;
-                                    } else if (nodes.isEmpty() == false && failure.lastRefused == false) {
-                                        countAttemptsExhausted();
-                                    }
-                                    continue;
-                                }
-                                if (clusterServiceClosed) {
-                                    continue;
-                                }
-                                if (stallExpired(shardId)) {
-                                    remainingNodes.addAll(eligibleActiveCopies(copies));
-                                    stallDeadlines.remove(shardId);
-                                    shardFailures.computeIfPresent(
-                                        shardId,
-                                        (ignored, current) -> new ShardFailure(current.fatal, false, current.lastRefused, current.failure)
-                                    );
-                                    continue;
-                                }
-                                RoutingAnswer answer = untriedCopies(copies, triedCopies.getOrDefault(shardId, Map.of()), refusedNodes);
-                                switch (answer.kind) {
-                                    case COPY -> {
-                                        if (failure.lastRefused || budgetLeft) {
-                                            remainingNodes.addAll(answer.nodes);
-                                            stallDeadlines.remove(shardId);
-                                            counted |= failure.lastRefused == false;
-                                        } else {
-                                            countAttemptsExhausted();
-                                        }
-                                    }
-                                    case NONE_YET -> {
-                                        if (failure.lastRefused || budgetLeft) {
-                                            waitingShards.add(shardId);
-                                            parkedThisPass.add(shardId);
-                                            stallDeadlines.putIfAbsent(shardId, now + routingWaitTimeout.millis());
-                                        } else {
-                                            countAttemptsExhausted();
-                                        }
-                                    }
-                                    case GONE -> stallDeadlines.remove(shardId);
-                                }
-                            }
-                            if (counted) {
-                                remainingUnavailableShardResolutionAttempts.decrementAndGet();
+                        final Set<ShardId> parked = new HashSet<>();
+                        ClusterState resolvedOn = null;
+                        if (pendingRetries.isEmpty() == false) {
+                            if (routingWaitTimeout.millis() == 0) {
+                                resolveAgain(targetShards, pendingRetries);
+                            } else {
+                                resolvedOn = resolveAgainOrPark(targetShards, pendingRetries, parked);
                             }
                         }
                         // Once the failures were reported their entries are gone, while the shards stay pending. A pass that runs
@@ -400,7 +326,6 @@ abstract class DataNodeRequestSender {
                                         (k, v) -> new ShardFailure(
                                             true,
                                             false,
-                                            v != null && v.lastRefused,
                                             v == null ? new NoShardAvailableActionException(shardId, "no shard copies found") : v.failure
                                         )
                                     );
@@ -420,12 +345,12 @@ abstract class DataNodeRequestSender {
                                 wait.end(WaitOutcome.QUERY_FAILED);
                             }
                         } else {
-                            if (parkedThisPass.isEmpty() == false) {
-                                long deadline = parkedThisPass.stream().mapToLong(stallDeadlines::get).min().orElseThrow();
+                            if (parked.isEmpty() == false) {
+                                long deadline = parked.stream().mapToLong(stallDeadlines::get).min().orElseThrow();
                                 waitsToStart.add(
                                     new RoutingWait(
-                                        resolved.state,
-                                        parkedThisPass,
+                                        resolvedOn,
+                                        parked,
                                         deadline,
                                         computeListener.acquireAvoid(),
                                         targetShards,
@@ -441,11 +366,10 @@ abstract class DataNodeRequestSender {
                 } finally {
                     sendingLock.unlock();
                 }
-                if (sendingLock.isHeldByCurrentThread() == false) {
-                    RoutingWait wait;
-                    while ((wait = waitsToStart.poll()) != null) {
-                        wait.start();
-                    }
+                // never under the lock: a wait that ends while it starts hands its outcome to this loop
+                RoutingWait wait;
+                while ((wait = waitsToStart.poll()) != null) {
+                    wait.start();
                 }
                 // recheck after releasing the lock as another response might have set changed, but failed to acquire the lock
                 if (changed.get() == false) {
@@ -455,6 +379,121 @@ abstract class DataNodeRequestSender {
         } finally {
             listener.onResponse(null);
         }
+    }
+
+    /**
+     * The retry of a sender whose routing wait is switched off. Resolves again the shards that have no copy left to try and whose
+     * failures allow it, on the routing this node has, and gives each the active copies it resolves to that are not on a node that
+     * was {@link #unreachableNodes unreachable} for this shard. A shard that gets none is failed by the caller in the same pass,
+     * with the failure it has.
+     * <p>
+     * No shard gets a copy once the resolution attempts are spent: the query has resolved its shards as often as it is allowed to.
+     * None gets one once the query is cancelled either: nothing is started on another node for the cancellation to stop.
+     * <p>
+     * The pass is charged against the resolution attempts once, if it gave a copy to a shard.
+     */
+    private void resolveAgain(TargetShards targetShards, Set<ShardId> pendingRetries) {
+        assert sendingLock.isHeldByCurrentThread();
+        if (rootTask.isCancelled()) {
+            return;
+        }
+        if (remainingUnavailableShardResolutionAttempts.get() <= 0) {
+            countAttemptsExhausted();
+            return;
+        }
+        boolean charged = false;
+        for (var entry : resolveShards(pendingRetries).copies.entrySet()) {
+            final ShardId shardId = entry.getKey();
+            final List<DiscoveryNode> remainingNodes = targetShards.getShard(shardId).remainingNodes;
+            final Set<DiscoveryNode> unreachable = unreachableNodes.getOrDefault(shardId, Set.of());
+            for (DiscoveryNode node : activeCopies(entry.getValue())) {
+                if (unreachable.contains(node) == false) {
+                    remainingNodes.add(node);
+                    charged = true;
+                }
+            }
+        }
+        if (charged) {
+            remainingUnavailableShardResolutionAttempts.decrementAndGet();
+        }
+    }
+
+    /**
+     * The retry of a sender that waits for routing. Resolves again the shards that have no copy left to try and whose failures
+     * allow it, and for each either gives it the copies that were not {@link #triedCopies tried}, relocation targets included,
+     * or parks it for a {@link RoutingWait} when the routing has the shard and no such copy, or leaves it without a copy, for the
+     * caller to fail in the same pass with the failure it has.
+     * <p>
+     * A shard whose wait timed out gets one last try of its active copies, tried or not, and is not resolved again after it.
+     * <p>
+     * The pass is charged against the resolution attempts once, if it gave an untried copy to a shard. With the attempts spent no
+     * shard gets one and none is parked, since the copy it would wait for could not be charged. The last try is not charged and
+     * not held back. Nothing is resolved for a query that is cancelled, whose shards end as cancelled, or that needs no more
+     * results, whose shards are skipped.
+     *
+     * @param parked receives the shards that were parked
+     * @return the state the shards were resolved on, which the wait of the parked ones observes from, or {@code null}
+     */
+    @Nullable
+    private ClusterState resolveAgainOrPark(TargetShards targetShards, Set<ShardId> pendingRetries, Set<ShardId> parked) {
+        assert sendingLock.isHeldByCurrentThread();
+        if (rootTask.isCancelled()) {
+            for (ShardId shardId : pendingRetries) {
+                // The shard ends as cancelled, as a parked one does in applyEndedWaits. Its entry is removed first: tracking a
+                // cancellation on top of it would keep the earlier exception.
+                shardFailures.remove(shardId);
+                trackShardLevelFailure(shardId, true, new TaskCancelledException(rootTask.getReasonCancelled()), null, NodeFailure.OTHER);
+            }
+            return null;
+        }
+        if (isQueryFinished()) {
+            // Only the retry candidates: a shard that still holds a node goes to sendRequest and is skipped there.
+            pendingRetries.forEach(this::skipShard);
+            return null;
+        }
+        final boolean budgetLeft = remainingUnavailableShardResolutionAttempts.get() > 0;
+        final ResolvedShards resolved = resolveShards(pendingRetries);
+        final long now = threadPool.relativeTimeInMillis();
+        boolean charged = false;
+        for (ShardId shardId : pendingRetries) {
+            if (clusterServiceClosed) {
+                continue;
+            }
+            final List<DiscoveryNode> remainingNodes = targetShards.getShard(shardId).remainingNodes;
+            final List<ShardCopy> copies = resolved.copies.get(shardId);
+            if (stallExpired(shardId)) {
+                remainingNodes.addAll(activeCopies(copies));
+                stallDeadlines.remove(shardId);
+                shardFailures.computeIfPresent(shardId, (ignored, current) -> new ShardFailure(current.fatal, false, current.failure));
+                continue;
+            }
+            final RoutingAnswer answer = untriedCopies(copies, triedCopies.getOrDefault(shardId, Map.of()));
+            switch (answer.kind) {
+                case COPY -> {
+                    if (budgetLeft) {
+                        remainingNodes.addAll(answer.nodes);
+                        stallDeadlines.remove(shardId);
+                        charged = true;
+                    } else {
+                        countAttemptsExhausted();
+                    }
+                }
+                case NONE_YET -> {
+                    if (budgetLeft) {
+                        waitingShards.add(shardId);
+                        parked.add(shardId);
+                        stallDeadlines.putIfAbsent(shardId, now + routingWaitTimeout.millis());
+                    } else {
+                        countAttemptsExhausted();
+                    }
+                }
+                case GONE -> stallDeadlines.remove(shardId);
+            }
+        }
+        if (charged) {
+            remainingUnavailableShardResolutionAttempts.decrementAndGet();
+        }
+        return resolved.state;
     }
 
     private void applyEndedWaits() {
@@ -584,6 +623,7 @@ abstract class DataNodeRequestSender {
                     }
                     for (var entry : response.shardLevelFailures().entrySet()) {
                         final ShardId shardId = entry.getKey();
+                        // The node answered, so a failure of one of its shards says nothing about the node, whatever its type.
                         trackShardLevelFailure(shardId, false, entry.getValue(), sent.get(shardId), NodeFailure.OTHER);
                         pendingShardIds.add(shardId);
                     }
@@ -599,11 +639,11 @@ abstract class DataNodeRequestSender {
             @Override
             public void onFailure(Exception e, boolean receivedData, NodeFailure nodeFailure) {
                 try {
-                    if (nodeFailure == NodeFailure.REFUSED) {
-                        refusedNodes.add(request.node);
-                    }
                     for (var shard : request.shards) {
                         ShardId shardId = shard.shardId();
+                        if (nodeFailure == NodeFailure.UNREACHABLE) {
+                            unreachableNodes.computeIfAbsent(shardId, k -> ConcurrentCollections.newConcurrentSet()).add(request.node);
+                        }
                         trackShardLevelFailure(shardId, receivedData, e, sent.get(shardId), nodeFailure);
                         pendingShardIds.add(shardId);
                     }
@@ -643,39 +683,32 @@ abstract class DataNodeRequestSender {
     interface NodeListener {
         void onResponse(DataNodeComputeResponse response);
 
+        /**
+         * Fails the request with a failure as the transport delivered it, which is what {@link #classifyNodeFailure} needs.
+         */
         default void onFailure(Exception e, boolean receivedData) {
             onFailure(e, receivedData, classifyNodeFailure(e));
         }
 
+        /**
+         * Fails the request with a failure that may not be the one the transport delivered, e.g. because a {@link ComputeListener}
+         * unwrapped it or picked it among several.
+         *
+         * @param nodeFailure what the failure of the request, as the transport delivered it, said about the node
+         */
         void onFailure(Exception e, boolean receivedData, NodeFailure nodeFailure);
 
         void onSkip();
     }
 
-    /** What a failed transport request says about the node it targeted. */
-    enum NodeFailure {
-        REFUSED,
-        UNREACHABLE,
-        OTHER
-    }
-
-    static NodeFailure classifyNodeFailure(Exception e) {
-        if (e instanceof RemoteTransportException) {
-            return ExceptionsHelper.unwrapCause(e) instanceof NodeClosedException ? NodeFailure.REFUSED : NodeFailure.OTHER;
-        }
-        if (e instanceof ConnectTransportException
-            || (e instanceof SendRequestTransportException && e.getCause() instanceof ConnectTransportException)) {
-            return NodeFailure.UNREACHABLE;
-        }
-        return NodeFailure.OTHER;
-    }
-
     /**
-     * The admission gate only refuses opens, so a refusal reported by the data request came from further downstream.
+     * What a failed request says about the node it was sent to, see {@link #classifyNodeFailure}.
      */
-    static NodeFailure classifyDataRequestFailure(Exception e) {
-        NodeFailure nodeFailure = classifyNodeFailure(e);
-        return nodeFailure == NodeFailure.REFUSED ? NodeFailure.OTHER : nodeFailure;
+    enum NodeFailure {
+        /** The node could not be reached. */
+        UNREACHABLE,
+        /** Anything else, which says nothing about whether the node is available. */
+        OTHER
     }
 
     private static Exception unwrapFailure(ShardId shardId, Exception e) {
@@ -689,6 +722,36 @@ abstract class DataNodeRequestSender {
         }
     }
 
+    /**
+     * Tells whether the target node could not be reached. Another copy of the shards may then serve them, so the shards are resolved
+     * again, and the node is left out of what these shards resolve to.
+     * <p>
+     * This only works on the failure as the transport delivered it, before {@link #unwrapFailure} or a {@link ComputeListener} took the
+     * wrapper off. A {@link ConnectTransportException} that the target sends back, inside a {@code RemoteTransportException}, is
+     * about a connection of the target to some other node, so it does not count; unwrapped, it would look like a lost connection to
+     * the target.
+     * <p>
+     * A request that could not be sent arrives inside a {@link SendRequestTransportException}, around the reason it was not sent: the
+     * target could not be reached if that reason is a {@link ConnectTransportException}. A coordinator that is itself closing fails
+     * its pending requests inside the same wrapper, around a failure of its own, which says nothing about the target.
+     */
+    static NodeFailure classifyNodeFailure(Exception e) {
+        if (e instanceof ConnectTransportException
+            || (e instanceof SendRequestTransportException && e.getCause() instanceof ConnectTransportException)) {
+            return NodeFailure.UNREACHABLE;
+        }
+        return NodeFailure.OTHER;
+    }
+
+    /**
+     * For the failure of the data node request. Without partial results no failure of this request says anything about the node: it
+     * has cancelled the query already, through the {@link ComputeListener} of the request, and resolving the shards again would only
+     * start work on another node that the cancellation then has to stop.
+     */
+    static NodeFailure classifyDataRequestFailure(Exception e, boolean allowPartialResults) {
+        return allowPartialResults ? classifyNodeFailure(e) : NodeFailure.OTHER;
+    }
+
     private void trackShardLevelFailure(
         ShardId shardId,
         boolean fatal,
@@ -700,24 +763,27 @@ abstract class DataNodeRequestSender {
         final boolean isTaskCanceledException = ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null;
         final boolean isCircuitBreakerException = ExceptionsHelper.unwrap(e, CircuitBreakingException.class) != null;
         final boolean resolvable = switch (nodeFailure) {
-            case REFUSED, UNREACHABLE -> true;
+            case UNREACHABLE -> true;
             case OTHER -> e instanceof NoShardAvailableActionException;
         };
-        if (resolvable && nodeFailure != NodeFailure.REFUSED && sentCopy != null) {
+        if (resolvable && sentCopy != null) {
             triedCopies.computeIfAbsent(shardId, ignored -> ConcurrentCollections.newConcurrentMap())
                 .merge(sentCopy.allocationId, sentCopy.active, Boolean::logicalOr);
         }
+        // A node that could not be reached, without holding results, sends the shard elsewhere, and the failure of an earlier copy
+        // says more than this one. If the node may hold results the shard fails here, with this failure.
+        final boolean retriedElsewhere = nodeFailure == NodeFailure.UNREACHABLE && fatal == false;
         shardFailures.compute(shardId, (k, current) -> {
             boolean mergedFatal = fatal || isTaskCanceledException || isCircuitBreakerException;
             return current == null
-                ? new ShardFailure(mergedFatal, resolvable, nodeFailure == NodeFailure.REFUSED, e)
+                ? new ShardFailure(mergedFatal, resolvable, e)
                 : new ShardFailure(
                     mergedFatal || current.fatal,
+                    // a shard is resolved again only if every failure seen for it allows that
                     resolvable && current.resolvable,
-                    nodeFailure == NodeFailure.REFUSED,
                     // Retain only one meaningful exception and avoid suppressing previous failures to minimize memory usage,
                     // especially when handling many shards.
-                    isTaskCanceledException || resolvable ? current.failure : e
+                    isTaskCanceledException || e instanceof NoShardAvailableActionException || retriedElsewhere ? current.failure : e
                 );
         });
     }
@@ -749,7 +815,12 @@ abstract class DataNodeRequestSender {
 
     record NodeRequest(DiscoveryNode node, List<DataNodeRequest.Shard> shards, Map<Index, AliasFilter> aliasFilters) {}
 
-    private record ShardFailure(boolean fatal, boolean resolvable, boolean lastRefused, Exception failure) {}
+    /**
+     * @param fatal      the shard is not tried again
+     * @param resolvable the shard may be resolved again once its remaining copies have been tried: every failure seen for it was a
+     *                   {@link NoShardAvailableActionException}, or said that its node was {@link NodeFailure#UNREACHABLE unreachable}
+     */
+    private record ShardFailure(boolean fatal, boolean resolvable, Exception failure) {}
 
     private static boolean isRetryableFailure(ShardFailure failure) {
         return failure != null && failure.fatal == false && failure.resolvable;
@@ -820,17 +891,16 @@ abstract class DataNodeRequestSender {
      * Compares the copies the routing lists for a shard with the ones that were tried. Static and total, since it also runs in the
      * predicate of a routing wait on the cluster applier thread, where it must neither throw nor read anything of the pass.
      *
-     * @param copies  the copies of the shard as {@link #resolve} lists them, or {@code null} when the routing does not have the shard
-     * @param tried   the copies that failed as unavailable, see {@link #triedCopies}
-     * @param refused the nodes that refused a request; none of their copies is tried again
+     * @param copies the copies of the shard as {@link #resolve} lists them, or {@code null} when the routing does not have the shard
+     * @param tried  the copies that failed as unavailable, see {@link #triedCopies}
      */
-    static RoutingAnswer untriedCopies(@Nullable List<ShardCopy> copies, Map<String, Boolean> tried, Set<DiscoveryNode> refused) {
+    static RoutingAnswer untriedCopies(@Nullable List<ShardCopy> copies, Map<String, Boolean> tried) {
         if (copies == null) {
             return new RoutingAnswer(Untried.GONE, List.of());
         }
         List<DiscoveryNode> nodes = new ArrayList<>();
         for (ShardCopy copy : copies) {
-            if (copy.state == CopyState.INITIALIZING || refused.contains(copy.node)) {
+            if (copy.state == CopyState.INITIALIZING) {
                 continue;
             }
             Boolean activeWhenTried = tried.get(copy.allocationId);
@@ -841,14 +911,9 @@ abstract class DataNodeRequestSender {
         return nodes.isEmpty() ? new RoutingAnswer(Untried.NONE_YET, List.of()) : new RoutingAnswer(Untried.COPY, nodes);
     }
 
-    private List<DiscoveryNode> eligibleActiveCopies(@Nullable List<ShardCopy> copies) {
-        if (copies == null) {
-            return List.of();
-        }
-        return copies.stream()
-            .filter(copy -> copy.state == CopyState.ACTIVE && refusedNodes.contains(copy.node) == false)
-            .map(ShardCopy::node)
-            .toList();
+    /** The nodes of the active copies, which is what a sender that does not wait for routing retries on, as does a last try. */
+    private static List<DiscoveryNode> activeCopies(@Nullable List<ShardCopy> copies) {
+        return copies == null ? List.of() : copies.stream().filter(copy -> copy.state == CopyState.ACTIVE).map(ShardCopy::node).toList();
     }
 
     /**
@@ -872,12 +937,6 @@ abstract class DataNodeRequestSender {
             Iterator<DiscoveryNode> nodesIt = shard.remainingNodes.iterator();
             while (nodesIt.hasNext()) {
                 DiscoveryNode node = nodesIt.next();
-                if (refusedNodes.contains(node)) {
-                    nodesIt.remove();
-                    // This shard was not a retry candidate at the start of the pass, while this node was still queued.
-                    changed.set(true);
-                    continue;
-                }
                 List<DataNodeRequest.Shard> pendingRequest = nodeToShardMetadata.get(node);
                 if (pendingRequest != null) {
                     pendingRequest.add(new DataNodeRequest.Shard(shard.shardId, shard.splitShardCountSummary));
@@ -1182,7 +1241,7 @@ abstract class DataNodeRequestSender {
         private boolean showsUntriedCopyOrGone(ClusterState state) {
             Map<ShardId, List<ShardCopy>> copies = resolve(state, projectId, shards);
             for (ShardId shardId : shards) {
-                RoutingAnswer answer = untriedCopies(copies.get(shardId), triedCopies.getOrDefault(shardId, Map.of()), refusedNodes);
+                RoutingAnswer answer = untriedCopies(copies.get(shardId), triedCopies.getOrDefault(shardId, Map.of()));
                 if (answer.kind != Untried.NONE_YET) {
                     return true;
                 }

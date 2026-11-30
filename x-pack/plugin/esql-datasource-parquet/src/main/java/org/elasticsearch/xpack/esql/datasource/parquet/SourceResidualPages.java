@@ -13,6 +13,8 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.FilterOperator;
+import org.elasticsearch.compute.operator.LimitOperator;
+import org.elasticsearch.compute.operator.Limiter;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
@@ -58,7 +60,8 @@ final class SourceResidualPages implements CloseableIterator<Page> {
     private final Consumer<String> warningSink;
     private Page pending;
     private boolean finished;
-    private int remaining;
+    @Nullable
+    private final LimitOperator limit;
 
     private SourceResidualPages(
         CloseableIterator<Page> pages,
@@ -69,7 +72,7 @@ final class SourceResidualPages implements CloseableIterator<Page> {
         @Nullable Consumer<String> warningSink
     ) {
         this.pages = pages;
-        this.remaining = rowLimit;
+        this.limit = rowLimit == FormatReader.NO_LIMIT ? null : new LimitOperator(new Limiter(rowLimit));
         this.warningSink = warningSink;
         Map<String, Attribute> byName = new HashMap<>();
         for (Attribute attribute : attributes) {
@@ -111,7 +114,7 @@ final class SourceResidualPages implements CloseableIterator<Page> {
     }
 
     private Page pull() {
-        while (remaining != 0 && pages.hasNext()) {
+        while ((limit == null || limit.isFinished() == false) && pages.hasNext()) {
             Page page = pages.next();
             if (page.getPositionCount() == 0) {
                 return page;
@@ -125,18 +128,12 @@ final class SourceResidualPages implements CloseableIterator<Page> {
         return null;
     }
 
-    /** Cuts {@code kept} to the rows the limit still allows. A remaining of {@link FormatReader#NO_LIMIT} allows them all. */
     private Page limited(Page kept) {
-        if (remaining == FormatReader.NO_LIMIT) {
+        if (limit == null) {
             return kept;
         }
-        if (kept.getPositionCount() > remaining) {
-            Page cut = kept.slice(0, remaining);
-            kept.releaseBlocks();
-            kept = cut;
-        }
-        remaining -= kept.getPositionCount();
-        return kept;
+        limit.addInput(kept);
+        return limit.getOutput();
     }
 
     /**
@@ -149,7 +146,7 @@ final class SourceResidualPages implements CloseableIterator<Page> {
         Page notTaken = pending;
         pending = null;
         try {
-            Releasables.closeExpectNoException(notTaken == null ? () -> {} : notTaken::releaseBlocks, filter);
+            Releasables.closeExpectNoException(notTaken == null ? () -> {} : notTaken::releaseBlocks, filter, limit);
             driverContext.finish();
             for (String warning : driverContext.warnings()) {
                 if (warningSink != null) {

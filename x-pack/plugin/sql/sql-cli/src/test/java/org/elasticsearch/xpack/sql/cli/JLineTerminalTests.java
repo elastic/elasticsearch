@@ -14,12 +14,17 @@ import org.jline.reader.LineReaderBuilder;
 import org.jline.reader.UserInterruptException;
 import org.jline.terminal.Terminal;
 import org.jline.terminal.impl.DumbTerminal;
+import org.jline.terminal.impl.jna.JnaTerminalProvider;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.List;
 
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.mock;
@@ -163,6 +168,21 @@ public class JLineTerminalTests extends SqlCliTestCase {
 
         try (JLineTerminal terminal = new JLineTerminal(wrapped, reader, randomBoolean())) {
             assertEquals(null, terminal.readLine(prompt));
+        }
+    }
+
+    /**
+     * JLine finds a terminal provider through a resource named after it,
+     * and jline-terminal-jna does not ship that resource.
+     */
+    public void testJnaProviderIsRegistered() throws IOException {
+        try (InputStream registration = JLineTerminal.class.getResourceAsStream("/META-INF/jline/providers/jna")) {
+            assertNotNull(registration);
+            List<String> providers = new BufferedReader(new InputStreamReader(registration, StandardCharsets.UTF_8)).lines()
+                .map(line -> line.replaceFirst("#.*", "").trim())
+                .filter(line -> line.isEmpty() == false)
+                .toList();
+            assertEquals(List.of(JnaTerminalProvider.class.getName()), providers);
         }
     }
 }

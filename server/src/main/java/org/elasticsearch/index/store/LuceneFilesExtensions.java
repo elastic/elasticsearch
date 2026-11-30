@@ -40,7 +40,7 @@ public enum LuceneFilesExtensions {
     // cache, so we use mmap, which provides better performance.
     DVD("dvd", "DocValues", false, true),
     DVM("dvm", "DocValues Metadata", true, false),
-    DVS("dvs", "DocValues Skip data", true, false),
+    DVS("dvs", "DocValues Skip data", true, true),
     // Lucene90DocValuesFormat version 3 moved sparse-field IndexedDISI out of .dvd
     DVP("dvp", "DocValues Presence", false, true),
     // ColumNAR doc values format
@@ -49,7 +49,7 @@ public enum LuceneFilesExtensions {
     CNA("cna", "ColumNAR Addressing", false, true),
     CNL("cnl", "ColumNAR Lengths", false, true),
     CNN("cnn", "ColumNAR Navigation", true, true),
-    CNS("cns", "ColumNAR Skip data", true, false),
+    CNS("cns", "ColumNAR Skip data", true, true),
     FDM("fdm", "Field Metadata", true, false),
     FDT("fdt", "Field Data", false, false),
     FDX("fdx", "Field Index", false, false),

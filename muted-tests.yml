@@ -151,21 +151,11 @@ tests:
   - :x-pack:plugin:transform:qa:multi-node-tests:javaRestTest
   method: testTransformLifecycleInALoop
   issue: https://github.com/elastic/elasticsearch/issues/155844
-- class: org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingServiceIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testCacheIsWarmedBeforeSearchShardRecoveryWhenVBCCGetsUploaded
-  issue: https://github.com/elastic/elasticsearch/issues/153406
 - class: org.elasticsearch.client.RestClientSingleHostIntegTests
   tasks:
   - :client:rest:test
   method: testRequestResetAndAbort
   issue: https://github.com/elastic/elasticsearch/issues/156177
-- class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeRandomMappingIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
-  method: test
-  issue: https://github.com/elastic/elasticsearch/issues/156415
 - class: org.elasticsearch.xpack.esql.plugin.DataNodeRequestSenderIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -626,16 +616,6 @@ tests:
   - :server:internalClusterTest
   method: testTopHitsReleasedAfterSuccessfulHighlight
   issue: https://github.com/elastic/elasticsearch/issues/166292
-- class: org.elasticsearch.index.mapper.KeywordFieldMapperColumnarCompatibilityTests
-  tasks:
-  - :server:test
-  method: testRequiredFieldWithOnlyEmptyStringsIsIgnored
-  issue: https://github.com/elastic/elasticsearch/issues/166431
-- class: org.elasticsearch.index.mapper.KeywordFieldMapperColumnarCompatibilityTests
-  tasks:
-  - :server:test
-  method: testRequiredFieldWithoutValueIsIgnored
-  issue: https://github.com/elastic/elasticsearch/issues/166429
 - class: org.elasticsearch.xpack.search.AsyncSearchActionIT
   tasks:
   - :x-pack:plugin:async-search:internalClusterTest
@@ -866,11 +846,6 @@ tests:
   - :x-pack:plugin:stateless:test
   method: testNextUploadProceedsWhileCopyToSplitTargetIsSlow
   issue: https://github.com/elastic/elasticsearch/issues/167871
-- class: org.elasticsearch.index.store.BytesReadHeaderIT
-  tasks:
-  - :server:internalClusterTest
-  method: testTerminateAfterReadsFewerBytes
-  issue: https://github.com/elastic/elasticsearch/issues/167884
 - class: org.elasticsearch.xpack.esql.datasource.grpc.FlightSplitProviderTests
   tasks:
   - :x-pack:plugin:esql-datasource-grpc:test

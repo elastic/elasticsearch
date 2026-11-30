@@ -12,8 +12,10 @@ package org.elasticsearch.index.codec.tsdb;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.codecs.DocValuesConsumer;
+import org.apache.lucene.document.BinaryDocValuesField;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
+import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.SortedDocValuesField;
 import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.document.SortedSetDocValuesField;
@@ -87,22 +89,83 @@ public class ES87TSDBDocValuesFormatTests extends BaseDocValuesFormatTestCase {
     }
 
     /**
-     * Numeric and binary bulk fuzz sometimes update doc values. Lucene flushes an update through
-     * {@code DocValuesFormat.forName("ES87TSDB")}, the read-only production format, rather than
-     * {@link TestES87TSDBDocValuesFormat}.
+     * Lucene's randomized numeric and binary bulk fuzz tests sometimes update doc values, and Lucene flushes an update through
+     * {@code DocValuesFormat.forName("ES87TSDB")}, the read-only production format, rather than {@link TestES87TSDBDocValuesFormat}.
+     * These tests keep bulk-read coverage of the format without doc-value updates.
      */
-    static void skipDocValueUpdateFuzz() {
+    @Override
+    public void testRandomNumericBulkFuzz() {
         assumeFalse("ES87TSDB no longer writes doc values, so doc-value updates cannot be flushed", true);
     }
 
     @Override
-    public void testRandomNumericBulkFuzz() {
-        skipDocValueUpdateFuzz();
+    public void testRandomBinaryBulkFuzz() {
+        assumeFalse("ES87TSDB no longer writes doc values, so doc-value updates cannot be flushed", true);
     }
 
-    @Override
-    public void testRandomBinaryBulkFuzz() {
-        skipDocValueUpdateFuzz();
+    public void testNumericBulkValuesWithoutUpdates() throws IOException {
+        assertNumericBulkValues(getCodec());
+    }
+
+    public void testBinaryBulkValuesWithoutUpdates() throws IOException {
+        assertBinaryBulkValues(getCodec());
+    }
+
+    static void assertNumericBulkValues(Codec codec) throws IOException {
+        int numDocs = atLeast(500);
+        Long[] expected = new Long[numDocs];
+        try (Directory directory = newDirectory()) {
+            IndexWriterConfig conf = newIndexWriterConfig(new MockAnalyzer(random())).setCodec(codec).setMergePolicy(newLogMergePolicy());
+            try (RandomIndexWriter writer = new RandomIndexWriter(random(), directory, conf)) {
+                for (int i = 0; i < numDocs; i++) {
+                    Document doc = new Document();
+                    if (rarely() == false) {
+                        expected[i] = random().nextBoolean() ? random().nextLong() : random().nextLong(100);
+                        doc.add(new NumericDocValuesField("field", expected[i]));
+                    }
+                    writer.addDocument(doc);
+                }
+                writer.forceMerge(1);
+            }
+            try (DirectoryReader reader = DirectoryReader.open(directory)) {
+                int[] docs = new int[numDocs];
+                Arrays.setAll(docs, i -> i);
+                long defaultValue = random().nextLong();
+                long[] actual = new long[numDocs];
+                reader.leaves().get(0).reader().getNumericDocValues("field").longValues(numDocs, docs, 0, actual, 0, defaultValue);
+                for (int i = 0; i < numDocs; i++) {
+                    assertEquals("doc " + i, expected[i] == null ? defaultValue : expected[i], actual[i]);
+                }
+            }
+        }
+    }
+
+    static void assertBinaryBulkValues(Codec codec) throws IOException {
+        int numDocs = atLeast(500);
+        BytesRef[] expected = new BytesRef[numDocs];
+        try (Directory directory = newDirectory()) {
+            IndexWriterConfig conf = newIndexWriterConfig(new MockAnalyzer(random())).setCodec(codec).setMergePolicy(newLogMergePolicy());
+            try (RandomIndexWriter writer = new RandomIndexWriter(random(), directory, conf)) {
+                for (int i = 0; i < numDocs; i++) {
+                    Document doc = new Document();
+                    if (rarely() == false) {
+                        expected[i] = new BytesRef(TestUtil.randomSimpleString(random(), 0, 20));
+                        doc.add(new BinaryDocValuesField("field", expected[i]));
+                    }
+                    writer.addDocument(doc);
+                }
+                writer.forceMerge(1);
+            }
+            try (DirectoryReader reader = DirectoryReader.open(directory)) {
+                int[] docs = new int[numDocs];
+                Arrays.setAll(docs, i -> i);
+                BytesRef[] actual = new BytesRef[numDocs];
+                reader.leaves().get(0).reader().getBinaryDocValues("field").binaryValues(numDocs, docs, 0, actual, 0);
+                for (int i = 0; i < numDocs; i++) {
+                    assertEquals("doc " + i, expected[i], actual[i]);
+                }
+            }
+        }
     }
 
     public void testSortedDocValuesSingleUniqueValue() throws IOException {

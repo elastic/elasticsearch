@@ -29,6 +29,8 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 /**
@@ -296,6 +298,12 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
         List<Tuple<String, List<String>>> snapshotsAndFiles = new ArrayList<>();
         Map<String, String> historyUUIDs = new HashMap<>();
         Map<String, FileInfo> files = new HashMap<>();
+
+        // every snapshot lists the names of all its files and most of them are shared with other snapshots of the same shard, so we
+        // deduplicate the names to avoid having a separate copy of the same `String` file name
+        final Map<String, String> internedFileNames = new HashMap<>();
+        final UnaryOperator<String> fileNameDeduplicator = name -> internedFileNames.computeIfAbsent(name, Function.identity());
+
         XContentParserUtils.ensureExpectedToken(XContentParser.Token.START_OBJECT, token, parser);
         String currentFieldName;
         while ((currentFieldName = parser.nextFieldName()) != null) {
@@ -307,7 +315,7 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
                     }
                     while (parser.nextToken() != XContentParser.Token.END_ARRAY) {
                         FileInfo fileInfo = FileInfo.fromXContent(parser);
-                        files.put(fileInfo.name(), fileInfo);
+                        files.put(fileNameDeduplicator.apply(fileInfo.name()), fileInfo);
                     }
                 }
                 case START_OBJECT -> {
@@ -322,7 +330,10 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
                             if (Fields.FILES.equals(currentFieldName)) {
                                 if (token == XContentParser.Token.START_ARRAY) {
                                     snapshotsAndFiles.add(
-                                        Tuple.tuple(snapshot, XContentParserUtils.parseList(parser, XContentParser::text))
+                                        Tuple.tuple(
+                                            snapshot,
+                                            XContentParserUtils.parseList(parser, p -> fileNameDeduplicator.apply(p.text()))
+                                        )
                                     );
                                 }
                             } else if (Fields.SHARD_STATE_ID.equals(currentFieldName)) {

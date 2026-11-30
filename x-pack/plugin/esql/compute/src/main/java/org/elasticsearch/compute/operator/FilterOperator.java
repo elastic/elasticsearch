@@ -8,6 +8,7 @@
 package org.elasticsearch.compute.operator;
 
 import org.elasticsearch.compute.data.BooleanBlock;
+import org.elasticsearch.compute.data.BooleanVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.core.Releasables;
@@ -92,6 +93,33 @@ public class FilterOperator extends AbstractPageMappingOperator {
         this.description = "FilterOperator[evaluator=" + evaluator + ']';
     }
 
+    /**
+     * Writes to {@code kept}, in ascending order, the positions of {@code test} whose value is a single {@code true}, and returns how
+     * many there are. A null result is like false, and for now a multivalued result is like false too. {@code kept} must have room
+     * for every position.
+     */
+    public static int singleTrue(BooleanBlock test, int[] kept) {
+        int count = 0;
+        BooleanVector vector = test.asVector();
+        if (vector != null) {
+            for (int p = 0; p < vector.getPositionCount(); p++) {
+                if (vector.getBoolean(p)) {
+                    kept[count++] = p;
+                }
+            }
+            return count;
+        }
+        for (int p = 0; p < test.getPositionCount(); p++) {
+            if (test.isNull(p) || test.getValueCount(p) != 1) {
+                continue;
+            }
+            if (test.getBoolean(test.getFirstValueIndex(p))) {
+                kept[count++] = p;
+            }
+        }
+        return count;
+    }
+
     @Override
     protected Page process(Page page) {
         int rowCount = 0;
@@ -104,16 +132,7 @@ public class FilterOperator extends AbstractPageMappingOperator {
             }
             // TODO we can detect constant true or false from the type
             // TODO or we could make a new method in bool-valued evaluators that returns a list of numbers
-            for (int p = 0; p < page.getPositionCount(); p++) {
-                if (test.isNull(p) || test.getValueCount(p) != 1) {
-                    // Null is like false
-                    // And, for now, multivalued results are like false too
-                    continue;
-                }
-                if (test.getBoolean(test.getFirstValueIndex(p))) {
-                    positions[rowCount++] = p;
-                }
-            }
+            rowCount = singleTrue(test, positions);
 
             if (rowCount == 0) {
                 return null;

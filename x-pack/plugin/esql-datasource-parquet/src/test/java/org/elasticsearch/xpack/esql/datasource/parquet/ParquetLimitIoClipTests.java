@@ -75,6 +75,7 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 /**
  * Unfiltered LIMIT must stop later Parquet row groups, release heap I/O when the budget is
  * exhausted, and (when OffsetIndex exists) fetch only prefix pages of the first covering groups.
+ * A narrow projection must likewise not fetch the wide columns between the projected ones.
  */
 public class ParquetLimitIoClipTests extends ESTestCase {
 
@@ -452,6 +453,55 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         );
     }
 
+    /**
+     * A narrow projection over a wide row group reads at most twice the projected bytes: the wide column between
+     * projected ones is skipped, while a hole no larger than what is read around it still shares a GET.
+     */
+    public void testNarrowProjectionReadsAtMostTwiceProjectedBytes() throws Exception {
+        byte[] parquetData = createInterleavedFile(500);
+        assertThat(parquetData.length, greaterThan(ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES));
+        List<BlockMetaData> blocks = rowGroupsOf(parquetData);
+        assertThat(blocks.size(), greaterThan(1));
+        Set<String> projection = Set.of("a", "b", "c");
+        long useful = 0;
+        long unbounded = 0;
+        for (BlockMetaData block : blocks) {
+            List<CoalescedRangeReader.ByteRange> chunks = new ArrayList<>();
+            for (ColumnChunkMetaData col : block.getColumns()) {
+                if (projection.contains(col.getPath().toDotString())) {
+                    chunks.add(new CoalescedRangeReader.ByteRange(col.getStartingPos(), col.getTotalSize()));
+                    useful += col.getTotalSize();
+                }
+            }
+            for (var merged : CoalescedRangeReader.mergeRanges(chunks, CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP)) {
+                unbounded += merged.length();
+            }
+        }
+        assertThat("the plain gap rule must over-read this layout", unbounded, greaterThan(2 * useful));
+
+        IndexLayout layout = indexLayout(parquetData);
+        for (boolean nativeAsync : new boolean[] { true, false }) {
+            RecordingStorageObject storage = new RecordingStorageObject(parquetData, nativeAsync);
+            int rows = 0;
+            try (
+                CloseableIterator<Page> iter = new ParquetFormatReader(NO_FOOTER_BYTE_CACHE, blockFactory).read(
+                    storage,
+                    FormatReadContext.of(List.of("a", "b", "c"), 64)
+                )
+            ) {
+                while (iter.hasNext()) {
+                    Page page = iter.next();
+                    rows += page.getPositionCount();
+                    page.releaseBlocks();
+                }
+            }
+            assertThat(rows, equalTo(500));
+            long dataBytes = dataGetBytes(storage, parquetData, layout);
+            assertThat("the hole between b and c is small enough to share their GET", dataBytes, greaterThan(useful));
+            assertThat(dataBytes, lessThanOrEqualTo(2 * useful));
+        }
+    }
+
     private static MessageType threeColumnSchema() {
         return Types.buildMessage()
             .required(PrimitiveType.PrimitiveTypeName.INT64)
@@ -689,6 +739,47 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         return outputStream.toByteArray();
     }
 
+    /** Per row group: {@code a | wide | b | tiny | c}; {@code wide} dwarfs the rest, {@code tiny} is narrower than its neighbours. */
+    private static byte[] createInterleavedFile(int rowCount) throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("a")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("wide")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("b")
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("tiny")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("c")
+            .named("test_schema");
+        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+        SimpleGroupFactory groupFactory = new SimpleGroupFactory(schema);
+        String payload = "x".repeat(512);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(createOutputFile(outputStream))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(16 * 1024L)
+                .build()
+        ) {
+            for (int i = 0; i < rowCount; i++) {
+                Group g = groupFactory.newGroup();
+                g.add("a", (long) i);
+                g.add("wide", i + payload);
+                g.add("b", (long) i);
+                g.add("tiny", i);
+                g.add("c", (long) i);
+                writer.write(g);
+            }
+        }
+        return outputStream.toByteArray();
+    }
+
     private static OutputFile createOutputFile(ByteArrayOutputStream outputStream) {
         return new OutputFile() {
             @Override
@@ -741,9 +832,15 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         private final byte[] data;
         final List<long[]> gets = new CopyOnWriteArrayList<>();
         final AtomicInteger liveAsyncBytes = new AtomicInteger();
+        private final boolean nativeAsync;
 
         RecordingStorageObject(byte[] data) {
+            this(data, true);
+        }
+
+        RecordingStorageObject(byte[] data, boolean nativeAsync) {
             this.data = data;
+            this.nativeAsync = nativeAsync;
         }
 
         /**
@@ -788,7 +885,7 @@ public class ParquetLimitIoClipTests extends ESTestCase {
 
         @Override
         public boolean supportsNativeAsync() {
-            return true;
+            return nativeAsync;
         }
 
         @Override

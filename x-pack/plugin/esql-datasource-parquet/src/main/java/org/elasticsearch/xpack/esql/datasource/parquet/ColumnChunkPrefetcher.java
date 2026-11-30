@@ -35,7 +35,8 @@ import java.util.concurrent.CompletableFuture;
  * a wide byte range. For remote storage (S3, HTTP), issuing a single large GET is wasteful when
  * only a subset of columns is projected. Instead, this class computes the byte ranges for the
  * needed column chunks, merges nearby ranges (via {@link CoalescedRangeReader#mergeRanges}),
- * and fetches them using synchronous or asynchronous coalesced reads.
+ * and fetches them using synchronous or asynchronous coalesced reads. The holes of a merged
+ * range never exceed its useful bytes, so a read buffers at most twice what it needs.
  *
  * <p>The prefetched data is stored in a position-indexed map that
  * {@link ParquetStorageObjectAdapter} can consult before issuing its own I/O.
@@ -47,6 +48,9 @@ import java.util.concurrent.CompletableFuture;
 final class ColumnChunkPrefetcher {
 
     private static final Logger logger = LogManager.getLogger(ColumnChunkPrefetcher.class);
+
+    /** Data-column merges bound their holes like pre-warm, see {@link CoalescedRangeReader#mergeRanges(List, long, boolean)}. */
+    private static final boolean BOUND_WASTE = true;
 
     private ColumnChunkPrefetcher() {}
 
@@ -139,7 +143,8 @@ final class ColumnChunkPrefetcher {
                     ioWatermark,
                     footerBytes,
                     byteGate,
-                    admitHold
+                    admitHold,
+                    BOUND_WASTE
                 )
             );
         } catch (Exception e) {
@@ -230,7 +235,8 @@ final class ColumnChunkPrefetcher {
     /**
      * Computes the heap that a prefetch would actually occupy for the given row group and
      * projection. This accounts for coalescing gaps between column chunks (up to
-     * {@link CoalescedRangeReader#DEFAULT_MAX_COALESCE_GAP} bytes per gap) so the estimate matches
+     * {@link CoalescedRangeReader#DEFAULT_MAX_COALESCE_GAP} bytes per gap, and no more than the
+     * useful bytes per merged range) so the estimate matches
      * what {@link CoalescedRangeReader#readCoalesced} will allocate. See
      * {@link #computePrefetchBytes(List)} for the unit.
      */
@@ -251,7 +257,8 @@ final class ColumnChunkPrefetcher {
         }
         List<CoalescedRangeReader.MergedRange> merged = CoalescedRangeReader.mergeRanges(
             ranges,
-            CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP
+            CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP,
+            BOUND_WASTE
         );
         long totalBytes = 0;
         for (CoalescedRangeReader.MergedRange mr : merged) {
@@ -288,7 +295,7 @@ final class ColumnChunkPrefetcher {
      *
      * <p>Dictionary pages are included via {@link #dictionaryPageRange} when encodings
      * advertise one and the OffsetIndex leaves a positive gap before the first data page.
-     * Adjacent page ranges are merged by the caller via {@link CoalescedRangeReader#mergeRanges}.
+     * Only adjacent pages are merged here; holes are left to the read, which bounds them.
      *
      * @param block metadata for the row group
      * @param rowRanges selected row ranges (null = fall back to whole chunks)
@@ -296,7 +303,7 @@ final class ColumnChunkPrefetcher {
      * @param rowGroupOrdinal ordinal of the row group in the file
      * @param projectedColumns column paths to include (null = all columns)
      * @param rowGroupRowCount total rows in the row group
-     * @return merged byte ranges covering only surviving pages
+     * @return the ranges to read (surviving pages, dictionary pages, whole chunks lacking an OffsetIndex), adjacent ones merged
      */
     static List<CoalescedRangeReader.ByteRange> computeFilteredPageRanges(
         BlockMetaData block,
@@ -346,10 +353,8 @@ final class ColumnChunkPrefetcher {
         if (ranges.isEmpty()) {
             return ranges;
         }
-        List<CoalescedRangeReader.MergedRange> merged = CoalescedRangeReader.mergeRanges(
-            ranges,
-            CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP
-        );
+        // Gap 0: a hole merged here would count as useful bytes when the read bounds its waste.
+        List<CoalescedRangeReader.MergedRange> merged = CoalescedRangeReader.mergeRanges(ranges, 0);
         List<CoalescedRangeReader.ByteRange> result = new ArrayList<>(merged.size());
         for (CoalescedRangeReader.MergedRange mr : merged) {
             result.add(new CoalescedRangeReader.ByteRange(mr.offset(), mr.length()));
@@ -524,7 +529,8 @@ final class ColumnChunkPrefetcher {
                     ioWatermark,
                     footerBytes,
                     byteGate,
-                    admitHold
+                    admitHold,
+                    BOUND_WASTE
                 )
             );
         } catch (Exception e) {
@@ -683,6 +689,7 @@ final class ColumnChunkPrefetcher {
             admitHold,
             footerBytes,
             byteGate,
+            BOUND_WASTE,
             Runnable::run,
             new ActionListener<>() {
                 @Override

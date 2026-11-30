@@ -46,6 +46,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -59,8 +60,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 
 /**
@@ -702,7 +705,7 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
     }
 
     public void testComputePrefetchBytesWithProjection() {
-        // col_a [100,600) and col_c [1100,1300): gap of 500 < 512KB, merged to [100, 1300) = 1200
+        // col_a [100,600) and col_c [1100,1300): gap of 500 < 512KB and no larger than col_a, merged to [100, 1300) = 1200
         BlockMetaData block = createBlockWithColumns(
             new ColMeta("col_a", 100, 500),
             new ColMeta("col_b", 700, 300),
@@ -730,7 +733,7 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
     }
 
     public void testComputePrefetchBytesIncludesCoalescingGaps() {
-        // Two columns separated by a gap smaller than DEFAULT_MAX_COALESCE_GAP (512KB).
+        // Two columns separated by a gap smaller than DEFAULT_MAX_COALESCE_GAP (512KB) and no larger than the first.
         // The merged range should include the gap bytes, not just the column data.
         BlockMetaData block = createBlockWithColumns(new ColMeta("col_a", 0, 100), new ColMeta("col_b", 200, 100));
         long prefetchBytes = ColumnChunkPrefetcher.computePrefetchBytes(block, null);
@@ -850,6 +853,124 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
                 "filtered prefetch must cover the dictionary gap [4, 100)",
                 ranges.stream().anyMatch(r -> r.offset() <= 4 && r.end() >= 100)
             );
+        }
+    }
+
+    /**
+     * Narrow projection over interleaved columns: a hole is fetched only while the holes of its merged range stay
+     * within the useful bytes, so no read buffer is more than half waste.
+     */
+    public void testInterleavedProjectionBoundsBufferedBytes() throws Exception {
+        // a | wide | b | narrow | c | wide | d: only the hole between b and c is small enough to share a GET.
+        BlockMetaData block = createBlockWithColumns(
+            new ColMeta("a", 1000, 4000),
+            new ColMeta("wide_1", 5000, 60_000),
+            new ColMeta("b", 65_000, 4000),
+            new ColMeta("narrow", 69_000, 1000),
+            new ColMeta("c", 70_000, 4000),
+            new ColMeta("wide_2", 74_000, 60_000),
+            new ColMeta("d", 134_000, 4000)
+        );
+        Set<String> projection = Set.of("a", "b", "c", "d");
+        List<Long> expectedGets = List.of(4000L, 9000L, 4000L);
+        long useful = 16_000;
+        long buffered = 2 * HeapFootprint.byteArrayBytes(4000) + HeapFootprint.byteArrayBytes(9000);
+        // Fixture sanity: the expected buffers respect the bound, the whole span would not.
+        assertThat(buffered, lessThanOrEqualTo(2 * useful));
+        assertThat("the plain gap rule buffers the whole span", HeapFootprint.byteArrayBytes(137_000), greaterThan(2 * useful));
+        assertThat(ColumnChunkPrefetcher.computePrefetchBytes(block, projection), equalTo(buffered));
+
+        List<Long> gets = new ArrayList<>();
+        StorageObject storage = new TestStorageObject() {
+            @Override
+            public InputStream newStream(long position, long length) throws IOException {
+                gets.add(length);
+                return super.newStream(position, length);
+            }
+        };
+        ColumnChunkPrefetcher.PrefetchedChunks sync = ColumnChunkPrefetcher.fetchSync(storage, block, projection, breaker);
+        try {
+            assertThat(breaker.getUsed(), equalTo(buffered));
+            assertThat(gets, equalTo(expectedGets));
+            assertThat(sync.chunks().keySet(), equalTo(Set.of(1000L, 65_000L, 70_000L, 134_000L)));
+        } finally {
+            sync.release().close();
+        }
+        gets.clear();
+        // The default async read runs inline on the caller, so the future is already complete.
+        ColumnChunkPrefetcher.PrefetchedChunks async = ColumnChunkPrefetcher.prefetchAsync(storage, block, projection, breaker).get();
+        try {
+            assertThat(breaker.getUsed(), equalTo(buffered));
+            assertThat(gets, equalTo(expectedGets));
+        } finally {
+            async.release().close();
+        }
+    }
+
+    /**
+     * Filtered page ranges keep their holes out: merged in, a hole would pass for useful bytes at read time and
+     * let the read take a second hole on top of it.
+     */
+    public void testFilteredPageRangesDoNotCountHolesAsUseful() {
+        BlockMetaData block = createBlockWithColumns(new ColMeta("col", 1000, 7000));
+        ColumnChunkMetaData column = block.getColumns().getFirst();
+        // Pages of 20 rows; the row ranges skip the second (1000 bytes) and the fourth (3000 bytes).
+        OffsetIndex offsetIndex = ParquetMetadataConverter.fromParquetOffsetIndex(
+            new org.apache.parquet.format.OffsetIndex(
+                List.of(
+                    new PageLocation(1000, 1000, 0),
+                    new PageLocation(2000, 1000, 20),
+                    new PageLocation(3000, 1000, 40),
+                    new PageLocation(4000, 3000, 60),
+                    new PageLocation(7000, 1000, 80)
+                )
+            )
+        );
+        var schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("col").named("test");
+        try (
+            PreloadedRowGroupMetadata metadata = new PreloadedRowGroupMetadata(
+                Map.of(),
+                Map.of(PreloadedRowGroupMetadata.key(0, column), offsetIndex),
+                schema
+            )
+        ) {
+            RowRanges rowRanges = RowRanges.ofSorted(new long[] { 0, 40, 80 }, new long[] { 20, 60, 100 }, block.getRowCount());
+            List<CoalescedRangeReader.ByteRange> ranges = ColumnChunkPrefetcher.computeFilteredPageRanges(
+                block,
+                rowRanges,
+                metadata,
+                0,
+                Set.of("col"),
+                block.getRowCount()
+            );
+            assertThat(
+                ranges,
+                equalTo(
+                    List.of(
+                        new CoalescedRangeReader.ByteRange(1000, 1000),
+                        new CoalescedRangeReader.ByteRange(3000, 1000),
+                        new CoalescedRangeReader.ByteRange(7000, 1000)
+                    )
+                )
+            );
+            // The read takes the first hole (1000 <= 1000 useful) but not the second (3000 > 2000 useful - 1000 waste).
+            long buffered = HeapFootprint.byteArrayBytes(3000) + HeapFootprint.byteArrayBytes(1000);
+            assertThat(ColumnChunkPrefetcher.computePrefetchBytes(ranges), equalTo(buffered));
+            ColumnChunkPrefetcher.PrefetchedChunks fetched = ColumnChunkPrefetcher.fetchSync(
+                new TestStorageObject(),
+                block,
+                Set.of("col"),
+                rowRanges,
+                metadata,
+                0,
+                block.getRowCount(),
+                breaker
+            );
+            try {
+                assertThat(breaker.getUsed(), equalTo(buffered));
+            } finally {
+                fetched.release().close();
+            }
         }
     }
 

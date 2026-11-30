@@ -439,9 +439,10 @@ final class CoalescedRangeReader {
         @Nullable FooterByteCache footerBytes,
         ParquetIoWatermark.ByteGate byteGate
     ) throws IOException {
-        return readCoalescedSync(storageObject, ranges, maxCoalesceGap, breaker, ioWatermark, footerBytes, byteGate, null);
+        return readCoalescedSync(storageObject, ranges, maxCoalesceGap, breaker, ioWatermark, footerBytes, byteGate, null, false);
     }
 
+    /** {@code boundWasteToUseful} is as in {@link #mergeRanges(List, long, boolean)}. */
     static CoalescedRangeResult readCoalescedSync(
         StorageObject storageObject,
         List<ByteRange> ranges,
@@ -450,13 +451,14 @@ final class CoalescedRangeReader {
         @Nullable ParquetIoWatermark ioWatermark,
         @Nullable FooterByteCache footerBytes,
         ParquetIoWatermark.ByteGate byteGate,
-        @Nullable ParquetIoWatermark.AdmitHold admitHold
+        @Nullable ParquetIoWatermark.AdmitHold admitHold,
+        boolean boundWasteToUseful
     ) throws IOException {
         if (ranges.isEmpty()) {
             return new CoalescedRangeResult(Map.of(), () -> {});
         }
 
-        List<MergedRange> merged = mergeRanges(ranges, maxCoalesceGap, false);
+        List<MergedRange> merged = mergeRanges(ranges, maxCoalesceGap, boundWasteToUseful);
         for (MergedRange mr : merged) {
             if (mr.length() > Integer.MAX_VALUE) {
                 throw new IllegalArgumentException("merged range length must fit in an int for synchronous reads, got: " + mr.length());

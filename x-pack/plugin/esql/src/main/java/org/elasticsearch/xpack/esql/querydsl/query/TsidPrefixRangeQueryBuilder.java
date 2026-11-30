@@ -41,14 +41,12 @@ public class TsidPrefixRangeQueryBuilder extends LeafQueryBuilder<TsidPrefixRang
 
     TsidPrefixRangeQueryBuilder(StreamInput in) throws IOException {
         super(in);
-        this.range = new TsidPrefixRange(in.readInt(), in.readInt(), in.readInt());
+        this.range = new TsidPrefixRange(in);
     }
 
     @Override
     protected void doWriteTo(StreamOutput out) throws IOException {
-        out.writeInt(range.prefixBits());
-        out.writeInt(range.lower());
-        out.writeInt(range.upper());
+        range.writeTo(out);
     }
 
     public TsidPrefixRange range() {

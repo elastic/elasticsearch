@@ -19,7 +19,8 @@ import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.inference.action.InferenceAction;
-import org.elasticsearch.xpack.core.inference.results.EmbeddingFloatResults;
+import org.elasticsearch.xpack.core.inference.results.EmbeddingByteResults;
+import org.elasticsearch.xpack.core.inference.results.GenericDenseEmbeddingByteResults;
 import org.elasticsearch.xpack.core.inference.results.GenericDenseEmbeddingFloatResults;
 import org.elasticsearch.xpack.core.inference.results.SparseEmbeddingResults;
 import org.elasticsearch.xpack.core.ml.inference.results.MlDenseEmbeddingResults;
@@ -76,22 +77,23 @@ public class EmbeddingQueryVectorBuilderFailureTests extends ESTestCase {
         assertThat(exception.getMessage(), equalTo("the query embedding response contains no results"));
     }
 
-    public void testMultipleResults_ThrowsIllegalStateException() {
+    public void testMultipleNonFloatResults_ThrowsIllegalArgumentException() {
         var queryVectorBuilder = createTestInstance();
-        var multipleResults = new GenericDenseEmbeddingFloatResults(
-            List.of(
-                new EmbeddingFloatResults.Embedding(new float[] { 1.0f }),
-                new EmbeddingFloatResults.Embedding(new float[] { 2.0f }),
-                new EmbeddingFloatResults.Embedding(new float[] { 3.0f })
-            )
+        var multipleResults = new GenericDenseEmbeddingByteResults(
+            List.of(new EmbeddingByteResults.Embedding(new byte[] { 1 }), new EmbeddingByteResults.Embedding(new byte[] { 2 }))
         );
 
         final var client = new MockClient(threadPool, () -> new InferenceAction.Response(multipleResults));
         PlainActionFuture<float[]> future = new PlainActionFuture<>();
         queryVectorBuilder.buildVector(client, future);
 
-        var exception = expectThrows(IllegalStateException.class, () -> future.actionGet(TEST_REQUEST_TIMEOUT));
-        assertThat(exception.getMessage(), equalTo("the query embedding response contains 3 results"));
+        var exception = expectThrows(IllegalArgumentException.class, () -> future.actionGet(TEST_REQUEST_TIMEOUT));
+        assertThat(
+            exception.getMessage(),
+            equalTo(
+                "2 embeddings were returned for a single query input. Combining multiple embeddings is only supported for float embeddings."
+            )
+        );
     }
 
     public void testReceivingSparseEmbeddingResults_ThrowsIllegalStateException() {

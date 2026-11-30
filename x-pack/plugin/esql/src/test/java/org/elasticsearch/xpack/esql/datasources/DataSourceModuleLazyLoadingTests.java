@@ -247,7 +247,7 @@ public class DataSourceModuleLazyLoadingTests extends ESTestCase {
     }
 
     /**
-     * Whether a reader describes nested columns is the build's {@code NESTED_EXPAND_DATASET}, set once by core on the reader
+     * Whether a reader describes nested columns is the build's {@code NESTED_EXPAND}, set once by core on the reader
      * a plugin creates, so a plugin never reads the capability itself.
      */
     public void testFormatReaderTakesTheNestedColumnsCapability() {
@@ -280,7 +280,7 @@ public class DataSourceModuleLazyLoadingTests extends ESTestCase {
             () -> false
         );
         module.formatReaderRegistry().byName("nested");
-        assertEquals(List.of(EsqlCapabilities.Cap.NESTED_EXPAND_DATASET.isEnabled()), seen);
+        assertEquals(List.of(EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled()), seen);
     }
 
     public void testMultiFormatWithExplicitExtensions() {

@@ -1225,7 +1225,7 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     private static void assumeNestedDatasets() {
-        assumeTrue("NESTED_EXPAND over datasets is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND_DATASET.isEnabled());
+        assumeTrue("NESTED_EXPAND over datasets is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
     }
 
     /**

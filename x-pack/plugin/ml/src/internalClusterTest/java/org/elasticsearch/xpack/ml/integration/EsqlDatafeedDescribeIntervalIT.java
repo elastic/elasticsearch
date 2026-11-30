@@ -151,11 +151,13 @@ public class EsqlDatafeedDescribeIntervalIT extends BaseMlIntegTestCase {
 
     private long timeBucketMillis(String esqlQuery) {
         Job.Builder jobBuilder = new Job.Builder("esql-describe-interval-job");
-        jobBuilder.setAnalysisConfig(
-            new AnalysisConfig.Builder(Collections.singletonList(new Detector.Builder("count", null).build())).setBucketSpan(
-                TimeValue.timeValueDays(1)
-            )
+        // A bucketed time column means aggregated rows, so the job must set a summary count field.
+        AnalysisConfig.Builder analysisConfig = new AnalysisConfig.Builder(
+            Collections.singletonList(new Detector.Builder("count", null).build())
         );
+        analysisConfig.setBucketSpan(TimeValue.timeValueDays(1));
+        analysisConfig.setSummaryCountFieldName("c");
+        jobBuilder.setAnalysisConfig(analysisConfig);
         jobBuilder.setDataDescription(new DataDescription.Builder().setTimeField("@timestamp").setTimeFormat(DataDescription.EPOCH_MS));
         Job job = jobBuilder.build(new Date());
         DatafeedConfig datafeed = new DatafeedConfig.Builder("esql-describe-interval-datafeed", job.getId()).setEsqlQuery(esqlQuery)

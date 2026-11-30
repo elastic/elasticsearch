@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
@@ -64,6 +65,7 @@ public record EsqlDataExtractorFactory(
                     response,
                     timeField,
                     summaryCountField,
+                    Strings.hasText(job.getAnalysisConfig().getSummaryCountFieldName()),
                     job.getAnalysisConfig().getBucketSpan(),
                     datafeed.getFrequency(),
                     datafeed.getId()

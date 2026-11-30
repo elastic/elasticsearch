@@ -16,7 +16,6 @@ import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xpack.core.ml.action.PutDatafeedAction;
 import org.elasticsearch.xpack.core.ml.action.PutJobAction;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
-import org.elasticsearch.xpack.core.ml.datafeed.DelayedDataCheckConfig;
 import org.elasticsearch.xpack.core.ml.job.config.AnalysisConfig;
 import org.elasticsearch.xpack.core.ml.job.config.DataDescription;
 import org.elasticsearch.xpack.core.ml.job.config.Detector;
@@ -84,10 +83,10 @@ public class EsqlDatafeedSummaryCountValidationIT extends BaseMlIntegTestCase {
         job.setDataDescription(new DataDescription.Builder().setTimeField("@timestamp").setTimeFormat(DataDescription.EPOCH_MS));
         client().execute(PutJobAction.INSTANCE, new PutJobAction.Request(job)).actionGet();
 
-        // ES|QL datafeeds default to no delayed data check, so enable it: the probe then requires both "@timestamp" and "doc_count".
+        // The delayed data check is enabled by default, so the probe requires both "@timestamp" and "doc_count".
         DatafeedConfig datafeed = new DatafeedConfig.Builder(jobId + "-datafeed", jobId).setEsqlQuery(
             "FROM " + indexName + " | STATS doc_count = COUNT(*) BY @timestamp = BUCKET(@timestamp, 1 hour)"
-        ).setDelayedDataCheckConfig(DelayedDataCheckConfig.defaultDelayedDataCheckConfig()).build();
+        ).build();
 
         PutDatafeedAction.Response response = client().execute(PutDatafeedAction.INSTANCE, new PutDatafeedAction.Request(datafeed))
             .actionGet();

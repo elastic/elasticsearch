@@ -1175,8 +1175,7 @@ public class DatafeedConfig implements SimpleDiffable<DatafeedConfig>, ToXConten
         private Integer scrollSize = DEFAULT_SCROLL_SIZE;
         private ChunkingConfig chunkingConfig;
         private Map<String, String> headers = Collections.emptyMap();
-        // Null means unset; see effectiveDelayedDataCheckConfig().
-        private DelayedDataCheckConfig delayedDataCheckConfig;
+        private DelayedDataCheckConfig delayedDataCheckConfig = DelayedDataCheckConfig.defaultDelayedDataCheckConfig();
         private Integer maxEmptySearches;
         private Integer maxConsecutiveExtractionFailures;
         private IndicesOptions indicesOptions;
@@ -1298,8 +1297,7 @@ public class DatafeedConfig implements SimpleDiffable<DatafeedConfig>, ToXConten
             out.writeOptionalVInt(scrollSize);
             out.writeOptionalWriteable(chunkingConfig);
             out.writeMap(headers, StreamOutput::writeString);
-            // Never write the unset state: pre-ES|QL nodes assume a non-null value.
-            out.writeOptionalWriteable(effectiveDelayedDataCheckConfig());
+            out.writeOptionalWriteable(delayedDataCheckConfig);
             out.writeOptionalVInt(maxEmptySearches);
             out.writeBoolean(indicesOptions != null);
             if (indicesOptions != null) {
@@ -1344,7 +1342,7 @@ public class DatafeedConfig implements SimpleDiffable<DatafeedConfig>, ToXConten
                 && Objects.equals(scrollSize, builder.scrollSize)
                 && Objects.equals(chunkingConfig, builder.chunkingConfig)
                 && Objects.equals(headers, builder.headers)
-                && Objects.equals(effectiveDelayedDataCheckConfig(), builder.effectiveDelayedDataCheckConfig())
+                && Objects.equals(delayedDataCheckConfig, builder.delayedDataCheckConfig)
                 && Objects.equals(maxEmptySearches, builder.maxEmptySearches)
                 && Objects.equals(maxConsecutiveExtractionFailures, builder.maxConsecutiveExtractionFailures)
                 && Objects.equals(indicesOptions, builder.indicesOptions)
@@ -1368,7 +1366,7 @@ public class DatafeedConfig implements SimpleDiffable<DatafeedConfig>, ToXConten
                 scrollSize,
                 chunkingConfig,
                 headers,
-                effectiveDelayedDataCheckConfig(),
+                delayedDataCheckConfig,
                 maxEmptySearches,
                 maxConsecutiveExtractionFailures,
                 indicesOptions,
@@ -1618,7 +1616,7 @@ public class DatafeedConfig implements SimpleDiffable<DatafeedConfig>, ToXConten
                 scrollSize,
                 chunkingConfig,
                 headers,
-                effectiveDelayedDataCheckConfig(),
+                delayedDataCheckConfig,
                 maxEmptySearches,
                 maxConsecutiveExtractionFailures,
                 indicesOptions,
@@ -1779,21 +1777,6 @@ public class DatafeedConfig implements SimpleDiffable<DatafeedConfig>, ToXConten
                 }
                 checkNoMoreCompositeAggregations(agg.getSubAggregations());
             }
-        }
-
-        /**
-         * The configured delayed data check, or the default when unset. ES|QL datafeeds default to disabled because the check needs
-         * a summary count column that a first-time user has not set up.
-         */
-        private DelayedDataCheckConfig effectiveDelayedDataCheckConfig() {
-            if (delayedDataCheckConfig != null) {
-                return delayedDataCheckConfig;
-            }
-            // TODO: remove the ES|QL branch, and the opt-out hint in DATAFEED_ESQL_DELAYED_DATA_REQUIRES_SUMMARY_COUNT_FIELD, when
-            // the DESCRIBE-based summary count rule (required for aggregated queries, optional for raw ones) replaces this default.
-            return esqlQuery != null
-                ? DelayedDataCheckConfig.disabledDelayedDataCheckConfig()
-                : DelayedDataCheckConfig.defaultDelayedDataCheckConfig();
         }
 
         private void setDefaultChunkingConfig() {

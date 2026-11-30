@@ -21,10 +21,10 @@ setup:
                 type: date
               event_time:
                 type: date
-              bytes:
-                type: long
               host:
                 type: keyword
+              bytes:
+                type: long
 
   - do:
       headers:
@@ -35,6 +35,7 @@ setup:
           {
             "analysis_config": {
               "bucket_span": "1h",
+              "summary_count_field_name": "c",
               "detectors": [{"function": "count"}]
             },
             "data_description": {
@@ -113,6 +114,7 @@ setup:
           {
             "analysis_config": {
               "bucket_span": "1h",
+              "summary_count_field_name": "c",
               "detectors": [{"function": "count"}]
             },
             "data_description": {
@@ -226,6 +228,67 @@ setup:
   - match: { error.reason: "/doc_count/" }
 
 ---
+"Test put raw ES|QL datafeed without delayed data settings or a summary count field":
+  - do:
+      headers:
+        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
+      ml.put_job:
+        job_id: esql-feed-raw-job
+        body: >
+          {
+            "analysis_config": {
+              "bucket_span": "1h",
+              "detectors": [{"function": "mean", "field_name": "bytes"}]
+            },
+            "data_description": {
+              "time_field": "@timestamp"
+            }
+          }
+  - do:
+      headers:
+        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
+      ml.put_datafeed:
+        datafeed_id: esql-feed-raw
+        body: >
+          {
+            "job_id": "esql-feed-raw-job",
+            "esql_query": "FROM esql-feed-data | KEEP @timestamp, bytes"
+          }
+  - match: { datafeed_id: "esql-feed-raw" }
+  - match: { delayed_data_check_config.enabled: true }
+
+---
+"Test put aggregated ES|QL datafeed for a job without a summary count field":
+  - do:
+      headers:
+        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
+      ml.put_job:
+        job_id: esql-feed-agg-job
+        body: >
+          {
+            "analysis_config": {
+              "bucket_span": "1h",
+              "detectors": [{"function": "mean", "field_name": "avg_bytes"}]
+            },
+            "data_description": {
+              "time_field": "@timestamp"
+            }
+          }
+  - do:
+      catch: bad_request
+      headers:
+        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
+      ml.put_datafeed:
+        datafeed_id: esql-feed-agg
+        body: >
+          {
+            "job_id": "esql-feed-agg-job",
+            "esql_query": "FROM esql-feed-data | STATS avg_bytes = AVG(bytes) BY @timestamp = BUCKET(@timestamp, 1 hour)",
+            "delayed_data_check_config": {"enabled": false}
+          }
+  - match: { error.reason: "/bucketed.*summary_count_field_name/" }
+
+---
 "Test put ES|QL datafeed with a time column truncated by EVAL without STATS":
   - do:
       headers:
@@ -336,68 +399,3 @@ setup:
             "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(1 week, @timestamp) | KEEP @timestamp",
             "delayed_data_check_config": {"enabled": false}
           }
-
----
-"Test put raw ES|QL datafeed without delayed_data_check_config defaults it to disabled":
-  - do:
-      headers:
-        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
-      ml.put_job:
-        job_id: esql-feed-raw-job
-        body: >
-          {
-            "analysis_config": {
-              "bucket_span": "1h",
-              "detectors": [{"function": "mean", "field_name": "bytes"}]
-            },
-            "data_description": {
-              "time_field": "@timestamp"
-            }
-          }
-  - do:
-      headers:
-        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
-      ml.put_datafeed:
-        datafeed_id: esql-feed-raw
-        body: >
-          {
-            "job_id": "esql-feed-raw-job",
-            "esql_query": "FROM esql-feed-data | KEEP @timestamp, bytes"
-          }
-  - match: { datafeed_id: "esql-feed-raw" }
-  - match: { delayed_data_check_config.enabled: false }
-  - do:
-      ml.get_datafeeds:
-        datafeed_id: esql-feed-raw
-  - match: { datafeeds.0.delayed_data_check_config.enabled: false }
-
----
-"Test put raw ES|QL datafeed with delayed_data_check_config enabled but no summary count field":
-  - do:
-      headers:
-        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
-      ml.put_job:
-        job_id: esql-feed-raw-enabled-job
-        body: >
-          {
-            "analysis_config": {
-              "bucket_span": "1h",
-              "detectors": [{"function": "mean", "field_name": "bytes"}]
-            },
-            "data_description": {
-              "time_field": "@timestamp"
-            }
-          }
-  - do:
-      catch: bad_request
-      headers:
-        Authorization: "Basic eF9wYWNrX3Jlc3RfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA=="
-      ml.put_datafeed:
-        datafeed_id: esql-feed-raw-enabled
-        body: >
-          {
-            "job_id": "esql-feed-raw-enabled-job",
-            "esql_query": "FROM esql-feed-data | KEEP @timestamp, bytes",
-            "delayed_data_check_config": {"enabled": true}
-          }
-  - match: { error.reason: "/delayed_data_check_config/" }

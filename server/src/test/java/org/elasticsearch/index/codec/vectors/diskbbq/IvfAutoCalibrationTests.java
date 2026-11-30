@@ -21,7 +21,9 @@ import org.apache.lucene.index.FieldInfos;
 import org.apache.lucene.index.FloatVectorValues;
 import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.index.MergeState;
+import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.index.SegmentInfo;
 import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.index.VectorEncoding;
@@ -31,6 +33,7 @@ import org.apache.lucene.search.KnnCollector;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.FixedBitSet;
+import org.apache.lucene.util.IORunnable;
 import org.apache.lucene.util.StringHelper;
 import org.apache.lucene.util.VectorUtil;
 import org.apache.lucene.util.Version;
@@ -49,6 +52,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.index.codec.vectors.diskbbq.IvfAutoCalibrationOsqParams.DEFAULT_K;
 import static org.elasticsearch.index.codec.vectors.diskbbq.IvfAutoCalibrationOsqParams.DEFAULT_TARGET_RECALL;
@@ -56,6 +60,7 @@ import static org.elasticsearch.index.codec.vectors.diskbbq.IvfAutoCalibrationOs
 import static org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextRescoreOversampleTestFixture.CALIBRATION_CANDIDATE_ENCODINGS;
 import static org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextRescoreOversampleTestFixture.CALIBRATION_RERANK_OVERSAMPLES;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
@@ -599,7 +604,8 @@ public class IvfAutoCalibrationTests extends ESTestCase {
                 FloatVectorValues floatVectorValues,
                 VectorSimilarityFunction similarityFunction,
                 int totalNumVectors,
-                IvfAutoCalibration.CalibrationMode mode
+                IvfAutoCalibration.CalibrationMode mode,
+                IORunnable abortCheck
             ) {
                 return IvfSegmentConfig.of(
                     CentroidIndexFormat.FLAT,
@@ -644,6 +650,72 @@ public class IvfAutoCalibrationTests extends ESTestCase {
             assertFalse(config.usePrecondition());
             assertThat(config.rescoreOversample(), equalTo(CODEC_DEFAULT.rescoreOversample()));
         }
+    }
+
+    /**
+     * A merge that was aborted must not fall back to the codec default like an I/O error does: the abort raised
+     * by the first poll inside the candidate sweep has to propagate out of {@link IvfAutoCalibration#resolve}.
+     */
+    public void testResolvePropagatesMergeAbort() throws IOException {
+        TrackingSelector selector = new TrackingSelector(VPC);
+        FieldInfo fieldInfo = vectorFieldInfo("f");
+        try (Directory dir = newDirectory()) {
+            FloatVectorValues vectors = AutoCalibrationVectorFixtures.clusteredHeapVectors(
+                IvfAutoCalibration.MIN_VECTORS_FOR_CALIBRATION,
+                DIM,
+                16,
+                42L
+            );
+            SegmentInfo segmentInfo = randomBoolean() ? forceMergeSegmentInfo(dir) : backgroundSegmentInfo(dir);
+            MergeState mergeState = mergeStateWithVectors(dir, fieldInfo, vectors, segmentInfo, abortedOneMerge(segmentInfo));
+
+            expectThrows(MergePolicy.MergeAbortedException.class, () -> selector.resolve(fieldInfo, mergeState, CODEC_DEFAULT));
+            assertEquals(1, selector.calibrateInvocations);
+        }
+    }
+
+    /**
+     * The candidate sweep polls its abort check before every error model fit, and an abort raised at any of those
+     * polls reaches the caller rather than being swallowed somewhere inside the pipeline.
+     */
+    public void testCalibratePollsAbortCheck() throws IOException {
+        IvfAutoCalibration selector = new IvfAutoCalibration(VPC);
+        FloatVectorValues vectors = AutoCalibrationVectorFixtures.clusteredHeapVectors(
+            IvfAutoCalibration.MIN_VECTORS_FOR_CALIBRATION,
+            DIM,
+            16,
+            43L
+        );
+        AtomicInteger polls = new AtomicInteger();
+        IvfSegmentConfig config = selector.calibrate(
+            vectors,
+            VectorSimilarityFunction.EUCLIDEAN,
+            vectors.size(),
+            IvfAutoCalibration.CalibrationMode.FAST,
+            polls::incrementAndGet
+        );
+        assertThat(config.osqEncoding(), notNullValue());
+        int totalPolls = polls.get();
+        assertThat(totalPolls, greaterThanOrEqualTo(1));
+
+        int abortAt = randomIntBetween(1, totalPolls);
+        polls.set(0);
+        IORunnable abortCheck = () -> {
+            if (polls.incrementAndGet() == abortAt) {
+                throw new MergePolicy.MergeAbortedException("test abort at poll " + abortAt);
+            }
+        };
+        MergePolicy.MergeAbortedException e = expectThrows(
+            MergePolicy.MergeAbortedException.class,
+            () -> selector.calibrate(
+                vectors,
+                VectorSimilarityFunction.EUCLIDEAN,
+                vectors.size(),
+                IvfAutoCalibration.CalibrationMode.FAST,
+                abortCheck
+            )
+        );
+        assertThat(e.getMessage(), equalTo("test abort at poll " + abortAt));
     }
 
     public void testSelectIOExceptionOnBackgroundMergeFallsBack() throws IOException {
@@ -790,13 +862,32 @@ public class IvfAutoCalibrationTests extends ESTestCase {
 
     private static MergeState mergeStateWithVectors(Directory dir, FieldInfo fieldInfo, FloatVectorValues vectors, SegmentInfo segmentInfo)
         throws IOException {
+        return mergeStateWithVectors(dir, fieldInfo, vectors, segmentInfo, null);
+    }
+
+    private static MergeState mergeStateWithVectors(
+        Directory dir,
+        FieldInfo fieldInfo,
+        FloatVectorValues vectors,
+        SegmentInfo segmentInfo,
+        MergePolicy.OneMerge mergePolicy
+    ) throws IOException {
         return mergeState(
             dir,
             new KnnVectorsReader[] { heapVectorReader(fieldInfo, vectors) },
             new Bits[] { liveDocs(vectors.size()) },
             segmentInfo,
-            fieldInfo
+            fieldInfo,
+            mergePolicy
         );
+    }
+
+    /** A merge over {@code segmentInfo} that has already been aborted, as the IndexWriter does on close or relocation. */
+    private static MergePolicy.OneMerge abortedOneMerge(SegmentInfo segmentInfo) {
+        SegmentCommitInfo commitInfo = new SegmentCommitInfo(segmentInfo, 0, 0, -1, -1, -1, StringHelper.randomId());
+        MergePolicy.OneMerge mergePolicy = new MergePolicy.OneMerge(List.of(commitInfo));
+        mergePolicy.setAborted();
+        return mergePolicy;
     }
 
     private static KnnVectorsReader heapVectorReader(FieldInfo fieldInfo, FloatVectorValues vectors) {
@@ -841,6 +932,17 @@ public class IvfAutoCalibrationTests extends ESTestCase {
         SegmentInfo segmentInfo,
         FieldInfo fieldInfo
     ) throws IOException {
+        return mergeState(dir, readers, liveDocsBits, segmentInfo, fieldInfo, null);
+    }
+
+    private static MergeState mergeState(
+        Directory dir,
+        KnnVectorsReader[] readers,
+        Bits[] liveDocsBits,
+        SegmentInfo segmentInfo,
+        FieldInfo fieldInfo,
+        MergePolicy.OneMerge mergePolicy
+    ) throws IOException {
         FieldInfos[] fieldInfos = null;
         if (fieldInfo != null && readers != null) {
             fieldInfos = new FieldInfos[readers.length];
@@ -849,7 +951,7 @@ public class IvfAutoCalibrationTests extends ESTestCase {
                 fieldInfos[i] = segmentVectors != null ? new FieldInfos(new FieldInfo[] { fieldInfo }) : new FieldInfos(new FieldInfo[0]);
             }
         }
-        return mergeState(dir, readers, liveDocsBits, segmentInfo, fieldInfos);
+        return mergeState(dir, readers, liveDocsBits, segmentInfo, fieldInfos, mergePolicy);
     }
 
     private static MergeState mergeState(
@@ -858,6 +960,17 @@ public class IvfAutoCalibrationTests extends ESTestCase {
         Bits[] liveDocsBits,
         SegmentInfo segmentInfo,
         FieldInfos[] fieldInfos
+    ) {
+        return mergeState(dir, readers, liveDocsBits, segmentInfo, fieldInfos, null);
+    }
+
+    private static MergeState mergeState(
+        Directory dir,
+        KnnVectorsReader[] readers,
+        Bits[] liveDocsBits,
+        SegmentInfo segmentInfo,
+        FieldInfos[] fieldInfos,
+        MergePolicy.OneMerge mergePolicy
     ) {
         // maxDocs[i] = liveDocsBits[i].length() — the bit-set size equals maxDoc per segment.
         int[] maxDocs = liveDocsBits != null ? Arrays.stream(liveDocsBits).mapToInt(Bits::length).toArray() : null;
@@ -878,7 +991,7 @@ public class IvfAutoCalibrationTests extends ESTestCase {
             null,
             null,
             false,
-            null
+            mergePolicy
         );
     }
 
@@ -907,10 +1020,11 @@ public class IvfAutoCalibrationTests extends ESTestCase {
             FloatVectorValues floatVectorValues,
             VectorSimilarityFunction similarityFunction,
             int totalNumVectors,
-            IvfAutoCalibration.CalibrationMode mode
+            IvfAutoCalibration.CalibrationMode mode,
+            IORunnable abortCheck
         ) throws IOException {
             calibrateInvocations++;
-            return super.calibrate(floatVectorValues, similarityFunction, totalNumVectors, mode);
+            return super.calibrate(floatVectorValues, similarityFunction, totalNumVectors, mode, abortCheck);
         }
     }
 

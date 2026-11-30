@@ -8,6 +8,10 @@
  */
 package org.elasticsearch.index.codec.vectors.cluster;
 
+import org.apache.lucene.store.IndexInput;
+import org.apache.lucene.store.IndexOutput;
+import org.apache.lucene.util.IORunnable;
+
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -18,6 +22,19 @@ import java.util.List;
  * and includes byte-specific quality assertions.
  */
 public class ByteHierarchicalKMeansTests extends AbstractHierarchicalKMeansTestCase<byte[]> {
+
+    @Override
+    protected void writeVectors(ClusteringVectorValues<byte[]> values, IndexOutput out) throws IOException {
+        for (int ord = 0; ord < values.size(); ord++) {
+            out.writeBytes(values.vectorValue(ord), values.dimension());
+        }
+    }
+
+    @Override
+    protected ClusteringVectorValues<byte[]> openOffHeap(IndexInput in, int numVectors, int dims, IORunnable abortCheck)
+        throws IOException {
+        return KMeansByteVectorValues.build(in, null, numVectors, dims, abortCheck);
+    }
 
     @Override
     protected CentroidOps<byte[]> centroidOps() {

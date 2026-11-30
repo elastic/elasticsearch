@@ -8,11 +8,33 @@
  */
 package org.elasticsearch.index.codec.vectors.cluster;
 
+import org.apache.lucene.store.IndexInput;
+import org.apache.lucene.store.IndexOutput;
+import org.apache.lucene.util.IORunnable;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
 public class FloatHierarchicalKMeansTests extends AbstractHierarchicalKMeansTestCase<float[]> {
+
+    @Override
+    protected void writeVectors(ClusteringVectorValues<float[]> values, IndexOutput out) throws IOException {
+        ByteBuffer buffer = ByteBuffer.allocate(values.dimension() * Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        for (int ord = 0; ord < values.size(); ord++) {
+            buffer.asFloatBuffer().put(values.vectorValue(ord));
+            out.writeBytes(buffer.array(), buffer.array().length);
+        }
+    }
+
+    @Override
+    protected ClusteringVectorValues<float[]> openOffHeap(IndexInput in, int numVectors, int dims, IORunnable abortCheck)
+        throws IOException {
+        return KMeansFloatVectorValues.build(in, null, numVectors, dims, abortCheck);
+    }
 
     @Override
     protected CentroidOps<float[]> centroidOps() {

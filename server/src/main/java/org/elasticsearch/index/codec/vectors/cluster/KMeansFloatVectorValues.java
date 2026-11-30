@@ -14,6 +14,7 @@ import org.apache.lucene.store.DataAccessHint;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.RandomAccessInput;
+import org.apache.lucene.util.IORunnable;
 import org.elasticsearch.core.Nullable;
 
 import java.io.IOException;
@@ -24,6 +25,11 @@ import java.util.List;
  * Unified class that can represent on-heap and off-heap vector values.
  */
 public final class KMeansFloatVectorValues extends ClusteringFloatVectorValues {
+
+    /**
+     * How many off-heap vector reads happen between two polls of the abort check.
+     */
+    public static final int ABORT_CHECK_INTERVAL = 1024;
 
     private final VectorSupplier vectors;
     private final DocSupplier docs;
@@ -103,9 +109,42 @@ public final class KMeansFloatVectorValues extends ClusteringFloatVectorValues {
         int dims,
         IOContext baseContext
     ) throws IOException {
+        return build(vectors, docs, numVectors, dims, baseContext, null);
+    }
+
+    /**
+     * Like {@link #build(IndexInput, IndexInput, int, int)} but polls {@code abortCheck} while the vectors are read.
+     *
+     * @param abortCheck polled from {@link #vectorValue(int)} every {@link #ABORT_CHECK_INTERVAL} reads, so that a
+     *                   merge can be abandoned part-way through clustering or quantization (see
+     *                   {@code MergeState#checkAborted()}). Copies made with {@link #copy()} poll it on their own
+     *                   reads, possibly from worker threads. {@code null} when reading cannot be aborted.
+     */
+    public static KMeansFloatVectorValues build(
+        IndexInput vectors,
+        @Nullable IndexInput docs,
+        int numVectors,
+        int dims,
+        @Nullable IORunnable abortCheck
+    ) throws IOException {
+        return build(vectors, docs, numVectors, dims, IOContext.DEFAULT, abortCheck);
+    }
+
+    /**
+     * Like {@link #build(IndexInput, IndexInput, int, int, IOContext)} but polls {@code abortCheck} while the
+     * vectors are read, see {@link #build(IndexInput, IndexInput, int, int, IORunnable)}.
+     */
+    public static KMeansFloatVectorValues build(
+        IndexInput vectors,
+        @Nullable IndexInput docs,
+        int numVectors,
+        int dims,
+        IOContext baseContext,
+        @Nullable IORunnable abortCheck
+    ) throws IOException {
         long vectorLength = (long) dims * Float.BYTES;
         float[] vector = new float[dims];
-        VectorSupplier vectorSupplier = new OffHeapVectorSupplier(vectors, vector, vectorLength, baseContext);
+        VectorSupplier vectorSupplier = new OffHeapVectorSupplier(vectors, vector, vectorLength, baseContext, abortCheck);
         DocSupplier docSupplier;
         if (docs == null) {
             docSupplier = null;
@@ -191,12 +230,38 @@ public final class KMeansFloatVectorValues extends ClusteringFloatVectorValues {
         }
     }
 
-    private record OffHeapVectorSupplier(IndexInput vectors, float[] vector, long vectorLength, IOContext baseContext)
-        implements
-            VectorSupplier {
+    /**
+     * Reads vectors from an {@link IndexInput}. Not thread safe: the read counter and the scratch vector are per
+     * instance, so each thread must use its own {@link #copy()}.
+     */
+    private static final class OffHeapVectorSupplier implements VectorSupplier {
+        private final IndexInput vectors;
+        private final float[] vector;
+        private final long vectorLength;
+        private final IOContext baseContext;
+        @Nullable
+        private final IORunnable abortCheck;
+        private long reads;
+
+        OffHeapVectorSupplier(
+            IndexInput vectors,
+            float[] vector,
+            long vectorLength,
+            IOContext baseContext,
+            @Nullable IORunnable abortCheck
+        ) {
+            this.vectors = vectors;
+            this.vector = vector;
+            this.vectorLength = vectorLength;
+            this.baseContext = baseContext;
+            this.abortCheck = abortCheck;
+        }
 
         @Override
         public float[] vector(int ord) throws IOException {
+            if (abortCheck != null && reads++ % ABORT_CHECK_INTERVAL == 0) {
+                abortCheck.run();
+            }
             vectors.seek(ord * vectorLength);
             vectors.readFloats(vector, 0, vector.length);
             return vector;
@@ -214,7 +279,7 @@ public final class KMeansFloatVectorValues extends ClusteringFloatVectorValues {
 
         @Override
         public VectorSupplier copy() {
-            return new OffHeapVectorSupplier(vectors.clone(), vector.clone(), vectorLength, baseContext);
+            return new OffHeapVectorSupplier(vectors.clone(), vector.clone(), vectorLength, baseContext, abortCheck);
         }
     }
 

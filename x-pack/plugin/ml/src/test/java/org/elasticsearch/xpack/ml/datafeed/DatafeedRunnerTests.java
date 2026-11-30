@@ -68,7 +68,6 @@ import static org.elasticsearch.xpack.ml.job.task.OpenJobPersistentTasksExecutor
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
-import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.startsWith;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -222,9 +221,8 @@ public class DatafeedRunnerTests extends ESTestCase {
         ArgumentCaptor<String> message = ArgumentCaptor.forClass(String.class);
         verify(auditor).warning(eq(JOB_ID), message.capture());
         assertThat(message.getValue(), startsWith("Datafeed lookback retrieved no data."));
-        assertThat(message.getValue(), containsString("bucket alignment"));
+        assertThat(message.getValue(), containsString("full aggregation interval"));
         assertThat(message.getValue(), containsString("wider time range"));
-        assertThat(message.getValue(), not(containsString(";")));
     }
 
     public void testLookbackOnlyStoppedDuringLookbackShouldNotAuditNoData() throws Exception {

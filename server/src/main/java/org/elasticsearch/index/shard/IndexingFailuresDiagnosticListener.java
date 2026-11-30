@@ -72,18 +72,20 @@ public class IndexingFailuresDiagnosticListener implements IndexingOperationList
      */
     @Override
     public void postIndexBatch(ShardId shardId, IndexOperationBatch batch, List<Engine.IndexResult> results) {
-        if (mayLogRealFailure()) {
-            for (int i = 0; i < results.size(); i++) {
-                Engine.IndexResult result = results.get(i);
-                if (result.getResultType() == Engine.Result.Type.FAILURE) {
-                    int docIndex = i;
-                    logFailure(
-                        result.getFailure(),
-                        // the engine already warned once for the abort, so its repeats must not use up the warn limit
-                        !result.isBatchAborted(),
-                        prefix -> getMessageSupplier(prefix, batch.id(docIndex), batch.seqNo(docIndex), batch.primaryTerm(), batch.origin())
-                    );
+        for (int i = 0; i < results.size(); i++) {
+            Engine.IndexResult result = results.get(i);
+            if (result.getResultType() == Engine.Result.Type.FAILURE) {
+                // the limit can run out part way through a batch, and then no remaining failure can be logged
+                if (mayLogRealFailure() == false) {
+                    return;
                 }
+                int docIndex = i;
+                logFailure(
+                    result.getFailure(),
+                    // the engine already warned once for the abort, so its repeats must not use up the warn limit
+                    !result.isBatchAborted(),
+                    prefix -> getMessageSupplier(prefix, batch.id(docIndex), batch.seqNo(docIndex), batch.primaryTerm(), batch.origin())
+                );
             }
         }
     }

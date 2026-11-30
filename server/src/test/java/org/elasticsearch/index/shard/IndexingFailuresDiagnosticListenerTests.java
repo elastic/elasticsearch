@@ -162,9 +162,14 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
         }
     }
 
-    /** Aborted results repeat a failure that the engine already logged at WARN once, so they log at DEBUG. */
+    /**
+     * Aborted results repeat a failure that the engine already logged at WARN once, so they log at DEBUG.
+     * Without DEBUG, the batch stops being processed once the limit runs out and only the WARN events remain.
+     */
     public void testBatchTakesOnePermitPerRealFailureAndUserErrorsAndAbortedResultsTakeNone() {
-        Loggers.setLevel(LOGGER, Level.DEBUG);
+        Level level = randomFrom(Level.DEBUG, Level.INFO, Level.WARN);
+        boolean debugEnabled = level == Level.DEBUG;
+        Loggers.setLevel(LOGGER, level);
         FailurePath[] paths = FailurePath.values();
         int userErrors = randomIntBetween(MAX_WARNINGS_PER_WINDOW + 1, 20);
         for (int i = 0; i < userErrors; i++) {
@@ -182,9 +187,14 @@ public class IndexingFailuresDiagnosticListenerTests extends ESTestCase {
 
         listener(sharedLimiter).postIndexBatch(SHARD_ID, primaryBatch(aborted + realErrors), results);
 
-        List<Level> expected = new ArrayList<>(Collections.nCopies(aborted, Level.DEBUG));
+        List<Level> expected = new ArrayList<>();
+        if (debugEnabled) {
+            expected.addAll(Collections.nCopies(aborted, Level.DEBUG));
+        }
         expected.addAll(Collections.nCopies(MAX_WARNINGS_PER_WINDOW, Level.WARN));
-        expected.addAll(Collections.nCopies(realErrors - MAX_WARNINGS_PER_WINDOW, Level.DEBUG));
+        if (debugEnabled) {
+            expected.addAll(Collections.nCopies(realErrors - MAX_WARNINGS_PER_WINDOW, Level.DEBUG));
+        }
         assertThat(levels(), equalTo(expected));
     }
 

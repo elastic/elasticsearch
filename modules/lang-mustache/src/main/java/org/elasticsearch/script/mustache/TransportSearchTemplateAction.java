@@ -152,6 +152,8 @@ public class TransportSearchTemplateAction extends HandledTransportAction<Search
         builder.profile(searchTemplateRequest.isProfile());
         checkRestTotalHitsAsInt(searchRequest, builder);
         searchRequest.source(builder);
+        // the rendered template is the search source: a [_slice] in its [pit] object scopes the search, as it does for a search
+        RestSearchAction.applyPointInTimeSlice(searchRequest);
         return searchRequest;
     }
 

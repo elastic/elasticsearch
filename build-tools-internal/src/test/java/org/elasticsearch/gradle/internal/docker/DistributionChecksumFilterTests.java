@@ -36,15 +36,13 @@ public class DistributionChecksumFilterTests {
     public TemporaryFolder temporaryFolder = new TemporaryFolder();
 
     @Test
-    public void replacesTokensWithChecksumsOfTarballs() throws IOException {
-        List<File> tarballs = List.of(
-            tarball("elasticsearch-9.5.0-linux-x86_64.tar.gz", "x86_64"),
-            tarball("elasticsearch-9.5.0-linux-aarch64.tar.gz", "aarch64")
-        );
+    public void replacesTokensWithChecksumsFromFile() throws IOException {
+        File checksums = temporaryFolder.newFile("checksums");
+        Files.writeString(checksums.toPath(), "aarch64=" + sha512("aarch64") + "\nx86_64=" + sha512("x86_64") + "\n");
         DistributionChecksumFilter filter = new DistributionChecksumFilter(
             new StringReader("aarch64) sum='@es_sha512_aarch64@' ;;\nx86_64) sum='@es_sha512_x86_64@' ;;\n")
         );
-        filter.setTarballs(tarballs);
+        filter.setChecksumsFile(checksums);
 
         StringWriter output = new StringWriter();
         filter.transferTo(output);
@@ -53,31 +51,6 @@ public class DistributionChecksumFilterTests {
             output.toString(),
             equalTo("aarch64) sum='" + sha512("aarch64") + "' ;;\nx86_64) sum='" + sha512("x86_64") + "' ;;\n")
         );
-    }
-
-    @Test
-    public void computesSha512PerArchitecture() throws IOException {
-        Map<String, String> checksums = DistributionChecksumFilter.checksums(
-            List.of(
-                tarball("elasticsearch-9.5.0-SNAPSHOT-linux-x86_64.tar.gz", "x86_64"),
-                tarball("elasticsearch-9.5.0-SNAPSHOT-linux-aarch64.tar.gz", "aarch64")
-            )
-        );
-        assertThat(checksums, equalTo(Map.of("x86_64", sha512("x86_64"), "aarch64", sha512("aarch64"))));
-    }
-
-    @Test
-    public void failsWithoutTarballForEveryArchitecture() throws IOException {
-        List<File> tarballs = List.of(tarball("elasticsearch-9.5.0-linux-x86_64.tar.gz", "x86_64"));
-        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> DistributionChecksumFilter.checksums(tarballs));
-        assertThat(e.getMessage(), containsString("No Elasticsearch tarball for architecture [aarch64]"));
-    }
-
-    @Test
-    public void failsOnUnexpectedFiles() throws IOException {
-        List<File> tarballs = List.of(tarball("elasticsearch-9.5.0-linux-x86_64.tar.gz.sha512", "x86_64"));
-        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> DistributionChecksumFilter.checksums(tarballs));
-        assertThat(e.getMessage(), containsString("Not an Elasticsearch Linux tarball"));
     }
 
     @Test
@@ -90,15 +63,9 @@ public class DistributionChecksumFilterTests {
     }
 
     @Test
-    public void failsWhenTarballsAreNotSet() {
+    public void failsWhenChecksumsFileIsNotSet() {
         DistributionChecksumFilter filter = new DistributionChecksumFilter(new StringReader("@es_sha512_x86_64@"));
         assertThrows(IllegalStateException.class, () -> filter.transferTo(new StringWriter()));
-    }
-
-    private File tarball(String name, String content) throws IOException {
-        File file = temporaryFolder.newFile(name);
-        Files.writeString(file.toPath(), content, StandardCharsets.UTF_8);
-        return file;
     }
 
     private static String sha512(String content) {

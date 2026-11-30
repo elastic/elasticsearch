@@ -153,6 +153,9 @@ cp x-pack/extras/plugins/microsoft-graph-authz/build/distributions/*.zip      ar
 
 # Docker images and build contexts
 cp distribution/docker/build/distributions/*.tar.gz                            artifacts/
+# The contexts verify the downloaded distribution against the checksums of the tarballs built above, so they must be
+# published together with these tarballs
+.buildkite/scripts/verify-docker-context-checksums.sh artifacts "${ES_VERSION}${VERSION_SUFFIX}"
 
 # CSV dependency report
 cp "build/distributions/dependencies-${ES_VERSION}${VERSION_SUFFIX}.csv"      artifacts/

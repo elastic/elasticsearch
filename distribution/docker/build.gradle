@@ -5,6 +5,7 @@ import org.elasticsearch.gradle.internal.distribution.InternalElasticsearchDistr
 import org.elasticsearch.gradle.internal.ExportElasticsearchBuildResourcesTask
 import org.elasticsearch.gradle.internal.docker.DockerBuildTask
 import org.elasticsearch.gradle.internal.docker.DistributionChecksumFilter
+import org.elasticsearch.gradle.internal.docker.DistributionChecksumsTask
 import org.elasticsearch.gradle.internal.docker.DockerImagePullSupport
 import org.elasticsearch.gradle.internal.docker.DockerSupportPlugin
 import org.elasticsearch.gradle.internal.docker.DockerSupportService
@@ -211,7 +212,7 @@ CopySpec dockerBuildContext(DockerVariant variant, String publicationContext = '
       filter SquashNewlinesFilter
       if (base == DockerBase.DEFAULT && localDistribution == false) {
         // The Dockerfile verifies the downloaded distribution against the checksums of these tarballs
-        filter(DistributionChecksumFilter, tarballs: linuxTarballs())
+        filter(DistributionChecksumFilter, checksumsFile: distributionChecksumsFile())
       }
       rename base.dockerfile, "Dockerfile"
     }
@@ -255,12 +256,17 @@ def exportCompressedDockerImages = tasks.register("exportCompressedDockerImages"
 def exportDockerContexts = tasks.register("exportDockerContexts")
 
 /**
- * The Linux tarballs of all architectures. The default Dockerfile of the published build contexts downloads the
- * published tarballs, which the DRA build publishes from the same Gradle invocation, and verifies them against these
- * tarballs' checksums.
+ * The checksums of the Linux tarballs of all architectures. The default Dockerfile of the published build contexts
+ * downloads the published tarballs, which the DRA build publishes from the same Gradle invocation, and verifies them
+ * against these checksums.
  */
-FileCollection linuxTarballs() {
-  return configurations.dockerSourceTar + configurations.aarch64DockerSourceTar
+File distributionChecksumsFile() {
+  return layout.buildDirectory.file('distribution-checksums.txt').get().asFile
+}
+
+tasks.register('distributionChecksums', DistributionChecksumsTask) {
+  tarballs.from(configurations.dockerSourceTar, configurations.aarch64DockerSourceTar)
+  checksumsFile = distributionChecksumsFile()
 }
 
 void addBuildDockerContextTask(Architecture architecture, DockerBase base, String taskSuffix = 'DockerContext', String classifier = "docker-build-context") {
@@ -274,8 +280,8 @@ void addBuildDockerContextTask(Architecture architecture, DockerBase base, Strin
       archiveBaseName = variant.imageName()
       with dockerBuildContext(variant, classifier)
       if (base == DockerBase.DEFAULT) {
-        // Rebuild the context when the tarballs, and so the checksums in the Dockerfile, change
-        inputs.files(linuxTarballs()).withPropertyName('linuxTarballs').withPathSensitivity(PathSensitivity.NAME_ONLY)
+        // Rebuild the context when the checksums in the Dockerfile change
+        inputs.files(tasks.named('distributionChecksums')).withPropertyName('distributionChecksums').withPathSensitivity(PathSensitivity.NONE)
       }
 
       into(variant.configDirectory()) {

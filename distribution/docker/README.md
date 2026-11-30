@@ -40,6 +40,14 @@ Some images use (1) as the releasable artifact, some use (3).
 task depends on the one before it. Notably, it is the transform tasks that
 depend on a locally build `.tar.gz` Elasticsearch archive.
 
+The default image is the exception: its transform task renders the local
+build context directly from the `Dockerfile` template, with
+`local_distribution` set, instead of transforming the published context. The
+published default and Docker Hub contexts depend on the `.tar.gz` archives of
+**all** architectures, because their `Dockerfile` verifies the downloaded
+distribution against their SHA-512 checksums (see below). Building an image
+locally only needs the distribution of its own architecture.
+
 
 ## Releasing on Docker Hub
 
@@ -62,10 +70,19 @@ image is built.
      context.
    * It must be platform-independent i.e. it can build on ARM and x64
 
-The transform step in the [build strategy](#build-strategy) above replaces the
-`curl` command in the `Dockerfile` that fetches an Elasticsearch `.tar.gz`
-distribution with a `COPY` command, so that it is possible to build the ES image
-locally.
+   * It must verify every artifact it downloads, e.g. against a checksum
+
+The `Dockerfile` of the published default and Docker Hub contexts downloads the
+Elasticsearch `.tar.gz` distribution and verifies it against its SHA-512
+checksum. The `distributionChecksums` task computes the checksums of the Linux
+`.tar.gz` archives built by the same build, and `DistributionChecksumFilter`
+writes them into the `Dockerfile`. The archives are not reproducible between
+builds, so the contexts must be published together with the archives they were
+generated from: the DRA build does both in one Gradle invocation, and
+`.buildkite/scripts/verify-docker-context-checksums.sh` checks the result.
+
+Images built locally don't download the distribution: the `Dockerfile` copies
+in the one built by the ES build with a `COPY` command instead.
 
 ## Iron Bank release process
 

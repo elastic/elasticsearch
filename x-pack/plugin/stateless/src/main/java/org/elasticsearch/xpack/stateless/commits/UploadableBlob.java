@@ -24,8 +24,9 @@ public interface UploadableBlob extends RefCounted {
     long length();
 
     /// Opens a stream of the whole blob, from its start. It is called at most once per attempt, so again if the upload is retried. The
-    /// stream must support [InputStream#mark(int)] and [InputStream#reset()] without buffering the bytes: the repositories reset it,
-    /// possibly to its start, when they retry a request. It can be closed more than once.
+    /// stream must support [InputStream#mark(int)] and [InputStream#reset()]: the repositories reset it, possibly to its start, when they
+    /// retry a request. Resetting must re-read the bytes from the source, not keep the bytes read since the mark in memory, as the
+    /// blob can be large. It can be closed more than once.
     InputStream openStream() throws IOException;
 
     /// @return `true` if [#openStream(long, long)] is supported, which allows to upload the parts of the blob concurrently
@@ -35,7 +36,7 @@ public interface UploadableBlob extends RefCounted {
     /// threads, and a part can be opened several times when the repository retries it, possibly after the write failed, the reference
     /// of the upload was released and the listener of the attempt was completed: a call that finds the source gone must throw. Each
     /// stream must keep its part of the source readable until it is closed, which can happen more than once, and must support
-    /// [InputStream#mark(int)] and [InputStream#reset()] without buffering the bytes.
+    /// [InputStream#mark(int)] and [InputStream#reset()] by re-reading the source, as [#openStream()] does.
     ///
     /// @param offset the offset of the part in the blob
     /// @param length the length of the part

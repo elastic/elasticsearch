@@ -21,15 +21,9 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Sub
 import org.elasticsearch.xpack.esql.parser.ExpressionBuilder;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
-import org.elasticsearch.xpack.esql.plan.logical.Filter;
-import org.elasticsearch.xpack.esql.plan.logical.Limit;
-import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
-import org.elasticsearch.xpack.esql.plan.logical.Sample;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
-import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.join.StubRelation;
 import org.elasticsearch.xpack.esql.rule.Rule;
 
@@ -142,7 +136,8 @@ public final class PruneRedundantAggregateGroupings extends OptimizerRules.Optim
 
     /**
      * The definitions of the {@code EVAL} fields that the aggregate reads, found by walking down from {@code plan} through nodes that
-     * keep their input columns unchanged. The walk stops at any other node, such as an earlier {@code STATS} or an {@code MV_EXPAND}.
+     * {@link ValueCardinality#preservesCardinality preserve cardinality}. The walk stops at any other node, such as an earlier
+     * {@code STATS} or an {@code MV_EXPAND}.
      * <p>
      * The proof that a key is single-valued holds at the input of the aggregate. A definition below such a node ran on rows where a
      * column it reads could still hold a list, even if it is single-valued above the node. Using that definition to recompute the
@@ -153,25 +148,11 @@ public final class PruneRedundantAggregateGroupings extends OptimizerRules.Optim
         while (true) {
             if (plan instanceof Eval eval) {
                 eval.fields().forEach(alias -> aliases.put(alias.toAttribute(), alias.child()));
-            } else if (keepsInputColumns(plan) == false) {
+            } else if (ValueCardinality.preservesCardinality(plan) == false) {
                 return aliases.build();
             }
             plan = plan.children().get(0);
         }
-    }
-
-    /**
-     * Whether {@code plan} passes the columns of its only child on unchanged, so that a column is single-valued above it exactly when
-     * it is single-valued below it. These are the nodes {@link ValueCardinality} also looks through without a change of answer.
-     */
-    private static boolean keepsInputColumns(LogicalPlan plan) {
-        return plan instanceof Project
-            || plan instanceof Filter
-            || plan instanceof Limit
-            || plan instanceof LimitBy
-            || plan instanceof Sample
-            || plan instanceof OrderBy
-            || plan instanceof TopN;
     }
 
     private static AttributeSet retainedGroupingAttributes(List<Expression> groupings, AttributeMap<Expression> evalAliases) {

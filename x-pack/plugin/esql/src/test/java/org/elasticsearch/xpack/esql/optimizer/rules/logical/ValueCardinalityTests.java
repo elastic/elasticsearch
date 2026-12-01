@@ -22,8 +22,11 @@ import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.Dissect;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.UnpackDims;
 
@@ -155,6 +158,43 @@ public class ValueCardinalityTests extends AbstractLogicalPlanOptimizerTests {
     }
 
     /** DISSECT and GROK add columns. The columns of the child keep their proof, and the added columns are unknown. */
+    /**
+     * {@link ValueCardinality#preservesCardinality} is the list of nodes that {@code PruneRedundantAggregateGroupings} reads definitions
+     * through, and {@code ofOutput} looks through the same nodes. Nodes that change a column or the rows it came from must not be on it.
+     */
+    public void testPreservesCardinalityIsTrueForNodesThatKeepTheProof() {
+        LogicalPlan plan = analyzerWithSingleValuedFields(Set.of()).query("""
+            FROM test
+            | EVAL k = MV_MIN(languages)
+            | WHERE k > 1
+            | SORT k
+            | LIMIT 5
+            | LIMIT 2 BY gender
+            | SAMPLE 0.5
+            | KEEP k
+            | RENAME k AS key
+            | STATS c = COUNT(*) BY key
+            """);
+        Aggregate aggregate = plan.collect(Aggregate.class).get(0);
+        for (LogicalPlan node = aggregate.child(); node instanceof EsRelation == false; node = node.children().get(0)) {
+            assertTrue(node.nodeName(), ValueCardinality.preservesCardinality(node));
+        }
+        assertTrue(ValueCardinality.preservesCardinality(optimizedPlan("FROM test | SORT languages | LIMIT 5").collect(TopN.class).get(0)));
+    }
+
+    public void testPreservesCardinalityIsFalseForNodesThatChangeColumns() {
+        var analyzer = analyzerWithSingleValuedFields(Set.of());
+        assertFalse(
+            ValueCardinality.preservesCardinality(analyzer.query("FROM test | MV_EXPAND languages").collect(MvExpand.class).get(0))
+        );
+        assertFalse(
+            ValueCardinality.preservesCardinality(analyzer.query("FROM test | STATS c = COUNT(*)").collect(Aggregate.class).get(0))
+        );
+        assertFalse(
+            ValueCardinality.preservesCardinality(analyzer.query("FROM test | DISSECT first_name \"%{x}\"").collect(Dissect.class).get(0))
+        );
+    }
+
     public void testGeneratingPlanKeepsTheProofOfTheColumnsOfTheChild() {
         String dissect = "FROM test | EVAL k = MV_MIN(languages) | DISSECT first_name \"%{a}\" | STATS c = COUNT(*) BY k";
         assertThat(cardinalityOfKey(dissect, "k"), equalTo(SINGLE));

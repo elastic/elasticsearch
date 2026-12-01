@@ -141,18 +141,24 @@ import org.elasticsearch.xpack.esql.datasources.dataset.RestPutDatasetAction;
 import org.elasticsearch.xpack.esql.datasources.dataset.TransportDeleteDatasetAction;
 import org.elasticsearch.xpack.esql.datasources.dataset.TransportGetDatasetAction;
 import org.elasticsearch.xpack.esql.datasources.dataset.TransportPutDatasetAction;
+import org.elasticsearch.xpack.esql.datasources.datasource.CloseDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.DataSourceService;
 import org.elasticsearch.xpack.esql.datasources.datasource.DeleteDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.GetDataSourceAction;
+import org.elasticsearch.xpack.esql.datasources.datasource.OpenDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.PutDataSourceAction;
+import org.elasticsearch.xpack.esql.datasources.datasource.RestCloseDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.RestDeleteDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.RestGetDataSourceAction;
+import org.elasticsearch.xpack.esql.datasources.datasource.RestOpenDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.RestPutDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.RestTestDataSourceConnectionAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.TestDataSourceConnectionAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.TestDataSourceNodeAction;
+import org.elasticsearch.xpack.esql.datasources.datasource.TransportCloseDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.TransportDeleteDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.TransportGetDataSourceAction;
+import org.elasticsearch.xpack.esql.datasources.datasource.TransportOpenDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.TransportPutDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.TransportTestDataSourceConnectionAction;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
@@ -185,6 +191,7 @@ import org.elasticsearch.xpack.esql.querylog.EsqlQueryLog;
 import org.elasticsearch.xpack.esql.session.EsqlLicenseChecker;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
+import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 import org.elasticsearch.xpack.esql.timeseries.TransportTsidPrefixHistogramAction;
 import org.elasticsearch.xpack.esql.view.DeleteViewAction;
 import org.elasticsearch.xpack.esql.view.GetViewAction;
@@ -409,6 +416,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
     private final SetOnce<BooleanSupplier> batchIndexingSupported = new SetOnce<>();
     private final SetOnce<EscfBulkService> escfBulkService = new SetOnce<>();
     private final SetOnce<CircuitBreaker> storedStreamBreaker = new SetOnce<>();
+    private final SetOnce<StreamMetrics> streamMetrics = new SetOnce<>();
 
     /** Closed by {@link #close()} on node shutdown to release S3/Azure workload-identity resources. */
     private volatile DataSourceModule dataSourceModule;
@@ -429,6 +437,10 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             new EscfBulkService(services.indexingPressure(), services.threadPool().generic(), services.bigArrays().bytesRefRecycler())
         );
         this.storedStreamBreaker.set(services.bigArrays().breakerService().getBreaker(CircuitBreaker.REQUEST));
+        // Streaming is unreleased: where its route is not registered, nothing could record these, so they are not registered either.
+        this.streamMetrics.set(
+            RestEsqlStreamQueryAction.ENABLED ? new StreamMetrics(services.telemetryProvider().getMeterRegistry()) : StreamMetrics.NOOP
+        );
         BatchIndexingEnabled batchIndexingEnabled = new BatchIndexingEnabled(services.clusterService().getClusterSettings());
         this.batchIndexingSupported.set(() -> ShardBatchIndexer.isBatchIndexingSupported(batchIndexingEnabled, services.clusterService()));
         var blockFactoryProvider = blockFactoryProvider(
@@ -866,6 +878,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             new ActionHandler(DeleteDataSourceAction.INSTANCE, TransportDeleteDataSourceAction.class),
             new ActionHandler(TestDataSourceConnectionAction.INSTANCE, TransportTestDataSourceConnectionAction.class),
             new ActionHandler(TestDataSourceNodeAction.TYPE, TestDataSourceNodeAction.TransportAction.class),
+            new ActionHandler(OpenDataSourceAction.INSTANCE, TransportOpenDataSourceAction.class),
+            new ActionHandler(CloseDataSourceAction.INSTANCE, TransportCloseDataSourceAction.class),
             new ActionHandler(PutDatasetAction.INSTANCE, TransportPutDatasetAction.class),
             new ActionHandler(GetDatasetAction.INSTANCE, TransportGetDatasetAction.class),
             new ActionHandler(DeleteDatasetAction.INSTANCE, TransportDeleteDatasetAction.class)
@@ -934,7 +948,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                     batchIndexingSupported.get(),
                     escfBulkService.get(),
                     storedStreamBreaker.get(),
-                    restHandlersServices.projectResolver()
+                    restHandlersServices.projectResolver(),
+                    streamMetrics.get()
                 )
             );
             // A stream can be read or deleted only where it can be created, and only when its results are stored.
@@ -954,6 +969,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             if (RestTestDataSourceConnectionAction.ESQL_DATA_SOURCE_TEST_CONNECTION_FEATURE_FLAG.isEnabled()) {
                 handlers.add(new RestTestDataSourceConnectionAction(dataSourceSecretSettingNames));
             }
+            handlers.add(new RestOpenDataSourceAction());
+            handlers.add(new RestCloseDataSourceAction());
             handlers.add(new RestPutDatasetAction(dataSourceSecretSettingNames));
             handlers.add(new RestGetDatasetAction());
             handlers.add(new RestDeleteDatasetAction());

@@ -317,7 +317,15 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 TransportVersion.current(),
                 this::onStoreFailure
             );
-            streamId = writer.createStarted(resultStream.taskId(), null, zoneId, List.copyOf(columns), Map.of(), List.of());
+            // the security headers of the user who started the query: who may read or delete the stream is checked against them
+            streamId = writer.createStarted(
+                resultStream.taskId(),
+                null,
+                zoneId,
+                List.copyOf(columns),
+                resultStream.originHeaders(),
+                List.of()
+            );
         }
         resultStream.publisher().subscribe(subscriber);
         subscribed = true;

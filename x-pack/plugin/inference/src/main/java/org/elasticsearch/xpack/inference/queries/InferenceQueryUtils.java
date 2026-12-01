@@ -301,6 +301,10 @@ public final class InferenceQueryUtils {
 
         try {
             EmbeddingFloatResults.Embedding merged = embeddings.stream().reduce(EmbeddingFloatResults.Embedding::merge).orElseThrow();
+
+            // TODO: Should we also normalize when the similarity is cosine? Cosine ignores vector length, so it would not change
+            // scores on cosine fields. It would let a dot_product dense_vector field behind a cosine endpoint accept the average of
+            // unit-length embeddings, which is shorter than unit length and otherwise rejected.
             if (similarity == SimilarityMeasure.DOT_PRODUCT) {
                 // Normalizes in place (merge() returns a fresh array); a zero vector is left as is
                 VectorUtil.l2normalize(merged.values(), false);

@@ -1469,6 +1469,177 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         );
     }
 
+    /**
+     * A listener for a stream that is read back from the storage: no writer, a stream id of its own, and rows counted from the offset
+     * the read started at.
+     */
+    private Subscribed subscribeStored(StreamOptions options, String streamId, long firstRow, BooleanSupplier complete) {
+        return subscribeStored(options, streamId, firstRow, complete, null);
+    }
+
+    private Subscribed subscribeStored(
+        StreamOptions options,
+        String streamId,
+        long firstRow,
+        BooleanSupplier complete,
+        Supplier<PageStreamPublisher.StreamFooter> limitFooter
+    ) {
+        PageStreamPublisher publisher = new PageStreamPublisher();
+        PageStreamPublisher.Producer producer = publisher.registerProducer();
+        FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
+        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(channel, new ThreadContext(Settings.EMPTY), options, firstRow);
+        listener.resultStreamListener()
+            .onResponse(
+                new EsqlStreamQueryAction.ResultStream(
+                    simpleColumns(),
+                    publisher,
+                    null,
+                    ZoneOffset.UTC,
+                    null,
+                    () -> false,
+                    Set::of,
+                    Map.of(),
+                    streamId,
+                    firstRow,
+                    complete,
+                    limitFooter
+                )
+            );
+        return new Subscribed(publisher, producer, channel, listener);
+    }
+
+    /**
+     * A read that fails before the stream starts, such as a stream that is not found, still says where the client was: a client
+     * that reads on from next_offset must not start again from 0.
+     */
+    public void testFailureBeforeAStoredStreamStartsReportsTheRequestedOffset() throws IOException {
+        FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
+        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(
+            channel,
+            new ThreadContext(Settings.EMPTY),
+            StreamOptions.NONE,
+            500
+        );
+
+        listener.onFailure(new ElasticsearchStatusException("not found", RestStatus.NOT_FOUND));
+
+        RestResponse response = channel.capturedResponse();
+        assertThat(response.status(), equalTo(RestStatus.NOT_FOUND));
+        assertErrorLine(response.chunkedContent(), 404, "status_exception", "not found", 500);
+    }
+
+    /** A result stream without the supplier that is read at its end must fail when it is built, not when the response ends. */
+    public void testResultStreamRequiresComplete() {
+        expectThrows(
+            NullPointerException.class,
+            equalTo("complete"),
+            () -> new EsqlStreamQueryAction.ResultStream(
+                simpleColumns(),
+                new PageStreamPublisher(),
+                null,
+                ZoneOffset.UTC,
+                null,
+                () -> false,
+                Set::of,
+                Map.of(),
+                null,
+                0L,
+                null,
+                null
+            )
+        );
+    }
+
+    public void testStoredStreamHeaderCarriesTheStreamId() throws IOException {
+        Subscribed s = subscribeStored(StreamOptions.NONE, "the-stream", 0, () -> true);
+
+        Drained drained = drainStream(s, List.of(buildSimplePage(1, "a")), 5L, List.of());
+
+        assertThat(drained.columns().get("stream_id"), equalTo("the-stream"));
+        assertThat(drained.columns(), hasKey("columns"));
+    }
+
+    public void testStoredStreamNextOffsetCountsFromTheFirstRow() throws IOException {
+        Subscribed s = subscribeStored(StreamOptions.NONE, "id", 100, () -> true);
+
+        Drained drained = drainStream(s, List.of(buildSimplePage(1, "a"), buildSimplePage(2, "b")), 5L, List.of());
+
+        assertThat(drained.rows().size(), equalTo(2));
+        assertThat("the offset is the position in the whole result", drained.footer().get("next_offset"), equalTo(102));
+    }
+
+    public void testStoredStreamWithoutRowsReportsTheFirstRowAsNextOffset() throws IOException {
+        Subscribed s = subscribeStored(StreamOptions.NONE, "id", 7, () -> false);
+
+        Drained drained = drainStream(s, List.of(), 5L, List.of());
+
+        assertThat(drained.rows(), equalTo(List.of()));
+        assertThat(drained.footer().get("next_offset"), equalTo(7));
+        assertThat("the stream says it is not complete", drained.footer().get("complete"), equalTo(false));
+    }
+
+    /** The supplier is read when the last line is built, so a stream that is read back can finish after the response started. */
+    public void testCompleteIsReadWhenTheLastLineIsBuilt() throws IOException {
+        AtomicBoolean complete = new AtomicBoolean(false);
+        Subscribed s = subscribeStored(StreamOptions.NONE, "id", 0, complete::get);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildSimplePage(1, "a"));
+        decodeRows(pagePart);
+
+        complete.set(true);
+        ChunkedRestResponseBodyPart footerPart = nextPart(pagePart, () -> {
+            s.producer().finish();
+            s.publisher().completeWithFooter(5L, List.of(), false);
+        });
+
+        assertThat(decodeLine(footerPart).get("complete"), equalTo(true));
+        s.response().close();
+    }
+
+    public void testMaxRowsInsideAPageOfAStoredStreamCountsFromTheFirstRow() throws IOException {
+        Subscribed s = subscribeStored(new StreamOptions(StreamOptions.Store.NONE, 3, StreamOptions.NO_LIMIT), "id", 10, () -> true);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(5, 1));
+        assertThat(decodeRows(pagePart).size(), equalTo(3));
+
+        Map<String, Object> footer = decodeLine(nextPart(pagePart, () -> {}));
+
+        assertThat("the limit counts the rows of this response, not the offset", footer.get("next_offset"), equalTo(13));
+        assertThat(footer.get("complete"), equalTo(false));
+        s.response().close();
+        assertTrue("ending at a limit stops the producer", s.publisher().isClosed());
+    }
+
+    /**
+     * A stream that is read back has the time its query took and its warnings stored with it, so when the response ends at a limit
+     * its last line is the one the stream supplies, not one built from how long this response has been open.
+     */
+    public void testLimitFooterOfAStoredStreamIsTheSuppliedOne() throws IOException {
+        PageStreamPublisher.StreamFooter stored = new PageStreamPublisher.StreamFooter(
+            200,
+            1234L,
+            true,
+            List.of("w3", "w1", "w2"),
+            null,
+            null,
+            null,
+            null
+        );
+        int columnsLine = columnsLineBytes();
+        StreamOptions options = new StreamOptions(StreamOptions.Store.NONE, StreamOptions.NO_LIMIT, columnsLine + 2 * ROW_LINE_BYTES + 40);
+        Subscribed s = subscribeStored(options, "id", 10, () -> true, () -> stored);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(20, 1));
+        int written = decodeRows(pagePart).size();
+
+        Map<String, Object> footer = decodeLine(nextPart(pagePart, () -> {}));
+
+        assertThat(footer.get("status"), equalTo(200));
+        assertThat("the time the query took, as stored", footer.get("took"), equalTo(1234));
+        assertThat(footer.get("is_partial"), equalTo(true));
+        assertThat("the stored warnings, in their order", footer.get("warnings"), equalTo(List.of("w3", "w1", "w2")));
+        assertThat("the response ended at a limit, whatever the supplied line is for", footer.get("complete"), equalTo(false));
+        assertThat(footer.get("next_offset"), equalTo(10 + written));
+        s.response().close();
+    }
+
     private static List<ColumnInfoImpl> simpleColumns() {
         return List.of(new ColumnInfoImpl("id", "integer", null), new ColumnInfoImpl("name", "keyword", null));
     }

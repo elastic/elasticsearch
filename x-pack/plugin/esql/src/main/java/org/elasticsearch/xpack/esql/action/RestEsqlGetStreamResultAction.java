@@ -4,19 +4,15 @@
  * 2.0; you may not use this file except in compliance with the Elastic License
  * 2.0.
  */
+
 package org.elasticsearch.xpack.esql.action;
 
-import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.client.internal.node.NodeClient;
-import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.rest.BaseRestHandler;
 import org.elasticsearch.rest.RestRequest;
-import org.elasticsearch.rest.RestResponse;
-import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.rest.Scope;
 import org.elasticsearch.rest.ServerlessScope;
-import org.elasticsearch.rest.action.RestActionListener;
 import org.elasticsearch.rest.action.RestCancellableNodeClient;
 import org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest;
 
@@ -25,12 +21,16 @@ import java.util.List;
 import static org.elasticsearch.rest.RestRequest.Method.GET;
 
 /**
- * {@code GET /_query/stream/{id}}: reads the stored result of a stream, from {@code offset}, limited by {@code max_rows} and
+ * {@code GET /_query/stream/{id}}: reads the stored result of a stream as NDJSON, from {@code offset}, limited by {@code max_rows} and
  * {@code max_bytes} when they are set. It is the counterpart of {@code RestEsqlGetAsyncResultAction}, and {@code wait_timeout} plays the
- * role of {@code wait_for_completion_timeout}. For now nothing is stored, so every id is not found.
+ * role of {@code wait_for_completion_timeout}. The response is written by the {@link EsqlStreamResponseListener} that
+ * {@code POST /_query/stream} uses.
  * <p>
  * {@code max_rows=0} and {@code max_bytes=0} are both accepted and return the status only. This differs from {@code POST /_query/stream},
  * which rejects {@code max_bytes=0} because its response always writes the first row.
+ * <p>
+ * TODO (follow-up, page read): the pages of a stream are not read from the stream index yet, so the response of a stored stream
+ * has no rows, and {@code wait_timeout} is accepted but not honored.
  * <p>
  * {@code max_bytes} is a whole number of bytes, as a JSON number is for {@code POST /_query/stream}, or a size with a unit such as
  * {@code 1mb}.
@@ -51,18 +51,21 @@ public class RestEsqlGetStreamResultAction extends BaseRestHandler {
     @Override
     protected RestChannelConsumer prepareRequest(RestRequest request, NodeClient client) {
         GetStreamResultRequest get = parseRequest(request);
-        return channel -> new RestCancellableNodeClient(client, request.getHttpChannel()).execute(
-            EsqlStreamGetResultAction.INSTANCE,
-            get,
-            new RestActionListener<ActionResponse.Empty>(channel) {
-                @Override
-                protected void processResponse(ActionResponse.Empty response) {
-                    // Unreachable until streams are stored: every id is not found, so the action fails. The real implementation replaces
-                    // this with the body that streams the rows.
-                    channel.sendResponse(new RestResponse(RestStatus.OK, RestEsqlStreamQueryAction.NDJSON_MEDIA_TYPE, BytesArray.EMPTY));
-                }
-            }
-        );
+        // The result is not stored again: it already is
+        StreamOptions options = new StreamOptions(StreamOptions.Store.NONE, get.maxRows(), get.maxBytes());
+        return channel -> {
+            EsqlStreamResponseListener restListener = new EsqlStreamResponseListener(
+                channel,
+                client.threadPool().getThreadContext(),
+                options,
+                get.offset()
+            );
+            new RestCancellableNodeClient(client, request.getHttpChannel()).execute(
+                EsqlStreamGetResultAction.INSTANCE,
+                get.withResultStreamListener(restListener.resultStreamListener()),
+                restListener
+            );
+        };
     }
 
     /**
@@ -102,5 +105,4 @@ public class RestEsqlGetStreamResultAction extends BaseRestHandler {
             return request.paramAsSize("max_bytes", null).getBytes();
         }
     }
-
 }

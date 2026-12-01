@@ -8,11 +8,13 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.Build;
+import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.index.IndexRequestBuilder;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.OriginSettingClient;
@@ -22,9 +24,11 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.SecurityIntegTestCase;
 import org.elasticsearch.test.SecuritySettingsSource;
@@ -46,6 +50,11 @@ import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationServiceField;
 import org.elasticsearch.xpack.core.security.authc.support.AuthenticationContextSerializer;
 import org.elasticsearch.xpack.esql.datasources.datasource.TestEncryptionServicePlugin;
+import org.elasticsearch.xpack.esql.streaming.StreamId;
+import org.elasticsearch.xpack.esql.streaming.StreamMetadata;
+import org.elasticsearch.xpack.esql.streaming.StreamSearchSecurity;
+import org.elasticsearch.xpack.esql.streaming.StreamStorage;
+import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamStorage;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -235,6 +244,55 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         assertThat(hasAccess(user2, streamOfUser1), equalTo(false));
         // a request that is not authenticated is nobody's
         assertThat(hasAccess(null, streamOfUser1), equalTo(false));
+    }
+
+    /**
+     * The check the stream GET makes before it reads a stream, with what a secured cluster really has: a stream that the stream POST
+     * of a user stored in the stream index, read back from that index, and the authentication the security plugin gives a later
+     * request. The user who started the stream finds it. For everybody else it is not found, the same way a stream that does not
+     * exist is, so that nobody can tell that a stream of another user is there.
+     * <p>
+     * The check is called directly, not through the stream GET: a user who is not a superuser cannot run that action yet.
+     */
+    public void testFindStreamChecksTheOwner() throws Exception {
+        indexDocs();
+        String streamOfUser1 = storeStream(Map.of("Authorization", basicAuthHeaderValue(USER_1, PASSWORD)));
+        // waits until the stream is stored
+        storedHeaders(streamOfUser1);
+        Authentication user1 = authenticate(USER_1);
+        Authentication user2 = authenticate(USER_2);
+
+        StreamMetadata found = findStream(user1, streamOfUser1);
+        assertThat(found.streamId(), equalTo(streamOfUser1));
+        assertThat(found.status(), equalTo(StreamMetadata.Status.COMPLETE));
+
+        // another user, and a request that is not authenticated
+        expectThrows(ResourceNotFoundException.class, equalTo(streamOfUser1), () -> findStream(user2, streamOfUser1));
+        expectThrows(ResourceNotFoundException.class, equalTo(streamOfUser1), () -> findStream(null, streamOfUser1));
+
+        // a stream that does not exist looks the same, to its would-be owner too
+        String unknown = StreamId.newStreamId(new TaskId(clusterService().localNode().getId(), randomNonNegativeLong())).encoded();
+        expectThrows(ResourceNotFoundException.class, equalTo(unknown), () -> findStream(user1, unknown));
+    }
+
+    /**
+     * Looks a stream up the way the stream GET does, for a request with this authentication, or without one: the metadata is read
+     * from the stream index, and the owner is checked.
+     */
+    private static StreamMetadata findStream(@Nullable Authentication current, String streamId) throws IOException {
+        Client nodeClient = internalCluster().getInstance(Client.class);
+        ThreadContext threadContext = nodeClient.threadPool().getThreadContext();
+        StreamSearchSecurity security = new StreamSearchSecurity(new SecurityContext(Settings.EMPTY, threadContext));
+        StreamStorage storage = new SystemIndexStreamStorage(new OriginSettingClient(nodeClient, ESQL_ORIGIN));
+        PlainActionFuture<StreamMetadata> future = new PlainActionFuture<>();
+        // the request has its own context, with its authentication and nothing of the test's
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            if (current != null) {
+                current.writeToContext(threadContext);
+            }
+            security.findStream(storage, streamId, System.currentTimeMillis(), future);
+        }
+        return future.actionGet(TimeValue.timeValueSeconds(30));
     }
 
     /** The authentication the security plugin gives a request with the credentials of this user. */

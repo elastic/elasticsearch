@@ -7,9 +7,11 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
 
 import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.MAX_WAIT_TIMEOUT;
 import static org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest.NO_LIMIT;
@@ -18,6 +20,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 /**
  * Tests the parameters of {@link GetStreamResultRequest}: what is accepted, what is rejected, and the values derived from them.
@@ -55,6 +58,33 @@ public class GetStreamResultRequestTests extends ESTestCase {
         assertThat(request.hasByteLimit(), equalTo(true));
         assertThat(request.waitTimeout(), equalTo(wait));
         assertThat(request.statusOnly(), equalTo(false));
+    }
+
+    // ---- the result stream listener ----
+
+    public void testWithResultStreamListenerKeepsEveryOtherField() {
+        TimeValue wait = TimeValue.timeValueMillis(randomLongBetween(1, 10_000));
+        GetStreamResultRequest original = new GetStreamResultRequest("id", 5, 10, 20, wait);
+        ActionListener<EsqlStreamQueryAction.ResultStream> listener = ActionListener.noop();
+
+        GetStreamResultRequest withListener = original.withResultStreamListener(listener);
+
+        assertThat(withListener.resultStreamListener(), sameInstance(listener));
+        assertThat(withListener.streamId(), equalTo("id"));
+        assertThat(withListener.offset(), equalTo(5L));
+        assertThat(withListener.maxRows(), equalTo(10L));
+        assertThat(withListener.maxBytes(), equalTo(20L));
+        assertThat(withListener.waitTimeout(), equalTo(wait));
+        assertThat("the original is not changed", original.resultStreamListener(), nullValue());
+    }
+
+    /** The listener is local to the node that receives the request, so it is not part of what makes two requests equal. */
+    public void testTheListenerIsNotPartOfEquality() {
+        GetStreamResultRequest plain = new GetStreamResultRequest("id", 5, 10, 20, null);
+        GetStreamResultRequest withListener = plain.withResultStreamListener(ActionListener.noop());
+
+        assertThat(withListener, equalTo(plain));
+        assertThat(withListener.hashCode(), equalTo(plain.hashCode()));
     }
 
     // ---- rejected values ----

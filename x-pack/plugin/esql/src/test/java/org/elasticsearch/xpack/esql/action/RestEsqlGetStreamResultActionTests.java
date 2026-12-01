@@ -19,6 +19,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.rest.RestHandler;
 import org.elasticsearch.rest.RestRequest;
+import org.elasticsearch.rest.RestResponseUtils;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
@@ -43,6 +44,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.notNullValue;
 
 /**
  * Tests the route, the registration and the parameter parsing of {@code GET /_query/stream/{id}}.
@@ -175,9 +177,10 @@ public class RestEsqlGetStreamResultActionTests extends ESTestCase {
     // ---- execution ----
 
     /**
-     * The handler runs {@link EsqlStreamGetResultAction} with the parsed request, and answers 404 when the action does not find the
-     * stream, which is what every id gets while nothing is stored. The client answers the action itself, so only the handler is under
-     * test.
+     * The handler runs {@link EsqlStreamGetResultAction} with the parsed request and the listener the stream is delivered to, and
+     * answers 404 when the action does not find the stream, which is what every id gets while nothing is stored. The answer is written by
+     * the listener that {@code POST /_query/stream} uses, so it is an NDJSON line. The client answers the action itself, so only the
+     * handler is under test.
      */
     public void testExecutesTheActionAndAnswersNotFoundWhenTheStreamIsNotFound() throws Exception {
         ThreadPool threadPool = new TestThreadPool(getTestName());
@@ -211,8 +214,14 @@ public class RestEsqlGetStreamResultActionTests extends ESTestCase {
             assertThat(get.streamId(), equalTo("the-id"));
             assertThat(get.offset(), equalTo(5L));
             assertThat(get.maxRows(), equalTo(10L));
+            assertThat("the stream is delivered to the response listener", get.resultStreamListener(), notNullValue());
             assertThat(channel.capturedResponse().status(), equalTo(RestStatus.NOT_FOUND));
-            assertThat(channel.capturedResponse().content().utf8ToString(), containsString("the-id"));
+            String body = RestResponseUtils.getBodyContent(channel.capturedResponse()).utf8ToString();
+            assertThat(body, containsString("the-id"));
+            assertThat("the body is one NDJSON line, the same as the last line of a stream", body.strip().split("\n").length, equalTo(1));
+            assertThat(body, containsString("\"status\":404"));
+            assertThat(body, containsString("\"complete\":false"));
+            assertThat("the offset of the request, not 0", body, containsString("\"next_offset\":5"));
         } finally {
             // RestCancellableNodeClient tracks the HTTP channel in a static map until it is closed
             request.getHttpChannel().close();

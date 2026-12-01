@@ -357,7 +357,7 @@ public class DesiredBalanceDrainBenchmark {
         // Check the computation does what the benchmark describes, which also warms the classes it uses: nothing is left on the nodes
         // that cannot remain shards, and every shard is assigned.
         final DesiredBalance balance = compute();
-        if (String.valueOf(balance.finishReason()).equals("CONVERGED") == false) {
+        if (balance.finishReason() != DesiredBalance.ComputationFinishReason.CONVERGED) {
             throw new AssertionError("the drain did not converge within " + MAX_ITERATIONS + " iterations: " + balance.finishReason());
         }
         for (ShardAssignment assignment : balance.assignments().values()) {

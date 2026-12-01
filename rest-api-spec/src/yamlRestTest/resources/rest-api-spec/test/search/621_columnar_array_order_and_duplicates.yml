@@ -5,8 +5,8 @@ setup:
         - method: PUT
           path: /{index}
           capabilities: [ columnar_index_modes ]
-      cluster_features: [ "mapper.columnar.maintain_array_order" ]
-      reason: "columnar index modes and array order required"
+      cluster_features: [ "mapper.columnar.maintain_array_order", "mapper.columnar.inline_array_order_binary_doc_values" ]
+      reason: "Inline binary doc-values array order is not readable by nodes that still use the sidecar .offsets layout"
 
   - do:
       indices.create:

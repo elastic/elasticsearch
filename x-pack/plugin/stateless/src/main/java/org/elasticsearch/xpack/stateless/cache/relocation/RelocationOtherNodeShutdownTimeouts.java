@@ -125,16 +125,11 @@ public class RelocationOtherNodeShutdownTimeouts {
         long shardsWithLaterDeadline = 0;
         for (final var nodeShards : shardsOfShuttingDownNodes) {
             final long remainingMs = Math.max(0, nodeShards.graceDeadlineMillis() - now);
-            // All the shards of the shutting-down nodes are recoveries on the target here, as none is pending. The shards with a later
-            // deadline have time to spare, so they only count towards their own deadline, and the other recoveries, which include this
-            // shard, compete for every deadline. The state may be newer than the routing this shard recovers with, and no longer have
-            // the shard among the recoveries if its relocation was cancelled, in which case it is not counted. This does not matter for
-            // the estimate.
-            //
-            // The recoveries of a deadline are never fewer than the shards of its own node, and there is at least one: they are among the
-            // non-critical recoveries on the target, as every relocation is, and only the shards with a later deadline are taken off. So
-            // the share, which divides by the recoveries, is well defined. The `max` only guards that, should a state ever break it.
-            graceDeadlines.add(new GraceDeadline(remainingMs, Math.max(1, recoveriesOnTarget - shardsWithLaterDeadline), slots));
+            // The shards with a later deadline have time to spare, so they only count towards their own deadline.
+            final long recoveries = recoveriesOnTarget - shardsWithLaterDeadline;
+            assert recoveries >= nodeShards.relocationsToTarget() && recoveries > 0
+                : "recoveries [" + recoveries + "] fewer than the relocations to the target [" + nodeShards.relocationsToTarget() + "]";
+            graceDeadlines.add(new GraceDeadline(remainingMs, Math.max(1, recoveries), slots));
             shardsWithLaterDeadline += nodeShards.relocationsToTarget();
         }
         return graceDeadlines;

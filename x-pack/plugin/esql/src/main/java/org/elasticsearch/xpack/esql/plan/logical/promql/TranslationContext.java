@@ -38,6 +38,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDatetim
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataSet;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
@@ -152,7 +153,7 @@ public record TranslationContext(
     private IntermediateResult reshape(IntermediateResult table, TranslationSchema schema) {
         Set<String> from = table.schema().finestSkip();
         Set<String> to = schema.finestSkip();
-        Attribute container = from == null ? null : table.packed(from);
+        Attribute container = from == null ? null : packed(table, from);
         if (enableTsMetaFunctions() == false || container == null || to != null && to.equals(from)) {
             return table.with(table.plan(), schema, table.value());
         }
@@ -274,22 +275,71 @@ public record TranslationContext(
 
     /* Shared by every `final` translation root */
     private LogicalPlan doTranslateFinal(LogicalPlan plan, boolean localRelation) {
+        assert enableTsMetaFunctions() == false || carriesOneLabelContainer(plan)
+            : "invariant: every node carries at most one label container, got " + plan;
         plan = emitNullsFilter(cmd.source(), emitFinalProjection(plan), cmd.valueAttribute());
         return localRelation ? plan : emitByStepFilter(plan);
+    }
+
+    /**
+     * Whether every node above the source outputs at most one label container: with the label container functions a node
+     * changing the labels of a table's one label container replaces it rather than adding another. A label container is
+     * {@code _timeseries} or a value derived from one by leaving labels out of it or writing labels into it; one a node only
+     * groups by, as the labels an {@code or} matches on, is a key rather than a container.
+     */
+    private static boolean carriesOneLabelContainer(LogicalPlan plan) {
+        Set<NameId> containers = new HashSet<>();
+        Set<NameId> keys = new HashSet<>();
+        plan.forEachUp(node -> {
+            node.forEachExpression(Alias.class, alias -> {
+                if (isLabelContainer(alias.child(), containers)) {
+                    containers.add(alias.id());
+                }
+            });
+            List<? extends Expression> groupings = switch (node) {
+                case Aggregate aggregate -> aggregate.groupings();
+                case TopNBy topNBy -> topNBy.groupings();
+                case PackDims packDims -> packDims.dims();
+                default -> List.of();
+            };
+            for (Expression grouping : groupings) {
+                if (grouping instanceof NamedExpression named) {
+                    keys.add(named.id());
+                }
+            }
+        });
+        return plan.anyMatch(
+            node -> node.children().isEmpty() == false
+                && node.output()
+                    .stream()
+                    .filter(attribute -> keys.contains(attribute.id()) == false && isLabelContainer(attribute, containers))
+                    .count() > 1
+        ) == false;
+    }
+
+    private static boolean isLabelContainer(Expression expression, Set<NameId> containers) {
+        return switch (expression) {
+            case Attribute attribute -> containers.contains(attribute.id()) || MetadataAttribute.isTimeSeriesAttribute(attribute);
+            case TimeSeriesWithout without -> true;
+            case TimeSeriesMetadataFilter filter -> true;
+            case TimeSeriesMetadataSet set -> true;
+            default -> false;
+        };
     }
 
     /**
      * A finished table exposes its packing under the canonical {@code _timeseries} name. Packings travel under
      * their derived names so nodes can tell them apart; the one surviving at a root is whatever the enclosing
      * regroups left, and the command declares it as {@code _timeseries}. With the label container functions it is
-     * the label container of the labels not output as columns, in the form the source holds it.
+     * the label container of the labels not output as columns, in the form the source holds it, and the table already
+     * carries it as {@code _timeseries}.
      */
     private LogicalPlan emitTimeSeriesAlias(IntermediateResult table, NameId id) {
         Set<String> skip = table.schema().finestSkip();
         if (skip == null || (skip.isEmpty() && enableTsMetaFunctions() == false)) {
             return table.plan();
         }
-        Attribute packed = table.packed(skip);
+        Attribute packed = packed(table, skip);
         assert packed != null : "invariant: packing " + skip + " must be carried by the finished table, got " + table.plan().output();
         Expression value = packed;
         if (enableTsMetaFunctions()) {
@@ -315,7 +365,7 @@ public record TranslationContext(
             }
             value = unset(packed, promoted.stream());
         }
-        if (skip.isEmpty() && value == packed) {
+        if (value == packed && (skip.isEmpty() || enableTsMetaFunctions())) {
             // The packing of every label is _timeseries itself, and no label is left out of it.
             return table.plan();
         }
@@ -347,7 +397,7 @@ public record TranslationContext(
             // Drop null-valued rows per branch so an absent left side does not shadow a present right side.
             var ir = intermediateResults.get(i);
             for (Set<String> skip : ir.schema().skips()) {
-                if (skip.isEmpty() == false) {
+                if (skip.isEmpty() == false && enableTsMetaFunctions() == false) {
                     packings.add(mapOpen(skip));
                 }
             }
@@ -561,8 +611,8 @@ public record TranslationContext(
         // Every packing is materialized under its derived name, finest first, and every label the relation has is a
         // key too. Every column is functionally dependent on the finest packing, so grouping by all of them
         // preserves per-series granularity while making the full schema available to the surrounding query.
-        // With the label container functions the finest packing is the table's one label container: a node needing a
-        // coarser one leaves more labels out of it where it uses it (see #packing).
+        // With the label container functions the finest packing is the table's one label container, as _timeseries: a node
+        // needing a coarser one leaves more labels out of it where it uses it (see #packing).
         var groupKeys = new ArrayList<NamedExpression>();
         var outKeys = new ArrayList<NamedExpression>();
         var derived = new ArrayList<Alias>();
@@ -576,7 +626,7 @@ public record TranslationContext(
                 Attribute resolved = find(plan.output(), label);
                 return resolved != null ? resolved : mapToRef(label);
             }).toList();
-            Alias packing = new Alias(source, mapOpen(skip), new TimeSeriesWithout(source, excluded));
+            Alias packing = new Alias(source, packingName(skip), new TimeSeriesWithout(source, excluded));
             groupKeys.add(packing);
             outKeys.add(packing.toAttribute());
             if (finest == null) {
@@ -610,21 +660,37 @@ public record TranslationContext(
     /**
      * The packing of every label of {@code table} but {@code skip}: the table's own column for it, or null when it lacks
      * one. With the label container functions a table carries one label container, its finest packing, and every coarser
-     * packing is that container with the further labels left out of it, defined where it is used.
+     * packing is that container with the further labels left out of it, defined where it is used in place of it.
      */
     public NamedExpression packing(IntermediateResult table, Set<String> skip) {
-        Attribute carried = table.packed(skip);
+        Attribute carried = packed(table, skip);
         if (carried != null || enableTsMetaFunctions() == false) {
             return carried;
         }
         Set<String> finest = table.schema().finestSkip();
-        Attribute container = finest == null ? null : table.packed(finest);
+        Attribute container = finest == null ? null : packed(table, finest);
         if (container == null || skip.containsAll(finest) == false) {
             return null;
         }
         var extra = new TreeSet<>(skip);
         extra.removeAll(finest);
-        return new Alias(cmd.source(), mapOpen(skip), unset(container, extra.stream()));
+        return new Alias(cmd.source(), packingName(skip), unset(container, extra.stream()));
+    }
+
+    /**
+     * The name the packing of every label but {@code skip} travels under. With the label container functions a table carries
+     * one label container, always as {@code _timeseries}: a node leaving more labels out of it replaces it.
+     */
+    private String packingName(Set<String> skip) {
+        return enableTsMetaFunctions() ? MetadataAttribute.TIMESERIES : mapOpen(skip);
+    }
+
+    /** The attribute carrying the packing of every label of {@code table} but {@code skip}, or null when the table lacks it. */
+    public Attribute packed(IntermediateResult table, Set<String> skip) {
+        if (enableTsMetaFunctions() && skip.equals(table.schema().finestSkip()) == false) {
+            return null;
+        }
+        return table.packed(packingName(skip));
     }
 
     /**
@@ -949,8 +1015,7 @@ public record TranslationContext(
          * The attribute carrying a packing in this table's plan, or null when the table lacks it. Looked up by its column name,
          * not as a label: a label of the same name, as {@code labels._timeseries}, is not the packing.
          */
-        public Attribute packed(Set<String> skip) {
-            String name = mapOpen(skip);
+        private Attribute packed(String name) {
             for (Attribute attribute : plan.output()) {
                 if (attribute.name().equals(name)) {
                     return attribute;

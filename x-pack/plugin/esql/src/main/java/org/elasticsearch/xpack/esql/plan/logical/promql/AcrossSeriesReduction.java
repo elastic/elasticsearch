@@ -150,7 +150,7 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
             if (isLimitRatio) {
                 // A constant vector's empty label set is a valid identity: sample it directly with an
                 // empty key set, without introducing an aggregation.
-                LogicalPlan sampled = emitLimitRatioFilter(childResult);
+                LogicalPlan sampled = emitLimitRatioFilter(context, childResult);
                 return childResult.with(sampled, childResult.schema(), childResult.value());
             }
             return childResult;
@@ -162,7 +162,9 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
         IntermediateResult aggregated = childResult.kind().afterInitialAggregation
             ? context.regroup(childResult, schema, false, childResult.value())
             : context.collapse(childResult, schema, childResult.value());
-        LogicalPlan result = isLimitRatio ? emitLimitRatioFilter(aggregated) : emitTopNBy(context, aggregated, partitions, promqlCtx);
+        LogicalPlan result = isLimitRatio
+            ? emitLimitRatioFilter(context, aggregated)
+            : emitTopNBy(context, aggregated, partitions, promqlCtx);
         return aggregated.with(result, aggregated.schema(), aggregated.value());
     }
 
@@ -190,7 +192,7 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
      * Outer {@code by} partition labels are neither hashed nor materialized as null columns. The filter sits
      * above the aggregation producing its keys, which the optimizer cannot push past.
      */
-    private LogicalPlan emitLimitRatioFilter(IntermediateResult table) {
+    private LogicalPlan emitLimitRatioFilter(TranslationContext context, IntermediateResult table) {
         // The sampling key is the input identity from below. At series grain that is the
         // _timeseries blob; over an aggregated input the rows are groups, so their own grain
         // labels are the key (for example pod and cluster groups for limit_ratio over sum by).
@@ -207,7 +209,7 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
             // the step, so the identity is stable across steps.
             var resolvedSkips = new ArrayList<Set<String>>();
             for (Set<String> skip : TranslationContext.finestFirst(table.schema().skips())) {
-                Attribute packing = table.packed(skip);
+                Attribute packing = context.packed(table, skip);
                 if (packing != null) {
                     addIfMissing(keys, packing);
                     resolvedSkips.add(skip);

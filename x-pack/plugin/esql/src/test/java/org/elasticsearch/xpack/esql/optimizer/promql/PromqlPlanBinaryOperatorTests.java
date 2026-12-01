@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.TimeSeriesMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
@@ -54,6 +55,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesCollapse;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
+import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -941,18 +943,27 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
         for (TransportVersion version : List.of(old, TransportVersion.current())) {
             boolean drops = PromqlCommand.enableTsMetaFunctions(version);
-            String series = drops ? "_timeseries$__name__" : MetadataAttribute.TIMESERIES;
-            assertThat(projectedFrom("abs(node_memory_MemTotal_bytes)", version, MetadataAttribute.TIMESERIES), equalTo(series));
-            assertThat(projectedFrom("node_memory_MemTotal_bytes > bool 1", version, MetadataAttribute.TIMESERIES), equalTo(series));
-            assertThat(
-                projectedFrom("node_memory_MemTotal_bytes > 1", version, MetadataAttribute.TIMESERIES),
-                equalTo(MetadataAttribute.TIMESERIES)
-            );
+            assertThat(leavesOutMetricName("abs(node_memory_MemTotal_bytes)", version), equalTo(drops));
+            assertThat(leavesOutMetricName("node_memory_MemTotal_bytes > bool 1", version), equalTo(drops));
+            assertThat(leavesOutMetricName("node_memory_MemTotal_bytes > 1", version), equalTo(false));
+            for (String promql : List.of("abs(node_memory_MemTotal_bytes)", "node_memory_MemTotal_bytes > 1")) {
+                assertThat(projectedFrom(promql, version, MetadataAttribute.TIMESERIES), equalTo(MetadataAttribute.TIMESERIES));
+            }
             assertThat(
                 projectedFrom("sum by (__name__, job) (node_memory_MemTotal_bytes * 2)", version, "__name__"),
                 equalTo(drops ? "__name__" : "labels.__name__")
             );
         }
+    }
+
+    /** Whether the {@code _timeseries} the plan loads leaves the metric name out. */
+    private boolean leavesOutMetricName(String promql, TransportVersion version) {
+        var found = new boolean[1];
+        planPrometheusLayout(promql, version).forEachExpressionDown(
+            TimeSeriesMetadataAttribute.class,
+            attribute -> found[0] |= attribute.excludedFields().stream().anyMatch(field -> field.endsWith(LabelMatcher.NAME))
+        );
+        return found[0];
     }
 
     /** The name of the attribute the command projects as its output column {@code column}. */

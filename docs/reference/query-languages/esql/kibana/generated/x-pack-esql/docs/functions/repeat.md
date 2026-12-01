@@ -3,7 +3,7 @@
 ### REPEAT
 Returns a string constructed by concatenating `string` with itself the specified `number` of times.
 
-Note: The result can be at most 1MB long. For a longer one, `REPEAT` returns `null` and emits a warning.
+Note: If the result is longer than 1MB, `REPEAT` returns `null` and emits a warning.
 
 ```esql
 ROW a = "Hello!"

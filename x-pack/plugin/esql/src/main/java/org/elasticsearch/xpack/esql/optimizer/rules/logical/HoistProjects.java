@@ -172,9 +172,9 @@ public final class HoistProjects extends OptimizerRules.OptimizerRule<LogicalPla
 
         AttributeMap<Alias> aliasesForReplacedAttributes = aliasesForReplacedAttributesBuilder.build();
         if (updatedJoin instanceof HashJoin) {
-            // Unlike a LOOKUP JOIN, a hash join keeps its left keys over the right columns of the same name (see HashJoin#output). A key
-            // renamed to a shadowed left attribute would then hide the right column, so the join reads it from the temporary copy too.
-            // The copy exists: the join's output has the key, so its projection above was renamed the same way.
+            // The temporary copies above protect left columns from the right columns that shadow them, as for LOOKUP JOIN. A hash join
+            // also needs its renamed keys to read those copies: on a name clash it keeps the left key over the right column (see
+            // HashJoin#output), so a key under the shadowed name would hide the right column.
             AttributeMap.Builder<Expression> keyRenames = AttributeMap.builder();
             for (Attribute key : updatedJoin.config().leftFields()) {
                 Alias renaming = aliasesForReplacedAttributes.get(key);

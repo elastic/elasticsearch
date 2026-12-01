@@ -191,7 +191,7 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
             | LEFT OUTER JOIN (FROM languages | EVAL flag = true) ON language_code
             | SORT flag
             | LIMIT 10
-            """, STAGES);
+            """, PHYSICAL_STAGES);
     }
 
     /**
@@ -381,7 +381,7 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
                 | KEEP emp_no, language_name
               )
             | KEEP emp_no
-            """, STAGES);
+            """, PHYSICAL_STAGES);
     }
 
     /**

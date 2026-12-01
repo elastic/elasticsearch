@@ -101,7 +101,7 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
      * Writes a segment of every kind of column, and answers the format that wrote it. The sorted plain column is large enough
      * to take several chunks, and writes a skipper over them.
      */
-    private static ColumNARDocValuesFormat writeColumns(Directory dir, FormatVersion writeVersion) throws IOException {
+    private static ColumNARDocValuesFormat writeColumns(Directory dir) throws IOException {
         final StringColumnOptions plainWithSkipper = StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE)
             .withPlainSkipIndex(true);
         final ColumNARDocValuesFormat format = new ColumNARDocValuesFormat(
@@ -111,7 +111,7 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
             (fieldName, type) -> fieldName.equals(PLAIN_VARIABLE_FIELD) || fieldName.equals(PLAIN_FIXED_FIELD)
                 ? plainWithSkipper
                 : StringColumnOptions.DEFAULT,
-            writeVersion
+            FormatVersion.CURRENT
         );
         final FieldType type = ColumnarTestUtils.columnarBinaryFieldType();
         final BytesRefBuilder builder = new BytesRefBuilder();
@@ -210,7 +210,7 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
      */
     public void testVisitDiskUsageAccountsForEveryByteOfTheFiles() throws IOException {
         try (Directory dir = newDirectory()) {
-            final ColumNARDocValuesFormat format = writeColumns(dir, FormatVersion.CURRENT);
+            final ColumNARDocValuesFormat format = writeColumns(dir);
             withDiskUsage(dir, format, (segment, diskUsage) -> {
                 final DiskUsageTotals totals = new DiskUsageTotals();
                 for (String field : COLUMN_FIELDS) {
@@ -244,20 +244,6 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
                 }
                 final long endOfMetadataMarker = Integer.BYTES;
                 assertEquals(ownedFileBytes - endOfMetadataMarker, totals.attributedBytes);
-            });
-        }
-    }
-
-    /** Metadata written before the lengths were recorded cannot say how much disk a column uses, so no size is reported. */
-    public void testVisitDiskUsageIsUnavailableForOlderVersions() throws IOException {
-        try (Directory dir = newDirectory()) {
-            final ColumNARDocValuesFormat format = writeColumns(dir, FormatVersion.VERSION_SKIP_INDEX_PLAIN);
-            withDiskUsage(dir, format, (segment, diskUsage) -> {
-                for (String field : COLUMN_FIELDS) {
-                    final DiskUsageTotals totals = new DiskUsageTotals();
-                    assertFalse(field, diskUsage.visitDiskUsage(segment.getFieldInfos().fieldInfo(field), totals));
-                    assertThat(field, totals.attributedBytes, equalTo(0L));
-                }
             });
         }
     }

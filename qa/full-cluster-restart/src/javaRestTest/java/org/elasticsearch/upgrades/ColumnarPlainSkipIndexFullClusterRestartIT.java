@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
@@ -88,11 +89,13 @@ public class ColumnarPlainSkipIndexFullClusterRestartIT extends ParameterizedFul
             String oldBackingIndex = backingIndices().getFirst();
             ensureGreen(DATA_STREAM);
             verify(oldBackingIndex, 0, docs);
+            assertDiskUsage(oldBackingIndex);
             assertThat(bulkIndex(docs, DOCS_PER_BULK), equalTo(oldBackingIndex));
             docs += DOCS_PER_BULK;
             verify(oldBackingIndex, 0, docs);
             forceMerge(oldBackingIndex);
             verify(oldBackingIndex, 0, docs);
+            assertDiskUsage(oldBackingIndex);
 
             assertOK(client().performRequest(new Request("POST", "/" + DATA_STREAM + "/_rollover")));
             List<String> backingIndices = backingIndices();
@@ -112,6 +115,7 @@ public class ColumnarPlainSkipIndexFullClusterRestartIT extends ParameterizedFul
             verify(newBackingIndex, firstNewDoc, docs);
             verify(DATA_STREAM, 0, docs);
             assertWrittenByColumnarCodec(newBackingIndex);
+            assertDiskUsage(newBackingIndex);
         }
     }
 
@@ -227,6 +231,21 @@ public class ColumnarPlainSkipIndexFullClusterRestartIT extends ParameterizedFul
         Request request = new Request("POST", "/" + target + "/_forcemerge");
         request.addParameter("max_num_segments", "1");
         assertOK(client().performRequest(request));
+    }
+
+    /**
+     * The disk usage API reads the size of a field from its metadata when the version that wrote the segment recorded it, and by
+     * reading its values when it did not. Either way every field of an index of either version must report doc values.
+     */
+    private static void assertDiskUsage(String index) throws IOException {
+        Request request = new Request("POST", "/" + index + "/_disk_usage");
+        request.addParameter("run_expensive_tasks", "true");
+        Map<String, Object> response = entityAsMap(client().performRequest(request));
+        assertThat(ObjectPath.evaluate(response, "_shards.failed"), equalTo(0));
+        for (String field : List.of("@timestamp", "trace_id")) {
+            Number docValuesBytes = ObjectPath.evaluate(response, index.replace(".", "\\.") + ".fields." + field + ".doc_values_in_bytes");
+            assertThat("doc values of [" + field + "] in [" + index + "]", docValuesBytes.longValue(), greaterThan(0L));
+        }
     }
 
     private static void assertWrittenByColumnarCodec(String index) throws IOException {

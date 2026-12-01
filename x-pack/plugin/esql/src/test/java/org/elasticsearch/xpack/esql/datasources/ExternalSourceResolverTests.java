@@ -12409,4 +12409,641 @@ public class ExternalSourceResolverTests extends ESTestCase {
         assertNotEquals("datasetAggregateKey must produce different keys for different _datasource.endpoint values", keyA, keyB);
     }
 
+    // ===== nested columns =====
+
+    private static final String NESTED_A = PREFIX + "a.parquet";
+    private static final String NESTED_B = PREFIX + "b.parquet";
+
+    /** A file of a nested-columns fixture: its schema, and the description its reader records, or none. */
+    private record NestedFile(String path, List<Attribute> schema, @Nullable NestedColumns record) {}
+
+    private static NestedFile nestedFile(String path, List<Attribute> schema, NestedColumns.NestedColumn... nested) {
+        return new NestedFile(path, schema, nested.length == 0 ? null : NestedColumns.of(List.of(nested)));
+    }
+
+    private static NestedColumns.NestedColumn nestedList(String path, Map<String, DataType> fields) {
+        return new NestedColumns.NestedColumn(path, fields, null);
+    }
+
+    private static List<Attribute> idAndList(String listPath) {
+        return List.of(attr("id", DataType.LONG), attr(listPath, DataType.UNSUPPORTED));
+    }
+
+    /**
+     * A resolver over {@code files}, listed in the order given, whose reader records each file's description when
+     * {@code writeRecords} is set and none when it is not, which is what a reader on main does. Everything else the reader
+     * returns is the same either way, so two resolves that differ only in {@code writeRecords} differ only in the record.
+     */
+    private ExternalSourceResolver nestedResolver(
+        List<NestedFile> files,
+        boolean writeRecords,
+        boolean enabled,
+        @Nullable ExternalSourceCacheService cacheService,
+        @Nullable AtomicInteger metadataReads
+    ) {
+        Map<String, List<Attribute>> schemas = new HashMap<>();
+        Map<String, Long> rowCounts = new HashMap<>();
+        Map<String, NestedColumns> records = new HashMap<>();
+        List<StorageEntry> listing = new ArrayList<>();
+        for (NestedFile file : files) {
+            schemas.put(file.path(), file.schema());
+            rowCounts.put(file.path(), 10L);
+            if (writeRecords && file.record() != null) {
+                records.put(file.path(), file.record());
+            }
+            listing.add(entry(file.path(), 100));
+        }
+        StubStorageProvider provider = new StubStorageProvider(Map.of(PREFIX, listing), schemas);
+        ExternalSourceResolver resolver = createResolverWithReader(
+            provider,
+            new NestedRecordingReader(schemas, rowCounts, records, metadataReads),
+            cacheService
+        );
+        resolver.nestedColumnsEnabled(enabled);
+        return resolver;
+    }
+
+    private static ExternalSourceResolution resolveNested(
+        ExternalSourceResolver resolver,
+        String resource,
+        Map<String, Object> config,
+        @Nullable Set<String> pathsRequiringStats,
+        @Nullable DatasetMapping declared
+    ) {
+        PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+        resolvePaths(
+            resolver,
+            List.of(resource),
+            Map.of(resource, new HashMap<>(config)),
+            null,
+            declared == null ? null : Map.of(resource, declared),
+            pathsRequiringStats,
+            future
+        );
+        return future.actionGet();
+    }
+
+    private ExternalSourceResolution.ResolvedSource resolveNested(
+        List<NestedFile> files,
+        String resource,
+        FormatReader.SchemaResolution policy,
+        boolean enabled
+    ) {
+        return soleResolvedSource(
+            resolveNested(nestedResolver(files, true, enabled, null, null), resource, configFor(policy), null, null),
+            resource
+        );
+    }
+
+    private static NestedColumns publishedRecord(ExternalSourceResolution.ResolvedSource source) {
+        return NestedColumns.read(source.metadata().sourceMetadata());
+    }
+
+    /** Every message on the failure's cause chain, so an assertion does not depend on which wrapper carries the text. */
+    private static String messages(Throwable failure) {
+        StringBuilder all = new StringBuilder();
+        for (Throwable t = failure; t != null; t = t.getCause()) {
+            all.append(t.getMessage()).append(" | ");
+        }
+        return all.toString();
+    }
+
+    private String nestedFailure(List<NestedFile> files, String resource, FormatReader.SchemaResolution policy) {
+        return messages(expectThrows(Exception.class, () -> resolveNested(files, resource, policy, true)));
+    }
+
+    /** Records each file's description in its source metadata, as the Parquet reader does when it reads a footer. */
+    private static final class NestedRecordingReader extends StubFormatReaderWithStats {
+        private final Map<String, NestedColumns> records;
+
+        NestedRecordingReader(
+            Map<String, List<Attribute>> schemas,
+            Map<String, Long> rowCounts,
+            Map<String, NestedColumns> records,
+            @Nullable AtomicInteger metadataReads
+        ) {
+            super(schemas, rowCounts, metadataReads);
+            this.records = records;
+        }
+
+        @Override
+        public SourceMetadata metadata(StorageObject object) {
+            SourceMetadata base = super.metadata(object);
+            NestedColumns record = records.get(object.path().toString());
+            Map<String, Object> sourceMetadata = record == null ? base.sourceMetadata() : record.writeTo(base.sourceMetadata());
+            return new SimpleSourceMetadata(
+                base.schema(),
+                base.sourceType(),
+                base.location(),
+                base.statistics().orElse(null),
+                null,
+                sourceMetadata,
+                null
+            );
+        }
+    }
+
+    /** First-file-wins publishes its anchor's description, eager and deferred statistics alike: the anchor is the listing's first. */
+    public void testFirstFileWinsPublishesTheFirstFilesDescription() {
+        NestedFile qty = nestedFile(NESTED_A, idAndList("items"), nestedList("items", Map.of("qty", DataType.INTEGER)));
+        NestedFile both = nestedFile(
+            NESTED_B,
+            idAndList("items"),
+            nestedList("items", Map.of("qty", DataType.INTEGER, "sku", DataType.KEYWORD))
+        );
+        for (Set<String> requiringStats : List.of(Set.of(GLOB), Set.<String>of())) {
+            for (List<NestedFile> files : List.of(List.of(qty, both), List.of(both, qty))) {
+                ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(
+                    resolveNested(
+                        nestedResolver(files, true, true, null, null),
+                        GLOB,
+                        configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS),
+                        requiringStats,
+                        null
+                    ),
+                    GLOB
+                );
+                assertEquals(requiringStats + " " + files.getFirst().path(), files.getFirst().record(), publishedRecord(resolved));
+            }
+        }
+    }
+
+    public void testStrictPublishesTheCommonDescription() {
+        NestedColumns.NestedColumn items = nestedList("items", Map.of("qty", DataType.INTEGER));
+        ExternalSourceResolution.ResolvedSource resolved = resolveNested(
+            List.of(nestedFile(NESTED_A, idAndList("items"), items), nestedFile(NESTED_B, idAndList("items"), items)),
+            GLOB,
+            FormatReader.SchemaResolution.STRICT,
+            true
+        );
+        assertEquals(NestedColumns.of(List.of(items)), publishedRecord(resolved));
+    }
+
+    /** Strict and union_by_name sort the files by name, so the other order is the two schemas under swapped names. */
+    public void testStrictFailsResolutionOnADifferentDescription() {
+        List<Attribute> schema = idAndList("items");
+        NestedColumns.NestedColumn ints = nestedList("items", Map.of("qty", DataType.INTEGER));
+        NestedColumns.NestedColumn longs = nestedList("items", Map.of("qty", DataType.LONG));
+        assertThat(
+            nestedFailure(
+                List.of(nestedFile(NESTED_A, schema, ints), nestedFile(NESTED_B, schema, longs)),
+                GLOB,
+                FormatReader.SchemaResolution.STRICT
+            ),
+            containsString("nested field [items.qty] is [long] in [b.parquet], [integer] in [a.parquet]")
+        );
+        assertThat(
+            nestedFailure(
+                List.of(nestedFile(NESTED_A, schema, longs), nestedFile(NESTED_B, schema, ints)),
+                GLOB,
+                FormatReader.SchemaResolution.STRICT
+            ),
+            containsString("nested field [items.qty] is [integer] in [b.parquet], [long] in [a.parquet]")
+        );
+    }
+
+    /** Neither file's own description is the dataset's, so the anchor's leaking through would fail this. */
+    public void testUnionByNamePublishesTheUnitedDescription() {
+        NestedColumns.NestedColumn qty = nestedList("items", Map.of("qty", DataType.INTEGER));
+        NestedColumns.NestedColumn sku = nestedList("items", Map.of("sku", DataType.KEYWORD));
+        NestedColumns united = NestedColumns.of(List.of(nestedList("items", Map.of("qty", DataType.INTEGER, "sku", DataType.KEYWORD))));
+        for (List<NestedFile> files : List.of(
+            List.of(nestedFile(NESTED_A, idAndList("items"), qty), nestedFile(NESTED_B, idAndList("items"), sku)),
+            List.of(nestedFile(NESTED_A, idAndList("items"), sku), nestedFile(NESTED_B, idAndList("items"), qty))
+        )) {
+            ExternalSourceResolution.ResolvedSource resolved = resolveNested(
+                files,
+                GLOB,
+                FormatReader.SchemaResolution.UNION_BY_NAME,
+                true
+            );
+            assertEquals(united, publishedRecord(resolved));
+        }
+    }
+
+    public void testUnionByNameFailsResolutionOnAStructureDisagreement() {
+        NestedColumns.NestedColumn value = nestedList("items", Map.of("a", DataType.LONG));
+        NestedColumns.NestedColumn structure = nestedList("items", Map.of("a.b", DataType.LONG));
+        NestedColumns.NestedColumn unreadable = new NestedColumns.NestedColumn("items", Map.of(), "too deep");
+        List<Attribute> plain = List.of(attr("id", DataType.LONG), attr("items", DataType.LONG));
+        for (boolean swapped : List.of(false, true)) {
+            String described = swapped ? NESTED_B : NESTED_A;
+            String other = swapped ? NESTED_A : NESTED_B;
+            String describedName = swapped ? "b.parquet" : "a.parquet";
+            String otherName = swapped ? "a.parquet" : "b.parquet";
+            assertThat(
+                nestedFailure(
+                    List.of(nestedFile(described, idAndList("items"), value), nestedFile(other, plain)),
+                    GLOB,
+                    FormatReader.SchemaResolution.UNION_BY_NAME
+                ),
+                containsString("[items] is a list of structures in [" + describedName + "] but not described as one in [" + otherName + "]")
+            );
+            assertThat(
+                nestedFailure(
+                    List.of(nestedFile(described, idAndList("items"), value), nestedFile(other, idAndList("items"), structure)),
+                    GLOB,
+                    FormatReader.SchemaResolution.UNION_BY_NAME
+                ),
+                containsString("nested field [items.a] is a value in [" + describedName + "] and a structure in [" + otherName + "]")
+            );
+            assertThat(
+                nestedFailure(
+                    List.of(nestedFile(described, idAndList("items"), value), nestedFile(other, idAndList("items"), unreadable)),
+                    GLOB,
+                    FormatReader.SchemaResolution.UNION_BY_NAME
+                ),
+                containsString("nested column [items] can be read in [" + describedName + "] but not in [" + otherName + "]: too deep")
+            );
+        }
+    }
+
+    /** A column's change and a field's change each get one summary, under which only their own details are listed. */
+    public void testUnionByNameWarnsOncePerKindAcrossColumnsAndFields() {
+        List<NestedFile> files = List.of(
+            nestedFile(
+                NESTED_A,
+                List.of(attr("price", DataType.LONG), attr("items", DataType.UNSUPPORTED)),
+                nestedList("items", Map.of("cost", DataType.LONG))
+            ),
+            nestedFile(
+                NESTED_B,
+                List.of(attr("price", DataType.DOUBLE), attr("items", DataType.UNSUPPORTED)),
+                nestedList("items", Map.of("cost", DataType.DOUBLE))
+            )
+        );
+        ExternalSourceResolution resolution = resolveNested(
+            nestedResolver(files, true, true, null, null),
+            GLOB,
+            configFor(FormatReader.SchemaResolution.UNION_BY_NAME),
+            null,
+            null
+        );
+        assertEquals(
+            List.of(
+                "Columns mixing [long] and [double] across files are read as [double], losing precision above 2^53; "
+                    + "set [schema_resolution] to [strict] to fail instead",
+                "column [price]: a.parquet (long), b.parquet (double); types [long, double]",
+                "Nested fields mixing [long] and [double] across files are read as [double], losing precision above 2^53; "
+                    + "set [schema_resolution] to [strict] to fail instead",
+                "nested field [items.cost]: a.parquet (long), b.parquet (double); types [long, double]"
+            ),
+            resolution.warnings()
+        );
+        assertEquals(
+            NestedColumns.of(List.of(nestedList("items", Map.of("cost", DataType.DOUBLE)))),
+            publishedRecord(soleResolvedSource(resolution, GLOB))
+        );
+    }
+
+    public void testSingleFilePublishesTheFilesDescription() {
+        NestedFile file = nestedFile(NESTED_A, idAndList("items"), nestedList("items", Map.of("qty", DataType.INTEGER)));
+        assertEquals(
+            file.record(),
+            publishedRecord(resolveNested(List.of(file), NESTED_A, FormatReader.SchemaResolution.FIRST_FILE_WINS, true))
+        );
+    }
+
+    /** Shadowing a physical column by a partition key leaves the list, and its description, alone. */
+    public void testDescriptionSurvivesShadowingOfAnotherColumn() {
+        List<Attribute> schema = List.of(attr("id", DataType.LONG), attr("items", DataType.UNSUPPORTED), attr("year", DataType.LONG));
+        List<NestedFile> files = List.of(
+            nestedFile(PREFIX + "year=2024/a.parquet", schema, nestedList("items", Map.of("qty", DataType.INTEGER))),
+            nestedFile(PREFIX + "year=2025/b.parquet", schema, nestedList("items", Map.of("sku", DataType.KEYWORD)))
+        );
+        String glob = PREFIX + "year=*/*.parquet";
+        Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.UNION_BY_NAME));
+        config.put("partition_detection", "hive");
+        ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(
+            resolveNested(nestedResolver(files, true, true, null, null), glob, config, null, null),
+            glob
+        );
+        assertEquals(List.of("id", "items", "year"), resolved.metadata().schema().stream().map(Attribute::name).toList());
+        assertEquals(
+            NestedColumns.of(List.of(nestedList("items", Map.of("qty", DataType.INTEGER, "sku", DataType.KEYWORD)))),
+            publishedRecord(resolved)
+        );
+    }
+
+    /**
+     * A partition key named like the list replaces it in the schema, so a description of it would describe the partition
+     * column. First-file-wins has no reconciliation, so only the published filter can drop it there.
+     */
+    public void testAShadowedListIsNoLongerDescribed() {
+        NestedColumns.NestedColumn items = nestedList("items", Map.of("qty", DataType.INTEGER));
+        List<NestedFile> files = List.of(
+            nestedFile(PREFIX + "items=1/a.parquet", idAndList("items"), items),
+            nestedFile(PREFIX + "items=2/b.parquet", idAndList("items"), items)
+        );
+        String glob = PREFIX + "items=*/*.parquet";
+        for (FormatReader.SchemaResolution policy : MULTI_FILE_STRATEGIES) {
+            Map<String, Object> config = new HashMap<>(configFor(policy));
+            config.put("partition_detection", "hive");
+            ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(
+                resolveNested(nestedResolver(files, true, true, null, null), glob, config, null, null),
+                glob
+            );
+            Attribute column = resolved.metadata().schema().stream().filter(a -> a.name().equals("items")).findFirst().orElseThrow();
+            assertNotEquals(policy.toString(), DataType.UNSUPPORTED, column.dataType());
+            assertEquals(policy.toString(), NestedColumns.NONE, publishedRecord(resolved));
+            assertFalse(policy.toString(), resolved.metadata().sourceMetadata().containsKey(NestedColumns.KEY));
+        }
+    }
+
+    private ExternalSourceResolution.ResolvedSource resolveNestedWithDeclaredMapping(Map<String, DatasetFieldMapping> properties) {
+        NestedFile file = nestedFile(NESTED_A, idAndList("items"), nestedList("items", Map.of("qty", DataType.INTEGER)));
+        DatasetMapping mapping = new DatasetMapping(new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, properties));
+        return soleResolvedSource(
+            resolveNested(
+                nestedResolver(List.of(file), true, true, null, null),
+                GLOB,
+                configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS),
+                null,
+                mapping
+            ),
+            GLOB
+        );
+    }
+
+    /**
+     * A declaration cannot rename or retype a list: no declarable type reads a Parquet list, so the overlay refuses it before
+     * a description could outlive its column.
+     */
+    public void testDeclaredOverlayCannotRenameAList() {
+        Exception e = expectThrows(
+            Exception.class,
+            () -> resolveNestedWithDeclaredMapping(Map.of("entries", new DatasetFieldMapping("keyword", "items")))
+        );
+        assertThat(messages(e), containsString("cannot be read from the file's type [unsupported]"));
+    }
+
+    public void testDeclaredOverlayThatLeavesAListKeepsItsDescription() {
+        ExternalSourceResolution.ResolvedSource resolved = resolveNestedWithDeclaredMapping(
+            Map.of("id", new DatasetFieldMapping("long", null))
+        );
+        assertEquals(NestedColumns.of(List.of(nestedList("items", Map.of("qty", DataType.INTEGER)))), publishedRecord(resolved));
+    }
+
+    /** Reconciliation runs on every resolve, over each file's description as the schema cache holds it. */
+    public void testReconciliationReadsDescriptionsFromTheSchemaCache() {
+        List<NestedFile> files = List.of(
+            nestedFile(NESTED_A, idAndList("items"), nestedList("items", Map.of("qty", DataType.INTEGER))),
+            nestedFile(NESTED_B, idAndList("items"), nestedList("items", Map.of("sku", DataType.KEYWORD)))
+        );
+        NestedColumns united = NestedColumns.of(List.of(nestedList("items", Map.of("qty", DataType.INTEGER, "sku", DataType.KEYWORD))));
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            AtomicInteger reads = new AtomicInteger();
+            ExternalSourceResolver resolver = nestedResolver(files, true, true, cacheService, reads);
+            Map<String, Object> config = configFor(FormatReader.SchemaResolution.UNION_BY_NAME);
+            assertEquals(united, publishedRecord(soleResolvedSource(resolveNested(resolver, GLOB, config, null, null), GLOB)));
+            int coldReads = reads.get();
+            assertEquals(united, publishedRecord(soleResolvedSource(resolveNested(resolver, GLOB, config, null, null), GLOB)));
+            assertEquals("the warm resolve reads no footer", coldReads, reads.get());
+        }
+    }
+
+    public void testAStrictDisagreementStillFailsOnAWarmCache() {
+        List<NestedFile> files = List.of(
+            nestedFile(NESTED_A, idAndList("items"), nestedList("items", Map.of("qty", DataType.INTEGER))),
+            nestedFile(NESTED_B, idAndList("items"), nestedList("items", Map.of("qty", DataType.LONG)))
+        );
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            AtomicInteger reads = new AtomicInteger();
+            ExternalSourceResolver resolver = nestedResolver(files, true, true, cacheService, reads);
+            Map<String, Object> config = configFor(FormatReader.SchemaResolution.STRICT);
+            String expected = "nested field [items.qty] is [long] in [b.parquet], [integer] in [a.parquet]";
+            assertThat(
+                messages(expectThrows(Exception.class, () -> resolveNested(resolver, GLOB, config, null, null))),
+                containsString(expected)
+            );
+            int coldReads = reads.get();
+            assertThat(
+                messages(expectThrows(Exception.class, () -> resolveNested(resolver, GLOB, config, null, null))),
+                containsString(expected)
+            );
+            assertEquals("the warm resolve reads no footer", coldReads, reads.get());
+        }
+    }
+
+    /**
+     * With the feature off, a dataset whose files describe lists resolves as one whose reader records nothing, which is what
+     * main resolves: the same source metadata, schema, warnings and per-file read schemas, on every rail.
+     */
+    public void testDisabledResolvesAsMain() {
+        NestedColumns.NestedColumn items = nestedList("items", Map.of("qty", DataType.INTEGER));
+        for (boolean partitioned : List.of(false, true)) {
+            String dirA = partitioned ? PREFIX + "year=2024/" : PREFIX;
+            String dirB = partitioned ? PREFIX + "year=2025/" : PREFIX;
+            List<NestedFile> files = List.of(
+                nestedFile(dirA + "a.parquet", idAndList("items"), items),
+                nestedFile(dirB + "b.parquet", idAndList("items"), items)
+            );
+            String glob = partitioned ? PREFIX + "year=*/*.parquet" : GLOB;
+            List<Object[]> rails = new ArrayList<>();
+            rails.add(new Object[] { files.getFirst().path(), FormatReader.SchemaResolution.FIRST_FILE_WINS, null });
+            rails.add(new Object[] { glob, FormatReader.SchemaResolution.FIRST_FILE_WINS, Set.of(glob) });
+            rails.add(new Object[] { glob, FormatReader.SchemaResolution.FIRST_FILE_WINS, Set.of() });
+            rails.add(new Object[] { glob, FormatReader.SchemaResolution.STRICT, null });
+            rails.add(new Object[] { glob, FormatReader.SchemaResolution.UNION_BY_NAME, null });
+            for (Object[] rail : rails) {
+                String resource = (String) rail[0];
+                Map<String, Object> config = new HashMap<>(configFor((FormatReader.SchemaResolution) rail[1]));
+                if (partitioned) {
+                    config.put("partition_detection", "hive");
+                }
+                @SuppressWarnings("unchecked")
+                Set<String> requiringStats = (Set<String>) rail[2];
+                for (boolean cacheable : List.of(false, true)) {
+                    String label = resource + " " + rail[1] + " " + requiringStats + " cacheable=" + cacheable;
+                    assertResolvesAsMain(label, files, resource, config, requiringStats, cacheable);
+                }
+            }
+        }
+    }
+
+    private void assertResolvesAsMain(
+        String label,
+        List<NestedFile> files,
+        String resource,
+        Map<String, Object> config,
+        @Nullable Set<String> requiringStats,
+        boolean cacheable
+    ) {
+        try (
+            ExternalSourceCacheService describedCache = cacheable ? new ExternalSourceCacheService(cacheEnabledSettings()) : null;
+            ExternalSourceCacheService controlCache = cacheable ? new ExternalSourceCacheService(cacheEnabledSettings()) : null
+        ) {
+            ExternalSourceResolution described = resolveNested(
+                nestedResolver(files, true, false, describedCache, null),
+                resource,
+                config,
+                requiringStats,
+                null
+            );
+            ExternalSourceResolution control = resolveNested(
+                nestedResolver(files, false, false, controlCache, null),
+                resource,
+                config,
+                requiringStats,
+                null
+            );
+            ExternalSourceResolution.ResolvedSource ours = soleResolvedSource(described, resource);
+            ExternalSourceResolution.ResolvedSource main = soleResolvedSource(control, resource);
+            assertFalse(label, ours.metadata().sourceMetadata().containsKey(NestedColumns.KEY));
+            assertEquals(label, main.metadata().sourceMetadata(), ours.metadata().sourceMetadata());
+            assertEquals(label, describe(main.metadata().schema()), describe(ours.metadata().schema()));
+            assertEquals(label, control.warnings(), described.warnings());
+            assertEquals(label, main.schemaMap().keySet(), ours.schemaMap().keySet());
+            for (StoragePath path : main.schemaMap().keySet()) {
+                assertEquals(label, main.schemaMap().get(path).mapping(), ours.schemaMap().get(path).mapping());
+                assertEquals(
+                    label,
+                    describe(main.schemaMap().get(path).fileSchema().attributes()),
+                    describe(ours.schemaMap().get(path).fileSchema().attributes())
+                );
+            }
+        }
+    }
+
+    private static List<String> describe(List<Attribute> schema) {
+        return schema.stream().map(a -> a.name() + ":" + a.dataType().typeName() + ":" + a.nullable()).toList();
+    }
+
+    /** Dropping the description keeps the statistics a cold single-file read harvested, which a bare map replacement loses. */
+    public void testDisabledKeepsTheHarvestedStatistics() {
+        NestedFile file = nestedFile(NESTED_A, idAndList("items"), nestedList("items", Map.of("qty", DataType.INTEGER)));
+        Map<String, Object> config = configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS);
+        try (
+            ExternalSourceCacheService describedCache = new ExternalSourceCacheService(cacheEnabledSettings());
+            ExternalSourceCacheService controlCache = new ExternalSourceCacheService(cacheEnabledSettings())
+        ) {
+            ExternalSourceResolution.ResolvedSource ours = soleResolvedSource(
+                resolveNested(nestedResolver(List.of(file), true, false, describedCache, null), NESTED_A, config, null, null),
+                NESTED_A
+            );
+            ExternalSourceResolution.ResolvedSource main = soleResolvedSource(
+                resolveNested(nestedResolver(List.of(file), false, false, controlCache, null), NESTED_A, config, null, null),
+                NESTED_A
+            );
+            assertTrue("the control harvests statistics, or this checks nothing", main.metadata().statistics().isPresent());
+            assertTrue(ours.metadata().statistics().isPresent());
+            assertEquals(main.metadata().statistics().get().rowCount(), ours.metadata().statistics().get().rowCount());
+        }
+    }
+
+    /** What fails with the feature on resolves with it off, exactly as main resolves it. */
+    public void testDisabledDoesNotFailWhereEnabledDoes() {
+        NestedColumns.NestedColumn ints = nestedList("items", Map.of("qty", DataType.INTEGER));
+        NestedColumns.NestedColumn longs = nestedList("items", Map.of("qty", DataType.LONG));
+        List<NestedFile> strictDisagreement = List.of(
+            nestedFile(NESTED_A, idAndList("items"), ints),
+            nestedFile(NESTED_B, idAndList("items"), longs)
+        );
+        List<NestedFile> listAgainstLong = List.of(
+            nestedFile(NESTED_A, idAndList("items"), ints),
+            nestedFile(NESTED_B, List.of(attr("id", DataType.LONG), attr("items", DataType.LONG)))
+        );
+        for (Object[] input : List.<Object[]>of(
+            new Object[] { strictDisagreement, FormatReader.SchemaResolution.STRICT },
+            new Object[] { listAgainstLong, FormatReader.SchemaResolution.UNION_BY_NAME }
+        )) {
+            @SuppressWarnings("unchecked")
+            List<NestedFile> files = (List<NestedFile>) input[0];
+            FormatReader.SchemaResolution policy = (FormatReader.SchemaResolution) input[1];
+            expectThrows(Exception.class, () -> resolveNested(files, GLOB, policy, true));
+            assertResolvesAsMain(policy.toString(), files, GLOB, configFor(policy), null, false);
+        }
+        ExternalSourceResolution resolution = resolveNested(
+            nestedResolver(listAgainstLong, true, false, null, null),
+            GLOB,
+            configFor(FormatReader.SchemaResolution.UNION_BY_NAME),
+            null,
+            null
+        );
+        assertEquals(DataType.KEYWORD, columnType(resolution, GLOB, "items"));
+        assertThat(resolution.warnings(), hasItem(containsString("Columns whose type differs between files are read as [keyword]")));
+    }
+
+    /** Dropping the description copies the source metadata; the cached entry keeps it for a resolve with the feature on. */
+    public void testDisabledLeavesTheCachedDescriptionInPlace() {
+        NestedFile file = nestedFile(NESTED_A, idAndList("items"), nestedList("items", Map.of("qty", DataType.INTEGER)));
+        Map<String, Object> config = configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS);
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            AtomicInteger reads = new AtomicInteger();
+            ExternalSourceResolver resolver = nestedResolver(List.of(file), true, false, cacheService, reads);
+            assertEquals(
+                NestedColumns.NONE,
+                publishedRecord(soleResolvedSource(resolveNested(resolver, NESTED_A, config, null, null), NESTED_A))
+            );
+            int coldReads = reads.get();
+            resolver.nestedColumnsEnabled(true);
+            assertEquals(
+                file.record(),
+                publishedRecord(soleResolvedSource(resolveNested(resolver, NESTED_A, config, null, null), NESTED_A))
+            );
+            assertEquals("served from the cache, so the cache still holds the description", coldReads, reads.get());
+        }
+    }
+
+    private static ExternalSourceMetadata externalMetadata(Map<String, Object> sourceMetadata, @Nullable SourceStatistics statistics) {
+        List<Attribute> schema = idAndList("items");
+        return new ExternalSourceMetadata() {
+            @Override
+            public String location() {
+                return NESTED_A;
+            }
+
+            @Override
+            public List<Attribute> schema() {
+                return schema;
+            }
+
+            @Override
+            public String sourceType() {
+                return "parquet";
+            }
+
+            @Override
+            public Map<String, Object> sourceMetadata() {
+                return sourceMetadata;
+            }
+
+            @Override
+            public Optional<SourceStatistics> statistics() {
+                return Optional.ofNullable(statistics);
+            }
+        };
+    }
+
+    /** A source that describes no list leaves the resolver as it came in, whatever the feature's state. */
+    public void testNoDescriptionMeansTheSameObject() {
+        ExternalSourceResolution.ResolvedSource source = new ExternalSourceResolution.ResolvedSource(
+            externalMetadata(Map.of("k", "v"), null),
+            listingOf(StoragePath.of(NESTED_A)),
+            Map.of()
+        );
+        for (boolean enabled : List.of(false, true)) {
+            assertSame(source, nestedResolver(List.of(), true, enabled, null, null).publishNestedColumns(source));
+        }
+    }
+
+    /** The description is replaced, the anchor's dropped when there is none, and everything else the metadata held is kept. */
+    public void testWithNestedColumnsReplacesOnlyTheDescription() {
+        SourceStatistics statistics = statsOf(7);
+        Map<String, Object> anchor = NestedColumns.of(List.of(nestedList("items", Map.of("qty", DataType.INTEGER))))
+            .writeTo(Map.of("k", "v"));
+        ExternalSourceMetadata base = externalMetadata(anchor, statistics);
+
+        NestedColumns united = NestedColumns.of(List.of(nestedList("items", Map.of("qty", DataType.LONG))));
+        ExternalSourceMetadata replaced = ExternalSourceResolver.withNestedColumns(base, united);
+        assertEquals(united, replaced.nestedColumns());
+        assertEquals("v", replaced.sourceMetadata().get("k"));
+        assertSame(statistics, replaced.statistics().orElseThrow());
+        assertSame(base.schema(), replaced.schema());
+        expectThrows(UnsupportedOperationException.class, () -> replaced.sourceMetadata().put("x", 1));
+
+        ExternalSourceMetadata none = ExternalSourceResolver.withNestedColumns(base, NestedColumns.NONE);
+        assertFalse(none.sourceMetadata().containsKey(NestedColumns.KEY));
+        assertEquals("v", none.sourceMetadata().get("k"));
+    }
 }

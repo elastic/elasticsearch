@@ -25,6 +25,7 @@ import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexMetadataStats;
 import org.elasticsearch.cluster.metadata.IndexWriteLoad;
 import org.elasticsearch.cluster.metadata.Metadata;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
@@ -988,6 +989,7 @@ public class DataStreamAutoShardingServiceTests extends ESTestCase {
             32,
             increaseShardsMetric,
             decreaseShardsMetric,
+            randomProjectIdOrDefault(),
             dataStreamName,
             "the-write-index",
             writeIndexAllTimeLoad,
@@ -1356,6 +1358,35 @@ public class DataStreamAutoShardingServiceTests extends ESTestCase {
     }
 
     /**
+     * Data stream names are only unique within a project, so decisions for same-named data streams of different projects must not be
+     * merged into one history. The default project is not mentioned because it is the only project of a single-project cluster.
+     */
+    public void testPeriodResultLogger_formatDecisionsGroupsByProjectAndDataStream() {
+        long decisionTimestampMillis = 1795601730123L; // 2026-11-25T10:15:30.123Z
+        TimeValue increaseCooldown = TimeValue.timeValueSeconds(270);
+        ProjectId projectA = ProjectId.fromId("project-a");
+        ProjectId projectB = ProjectId.fromId("project-b");
+        List<Decision> sortedByLoad = List.of(
+            createDecisionForFormatTests(projectA, decisionTimestampMillis, increaseCooldown, "ds", ".ds-ds-000001", 9.5, null),
+            createDecisionForFormatTests(projectB, decisionTimestampMillis, increaseCooldown, "ds", ".ds-ds-000001", 8.5, null),
+            createDecisionForFormatTests(ProjectId.DEFAULT, decisionTimestampMillis, increaseCooldown, "ds", ".ds-ds-000001", 7.5, null)
+        );
+
+        Map<DataStreamAutoShardingService.PeriodicDecisionLogger.DataStreamKey, List<Decision>> grouped =
+            DataStreamAutoShardingService.PeriodicDecisionLogger.groupDecisions(sortedByLoad);
+
+        assertThat(grouped.keySet().stream().map(k -> k.projectId()).toList(), contains(projectA, projectB, ProjectId.DEFAULT));
+        assertThat(grouped.values().stream().map(List::size).toList(), contains(1, 1, 1));
+        assertThat(
+            DataStreamAutoShardingService.PeriodicDecisionLogger.formatDecisions(sortedByLoad)
+                .lines()
+                .filter(line -> line.startsWith("ds"))
+                .toList(),
+            contains("ds (project project-a)", "ds (project project-b)", "ds")
+        );
+    }
+
+    /**
      * Each decision should report the settings captured when it was made, even if they changed (dynamically) within one flush interval.
      * Also covers the increase result and the skipped decrease calculation.
      */
@@ -1396,6 +1427,26 @@ public class DataStreamAutoShardingServiceTests extends ESTestCase {
         double peakLoad,
         @Nullable String previousIndexWithMaxLoad
     ) {
+        return createDecisionForFormatTests(
+            ProjectId.DEFAULT,
+            timestampMillis,
+            increaseCooldown,
+            dataStream,
+            writeIndex,
+            peakLoad,
+            previousIndexWithMaxLoad
+        );
+    }
+
+    private static Decision createDecisionForFormatTests(
+        ProjectId projectId,
+        long timestampMillis,
+        TimeValue increaseCooldown,
+        String dataStream,
+        String writeIndex,
+        double peakLoad,
+        @Nullable String previousIndexWithMaxLoad
+    ) {
         Decision.Inputs inputs = new Decision.Inputs(
             timestampMillis,
             increaseCooldown,
@@ -1404,6 +1455,7 @@ public class DataStreamAutoShardingServiceTests extends ESTestCase {
             32,
             WriteLoadMetric.PEAK,
             WriteLoadMetric.PEAK,
+            projectId,
             dataStream,
             writeIndex,
             0.1,
@@ -1456,6 +1508,7 @@ public class DataStreamAutoShardingServiceTests extends ESTestCase {
             32,
             WriteLoadMetric.PEAK,
             WriteLoadMetric.ALL_TIME,
+            ProjectId.DEFAULT,
             "data-stream-" + writeIndexLoadForIncreaseAndDataStreamName,
             "the-write-index",
             0.1,

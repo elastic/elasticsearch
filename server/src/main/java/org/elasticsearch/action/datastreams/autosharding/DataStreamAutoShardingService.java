@@ -19,6 +19,7 @@ import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexWriteLoad;
 import org.elasticsearch.cluster.metadata.MetadataIndexTemplateService;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
@@ -287,6 +288,7 @@ public class DataStreamAutoShardingService {
          *     (see the {@link #DATA_STREAMS_AUTO_SHARDING_INCREASE_SHARDS_LOAD_METRIC} cluster setting)
          * @param decreaseShardsMetric Which load metric to use for the decrease shards calculation
          *     (see the {@link #DATA_STREAMS_AUTO_SHARDING_DECREASE_SHARDS_LOAD_METRIC} cluster setting)
+         * @param projectId The project the data stream belongs to; data stream names are only unique within a project
          * @param dataStream The name of the data stream
          * @param writeIndex The name of the current write index
          * @param writeIndexAllTimeLoad The all-time load metric for the write index (see {@link IndexingStats.Stats#getWriteLoad()})
@@ -306,6 +308,7 @@ public class DataStreamAutoShardingService {
             int maxWriteThreads,
             DataStreamAutoShardingService.WriteLoadMetric increaseShardsMetric,
             DataStreamAutoShardingService.WriteLoadMetric decreaseShardsMetric,
+            ProjectId projectId,
             String dataStream,
             String writeIndex,
             double writeIndexAllTimeLoad,
@@ -313,9 +316,7 @@ public class DataStreamAutoShardingService {
             double writeIndexPeakLoad,
             int currentNumberOfWriteIndexShards,
             int minNumberOfShards
-        ) {
-            // TODO add ProjectId
-        }
+        ) {}
 
         /**
          * Contains details from the increase shards calculation.
@@ -551,6 +552,7 @@ public class DataStreamAutoShardingService {
             maxWriteThreads,
             increaseShardsMetric,
             decreaseShardsMetric,
+            state.projectId(),
             dataStream.getName(),
             writeIndex.getIndex().getName(),
             writeIndexAllTimeLoad,
@@ -972,15 +974,28 @@ public class DataStreamAutoShardingService {
         }
 
         /**
-         * Groups the decisions by data stream. The input is sorted by load, highest first, and the insertion-ordered map preserves that
-         * for the data streams: they are ordered by their highest-load decision. The decisions of each data stream are then ordered
-         * chronologically, so the evolution of a data stream's load can be read top to bottom.
+         * Identifies a data stream within the cluster, since data stream names are only unique within a project.
+         */
+        record DataStreamKey(ProjectId projectId, String dataStream) {
+            /**
+             * The default project is the only one in a single-project cluster, so mentioning it would only add noise.
+             */
+            String label() {
+                return ProjectId.DEFAULT.equals(projectId) ? dataStream : Strings.format("%s (project %s)", dataStream, projectId);
+            }
+        }
+
+        /**
+         * Groups the decisions by project and data stream. The input is sorted by load, highest first, and the insertion-ordered map
+         * preserves that for the data streams: they are ordered by their highest-load decision. The decisions of each data stream are then
+         * ordered chronologically, so the evolution of a data stream's load can be read top to bottom.
          */
         // Visible for testing
-        static Map<String, List<Decision>> groupDecisions(List<Decision> sortedDecisions) {
-            Map<String, List<Decision>> grouped = new LinkedHashMap<>();
+        static Map<DataStreamKey, List<Decision>> groupDecisions(List<Decision> sortedDecisions) {
+            Map<DataStreamKey, List<Decision>> grouped = new LinkedHashMap<>();
             for (Decision decision : sortedDecisions) {
-                grouped.computeIfAbsent(decision.inputs().dataStream(), k -> new ArrayList<>()).add(decision);
+                DataStreamKey key = new DataStreamKey(decision.inputs().projectId(), decision.inputs().dataStream());
+                grouped.computeIfAbsent(key, k -> new ArrayList<>()).add(decision);
             }
             grouped.values().forEach(decisions -> decisions.sort(Comparator.comparingLong(d -> d.inputs().timestampMillis())));
             return grouped;
@@ -989,8 +1004,8 @@ public class DataStreamAutoShardingService {
         // Visible for testing
         static String formatDecisions(List<Decision> sortedDecisions) {
             StringBuilder sb = new StringBuilder();
-            groupDecisions(sortedDecisions).forEach((dataStream, decisions) -> {
-                sb.append("\n").append(dataStream);
+            groupDecisions(sortedDecisions).forEach((key, decisions) -> {
+                sb.append("\n").append(key.label());
                 for (Decision decision : decisions) {
                     sb.append("\n  - ").append(decision.toCompactString());
                 }

@@ -497,11 +497,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testNestedSubqueryOuterLimitWithQueuedLeaves
   issue: https://github.com/elastic/elasticsearch/issues/161662
-- class: org.elasticsearch.xpack.stateless.commits.StatelessCommitNotificationsIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testVbccRemainsServableUntilSearchTierNotificationCompletes
-  issue: https://github.com/elastic/elasticsearch/issues/161667
 - class: org.elasticsearch.xpack.stateless.StatelessResizeIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -723,11 +718,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testSourceSearchShardNotAwareOfSplit
   issue: https://github.com/elastic/elasticsearch/issues/166034
-- class: org.elasticsearch.xpack.stateless.commits.StatelessCommitNotificationsIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testVbccReleasedAfterTimeoutWhenSearchTierNeverResponds
-  issue: https://github.com/elastic/elasticsearch/issues/166237
 - class: org.elasticsearch.search.aggregations.bucket.RandomSamplerIT
   tasks:
   - :server:internalClusterTest

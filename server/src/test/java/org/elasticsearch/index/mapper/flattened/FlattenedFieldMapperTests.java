@@ -887,10 +887,10 @@ public class FlattenedFieldMapperTests extends MapperTestCase {
 
     /**
      * An indexed flattened field in strictly columnar mode writes a keyed term only for a non-null leaf. An index created before
-     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} records a null leaf as a slot in the keyed binary doc values under the same
-     * Lucene field name, and a document whose leaves are all null must still be accepted by Lucene next to documents with values, in
-     * either order, add no keyed postings, and keep its null for synthetic source. A newer index drops the null, so that document is
-     * simply empty.
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} records a null leaf as a slot in the keyed binary doc values under
+     * the same Lucene field name, and a document whose leaves are all null must still be accepted by Lucene next to documents with
+     * values, in either order, add no keyed postings, and keep its null for synthetic source. A newer index drops the null, so that
+     * document is simply empty.
      */
     public void testIndexedNullOnlyObjectInColumnarMode() throws IOException {
         for (IndexVersion version : List.of(IndexVersion.current(), legacyColumnarVersion())) {
@@ -2325,8 +2325,8 @@ public class FlattenedFieldMapperTests extends MapperTestCase {
     /**
      * A mapped sub-field tells an element of its own array from a bare value by the immediate parent the parser records, so the flattened
      * parser has to record its own arrays and objects. In a strictly columnar index created before
-     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} a null inside the sub-field's own array keeps its slot, while a bare null is the
-     * sub-field being absent (see {@link ColumnarNullPolicy}).
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} a null inside the sub-field's own array keeps its slot, while a
+     * bare null is the sub-field being absent (see {@link ColumnarNullPolicy}).
      */
     public void testMappedSubFieldKeepsNullsInItsOwnArrayInLegacyStrictColumnar() throws IOException {
         String type = randomFrom("keyword", "long", "ip", "boolean", "date");

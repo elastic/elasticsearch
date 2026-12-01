@@ -2086,10 +2086,10 @@ public class KeywordFieldMapperTests extends MapperTestCase {
     }
 
     /**
-     * An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} must round-trip a single-element null array as
-     * {@code [null]}. This test is a complement to {@link #testColumnarKeywordSingleElementArrayIsReshapedToScalar}. The doc values are
-     * empty for nulls, meaning we have nothing to reconstruct the source from. This is why offsets are important - they tell us that a
-     * null element was present.
+     * An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} must round-trip a single-element null
+     * array as {@code [null]}. This test is a complement to {@link #testColumnarKeywordSingleElementArrayIsReshapedToScalar}. The doc
+     * values are empty for nulls, meaning we have nothing to reconstruct the source from. This is why offsets are important - they tell
+     * us that a null element was present.
      */
     public void testLegacyColumnarSingleElementArrayNullRoundTrip() throws IOException {
         DocumentMapper mapper = columnarKeywordMapper(

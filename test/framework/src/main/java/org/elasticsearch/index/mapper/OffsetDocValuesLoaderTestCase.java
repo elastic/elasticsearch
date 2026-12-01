@@ -554,9 +554,9 @@ public abstract class OffsetDocValuesLoaderTestCase extends MapperServiceTestCas
     }
 
     /**
-     * An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} counts a null only as an element of the field's own
-     * array: a bare null, on its own or under an object, is the field being absent, and a null in an array of objects is dropped like
-     * any other bare null. A null inside the field's own array keeps its slot.
+     * An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} counts a null only as an element of the
+     * field's own array: a bare null, on its own or under an object, is the field being absent, and a null in an array of objects is
+     * dropped like any other bare null. A null inside the field's own array keeps its slot.
      */
     public void testLegacyStrictColumnarKeepsOnlyNullsInsideTheFieldsArray() throws Exception {
         assertStrictColumnarNulls(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG), false);

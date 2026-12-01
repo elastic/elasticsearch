@@ -1053,8 +1053,8 @@ public class DateFieldMapperTests extends MapperTestCase {
     }
 
     /**
-     * In a strictly columnar index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} a null counts only as an element
-     * of the field's own array.
+     * In a strictly columnar index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} a null counts only as
+     * an element of the field's own array.
      */
     public void testLegacyColumnarDateKeepsOnlyNullsInsideTheFieldsArray() throws IOException {
         DocumentMapper mapper = columnarDateMapper(

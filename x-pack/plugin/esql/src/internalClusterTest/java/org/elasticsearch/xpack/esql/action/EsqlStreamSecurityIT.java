@@ -163,7 +163,7 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
 
     /**
      * The owner of a stream that was started on behalf of another user is that user, and the stored authentication still says
-     * who authenticated. The ownership check uses both.
+     * who authenticated. Both are preserved in the stored stream.
      */
     public void testStoredStreamOfARunAsUser() throws Exception {
         indexDocs();

@@ -9,9 +9,11 @@ package org.elasticsearch.xpack.stateless.commits;
 
 import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ResourceNotFoundException;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.FilterStreamInput;
@@ -525,6 +527,36 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                 assertFalse("file [" + file + "] must be deleted once the VBCC is closed", Files.exists(indexPath.resolve(file)));
             }
             assertThat(fakeNode.indexingDirectory.estimateSizeInBytes(), equalTo(0L));
+        }
+    }
+
+    /**
+     * A repository can open a part of the upload after the upload released its reference. A part opened while the commit was alive keeps
+     * the commit readable until the part is closed, and a part requested once the commit is fully closed fails with an exception.
+     */
+    public void testRangedStreamKeepsTheCommitAliveAndLateOpensFail() throws Exception {
+        var primaryTerm = 1;
+        try (var fakeNode = createFakeNode(primaryTerm)) {
+            var commits = fakeNode.generateIndexCommits(randomIntBetween(1, 3));
+            var vbcc = newVbcc(fakeNode, primaryTerm, commits);
+            assertTrue(vbcc.freeze());
+
+            final BytesReference wholeBytes;
+            try (var output = new BytesStreamOutput(); var uploadStream = vbcc.openStream()) {
+                Streams.copy(uploadStream, output, false);
+                wholeBytes = output.bytes();
+            }
+            final int offset = randomIntBetween(0, wholeBytes.length() - 1);
+            final int length = randomIntBetween(1, wholeBytes.length() - offset);
+
+            final var rangedStream = vbcc.openRangedStream(offset, length);
+            vbcc.close();
+            assertTrue("an open part must keep the commit referenced", vbcc.hasReferences());
+            assertThat(new BytesArray(rangedStream.readAllBytes()), equalTo(wholeBytes.slice(offset, length)));
+
+            rangedStream.close();
+            assertFalse("closing the last part must release the commit", vbcc.hasReferences());
+            expectThrows(AlreadyClosedException.class, () -> vbcc.openRangedStream(offset, length));
         }
     }
 

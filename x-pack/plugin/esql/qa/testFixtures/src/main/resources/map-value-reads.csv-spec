@@ -1,0 +1,194 @@
+// A name under a column of a map-like type (flattened so far) means, in this order: the column of that name, else the field that
+// FROM answers, else a read from the value of the most specific map-like column in scope. These specs cover the last step.
+//
+// [attributes] is flattened in [flattened_paths_mapped] and in [flattened_paths_lookup]. [flattened_paths_keyword] has a keyword
+// [attributes.host] and no [attributes].
+
+// Naming a child makes it a column, as naming an unmapped field does under load
+readFromARenamedMapInAnExpression
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| WHERE a.host == "a"
+| KEEP id, a*
+;
+
+id:keyword | a:flattened                         | a.host:keyword
+f1         | "{""env"":""prod"",""host"":""a""}" | a
+;
+
+keepMakesTheChildOfARenamedMapAColumn
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| KEEP id, a.host
+| SORT id
+;
+
+id:keyword | a.host:keyword
+f1         | a
+f2         | c
+;
+
+renameChangesNoOtherColumn
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| KEEP id, attributes.host, a.env
+| SORT id
+;
+
+id:keyword | attributes.host:keyword | a.env:keyword
+f1         | a                       | prod
+f2         | c                       | null
+;
+
+readFromACopy
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| EVAL x = attributes
+| EVAL h = x.host
+| KEEP id, h
+| SORT id
+;
+
+id:keyword | h:keyword
+f1         | a
+f2         | c
+;
+
+// The fields of one EVAL work like a chain of EVALs, so this is the same as the spec before it
+readFromACopyInTheSameEval
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| EVAL x = attributes, h = x.host
+| KEEP id, h, x.host
+| SORT id
+;
+
+id:keyword | h:keyword | x.host:keyword
+f1         | a         | a
+f2         | c         | c
+;
+
+// A SORT and a LIMIT do not keep FROM from answering
+fromAnswersAfterSortAndLimit
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| SORT id
+| LIMIT 1
+| KEEP id, attributes.host
+;
+
+id:keyword | attributes.host:keyword
+f1         | a
+;
+
+sortByAChildOfARenamedMap
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| SORT a.host DESC
+| KEEP id
+;
+
+id:keyword
+f2
+f1
+;
+
+groupByAChildOfARenamedMap
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| STATS c = COUNT(*) BY a.host
+| SORT a.host
+;
+
+c:long | a.host:keyword
+1      | a
+1      | c
+;
+
+readAfterStats
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| STATS v = VALUES(attributes) BY id
+| EVAL h = v.host
+| KEEP id, h
+| SORT id
+;
+
+id:keyword | h:keyword
+f1         | a
+f2         | c
+;
+
+// The column [attributes.host] of the main index stays what it is. No column is called [attributes.zone] and the main index has no
+// map [attributes], so the name is read from the map that the join brought in.
+readFromTheMapOfALookupIndex
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_keyword
+| LOOKUP JOIN flattened_paths_lookup ON id
+| KEEP id, attributes.host, attributes.zone
+;
+
+id:keyword | attributes.host:keyword | attributes.zone:keyword
+k1         | k                       | L
+;
+
+// Without the DROP the main index answers both names, since [attributes] is a map there too
+readFromTheMapOfALookupIndexAfterADrop
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped
+| DROP attributes*
+| LOOKUP JOIN flattened_paths_lookup ON id
+| KEEP id, attributes.host, attributes.zone
+| SORT id
+;
+
+id:keyword | attributes.host:keyword | attributes.zone:keyword
+f1         | L                       | L
+f2         | null                    | null
+;
+
+// Under load FROM answers a name it can be asked for, as it did before children existed: the source field literally named [a.host]
+nameUnderARenamedMapIsASourceFieldUnderLoad
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+SET unmapped_fields="load"\;
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| KEEP id, a.host
+| SORT id
+;
+
+id:keyword | a.host:keyword
+f1         | null
+f2         | null
+;

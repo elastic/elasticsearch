@@ -32,6 +32,9 @@ public abstract class BlobCacheBufferedIndexInput extends IndexInput implements 
 
     public static final int BUFFER_SIZE = 1024;
 
+    // TODO prototype only: hardcoded switch to compare behaviour with and without resetting the buffer on read failures in refill()
+    public static final boolean RESET_BUFFER_ON_READ_FAILURE = true;
+
     /** Minimum buffer size allowed */
     public static final int MIN_BUFFER_SIZE = 8;
 
@@ -301,7 +304,17 @@ public abstract class BlobCacheBufferedIndexInput extends IndexInput implements 
         buffer.position(0);
         buffer.limit(newLength);
         bufferStart = start;
-        readInternal(buffer);
+        boolean success = false;
+        try {
+            readInternal(buffer);
+            success = true;
+        } finally {
+            if (success == false && RESET_BUFFER_ON_READ_FAILURE) {
+                // Leave the buffer empty rather than looking filled with unread bytes: callers may keep reading after a failure (e.g.
+                // Lucene's CodecUtil#checkFooter(ChecksumIndexInput, Throwable)) and must hit the read failure again, not stale content.
+                buffer.limit(0);
+            }
+        }
         // Make sure sub classes don't mess up with the buffer.
         assert buffer.order() == ByteOrder.LITTLE_ENDIAN : buffer.order();
         assert buffer.remaining() == 0 : "should have thrown EOFException";

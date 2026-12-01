@@ -41,6 +41,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class StatelessCommitCleaner extends AbstractLifecycleComponent implements ClusterStateListener {
     private final Logger logger = LogManager.getLogger(StatelessCommitCleaner.class);
 
+    // TODO prototype only: hardcoded delay before deleting the commit blobs of a deleted index (ZERO disables it). Search shards may still
+    // be reading these blobs while they apply the index deletion. Blobs left behind if the node stops during this delay are cleaned up by
+    // the StaleIndicesGCService.
+    public static final TimeValue DELETED_INDEX_BLOB_DELETION_DELAY = TimeValue.timeValueSeconds(0);
+
     private final AtomicBoolean isRunning = new AtomicBoolean(true);
     private final StatelessClusterConsistencyService consistencyService;
     private final ThreadPool threadPool;
@@ -192,9 +197,27 @@ public class StatelessCommitCleaner extends AbstractLifecycleComponent implement
             );
             switch (shardDeletionState) {
                 case LOCAL_NODE_IS_PRIMARY:
-                case INDEX_DELETED:
                     logger.debug("Delete shard file {}, reason {}", staleCompoundCommit, shardDeletionState);
                     objectStoreService.asyncDeleteShardFile(staleCompoundCommit);
+                    removeFromCommitsBeingProcessed(staleCompoundCommit);
+                    break;
+                case INDEX_DELETED:
+                    if (DELETED_INDEX_BLOB_DELETION_DELAY.millis() > 0L) {
+                        logger.debug(
+                            "Delete shard file {} in [{}], reason {}",
+                            staleCompoundCommit,
+                            DELETED_INDEX_BLOB_DELETION_DELAY,
+                            shardDeletionState
+                        );
+                        threadPool.schedule(
+                            () -> objectStoreService.asyncDeleteShardFile(staleCompoundCommit),
+                            DELETED_INDEX_BLOB_DELETION_DELAY,
+                            threadPool.generic()
+                        );
+                    } else {
+                        logger.debug("Delete shard file {}, reason {}", staleCompoundCommit, shardDeletionState);
+                        objectStoreService.asyncDeleteShardFile(staleCompoundCommit);
+                    }
                     removeFromCommitsBeingProcessed(staleCompoundCommit);
                     break;
                 case LOCAL_NODE_IS_RELOCATING_TARGET_PRIMARY:

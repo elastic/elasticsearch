@@ -41,6 +41,7 @@ import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.data.UninitializedArrays;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -349,11 +350,19 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * window and copied again. With 4 a page is fully gathered once whenever at least 1/8 of the
      * source rows survive; below that the extra windows are compacted on arrival. Only
      * single-valued predicate columns are held this way (LIST columns are always compacted on
-     * arrival), so the held memory is about 4 unfiltered pages of those columns. The cap counts
-     * rows, not bytes: a wide BYTES_REF predicate column (long plain strings) may hold up to
-     * {@code 4 * batchSize} source rows of values per page.
+     * arrival), so the held memory is about 4 unfiltered pages of those columns. Wide values
+     * (long plain strings) are bounded by {@link #MAX_UNCOMPACTED_FILL_BYTES} as well.
      */
     static final int MAX_UNCOMPACTED_FILL_WINDOWS = 4;
+    /**
+     * Byte bound on the full-width predicate blocks one late-mat page holds, alongside the row
+     * bound above: about {@link #MAX_UNCOMPACTED_FILL_WINDOWS} target-sized pages. A window that
+     * would take the page past it is compacted on arrival instead, as a window past the row bound
+     * is, so a selective filter on wide values costs one more copy of its few survivors rather than
+     * holding rejected values. This bounds what is held between windows; the window being decoded
+     * is always full width first, so the peak is this bound plus one window.
+     */
+    static final long MAX_UNCOMPACTED_FILL_BYTES = (long) MAX_UNCOMPACTED_FILL_WINDOWS * Operator.TARGET_PAGE_SIZE;
     /**
      * Late-mat output page probed by {@link #hasNext()} so a true {@code hasNext()} always has a
      * {@link #next()} that succeeds. Source rows remaining in the group are not the same as
@@ -433,6 +442,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private final Map<Expression, boolean[]> dictionaryBitmaps;
     private int dictionaryBitmapsRowGroup = -1;
     private long rowsEliminatedByLateMaterialization;
+    /** Late-mat windows compacted on arrival because {@link #MAX_UNCOMPACTED_FILL_BYTES} was reached; for tests. */
+    private long windowsCompactedForBytes;
     /**
      * When {@code true}, row-group statistics prove every row in the current row group satisfies
      * the pushed filter, so late materialization is bypassed for this row group: filter
@@ -1141,7 +1152,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     private boolean isReadyNow() {
-        if (pendingFailure != null || closed.get() || exhausted) {
+        // An exhausted LIMIT is ready: no further row group can add rows, so a caller must not park
+        // on an in-flight prefetch; tryAdvance() then returns EOF and releases it.
+        if (pendingFailure != null || closed.get() || exhausted || budgetExhausted()) {
             return true;
         }
         if (hasBufferedRows()) {
@@ -4358,6 +4371,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         List<FilledPageGather.Window> acc = new ArrayList<>();
         int accRows = 0;
         long heldUncompactedRows = 0;
+        long heldUncompactedBytes = 0;
         try {
             int minPage = minFilledPageRows();
             while (true) {
@@ -4378,12 +4392,21 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 int firstRowOfBatchInRG = (int) (reader.getRowGroups().get(rowGroupOrdinal).getRowCount() - rowsRemainingInGroup);
                 boolean holdUncompacted = heldUncompactedRows + rowsToRead <= (long) MAX_UNCOMPACTED_FILL_WINDOWS * batchSize;
                 FilledPageGather.Window window = nextWithLateMaterialization(rowsToRead, firstRowOfBatchInRG, budgetRoom, holdUncompacted);
+                long windowHeldBytes = 0;
                 try {
                     listCorruptionHandler.completeBatch(rowsToRead, 0);
                     pageBatchIndexInRowGroup++;
                     rowsRemainingInGroup -= rowsToRead;
                     if (rowsRemainingInGroup == 0 && validateListExhaustion) {
                         validateListColumnsExhausted();
+                    }
+                    if (window.holdsUncompacted()) {
+                        windowHeldBytes = window.uncompactedBytes();
+                        if (heldUncompactedBytes + windowHeldBytes > MAX_UNCOMPACTED_FILL_BYTES) {
+                            window.compactUncompacted(blockFactory);
+                            windowHeldBytes = 0;
+                            windowsCompactedForBytes++;
+                        }
                     }
                 } catch (RuntimeException e) {
                     window.close();
@@ -4399,6 +4422,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
                 if (window.holdsUncompacted()) {
                     heldUncompactedRows += rowsToRead;
+                    heldUncompactedBytes += windowHeldBytes;
                 }
                 acc.add(window);
                 accRows += window.rows();
@@ -4418,6 +4442,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (StorageRetryCancellation.isCancelled()) {
             throw new TaskCancelledException("ES|QL Parquet read cancelled");
         }
+    }
+
+    long windowsCompactedForBytes() {
+        return windowsCompactedForBytes;
     }
 
     /** A filled page is emitted once it holds at least this many rows (or at LIMIT / row-group end). */

@@ -229,7 +229,9 @@ public class ParquetLateMaterializationBreakerTests extends ESTestCase {
 
     /**
      * Walks the failure point across every breaker charge the given data set makes and asserts the
-     * breaker returns to zero after each run, regardless of whether it threw.
+     * breaker returns to zero after each run, and that a read that fails does so with the
+     * {@link CircuitBreakingException} the refused charge raised: a double release after the
+     * balance reached zero would otherwise mask it and still leave the breaker at zero.
      *
      * @return the total number of breaker charges a clean read makes
      */
@@ -240,12 +242,21 @@ public class ParquetLateMaterializationBreakerTests extends ESTestCase {
         assertTrue("expected the read to charge the breaker at least once", totalCharges > 0);
 
         List<String> leaks = new ArrayList<>();
+        List<String> maskedRejections = new ArrayList<>();
         for (int failAt = 1; failAt <= totalCharges; failAt++) {
             FailAtChargeBreaker breaker = new FailAtChargeBreaker(failAt);
             try {
                 readToExhaustion(parquetData, breaker);
-            } catch (Exception | AssertionError ignored) {
-                // Accounting is asserted below regardless of how the read ended.
+            } catch (Exception | AssertionError thrown) {
+                if (isBreakerRejection(thrown) == false) {
+                    maskedRejections.add("charge " + failAt + ": " + rootCause(thrown));
+                }
+                for (Throwable suppressed : thrown.getSuppressed()) {
+                    // A double release under the rejection surfaces only as a suppressed assertion.
+                    if (suppressed instanceof AssertionError) {
+                        maskedRejections.add("charge " + failAt + " suppressed: " + rootCause(suppressed));
+                    }
+                }
             }
             if (breaker.getUsed() != 0) {
                 leaks.add("charge " + failAt + " leaked " + breaker.getUsed() + " bytes");
@@ -260,6 +271,15 @@ public class ParquetLateMaterializationBreakerTests extends ESTestCase {
                 + " charge points leaked: "
                 + leaks.subList(0, Math.min(5, leaks.size())),
             leaks.isEmpty()
+        );
+        assertTrue(
+            "a refused charge must surface as CircuitBreakingException, but "
+                + maskedRejections.size()
+                + " of "
+                + totalCharges
+                + " charge points ended otherwise: "
+                + maskedRejections.subList(0, Math.min(5, maskedRejections.size())),
+            maskedRejections.isEmpty()
         );
         return totalCharges;
     }

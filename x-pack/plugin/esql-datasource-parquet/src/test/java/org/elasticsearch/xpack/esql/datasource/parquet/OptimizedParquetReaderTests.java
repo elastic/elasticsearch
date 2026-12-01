@@ -1069,6 +1069,67 @@ public class OptimizedParquetReaderTests extends ESTestCase {
     }
 
     /**
+     * A selective filter on a wide plain-string predicate column: one 1000-row window of 2 KiB
+     * values is past {@link OptimizedParquetColumnIterator#MAX_UNCOMPACTED_FILL_BYTES}, so every
+     * window is compacted on arrival instead of held at full width, which the row cap alone (four
+     * windows) would allow. Pages are still gathered from several windows, with the right rows,
+     * and the breaker returns to zero.
+     */
+    public void testLateMaterializationWidePredicateCompactedPastByteBound() throws Exception {
+        int rows = 5_000;
+        int batchSize = 1000;
+        String wide = "w".repeat(2048);
+        long windowBytes = (long) batchSize * wide.length();
+        assertThat(windowBytes, greaterThan(OptimizedParquetColumnIterator.MAX_UNCOMPACTED_FILL_BYTES));
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("name")
+            .named("wide_predicate");
+        // No dictionary: an ordinal block counts only its ordinals against the bound.
+        byte[] parquetData = createParquetFile(schema, false, factory -> {
+            List<Group> groups = new ArrayList<>(rows);
+            for (int i = 0; i < rows; i++) {
+                groups.add(factory.newGroup().append("id", (long) i).append("name", i % 50 == 0 ? "match" : wide + i));
+            }
+            return groups;
+        });
+        ReferenceAttribute nameAttr = new ReferenceAttribute(Source.EMPTY, "name", DataType.KEYWORD);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(new Equals(Source.EMPTY, nameAttr, new Literal(Source.EMPTY, new BytesRef("match"), DataType.KEYWORD), null))
+        );
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(256));
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        ParquetFormatReader reader = new ParquetFormatReader(trackingFactory, true).withPushedFilter(pushed);
+        CloseableIterator<Page> iter = reader.read(createStorageObject(parquetData), FormatReadContext.of(null, batchSize));
+        OptimizedParquetColumnIterator opci = (OptimizedParquetColumnIterator) iter;
+        List<Page> pages = collectPagesStrict(iter);
+        assertThat("each of the 5 windows is past the byte bound", opci.windowsCompactedForBytes(), equalTo(5L));
+        try {
+            List<Long> ids = new ArrayList<>();
+            int largestPage = 0;
+            for (Page page : pages) {
+                largestPage = Math.max(largestPage, page.getPositionCount());
+                LongBlock idBlock = page.getBlock(0);
+                for (int p = 0; p < page.getPositionCount(); p++) {
+                    ids.add(idBlock.getLong(p));
+                }
+            }
+            List<Long> expected = new ArrayList<>();
+            for (long i = 0; i < rows; i += 50) {
+                expected.add(i);
+            }
+            assertEquals(expected, ids);
+            assertThat("pages are still gathered from several 20-survivor windows", largestPage, greaterThan(20));
+        } finally {
+            pages.forEach(Page::releaseBlocks);
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
      * A hard cancel must be observed between late-materialization decode windows: a fill that finds
      * few survivors would otherwise decode the rest of the row group before returning. The signal
      * turns true on the fourth poll after the first page, so three one-survivor windows are already
@@ -1328,6 +1389,10 @@ public class OptimizedParquetReaderTests extends ESTestCase {
     }
 
     private byte[] createParquetFile(MessageType schema, GroupCreator groupCreator) throws IOException {
+        return createParquetFile(schema, true, groupCreator);
+    }
+
+    private byte[] createParquetFile(MessageType schema, boolean dictionaryEncoding, GroupCreator groupCreator) throws IOException {
         ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
         OutputFile outputFile = createOutputFile(outputStream);
         SimpleGroupFactory groupFactory = new SimpleGroupFactory(schema);
@@ -1338,6 +1403,7 @@ public class OptimizedParquetReaderTests extends ESTestCase {
                 .withCodecFactory(new PlainCompressionCodecFactory())
                 .withType(schema)
                 .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(dictionaryEncoding)
                 .build()
         ) {
             for (Group group : groups) {

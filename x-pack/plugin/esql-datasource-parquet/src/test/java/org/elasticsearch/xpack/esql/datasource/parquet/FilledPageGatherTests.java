@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.breaker.TestCircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.BytesRefArray;
@@ -271,13 +272,20 @@ public class FilledPageGatherTests extends ESTestCase {
         result.close();
     }
 
+    /**
+     * Pieces that are one constant value stay constant. The gather does not copy the value itself:
+     * the result's factory copy must stay valid once every input block has been released.
+     */
     public void testSameConstantStaysConstant() {
+        Block first = blockFactory.newConstantBytesRefBlockWith(new BytesRef("REJECT"), 10);
+        Block second = blockFactory.newConstantBytesRefBlockWith(new BytesRef("REJECT"), 4);
         List<FilledPageGather.Window> windows = List.of(
-            uncompacted(blockFactory.newConstantBytesRefBlockWith(new BytesRef("REJECT"), 10), 3, 2, 5, 9),
-            FilledPageGather.Window.compacted(new Block[] { blockFactory.newConstantBytesRefBlockWith(new BytesRef("REJECT"), 4) }, 4)
+            uncompacted(first, 3, 2, 5, 9),
+            FilledPageGather.Window.compacted(new Block[] { second }, 4)
         );
         blockFactory.bytesRefBuilders = 0;
         Block result = FilledPageGather.gatherColumn(windows, 0, 7, blockFactory);
+        assertTrue("inputs are released once the result exists", first.isReleased() && second.isReleased());
         BytesRefVector vector = ((BytesRefBlock) result).asVector();
         assertNotNull(vector);
         assertTrue(vector.isConstant());
@@ -386,6 +394,64 @@ public class FilledPageGatherTests extends ESTestCase {
         assertLongs(ids, 11L, 14L, 20L);
         assertStrings(names, "b", "e", "z");
         Releasables.closeExpectNoException(ids, names);
+    }
+
+    /**
+     * The byte bound counts what a held window adds: full-width blocks at their size, ordinal
+     * blocks at their ordinals only (the dictionary is shared by every window), compacted
+     * columns not at all.
+     */
+    public void testUncompactedBytesCountsHeldColumnsOnly() {
+        Block held = strings("aaaa", "bbbb", "cccc");
+        BytesRefVector dictionary = dictionary("x", "y");
+        Block ordinal = ordinals(dictionary, 0, 1, 1);
+        Block compacted = longs(7L);
+        FilledPageGather.Window window = FilledPageGather.Window.withUncompacted(
+            new Block[] { held, ordinal, compacted },
+            1,
+            new int[] { 2 },
+            new boolean[] { true, true, false }
+        );
+        long expected = held.ramBytesUsed() + ((OrdinalBytesRefBlock) ordinal).getOrdinalsBlock().ramBytesUsed();
+        assertThat(window.uncompactedBytes(), equalTo(expected));
+        window.close();
+        assertTrue(dictionary.isReleased());
+    }
+
+    /** Compacting on arrival leaves a window that gathers like one compacted from the start. */
+    public void testCompactUncompactedThenGather() {
+        Block full = strings("a", "b", "c", "d");
+        FilledPageGather.Window window = uncompacted(full, 2, 1, 3);
+        window.compactUncompacted(blockFactory);
+        assertTrue(full.isReleased());
+        assertFalse(window.holdsUncompacted());
+        assertThat(window.uncompactedBytes(), equalTo(0L));
+        List<FilledPageGather.Window> windows = List.of(window, FilledPageGather.Window.compacted(new Block[] { strings("e") }, 1));
+        Block result = FilledPageGather.gatherColumn(windows, 0, 3, blockFactory);
+        assertStrings(result, "b", "d", "e");
+        result.close();
+    }
+
+    /** A breaker trip while compacting on arrival leaves the full-width block with its window, released once on close. */
+    public void testCompactUncompactedBreakerTripKeepsBlockWithWindow() {
+        TestCircuitBreaker breaker = new TestCircuitBreaker();
+        BlockFactory tripping = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        Block full;
+        try (BytesRefVector.Builder builder = tripping.newBytesRefVectorBuilder(4)) {
+            for (String value : new String[] { "a", "b", "c", "d" }) {
+                builder.appendBytesRef(new BytesRef(value));
+            }
+            full = builder.build().asBlock();
+        }
+        FilledPageGather.Window window = uncompacted(full, 2, 1, 3);
+        // The filter allocates through the block's own factory, so its breaker refuses the charge.
+        breaker.startBreaking();
+        expectThrows(CircuitBreakingException.class, () -> window.compactUncompacted(tripping));
+        breaker.stopBreaking();
+        assertFalse(full.isReleased());
+        window.close();
+        assertTrue(full.isReleased());
+        window.close();
     }
 
     private FilledPageGather.Window uncompacted(Block block, int rows, int... positions) {

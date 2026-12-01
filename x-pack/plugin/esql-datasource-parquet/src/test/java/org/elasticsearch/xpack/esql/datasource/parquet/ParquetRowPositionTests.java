@@ -57,6 +57,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 
+import static org.hamcrest.Matchers.greaterThan;
+
 /**
  * Tests for the {@code _rowPosition} synthetic column emitted by
  * {@link ParquetFormatReader#read} when the projection requests it. The reader must:
@@ -352,6 +354,7 @@ public class ParquetRowPositionTests extends ESTestCase {
         long prev = -1L;
         int expected = 0;
         int pages = 0;
+        int largestPage = 0;
         try (CloseableIterator<Page> iter = reader.read(storage, FormatReadContext.of(projection, 1000))) {
             ((ColumnExtractorProducer) iter).setExtractorId(0);
             while (iter.hasNext()) {
@@ -361,6 +364,7 @@ public class ParquetRowPositionTests extends ESTestCase {
                         continue;
                     }
                     pages++;
+                    largestPage = Math.max(largestPage, page.getPositionCount());
                     IntBlock vs = (IntBlock) page.getBlock(0);
                     LongBlock rp = (LongBlock) page.getBlock(2);
                     for (int i = 0; i < page.getPositionCount(); i++) {
@@ -377,7 +381,9 @@ public class ParquetRowPositionTests extends ESTestCase {
             }
         }
         assertEquals(rows / 100, expected);
-        assertTrue("fill must concat several windows into fewer pages", pages < rows / 100);
+        // Each 1000-row window has 10 survivors, so a larger page was gathered from several windows
+        // and the _rowPosition checks above covered gathered output.
+        assertThat("fill must gather several windows into one page", largestPage, greaterThan(10));
     }
 
     public void testSetExtractorIdEncodesEmittedRowPositions() throws IOException {

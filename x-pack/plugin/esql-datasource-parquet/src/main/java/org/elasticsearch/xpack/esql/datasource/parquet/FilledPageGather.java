@@ -90,7 +90,47 @@ final class FilledPageGather {
 
         /** True when at least one column still holds full source width. */
         boolean holdsUncompacted() {
-            return positions != null;
+            if (uncompacted != null) {
+                for (boolean held : uncompacted) {
+                    if (held) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        /**
+         * Bytes the columns still at full source width hold. An ordinal block counts only its
+         * ordinals: its dictionary is the column chunk's, shared by every window and kept alive by
+         * the reader anyway.
+         */
+        long uncompactedBytes() {
+            long bytes = 0;
+            for (int col = 0; col < blocks.length; col++) {
+                if (positionsFor(col) != null) {
+                    Block block = blocks[col];
+                    bytes += block instanceof OrdinalBytesRefBlock ordinal
+                        ? ordinal.getOrdinalsBlock().ramBytesUsed()
+                        : block.ramBytesUsed();
+                }
+            }
+            return bytes;
+        }
+
+        /**
+         * Compacts every column still at full source width to the survivors now. On a throw the
+         * columns not yet compacted keep their full-width blocks and {@link #close()} still releases
+         * every block exactly once.
+         */
+        void compactUncompacted(BlockFactory blockFactory) {
+            for (int col = 0; col < blocks.length; col++) {
+                if (positionsFor(col) != null) {
+                    // filterBlock closes the source only on success, so the slot owns it until then.
+                    blocks[col] = PageColumnReader.filterBlock(blocks[col], positions, rows, blockFactory);
+                    uncompacted[col] = false;
+                }
+            }
         }
 
         /** Survivor positions to take from column {@code col}, or {@code null} if it is already compacted. */
@@ -175,6 +215,8 @@ final class FilledPageGather {
      */
     @Nullable
     private static BytesRef sameConstantValue(List<Window> windows, int col) {
+        // first refers into the first window's block, which stays open until the caller has built
+        // the result; newConstantBytesRefBlockWith copies it under the breaker, so no copy here.
         BytesRef first = null;
         BytesRef scratch = new BytesRef();
         for (Window window : windows) {
@@ -182,10 +224,9 @@ final class FilledPageGather {
             if (vector == null || vector.isConstant() == false) {
                 return null;
             }
-            BytesRef value = vector.getBytesRef(0, scratch);
             if (first == null) {
-                first = BytesRef.deepCopyOf(value);
-            } else if (first.bytesEquals(value) == false) {
+                first = vector.getBytesRef(0, new BytesRef());
+            } else if (first.bytesEquals(vector.getBytesRef(0, scratch)) == false) {
                 return null;
             }
         }

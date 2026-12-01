@@ -5121,3 +5121,24 @@ c:long | languages:integer | salary_change.int:integer | s:integer
 1      | 2                 | 9                         | null
 1      | 2                 | 12                        | null
 ;
+
+// The first STATS keeps s, which is null on the rows where salary_change.int holds a list. The second STATS must not recompute s
+// from its keys, because they are single-valued only after the first STATS unrolled the lists. Doing so would give the rows of
+// 10078 a number for s, and merge its groups with the one of 10037.
+derivedGroupingKeyDefinedBelowAnEarlierStats
+FROM employees
+| WHERE emp_no IN (10037, 10078)
+| EVAL s = languages + salary_change.int
+| STATS c = COUNT(*) BY languages, salary_change.int, s
+| STATS c2 = COUNT(*) BY languages, salary_change.int, s
+| SORT salary_change.int, s
+;
+warning:Line 3:12: evaluation of [languages + salary_change.int] failed, treating result as null. Only first 20 failures recorded.
+warning:Line 3:12: java.lang.IllegalArgumentException: single-value function encountered multi-value
+
+c2:long | languages:integer | salary_change.int:integer | s:integer
+1       | 2                 | -7                        | -5
+1       | 2                 | -7                        | null
+1       | 2                 | 9                         | null
+1       | 2                 | 12                        | null
+;

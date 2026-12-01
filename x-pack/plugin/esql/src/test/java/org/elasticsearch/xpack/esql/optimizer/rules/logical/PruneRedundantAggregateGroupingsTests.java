@@ -567,6 +567,27 @@ public class PruneRedundantAggregateGroupingsTests extends AbstractLogicalPlanOp
         assertThat(Expressions.names(aggregate.groupings()), contains("emp_no", "twice"));
     }
 
+    /**
+     * The first {@code STATS} keeps {@code s}, since {@code languages} and {@code emp_no} are not proven single-valued below it, so on a
+     * row where one holds a list {@code s} is {@code null} while the grouping unrolls the list. The second {@code STATS} reads the
+     * grouping outputs, which are single-valued, but the {@code EVAL} that defines {@code s} ran before the first {@code STATS}, where
+     * they were not. Recomputing {@code s} above the second {@code STATS} would give it a number where the first one made it null.
+     */
+    public void testDoesNotPruneDerivedGroupingDefinedBelowAnEarlierStats() {
+        var plan = plan("""
+            FROM test
+            | EVAL s = emp_no + languages
+            | STATS c = COUNT(*) BY emp_no, languages, s
+            | STATS c2 = COUNT(*) BY emp_no, languages, s
+            """);
+
+        List<Aggregate> aggregates = plan.collect(Aggregate.class);
+        assertThat(aggregates, hasSize(2));
+        for (Aggregate aggregate : aggregates) {
+            assertThat(Expressions.names(aggregate.groupings()), contains("emp_no", "languages", "s"));
+        }
+    }
+
     /** A key reduced to one value by {@code MV_MIN} is proven by the plan, so no mapping guarantee is needed. */
     public void testPrunesDerivedGroupingOfMultivalueReducedKey() {
         var plan = plan("""

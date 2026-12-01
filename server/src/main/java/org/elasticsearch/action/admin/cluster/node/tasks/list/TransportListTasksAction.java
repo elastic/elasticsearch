@@ -84,7 +84,7 @@ public class TransportListTasksAction extends TransportTasksAction<Task, ListTas
 
     private final Client client;
     private final NamedXContentRegistry xContentRegistry;
-    private final CircuitBreaker inFlightRequestsBreaker;
+    private final CircuitBreaker requestBreaker;
 
     @Inject
     public TransportListTasksAction(
@@ -106,12 +106,12 @@ public class TransportListTasksAction extends TransportTasksAction<Task, ListTas
         );
         this.client = new OriginSettingClient(Objects.requireNonNull(client, "client"), TASKS_ORIGIN);
         this.xContentRegistry = Objects.requireNonNull(xContentRegistry, "xContentRegistry");
-        this.inFlightRequestsBreaker = circuitBreakerService.getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
+        this.requestBreaker = circuitBreakerService.getBreaker(CircuitBreaker.REQUEST);
     }
 
     @Override
     protected CircuitBreaker nodeReplyBreaker() {
-        return inFlightRequestsBreaker;
+        return requestBreaker;
     }
 
     @Override
@@ -134,7 +134,7 @@ public class TransportListTasksAction extends TransportTasksAction<Task, ListTas
         assert task instanceof CancellableTask;
         // both passes are charged to the same charge, which is kept until the response is released, because the merged response may keep
         // data of either of them
-        final NodeReplyCharge charge = newNodeReplyCharge(task, inFlightRequestsBreaker);
+        final NodeReplyCharge charge = newNodeReplyCharge(task, requestBreaker);
         final ActionListener<ListTasksResponse> releasingListener = releaseChargesAfter(listener, charge);
         // Double-list is only needed for relocatable tasks (problem description further down in function comment).
         if (RELOCATABLE_ACTIONS.stream().noneMatch(request::canMatchAction)) {

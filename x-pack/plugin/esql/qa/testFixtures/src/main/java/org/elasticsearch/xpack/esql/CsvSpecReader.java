@@ -776,7 +776,8 @@ public final class CsvSpecReader {
          * a way that shifts positions, like prepending a {@code SET}, breaks a test whose warnings have positions.
          */
         public boolean expectedWarningsHavePositions() {
-            return expectedWarnings.isEmpty() == false || expectedWarningsRegexString.stream().anyMatch(r -> LITERAL_POSITION.matcher(r).find());
+            return expectedWarnings.isEmpty() == false
+                || expectedWarningsRegexString.stream().anyMatch(r -> LITERAL_POSITION.matcher(r).find());
         }
 
         /**

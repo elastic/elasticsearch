@@ -1,0 +1,5 @@
+area: Vector Search
+issues: []
+pr: 164111
+summary: Parallelizing scoring work for large segments for diskbbq
+type: enhancement

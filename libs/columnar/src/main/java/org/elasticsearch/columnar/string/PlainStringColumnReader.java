@@ -128,6 +128,7 @@ public final class PlainStringColumnReader extends StringColumnReader {
     /** Reads a page's lengths a block of stored lengths at a time; see {@link PlainValues.Reader#lengthsAt}. */
     @Override
     protected void byteLengthsOfPageRanks(int count, int[] counts, int[] lengths) throws IOException {
+        assert pageable() : "a rank is a value address only in a pageable column";
         for (int i = 0; i < count; i++) {
             counts[i] = pageRanks[i] == ColumnIterator.NO_RANK ? 0 : 1;
         }

@@ -356,8 +356,8 @@ final class PlainValues {
          * nor invalidates the block that loader has loaded. Allocated by the first lengths-only read, so a reader that
          * only filters or reads values never pays for it.
          */
-        private int[] blockLengths;
-        private long decodedLengths = -1;
+        private int[] lengthsOnly;
+        private long lengthsOnlyBlock = -1;
 
         /** The bytes of the loaded block of values, and the stream position they begin at. */
         private final BytesRef block = new BytesRef();
@@ -429,28 +429,28 @@ final class PlainValues {
                     continue;
                 }
                 final long block = (long) rank >>> lengthShift;
-                if (block != decodedLengths) {
+                if (block != lengthsOnlyBlock) {
                     decodeLengths(block);
                 }
-                out[i] = blockLengths[rank & lengthMask];
+                out[i] = lengthsOnly[rank & lengthMask];
             }
         }
 
-        /** Decodes the codes of {@code block} into {@link #blockLengths}. */
+        /** Decodes the codes of {@code block} into {@link #lengthsOnly}. */
         private void decodeLengths(long block) throws IOException {
             final long[] stored = lengths.block(block);
-            if (blockLengths == null) {
-                blockLengths = new int[lengthMask + 1];
+            if (lengthsOnly == null) {
+                lengthsOnly = new int[lengthMask + 1];
             }
-            final int slots = (int) Math.min(blockLengths.length, numValues - (block << lengthShift));
+            final int slots = (int) Math.min(lengthsOnly.length, numValues - (block << lengthShift));
             int previous = 0;
             for (int i = 0; i < slots; i++) {
                 final long code = stored[i];
                 // A repeat takes the length before it, which is zero for a null; a block's first slot is never a repeat.
-                previous = code == REPEAT ? previous : code < LENGTH_BASE ? 0 : (int) (code - LENGTH_BASE);
-                blockLengths[i] = previous;
+                previous = code == REPEAT ? previous : code == NULL_CODE ? 0 : (int) (code - LENGTH_BASE);
+                lengthsOnly[i] = previous;
             }
-            decodedLengths = block;
+            lengthsOnlyBlock = block;
         }
 
         /**

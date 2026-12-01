@@ -1450,6 +1450,7 @@ public abstract sealed class StringColumnReader implements ColumnPrefetcher.Colu
      * <p>A layout that can read many lengths at once overrides this.
      */
     protected void byteLengthsOfPageRanks(int count, int[] counts, int[] lengths) throws IOException {
+        assert pageable() : "a rank is a value address only in a pageable column";
         for (int i = 0; i < count; i++) {
             final int rank = pageRanks[i];
             if (rank == ColumnIterator.NO_RANK) {

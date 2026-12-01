@@ -163,8 +163,8 @@ public class RelocationOtherNodeShutdownTimeouts {
     private record ShuttingDownNodeShards(long graceDeadlineMillis, long relocationsToTarget) {}
 
     /// A grace deadline of a shutting-down node, with what it leaves to the shards competing for the target: the time left until it, the
-    /// non-critical recoveries that share the target's slots with them, and the slots. The `recoveries` are the shards due by the deadline, this shard, and the other
-    /// recoveries on the target, but not the shards with a later deadline.
+    /// non-critical recoveries that share the target's slots with them, and the slots. The `recoveries` are the shards due by the deadline,
+    /// this shard, and the other recoveries on the target, but not the shards with a later deadline.
     private record GraceDeadline(long remainingMs, long recoveries, long slots) {
 
         /// The time left per recovery that shares the target's slots with the competing shards. It is what a plan budgets, so that the

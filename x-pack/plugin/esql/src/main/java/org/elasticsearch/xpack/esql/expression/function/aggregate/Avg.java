@@ -11,9 +11,6 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
-import org.elasticsearch.compute.aggregation.AggregatorFunctionSupplier;
-import org.elasticsearch.compute.aggregation.AvgIntAggregatorFunctionSupplier;
-import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.capabilities.NonFiniteSupport;
 import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -36,7 +33,6 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Div
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDefinition;
 import org.elasticsearch.xpack.esql.expression.unit.UnitAware;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
-import org.elasticsearch.xpack.esql.planner.ToAggregator;
 
 import java.io.IOException;
 import java.util.List;
@@ -49,7 +45,6 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.EXPONENTIAL_HISTOG
 public class Avg extends UnaryAggregateFunction
     implements
         SurrogateExpression,
-        ToAggregator,
         AggregateMetricDoubleNativeSupport,
         AnyNullIsNull,
         NonFiniteSupport,
@@ -241,9 +236,6 @@ public class Avg extends UnaryAggregateFunction
         if (field.foldable()) {
             return new MvAvg(s, field);
         }
-        if (hasIntAggregator()) {
-            return null;
-        }
         // Sum long inputs as doubles so the intermediate Sum cannot overflow.
         // Avg always returns double, and Sum(int) already accumulates as long (Which would require many big values to overflow),
         // so this is only necessary for long.
@@ -258,17 +250,5 @@ public class Avg extends UnaryAggregateFunction
             sum = new Sum(s, new ToDouble(s, field), filter(), window(), summationMode);
         }
         return new Div(s, sum, new Count(s, field, filter(), window()), dataType(), allowNonFinite);
-    }
-
-    private boolean hasIntAggregator() {
-        return field().dataType() == DataType.INTEGER && hasWindow() == false;
-    }
-
-    @Override
-    public AggregatorFunctionSupplier supplier() {
-        if (hasIntAggregator()) {
-            return new AvgIntAggregatorFunctionSupplier();
-        }
-        throw EsqlIllegalArgumentException.illegalDataType(field().dataType());
     }
 }

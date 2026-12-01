@@ -73,7 +73,7 @@ public class AvgTests extends AbstractAggregationTestCase {
                     List.of(DataType.INTEGER),
                     () -> new TestCaseSupplier.TestCase(
                         List.of(TestCaseSupplier.TypedData.multiRow(List.of(200), DataType.INTEGER, "field")),
-                        "AvgInt",
+                        "Avg[field=Attribute[channel=0]]",
                         DataType.DOUBLE,
                         equalTo(200.)
                     )
@@ -202,7 +202,7 @@ public class AvgTests extends AbstractAggregationTestCase {
 
             return new TestCaseSupplier.TestCase(
                 List.of(fieldTypedData),
-                fieldTypedData.type() == DataType.INTEGER ? "AvgInt" : "Avg[field=Attribute[channel=0]]",
+                "Avg[field=Attribute[channel=0]]",
                 DataType.DOUBLE,
                 expected == null ? nullValue() : closeTo(expected, Math.abs(expected * 1e-10))
             ).withWarnings(

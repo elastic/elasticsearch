@@ -346,8 +346,17 @@ $endif$
         private final long baseBytes;
         private final $type$[][] values;
         private final boolean[][] seen;
+$if(long)$
+        private final int packShift;
+
+        private $Type$PartitionedState(CircuitBreaker breaker, int partitionSize, boolean trackSeen, int packShift) {
+            assert packShift == 0 || trackSeen == false;
+            this.packShift = packShift;
+            partitionSize = packedLength(partitionSize, packShift);
+$else$
 
         private $Type$PartitionedState(CircuitBreaker breaker, int partitionSize, boolean trackSeen) {
+$endif$
             baseBytes = BASE_RAM_USAGE + bytesUsedByPagesArray(NUM_PARTITIONS) + (trackSeen ? bytesUsedByPagesArray(NUM_PARTITIONS) : 0);
             long pageBytes = bytesUsedByPartitionPage(partitionSize) + (trackSeen ? bytesUsedBySeenPage(partitionSize) : 0);
             breaker.addEstimateBytesAndMaybeBreak(baseBytes + NUM_PARTITIONS * pageBytes, LABEL);
@@ -398,11 +407,64 @@ $endif$
         private $Type$PartitionSplitter(CircuitBreaker partitionBreaker) {
             this.partitionBreaker = partitionBreaker;
             int partitionSize = ArrayUtil.oversize(Math.max(1, Math.ceilDiv(capacity, NUM_PARTITIONS)), $BYTES$);
+$if(long)$
+            final boolean trackSeen = trackingGroupIds();
+            partitionedState = new $Type$PartitionedState(partitionBreaker, partitionSize, trackSeen, trackSeen ? 0 : packShift());
+$else$
             partitionedState = new $Type$PartitionedState(partitionBreaker, partitionSize, trackingGroupIds());
+$endif$
         }
 
+$if(long)$
+        private int packShift() {
+            final int numPages = Math.max(1, capacity >>> PAGE_SHIFT);
+            long bits = 0;
+            for (int p = 0; p < numPages; p++) {
+                for (long value : pages[p]) {
+                    bits |= value ^ (value >> (Long.SIZE - 1));
+                }
+            }
+            if (bits >>> (Short.SIZE - 1) == 0) {
+                return 2;
+            }
+            if (bits >>> (Integer.SIZE - 1) == 0) {
+                return 1;
+            }
+            return 0;
+        }
+
+        private void splitPacked(int firstId, short[] shiftedIds, int[] batchPartitionCounts, int[] partitionOffsets) {
+            final int packShift = partitionedState.packShift;
+            final int valueBits = Long.SIZE >> packShift;
+            final int indexMask = (1 << packShift) - 1;
+            final long valueMask = (1L << valueBits) - 1;
+            for (int p = 0; p < NUM_PARTITIONS; p++) {
+                final int count = batchPartitionCounts[p];
+                if (count == 0) {
+                    continue;
+                }
+                final int offset = partitionOffsets[p];
+                ensurePartitionCapacity(p, packedLength(offset + count, packShift));
+                final long[] packed = partitionedState.values[p];
+                final int base = p * PARTITION_WRITE_BATCH;
+                for (int i = 0; i < count; i++) {
+                    final int id = firstId + shiftedIds[base + i];
+                    assert id < capacity : id + ">=" + capacity;
+                    final int index = offset + i;
+                    packed[index >>> packShift] |= (get(id) & valueMask) << ((index & indexMask) * valueBits);
+                }
+            }
+        }
+
+$endif$
         @Override
         public void split(int firstId, short[] shiftedIds, int batchSize, int[] batchPartitionCounts, int[] partitionOffsets) {
+$if(long)$
+            if (partitionedState.packShift != 0) {
+                splitPacked(firstId, shiftedIds, batchPartitionCounts, partitionOffsets);
+                return;
+            }
+$endif$
             if (partitionedState.seen == null) {
                 splitWithAllValues(firstId, shiftedIds, batchSize, batchPartitionCounts, partitionOffsets);
                 return;
@@ -481,9 +543,46 @@ $endif$
         return new $Type$PartitionSplitter(breaker);
     }
 
+$if(long)$
+    private static int packedLength(int length, int packShift) {
+        return (length + (1 << packShift) - 1) >>> packShift;
+    }
+
+    private long[] unpackedValues;
+
+    private long[] unpack(long[] packed, int packShift) {
+        final int length = packed.length << packShift;
+        if (unpackedValues == null || unpackedValues.length < length) {
+            final int newLength = ArrayUtil.oversize(length, Long.BYTES);
+            reserveBytes(bytesUsedByPage(newLength));
+            if (unpackedValues != null) {
+                releaseBytes(bytesUsedByPage(unpackedValues.length));
+            }
+            unpackedValues = new long[newLength];
+        }
+        final long[] values = unpackedValues;
+        final int valueBits = Long.SIZE >> packShift;
+        final int valuesPerLong = 1 << packShift;
+        final int signShift = Long.SIZE - valueBits;
+        for (int w = 0, i = 0; w < packed.length; w++) {
+            final long word = packed[w];
+            for (int v = 0; v < valuesPerLong; v++, i++) {
+                values[i] = word << (signShift - v * valueBits) >> signShift;
+            }
+        }
+        return values;
+    }
+
+    $type$[] partitionValues(GroupingAggregatorFunction.PartitionedState source, int partition) {
+        final $Type$PartitionedState state = ($Type$PartitionedState) source;
+        final long[] values = state.values[partition];
+        return state.packShift == 0 ? values : unpack(values, state.packShift);
+    }
+$else$
     $type$[] partitionValues(GroupingAggregatorFunction.PartitionedState source, int partition) {
         return (($Type$PartitionedState) source).values[partition];
     }
+$endif$
 
     boolean[] partitionSeen(GroupingAggregatorFunction.PartitionedState source, int partition) {
         final boolean[][] seen = (($Type$PartitionedState) source).seen;

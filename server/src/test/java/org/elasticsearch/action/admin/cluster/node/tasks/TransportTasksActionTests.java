@@ -964,6 +964,10 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
     }
 
     private TestTasksAction[] newTasksActions(int bigReplyNode, int bigReplyLength, int smallReplyLength) {
+        return newTasksActions(bigReplyNode, bigReplyLength, smallReplyLength, () -> {});
+    }
+
+    private TestTasksAction[] newTasksActions(int bigReplyNode, int bigReplyLength, int smallReplyLength, Runnable beforeBigReply) {
         final TestTasksAction[] tasksActions = new TestTasksAction[nodesCount];
         for (int i = 0; i < testNodes.length; i++) {
             final int node = i;
@@ -980,6 +984,9 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
                     Task task,
                     ActionListener<TestTaskResponse> listener
                 ) {
+                    if (node == bigReplyNode) {
+                        beforeBigReply.run();
+                    }
                     final int length = node == bigReplyNode ? bigReplyLength : smallReplyLength;
                     listener.onResponse(new TestTaskResponse("x".repeat(length)));
                 }
@@ -993,9 +1000,14 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
         final CountDownLatch checkLatch = new CountDownLatch(1);
         final ActionFuture<NodesResponse> future = startBlockingTestNodesAction(checkLatch);
         final int bigReplyNode = 2;
-        final TestTasksAction[] tasksActions = newTasksActions(bigReplyNode, 16);
         final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
         final long usedBefore = breaker.getUsed();
+        final TestTasksAction[] tasksActions = newTasksActions(
+            bigReplyNode,
+            Math.toIntExact(IN_FLIGHT_LIMIT.getBytes()) * 4,
+            16,
+            () -> assertTrue(waitUntil(() -> breaker.getUsed() > usedBefore))
+        );
         final long trippedBefore = breaker.getTrippedCount();
 
         final TestTasksRequest request = new TestTasksRequest();

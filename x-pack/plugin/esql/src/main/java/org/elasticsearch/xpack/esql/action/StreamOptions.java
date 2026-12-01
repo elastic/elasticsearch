@@ -16,7 +16,7 @@ import java.util.Locale;
  * How a {@code POST /_query/stream} response is bounded and stored: the body fields {@code store}, {@code max_rows}
  * and {@code max_bytes}. A limit of {@code -1} means no limit.
  *
- * @param store    where the response is kept; only {@link Store#NONE} is supported for now
+ * @param store    where the response is kept
  * @param maxRows  end the response after this many rows, or {@code -1}
  * @param maxBytes end the response after about this many bytes, checked between rows, or {@code -1}
  */

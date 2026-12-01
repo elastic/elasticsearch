@@ -119,6 +119,7 @@ import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThan;
@@ -665,7 +666,8 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
     public void testNewShardsAreReturnedWithoutWaitingForADrain() {
         final int dataNodes = between(3, 6);
         final int shards = between(60, 100);
-        final var input = drainInput(dataNodes, shards, shards / 2, Decision.NO);
+        final int startedShards = shards / 2;
+        final var input = drainInput(dataNodes, shards, startedShards, Decision.NO, state -> ClusterInfo.EMPTY, true);
         final var settings = Settings.builder()
             // do not allow any grace period to finish the computation
             .put(DesiredBalanceComputer.MAX_BALANCE_COMPUTATION_TIME_DURING_INDEX_CREATION_SETTING.getKey(), "0s")
@@ -674,11 +676,8 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
         final var desiredBalance = computeDrain(input, settings, TimeProviderUtils.create(() -> 0L), new AtomicInteger());
 
         assertThat(desiredBalance.finishReason(), equalTo(DesiredBalance.ComputationFinishReason.STOP_EARLY));
-        assertThat(
-            "the drain is not finished",
-            desiredBalance.assignments().values().stream().anyMatch(assignment -> assignment.nodeIds().contains("node-0")),
-            equalTo(true)
-        );
+        // the new shards were assigned and the computer got control back before a single shard was moved off the drained node
+        assertThat(shardsOnNode0(desiredBalance), equalTo(startedShards));
     }
 
     /**
@@ -688,7 +687,9 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
     public void testNewShardsAreReturnedWhenTheTimeAllowedEndsDuringACall() {
         final int dataNodes = between(3, 6);
         final int shards = between(60, 100);
-        final var input = drainInput(dataNodes, shards, shards / 2, Decision.NO);
+        final int startedShards = shards / 2;
+        // all on the drained node, so that a few moves cannot drain it
+        final var input = drainInput(dataNodes, shards, startedShards, Decision.NO, state -> ClusterInfo.EMPTY, true);
         // every reading of the clock advances it by a millisecond
         final var clock = new AtomicLong();
         final var settings = Settings.builder()
@@ -698,11 +699,8 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
         final var desiredBalance = computeDrain(input, settings, TimeProviderUtils.create(clock::incrementAndGet), new AtomicInteger());
 
         assertThat(desiredBalance.finishReason(), equalTo(DesiredBalance.ComputationFinishReason.STOP_EARLY));
-        assertThat(
-            "the drain is not finished",
-            desiredBalance.assignments().values().stream().anyMatch(assignment -> assignment.nodeIds().contains("node-0")),
-            equalTo(true)
-        );
+        // the clock allows only a few moves, and node-0 started with many more shards than that
+        assertThat(shardsOnNode0(desiredBalance), greaterThan(0));
     }
 
     /**
@@ -712,7 +710,7 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
     public void testYieldsToNewInputDuringACall() {
         final int dataNodes = between(3, 6);
         final int shards = between(60, 100);
-        final var input = drainInput(dataNodes, shards);
+        final var input = drainInput(dataNodes, shards, shards, Decision.NO, state -> ClusterInfo.EMPTY, true);
         final var freshnessChecks = new AtomicInteger();
         final int checksBeforeNewInput = between(2, 5);
 
@@ -726,11 +724,13 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
         );
 
         assertThat(desiredBalance.finishReason(), equalTo(DesiredBalance.ComputationFinishReason.YIELD_TO_NEW_INPUT));
-        assertThat(
-            "the drain is not finished",
-            desiredBalance.assignments().values().stream().anyMatch(assignment -> assignment.nodeIds().contains("node-0")),
-            equalTo(true)
-        );
+        // some shards were moved before the newer input was seen, but not all of them
+        assertThat(shardsOnNode0(desiredBalance), greaterThan(0));
+        assertThat(shardsOnNode0(desiredBalance), lessThan(shards));
+    }
+
+    private static int shardsOnNode0(DesiredBalance desiredBalance) {
+        return (int) desiredBalance.assignments().values().stream().filter(assignment -> assignment.nodeIds().contains("node-0")).count();
     }
 
     /**
@@ -871,6 +871,18 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
         Decision canRemainOnDrainedNode,
         Function<ClusterState, ClusterInfo> clusterInfo
     ) {
+        return drainInput(dataNodes, shards, startedShards, canRemainOnDrainedNode, clusterInfo, false);
+    }
+
+    /** @param allOnDrainedNode whether every started shard starts on node-0, which is then drained, and not on node-0 or node-1 */
+    private static DesiredBalanceInput drainInput(
+        int dataNodes,
+        int shards,
+        int startedShards,
+        Decision canRemainOnDrainedNode,
+        Function<ClusterState, ClusterInfo> clusterInfo,
+        boolean allOnDrainedNode
+    ) {
         var clusterState = createInitialClusterState(dataNodes, shards, 0);
 
         final var changes = new RoutingChangesObserver.DelegatingRoutingChangesObserver();
@@ -878,7 +890,8 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
         int started = 0;
         for (var iterator = routingNodes.unassigned().iterator(); iterator.hasNext() && started < startedShards;) {
             iterator.next();
-            routingNodes.startShard(iterator.initialize(randomFrom("node-0", "node-1"), null, 0L, changes), changes, 0L);
+            final String node = allOnDrainedNode ? "node-0" : randomFrom("node-0", "node-1");
+            routingNodes.startShard(iterator.initialize(node, null, 0L, changes), changes, 0L);
             started++;
         }
         clusterState = rebuildRoutingTable(clusterState, routingNodes);

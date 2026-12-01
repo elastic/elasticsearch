@@ -113,15 +113,15 @@ public class ReindexIdTests extends AbstractAsyncBulkByPaginatedSearchActionTest
      */
     public void testDataStreamAwaitingLazyRolloverUsesWriteIndexSliceSetting() throws Exception {
         assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        final boolean lazyRollover = randomBoolean();
+        for (boolean lazyRollover : new boolean[] { true, false }) {
+            IndexRequest kept = copySliceMetadata(stateWithDataStream(sliceSettings(true), sliceSettings(false), lazyRollover));
+            assertThat(kept.routing(), equalTo("tenant-a"));
+            assertTrue(kept.isRoutingFromSlice());
 
-        IndexRequest kept = copySliceMetadata(stateWithDataStream(sliceSettings(true), sliceSettings(false), lazyRollover));
-        assertThat(kept.routing(), equalTo("tenant-a"));
-        assertTrue(kept.isRoutingFromSlice());
-
-        IndexRequest dropped = copySliceMetadata(stateWithDataStream(sliceSettings(false), sliceSettings(true), lazyRollover));
-        assertThat(dropped.routing(), nullValue());
-        assertFalse(dropped.isRoutingFromSlice());
+            IndexRequest dropped = copySliceMetadata(stateWithDataStream(sliceSettings(false), sliceSettings(true), lazyRollover));
+            assertThat(dropped.routing(), nullValue());
+            assertFalse(dropped.isRoutingFromSlice());
+        }
     }
 
     /**

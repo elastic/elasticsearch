@@ -302,15 +302,14 @@ public class GroupingEqualityTests extends ESTestCase {
             }
         }
         // Block serialization writes a double with StreamOutput#writeDouble, which uses doubleToLongBits.
-        // That collapses every NaN payload into one, and collapses a signed zero exactly when doubleToLongBits does.
-        // https://github.com/elastic/elasticsearch/issues/167086
+        // That collapses every NaN payload into one. It does not collapse a signed zero: the two bit patterns differ
+        // by the sign bit. https://github.com/elastic/elasticsearch/issues/167086
         double otherNan = Double.longBitsToDouble(Double.doubleToRawLongBits(Double.NaN) | 1L);
         try (Block original = pairBlock(blockFactory, Double.NaN, otherNan); Block restored = roundTrip(original)) {
             assertDoubleRoundTrip(original, restored, true);
         }
-        boolean signedZeroCollapses = Double.doubleToLongBits(0.0d) == Double.doubleToLongBits(-0.0d);
         try (Block original = pairBlock(blockFactory, 0.0d, -0.0d); Block restored = roundTrip(original)) {
-            assertDoubleRoundTrip(original, restored, signedZeroCollapses);
+            assertDoubleRoundTrip(original, restored, false);
         }
     }
 
@@ -572,16 +571,17 @@ public class GroupingEqualityTests extends ESTestCase {
     }
 
     /**
-     * A {@code double_range} bound uses {@link Double#compare(double, double)}, so {@code ==} matches single-key
-     * {@code STATS}. The other hashes keep the raw bits and can split a bound those two treat as one value.
-     * Tracked by https://github.com/elastic/elasticsearch/issues/167086
+     * A {@code double_range} bound's {@code ==} uses {@link Double#compare(double, double)}, which treats
+     * {@code 0.0} and {@code -0.0} as equal and every {@code NaN} as equal. Single-key {@code STATS} uses
+     * {@link Double#doubleToLongBits(double)}, which canonicalizes {@code NaN} only, so the sign of zero stays
+     * apart. The other hashes keep the raw bits. Tracked by https://github.com/elastic/elasticsearch/issues/167086
      */
     public void testDoubleRangeBoundsStayAsTheyAre() {
         DoubleRange positive = new DoubleRange(0.0d, 1.0d);
         DoubleRange negative = new DoubleRange(-0.0d, 1.0d);
-        boolean sameBits = Double.doubleToLongBits(-0.0d) == Double.doubleToLongBits(0.0d);
         assertThat(valuesEqual(DataType.DOUBLE_RANGE, positive, negative), equalTo(Double.compare(0.0d, -0.0d) == 0));
-        assertThat(sameGroup(DataType.DOUBLE_RANGE, positive, negative, BlockHashKind.SINGLE), equalTo(sameBits));
+        // doubleToLongBits keeps the sign of zero, so these bounds are different groups.
+        assertFalse(sameGroup(DataType.DOUBLE_RANGE, positive, negative, BlockHashKind.SINGLE));
         assertFalse(sameGroup(DataType.DOUBLE_RANGE, positive, negative, BlockHashKind.ROW));
         assertFalse(sameGroup(DataType.DOUBLE_RANGE, positive, negative, BlockHashKind.PACKED));
 
@@ -945,9 +945,10 @@ public class GroupingEqualityTests extends ESTestCase {
 
     /**
      * Records the current {@code NaN} and signed-zero grouping, which disagrees with {@code ==}.
-     * Single-key {@code STATS} hashes with {@link Double#doubleToLongBits}, so {@code NaN} payloads share a group.
-     * {@code LIMIT BY}, {@code DEDUP} and the packed hash keep the raw bits, so those payloads do not. The sign of
-     * zero follows the same split. Tracked by https://github.com/elastic/elasticsearch/issues/167086
+     * Single-key {@code STATS} hashes with {@link Double#doubleToLongBits}, which canonicalizes {@code NaN} and
+     * keeps the sign of zero. {@code LIMIT BY}, {@code DEDUP} and the packed hash keep the raw bits, so distinct
+     * {@code NaN} payloads stay apart there too. {@code 0.0} and {@code -0.0} are different groups on every hash.
+     * Tracked by https://github.com/elastic/elasticsearch/issues/167086
      */
     public void testNanAndSignedZeroStayAsTheyAre() {
         double otherNan = Double.longBitsToDouble(Double.doubleToRawLongBits(Double.NaN) | 1L);
@@ -957,11 +958,8 @@ public class GroupingEqualityTests extends ESTestCase {
         assertFalse(sameGroup(BlockHashKind.PACKED, Double.NaN, otherNan));
 
         assertTrue(valuesEqual(DataType.DOUBLE, 0.0d, -0.0d));
-        assertThat(
-            "single-key STATS follows doubleToLongBits",
-            sameGroup(BlockHashKind.SINGLE, 0.0d, -0.0d),
-            equalTo(Double.doubleToLongBits(0.0d) == Double.doubleToLongBits(-0.0d))
-        );
+        // doubleToLongBits keeps the sign of zero, so single-key STATS does not group these.
+        assertFalse(sameGroup(BlockHashKind.SINGLE, 0.0d, -0.0d));
         assertFalse(sameGroup(BlockHashKind.ROW, 0.0d, -0.0d));
         assertFalse(sameGroup(BlockHashKind.PACKED, 0.0d, -0.0d));
     }

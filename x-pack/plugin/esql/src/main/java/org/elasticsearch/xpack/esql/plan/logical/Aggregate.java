@@ -255,7 +255,7 @@ public class Aggregate extends UnaryPlan
             failures.add(
                 fail(
                     e,
-                    "cannot group by on [{}] type for grouping [{}]; convert it to a groupable type or drop it",
+                    "cannot group by on [{}] type for grouping [{}]; use a groupable type or drop it",
                     e.dataType().typeName(),
                     e.sourceText()
                 )

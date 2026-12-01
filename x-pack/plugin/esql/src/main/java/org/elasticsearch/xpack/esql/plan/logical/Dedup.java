@@ -91,7 +91,7 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
                 failures.add(
                     fail(
                         attr,
-                        "cannot dedup on [{}] type for column [{}]; convert it to a groupable type or drop it",
+                        "cannot dedup on [{}] type for column [{}]; use a groupable type or drop it",
                         attr.dataType().typeName(),
                         attr.name()
                     )

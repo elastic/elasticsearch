@@ -1060,10 +1060,11 @@ public enum DataType implements Writeable {
      *     <li>all {@code NaN}s are one group for single-key {@code STATS}, like nulls, even though
      *         {@code NaN == NaN} is false. Multi-key {@code STATS}, {@code LIMIT BY} and {@code DEDUP} still
      *         split {@code NaN}s by bit pattern, and {@code 0.0} and {@code -0.0} can land in different groups.
-     *         A {@code double_range} bound is different: {@code ==} uses {@link Double#compare(double, double)},
-     *         so it follows {@link Double#doubleToLongBits(double)} and matches single-key {@code STATS}.
-     *         The raw-bit hashes can still split a bound those two treat as one value, including distinct
-     *         {@code NaN} payloads. Tracked by
+     *         A {@code double_range} bound's {@code ==} uses {@link Double#compare(double, double)}, which treats
+     *         every {@code NaN} as equal and {@code 0.0} as equal to {@code -0.0}. Single-key {@code STATS} uses
+     *         {@link Double#doubleToLongBits(double)}, which canonicalizes {@code NaN} only, so it matches
+     *         {@code ==} on {@code NaN} and not on a signed zero. The raw-bit hashes can still split distinct
+     *         {@code NaN} payloads that those two treat as one value. Tracked by
      *         <a href="https://github.com/elastic/elasticsearch/issues/167086">#167086</a>.</li>
      * </ul>
      * <p>

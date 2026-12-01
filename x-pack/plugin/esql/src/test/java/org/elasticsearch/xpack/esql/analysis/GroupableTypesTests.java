@@ -255,11 +255,11 @@ public class GroupableTypesTests extends AnalyzerTestCase {
         if (type == DataType.DENSE_VECTOR) {
             return "cannot group by on [dense_vector] type for grouping [f]";
         }
-        return "cannot group by on [" + type.typeName() + "] type for grouping [f]; convert it to a groupable type or drop it";
+        return "cannot group by on [" + type.typeName() + "] type for grouping [f]; use a groupable type or drop it";
     }
 
     private static String dedupError(DataType type) {
-        return "cannot dedup on [" + type.typeName() + "] type for column [f]; convert it to a groupable type or drop it";
+        return "cannot dedup on [" + type.typeName() + "] type for column [f]; use a groupable type or drop it";
     }
 
     private static BlockFactory blockFactory() {

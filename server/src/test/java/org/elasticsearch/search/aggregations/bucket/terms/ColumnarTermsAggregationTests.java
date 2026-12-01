@@ -13,16 +13,23 @@ import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.search.SearchRequestBuilder;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.indices.IndicesRequestCache;
+import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.aggregations.AggregationBuilder;
 import org.elasticsearch.search.aggregations.AggregationBuilders;
 import org.elasticsearch.search.aggregations.bucket.MultiBucketsAggregation;
 import org.elasticsearch.search.aggregations.metrics.Sum;
+import org.elasticsearch.search.builder.SearchSourceBuilder;
+import org.elasticsearch.search.internal.AliasFilter;
+import org.elasticsearch.search.internal.SearchContext;
+import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.test.ESSingleNodeTestCase;
 import org.junit.Before;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -65,6 +72,15 @@ public class ColumnarTermsAggregationTests extends ESSingleNodeTestCase {
             assertFalse(plain.get().hasFailures());
             indicesAdmin().prepareRefresh(COLUMNAR, PLAIN).get();
         }
+    }
+
+    /**
+     * The node of these tests has one processor, and with it a search pool of two threads. A shard is never split in two slices,
+     * as each has to hold more than half of it, so the pool is given the threads for a shard to be split.
+     */
+    @Override
+    protected Settings nodeSettings() {
+        return Settings.builder().put(super.nodeSettings()).put("thread_pool.search.size", 4).build();
     }
 
     private static Settings columnarSettings() {
@@ -240,6 +256,66 @@ public class ColumnarTermsAggregationTests extends ESSingleNodeTestCase {
         final Map<String, Long> expected = nested(PLAIN, outer);
         assertThat(expected.size(), greaterThan(7));
         assertThat(nested(COLUMNAR, outer), equalTo(expected));
+    }
+
+    /**
+     * A field whose segments name all their values in a dictionary has a known cardinality, so its {@code terms} aggregation is
+     * collected by several slices. Those count what a single slice counts, which {@code execution_hint: map} asks for, and what
+     * an ordinary keyword field counts.
+     */
+    public void testCollectionBySeveralSlicesCountsTheSame() throws IOException {
+        final String columnar = "columnar-dictionary";
+        final String plain = "plain-dictionary";
+        // Only the refreshes below make segments. One made in the middle of a bulk could be too small for a dictionary.
+        final Settings columnarSettings = Settings.builder()
+            .put(columnarSettings())
+            .put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), -1)
+            .build();
+        final IndexService indexService = createIndex(columnar, columnarSettings, "@timestamp", "type=date", "kw", "type=keyword");
+        createIndex(plain, plainSettings(), "@timestamp", "type=date", "kw", "type=keyword");
+        // A slice is made of segments, so there are several, and too few for them to be merged.
+        final int batches = randomIntBetween(3, 5);
+        for (int batch = 0; batch < batches; batch++) {
+            final BulkRequestBuilder columnarBulk = client().prepareBulk();
+            final BulkRequestBuilder plainBulk = client().prepareBulk();
+            final int size = randomIntBetween(2000, 4000);
+            for (int doc = 0; doc < size; doc++) {
+                final Map<String, Object> source = new TreeMap<>();
+                source.put("@timestamp", "2024-01-01T00:00:00Z");
+                if (doc % 20 != 0) {
+                    // a batch holds some of the values, so that the dictionaries of the segments differ
+                    source.put("kw", COMMON_VALUES[(batch + doc % 3) % COMMON_VALUES.length]);
+                }
+                columnarBulk.add(prepareIndex(columnar).setSource(source));
+                plainBulk.add(prepareIndex(plain).setSource(source));
+            }
+            assertFalse(columnarBulk.get().hasFailures());
+            assertFalse(plainBulk.get().hasFailures());
+            indicesAdmin().prepareRefresh(columnar, plain).get();
+        }
+
+        final TermsAggregationBuilder terms = AggregationBuilders.terms("t").field("kw");
+        final TermsAggregationBuilder singleSlice = AggregationBuilders.terms("t").field("kw").executionHint("map");
+        assertThat(slices(indexService, terms), greaterThan(1));
+        assertThat(slices(indexService, singleSlice), equalTo(1));
+
+        final Map<String, Long> expected = buckets(plain, terms, false, false);
+        assertThat(expected.size(), equalTo(COMMON_VALUES.length));
+        assertThat(buckets(columnar, singleSlice, false, false), equalTo(expected));
+        assertThat(buckets(columnar, terms, false, false), equalTo(expected));
+    }
+
+    /** The slices that a search with this aggregation alone is collected by, on the only shard of the index. */
+    private int slices(IndexService indexService, AggregationBuilder aggregation) throws IOException {
+        final ShardSearchRequest request = new ShardSearchRequest(
+            indexService.getShard(0).shardId(),
+            System.currentTimeMillis(),
+            AliasFilter.EMPTY
+        );
+        request.source(new SearchSourceBuilder().size(0).aggregation(aggregation));
+        try (SearchContext context = getInstanceFromNode(SearchService.class).createSearchContext(request, SearchService.NO_TIMEOUT)) {
+            return context.searcher().getSlices().length;
+        }
     }
 
     /** Outer key and inner key to doc count. */

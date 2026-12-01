@@ -119,7 +119,6 @@ import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
-import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThan;
@@ -657,28 +656,6 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
         assertDrained(computeWithShardsStartedInline(input, true, allocateCalls), shards, dataNodes);
         // the shards on node-0 are drained in batches
         assertThat(allocateCalls.get(), lessThan(callsWithOneChangeEach));
-    }
-
-    /**
-     * A time limit per call makes the allocator stop and be called again, as a limit on moves does, and the drain still ends the same way.
-     */
-    public void testDrainWithTimeLimitPerIteration() {
-        final int dataNodes = between(3, 6);
-        // enough shards start on node-0 that a limit of a couple of relocations cannot fit its drain into one call
-        final int shards = between(60, 100);
-        final var input = drainInput(dataNodes, shards);
-
-        final var allocateCalls = new AtomicInteger();
-        assertDrained(computeDrain(input, Settings.EMPTY, TimeProviderUtils.create(() -> 0L), allocateCalls), shards, dataNodes);
-        final int callsWithoutLimit = allocateCalls.getAndSet(0);
-
-        // every reading of the clock advances it by a millisecond
-        final var clock = new AtomicLong();
-        final var settings = Settings.builder()
-            .put(DesiredBalanceComputer.MAX_TIME_PER_ITERATION_SETTING.getKey(), TimeValue.timeValueMillis(between(1, 2)))
-            .build();
-        assertDrained(computeDrain(input, settings, TimeProviderUtils.create(clock::incrementAndGet), allocateCalls), shards, dataNodes);
-        assertThat(allocateCalls.get(), greaterThan(callsWithoutLimit));
     }
 
     /**

@@ -12,6 +12,7 @@ package org.elasticsearch.search.vectors;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.xcontent.VectorFormat;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.DenseVectorFieldType;
@@ -37,14 +38,14 @@ import static org.hamcrest.Matchers.containsString;
 public class VectorDataTests extends ESTestCase {
     private static final float DELTA = 1e-5f;
 
-    private static final ToXContent.Params BASE64_PARAMS = new ToXContent.MapParams(Map.of(VectorData.TOXCONTENT_VECTOR_FORMAT, "base64"));
+    private static final ToXContent.Params BASE64_PARAMS = new ToXContent.MapParams(Map.of(VectorFormat.PARAM, "base64"));
 
-    private static final ToXContent.Params ELIDED_PARAMS = new ToXContent.MapParams(Map.of(VectorData.TOXCONTENT_VECTOR_FORMAT, "elided"));
+    private static final ToXContent.Params ELIDED_PARAMS = new ToXContent.MapParams(Map.of(VectorFormat.PARAM, "elided"));
 
     public void testFloatVectorFormats() throws IOException {
         VectorData vector = VectorData.fromFloats(new float[] { 1f, -1.5f });
         assertEquals("[1.0,-1.5]", vectorAsString(vector, ToXContent.EMPTY_PARAMS));
-        assertEquals("[1.0,-1.5]", vectorAsString(vector, new ToXContent.MapParams(Map.of(VectorData.TOXCONTENT_VECTOR_FORMAT, "raw"))));
+        assertEquals("[1.0,-1.5]", vectorAsString(vector, new ToXContent.MapParams(Map.of(VectorFormat.PARAM, "raw"))));
         assertEquals("\"" + encodeToBase64(new float[] { 1f, -1.5f }) + "\"", vectorAsString(vector, BASE64_PARAMS));
         assertEquals("[]", vectorAsString(vector, ELIDED_PARAMS));
     }
@@ -61,7 +62,7 @@ public class VectorDataTests extends ESTestCase {
     }
 
     public void testUnknownVectorFormat() {
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> VectorData.VectorFormat.fromString("bogus"));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> VectorFormat.fromString("bogus"));
         assertThat(e.getMessage(), containsString("[raw, base64, elided]"));
     }
 

@@ -13,6 +13,7 @@ import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.xcontent.VectorFormat;
 import org.elasticsearch.core.Predicates;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
@@ -29,7 +30,6 @@ import org.elasticsearch.search.sort.NestedSortBuilder;
 import org.elasticsearch.search.sort.SortBuilderTests;
 import org.elasticsearch.search.sort.SortBuilders;
 import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
-import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.test.AbstractXContentTestCase;
 import org.elasticsearch.usage.SearchUsage;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
@@ -213,10 +213,13 @@ public class StandardRetrieverBuilderParsingTests extends AbstractXContentTestCa
         var knn = new KnnVectorQueryBuilder("field", new float[] { 0.1f, 42.125f }, 5, 10, null, null, null);
         StandardRetrieverBuilder retriever = new StandardRetrieverBuilder();
         retriever.sortBuilders = List.of(SortBuilders.fieldSort("nested.f").setNestedSort(new NestedSortBuilder("nested").setFilter(knn)));
-        var params = new ToXContent.MapParams(Map.of(VectorData.TOXCONTENT_VECTOR_FORMAT, "elided"));
+        var params = new ToXContent.MapParams(Map.of(VectorFormat.PARAM, "elided"));
         try (XContentBuilder builder = JsonXContent.contentBuilder()) {
             retriever.toXContent(builder, params);
-            assertThat(Strings.toString(builder), not(containsString("42.125")));
+            String json = Strings.toString(builder);
+            assertThat(json, not(containsString("42.125")));
+            assertThat(json, containsString("\"filter\":{\"knn\":{"));
+            assertThat(json, containsString("\"query_vector\":[]"));
         }
     }
 }

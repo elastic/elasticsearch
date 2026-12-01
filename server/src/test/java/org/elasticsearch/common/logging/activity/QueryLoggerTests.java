@@ -13,11 +13,11 @@ import org.elasticsearch.action.search.SearchLogProducer;
 import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.xcontent.VectorFormat;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.ActionLoggingFields;
 import org.elasticsearch.index.ActionLoggingFieldsProvider;
 import org.elasticsearch.logging.Level;
-import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.ToXContent;
@@ -145,7 +145,7 @@ public class QueryLoggerTests extends ESTestCase {
         ArgumentCaptor<ToXContent.Params> params = ArgumentCaptor.forClass(ToXContent.Params.class);
         interceptor.notifySinks(new TestContext(100));
         verify(producer, atLeastOnce()).produce(any(), any(), params.capture());
-        return params.getValue().param(VectorData.TOXCONTENT_VECTOR_FORMAT);
+        return params.getValue().param(VectorFormat.PARAM);
     }
 
     public void testSinkDescriptionNamesTheProducer() {

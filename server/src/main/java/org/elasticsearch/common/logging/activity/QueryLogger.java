@@ -12,13 +12,12 @@ package org.elasticsearch.common.logging.activity;
 import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
+import org.elasticsearch.common.xcontent.VectorFormat;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.ActionLoggingFields;
 import org.elasticsearch.index.ActionLoggingFieldsContext;
 import org.elasticsearch.index.ActionLoggingFieldsProvider;
 import org.elasticsearch.logging.Level;
-import org.elasticsearch.search.vectors.VectorData;
-import org.elasticsearch.search.vectors.VectorData.VectorFormat;
 import org.elasticsearch.xcontent.ToXContent;
 
 import java.util.Map;
@@ -97,7 +96,7 @@ public class QueryLogger<Context extends QueryCaptureContext> extends QuerySink<
 
     /** The params to serialize a query with, so that vectors are written in {@code vectorFormat}. */
     static ToXContent.Params formatParams(VectorFormat vectorFormat) {
-        return new ToXContent.MapParams(Map.of(VectorData.TOXCONTENT_VECTOR_FORMAT, vectorFormat.paramValue()));
+        return new ToXContent.MapParams(Map.of(VectorFormat.PARAM, vectorFormat.paramValue()));
     }
 
     private final ActivityLogProducer<Context> producer;

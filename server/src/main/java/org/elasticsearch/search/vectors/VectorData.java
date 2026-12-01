@@ -14,6 +14,7 @@ import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.common.xcontent.VectorFormat;
 import org.elasticsearch.index.mapper.vectors.DecodedVector;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.ElementType;
@@ -27,55 +28,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Locale;
 import java.util.Objects;
 
 import static org.elasticsearch.common.Strings.format;
 
 public record VectorData(float[] floatVector, byte[] byteVector, String stringVector) implements Writeable, ToXContentFragment {
-
-    public static final String TOXCONTENT_VECTOR_FORMAT = "vector_format";
-
-    /**
-     * How vectors are written by {@link #toXContent}, e.g. when a query is logged.
-     */
-    public enum VectorFormat {
-        /** The vector as it is, float vectors as a JSON array of numbers and byte vectors and encoded strings as strings. */
-        RAW,
-        /** Float vectors as a base64 string of the big endian float bytes, about half the size of the array.
-         * Other vectors are unchanged.
-         * */
-        BASE64,
-        /**
-         * No vector contents at all, for every kind of vector: an empty array for a float vector and an empty string for the rest.
-         * For when the vectors are not wanted, e.g. to keep logged queries small.
-         */
-        ELIDED;
-
-        public String paramValue() {
-            return name().toLowerCase(Locale.ROOT);
-        }
-
-        public static VectorFormat fromString(String value) {
-            try {
-                return valueOf(value.toUpperCase(Locale.ROOT));
-            } catch (IllegalArgumentException e) {
-                throw new IllegalArgumentException(
-                    "unknown vector format [" + value + "], expected one of " + Arrays.toString(paramValues()),
-                    e
-                );
-            }
-        }
-
-        static VectorFormat fromParams(Params params) {
-            String format = params.param(TOXCONTENT_VECTOR_FORMAT);
-            return format == null ? RAW : fromString(format);
-        }
-
-        private static String[] paramValues() {
-            return Arrays.stream(values()).map(VectorFormat::paramValue).toArray(String[]::new);
-        }
-    }
 
     private static final TransportVersion QUERY_VECTOR_BASE64 = TransportVersion.fromName("knn_query_vector_base64");
 

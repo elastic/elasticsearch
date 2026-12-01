@@ -71,6 +71,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.test.MapMatcher.assertMap;
 import static org.elasticsearch.test.MapMatcher.matchesMap;
@@ -199,16 +200,24 @@ public class TSDBIndexingIT extends ESSingleNodeTestCase {
         // index doc beyond range and check failure
         {
             var indexRequest = new IndexRequest("k8s").opType(DocWriteRequest.OpType.CREATE);
-            time = randomBoolean() ? endTime : endTime.plusSeconds(randomIntBetween(1, 99));
+            // The end time of a new backing index already includes the poll interval, so an update only extends it by the time that
+            // has passed since the creation. Keep the timestamp close to the end time so that it is covered soon after.
+            time = randomBoolean() ? endTime : endTime.plusSeconds(randomIntBetween(1, 3));
             indexRequest.source(DOC.replace("$time", formatInstant(time)), XContentType.JSON);
             expectThrows(IndexDocFailureStoreStatus.ExceptionWithFailureStoreStatus.class, () -> client().index(indexRequest).actionGet());
         }
 
-        // Fetch UpdateTimeSeriesRangeService and increment time range of latest backing index:
+        // Fetch UpdateTimeSeriesRangeService and increment time range of latest backing index until it covers the timestamp:
         UpdateTimeSeriesRangeService updateTimeSeriesRangeService = getInstanceFromNode(UpdateTimeSeriesRangeService.class);
-        CountDownLatch latch = new CountDownLatch(1);
-        updateTimeSeriesRangeService.perform(latch::countDown);
-        latch.await();
+        final Instant timestamp = time;
+        assertBusy(() -> {
+            CountDownLatch latch = new CountDownLatch(1);
+            updateTimeSeriesRangeService.perform(latch::countDown);
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+            var response = indicesAdmin().getIndex(new GetIndexRequest(TEST_REQUEST_TIMEOUT).indices(backingIndexName)).actionGet();
+            Instant updatedEndTime = IndexSettings.TIME_SERIES_END_TIME.get(response.getSettings().get(backingIndexName));
+            assertTrue("end time [" + updatedEndTime + "] must be after [" + timestamp + "]", updatedEndTime.isAfter(timestamp));
+        });
 
         // maybe force merge
         if (randomBoolean()) {

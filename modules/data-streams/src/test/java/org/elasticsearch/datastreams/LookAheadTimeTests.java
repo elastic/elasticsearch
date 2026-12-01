@@ -94,6 +94,16 @@ public class LookAheadTimeTests extends ESSingleNodeTestCase {
         );
     }
 
+    public void testLookAheadTimeSettingEqualToTimeSeriesPollIntervalSetting() {
+        // Equal to the default poll interval, which is also the lowest value look_ahead_time accepts
+        var defaultPollInterval = DataStreamsPlugin.TIME_SERIES_POLL_INTERVAL.getDefault(Settings.EMPTY);
+        updateIndexSettings(Settings.builder().put(DataStreamsPlugin.LOOK_AHEAD_TIME.getKey(), defaultPollInterval).build());
+
+        // Equal to an explicitly configured poll interval
+        updateClusterSettings(Settings.builder().put(DataStreamsPlugin.TIME_SERIES_POLL_INTERVAL.getKey(), "3m").build());
+        updateIndexSettings(Settings.builder().put(DataStreamsPlugin.LOOK_AHEAD_TIME.getKey(), "3m").build());
+    }
+
     public void testLookAheadTimeSettingHigherThanTimeSeriesPollIntervalSetting() {
         var clusterSettings = Settings.builder().put(DataStreamsPlugin.TIME_SERIES_POLL_INTERVAL.getKey(), "10m").build();
         updateClusterSettings(clusterSettings);

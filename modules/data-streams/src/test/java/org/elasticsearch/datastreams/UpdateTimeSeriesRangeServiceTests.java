@@ -326,7 +326,8 @@ public class UpdateTimeSeriesRangeServiceTests extends ESTestCase {
         Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
         Instant start = now.minus(90, ChronoUnit.MINUTES);
         Instant end = now.plus(40, ChronoUnit.MINUTES);
-        final var projectIds = randomList(1, TIME_SERIES_POLL_INTERVAL_DEFAULT, ESTestCase::randomProjectIdOrDefault);
+        // At least two projects with distinct ids, so we can detect an updater that stops after the first project
+        final var projectIds = randomList(2, 3, ESTestCase::randomUniqueProjectId);
         final var builder = ClusterState.builder(ClusterState.EMPTY_STATE);
         for (ProjectId projectId : projectIds) {
             builder.putProjectMetadata(
@@ -351,16 +352,22 @@ public class UpdateTimeSeriesRangeServiceTests extends ESTestCase {
         instance.scheduleTask();
         assertThat(instance.pollInterval, equalTo(TimeValue.timeValueMinutes(TIME_SERIES_POLL_INTERVAL_DEFAULT)));
         assertThat(instance.job.toString(), containsString(TIME_SERIES_POLL_INTERVAL_DEFAULT + "m"));
-        instance.setPollInterval(TimeValue.timeValueMinutes(1));
-        assertThat(instance.pollInterval, equalTo(TimeValue.timeValueMinutes(1)));
-        assertThat(instance.job.toString(), containsString("1m"));
+        // Use an interval that differs from the default, otherwise the test passes even if the job is not rescheduled.
+        TimeValue newPollInterval = TimeValue.timeValueMinutes(TIME_SERIES_POLL_INTERVAL_DEFAULT + 4);
+        var originalJob = instance.job;
+        instance.setPollInterval(newPollInterval);
+        assertThat(instance.pollInterval, equalTo(newPollInterval));
+        assertThat(instance.job, not(sameInstance(originalJob)));
+        assertThat(instance.job.toString(), containsString(newPollInterval.getStringRep()));
+        assertThat(instance.job.toString(), not(containsString(TIME_SERIES_POLL_INTERVAL_DEFAULT + "m")));
     }
 
     public void testUpdatePollIntervalUnscheduled() {
         assertThat(instance.pollInterval, equalTo(TimeValue.timeValueMinutes(TIME_SERIES_POLL_INTERVAL_DEFAULT)));
         assertThat(instance.job, nullValue());
-        instance.setPollInterval(TimeValue.timeValueMinutes(1));
-        assertThat(instance.pollInterval, equalTo(TimeValue.timeValueMinutes(1)));
+        TimeValue newPollInterval = TimeValue.timeValueMinutes(TIME_SERIES_POLL_INTERVAL_DEFAULT + 4);
+        instance.setPollInterval(newPollInterval);
+        assertThat(instance.pollInterval, equalTo(newPollInterval));
         assertThat(instance.job, nullValue());
     }
 

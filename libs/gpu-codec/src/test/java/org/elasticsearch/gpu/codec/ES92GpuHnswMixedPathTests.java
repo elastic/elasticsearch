@@ -19,7 +19,9 @@ import org.apache.lucene.tests.index.BaseKnnVectorsFormatTestCase;
 import org.apache.lucene.tests.util.TestUtil;
 import org.elasticsearch.common.logging.LogConfigurator;
 import org.elasticsearch.gpu.CuVSGPUSupport;
+import org.elasticsearch.test.junit.runner.ESRandomizedRunner;
 import org.junit.BeforeClass;
+import org.junit.runner.RunWith;
 
 import java.io.IOException;
 import java.util.Random;
@@ -32,6 +34,7 @@ import static org.elasticsearch.gpu.codec.ES92GpuHnswVectorsFormat.DEFAULT_MAX_C
  * forcing a mix of GPU and CPU fallback paths across flush calls within the same index.
  * Requires a GPU — skipped on non-GPU nodes.
  */
+@RunWith(ESRandomizedRunner.class)
 public class ES92GpuHnswMixedPathTests extends BaseKnnVectorsFormatTestCase {
 
     static {

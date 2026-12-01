@@ -274,11 +274,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testSourceRelocationAndTargetRestart
   issue: https://github.com/elastic/elasticsearch/issues/153173
-- class: org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingServiceIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testCacheIsWarmedBeforeSearchShardRecoveryWhenVBCCGetsUploaded
-  issue: https://github.com/elastic/elasticsearch/issues/153406
 - class: org.elasticsearch.xpack.transform.transforms.TransformIndexerStateTests
   tasks:
   - :x-pack:plugin:transform:test
@@ -656,11 +651,6 @@ tests:
   tasks:
   - :server:internalClusterTest
   issue: https://github.com/elastic/elasticsearch/issues/167818
-- class: org.elasticsearch.xpack.inference.services.nvidia.NvidiaServiceTests
-  tasks:
-  - :x-pack:plugin:inference:test
-  method: testInfer_StreamRequest_ErrorResponse
-  issue: https://github.com/elastic/elasticsearch/issues/167825
 - class: org.elasticsearch.search.KnnSearchIT
   tasks:
   - :server:internalClusterTest
@@ -681,3 +671,18 @@ tests:
   - :x-pack:plugin:stateless:javaRestTest
   method: testBasicIndexAndSearchVectors
   issue: https://github.com/elastic/elasticsearch/issues/168015
+- class: org.elasticsearch.xpack.inference.integration.CCMServiceIT
+  tasks:
+  - :x-pack:plugin:inference:internalClusterTest
+  method: testDisableCCM_RemovesAuthorizationTask
+  issue: https://github.com/elastic/elasticsearch/issues/155579
+- class: org.elasticsearch.xpack.esql.type.MultiTypeEsFieldMemoryTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testCompactMultiTypeEsFieldIsAtLeastTenTimesSmallerThanLegacy
+  issue: https://github.com/elastic/elasticsearch/issues/168217
+- class: org.elasticsearch.xpack.esql.type.MultiTypeEsFieldMemoryTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testCompactInvalidMappedFieldIsAtLeastTenTimesSmallerThanLegacy
+  issue: https://github.com/elastic/elasticsearch/issues/168219

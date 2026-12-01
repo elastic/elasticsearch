@@ -28,7 +28,9 @@ import org.apache.lucene.tests.index.BaseKnnVectorsFormatTestCase;
 import org.apache.lucene.tests.util.TestUtil;
 import org.elasticsearch.common.logging.LogConfigurator;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
+import org.elasticsearch.test.junit.runner.ESRandomizedRunner;
 import org.junit.AssumptionViolatedException;
+import org.junit.runner.RunWith;
 
 import java.io.IOException;
 import java.util.stream.Stream;
@@ -37,6 +39,7 @@ import static org.apache.lucene.index.VectorSimilarityFunction.DOT_PRODUCT;
 import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.hasEntry;
 
+@RunWith(ESRandomizedRunner.class)
 public class ES93FlatVectorFormatTests extends BaseKnnVectorsFormatTestCase {
 
     static {

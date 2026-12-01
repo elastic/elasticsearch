@@ -2449,33 +2449,48 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
     }
 
     /**
-     * PROMQL is rewritten into a TS aggregate before verification, so LOAD_ALL rejects it via the shared load-mode check - which names
-     * the mode the user asked for - as well as via the allow-list.
-     */
-    /**
      * With two groupings of the same name the last wins, and the aggregates refer to it. When the last is an unmapped field, which is
      * not resolved until the unmapped fields are, the aggregates used to bind to the first one, that the aggregate then drops.
      */
     public void testStatsGroupingTwiceByTheSameNameResolvesToTheLastWhenItIsUnmapped() {
+        assertAggregatesReferToTheGrouping("FROM test | STATS x = MAX(emp_no), y = COUNT(x) BY x = emp_no, x = does_not_exist", "x", 1);
+    }
+
+    /** Another unmapped grouping between the two of the same name does not change which of them the aggregates refer to. */
+    public void testStatsGroupingTwiceByTheSameNameWithAnotherUnmappedGroupingInBetween() {
+        String query = "FROM test | STATS y = COUNT(x), z = COUNT(w) BY x = emp_no, w = does_not_exist, x = does_not_exist2";
+        assertAggregatesReferToTheGrouping(query, "x", 2);
+        assertAggregatesReferToTheGrouping(query, "w", 1);
+    }
+
+    /** The mirror of the first: the last grouping of the name is mapped, and the first is unmapped. */
+    public void testStatsGroupingTwiceByTheSameNameResolvesToTheLastWhenTheFirstIsUnmapped() {
+        assertAggregatesReferToTheGrouping("FROM test | STATS y = COUNT(x) BY x = does_not_exist, x = emp_no", "x", 1);
+    }
+
+    /** Analyzes the query under each mode, and checks that every reference to {@code name} in the aggregates is to the given grouping. */
+    private void assertAggregatesReferToTheGrouping(String query, String name, int grouping) {
         for (String mode : new String[] { "nullify", "load" }) {
-            LogicalPlan plan = test().statement(
-                "SET unmapped_fields=\"" + mode + "\"; FROM test | STATS x = MAX(emp_no), y = COUNT(x) BY x = emp_no, x = does_not_exist"
-            );
-            Aggregate aggregate = as(plan.collect(Aggregate.class).getFirst(), Aggregate.class);
-            NameId last = as(aggregate.groupings().get(1), Alias.class).id();
+            LogicalPlan plan = test().statement("SET unmapped_fields=\"" + mode + "\"; " + query);
+            Aggregate aggregate = plan.collect(Aggregate.class).getFirst();
+            NameId expected = as(aggregate.groupings().get(grouping), Alias.class).id();
             List<NameId> referenced = new ArrayList<>();
             for (NamedExpression expression : aggregate.aggregates()) {
                 expression.forEachDown(ReferenceAttribute.class, reference -> {
-                    if (reference.name().equals("x")) {
+                    if (reference.name().equals(name)) {
                         referenced.add(reference.id());
                     }
                 });
             }
             assertThat(mode, referenced.isEmpty(), is(false));
-            assertThat(mode, referenced, everyItem(equalTo(last)));
+            assertThat(mode, referenced, everyItem(equalTo(expected)));
         }
     }
 
+    /**
+     * PROMQL is rewritten into a TS aggregate before verification, so LOAD_ALL rejects it via the shared load-mode check - which names
+     * the mode the user asked for - as well as via the allow-list.
+     */
     public void testLoadAllModeRejectsPromQl() {
         test().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
             .statementError(

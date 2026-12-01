@@ -327,7 +327,7 @@ Refer to [DLS in Search Applications](/reference/search-connectors/es-dls-e2e-gu
 Advanced sync rules are not available for this content crawler in the present version.
 
 
-### Content crawler Client operations [es-connectors-exchange-server-client-connector-client-operations]
+### Content crawler client operations [es-connectors-exchange-server-client-connector-client-operations]
 
 
 #### End-to-end Testing [es-connectors-exchange-server-client-end-to-end-testing]

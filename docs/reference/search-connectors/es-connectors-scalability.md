@@ -4,7 +4,7 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-scalability.html
 ---
 
-# Content crawler Scalability [es-connectors-scalability]
+# Content crawler scalability [es-connectors-scalability]
 
 :::{include} _snippets/content-crawlers-rename-note.md
 :::

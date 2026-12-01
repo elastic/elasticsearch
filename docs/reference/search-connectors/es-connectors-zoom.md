@@ -282,7 +282,7 @@ This content crawler also supports [incremental syncs](/reference/search-connect
 Advanced sync rules are not available for this content crawler in the present version.
 
 
-### Content crawler Client operations [es-connectors-zoom-client-connector-connector-client-operations]
+### Content crawler client operations [es-connectors-zoom-client-connector-connector-client-operations]
 
 
 #### End-to-end Testing [es-connectors-zoom-client-connector-end-to-end-testing]

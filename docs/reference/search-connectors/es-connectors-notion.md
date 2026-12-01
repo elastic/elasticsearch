@@ -451,7 +451,7 @@ In this example the `filter` object syntax for `database_query_filters` is defin
 
 
 
-### Content crawler Client operations [es-connectors-notion-client-connector-connector-client-operations]
+### Content crawler client operations [es-connectors-notion-client-connector-connector-client-operations]
 
 
 #### End-to-end Testing [es-connectors-notion-client-connector-end-to-end-testing]

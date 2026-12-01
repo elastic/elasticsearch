@@ -254,7 +254,7 @@ This content crawler currently does not support [incremental syncs](/reference/s
 Advanced sync rules are not available for this content crawler in the present version.
 
 
-## Content crawler Client operations [es-connectors-graphql-connector-connector-client-operations]
+## Content crawler client operations [es-connectors-graphql-connector-connector-client-operations]
 
 
 ### End-to-end Testing [es-connectors-graphql-connector-end-to-end-testing]

@@ -121,7 +121,7 @@ The content crawler syncs the following objects and entities:
 Advanced sync rules are not available for this content crawler in the present version.
 
 
-## Content crawler Client operations [es-connectors-opentext-documentum-connector-connector-client-operations]
+## Content crawler client operations [es-connectors-opentext-documentum-connector-connector-client-operations]
 
 
 ### End-to-end Testing [es-connectors-opentext-documentum-connector-end-to-end-testing]

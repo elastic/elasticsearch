@@ -308,7 +308,7 @@ Provide at least one of the following: `key_pattern` or `type`, or both.
 % NOTCONSOLE
 
 
-## Content crawler Client operations [es-connectors-redis-connector-connector-client-operations]
+## Content crawler client operations [es-connectors-redis-connector-connector-client-operations]
 
 
 ### End-to-end Testing [es-connectors-redis-connector-end-to-end-testing]

@@ -17,11 +17,9 @@ import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.index.IndexRequestBuilder;
-import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
-import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
@@ -30,16 +28,15 @@ import org.elasticsearch.core.RestApiVersion;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
-import org.elasticsearch.rest.AbstractRestChannel;
-import org.elasticsearch.rest.ChunkedRestResponseBodyPart;
 import org.elasticsearch.rest.RestController;
 import org.elasticsearch.rest.RestRequest;
-import org.elasticsearch.rest.RestResponse;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.sort.SortOrder;
-import org.elasticsearch.test.rest.FakeRestRequest;
-import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.json.JsonXContent;
+import org.elasticsearch.xpack.core.security.authc.Authentication;
+import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
+import org.elasticsearch.xpack.core.security.authc.support.AuthenticationContextSerializer;
+import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
 import org.junit.After;
@@ -61,6 +58,7 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_OFFSET_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_SEQ_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_SIZE_FIELD;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_HEADERS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ID_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_STATUS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_PAGES;
@@ -143,6 +141,62 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             offset += ((Number) page.get(PAGE_SIZE_FIELD)).intValue();
         }
         assertThat(offset, equalTo((long) docCount));
+    }
+
+    /**
+     * The security headers of the user who starts the query are stored with the stream, as an async query stores them with its
+     * result. A later request for the stream is checked against them. Only the security headers are stored.
+     * <p>
+     * The queries differ in what they produce: rows, no rows, and rows that need no index.
+     */
+    public void testStoredStreamHasTheOwner() throws Exception {
+        int docCount = indexDocs();
+        Authentication owner = Authentication.newRealmAuthentication(
+            new User("owner", "role"),
+            new Authentication.RealmRef("realm", "file", "node")
+        );
+        // The security plugin is not loaded in this cluster, so the authentication is put into the request as it would do it.
+        // EsqlStreamSecurityIT does the same with the security plugin and real users.
+        Client asOwner = client().filterWithHeader(
+            Map.of(AuthenticationField.AUTHENTICATION_KEY, owner.encode(), "not-a-security-header", "is not stored")
+        );
+
+        for (String query : List.of(
+            "FROM " + SOURCE_INDEX + " | LIMIT " + docCount,
+            "FROM " + SOURCE_INDEX + " | WHERE value < 0",
+            "FROM " + SOURCE_INDEX + " | LIMIT 0",
+            "ROW a = 1"
+        )) {
+            StreamOptions.Store store = randomFrom(StreamOptions.Store.OVERFLOW, StreamOptions.Store.ALL);
+            List<String> lines = executeStream(
+                asOwner,
+                client(),
+                internalCluster().getInstance(EscfBulkService.class),
+                EsqlQueryRequest.syncEsqlQueryRequest(query),
+                unlimited(store)
+            );
+
+            String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
+            assertNotNull("the first line must carry the stream id of [" + query + "]", streamId);
+            assertBusy(() -> assertThat(getMetadataDocument(streamId).get(STREAM_STATUS), equalTo("COMPLETE")));
+            Map<String, Object> storedHeaders = parseJson((String) getMetadataDocument(streamId).get(STREAM_HEADERS));
+            assertThat(query, storedHeaders.keySet(), equalTo(Set.of(AuthenticationField.AUTHENTICATION_KEY)));
+            Authentication stored = AuthenticationContextSerializer.decode(
+                (String) storedHeaders.get(AuthenticationField.AUTHENTICATION_KEY)
+            );
+            assertThat(query, stored, equalTo(owner));
+        }
+    }
+
+    /** A request without an authentication, as with security off, stores a stream without an owner. */
+    public void testStoredStreamWithoutAnOwner() throws Exception {
+        int docCount = indexDocs();
+
+        List<String> lines = executeStream("FROM " + SOURCE_INDEX + " | LIMIT " + docCount, unlimited(StreamOptions.Store.ALL));
+
+        String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
+        assertBusy(() -> assertThat(getMetadataDocument(streamId).get(STREAM_STATUS), equalTo("COMPLETE")));
+        assertThat(parseJson((String) getMetadataDocument(streamId).get(STREAM_HEADERS)), equalTo(Map.of()));
     }
 
     public void testStoreOverflow() throws Exception {
@@ -322,47 +376,27 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
 
     private List<String> executeStream(Client storeClient, EscfBulkService bulks, EsqlQueryRequest queryRequest, StreamOptions options)
         throws IOException {
-        PlainActionFuture<RestResponse> responseFuture = new PlainActionFuture<>();
-        var channel = new AbstractRestChannel(new FakeRestRequest(), true) {
-            @Override
-            public void sendResponse(RestResponse response) {
-                responseFuture.onResponse(response);
-            }
-        };
-        var listener = new EsqlStreamResponseListener(
-            channel,
-            client().threadPool().getThreadContext(),
-            storeClient,
-            ProjectId.DEFAULT,
-            bulks,
-            internalCluster().getInstance(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST),
-            options,
-            EsqlQueryRequest.DEFAULT_KEEP_ALIVE
-        );
-        client().execute(
-            EsqlStreamQueryAction.INSTANCE,
-            new EsqlStreamQueryRequest(queryRequest, listener.resultStreamListener(), false, listener::setPreHeaderFailureFooter),
-            listener
-        );
-        try (RestResponse response = safeGet(responseFuture)) {
-            return drain(response);
-        }
+        return executeStream(client(), storeClient, bulks, queryRequest, options);
     }
 
-    private static List<String> drain(RestResponse response) throws IOException {
-        List<String> lines = new ArrayList<>();
-        ChunkedRestResponseBodyPart part = response.chunkedContent();
-        while (true) {
-            while (part.isPartComplete() == false) {
-                lines.addAll(part.encodeChunk(1024, BytesRefRecycler.NON_RECYCLING_INSTANCE).utf8ToString().lines().toList());
-            }
-            if (part.isLastPart()) {
-                return lines;
-            }
-            PlainActionFuture<ChunkedRestResponseBodyPart> next = new PlainActionFuture<>();
-            part.getNextPart(next);
-            part = safeGet(next);
-        }
+    /**
+     * @param queryClient the client that runs the query, which carries the headers of the user who starts it
+     */
+    private List<String> executeStream(
+        Client queryClient,
+        Client storeClient,
+        EscfBulkService bulks,
+        EsqlQueryRequest queryRequest,
+        StreamOptions options
+    ) throws IOException {
+        return StreamQueryTestUtils.executeStreamRequestOverRest(
+            queryClient,
+            storeClient,
+            bulks,
+            internalCluster().getInstance(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST),
+            queryRequest,
+            options
+        );
     }
 
     private Map<String, Object> getMetadataDocument(String id) {

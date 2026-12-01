@@ -95,6 +95,18 @@ public class SearchRecoveryTimeoutCalculationService {
         Setting.Property.Dynamic
     );
 
+    /// How long a shard relocating from a source that is not shutting down may still warm once the grace deadline of a shutting-down node
+    /// has passed. We want to give at least few seconds to such shards, since our calculation is a heuristic and may be inadequate.
+    /// Timing them out may be too aggressive.
+    public static final Setting<TimeValue> OFFLINE_WARMING_OTHER_NODE_SHUTDOWN_GRACE_ELAPSED_TIMEOUT_SETTING = Setting.timeSetting(
+        SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME
+            + ".recovery_warming_other_node_shutdown_grace_elapsed_timeout",
+        TimeValue.timeValueSeconds(5),
+        TimeValue.ZERO,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
     private final RelocationSourceShutdownTimeouts relocationSourceShutdownTimeouts;
     private final RelocationOtherNodeShutdownTimeouts relocationOtherNodeShutdownTimeouts;
     private volatile TimeValue searchRecoveryWarmingRelocationTimeout;

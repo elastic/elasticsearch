@@ -35,6 +35,7 @@ public class RelocationOtherNodeShutdownTimeouts {
     private final ThreadPool threadPool;
     private volatile TimeValue searchRecoveryWarmingRelocationWithShutdownTimeout;
     private volatile boolean shareSlotsWithShuttingDownNodes;
+    private volatile TimeValue graceElapsedTimeout;
 
     public RelocationOtherNodeShutdownTimeouts(
         TargetRelocationSlotsEstimator targetRelocationSlotsEstimator,
@@ -52,6 +53,10 @@ public class RelocationOtherNodeShutdownTimeouts {
         clusterSettings.initializeAndWatch(
             SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_SHARE_SLOTS_WITH_SHUTTING_DOWN_NODES_SETTING,
             value -> this.shareSlotsWithShuttingDownNodes = value
+        );
+        clusterSettings.initializeAndWatch(
+            SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_OTHER_NODE_SHUTDOWN_GRACE_ELAPSED_TIMEOUT_SETTING,
+            value -> this.graceElapsedTimeout = value
         );
     }
 
@@ -93,7 +98,11 @@ public class RelocationOtherNodeShutdownTimeouts {
         // Use the deadline with the smallest equal share: as a heuristic, it is the one this shard is the most likely to delay.
         final var tightestDeadline = Collections.min(graceDeadlines, comparingDouble(GraceDeadline::waitMs));
         if (tightestDeadline.remainingMs() == 0) {
-            return new SearchRecoveryTimeout(TimeValue.ZERO, TimeoutContext.RELOCATION_SOURCE_NOT_SHUTTING_DOWN_SHUTDOWN_GRACE_ELAPSED);
+            // the equal share is a heuristic, so give the shard a short time instead of ending the wait at once
+            return new SearchRecoveryTimeout(
+                graceElapsedTimeout,
+                TimeoutContext.RELOCATION_SOURCE_NOT_SHUTTING_DOWN_SHUTDOWN_GRACE_ELAPSED
+            );
         }
         // The previous share may come from another deadline. That is fine: the extension is capped by the share of the tightest one.
         final double waitMs;

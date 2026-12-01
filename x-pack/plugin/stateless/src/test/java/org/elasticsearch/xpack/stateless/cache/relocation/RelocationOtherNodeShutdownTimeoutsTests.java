@@ -43,6 +43,11 @@ public class RelocationOtherNodeShutdownTimeoutsTests extends ESTestCase {
     private static final TimeValue PLAIN_TIMEOUT =
         SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_TIMEOUT_RELOCATION_WITH_SHUTDOWN_SETTING.getDefault(Settings.EMPTY);
 
+    private static final TimeValue GRACE_ELAPSED_TIMEOUT =
+        SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_OTHER_NODE_SHUTDOWN_GRACE_ELAPSED_TIMEOUT_SETTING.getDefault(
+            Settings.EMPTY
+        );
+
     /// Each grace deadline is checked with the shards due by it. Node A has 1 relocating shard and 4s left, node B 5 relocating shards and
     /// 8s left, the limit is 2 concurrent relocations. A's deadline is shared by this shard and A's shard, which fit in the 2 slots, so A
     /// gives `4s / 2 * 2 = 4s`. B's deadline is shared by this shard and the 6 relocating ones, so B gives `8s / 7 * 2 ≈ 2.3s`. The
@@ -66,19 +71,19 @@ public class RelocationOtherNodeShutdownTimeoutsTests extends ESTestCase {
             // equal share for the late node deadline: 8s / (1 + 5 + 1) recoveries, for 2 slots
             assertThat(plan.timeout().millis(), equalTo(Math.round(8000 / 7.0 * 2)));
 
-            // once the early deadline has passed its shard may still be queued for a slot, so the wait is over
+            // once the early deadline has passed its shard may still be queued for a slot, so only the short grace-elapsed timeout is left
             threadPool.setCurrentTimeInMillis(shutdownStartedAtMillis + 6500);
             final var afterEarlyDeadline = timeouts.timeout(state, RELOCATION_TARGET_NODE, null);
             assertThat(
                 afterEarlyDeadline.timeoutContext(),
                 equalTo(TimeoutContext.RELOCATION_SOURCE_NOT_SHUTTING_DOWN_SHUTDOWN_GRACE_ELAPSED)
             );
-            assertThat(afterEarlyDeadline.timeout().millis(), equalTo(0L));
+            assertThat(afterEarlyDeadline.timeout(), equalTo(GRACE_ELAPSED_TIMEOUT));
         }
     }
 
     /// The warming cap does not free a slot: once the deadline of a shutting-down node has passed, its relocations may still be queued
-    /// for the slots of the target, so the wait is over, instead of getting the renewable plain timeout. When all the recoveries fit in
+    /// for the slots of the target, so only the short grace-elapsed timeout is left, instead of getting the renewable plain timeout. When all the recoveries fit in
     /// the slots, nobody is queued, and the plain timeout stays.
     public void testStopsWaitingOnceThePassedDeadlineRelocationsAreStillQueued() {
         try (var threadPool = new FakeTimeThreadPool(getTestName(), randomNonNegativeLong() / 2)) {
@@ -93,7 +98,7 @@ public class RelocationOtherNodeShutdownTimeoutsTests extends ESTestCase {
             // 3 relocating shards and this one do not fit in the 2 slots
             final var queued = timeouts.timeout(relocationWithOtherNodeShuttingDown(3, index, now), RELOCATION_TARGET_NODE, null);
             assertThat(queued.timeoutContext(), equalTo(TimeoutContext.RELOCATION_SOURCE_NOT_SHUTTING_DOWN_SHUTDOWN_GRACE_ELAPSED));
-            assertThat(queued.timeout().millis(), equalTo(0L));
+            assertThat(queued.timeout(), equalTo(GRACE_ELAPSED_TIMEOUT));
             assertThat(queued.extendable(), is(false));
 
             // 1 relocating shard and this one fit in the 2 slots
@@ -458,7 +463,8 @@ public class RelocationOtherNodeShutdownTimeoutsTests extends ESTestCase {
                 ConcurrentRebalanceAllocationDecider.CLUSTER_ROUTING_ALLOCATION_CLUSTER_CONCURRENT_REBALANCE_SETTING,
                 SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_TIMEOUT_RELOCATION_WITH_SHUTDOWN_SETTING,
                 SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_GRACE_PERIOD_CAP_SETTING,
-                SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_SHARE_SLOTS_WITH_SHUTTING_DOWN_NODES_SETTING
+                SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_SHARE_SLOTS_WITH_SHUTTING_DOWN_NODES_SETTING,
+                SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_OTHER_NODE_SHUTDOWN_GRACE_ELAPSED_TIMEOUT_SETTING
             )
         );
         final var clusterSettings = new ClusterSettings(settings, registeredSettings);

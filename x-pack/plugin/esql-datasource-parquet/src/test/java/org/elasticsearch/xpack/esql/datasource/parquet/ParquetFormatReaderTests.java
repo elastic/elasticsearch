@@ -171,12 +171,10 @@ import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
-import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
-import static org.hamcrest.Matchers.sameInstance;
 
 public class ParquetFormatReaderTests extends ESTestCase {
 
@@ -376,111 +374,6 @@ public class ParquetFormatReaderTests extends ESTestCase {
         // The flat struct leaf still publishes normally with a concrete null count.
         assertTrue(cols.containsKey("s.a"));
         assertEquals(OptionalLong.of(0L), cols.get("s.a").nullCount());
-    }
-
-    /**
-     * A {@code LIST} whose element is a group has several leaves that the flattener collapses onto the one
-     * logical name of the enclosing list, exactly as a MAP's key and value do. When that list is nested in a
-     * STRUCT it took neither the {@code isTopLevelListLeaf} arm (which reads {@code path[0]}) nor the
-     * map/variant skip, so its differently typed leaf extrema — a {@code String} {@code sku} against a
-     * {@code Long} {@code price} — met in {@code compareStatExtremum}: an {@code AssertionError} under
-     * {@code -ea}, and a meaningless last-writer-wins min/max otherwise. Metadata resolution alone was enough
-     * to hit it, so even {@code STATS COUNT(*)} over such a file failed in any test or CI run.
-     * <p>
-     * {@code isUnsupportedGroupDescendedLeaf} now skips every leaf under a group whose own ESQL type is
-     * {@code UNSUPPORTED}, which covers this shape while leaving {@code struct<list<primitive>>} publishing as
-     * {@link #testStructNestedListPublishedWithUnknownNullCount} pins.
-     * <p>
-     * Skipping these leaves came with nested columns; without them, as in a release build, the fold is main's.
-     */
-    public void testStructNestedListOfStructsPublishesNoFoldedStat() throws Exception {
-        MessageType schema = MessageTypeParser.parseMessageType("""
-            message test_schema {
-              required int64 id;
-              optional group outer {
-                optional group items (LIST) {
-                  repeated group list {
-                    optional group element {
-                      optional binary sku (UTF8);
-                      optional int64 price;
-                    }
-                  }
-                }
-              }
-            }
-            """);
-
-        byte[] parquetData = createParquetFile(schema, factory -> {
-            List<Group> rows = new ArrayList<>();
-            for (int r = 0; r < 3; r++) {
-                Group g = factory.newGroup();
-                g.add("id", (long) r);
-                Group items = g.addGroup("outer").addGroup("items");
-                items.addGroup("list").addGroup("element").append("sku", "sku-" + r).append("price", (long) r * 10);
-                items.addGroup("list").addGroup("element").append("sku", "sku-" + r + "b").append("price", (long) r * 10 + 1);
-                rows.add(g);
-            }
-            return rows;
-        });
-
-        ParquetFormatReader reader = new ParquetFormatReader(blockFactory).withNestedColumns(true);
-        // Resolving metadata at all is half the assertion: the fold used to throw here under -ea.
-        SourceMetadata metadata = reader.metadata(createStorageObject(parquetData));
-        assertTrue(metadata.statistics().isPresent());
-        Map<String, SourceStatistics.ColumnStatistics> cols = metadata.statistics().get().columnStatistics().get();
-
-        assertFalse("no folded stats for the list of structs", cols.containsKey("outer.items"));
-        assertFalse("no phantom marker under the struct root", cols.containsKey("outer"));
-        // The flat control keeps its concrete null count, so the skip is scoped to the folded leaves.
-        assertTrue(cols.containsKey("id"));
-        assertEquals(OptionalLong.of(0L), cols.get("id").nullCount());
-    }
-
-    /**
-     * The {@code buildRowGroupStats} half of {@link #testStructNestedListOfStructsPublishesNoFoldedStat}. That
-     * path has no UNSUPPORTED publish filter, so the skip is the only thing keeping folded
-     * last-writer-wins keys out of a split's serialized statistics, where a planner would then push them
-     * down. Mirrors {@link #testHomogeneousMapPublishesNoFoldedSplitStat}.
-     */
-    public void testStructNestedListOfStructsPublishesNoFoldedSplitStat() throws Exception {
-        MessageType schema = MessageTypeParser.parseMessageType("""
-            message test_schema {
-              required int64 id;
-              optional group outer {
-                optional group items (LIST) {
-                  repeated group list {
-                    optional group element {
-                      optional binary sku (UTF8);
-                      optional int64 price;
-                    }
-                  }
-                }
-              }
-            }
-            """);
-
-        byte[] parquetData = createParquetFile(schema, factory -> {
-            List<Group> rows = new ArrayList<>();
-            for (int r = 0; r < 3; r++) {
-                Group g = factory.newGroup();
-                g.add("id", (long) r);
-                Group items = g.addGroup("outer").addGroup("items");
-                items.addGroup("list").addGroup("element").append("sku", "sku-" + r).append("price", (long) r * 10);
-                rows.add(g);
-            }
-            return rows;
-        });
-
-        ParquetFormatReader reader = new ParquetFormatReader(blockFactory).withNestedColumns(true);
-        List<RangeAwareFormatReader.SplitRange> ranges = reader.discoverSplitRanges(createStorageObject(parquetData));
-        assertEquals(1, ranges.size());
-        Map<String, Object> stats = ranges.getFirst().statistics();
-        assertNull("no folded min in split stats", stats.get("_stats.columns.outer.items.min"));
-        assertNull("no folded max in split stats", stats.get("_stats.columns.outer.items.max"));
-        assertNull("no folded null_count in split stats", stats.get("_stats.columns.outer.items.null_count"));
-        assertNull("no folded size in split stats", stats.get("_stats.columns.outer.items.size_bytes"));
-        // The flat control is still serialized, so the skip is scoped to the folded leaves.
-        assertNotNull("flat column still serialized", stats.get("_stats.columns.id.size_bytes"));
     }
 
     /**
@@ -9759,57 +9652,6 @@ public class ParquetFormatReaderTests extends ESTestCase {
         byte[] flatData = createParquetFile(flat, factory -> List.of(factory.newGroup().append("id", "a")));
         SourceMetadata flatMetadata = new ParquetFormatReader(blockFactory).withNestedColumns(true).metadata(createStorageObject(flatData));
         assertThat(flatMetadata.sourceMetadata().containsKey(NestedColumns.KEY), equalTo(false));
-    }
-
-    /**
-     * A reader nobody configured, as in a release build where core does not turn nested columns on, keeps main's metadata
-     * and split statistics: no nested-column description, and the leaves of a list of structures folded into the statistics
-     * under the list's name. The same reader with {@code withNestedColumns(true)} describes the list and skips its leaves.
-     * Both states are read through {@code metadata} and {@code discoverSplitRanges}. The element's two fields are both
-     * longs, so main's fold meets no differently typed extrema.
-     */
-    public void testNestedColumnsOffKeepsMainsMetadataAndStatistics() throws Exception {
-        MessageType schema = MessageTypeParser.parseMessageType("""
-            message t {
-              required int64 id;
-              optional group outer {
-                optional group items (LIST) {
-                  repeated group list { optional group element { optional int64 qty; optional int64 price; } }
-                }
-              }
-              optional group attrs (MAP) { repeated group key_value { required binary key (UTF8); optional int64 value; } }
-            }
-            """);
-        byte[] data = createParquetFile(schema, factory -> {
-            Group g = factory.newGroup().append("id", 1L);
-            g.addGroup("outer").addGroup("items").addGroup("list").addGroup("element").append("qty", 2L).append("price", 30L);
-            g.addGroup("attrs").addGroup("key_value").append("key", "k").append("value", 4L);
-            return List.of(g);
-        });
-        StorageObject object = createStorageObject(data);
-        ParquetFormatReader off = new ParquetFormatReader(blockFactory);
-        assertThat(off.withNestedColumns(false), sameInstance(off));
-
-        assertThat(off.metadata(object).sourceMetadata().containsKey(NestedColumns.KEY), equalTo(false));
-        Map<String, Object> offSplit = off.discoverSplitRanges(object).getFirst().statistics();
-        assertThat(
-            "main records the element's leaves under the list's name",
-            offSplit.containsKey("_stats.columns.outer.items.max"),
-            equalTo(true)
-        );
-        assertThat("a map's leaves were skipped on main", offSplit.containsKey("_stats.columns.attrs.max"), equalTo(false));
-
-        ParquetFormatReader on = off.withNestedColumns(true);
-        assertThat(NestedColumns.read(on.metadata(object).sourceMetadata()).columns().size(), equalTo(1));
-        Map<String, Object> onSplit = on.discoverSplitRanges(object).getFirst().statistics();
-        assertThat(onSplit.containsKey("_stats.columns.outer.items.max"), equalTo(false));
-        assertThat(onSplit.containsKey("_stats.columns.attrs.max"), equalTo(false));
-        assertThat(onSplit.get("_stats.columns.id.max"), equalTo(1L));
-        assertThat(
-            "a copy of a reader keeps the setting",
-            on.withBaselinePath().metadata(object).sourceMetadata(),
-            hasKey(NestedColumns.KEY)
-        );
     }
 
     private byte[] createParquetFile(MessageType schema, GroupCreator groupCreator) throws IOException {

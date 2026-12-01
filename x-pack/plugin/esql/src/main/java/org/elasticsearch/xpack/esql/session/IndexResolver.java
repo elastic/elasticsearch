@@ -822,7 +822,7 @@ public class IndexResolver {
                 String path = open.collection().path();
                 if (namespaceNode(nestedNamespace, path) == open.collection()) {
                     // flattened's values under its names are keyed fields of the row's document
-                    attachMapType(rootFields, path, column -> new MapEsField(column, open.type(), path, true, List.of()));
+                    attachMapType(rootFields, path, column -> new MapEsField(column, open.type(), path, true, true, List.of()));
                 }
             }
         }
@@ -1322,8 +1322,8 @@ public class IndexResolver {
                 }
             }
             // a nested field's struct has no key, and the column no value of its own
-            MapType type = new MapType(fields, null, false);
-            attachMapType(rootFields, path, c -> new MapEsField(c, type, path, false, conflicts));
+            MapType type = new MapType(fields, null);
+            attachMapType(rootFields, path, c -> new MapEsField(c, type, path, false, false, conflicts));
         }
     }
 

@@ -432,7 +432,7 @@ public class AnalyzerMapTypeTests extends AnalyzerTestCase {
         assertThat(names(consuming().statement("FROM nf").output()), equalTo(names(mapAnalyzer().statement("FROM nf").output())));
     }
 
-    // --- Iteration 5: map-ness and "holds a value" are the column's map type ---
+    // --- Iteration 5: map-ness is the column's map type, and rendering as a value the column's fact ---
 
     /**
      * A name that is {@code nested} in one index and {@code keyword} in another is a {@code keyword} column beside a conflicted
@@ -450,12 +450,12 @@ public class AnalyzerMapTypeTests extends AnalyzerTestCase {
         );
     }
 
-    /** Whether a map column holds a value is its map type's fact: a flattened root does, a nested parent does not. */
+    /** Whether a map column renders as a value is the column's fact: a flattened root does, a nested parent does not yet. */
     public void testHoldsAValueComesFromTheShape() {
         LogicalPlan plan = consuming().statement("FROM nf | NESTED_EXPAND items | KEEP attrs");
         assertThat(names(plan.output()), contains("attrs"));
-        assertThat(column(plan, "attrs").field().mapType().holdsValue(), equalTo(true));
-        assertThat(column(plan, "items").field().mapType().holdsValue(), equalTo(false));
+        assertThat(column(plan, "attrs").field().map().rendersAsValue(), equalTo(true));
+        assertThat(column(plan, "items").field().map().rendersAsValue(), equalTo(false));
         consuming().error("FROM nf | NESTED_EXPAND attrs | KEEP items", containsString("is a nested collection [items]"));
     }
 
@@ -614,10 +614,10 @@ public class AnalyzerMapTypeTests extends AnalyzerTestCase {
                 new EsField("m", DataType.FLATTENED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
                 new MapType(
                     List.of(new MapType.Field(NestedScopeField.KEY, key), new MapType.Field(NestedScopeField.VALUE_FIELD, value)),
-                    NestedScopeField.KEY,
-                    true
+                    NestedScopeField.KEY
                 ),
                 "m",
+                true,
                 true,
                 List.of()
             )

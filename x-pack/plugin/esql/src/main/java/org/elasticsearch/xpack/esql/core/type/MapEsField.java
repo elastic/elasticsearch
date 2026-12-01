@@ -26,6 +26,7 @@ import java.util.Objects;
  *   <li>{@link #path}: the mapped field whose structs the map is, which a struct field read through it names;</li>
  *   <li>{@link #keyedNames}: whether the value under an open name is a field of the row's document at that name, as a
  *       {@code flattened} field's keyed values are, rather than read from the structs;</li>
+ *   <li>{@link #rendersAsValue}: whether the column is also a value of the rows;</li>
  *   <li>{@link #conflicts}: the names under the map whose nested path the indices disagree on, which no read of the map takes.</li>
  * </ul>
  * A plan goes to the data nodes as the coordinator made it, map type included, where every node reads it ({@link MapType#VERSION}),
@@ -37,8 +38,8 @@ public final class MapEsField extends EsField {
     public record Conflict(String name, String conflict) {}
 
     /**
-     * The map type of a {@code flattened} field: entries of a {@code _key} and a {@code _value}, keyed by {@code _key}, and the
-     * column holds a value of its own. Those are only flattened's names, kept so that queries read {@code attrs._key} as they do
+     * The map type of a {@code flattened} field: entries of a {@code _key} and a {@code _value}, keyed by {@code _key}. Those are
+     * only flattened's names, kept so that queries read {@code attrs._key} as they do
      * today; the data node's entries reader takes the key from this type ({@link MapType#key()}) and reads the other field as the
      * value, as it has no column's map type to ask.
      */
@@ -47,8 +48,7 @@ public final class MapEsField extends EsField {
             new MapType.Field("_key", new EsField("_key", DataType.KEYWORD, Map.of(), true, TimeSeriesFieldType.NONE)),
             new MapType.Field("_value", new EsField("_value", DataType.KEYWORD, Map.of(), true, TimeSeriesFieldType.NONE))
         ),
-        "_key",
-        true
+        "_key"
     );
 
     /** The field of a keyed struct of {@code type} that is not its key: what a struct's key identifies. */
@@ -59,9 +59,14 @@ public final class MapEsField extends EsField {
     private final MapType mapType;
     private final String path;
     private final boolean keyedNames;
+    /**
+     * Exists only because {@code flattened} has a released rendering of its column as a value and {@code nested} has none yet; not a
+     * difference between kinds of map. It goes away with rendering a map by its shape.
+     */
+    private final boolean rendersAsValue;
     private final List<Conflict> conflicts;
 
-    public MapEsField(EsField column, MapType mapType, String path, boolean keyedNames, List<Conflict> conflicts) {
+    public MapEsField(EsField column, MapType mapType, String path, boolean keyedNames, boolean rendersAsValue, List<Conflict> conflicts) {
         super(
             column.getName(),
             column.getDataType(),
@@ -75,6 +80,7 @@ public final class MapEsField extends EsField {
         this.mapType = Objects.requireNonNull(mapType);
         this.path = Objects.requireNonNull(path);
         this.keyedNames = keyedNames;
+        this.rendersAsValue = rendersAsValue;
         this.conflicts = conflicts.stream().sorted(Comparator.comparing(Conflict::name)).toList();
     }
 
@@ -83,7 +89,14 @@ public final class MapEsField extends EsField {
     }
 
     private MapEsField(EsField column, StreamInput in) throws IOException {
-        this(column, MapType.readFrom(in), in.readString(), in.readBoolean(), in.readCollectionAsList(MapEsField::readConflict));
+        this(
+            column,
+            MapType.readFrom(in),
+            in.readString(),
+            in.readBoolean(),
+            in.readBoolean(),
+            in.readCollectionAsList(MapEsField::readConflict)
+        );
     }
 
     @Override
@@ -99,6 +112,7 @@ public final class MapEsField extends EsField {
         mapType.writeTo(out);
         out.writeString(path);
         out.writeBoolean(keyedNames);
+        out.writeBoolean(rendersAsValue);
         out.writeCollection(conflicts, (o, c) -> {
             o.writeString(c.name());
             o.writeString(c.conflict());
@@ -137,6 +151,11 @@ public final class MapEsField extends EsField {
         return keyedNames;
     }
 
+    /** Whether the column is a value of the rows as well as a map; see the field. */
+    public boolean rendersAsValue() {
+        return rendersAsValue;
+    }
+
     public List<Conflict> conflicts() {
         return conflicts;
     }
@@ -152,26 +171,31 @@ public final class MapEsField extends EsField {
         return conflicts.stream().anyMatch(c -> c.name().equals(field));
     }
 
-    /** The shape, beside the column in a plan's text: {@code items{f(map<qty: long, sku: keyword>)}#3}. */
+    /**
+     * The shape, beside the column in a plan's text, and whether the column renders as a value: {@code
+     * items{f(map<qty: long, sku: keyword>)}#3}, {@code attrs{f(map<_key: keyword, _value: keyword> (key _key) as a value)}#4}.
+     */
     @Override
     public String getNodeStringName() {
-        return mapType.toString();
+        return getNodeStringName(NodeStringMapper.IDENTITY);
     }
 
     /** As {@link #getNodeStringName()}, with the struct's field names emitted through {@code mapper}. */
     @Override
     public String getNodeStringName(NodeStringMapper mapper) {
-        return mapType.toString(mapper::column);
+        return mapType.toString(mapper::column) + (rendersAsValue ? " as a value" : "");
     }
 
     @Override
     public EsField withDataType(DataType esDataType) {
-        return esDataType == getDataType() ? this : new MapEsField(super.withDataType(esDataType), mapType, path, keyedNames, conflicts);
+        return esDataType == getDataType()
+            ? this
+            : new MapEsField(super.withDataType(esDataType), mapType, path, keyedNames, rendersAsValue, conflicts);
     }
 
     @Override
     public EsField withProperties(Map<String, EsField> newProperties) {
-        return new MapEsField(super.withProperties(newProperties), mapType, path, keyedNames, conflicts);
+        return new MapEsField(super.withProperties(newProperties), mapType, path, keyedNames, rendersAsValue, conflicts);
     }
 
     @Override
@@ -188,11 +212,12 @@ public final class MapEsField extends EsField {
         return mapType.equals(other.mapType)
             && path.equals(other.path)
             && keyedNames == other.keyedNames
+            && rendersAsValue == other.rendersAsValue
             && conflicts.equals(other.conflicts);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), mapType, path, keyedNames, conflicts);
+        return Objects.hash(super.hashCode(), mapType, path, keyedNames, rendersAsValue, conflicts);
     }
 }

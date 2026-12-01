@@ -22,8 +22,8 @@ import java.util.function.UnaryOperator;
 
 /**
  * PROTOTYPE (map type, pragma {@code map_type}). The type of a column whose value is a list of structs. It only describes: the
- * struct's fields, optionally which of them is the struct's key (the field that identifies one struct in the row's list), and
- * whether the column holds a value of its own. A {@code nested} field is a map with fields and no key; a {@code flattened} field is
+ * struct's fields, and optionally which of them is the struct's key (the field that identifies one struct in the row's list). A
+ * {@code nested} field is a map with fields and no key; a {@code flattened} field is
  * one whose struct is a key and one other field. A field may itself be a map ({@code items.parts}), so the type nests. What a name or a command reads from a map is
  * the operations' to decide (expansion, {@code MapProjection}); how a column is bound to its mapping is the column's
  * ({@link MapEsField}).
@@ -93,20 +93,17 @@ public final class MapType {
     private final List<Field> fields;
     @Nullable
     private final String key;
-    private final boolean holdsValue;
 
     /**
      * @param fields     the struct's fields; kept in name order
      * @param key        the field of {@code fields} that identifies one struct in the row's list, or {@code null} for a struct
      *                   without a key. A struct with a key has exactly one other field.
-     * @param holdsValue whether the column is a value as well as a map
      */
-    public MapType(List<Field> fields, @Nullable String key, boolean holdsValue) {
+    public MapType(List<Field> fields, @Nullable String key) {
         List<Field> sorted = new ArrayList<>(fields);
         sorted.sort(Comparator.comparing(Field::name));
         this.fields = List.copyOf(sorted);
         this.key = key;
-        this.holdsValue = holdsValue;
         if (key != null && (field(key) == null || this.fields.size() != 2)) {
             throw new IllegalArgumentException("a struct with the key [" + key + "] has that field and one other, not " + this.fields);
         }
@@ -134,28 +131,21 @@ public final class MapType {
         return key;
     }
 
-    /** Whether the column is a value as well as a map. */
-    public boolean holdsValue() {
-        return holdsValue;
-    }
-
     public void writeTo(StreamOutput out) throws IOException {
         out.writeCollection(fields, (o, f) -> f.writeTo(o));
         out.writeOptionalString(key);
-        out.writeBoolean(holdsValue);
     }
 
     public static MapType readFrom(StreamInput in) throws IOException {
         List<Field> fields = in.readCollectionAsList(Field::readFrom);
         String key = in.readOptionalString();
-        return new MapType(fields, key, in.readBoolean());
+        return new MapType(fields, key);
     }
 
     /**
      * The shape: the struct's fields with their types, a field that is a map with its own shape, then in parentheses each fact that
-     * holds: {@code key <field>} for a struct with a key, {@code holds a value} for a column that is a value too. A map with
-     * neither prints no parentheses. A {@code nested} {@code items} prints {@code map<parts: map<n: long>, sku: keyword>}; a
-     * {@code flattened} {@code attrs} prints {@code map<_key: keyword, _value: keyword> (key _key, holds a value)}.
+     * the key of a struct with one, {@code (key <field>)}. A {@code nested} {@code items} prints {@code map<parts: map<n: long>, sku: keyword>}; a
+     * {@code flattened} {@code attrs} prints {@code map<_key: keyword, _value: keyword> (key _key)}.
      */
     @Override
     public String toString() {
@@ -171,29 +161,19 @@ public final class MapType {
             sb.append(field.mapType() == null ? field.type().typeName() : field.mapType().toString(column));
         }
         sb.append('>');
-        List<String> facts = new ArrayList<>(2);
         if (key != null) {
-            facts.add("key " + column.apply(key));
-        }
-        if (holdsValue) {
-            facts.add("holds a value");
-        }
-        if (facts.isEmpty() == false) {
-            sb.append(" (").append(String.join(", ", facts)).append(')');
+            sb.append(" (key ").append(column.apply(key)).append(')');
         }
         return sb.toString();
     }
 
     @Override
     public boolean equals(Object o) {
-        return o instanceof MapType other
-            && fields.equals(other.fields)
-            && Objects.equals(key, other.key)
-            && holdsValue == other.holdsValue;
+        return o instanceof MapType other && fields.equals(other.fields) && Objects.equals(key, other.key);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(fields, key, holdsValue);
+        return Objects.hash(fields, key);
     }
 }

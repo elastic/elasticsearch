@@ -43,22 +43,23 @@ public class MapProjectionTests extends ESTestCase {
 
     /** The binding, not the shape, says where a read's values are: the column's path, and for flattened the keyed field at a name. */
     public void testTheColumnBindsARead() {
-        MapEsField items = new MapEsField(leaf("items", DataType.NESTED), declared(), "o.items", false, List.of());
+        MapEsField items = new MapEsField(leaf("items", DataType.NESTED), declared(), "o.items", false, false, List.of());
         assertThat(
             MapProjection.bind(items, MapProjection.of(declared(), "sku")).inStructs(),
             equalTo(new EsField.InStructs("o.items", "sku", false))
         );
-        MapEsField attrs = new MapEsField(leaf("attrs", DataType.FLATTENED), MapEsField.FLATTENED, "attrs", true, List.of());
+        MapEsField attrs = new MapEsField(leaf("attrs", DataType.FLATTENED), MapEsField.FLATTENED, "attrs", true, true, List.of());
         assertThat(bind(attrs, "color").inStructs(), equalTo(new EsField.InStructs("attrs", "color", true)));
         assertThat(bind(attrs, "_key").inStructs(), equalTo(new EsField.InStructs("attrs", "_key", false)));
         // the same keyed shape whose keys are not fields of the document (a Parquet MAP, say): no read by key yet
-        MapEsField parquetMap = new MapEsField(leaf("m", DataType.FLATTENED), MapEsField.FLATTENED, "m", false, List.of());
+        MapEsField parquetMap = new MapEsField(leaf("m", DataType.FLATTENED), MapEsField.FLATTENED, "m", false, false, List.of());
         assertThat(bind(parquetMap, "color"), nullValue());
         // a name the indices disagree on is read by no projection
         MapEsField conflicted = new MapEsField(
             leaf("items", DataType.NESTED),
             declared(),
             "items",
+            false,
             false,
             List.of(new MapEsField.Conflict("sku", "its nested path is [items] in [a] but [other] in [b]"))
         );
@@ -70,7 +71,7 @@ public class MapProjectionTests extends ESTestCase {
 
     /** {@code LIST<STRUCT<a: int, b: string>>}: fields, no key. */
     public void testParquetListOfStruct() {
-        MapType type = new MapType(List.of(field("a", DataType.INTEGER), field("b", DataType.KEYWORD)), null, false);
+        MapType type = new MapType(List.of(field("a", DataType.INTEGER), field("b", DataType.KEYWORD)), null);
         assertThat(type.toString(), equalTo("map<a: integer, b: keyword>"));
         assertThat(names(type.fields()), contains("a", "b"));
         assertThat(MapProjection.of(type, "a"), equalTo(new MapProjection.Read("", "a", leaf("a", DataType.INTEGER), false)));
@@ -79,7 +80,7 @@ public class MapProjectionTests extends ESTestCase {
 
     /** A struct without a key whose field is literally called {@code _key} is no keyed struct: no name is looked up by it. */
     public void testAFieldCalledKeyIsNoKey() {
-        MapType type = new MapType(List.of(field("_key", DataType.KEYWORD), field("_value", DataType.KEYWORD)), null, false);
+        MapType type = new MapType(List.of(field("_key", DataType.KEYWORD), field("_value", DataType.KEYWORD)), null);
         assertThat(MapProjection.of(type, "_key").byKey(), equalTo(false));
         assertThat(MapProjection.of(type, "color"), nullValue());
         assertThat(type.toString(), equalTo("map<_key: keyword, _value: keyword>"));
@@ -90,12 +91,11 @@ public class MapProjectionTests extends ESTestCase {
      * structs, as nested {@code items.parts} is. A name reaches through the inner map; the inner map itself holds no value.
      */
     public void testParquetListOfStructInsideListOfStruct() {
-        MapType parts = new MapType(List.of(field("n", DataType.LONG)), null, false);
-        MapEsField partsColumn = new MapEsField(leaf("parts", DataType.NESTED), parts, "items.parts", false, List.of());
+        MapType parts = new MapType(List.of(field("n", DataType.LONG)), null);
+        MapEsField partsColumn = new MapEsField(leaf("parts", DataType.NESTED), parts, "items.parts", false, false, List.of());
         MapType items = new MapType(
             List.of(field("sku", DataType.KEYWORD), field("qty", DataType.LONG), new MapType.Field("parts", partsColumn)),
-            null,
-            false
+            null
         );
         assertThat(items.toString(), equalTo("map<parts: map<n: long>, qty: long, sku: keyword>"));
         assertThat(names(items.fields()), contains("parts", "qty", "sku"));
@@ -104,7 +104,7 @@ public class MapProjectionTests extends ESTestCase {
         assertThat(MapProjection.of(items, "parts"), nullValue());
         assertThat(MapProjection.of(items, "parts.nope"), nullValue());
         // bound to a column: the read goes to the inner map's structs
-        MapEsField column = new MapEsField(leaf("items", DataType.NESTED), items, "items", false, List.of());
+        MapEsField column = new MapEsField(leaf("items", DataType.NESTED), items, "items", false, false, List.of());
         assertThat(bind(column, "parts.n").inStructs(), equalTo(new EsField.InStructs("items.parts", "n", false)));
     }
 
@@ -113,7 +113,7 @@ public class MapProjectionTests extends ESTestCase {
      * the struct is {@code _key} and {@code _value} as flattened's is, keyed by {@code _key}. A name reads the value, a long.
      */
     public void testParquetMapOfStringToLong() {
-        MapType type = new MapType(List.of(field("_key", DataType.KEYWORD), field("_value", DataType.LONG)), "_key", false);
+        MapType type = new MapType(List.of(field("_key", DataType.KEYWORD), field("_value", DataType.LONG)), "_key");
         assertThat(type.toString(), equalTo("map<_key: keyword, _value: long> (key _key)"));
         assertThat(names(type.fields()), contains("_key", "_value"));
         assertThat(MapProjection.of(type, "color"), equalTo(new MapProjection.Read("", "color", leaf("_value", DataType.LONG), true)));
@@ -123,14 +123,14 @@ public class MapProjectionTests extends ESTestCase {
 
     /** {@code MAP<int, string>}: a name in a query is a string, so it identifies no struct; the struct's fields still read. */
     public void testParquetMapOfIntToString() {
-        MapType type = new MapType(List.of(field("_key", DataType.INTEGER), field("_value", DataType.KEYWORD)), "_key", false);
+        MapType type = new MapType(List.of(field("_key", DataType.INTEGER), field("_value", DataType.KEYWORD)), "_key");
         assertThat(MapProjection.of(type, "color"), nullValue());
         assertThat(MapProjection.of(type, "1"), nullValue());
         assertThat(MapProjection.of(type, "_key").leaf().getDataType(), equalTo(DataType.INTEGER));
     }
 
     private static MapType declared() {
-        return new MapType(List.of(field("sku", DataType.KEYWORD), field("qty", DataType.LONG)), null, false);
+        return new MapType(List.of(field("sku", DataType.KEYWORD), field("qty", DataType.LONG)), null);
     }
 
     private static StructFieldEsField bind(MapEsField map, String name) {

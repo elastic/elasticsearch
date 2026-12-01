@@ -20,7 +20,6 @@ import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.MapEsField;
-import org.elasticsearch.xpack.esql.core.type.MapType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -361,8 +360,8 @@ public final class NestedReference {
     /** Whether a column is a map column that holds no value of its own: its map type says so, and without one its nested type. */
     private static boolean valueless(Expression column) {
         if (column instanceof FieldAttribute field && mapColumn(field)) {
-            MapType type = field.field().mapType();
-            return type == null || type.holdsValue() == false;
+            MapEsField map = field.field().map();
+            return map == null || map.rendersAsValue() == false;
         }
         return false;
     }

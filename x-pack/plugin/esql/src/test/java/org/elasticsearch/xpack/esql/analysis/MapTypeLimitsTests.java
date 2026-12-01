@@ -182,7 +182,7 @@ public class MapTypeLimitsTests extends AnalyzerTestCase {
             assertThat(types(analyzer.statement("FROM typed | KEEP m.color").output()), contains(value));
             assertThat(
                 column(analyzer.statement("FROM typed | KEEP id"), "m").field().mapType().toString(),
-                equalTo("map<_key: keyword, _value: " + value.typeName() + "> (key _key, holds a value)")
+                equalTo("map<_key: keyword, _value: " + value.typeName() + "> (key _key)")
             );
         }
     }
@@ -198,7 +198,7 @@ public class MapTypeLimitsTests extends AnalyzerTestCase {
         );
         assertThat(
             column(analyzer.statement("FROM typed | KEEP id"), "m").field().mapType().toString(),
-            equalTo("map<_key: long, _value: keyword> (key _key, holds a value)")
+            equalTo("map<_key: long, _value: keyword> (key _key)")
         );
     }
 
@@ -283,9 +283,9 @@ public class MapTypeLimitsTests extends AnalyzerTestCase {
         String plan = ne2().statement("FROM nf | KEEP id, items.sku, tags.name").toString(Node.NodeStringFormat.FULL);
         assertThat(plan, containsString("items{f(map<id: long, qty: long, sku: keyword>)}"));
         assertThat(plan, containsString("tags{f(map<id: long, name: keyword>)}"));
-        assertThat(plan, containsString("attrs{f(map<_key: keyword, _value: keyword> (key _key, holds a value))}"));
+        assertThat(plan, containsString("attrs{f(map<_key: keyword, _value: keyword> (key _key) as a value)}"));
         String typed = typed(DataType.LONG, DataType.DOUBLE).statement("FROM typed | KEEP id").toString(Node.NodeStringFormat.FULL);
-        assertThat(typed, containsString("m{f(map<_key: long, _value: double> (key _key, holds a value))}"));
+        assertThat(typed, containsString("m{f(map<_key: long, _value: double> (key _key) as a value)}"));
     }
 
     // --- helpers ---
@@ -344,8 +344,9 @@ public class MapTypeLimitsTests extends AnalyzerTestCase {
             "m",
             new MapEsField(
                 column,
-                new MapType(List.of(new MapType.Field("_key", key), new MapType.Field("_value", value)), "_key", true),
+                new MapType(List.of(new MapType.Field("_key", key), new MapType.Field("_value", value)), "_key"),
                 "m",
+                true,
                 true,
                 List.of()
             )

@@ -62,7 +62,7 @@ public class MapTypeTests extends ESTestCase {
 
     public void testFlattenedShapePrints() {
         Map<String, EsField> mapping = AnalyzerTestUtils.mapTypeResolution("nf", flattenedCaps()).get().mapping();
-        assertThat(mapping.get("attrs").mapType().toString(), equalTo("map<_key: keyword, _value: keyword> (key _key, holds a value)"));
+        assertThat(mapping.get("attrs").mapType().toString(), equalTo("map<_key: keyword, _value: keyword> (key _key)"));
     }
 
     /** Pragma off: a released {@code flattened} column is the plain field it always was. */
@@ -72,7 +72,7 @@ public class MapTypeTests extends ESTestCase {
         assertThat(mapping.get("attrs").getClass(), equalTo(EsField.class));
     }
 
-    // --- The type describes: fields, an optional key, whether the column holds a value ---
+    // --- The type describes: fields and an optional key ---
 
     public void testFields() {
         assertThat(names(declared().fields()), contains("qty", "sku"));
@@ -82,23 +82,22 @@ public class MapTypeTests extends ESTestCase {
         assertThat(names(MapEsField.FLATTENED.fields()), contains("_key", "_value"));
         assertThat(MapEsField.FLATTENED.key(), equalTo("_key"));
         assertThat(MapEsField.valueOf(MapEsField.FLATTENED).name(), equalTo("_value"));
-        assertThat(MapEsField.FLATTENED.holdsValue(), is(true));
     }
 
     /** A struct with a key has that field and exactly one other: the key identifies a struct, the other field is what it holds. */
     public void testAKeyedStructHasOneOtherField() {
-        expectThrows(IllegalArgumentException.class, () -> new MapType(List.of(field("a", DataType.KEYWORD)), "b", false));
+        expectThrows(IllegalArgumentException.class, () -> new MapType(List.of(field("a", DataType.KEYWORD)), "b"));
         expectThrows(
             IllegalArgumentException.class,
-            () -> new MapType(List.of(field("k", DataType.KEYWORD), field("a", DataType.LONG), field("b", DataType.LONG)), "k", false)
+            () -> new MapType(List.of(field("k", DataType.KEYWORD), field("a", DataType.LONG), field("b", DataType.LONG)), "k")
         );
-        expectThrows(IllegalArgumentException.class, () -> new MapType(List.of(field("k", DataType.KEYWORD)), "k", false));
+        expectThrows(IllegalArgumentException.class, () -> new MapType(List.of(field("k", DataType.KEYWORD)), "k"));
     }
 
     /** The type is only the shape: two columns of the same shape at different paths have equal types. */
     public void testSameShapeSameType() {
-        MapEsField a = new MapEsField(leaf("a", DataType.NESTED), declared(), "a", false, List.of());
-        MapEsField b = new MapEsField(leaf("b", DataType.NESTED), declared(), "x.b", false, List.of());
+        MapEsField a = new MapEsField(leaf("a", DataType.NESTED), declared(), "a", false, false, List.of());
+        MapEsField b = new MapEsField(leaf("b", DataType.NESTED), declared(), "x.b", false, false, List.of());
         assertThat(a.type(), equalTo(b.type()));
         assertThat(a, not(equalTo(b)));
     }
@@ -119,20 +118,19 @@ public class MapTypeTests extends ESTestCase {
     /** Where every node reads it, the plan goes as the coordinator made it: the map type round-trips exactly. */
     public void testGoesOnTheWireWithItsMapType() throws IOException {
         EsField column = new EsField("items", DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
-        MapType parts = new MapType(List.of(field("n", DataType.LONG)), null, false);
+        MapType parts = new MapType(List.of(field("n", DataType.LONG)), null);
         MapType type = new MapType(
             List.of(
                 field("sku", DataType.KEYWORD),
                 field("v", DataType.UNSUPPORTED),
-                new MapType.Field("parts", new MapEsField(leaf("parts", DataType.NESTED), parts, "o.items.parts", false, List.of()))
+                new MapType.Field("parts", new MapEsField(leaf("parts", DataType.NESTED), parts, "o.items.parts", false, false, List.of()))
             ),
-            null,
-            false
+            null
         );
         List<MapEsField.Conflict> conflicts = List.of(new MapEsField.Conflict("sub", "its nested path differs"));
         for (EsField field : List.of(
-            new MapEsField(column, type, "o.items", false, conflicts),
-            new MapEsField(leaf("attrs", DataType.FLATTENED), MapEsField.FLATTENED, "attrs", true, List.of())
+            new MapEsField(column, type, "o.items", false, false, conflicts),
+            new MapEsField(leaf("attrs", DataType.FLATTENED), MapEsField.FLATTENED, "attrs", true, true, List.of())
         )) {
             EsField read = copy(field, TransportVersion.current());
             assertThat(read.getClass(), equalTo(MapEsField.class));
@@ -147,7 +145,7 @@ public class MapTypeTests extends ESTestCase {
      */
     public void testGoesOnTheWireAsThePlainFieldToAnOlderNode() throws IOException {
         EsField column = leaf("attrs", DataType.FLATTENED);
-        MapEsField carrier = new MapEsField(column, MapEsField.FLATTENED, "attrs", true, List.of());
+        MapEsField carrier = new MapEsField(column, MapEsField.FLATTENED, "attrs", true, true, List.of());
         EsField read = copy(carrier, TransportVersionUtils.getPreviousVersion(MapType.VERSION));
         assertThat(read.getClass(), equalTo(EsField.class));
         assertThat(read, equalTo(column));
@@ -209,7 +207,7 @@ public class MapTypeTests extends ESTestCase {
             IndexResolver.DO_NOT_GROUP
         ).get().mapping().get("attrs");
         assertThat(attrs, instanceOf(PotentiallyUnmappedSingleTypeEsField.class));
-        assertThat(attrs.mapType().toString(), equalTo("map<_key: keyword, _value: keyword> (key _key, holds a value)"));
+        assertThat(attrs.mapType().toString(), equalTo("map<_key: keyword, _value: keyword> (key _key)"));
     }
 
     /**
@@ -230,7 +228,7 @@ public class MapTypeTests extends ESTestCase {
     // --- helpers ---
 
     private static MapType declared() {
-        return new MapType(List.of(field("sku", DataType.KEYWORD), field("qty", DataType.LONG)), null, false);
+        return new MapType(List.of(field("sku", DataType.KEYWORD), field("qty", DataType.LONG)), null);
     }
 
     private static MapType.Field field(String name, DataType type) {

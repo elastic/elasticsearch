@@ -99,13 +99,13 @@ public class PlanAnonymizerTests extends ESTestCase {
                 new MapType.Field(sku, new EsField(sku, DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)),
                 new MapType.Field(qty, new EsField(qty, DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
             ),
-            null,
-            false
+            null
         );
         EsField column = new MapEsField(
             new EsField(map, DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
             type,
             map,
+            false,
             false,
             List.of()
         );
@@ -117,13 +117,13 @@ public class PlanAnonymizerTests extends ESTestCase {
                 new MapType.Field(keyName, new EsField(keyName, DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)),
                 new MapType.Field(valueName, new EsField(valueName, DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
             ),
-            keyName,
-            true
+            keyName
         );
         EsField keyedColumn = new MapEsField(
             new EsField(keyed, DataType.FLATTENED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
             keyedType,
             keyed,
+            true,
             true,
             List.of()
         );

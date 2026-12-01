@@ -41,6 +41,7 @@ import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.shard.ShardPath;
 import org.elasticsearch.index.snapshots.blobstore.BlobStoreIndexShardSnapshot;
+import org.elasticsearch.index.store.ImmutableDirectoryException;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.repositories.IndexId;
@@ -312,6 +313,10 @@ public class SearchableSnapshotDirectory extends BaseDirectory {
 
     @Override
     public IndexOutput createOutput(String name, IOContext context) {
+        if (name.startsWith(Store.CORRUPTED_MARKER_NAME_PREFIX)) {
+            // Store#markStoreCorrupted ignores this exception
+            throw new ImmutableDirectoryException(name);
+        }
         throw unsupportedException("createOutput(" + name + ", " + context + ')');
     }
 

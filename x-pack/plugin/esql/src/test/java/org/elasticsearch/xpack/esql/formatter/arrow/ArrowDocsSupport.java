@@ -71,9 +71,10 @@ final class ArrowDocsSupport {
     }
 
     private static void appendSchema(StringBuilder reference, Field field) {
-        reference.append(":::{schema-tree} Arrow schema\n\n");
+        // Disabled until actually supported by docs-builder
+        // reference.append(":::{schema-tree} Arrow schema\n\n");
         appendField(reference, field, 0);
-        reference.append(":::\n\n");
+        // reference.append(":::\n\n");
     }
 
     private static void appendField(StringBuilder reference, Field field, int depth) {

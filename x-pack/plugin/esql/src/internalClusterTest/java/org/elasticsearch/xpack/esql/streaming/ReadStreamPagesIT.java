@@ -49,6 +49,7 @@ import org.junit.Before;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -430,6 +431,7 @@ public class ReadStreamPagesIT extends AbstractEsqlIntegTestCase {
             streamId,
             new TaskId("node", 1),
             Instant.now().plusSeconds(3600),
+            ZoneOffset.UTC,
             List.of(new ColumnInfoImpl("v", "long", null)),
             Map.of(),
             List.of()

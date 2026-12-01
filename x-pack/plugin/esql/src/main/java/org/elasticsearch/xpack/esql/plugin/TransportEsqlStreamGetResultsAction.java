@@ -41,6 +41,7 @@ import org.elasticsearch.xpack.esql.streaming.StreamMetadataDocument;
 import java.io.IOException;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
@@ -146,6 +147,7 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
                         ZoneOffset.UTC,
                         null,
                         () -> partial,
+                        Set::of,
                         request.offset(),
                         () -> complete
                     )

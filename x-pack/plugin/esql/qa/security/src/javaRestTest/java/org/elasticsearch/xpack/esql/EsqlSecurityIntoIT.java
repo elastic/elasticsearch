@@ -247,12 +247,7 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
             containsString("INTO destination [into-missing] does not exist")
         );
 
-        createIndex(
-            adminClient(),
-            "into-plain",
-            Settings.builder().put("index.batch_indexing", true).build(),
-            "\"properties\": {\"x\": {\"type\": \"long\"}}"
-        );
+        createIndex(adminClient(), "into-plain", Settings.EMPTY, "\"properties\": {\"x\": {\"type\": \"long\"}}");
         assertThat(intoDestination(CREATE_DOC_USER, "into-plain").getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_OK));
         assertOK(adminClient().performRequest(new Request("POST", "into-plain/_refresh")));
         Response count = adminClient().performRequest(new Request("GET", "into-plain/_count"));
@@ -301,7 +296,6 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
               "index_patterns": ["into-ds"],
               "data_stream": {},
               "template": {
-                "settings": {"index.batch_indexing": true},
                 "mappings": {"properties": {"@timestamp": {"type": "date"}, "x": {"type": "long"}}}
               }
             }""");
@@ -313,7 +307,7 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
         createIndex(
             adminClient(),
             "into-alias-index",
-            Settings.builder().put("index.batch_indexing", true).build(),
+            Settings.EMPTY,
             "\"properties\": {\"x\": {\"type\": \"long\"}}",
             "\"into-alias\": {\"is_write_index\": true}"
         );
@@ -327,7 +321,7 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
         createIndex(
             adminClient(),
             "into-nowrite-index",
-            Settings.builder().put("index.batch_indexing", true).build(),
+            Settings.EMPTY,
             "\"properties\": {\"x\": {\"type\": \"long\"}}",
             "\"into-nowrite-alias\": {\"is_write_index\": false}"
         );

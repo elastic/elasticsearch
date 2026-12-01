@@ -143,10 +143,17 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             var boundary = new AnalyzerContext.ViewBoundary(settingView, boundaryViewName(identity, settingView));
             context.viewBoundaryNullFills().add(new AnalyzerContext.ViewBoundaryNullFill(boundary, fieldName));
         };
+        // Whether a view answers a name under a map-like column of its output with the child, see nullFillViewOutput
+        boolean children = context.configuration() != null && context.configuration().flattenedKeys(context.minimumVersion());
         return switch (resolution) {
             case UnmappedResolution.DEFAULT -> withInnerScopes;
-            case UnmappedResolution.NULLIFY -> resolveOutsideViews(withInnerScopes, false, onViewNullFill);
-            case UnmappedResolution.LOAD, UnmappedResolution.LOAD_ALL -> resolveOutsideViews(withInnerScopes, true, onViewNullFill);
+            case UnmappedResolution.NULLIFY -> resolveOutsideViews(withInnerScopes, false, onViewNullFill, children);
+            case UnmappedResolution.LOAD, UnmappedResolution.LOAD_ALL -> resolveOutsideViews(
+                withInnerScopes,
+                true,
+                onViewNullFill,
+                children
+            );
         };
     }
 
@@ -189,11 +196,21 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * {@link AnalyzerRules.ParameterizedAnalyzerRule} would, except that view
      * bodies are skipped entirely: the rule never fires on a node inside one.
      */
-    private static LogicalPlan resolveOutsideViews(LogicalPlan plan, boolean load, BiConsumer<BranchIdentity, String> onViewNullFill) {
-        return ViewUtils.transformUpOutsideViews(plan, p -> p.analyzed() || p.resolved() ? p : resolve(p, load, onViewNullFill));
+    private static LogicalPlan resolveOutsideViews(
+        LogicalPlan plan,
+        boolean load,
+        BiConsumer<BranchIdentity, String> onViewNullFill,
+        boolean children
+    ) {
+        return ViewUtils.transformUpOutsideViews(plan, p -> p.analyzed() || p.resolved() ? p : resolve(p, load, onViewNullFill, children));
     }
 
-    private static LogicalPlan resolve(LogicalPlan plan, boolean load, BiConsumer<BranchIdentity, String> onViewNullFill) {
+    private static LogicalPlan resolve(
+        LogicalPlan plan,
+        boolean load,
+        BiConsumer<BranchIdentity, String> onViewNullFill,
+        boolean children
+    ) {
         if (plan.childrenResolved() == false) {
             return plan;
         }
@@ -212,7 +229,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             allUnresolved.addAll(uas);
         }
 
-        var transformed = load ? load(plan, unresolved, observedOnly(plan, onViewNullFill)) : nullify(plan, unresolved);
+        var transformed = load ? load(plan, unresolved, observedOnly(plan, onViewNullFill), children) : nullify(plan, unresolved, children);
         // A field added to a merge branch surfaces through the merge once ResolveRefs adds it to the merge's output, which it
         // does as soon as the branch's output has the field (see MergePlan#expressionsResolved).
         return transformed == plan ? plan : refreshPlan(transformed, allUnresolved);
@@ -245,7 +262,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * <p>
      * A field introduced in a {@link MergePlan} branch reaches the merge's output once ResolveRefs adds it there.
      */
-    private static LogicalPlan nullify(LogicalPlan plan, LinkedHashSet<UnresolvedAttribute> unresolved) {
+    private static LogicalPlan nullify(LogicalPlan plan, LinkedHashSet<UnresolvedAttribute> unresolved, boolean children) {
         // For EsRelation sources: add null-typed fields to the relation's output
         var transformed = ViewUtils.transformUpOutsideViews(plan, p -> {
             if (p instanceof EsRelation esr) {
@@ -259,7 +276,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             return p;
         });
         // Under NULLIFY the view's own rows would be null for the field anyway, so the boundary changes nothing worth reporting.
-        transformed = nullFillViewBoundaries(transformed, unresolved, false, (identity, fieldName) -> {});
+        transformed = nullFillViewBoundaries(transformed, unresolved, false, (identity, fieldName) -> {}, children);
         return nullifyNonEsRelationSources(transformed, unresolved);
     }
 
@@ -299,7 +316,8 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
     private static LogicalPlan load(
         LogicalPlan plan,
         Set<UnresolvedAttribute> unresolved,
-        BiConsumer<BranchIdentity, String> onViewNullFill
+        BiConsumer<BranchIdentity, String> onViewNullFill,
+        boolean children
     ) {
         // TODO: this will need to be revisited for non-lookup joining or scenarios where we won't want extraction from specific sources
         if (plan.anyMatch(p -> p instanceof UnionAll)) {
@@ -313,9 +331,9 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             }
             return outerReferences.isEmpty()
                 ? plan
-                : nullFillViewBoundaries(loadIntoSources(plan, outerReferences), outerReferences, true, onViewNullFill);
+                : nullFillViewBoundaries(loadIntoSources(plan, outerReferences), outerReferences, true, onViewNullFill, children);
         }
-        return nullFillViewBoundaries(loadIntoSources(plan, unresolved), unresolved, true, onViewNullFill);
+        return nullFillViewBoundaries(loadIntoSources(plan, unresolved), unresolved, true, onViewNullFill, children);
     }
 
     /**
@@ -334,7 +352,8 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         LogicalPlan plan,
         Set<UnresolvedAttribute> unresolved,
         boolean load,
-        BiConsumer<BranchIdentity, String> onViewNullFill
+        BiConsumer<BranchIdentity, String> onViewNullFill,
+        boolean mapChildren
     ) {
         List<LogicalPlan> children = plan.children();
         boolean changed = false;
@@ -345,9 +364,10 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             if (plan instanceof Join && i > 0) {
                 newChild = child;
             } else if (ViewUtils.isViewBody(plan, i)) {
-                newChild = nullFillViewOutput(((BranchPlan) plan).branchIdentity(i), child, unresolved, load, onViewNullFill);
+                BranchIdentity identity = ((BranchPlan) plan).branchIdentity(i);
+                newChild = nullFillViewOutput(identity, child, unresolved, load, onViewNullFill, mapChildren);
             } else {
-                newChild = nullFillViewBoundaries(child, unresolved, load, onViewNullFill);
+                newChild = nullFillViewBoundaries(child, unresolved, load, onViewNullFill, mapChildren);
             }
             changed |= newChild != child;
             newChildren.add(newChild);
@@ -360,7 +380,8 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
 
     /**
      * Puts {@code EVAL <name> = NULL} atop a view branch for every reference in {@code unresolved} the branch does not
-     * already output; see {@link #nullFillViewBoundaries}. Under LOAD, a fill the view body would have surfaced had the mode
+     * already output; see {@link #nullFillViewBoundaries}. A reference to a child of a map-like column that the branch outputs
+     * gets the read of that child in place of the null. Under LOAD, a fill the view body would have surfaced had the mode
      * applied inside it is reported to {@code onViewNullFill}: those are the rows a caller who knows the view's contents may
      * expect to be loaded. A body that projects or aggregates the field away would hide it either way, so is not reported.
      */
@@ -369,12 +390,20 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         LogicalPlan viewBranch,
         Set<UnresolvedAttribute> unresolved,
         boolean load,
-        BiConsumer<BranchIdentity, String> onViewNullFill
+        BiConsumer<BranchIdentity, String> onViewNullFill,
+        boolean mapChildren
     ) {
         List<Alias> aliases = new ArrayList<>();
         var outputNames = viewBranch.outputSet().names();
         for (UnresolvedAttribute ua : unresolved) {
             if (outputNames.contains(ua.name()) == false) {
+                // A view answers from its output. A name under a map-like column of the output is a child of it, see MapLike; the
+                // mode does not reach into the view, so it has nothing else to say about the name.
+                Expression child = mapChildren ? ResolveMapValueReads.valueRead(ua, viewBranch.output()) : null;
+                if (child != null) {
+                    aliases.add(new Alias(ua.source(), ua.name(), child));
+                    continue;
+                }
                 aliases.add(load ? new Alias(ua.source(), ua.name(), new Literal(ua.source(), null, DataType.KEYWORD)) : nullAlias(ua));
                 if (load && viewBodyCanSurfaceLoadedField(viewBranch, ua.name())) {
                     onViewNullFill.accept(identity, ua.name());

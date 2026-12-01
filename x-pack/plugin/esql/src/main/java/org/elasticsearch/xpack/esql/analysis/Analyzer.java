@@ -428,10 +428,17 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
     /**
      * Replaces every {@code DESCRIBE} with the table that describes its input. The input stays in the plan
-     * until then, so verification checks it as it would without {@code DESCRIBE}.
+     * until then, so verification checks it as it would without {@code DESCRIBE}. An expansion of a dataset's list is refused
+     * here, as the session's check after analysis no longer sees it once the table replaces it.
      */
     private static LogicalPlan replaceDescribe(LogicalPlan plan) {
-        return plan.transformUp(Describe.class, describe -> describe.table() == null ? describe : describe.table());
+        return plan.transformUp(Describe.class, describe -> {
+            if (describe.table() == null) {
+                return describe;
+            }
+            NestedRowChecks.rejectOverDatasets(describe.child());
+            return describe.table();
+        });
     }
 
     /**
@@ -2011,7 +2018,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + name + "]: " + list.unreadable());
             }
             if (list.leaves().isEmpty()) {
-                throw nestedExpandError(target, "nested column [" + name + "] has no fields that can be read");
+                throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + name + "]: it has no fields that can be read");
             }
             List<Attribute> expanded = new ArrayList<>();
             List<String> paths = new ArrayList<>();
@@ -2021,7 +2028,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + childName + "]: its type is not supported");
                 }
                 if (childrenOutput.stream().anyMatch(a -> a.synthetic() == false && a.name().equals(childName))) {
-                    throw nestedExpandError(target, "[" + childName + "] is both a column and a field of nested column [" + name + "]");
+                    throw nestedExpandError(
+                        target,
+                        "NESTED_EXPAND cannot use [" + name + "]: its field [" + childName + "] is also a column here"
+                    );
                 }
                 int lastDot = childName.lastIndexOf('.');
                 EsField field = new EsField(

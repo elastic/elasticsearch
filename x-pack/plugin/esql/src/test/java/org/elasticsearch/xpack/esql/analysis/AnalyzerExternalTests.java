@@ -18,6 +18,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -864,7 +865,7 @@ public class AnalyzerExternalTests extends ESTestCase {
             analyzer,
             S3_PATH,
             FROM_DS + " | NESTED_EXPAND items",
-            containsString("nested column [items] has no fields that can be read")
+            containsString("NESTED_EXPAND cannot read [items]: it has no fields that can be read")
         );
     }
 
@@ -877,13 +878,13 @@ public class AnalyzerExternalTests extends ESTestCase {
             nestedDataset(List.of(items()), schema),
             S3_PATH,
             FROM_DS + " | NESTED_EXPAND items",
-            containsString("[items.qty] is both a column and a field of nested column [items]")
+            containsString("NESTED_EXPAND cannot use [items]: its field [items.qty] is also a column here")
         );
         datasetError(
             nestedItems(),
             S3_PATH,
             FROM_DS + " | EVAL items.sku = 1 | NESTED_EXPAND items",
-            containsString("[items.sku] is both a column and a field of nested column [items]")
+            containsString("NESTED_EXPAND cannot use [items]: its field [items.sku] is also a column here")
         );
     }
 
@@ -1047,11 +1048,57 @@ public class AnalyzerExternalTests extends ESTestCase {
             FROM_DS + " | NESTED_EXPAND items | KEEP items.sku"
         )) {
             LogicalPlan analyzed = analyzeItems(query);
-            VerificationException e = expectThrows(VerificationException.class, () -> NestedExpand.rejectOverDatasets(analyzed));
+            VerificationException e = expectThrows(VerificationException.class, () -> NestedRowChecks.rejectOverDatasets(analyzed));
             assertThat(query, e.getMessage(), containsString("NESTED_EXPAND is not yet supported over datasets"));
             assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
         }
-        NestedExpand.rejectOverDatasets(analyzeItems(FROM_DS + " | KEEP id"));
+        NestedRowChecks.rejectOverDatasets(analyzeItems(FROM_DS + " | KEEP id"));
+    }
+
+    /** DESCRIBE replaces its input with a table during analysis, so the expansion is refused before that. */
+    public void testDescribeOfExpansionRefused() {
+        assumeNestedExpand();
+        datasetError(
+            nestedItems(),
+            S3_PATH,
+            FROM_DS + " | NESTED_EXPAND items | DESCRIBE",
+            containsString("NESTED_EXPAND is not yet supported over datasets")
+        );
+    }
+
+    /** A fork's rows are no one source's, so after one the list is an ordinary column. */
+    public void testExpansionAfterForkIsNotAList() {
+        assumeNestedExpand();
+        datasetError(
+            nestedItems(),
+            S3_PATH,
+            FROM_DS + " | FORK (WHERE true) (WHERE true) | NESTED_EXPAND items",
+            containsString("NESTED_EXPAND requires a mapped nested field, not [items]")
+        );
+    }
+
+    public void testExpansionInsideForkBranchRejected() {
+        assumeNestedExpand();
+        LogicalPlan analyzed = analyzeItems(FROM_DS + " | FORK (NESTED_EXPAND items) (WHERE true)");
+        VerificationException e = expectThrows(VerificationException.class, () -> NestedRowChecks.rejectOverDatasets(analyzed));
+        assertThat(e.getMessage(), containsString("NESTED_EXPAND is not yet supported over datasets"));
+    }
+
+    public void testStatsBeforeExpansionRefused() {
+        assumeNestedExpand();
+        datasetError(
+            nestedItems(),
+            S3_PATH,
+            FROM_DS + " | STATS items = COUNT(*) | NESTED_EXPAND items",
+            containsString("NESTED_EXPAND reads each row's nested documents, so it cannot follow [STATS items = COUNT(*)]")
+        );
+    }
+
+    /** A name the record does not hold is left to the index path. */
+    public void testNestedAnyOverAnotherNameIsNotRefusedAsADatasetList() {
+        assumeNestedExpand();
+        String message = datasetError(nestedItems(), S3_PATH, FROM_DS + " | WHERE NESTED_ANY(other.x > 1)", containsString("other.x"));
+        assertThat(message, not(containsString("NESTED_ANY is not supported over datasets")));
     }
 
     /** Only an expansion of a list the dataset records is refused. */
@@ -1062,7 +1109,7 @@ public class AnalyzerExternalTests extends ESTestCase {
             ExternalRelation.class,
             relation -> new NestedExpand(Source.EMPTY, relation, null, "id", List.of(referenceAttribute("id.x", LONG)), List.of("x"))
         );
-        NestedExpand.rejectOverDatasets(notAList);
+        NestedRowChecks.rejectOverDatasets(notAList);
     }
 
     private static final String FROM_DS = "FROM " + DATASET_NAME;

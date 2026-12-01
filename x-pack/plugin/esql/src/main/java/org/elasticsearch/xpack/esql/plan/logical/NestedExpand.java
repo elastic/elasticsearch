@@ -12,9 +12,6 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.VerificationException;
-import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
-import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -180,33 +177,20 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
      * checked that the {@code UNSUPPORTED} column of this name is the dataset's list.
      */
     public static List<Attribute> withoutReplaced(@Nullable String path, List<Attribute> childOutput) {
-        if (path == null) {
+        if (path == null || childOutput.stream().noneMatch(attribute -> replaces(path, attribute))) {
             return childOutput;
         }
-        List<Attribute> kept = new ArrayList<>(childOutput.size());
+        List<Attribute> kept = new ArrayList<>(childOutput.size() - 1);
         for (Attribute attribute : childOutput) {
-            if (attribute.synthetic() || attribute.dataType() != DataType.UNSUPPORTED || attribute.name().equals(path) == false) {
+            if (replaces(path, attribute) == false) {
                 kept.add(attribute);
             }
         }
-        return kept.size() == childOutput.size() ? childOutput : kept;
+        return kept;
     }
 
-    /**
-     * Fails a plan that expands a dataset's list of structures, which analysis binds and nothing can run yet. It runs right after
-     * analysis: later, optimization may have dropped the command, and a subquery may have run already.
-     */
-    public static void rejectOverDatasets(LogicalPlan plan) {
-        plan.forEachDown(NestedExpand.class, expand -> {
-            if (expand.bound() && readsDatasetList(expand)) {
-                throw new VerificationException(List.of(Failure.fail(expand, "NESTED_EXPAND is not yet supported over datasets")));
-            }
-        });
-    }
-
-    private static boolean readsDatasetList(NestedExpand expand) {
-        ExternalRelation dataset = NestedRowChecks.datasetBelow(expand.child());
-        return dataset != null && dataset.metadata().nestedColumns().get(expand.path()) != null;
+    private static boolean replaces(String path, Attribute attribute) {
+        return attribute.synthetic() == false && attribute.dataType() == DataType.UNSUPPORTED && attribute.name().equals(path);
     }
 
     private boolean expandedScope(Attribute attribute) {

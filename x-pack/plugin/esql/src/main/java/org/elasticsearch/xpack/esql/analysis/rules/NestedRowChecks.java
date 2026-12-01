@@ -8,15 +8,20 @@
 package org.elasticsearch.xpack.esql.analysis.rules;
 
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.VerificationException;
+import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
+
+import java.util.List;
 
 /**
  * Questions the commands that read a row's nested children, {@code NESTED_EXPAND} and {@code NESTED_ANY}, ask about the plan below
@@ -49,8 +54,8 @@ public final class NestedRowChecks {
     }
 
     /**
-     * The aggregate that turned the index's rows into groups, which have no child documents, or {@code null} when the rows
-     * of the plan are still those of the index.
+     * The aggregate that turned the source's rows into groups, which have no nested children, or {@code null} when the rows
+     * of the plan are still those of the index or dataset.
      */
     public static LogicalPlan aggregateBelow(LogicalPlan input) {
         LogicalPlan plan = input;
@@ -82,6 +87,23 @@ public final class NestedRowChecks {
                 return null;
             }
         }
+    }
+
+    /**
+     * Fails a plan that expands a dataset's list of structures, which analysis binds and nothing can run yet. It runs right after
+     * analysis: later, optimization may have dropped the command, and a subquery may have run already.
+     */
+    public static void rejectOverDatasets(LogicalPlan plan) {
+        plan.forEachDown(NestedExpand.class, expand -> {
+            if (expand.bound() && readsDatasetList(expand)) {
+                throw new VerificationException(List.of(Failure.fail(expand, "NESTED_EXPAND is not yet supported over datasets")));
+            }
+        });
+    }
+
+    private static boolean readsDatasetList(NestedExpand expand) {
+        ExternalRelation dataset = datasetBelow(expand.child());
+        return dataset != null && dataset.metadata().nestedColumns().get(expand.path()) != null;
     }
 
     private static boolean containsAttribute(LogicalPlan plan, NameId id) {

@@ -92,6 +92,10 @@ public class ExternalParquetNestedExpandIT extends AbstractExternalDataSourceIT 
         assertRefused("EXPLAIN (FROM " + items() + " | NESTED_EXPAND items)", NOT_YET);
     }
 
+    public void testDescribeIsRefused() throws Exception {
+        assertRefused("FROM " + items() + " | NESTED_EXPAND items | DESCRIBE", NOT_YET);
+    }
+
     public void testListColumnStillReads() throws Exception {
         try (var response = run(syncEsqlQueryRequest("FROM " + items() + " | KEEP id, items | SORT id"))) {
             assertThat(response.columns().get(1).name(), equalTo("items"));

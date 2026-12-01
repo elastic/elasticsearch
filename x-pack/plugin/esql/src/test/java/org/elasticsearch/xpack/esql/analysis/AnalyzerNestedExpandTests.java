@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -399,8 +400,8 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
 
     /** Only an expansion of a dataset's list is refused after analysis. */
     public void testIndexExpansionIsNotRejected() {
-        NestedExpand.rejectOverDatasets(nestedAnalyzer().query("FROM ne | NESTED_EXPAND items"));
-        NestedExpand.rejectOverDatasets(nestedAnalyzer().query("FROM ne | LOOKUP JOIN ne_lookup_note ON id | NESTED_EXPAND items"));
+        NestedRowChecks.rejectOverDatasets(nestedAnalyzer().query("FROM ne | NESTED_EXPAND items"));
+        NestedRowChecks.rejectOverDatasets(nestedAnalyzer().query("FROM ne | LOOKUP JOIN ne_lookup_note ON id | NESTED_EXPAND items"));
     }
 
     /**

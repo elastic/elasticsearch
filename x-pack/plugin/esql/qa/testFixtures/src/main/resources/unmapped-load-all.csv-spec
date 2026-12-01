@@ -7770,10 +7770,12 @@ warning:The query has a column named [_unmapped_fields], so the unmapped fields 
 2024-10-23T13:33:34.937Z | filled
 ;
 
-fillNullOnRenamedColumnNamedUnmappedFields
+fillNullAllColumnsLeavesARenamedColumnNamedUnmappedFieldsAlone
 required_capability: optional_fields_load_all_single_source_column
 required_capability: optional_fields_load_all_fillnull
+required_capability: fillnull_all_columns_skips_underscore_columns
 
+// A * leaves alone every column whose name starts with an underscore, also a user column that takes the name of the unmapped fields.
 SET unmapped_fields="LOAD_ALL"\;
 FROM partial_mapping_sample_data
 | EVAL m = CASE(message == "42", null, message)
@@ -7784,6 +7786,29 @@ FROM partial_mapping_sample_data
 | LIMIT 3
 ;
 warning:Line 6:3: [FILLNULL] the fill value could not be applied to the following fields, which were left unchanged: [@timestamp]
+warning:The query has a column named [_unmapped_fields], so the unmapped fields are not returned in a column of that name; rename that column to get them
+
+@timestamp:datetime      | _unmapped_fields:keyword
+2024-10-23T12:15:03.360Z | Connected to 10.1.0.3!
+2024-10-23T12:27:28.948Z | Connected to 10.1.0.2!
+2024-10-23T13:33:34.937Z | null
+;
+
+fillNullNamedRenamedColumnNamedUnmappedFieldsIsFilled
+required_capability: optional_fields_load_all_single_source_column
+required_capability: optional_fields_load_all_fillnull
+required_capability: fillnull_all_columns_skips_underscore_columns
+
+// Naming it fills it, as for any other column.
+SET unmapped_fields="LOAD_ALL"\;
+FROM partial_mapping_sample_data
+| EVAL m = CASE(message == "42", null, message)
+| RENAME m AS _unmapped_fields
+| KEEP @timestamp, _unmapped_fields
+| FILLNULL "filled" ON _unmapped_fields
+| SORT @timestamp
+| LIMIT 3
+;
 warning:The query has a column named [_unmapped_fields], so the unmapped fields are not returned in a column of that name; rename that column to get them
 
 @timestamp:datetime      | _unmapped_fields:keyword
@@ -8631,6 +8656,63 @@ FROM partial_mapping_sample_data, (FROM partial_mapping_sample_data | EVAL event
 
 event_duration:unsupported
 null
+;
+
+#####################################################
+# ROW: no _source, so it adds no unmapped fields    #
+#####################################################
+
+// A ROW has no _source, so a column of it named like the one of unmapped fields hides nothing, and there is no warning to rename it.
+rowColumnNamedLikeUnmappedFieldsHasNoWarning
+required_capability: optional_fields_load_all_single_source_column
+required_capability: optional_fields_load_all_row
+
+SET unmapped_fields="LOAD_ALL"\;
+ROW _unmapped_fields = "mine"
+;
+
+_unmapped_fields:keyword
+mine
+;
+
+rowAlone
+required_capability: optional_fields_load_all_row
+
+SET unmapped_fields="LOAD_ALL"\;
+ROW a = 1, b = "x"
+;
+
+a:integer | b:keyword
+1         | x
+;
+
+rowThenPipe
+required_capability: optional_fields_load_all_row
+
+SET unmapped_fields="LOAD_ALL"\;
+ROW message = "r"
+| EVAL n = LENGTH(message)
+| KEEP message, n
+;
+
+message:keyword | n:integer
+r               | 1
+;
+
+// The wildcard KEEP acts inside _unmapped_fields, so only unmapped_message is left in it for the row of the index.
+rowBranchNextToIndexHasNoUnmappedFields
+required_capability: optional_fields_load_all_row
+
+SET unmapped_fields="LOAD_ALL"\;
+FROM partial_mapping_sample_data, (ROW extra = 1)
+| SORT extra, @timestamp
+| KEEP extra, unmapped_message*
+| LIMIT 2
+;
+
+extra:integer | _unmapped_fields:_source
+1             | null
+null          | "{""unmapped_message"":""Disconnected from 10.1.0.3""}"
 ;
 
 ##############################################################

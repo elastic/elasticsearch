@@ -1026,18 +1026,22 @@ public class ES94BloomFilterDocValuesFormat extends DocValuesFormat {
     }
 
     private static class EmptyBinaryDocValues extends BinaryDocValues {
+        private boolean advanced;
+
         @Override
         public int docID() {
-            return -1;
+            return advanced ? NO_MORE_DOCS : -1;
         }
 
         @Override
         public int nextDoc() {
+            advanced = true;
             return NO_MORE_DOCS;
         }
 
         @Override
         public int advance(int target) {
+            advanced = true;
             return NO_MORE_DOCS;
         }
 

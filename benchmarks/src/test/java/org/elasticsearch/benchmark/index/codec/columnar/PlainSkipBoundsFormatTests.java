@@ -10,6 +10,7 @@
 package org.elasticsearch.benchmark.index.codec.columnar;
 
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.test.ESTestCase;
 
@@ -21,6 +22,7 @@ import java.util.TreeSet;
 
 import static org.hamcrest.Matchers.greaterThan;
 
+@LuceneTestCase.SuppressCodecs("*") // this uses specific formats
 public class PlainSkipBoundsFormatTests extends ESTestCase {
 
     private static final int DOCS = 20_000;

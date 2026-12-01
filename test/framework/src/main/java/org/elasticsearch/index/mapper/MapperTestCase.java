@@ -2247,10 +2247,12 @@ public abstract class MapperTestCase extends MapperServiceTestCase {
                 CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
 
                 try (BlockDocValuesReader columnReader = readerCast.apply(blockLoader.columnAtATimeReader(context).apply(breaker))) {
-                    assertThat(
-                        ((BlockDocValuesReader.NumericDocValuesAccessor) columnReader).numericDocValues(),
-                        instanceOf(BlockLoader.OptionalColumnAtATimeReader.class)
-                    );
+                    if (!usingAssertingFormats()) {
+                        assertThat(
+                            ((BlockDocValuesReader.NumericDocValuesAccessor) columnReader).numericDocValues(),
+                            instanceOf(BlockLoader.OptionalColumnAtATimeReader.class)
+                        );
+                    }
                     var docBlock = TestBlock.docs(IntStream.range(0, 3).toArray());
                     var block = (TestBlock) columnReader.read(TestBlock.factory(), docBlock, 0, randomBoolean());
                     for (int i = 0; i < block.size(); i++) {

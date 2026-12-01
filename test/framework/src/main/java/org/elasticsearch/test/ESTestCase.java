@@ -579,6 +579,12 @@ public abstract class ESTestCase extends LuceneTestCase {
     @ClassRule
     public static final TestRule SUITE_UUID_SOURCE = new TestUUIDSourceRule();
 
+    private static boolean USING_ASSERTING_FORMATS;
+
+    protected static boolean usingAssertingFormats() {
+        return USING_ASSERTING_FORMATS;
+    }
+
     @BeforeClass
     @SuppressForbidden(reason = "This needs to set the codec directly")
     public static void setDefaultCodec() {
@@ -590,6 +596,7 @@ public abstract class ESTestCase extends LuceneTestCase {
         List<String> suppressed = codecs != null ? Arrays.asList(codecs.value()) : Collections.emptyList();
         boolean assertingSuppressed = suppressed.contains("*") || suppressed.contains("Asserting");
         if (!assertingSuppressed && randomBoolean()) {
+            USING_ASSERTING_FORMATS = true;
             var wrapper = new AssertingFormatWrapper();
             codec.setWrapper(wrapper);
             // also for codecs created by CodecService
@@ -597,6 +604,7 @@ public abstract class ESTestCase extends LuceneTestCase {
             // and for the codec instance possibly already loaded by ServiceLoader
             ((ElasticsearchCodec) Codec.forName(codec.getName())).setWrapper(wrapper);
         } else {
+            USING_ASSERTING_FORMATS = false;
             // remove any existing wrapper from previous tests in the same JVM
             CodecService.setCodecWrapper(null);
             ((ElasticsearchCodec) Codec.forName(codec.getName())).setWrapper(null);

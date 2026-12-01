@@ -13,7 +13,6 @@ import org.apache.lucene.document.BinaryDocValuesField;
 import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.document.SortedSetDocValuesField;
 import org.apache.lucene.document.StoredField;
-import org.apache.lucene.document.column.ObjectTupleCursor;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexableFieldType;
 import org.apache.lucene.index.LeafReaderContext;
@@ -84,6 +83,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.BiFunction;
 
 import static org.elasticsearch.index.mapper.FieldArrayContext.getOffsetsFieldName;
@@ -227,7 +227,7 @@ public class IpFieldMapper extends FieldMapper {
 
         private IndexType indexType() {
             if (indexSettings.getIndexVersionCreated().isLegacyIndexVersion()) {
-                return docValuesParameters.get().enabled() ? IndexType.archivedPoints() : IndexType.NONE;
+                return IndexType.archivedPoints(docValuesParameters.get().enabled());
             }
             if (usesBinaryDocValues()) {
                 // Disable skippers if using binary doc values
@@ -838,6 +838,12 @@ public class IpFieldMapper extends FieldMapper {
         return docValuesParameters.multiValue() == false && (token != XContentParser.Token.VALUE_NULL || nullValue != null);
     }
 
+    /** A {@code null} element is a value only when {@code null_value} replaces it. */
+    @Override
+    protected boolean nullCountsAsValueBatch() {
+        return nullValue != null;
+    }
+
     @Override
     protected DocValuesParameter.Values.OnFailure onFailureBehavior() {
         return docValuesParameters.onFailure();
@@ -859,7 +865,7 @@ public class IpFieldMapper extends FieldMapper {
     }
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
         final IndexMode mode = indexSettings.getMode();
         return (mode.isStrictColumnar() || mode.isTsdb())
             && supportsColumnarDocValues(mode)
@@ -911,17 +917,11 @@ public class IpFieldMapper extends FieldMapper {
         return b;
     }
 
-    /**
-     * Encodes a single IP address from its UTF-8 bytesref form to the 16-byte InetAddressPoint sortable format.
-     * Wraps {@link IllegalArgumentException} (malformed IP) in {@link UnsupportedOperationException} so that
-     * {@code ShardBatchMapper} falls back to the row path, which handles {@code ignore_malformed} correctly.
-     */
-    private static BytesRef encodeIp(BytesRef utf8) {
-        try {
-            return new BytesRef(InetAddresses.encodeAsIpv6(utf8.bytes, utf8.offset, utf8.length));
-        } catch (IllegalArgumentException e) {
-            throw new UnsupportedOperationException("mapColumnBatch: malformed IP address [" + utf8.utf8ToString() + "]", e);
-        }
+    /** Encodes an IP address to the 16-byte InetAddressPoint sortable format, or returns {@code null} if it is not valid. */
+    private static BytesRef tryEncodeIp(BytesRef utf8) {
+        // Avoids the exception encodeAsIpv6 would build for every malformed value.
+        final byte[] encoded = InetAddresses.tryEncodeAsIpv6(utf8.bytes, utf8.offset, utf8.length);
+        return encoded == null ? null : new BytesRef(encoded);
     }
 
     @Override
@@ -946,8 +946,12 @@ public class IpFieldMapper extends FieldMapper {
         final int docCount = ctx.docCount();
         // retainValues=false: each value is encoded and appended to the document blob before the cursor
         // advances, so no value has to outlive the nextDoc() that moves past it.
-        final ObjectTupleCursor<BytesRef> cursor = EscfColumnTransforms.utf8Cursor(source, false);
-        try (EscfColumnBuilder binaryDvs = mergeStringColumn(ctx); EscfColumnBuilder dvCounts = mergeLongColumn(ctx)) {
+        final EscfColumnTransforms.TypedUtf8Cursor cursor = EscfColumnTransforms.typedUtf8Cursor(source, false);
+        try (
+            EscfColumnBuilder binaryDvs = mergeStringColumn(ctx);
+            EscfColumnBuilder dvCounts = mergeLongColumn(ctx);
+            BatchMalformedValues malformed = ctx.malformedValues(this, storeIgnored)
+        ) {
             // The 16-byte null-value substitute, or null when no null_value is configured.
             final BytesRef nullValueEncoded = nullValue != null ? new BytesRef(CIDRUtils.encode(nullValue.getAddress())) : null;
 
@@ -1001,13 +1005,15 @@ public class IpFieldMapper extends FieldMapper {
                     continue;
                 }
 
-                // encodeIp throws UnsupportedOperationException on malformed input, which makes
-                // ShardBatchMapper fall back to the row path for the whole batch.
-                final BytesRef encoded = encodeIp(utf8Value);
+                // A malformed value takes no array-order slot.
+                final BytesRef encoded = tryEncodeIp(utf8Value);
+                if (encoded == null) {
+                    malformed.record(currentDoc, cursor);
+                    continue;
+                }
                 pos = MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.appendSlot(docBlob, pos, encoded);
                 docSlotCount++;
                 hasNonNull = true;
-                // TODO: Implement ignore malformed.
             }
 
             // Attach output columns. Binary-dv blob and counts are each emitted independently.
@@ -1021,6 +1027,7 @@ public class IpFieldMapper extends FieldMapper {
                 EscfColumnData dvCountData = dvCounts.finish(docCount);
                 ctx.addColumn(LuceneLongColumn.counts(dvCountData, fieldType().name()), dvCountData);
             }
+            malformed.emit();
         }
     }
 
@@ -1032,8 +1039,7 @@ public class IpFieldMapper extends FieldMapper {
     private void mapColumnBatchUnordered(BatchMappingContext ctx, EscfColumn source) {
         final int docCount = ctx.docCount();
         // retainValues=false: every value is consumed within one loop iteration, before the cursor advances.
-        final ObjectTupleCursor<BytesRef> cursor = EscfColumnTransforms.utf8Cursor(source, false);
-        final boolean multiValue = docValuesParameters.multiValue();
+        final EscfColumnTransforms.TypedUtf8Cursor cursor = EscfColumnTransforms.typedUtf8Cursor(source, false);
         // Select the output field type: binary doc values use BinaryDocValuesField.TYPE; SORTED_SET fields
         // select the skipper-backed variant when the index type carries a RANGE skip index (TSDB), otherwise
         // the plain SORTED_SET type. Do not hand-roll a FieldType — the compat harness compares frozen
@@ -1042,48 +1048,35 @@ public class IpFieldMapper extends FieldMapper {
             ? BinaryDocValuesField.TYPE
             : (fieldType().indexType.hasDocValuesSkipper() ? SORTED_SET_DV_SKIPPER_FIELD_TYPE : SORTED_SET_DV_FIELD_TYPE);
         // IP always re-encodes (no zero-copy shortcut), so the values builder is unconditional.
-        try (EscfColumnBuilder values = mergeStringColumn(ctx)) {
+        try (EscfColumnBuilder values = mergeStringColumn(ctx); BatchMalformedValues malformed = ctx.malformedValues(this, storeIgnored)) {
             // The 16-byte null-value substitute, or null when no null_value is configured.
             final BytesRef nullValueEncoded = nullValue != null ? new BytesRef(CIDRUtils.encode(nullValue.getAddress())) : null;
 
             int currentDoc = -1;
-            boolean valueSeenThisDoc = false;
             while (true) {
                 final int nextDoc = cursor.nextDoc();
                 if (nextDoc == DocIdSetIterator.NO_MORE_DOCS) {
                     break;
                 }
-                if (nextDoc != currentDoc) {
-                    currentDoc = nextDoc;
-                    valueSeenThisDoc = false;
-                }
+                currentDoc = nextDoc;
 
-                // Check for multi_value=false violation before applying null_value substitution,
-                // so ["1.2.3.4", null] with a null_value configured on a single-valued field is rejected.
-                if (valueSeenThisDoc && multiValue == false) {
-                    // multi_value=false violation: bail so ShardBatchMapper falls back to the row path,
-                    // which raises the correct per-doc error (on_failure=FAIL).
-                    throw new UnsupportedOperationException(
-                        "mapColumnBatch: multi_value=false field [" + fullPath() + "] has more than one value for doc [" + currentDoc + "]"
-                    );
-                }
-
+                // multi_value=false is enforced earlier, in FieldMapper#mapColumnBatch.
                 BytesRef utf8Value = cursor.value();
                 if (utf8Value == null) {
                     if (nullValueEncoded != null) {
-                        // substitute null with null_value; counts as a value for multi_value=false tracking
+                        // substitute null with null_value
                         values.setString(currentDoc, nullValueEncoded);
-                        valueSeenThisDoc = true;
                     }
                     // else null without null_value -> absent (row-path parity)
                     continue;
                 }
 
-                valueSeenThisDoc = true;
-
-                // encodeIp throws UnsupportedOperationException on malformed input, which makes
-                // ShardBatchMapper fall back to the row path for the whole batch.
-                values.setString(currentDoc, encodeIp(utf8Value));
+                final BytesRef encoded = tryEncodeIp(utf8Value);
+                if (encoded == null) {
+                    malformed.record(currentDoc, cursor);
+                    continue;
+                }
+                values.setString(currentDoc, encoded);
             }
 
             // Emit the doc-values column with the appropriate field type.
@@ -1096,6 +1089,7 @@ public class IpFieldMapper extends FieldMapper {
                 EscfColumnData valuesData = values.finish(docCount);
                 ctx.addColumn(LuceneBinaryColumn.of(valuesData, fieldType().name(), dvFieldType), valuesData);
             }
+            malformed.emit();
         }
     }
 

@@ -12,36 +12,41 @@ import org.apache.arrow.vector.ipc.message.ArrowFieldNode;
 import org.apache.arrow.vector.types.Types;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
-import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.io.stream.RecyclerBytesStreamOutput;
 import org.elasticsearch.compute.data.Block;
-import org.elasticsearch.compute.data.BooleanBlock;
-import org.elasticsearch.compute.data.BytesRefBlock;
-import org.elasticsearch.compute.data.DoubleBlock;
-import org.elasticsearch.compute.data.DoubleRangeBlock;
-import org.elasticsearch.compute.data.IntBlock;
-import org.elasticsearch.compute.data.LongBlock;
-import org.elasticsearch.compute.data.LongRangeBlock;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 
 import java.io.IOException;
 import java.util.BitSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.BiFunction;
 
-public abstract class BlockArrowFormatter {
+/**
+ * Base class for stateless formatters that serialize ES|QL {@link Block}s into Arrow IPC record-batch buffers.
+ * <p>
+ * Formatters avoid Arrow off-heap allocation by pairing size-only dummy {@link ArrowBuf}s (used by Arrow's
+ * {@code MessageSerializer} to compute IPC metadata offsets) with deferred {@link BufWriter} closures that stream
+ * block bytes directly into the HTTP response buffer. Any temporary resources created during conversion are registered
+ * in {@code releasables} and closed once the batch has been written.
+ */
+abstract class BlockArrowFormatter {
 
-    public static final String ESQL_TYPE_METADATA = "elastic:type";
+    static final String ESQL_TYPE_METADATA = "elastic:type";
+
+    private static final byte[] ZERO_BYTES = new byte[4096];
 
     private final FieldType fieldType;
 
     protected BlockArrowFormatter(DataType esqlType, Types.MinorType minorType) {
+        this(esqlType, minorType, Map.of());
+    }
+
+    protected BlockArrowFormatter(DataType esqlType, Types.MinorType minorType, Map<String, String> extraMetadata) {
         // Add the exact ESQL type as field metadata
-        var outputType = esqlType.outputType();
-        var meta = Map.of(ESQL_TYPE_METADATA, outputType);
+        var meta = new HashMap<>(extraMetadata);
+        meta.put(ESQL_TYPE_METADATA, esqlType.outputType());
         this.fieldType = new FieldType(true, minorType.getType(), null, meta);
     }
 
@@ -49,23 +54,50 @@ public abstract class BlockArrowFormatter {
         return new Field(name, fieldType, null);
     }
 
-    // Block.nullValuesCount was more efficient but was removed in https://github.com/elastic/elasticsearch/pull/108916
-    protected int nullValuesCount(Block block) {
-        if (block.mayHaveNulls() == false) {
-            return 0;
-        }
+    /**
+     * Whether this formatter always encodes its values as an Arrow list, even when its blocks contain only single values.
+     */
+    public boolean alwaysList() {
+        return false;
+    }
 
-        if (block.areAllValuesNull()) {
-            return block.getPositionCount();
-        }
+    /**
+     * Whether this block requires its column to be encoded as an Arrow list. The column is a list if any of its blocks
+     * returns {@code true}, and the remaining blocks may then not be checked. This is decided before the schema is sent,
+     * since the schema can't change once streaming has started.
+     * <p>
+     * Formatters that can't encode lists must override this to return {@code false}, rejecting blocks that actually
+     * contain multivalued positions.
+     *
+     * @param columnName the column name, for error messages
+     * @param block a block of that column
+     */
+    public boolean isMultivalued(String columnName, Block block) {
+        return block.mayHaveMultivaluedFields();
+    }
 
-        int count = 0;
-        for (int i = 0; i < block.getPositionCount(); i++) {
-            if (block.isNull(i)) {
-                count++;
-            }
+    /**
+     * Implementation of {@link #isMultivalued} for types whose values are always single-valued, and that can't be
+     * encoded as Arrow lists: returns {@code false}, or throws if the block actually has multivalued positions.
+     * <p>
+     * {@link Block#mayHaveMultivaluedFields()} can report false positives, which must not reject valid values, so this
+     * checks {@link Block#doesHaveMultivaluedFields()}.
+     *
+     * @param columnName the column name, for error messages
+     * @param esqlType the type of the column, for error messages
+     * @param block a block of that column
+     */
+    protected static boolean forbidMultivalued(String columnName, DataType esqlType, Block block) {
+        if (block.doesHaveMultivaluedFields()) {
+            throw new IllegalArgumentException(
+                "Column ["
+                    + columnName
+                    + "] of ES|QL type ["
+                    + esqlType.outputType()
+                    + "] has multivalued fields, which the Arrow format does not support for this type"
+            );
         }
-        return count;
+        return false;
     }
 
     public interface BufWriter {
@@ -73,669 +105,116 @@ public abstract class BlockArrowFormatter {
     }
 
     /**
-     * Add Arrow field nodes for this block. Must be called before {@link #convert}.
-     * Override for nested types that contribute multiple nodes (e.g., struct).
-     */
-    public void addFieldNodes(Block block, boolean multivalued, List<ArrowFieldNode> nodes) {
-        if (multivalued) {
-            // List node
-            nodes.add(new ArrowFieldNode(block.getPositionCount(), nullValuesCount(block)));
-            // Value vector, does not contain nulls.
-            nodes.add(new ArrowFieldNode(block.getTotalValueCount(), 0));
-        } else {
-
-            nodes.add(new ArrowFieldNode(block.getPositionCount(), nullValuesCount(block)));
-        }
-    }
-
-    /**
-     * Convert a block into Arrow buffers.
+     * Add Arrow field nodes and convert a block into Arrow buffers.
+     *
      * @param block the ESQL block
-     * @param multivalued is this column multivalued? This block may not, but some blocks in that column are.
+     * @param asList whether to encode values as an Arrow list. The encoding is fixed for the column even when a page
+     *               contains only single values or nulls.
+     * @param nodes Arrow field nodes describing value and null counts
      * @param bufs arrow buffers, used to track sizes
      * @param bufWriters buffer writers, that will do the actual work of writing the data
      * @param releasables resources retained until the deferred buffer writers have completed
      */
     public abstract void convert(
         Block block,
-        boolean multivalued,
+        boolean asList,
+        List<ArrowFieldNode> nodes,
         List<ArrowBuf> bufs,
         List<BufWriter> bufWriters,
         List<Releasable> releasables
     );
 
     /**
-     * Conversion of Double blocks
+     * Add Arrow field nodes for a non-nested type (either a single vector node, or a list node plus its value vector node).
      */
-    public static class AsFloat64 extends BlockArrowFormatter {
-
-        public AsFloat64(DataType esqlType) {
-            super(esqlType, Types.MinorType.FLOAT8);
-        }
-
-        @Override
-        public void convert(Block b, boolean multivalued, List<ArrowBuf> bufs, List<BufWriter> bufWriters, List<Releasable> releasables) {
-            DoubleBlock block = (DoubleBlock) b;
-
-            if (multivalued) {
-                addListOffsets(bufs, bufWriters, block);
-            }
-            accumulateVectorValidity(bufs, bufWriters, block, multivalued);
-
-            bufs.add(dummyArrowBuf(vectorByteSize(block, multivalued)));
-            bufWriters.add(out -> {
-                // TODO could we "just" get the memory of the array and dump it?
-                int count = arrowValueCount(block, multivalued);
-                for (int position = 0; position < block.getPositionCount(); position++) {
-                    if (block.isNull(position)) {
-                        if (multivalued == false) {
-                            out.writeDoubleLE(0);
-                        }
-                        continue;
-                    }
-                    int start = block.getFirstValueIndex(position);
-                    int end = start + block.getValueCount(position);
-                    for (int valueIndex = start; valueIndex < end; valueIndex++) {
-                        out.writeDoubleLE(block.getDouble(valueIndex));
-                    }
-                }
-                return (long) count * Double.BYTES;
-            });
-        }
-
-        private static int vectorByteSize(DoubleBlock b, boolean multivalued) {
-            return Double.BYTES * arrowValueCount(b, multivalued);
+    protected static void addSimpleFieldNodes(Block block, boolean asList, List<ArrowFieldNode> nodes) {
+        nodes.add(new ArrowFieldNode(block.getPositionCount(), block.nullValuesCount()));
+        if (asList) {
+            // Value vector, does not contain nulls.
+            nodes.add(new ArrowFieldNode(block.getTotalValueCount(), 0));
         }
     }
 
-    /**
-     * Conversion of Int blocks
-     */
-    public static class AsInt32 extends BlockArrowFormatter {
-
-        public AsInt32(DataType esqlType) {
-            super(esqlType, Types.MinorType.INT);
-        }
-
-        @Override
-        public void convert(Block b, boolean multivalued, List<ArrowBuf> bufs, List<BufWriter> bufWriters, List<Releasable> releasables) {
-            IntBlock block = (IntBlock) b;
-
-            if (multivalued) {
-                addListOffsets(bufs, bufWriters, block);
-            }
-            accumulateVectorValidity(bufs, bufWriters, block, multivalued);
-
-            bufs.add(dummyArrowBuf(vectorByteSize(block, multivalued)));
-            bufWriters.add(out -> {
-                // TODO could we "just" get the memory of the array and dump it?
-                int count = arrowValueCount(block, multivalued);
-                for (int position = 0; position < block.getPositionCount(); position++) {
-                    if (block.isNull(position)) {
-                        if (multivalued == false) {
-                            out.writeIntLE(0);
-                        }
-                        continue;
-                    }
-                    int start = block.getFirstValueIndex(position);
-                    int end = start + block.getValueCount(position);
-                    for (int valueIndex = start; valueIndex < end; valueIndex++) {
-                        out.writeIntLE(block.getInt(valueIndex));
-                    }
-                }
-                return (long) count * Integer.BYTES;
-            });
-        }
-
-        private static int vectorByteSize(Block b, boolean multivalued) {
-            return Integer.BYTES * arrowValueCount(b, multivalued);
-        }
+    protected static Field nonNullableListField(String name, Types.MinorType itemType) {
+        return new Field(
+            name,
+            new FieldType(false, Types.MinorType.LIST.getType(), null),
+            List.of(new Field("$data$", new FieldType(false, itemType.getType(), null), null))
+        );
     }
 
-    /**
-     * Conversion of Long blocks
-     */
-    public static class AsInt64 extends BlockArrowFormatter {
-        public AsInt64(DataType esqlType) {
-            this(esqlType, Types.MinorType.BIGINT);
-        }
-
-        protected AsInt64(DataType esqlType, Types.MinorType minorType) {
-            super(esqlType, minorType);
-        }
-
-        @Override
-        public void convert(Block b, boolean multivalued, List<ArrowBuf> bufs, List<BufWriter> bufWriters, List<Releasable> releasables) {
-            LongBlock block = (LongBlock) b;
-
-            if (multivalued) {
-                addListOffsets(bufs, bufWriters, block);
-            }
-            accumulateVectorValidity(bufs, bufWriters, block, multivalued);
-
-            bufs.add(dummyArrowBuf(vectorByteSize(block, multivalued)));
-            bufWriters.add(out -> {
-                // TODO could we "just" get the memory of the array and dump it?
-                int count = arrowValueCount(block, multivalued);
-                for (int position = 0; position < block.getPositionCount(); position++) {
-                    if (block.isNull(position)) {
-                        if (multivalued == false) {
-                            out.writeLongLE(0);
-                        }
-                        continue;
-                    }
-                    int start = block.getFirstValueIndex(position);
-                    int end = start + block.getValueCount(position);
-                    for (int valueIndex = start; valueIndex < end; valueIndex++) {
-                        out.writeLongLE(arrowValue(block.getLong(valueIndex)));
-                    }
-                }
-                return (long) count * Long.BYTES;
-            });
-        }
-
-        protected long arrowValue(long blockValue) {
-            return blockValue;
-        }
-
-        private static int vectorByteSize(LongBlock b, boolean multivalued) {
-            return Long.BYTES * arrowValueCount(b, multivalued);
-        }
+    protected static void addEmptyValidity(List<ArrowBuf> bufs, List<BufWriter> bufWriters) {
+        bufs.add(dummyArrowBuf(0));
+        bufWriters.add(out -> 0);
     }
 
-    /**
-     * Conversion of {@code unsigned_long} blocks, which store values with the sign bit flipped so that they sort as signed
-     * longs. Arrow's {@code UInt64} expects the plain unsigned bits.
-     */
-    public static class AsUnsignedLong extends AsInt64 {
-        public AsUnsignedLong(DataType esqlType) {
-            super(esqlType, Types.MinorType.UINT8);
-        }
-
-        @Override
-        protected long arrowValue(long blockValue) {
-            return blockValue ^ NumericUtils.TWOS_COMPLEMENT_BITMASK;
-        }
+    protected static void addNonNullableListBuffers(
+        List<ArrowBuf> bufs,
+        List<BufWriter> bufWriters,
+        int[] offsets,
+        int itemBytes,
+        BufWriter valuesWriter
+    ) {
+        addEmptyValidity(bufs, bufWriters);
+        long offsetsBytes = (long) offsets.length * Integer.BYTES;
+        bufs.add(dummyArrowBuf(offsetsBytes));
+        bufWriters.add(out -> {
+            for (int offset : offsets) {
+                out.writeIntLE(offset);
+            }
+            return offsetsBytes;
+        });
+        addEmptyValidity(bufs, bufWriters);
+        long valuesBytes = (long) offsets[offsets.length - 1] * itemBytes;
+        bufs.add(dummyArrowBuf(valuesBytes));
+        bufWriters.add(out -> {
+            long written = valuesWriter.write(out);
+            assert written == valuesBytes : "Expected " + valuesBytes + " bytes, wrote " + written;
+            return written;
+        });
     }
 
-    /**
-     * Conversion of Boolean blocks
-     */
-    public static class AsBoolean extends BlockArrowFormatter {
-        public AsBoolean(DataType esqlType) {
-            super(esqlType, Types.MinorType.BIT);
-        }
-
-        @Override
-        public void convert(Block b, boolean multivalued, List<ArrowBuf> bufs, List<BufWriter> bufWriters, List<Releasable> releasables) {
-            BooleanBlock block = (BooleanBlock) b;
-
-            if (multivalued) {
-                addListOffsets(bufs, bufWriters, block);
+    /** Maps Arrow struct items to block value indexes, skipping null positions when a column is multivalued. */
+    protected static int[] itemIndexes(Block block, boolean asList) {
+        int positions = block.getPositionCount();
+        if (asList == false) {
+            int[] indexes = new int[positions];
+            for (int position = 0; position < positions; position++) {
+                indexes[position] = block.isNull(position) ? -1 : block.getFirstValueIndex(position);
             }
-            accumulateVectorValidity(bufs, bufWriters, block, multivalued);
-
-            bufs.add(dummyArrowBuf(vectorByteSize(block, multivalued)));
-            bufWriters.add(out -> {
-                int count = arrowValueCount(block, multivalued);
-                BitSet bits = new BitSet();
-
-                // Only set the bits that are true, writeBitSet will take
-                // care of adding zero bytes if needed.
-                int outputIndex = 0;
-                for (int position = 0; position < block.getPositionCount(); position++) {
-                    if (block.isNull(position)) {
-                        if (multivalued == false) {
-                            outputIndex++;
-                        }
-                        continue;
-                    }
-                    int start = block.getFirstValueIndex(position);
-                    int end = start + block.getValueCount(position);
-                    for (int valueIndex = start; valueIndex < end; valueIndex++) {
-                        if (block.getBoolean(valueIndex)) {
-                            bits.set(outputIndex);
-                        }
-                        outputIndex++;
-                    }
-                }
-
-                return BlockArrowFormatter.writeBitSet(out, bits, count);
-            });
+            return indexes;
         }
-
-        private static int vectorByteSize(BooleanBlock b, boolean multivalued) {
-            return BlockArrowFormatter.bitSetLength(arrowValueCount(b, multivalued));
-        }
-    }
-
-    /**
-     * Conversion of ByteRef blocks
-     */
-    public static class BytesReFormatter extends BlockArrowFormatter {
-
-        public BytesReFormatter(DataType esqlType, Types.MinorType minorType) {
-            super(esqlType, minorType);
-        }
-
-        @Override
-        public void convert(Block b, boolean multivalued, List<ArrowBuf> bufs, List<BufWriter> bufWriters, List<Releasable> releasables) {
-            BytesRefBlock block = (BytesRefBlock) b;
-
-            if (multivalued) {
-                addListOffsets(bufs, bufWriters, block);
-            }
-            accumulateVectorValidity(bufs, bufWriters, block, multivalued);
-
-            // Offsets vector
-            bufs.add(dummyArrowBuf(offsetvectorByteSize(block, multivalued)));
-
-            bufWriters.add(out -> writeOffsets(out, block, multivalued));
-
-            // Data vector
-            bufs.add(BlockArrowFormatter.dummyArrowBuf(dataVectorByteSize(block)));
-
-            bufWriters.add(out -> writeData(out, block));
-        }
-
-        protected BytesRef getBytesRef(BytesRefBlock block, int valueIndex, BytesRef scratch) {
-            return block.getBytesRef(valueIndex, scratch);
-        }
-
-        private static int offsetvectorByteSize(BytesRefBlock block, boolean multivalued) {
-            return Integer.BYTES * (arrowValueCount(block, multivalued) + 1);
-        }
-
-        private long writeOffsets(RecyclerBytesStreamOutput out, BytesRefBlock block, boolean multivalued) throws IOException {
-            // TODO could we "just" get the memory of the array and dump it?
-            BytesRef scratch = new BytesRef();
-            int offset = 0;
-            out.writeIntLE(offset);
-            for (int position = 0; position < block.getPositionCount(); position++) {
-                if (block.isNull(position)) {
-                    if (multivalued == false) {
-                        out.writeIntLE(offset);
-                    }
-                    continue;
-                }
-                int start = block.getFirstValueIndex(position);
-                int end = start + block.getValueCount(position);
-                for (int valueIndex = start; valueIndex < end; valueIndex++) {
-                    // FIXME: add a ByteRefsVector.getLength(position): there are some cases
-                    // where getBytesRef will allocate, which isn't needed here.
-                    offset += getBytesRef(block, valueIndex, scratch).length;
-                    out.writeIntLE(offset);
-                }
-            }
-            return offsetvectorByteSize(block, multivalued);
-        }
-
-        private long writeData(RecyclerBytesStreamOutput out, BytesRefBlock block) throws IOException {
-            // TODO could we "just" get the memory of the array and dump it?
-            BytesRef scratch = new BytesRef();
-            long startPosition = out.position();
-            for (int position = 0; position < block.getPositionCount(); position++) {
-                if (block.isNull(position)) {
-                    continue;
-                }
-                int start = block.getFirstValueIndex(position);
-                int end = start + block.getValueCount(position);
-                for (int valueIndex = start; valueIndex < end; valueIndex++) {
-                    BytesRef value = getBytesRef(block, valueIndex, scratch);
-                    out.write(value.bytes, value.offset, value.length);
-                }
-            }
-            return out.position() - startPosition;
-        }
-
-        private int dataVectorByteSize(BytesRefBlock block) {
-            // TODO we can probably get the length from the vector without all this sum
-            int length = 0;
-            BytesRef scratch = new BytesRef();
-            for (int position = 0; position < block.getPositionCount(); position++) {
-                int start = block.getFirstValueIndex(position);
-                int end = start + block.getValueCount(position);
-                for (int valueIndex = start; valueIndex < end; valueIndex++) {
-                    length += getBytesRef(block, valueIndex, scratch).length;
-                }
-            }
-            return length;
-        }
-    }
-
-    /**
-     * Conversion of ByteRefs where each value is itself converted to a different format.
-     */
-    public static class TransformedBytesRef extends BytesReFormatter {
-
-        private final BiFunction<BytesRef, BytesRef, BytesRef> valueConverter;
-
-        /**
-         *
-         * @param esqlType ESQL data type
-         * @param minorType Arrow type
-         * @param valueConverter a function that takes (value, scratch) input parameters and returns the transformed value
-         */
-        public TransformedBytesRef(DataType esqlType, Types.MinorType minorType, BiFunction<BytesRef, BytesRef, BytesRef> valueConverter) {
-            super(esqlType, minorType);
-            this.valueConverter = valueConverter;
-        }
-
-        @Override
-        public void convert(Block b, boolean multivalued, List<ArrowBuf> bufs, List<BufWriter> bufWriters, List<Releasable> releasables) {
-            BytesRefBlock transformed = transformValues((BytesRefBlock) b);
-            releasables.add(transformed);
-            super.convert(transformed, multivalued, bufs, bufWriters, releasables);
-        }
-
-        private BytesRefBlock transformValues(BytesRefBlock block) {
-            try (BytesRefBlock.Builder builder = block.blockFactory().newBytesRefBlockBuilder(block.getPositionCount())) {
-                BytesRef scratch = new BytesRef();
-                for (int position = 0; position < block.getPositionCount(); position++) {
-                    if (block.isNull(position)) {
-                        builder.appendNull();
-                        continue;
-                    }
-                    int start = block.getFirstValueIndex(position);
-                    int end = start + block.getValueCount(position);
-                    if (end - start == 1) {
-                        convertAndAppend(builder, block, start, scratch);
-                        continue;
-                    }
-                    builder.beginPositionEntry();
-                    for (int valueIndex = start; valueIndex < end; valueIndex++) {
-                        convertAndAppend(builder, block, valueIndex, scratch);
-                    }
-                    builder.endPositionEntry();
-                }
-                return builder.build();
+        int[] indexes = new int[block.getTotalValueCount()];
+        int item = 0;
+        for (int position = 0; position < positions; position++) {
+            int first = block.getFirstValueIndex(position);
+            for (int i = 0; i < block.getValueCount(position); i++) {
+                indexes[item++] = first + i;
             }
         }
-
-        private void convertAndAppend(BytesRefBlock.Builder builder, BytesRefBlock block, int valueIndex, BytesRef scratch) {
-            BytesRef bytes = block.getBytesRef(valueIndex, scratch);
-            if (bytes.length != 0) {
-                bytes = valueConverter.apply(bytes, scratch);
-            }
-            builder.appendBytesRef(bytes);
-        }
-    }
-
-    public static class AsVarChar extends BytesReFormatter {
-        public AsVarChar(DataType esqlType) {
-            super(esqlType, Types.MinorType.VARCHAR);
-        }
-    }
-
-    public static class AsVarBinary extends BytesReFormatter {
-        public AsVarBinary(DataType esqlType) {
-            super(esqlType, Types.MinorType.VARBINARY);
-        }
-    }
-
-    /**
-     * Conversion of LongRangeBlocks (DATE_RANGE) to an Arrow struct with "from" and "to" timestamp[ms] fields.
-     */
-    public static class AsDateRange extends BlockArrowFormatter {
-
-        public AsDateRange(DataType esqlType) {
-            super(esqlType, Types.MinorType.STRUCT);
-        }
-
-        @Override
-        public Field arrowField(String name) {
-            Field superField = super.arrowField(name);
-            var fromField = new Field("from", new FieldType(true, Types.MinorType.TIMESTAMPMILLI.getType(), null), null);
-            var toField = new Field("to", new FieldType(true, Types.MinorType.TIMESTAMPMILLI.getType(), null), null);
-            return new Field(name, superField.getFieldType(), List.of(fromField, toField));
-        }
-
-        @Override
-        public void addFieldNodes(Block block, boolean multivalued, List<ArrowFieldNode> nodes) {
-            int count = block.getPositionCount();
-            if (multivalued) {
-                int valueCount = block.getTotalValueCount();
-                nodes.add(new ArrowFieldNode(count, nullValuesCount(block)));  // list
-                nodes.add(new ArrowFieldNode(valueCount, 0));                  // struct (items have no independent nulls)
-                nodes.add(new ArrowFieldNode(valueCount, 0));                  // from
-                nodes.add(new ArrowFieldNode(valueCount, 0));                  // to
-            } else {
-                nodes.add(new ArrowFieldNode(count, nullValuesCount(block)));
-                if (block.areAllValuesNull()) {
-                    nodes.add(new ArrowFieldNode(count, count));
-                    nodes.add(new ArrowFieldNode(count, count));
-                } else {
-                    LongRangeBlock rangeBlock = (LongRangeBlock) block;
-                    nodes.add(new ArrowFieldNode(count, nullValuesCount(rangeBlock.getFromBlock())));
-                    nodes.add(new ArrowFieldNode(count, nullValuesCount(rangeBlock.getToBlock())));
-                }
-            }
-        }
-
-        @Override
-        public void convert(Block b, boolean multivalued, List<ArrowBuf> bufs, List<BufWriter> bufWriters, List<Releasable> releasables) {
-            LongRangeBlock block = (LongRangeBlock) b;
-            int count = block.getPositionCount();
-
-            if (multivalued) {
-                int valueCount = block.getTotalValueCount();
-                addListOffsets(bufs, bufWriters, block);
-                // Struct validity: empty — items inside a list entry are never null in ES|QL
-                bufs.add(dummyArrowBuf(0));
-                bufWriters.add(out -> 0);
-                // from child: empty validity + int64 data for all value slots
-                bufs.add(dummyArrowBuf(0));
-                bufWriters.add(out -> 0);
-                bufs.add(dummyArrowBuf(valueCount * Long.BYTES));
-                bufWriters.add(out -> {
-                    LongBlock fromBlock = block.getFromBlock();
-                    writeMultivaluedLongs(out, fromBlock);
-                    return (long) valueCount * Long.BYTES;
-                });
-                // to child: empty validity + int64 data for all value slots
-                bufs.add(dummyArrowBuf(0));
-                bufWriters.add(out -> 0);
-                bufs.add(dummyArrowBuf(valueCount * Long.BYTES));
-                bufWriters.add(out -> {
-                    LongBlock toBlock = block.getToBlock();
-                    writeMultivaluedLongs(out, toBlock);
-                    return (long) valueCount * Long.BYTES;
-                });
-            } else {
-                // Struct validity bitmap
-                accumulateVectorValidity(bufs, bufWriters, block, false);
-                if (block.areAllValuesNull()) {
-                    // ConstantNullBlock: getFromBlock()/getToBlock() return `this`, and getLong() throws.
-                    // Write all-null validity and zeroed data for both children.
-                    addAllNullChildBuffers(bufs, bufWriters, count);
-                    addAllNullChildBuffers(bufs, bufWriters, count);
-                } else {
-                    addChildBuffers(bufs, bufWriters, count, block.getFromBlock());
-                    addChildBuffers(bufs, bufWriters, count, block.getToBlock());
-                }
-            }
-        }
-
-        private static void addAllNullChildBuffers(List<ArrowBuf> bufs, List<BufWriter> bufWriters, int count) {
-            bufs.add(dummyArrowBuf(bitSetLength(count)));
-            bufWriters.add(out -> writeAllFalseValidity(out, count));
-            bufs.add(dummyArrowBuf(count * Long.BYTES));
-            bufWriters.add(out -> writeZeroes(out, count * Long.BYTES));
-        }
-
-        private static void addChildBuffers(List<ArrowBuf> bufs, List<BufWriter> bufWriters, int count, LongBlock childBlock) {
-            accumulateVectorValidity(bufs, bufWriters, childBlock, false);
-            bufs.add(dummyArrowBuf(count * Long.BYTES));
-            bufWriters.add(out -> {
-                for (int position = 0; position < childBlock.getPositionCount(); position++) {
-                    out.writeLongLE(childBlock.isNull(position) ? 0 : childBlock.getLong(childBlock.getFirstValueIndex(position)));
-                }
-                return (long) count * Long.BYTES;
-            });
-        }
-
-        private static void writeMultivaluedLongs(RecyclerBytesStreamOutput out, LongBlock block) throws IOException {
-            for (int position = 0; position < block.getPositionCount(); position++) {
-                int start = block.getFirstValueIndex(position);
-                int end = start + block.getValueCount(position);
-                for (int valueIndex = start; valueIndex < end; valueIndex++) {
-                    out.writeLongLE(block.getLong(valueIndex));
-                }
-            }
-        }
-    }
-
-    /**
-     * Conversion of DoubleRangeBlocks to an Arrow struct with "from" and "to" float64 fields.
-     */
-    public static class AsDoubleRange extends BlockArrowFormatter {
-
-        public AsDoubleRange(DataType esqlType) {
-            super(esqlType, Types.MinorType.STRUCT);
-        }
-
-        @Override
-        public Field arrowField(String name) {
-            Field superField = super.arrowField(name);
-            var fromField = new Field("from", new FieldType(true, Types.MinorType.FLOAT8.getType(), null), null);
-            var toField = new Field("to", new FieldType(true, Types.MinorType.FLOAT8.getType(), null), null);
-            return new Field(name, superField.getFieldType(), List.of(fromField, toField));
-        }
-
-        @Override
-        public void addFieldNodes(Block block, boolean multivalued, List<ArrowFieldNode> nodes) {
-            int count = block.getPositionCount();
-            if (multivalued) {
-                int valueCount = block.getTotalValueCount();
-                nodes.add(new ArrowFieldNode(count, nullValuesCount(block)));  // list
-                nodes.add(new ArrowFieldNode(valueCount, 0));                  // struct (items have no independent nulls)
-                nodes.add(new ArrowFieldNode(valueCount, 0));                  // from
-                nodes.add(new ArrowFieldNode(valueCount, 0));                  // to
-            } else {
-                nodes.add(new ArrowFieldNode(count, nullValuesCount(block)));
-                if (block.areAllValuesNull()) {
-                    nodes.add(new ArrowFieldNode(count, count));
-                    nodes.add(new ArrowFieldNode(count, count));
-                } else {
-                    DoubleRangeBlock rangeBlock = (DoubleRangeBlock) block;
-                    nodes.add(new ArrowFieldNode(count, nullValuesCount(rangeBlock.getDoubleFromBlock())));
-                    nodes.add(new ArrowFieldNode(count, nullValuesCount(rangeBlock.getDoubleToBlock())));
-                }
-            }
-        }
-
-        @Override
-        public void convert(Block b, boolean multivalued, List<ArrowBuf> bufs, List<BufWriter> bufWriters, List<Releasable> releasables) {
-            DoubleRangeBlock block = (DoubleRangeBlock) b;
-            int count = block.getPositionCount();
-
-            if (multivalued) {
-                int valueCount = block.getTotalValueCount();
-                addListOffsets(bufs, bufWriters, block);
-                // Struct validity: empty — items inside a list entry are never null in ES|QL
-                bufs.add(dummyArrowBuf(0));
-                bufWriters.add(out -> 0);
-                // from child: empty validity + float64 data for all value slots
-                bufs.add(dummyArrowBuf(0));
-                bufWriters.add(out -> 0);
-                bufs.add(dummyArrowBuf(valueCount * Double.BYTES));
-                bufWriters.add(out -> {
-                    DoubleBlock fromBlock = block.getDoubleFromBlock();
-                    writeMultivaluedDoubles(out, fromBlock);
-                    return (long) valueCount * Double.BYTES;
-                });
-                // to child: empty validity + float64 data for all value slots
-                bufs.add(dummyArrowBuf(0));
-                bufWriters.add(out -> 0);
-                bufs.add(dummyArrowBuf(valueCount * Double.BYTES));
-                bufWriters.add(out -> {
-                    DoubleBlock toBlock = block.getDoubleToBlock();
-                    writeMultivaluedDoubles(out, toBlock);
-                    return (long) valueCount * Double.BYTES;
-                });
-            } else {
-                // Struct validity bitmap
-                accumulateVectorValidity(bufs, bufWriters, block, false);
-                if (block.areAllValuesNull()) {
-                    // ConstantNullBlock's child accessors return `this`, and getDouble() throws.
-                    // Write all-null validity and zeroed data for both children.
-                    addAllNullChildBuffers(bufs, bufWriters, count);
-                    addAllNullChildBuffers(bufs, bufWriters, count);
-                } else {
-                    addChildBuffers(bufs, bufWriters, count, block.getDoubleFromBlock());
-                    addChildBuffers(bufs, bufWriters, count, block.getDoubleToBlock());
-                }
-            }
-        }
-
-        private static void addAllNullChildBuffers(List<ArrowBuf> bufs, List<BufWriter> bufWriters, int count) {
-            bufs.add(dummyArrowBuf(bitSetLength(count)));
-            bufWriters.add(out -> writeAllFalseValidity(out, count));
-            bufs.add(dummyArrowBuf(count * Double.BYTES));
-            bufWriters.add(out -> writeZeroes(out, count * Double.BYTES));
-        }
-
-        private static void addChildBuffers(List<ArrowBuf> bufs, List<BufWriter> bufWriters, int count, DoubleBlock childBlock) {
-            accumulateVectorValidity(bufs, bufWriters, childBlock, false);
-            bufs.add(dummyArrowBuf(count * Double.BYTES));
-            bufWriters.add(out -> {
-                for (int position = 0; position < childBlock.getPositionCount(); position++) {
-                    out.writeDoubleLE(childBlock.isNull(position) ? 0 : childBlock.getDouble(childBlock.getFirstValueIndex(position)));
-                }
-                return (long) count * Double.BYTES;
-            });
-        }
-
-        private static void writeMultivaluedDoubles(RecyclerBytesStreamOutput out, DoubleBlock block) throws IOException {
-            for (int position = 0; position < block.getPositionCount(); position++) {
-                int start = block.getFirstValueIndex(position);
-                int end = start + block.getValueCount(position);
-                for (int valueIndex = start; valueIndex < end; valueIndex++) {
-                    out.writeDoubleLE(block.getDouble(valueIndex));
-                }
-            }
-        }
-    }
-
-    public static class AsNull extends BlockArrowFormatter {
-        public AsNull(DataType esqlType) {
-            super(esqlType, Types.MinorType.NULL);
-        }
-
-        @Override
-        public void convert(
-            Block block,
-            boolean multivalued,
-            List<ArrowBuf> bufs,
-            List<BufWriter> bufWriters,
-            List<Releasable> releasables
-        ) {
-            // Null vector in arrow has no associated buffers
-            // See https://arrow.apache.org/docs/format/Columnar.html#null-layout
-        }
+        assert item == indexes.length;
+        return indexes;
     }
 
     // Create a dummy ArrowBuf used for size accounting purposes.
-    private static ArrowBuf dummyArrowBuf(long size) {
+    protected static ArrowBuf dummyArrowBuf(long size) {
         return new ArrowBuf(null, null, 0, 0).writerIndex(size);
     }
 
     // Length in bytes of a validity buffer
-    private static int bitSetLength(int totalValues) {
-        return (totalValues + 7) / 8;
+    protected static int bitSetLength(int totalValues) {
+        return (int) ((totalValues + 7L) / 8);
     }
 
-    private static int arrowValueCount(Block block, boolean multivalued) {
-        return multivalued ? block.getTotalValueCount() : block.getPositionCount();
+    protected static int arrowValueCount(Block block, boolean asList) {
+        return asList ? block.getTotalValueCount() : block.getPositionCount();
     }
 
-    private static void accumulateVectorValidity(List<ArrowBuf> bufs, List<BufWriter> bufWriters, Block b, boolean multivalued) {
-        // If that block is in a multivalued-column, validities are output in the parent Arrow List buffer (values themselves
-        // do not contain nulls per docvalues limitations).
-        if (multivalued || b.mayHaveNulls() == false) {
+    protected static void accumulateVectorValidity(List<ArrowBuf> bufs, List<BufWriter> bufWriters, Block b, boolean asList) {
+        // For list encoding, validities are output in the parent Arrow List buffer. The values themselves do not contain nulls.
+        if (asList || b.mayHaveNulls() == false) {
             // Arrow IPC allows a compact form for "all true" validities using an empty buffer.
-            bufs.add(dummyArrowBuf(0));
-            bufWriters.add(w -> 0);
+            addEmptyValidity(bufs, bufWriters);
             return;
         }
 
@@ -745,44 +224,28 @@ public abstract class BlockArrowFormatter {
             if (b.areAllValuesNull()) {
                 return writeAllFalseValidity(out, valueCount);
             } else {
-                return writeValidities(out, b, valueCount);
+                return writeValidities(out, b);
             }
         });
     }
 
-    private static long writeAllTrueValidity(RecyclerBytesStreamOutput out, int valueCount) {
-        int allOnesCount = valueCount / 8;
-        for (int i = 0; i < allOnesCount; i++) {
-            out.writeByte((byte) 0xff);
-        }
-        int remaining = valueCount % 8;
-        if (remaining == 0) {
-            return allOnesCount;
-        }
-        out.writeByte((byte) ((1 << remaining) - 1));
-        return allOnesCount + 1;
+    protected static long writeAllFalseValidity(RecyclerBytesStreamOutput out, int valueCount) {
+        return writeZeroes(out, bitSetLength(valueCount));
     }
 
-    private static long writeAllFalseValidity(RecyclerBytesStreamOutput out, int valueCount) {
-        int count = bitSetLength(valueCount);
-        for (int i = 0; i < count; i++) {
-            out.writeByte((byte) 0x00);
-        }
-        return count;
-    }
-
-    private static long writeValidities(RecyclerBytesStreamOutput out, Block block, int valueCount) {
-        BitSet bits = new BitSet(valueCount);
-        for (int i = 0; i < block.getPositionCount(); i++) {
+    protected static long writeValidities(RecyclerBytesStreamOutput out, Block block) {
+        int positionCount = block.getPositionCount();
+        BitSet bits = new BitSet(positionCount);
+        for (int i = 0; i < positionCount; i++) {
             // isNull uses position indices, not value indices.
             if (block.isNull(i) == false) {
                 bits.set(i);
             }
         }
-        return writeBitSet(out, bits, valueCount);
+        return writeBitSet(out, bits, positionCount);
     }
 
-    private static long writeBitSet(RecyclerBytesStreamOutput out, BitSet bits, int bitCount) {
+    protected static long writeBitSet(RecyclerBytesStreamOutput out, BitSet bits, int bitCount) {
         byte[] bytes = bits.toByteArray();
         out.writeBytes(bytes, 0, bytes.length);
 
@@ -794,26 +257,29 @@ public abstract class BlockArrowFormatter {
         return expectedLength;
     }
 
-    private static long writeZeroes(RecyclerBytesStreamOutput out, int byteCount) {
-        for (int i = 0; i < byteCount; i++) {
-            out.writeByte((byte) 0);
+    protected static long writeZeroes(RecyclerBytesStreamOutput out, long byteCount) {
+        long remaining = byteCount;
+        while (remaining > 0) {
+            int chunk = (int) Math.min(remaining, ZERO_BYTES.length);
+            out.writeBytes(ZERO_BYTES, 0, chunk);
+            remaining -= chunk;
         }
         return byteCount;
     }
 
-    private static void addListOffsets(List<ArrowBuf> bufs, List<BufWriter> bufWriters, Block block) {
+    protected static void addListOffsets(List<ArrowBuf> bufs, List<BufWriter> bufWriters, Block block) {
         // Add validity buffer
         accumulateVectorValidity(bufs, bufWriters, block, false);
 
         // Add offsets buffer
-        int bufferLen = Integer.BYTES * (block.getPositionCount() + 1);
+        long bufferLen = (long) Integer.BYTES * (block.getPositionCount() + 1L);
 
         bufs.add(dummyArrowBuf(bufferLen));
         bufWriters.add(out -> {
             int offset = 0;
             out.writeIntLE(offset);
             for (int position = 0; position < block.getPositionCount(); position++) {
-                offset += block.getValueCount(position);
+                offset = Math.addExact(offset, block.getValueCount(position));
                 out.writeIntLE(offset);
             }
 

@@ -175,6 +175,11 @@ public abstract class HeapAttackRestHelpers extends ESRestTestCase {
     }
 
     protected Response query(String query, String filterPath) throws IOException {
+        return query(client(), query, filterPath);
+    }
+
+    /** Like {@link #query(String, String)}, through {@code restClient}, for a test that sends to one node and must not fail over. */
+    protected Response query(RestClient restClient, String query, String filterPath) throws IOException {
         Request request = new Request("POST", "/_query");
         request.addParameter("error_trace", "");
         if (filterPath != null) {
@@ -187,7 +192,7 @@ public abstract class HeapAttackRestHelpers extends ESRestTestCase {
                 .setWarningsHandler(WarningsHandler.PERMISSIVE)
         );
         logger.info("Running query: {}", query);
-        return runQuery(() -> client().performRequest(request));
+        return runQuery(() -> restClient.performRequest(request));
     }
 
     protected Response runQuery(CheckedSupplier<Response, IOException> run) throws IOException {
@@ -284,9 +289,7 @@ public abstract class HeapAttackRestHelpers extends ESRestTestCase {
 
     @SuppressWarnings("unchecked")
     protected StreamSummary streamQuery(String esqlQuery) throws IOException {
-        Request request = new Request("POST", "/_query");
-        request.addParameter("streaming", "true");
-        request.addParameter("format", "ndjson");
+        Request request = new Request("POST", "/_query/stream");
         request.addParameter("error_trace", "");
         String body = "{\"query\":\"" + esqlQuery.replace("\n", "\\n") + "\"}";
         request.setJsonEntity(body);
@@ -309,14 +312,17 @@ public abstract class HeapAttackRestHelpers extends ESRestTestCase {
                 if (line.isBlank()) {
                     continue;
                 }
+                if (line.startsWith("[")) {
+                    // A row: one line per row, written as a bare array of values. There is no need to parse it to count it.
+                    rowCount++;
+                    continue;
+                }
                 Map<String, Object> parsed = XContentHelper.convertToMap(XContentType.JSON.xContent(), line, false);
                 if (parsed.containsKey("error")) {
                     errors.add(parsed);
                 }
                 if (parsed.containsKey("columns")) {
                     columns = (List<Map<String, Object>>) parsed.get("columns");
-                } else if (parsed.containsKey("values")) {
-                    rowCount += ((List<List<Object>>) parsed.get("values")).size();
                 } else if (parsed.containsKey("took")) {
                     footer = parsed;
                 }

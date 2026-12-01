@@ -23,8 +23,13 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutContext;
+import org.elasticsearch.xpack.stateless.cache.relocation.RelocationOtherNodeShutdownTimeouts;
+import org.elasticsearch.xpack.stateless.cache.relocation.RelocationSourceShutdownTimeouts;
+import org.elasticsearch.xpack.stateless.cache.relocation.ShutdownWarmingDeadline;
+import org.elasticsearch.xpack.stateless.cache.relocation.TargetRelocationSlotsEstimator;
 
 import java.util.Map;
 
@@ -32,8 +37,21 @@ import java.util.Map;
 /// [#searchRecoveryTimeout].
 public class SearchRecoveryTimeoutCalculationService {
 
+    public static final String SEARCH_RECOVERY_DRAIN_TIMEOUT_HEURISTIC_TOTAL_METRIC =
+        "es.blob_cache_warming.search_recovery.drain_timeout_heuristic.total";
+    public static final String SEARCH_RECOVERY_DRAIN_TIMEOUT_HEURISTIC_ATTRIBUTE_KEY = "es_drain_timeout_heuristic";
+    public static final String SEARCH_RECOVERY_SOURCE_WARMING_INFO_STATUS_ATTRIBUTE_KEY = "es_source_warming_info_status";
+
     public static final String OFFLINE_WARMING_TIMEOUT_REEVALUATION_PREFIX =
         SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME + ".recovery_warming_timeout_reevaluation";
+
+    /// When true, drain-path search recovery warming timeouts may use the shard warming info fetched from the shutting-down source node.
+    public static final Setting<Boolean> SEARCH_OFFLINE_WARMING_SOURCE_WARMING_INFO_ENABLED_SETTING = Setting.boolSetting(
+        SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME + ".recovery_warming_source_warming_info.enabled",
+        false,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
 
     /// Enabling causes offline warming timeouts to be reevaluated to see whether we can afford to continue warming before relocating and
     /// opening a shard. Enabling this setting should reduce blob store cache misses after shard relocations.
@@ -66,43 +84,32 @@ public class SearchRecoveryTimeoutCalculationService {
         Setting.Property.Dynamic
     );
 
-    /// Only shutdowns of search nodes that still hold shards shorten or skip the warming wait, since only their shards can relocate to
-    /// a search node. When disabled, any removal-type shutdown does.
-    public static final Setting<Boolean> OFFLINE_WARMING_IGNORE_NON_SEARCH_NODE_SHUTDOWNS_SETTING = Setting.boolSetting(
-        SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME + ".recovery_warming_ignore_non_search_node_shutdowns",
-        true,
-        Setting.Property.NodeScope,
-        Setting.Property.Dynamic
-    );
-
     private final RelocationSourceShutdownTimeouts relocationSourceShutdownTimeouts;
-    private volatile TimeValue searchRecoveryWarmingRelocationWithShutdownTimeout;
+    private final RelocationOtherNodeShutdownTimeouts relocationOtherNodeShutdownTimeouts;
     private volatile TimeValue searchRecoveryWarmingRelocationTimeout;
     private volatile TimeValue searchRecoveryWarmingNonRelocationTimeout;
     private volatile TimeValue searchRecoveryWarmingReshardTargetTimeout;
     private volatile TimeValue searchRecoveryWarmingTotalTimeoutCap;
     private volatile boolean searchRecoveryWarmingTimeoutReevaluationEnabled;
     private volatile TimeValue searchRecoveryReevaluationAbortThreshold;
-    private volatile boolean ignoreNonSearchNodeShutdowns;
 
     public SearchRecoveryTimeoutCalculationService(
         StatelessSharedBlobCacheService cacheService,
         ThreadPool threadPool,
         ClusterSettings clusterSettings,
         Settings nodeSettings,
-        ByteSizeValue maxHeap
+        ByteSizeValue maxHeap,
+        TelemetryProvider telemetryProvider
     ) {
         this.relocationSourceShutdownTimeouts = new RelocationSourceShutdownTimeouts(
+            new TargetRelocationSlotsEstimator(clusterSettings, nodeSettings, maxHeap),
+            new ShutdownWarmingDeadline(clusterSettings),
             cacheService,
             threadPool,
             clusterSettings,
-            nodeSettings,
-            maxHeap
+            telemetryProvider
         );
-        clusterSettings.initializeAndWatch(
-            SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_TIMEOUT_RELOCATION_WITH_SHUTDOWN_SETTING,
-            value -> this.searchRecoveryWarmingRelocationWithShutdownTimeout = value
-        );
+        this.relocationOtherNodeShutdownTimeouts = new RelocationOtherNodeShutdownTimeouts(clusterSettings);
         clusterSettings.initializeAndWatch(
             SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_TIMEOUT_RELOCATION_SETTING,
             value -> this.searchRecoveryWarmingRelocationTimeout = value
@@ -126,10 +133,6 @@ public class SearchRecoveryTimeoutCalculationService {
         clusterSettings.initializeAndWatch(
             OFFLINE_WARMING_TIMEOUT_REEVALUATION_ABORT_THRESHOLD_SETTING,
             value -> this.searchRecoveryReevaluationAbortThreshold = value
-        );
-        clusterSettings.initializeAndWatch(
-            OFFLINE_WARMING_IGNORE_NON_SEARCH_NODE_SHUTDOWNS_SETTING,
-            value -> this.ignoreNonSearchNodeShutdowns = value
         );
     }
 
@@ -173,31 +176,41 @@ public class SearchRecoveryTimeoutCalculationService {
     /// When to await search recovery warming (internal replicated-files path only). Relocation targets use relocation-specific timeouts or
     /// a computed share when the source is shutting down. Non-relocation: wait only if another active search shard copy exists and no
     /// search node is shutting down, using [SharedBlobCacheWarmingService#SEARCH_RECOVERY_WARMING_TIMEOUT_NON_RELOCATION_SETTING].
-    public SearchRecoveryTimeout searchRecoveryTimeout(
+    public final SearchRecoveryTimeout searchRecoveryTimeout(
         ClusterState state,
         IndexShard indexShard,
         long totalBytesToWarm,
         @Nullable SearchRecoveryTimeout previousPlan
+    ) {
+        return searchRecoveryTimeout(state, indexShard, totalBytesToWarm, previousPlan, SourceShardWarmingInfo.NOT_REQUESTED);
+    }
+
+    public SearchRecoveryTimeout searchRecoveryTimeout(
+        ClusterState state,
+        IndexShard indexShard,
+        long totalBytesToWarm,
+        @Nullable SearchRecoveryTimeout previousPlan,
+        SourceShardWarmingInfo sourceShardWarmingInfo
     ) {
         final ShardRouting shardRouting = indexShard.routingEntry();
         assert shardRouting.isPromotableToPrimary() == false;
         if (isRelocationTarget(shardRouting)) {
             final String sourceNodeId = shardRouting.relocatingNodeId();
             assert sourceNodeId != null;
+            final String targetNodeId = shardRouting.currentNodeId();
             if (state.metadata().nodeShutdowns().isNodeMarkedForRemoval(sourceNodeId)) {
-                return relocationSourceShutdownTimeouts.relocationSourceShutdownTimeout(
+                return relocationSourceShutdownTimeouts.timeout(
                     state,
                     sourceNodeId,
-                    shardRouting.currentNodeId(),
+                    targetNodeId,
+                    indexShard.shardId(),
                     totalBytesToWarm,
-                    previousPlan
+                    previousPlan,
+                    sourceShardWarmingInfo
                 );
             }
             if (hasShuttingDownSearchNodeWithShards(state)) {
-                return new SearchRecoveryTimeout(
-                    searchRecoveryWarmingRelocationWithShutdownTimeout,
-                    TimeoutContext.RELOCATION_SOURCE_NOT_SHUTTING_DOWN_CLUSTER_SHUTDOWN_METADATA_PRESENT
-                );
+                return relocationOtherNodeShutdownTimeouts.timeout();
             }
             return new SearchRecoveryTimeout(
                 searchRecoveryWarmingRelocationTimeout,
@@ -231,8 +244,8 @@ public class SearchRecoveryTimeoutCalculationService {
         return shardTable.getActiveSearchShardCount() > 0;
     }
 
-    /// Whether a search node still holding shards is shutting down for removal, i.e. may need this node's relocation slots. Any
-    /// removal-type shutdown of a node in the cluster when [#OFFLINE_WARMING_IGNORE_NON_SEARCH_NODE_SHUTDOWNS_SETTING] is disabled.
+    /// Whether a search node still holding shards is shutting down for removal, i.e. may need this node's relocation slots. Only
+    /// their shards can relocate to a search node, so shutdowns of other nodes are ignored.
     private boolean hasShuttingDownSearchNodeWithShards(ClusterState state) {
         for (Map.Entry<String, SingleNodeShutdownMetadata> entry : state.metadata().nodeShutdowns().getAll().entrySet()) {
             if (entry.getValue().getType().isRemovalType() == false) {
@@ -241,9 +254,6 @@ public class SearchRecoveryTimeoutCalculationService {
             final DiscoveryNode node = state.nodes().get(entry.getKey());
             if (node == null) {
                 continue;
-            }
-            if (ignoreNonSearchNodeShutdowns == false) {
-                return true;
             }
             if (node.hasRole(DiscoveryNodeRole.SEARCH_ROLE.roleName()) == false) {
                 continue;

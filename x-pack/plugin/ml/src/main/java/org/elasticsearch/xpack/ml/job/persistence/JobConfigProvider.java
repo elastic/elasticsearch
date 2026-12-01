@@ -794,7 +794,7 @@ public class JobConfigProvider {
         Map<String, String> headers,
         ActionListener<Boolean> listener
     ) {
-        validateDatafeedJobAndProbe(updated, headers, job -> EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated, job), listener);
+        validateDatafeedJobAndProbe(updated, headers, job -> EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated), listener);
     }
 
     private void validateDatafeedJobAndProbe(
@@ -838,8 +838,7 @@ public class JobConfigProvider {
             effectiveConfig.getEsqlQuery(),
             effectiveConfig.getProjectRouting(),
             job.getDataDescription().getTimeField(),
-            EsqlDatafeedQueryValidator.requiredSummaryCountField(effectiveConfig, job),
-            EsqlDatafeedQueryValidator.jobHasSummaryCountField(job),
+            EsqlDatafeedQueryValidator.requiredSummaryCountField(job),
             job.getAnalysisConfig().getBucketSpan(),
             effectiveConfig.getFrequency(),
             listener,

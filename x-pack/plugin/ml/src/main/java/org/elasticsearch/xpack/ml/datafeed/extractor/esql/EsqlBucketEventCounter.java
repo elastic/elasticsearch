@@ -37,14 +37,18 @@ public final class EsqlBucketEventCounter implements BucketEventCounter {
 
     // Without a LIMIT, ES|QL truncates at result_truncation_default_size (1000) rows and reports it only in a Warning header.
     // A custom check_window can span up to MAX_NUMBER_SPANABLE_BUCKETS buckets (one row each). A dropped bucket hides its delayed data.
-    private static final String SUMMED_BUCKET_EVENT_COUNT_PIPES = bucketEventCountPipes("SUM(??countField)");
-    private static final String ROW_BUCKET_EVENT_COUNT_PIPES = bucketEventCountPipes("COUNT(*)");
+    // The bucket key is the epoch millisecond divided by the span. Autodetect aligns its buckets to multiples of bucket_span from the
+    // epoch, for any span in milliseconds, and the key comes back as a plain long. BUCKET and DATE_TRUNC take a time-span literal and
+    // can align differently (a week starts on a Monday). The names must match ML_COUNT_COLUMN and ML_BUCKET_COLUMN.
+    private static final String ROW_BUCKET_EVENT_COUNT_PIPES = Strings.format("""
+        STATS __ml_count = COUNT(*)
+           BY __ml_bucket = TO_LONG(TO_DATETIME(??timeField)) / ?bucketSpan
+        | LIMIT %d""", MAX_NUMBER_SPANABLE_BUCKETS);
 
-    private static String bucketEventCountPipes(String countExpression) {
-        return Strings.format("""
-            STATS %s = %s BY %s = TO_LONG(TO_DATETIME(??timeField)) / ?bucketSpan
-            | LIMIT %d""", ML_COUNT_COLUMN, countExpression, ML_BUCKET_COLUMN, MAX_NUMBER_SPANABLE_BUCKETS);
-    }
+    private static final String SUMMED_BUCKET_EVENT_COUNT_PIPES = Strings.format("""
+        STATS __ml_count = SUM(??countField)
+           BY __ml_bucket = TO_LONG(TO_DATETIME(??timeField)) / ?bucketSpan
+        | LIMIT %d""", MAX_NUMBER_SPANABLE_BUCKETS);
 
     // STATS emits its aggregates first and its grouping keys after them.
     private static final int COUNT_COLUMN_INDEX = 0;

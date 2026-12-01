@@ -26,7 +26,6 @@ import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQuer
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.ExecutionMetadata;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
-import org.elasticsearch.xpack.core.ml.datafeed.DelayedDataCheckConfig;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.core.ml.job.messages.Messages;
 import org.elasticsearch.xpack.core.ml.utils.ExceptionsHelper;
@@ -103,20 +102,14 @@ public class EsqlDatafeedQueryValidator {
     }
 
     /**
-     * Returns the summary count field name that the ESQL query must output, or {@code null} if it is
-     * not required. The field is only required when the job configures a {@code summary_count_field_name}
-     * and the datafeed's delayed data check is enabled.
+     * Returns the summary count field name that the ES|QL query must output, or {@code null} if the job sets none. Autodetect reports
+     * a missing field for every row, so the column is required whether or not the delayed data check is enabled. Only an empty name
+     * is unset, as for autodetect and the delayed data counter.
      */
     @Nullable
-    public static String requiredSummaryCountField(DatafeedConfig datafeed, Job job) {
-        DelayedDataCheckConfig delayedDataCheckConfig = datafeed.getDelayedDataCheckConfig();
-        boolean delayedDataCheckEnabled = delayedDataCheckConfig != null && delayedDataCheckConfig.isEnabled();
-        return (jobHasSummaryCountField(job) && delayedDataCheckEnabled) ? job.getAnalysisConfig().getSummaryCountFieldName() : null;
-    }
-
-    /** Whether the job sets a summary count field. Only an empty name is unset, as for autodetect and the delayed data counter. */
-    public static boolean jobHasSummaryCountField(Job job) {
-        return Strings.isNullOrEmpty(job.getAnalysisConfig().getSummaryCountFieldName()) == false;
+    public static String requiredSummaryCountField(Job job) {
+        String summaryCountField = job.getAnalysisConfig().getSummaryCountFieldName();
+        return Strings.isNullOrEmpty(summaryCountField) ? null : summaryCountField;
     }
 
     /**
@@ -130,7 +123,6 @@ public class EsqlDatafeedQueryValidator {
         @Nullable String projectRouting,
         String timeField,
         @Nullable String summaryCountField,
-        boolean jobHasSummaryCountField,
         TimeValue bucketSpan,
         @Nullable TimeValue frequency,
         ActionListener<Boolean> listener,
@@ -143,7 +135,6 @@ public class EsqlDatafeedQueryValidator {
             projectRouting,
             timeField,
             summaryCountField,
-            jobHasSummaryCountField,
             bucketSpan,
             frequency,
             Phase.PUT,
@@ -165,7 +156,6 @@ public class EsqlDatafeedQueryValidator {
         @Nullable String projectRouting,
         String timeField,
         @Nullable String summaryCountField,
-        boolean jobHasSummaryCountField,
         TimeValue bucketSpan,
         @Nullable TimeValue frequency,
         ActionListener<List<String>> listener,
@@ -178,7 +168,6 @@ public class EsqlDatafeedQueryValidator {
             projectRouting,
             timeField,
             summaryCountField,
-            jobHasSummaryCountField,
             bucketSpan,
             frequency,
             Phase.START,
@@ -201,7 +190,6 @@ public class EsqlDatafeedQueryValidator {
         @Nullable String projectRouting,
         String timeField,
         @Nullable String summaryCountField,
-        boolean jobHasSummaryCountField,
         TimeValue bucketSpan,
         @Nullable TimeValue frequency,
         Phase phase,
@@ -221,7 +209,7 @@ public class EsqlDatafeedQueryValidator {
                         return;
                     }
                 }
-                checkResponse(response, timeField, summaryCountField, jobHasSummaryCountField, bucketSpan, frequency, datafeedId);
+                checkResponse(response, timeField, summaryCountField, bucketSpan, frequency, datafeedId);
                 for (EsqlClusterInfo cluster : response.response().clusters()) {
                     String alias = cluster.clusterAlias();
                     if (alias.equals(EsqlClusterInfo.LOCAL_CLUSTER_ALIAS) || alias.equals(ProjectRoutingResolver.ORIGIN)) {
@@ -326,7 +314,6 @@ public class EsqlDatafeedQueryValidator {
         EsqlQueryResponse response,
         String timeField,
         @Nullable String summaryCountField,
-        boolean jobHasSummaryCountField,
         TimeValue bucketSpan,
         @Nullable TimeValue frequency,
         @Nullable String datafeedId
@@ -343,8 +330,10 @@ public class EsqlDatafeedQueryValidator {
             );
         }
         TimeColumn timeColumn = checkDescription(EsqlQueryDescription.from(response.response()), timeField, summaryCountField, datafeedId);
-        // A bucketed time column means pre-aggregated rows, as a DSL datafeed with aggregations. Autodetect then needs the row weight.
-        if (timeColumn.bucketMillis() > 0 && jobHasSummaryCountField == false) {
+        // A bucketed time column is how DESCRIBE shows aggregated rows, as for a DSL datafeed with aggregations. Autodetect then needs
+        // the row weight. DESCRIBE has no aggregation flag, so raw rows with EVAL @timestamp = DATE_TRUNC(...) are rejected too, and
+        // STATS ... BY @timestamp without BUCKET has no interval and passes.
+        if (timeColumn.bucketMillis() > 0 && summaryCountField == null) {
             throw ExceptionsHelper.badRequestException(
                 Messages.getMessage(
                     Messages.DATAFEED_ESQL_AGGREGATED_REQUIRES_SUMMARY_COUNT_FIELD,
@@ -507,10 +496,10 @@ public class EsqlDatafeedQueryValidator {
     }
 
     /**
-     * An ES|QL datafeed update needs the probe when its project routing, credential or frequency changed, or when it newly requires a
-     * summary count column. Other updates cannot change the probe outcome. A PUT always probes and does not use this method.
+     * An ES|QL datafeed update needs the probe when its project routing, credential or frequency changed. Other updates cannot change
+     * the probe outcome. A PUT always probes and does not use this method.
      */
-    public static boolean updateNeedsProbe(DatafeedConfig current, DatafeedConfig updated, Job job) {
+    public static boolean updateNeedsProbe(DatafeedConfig current, DatafeedConfig updated) {
         if (updated.getEsqlQuery() == null) {
             return false;
         }
@@ -518,12 +507,7 @@ public class EsqlDatafeedQueryValidator {
             || Objects.equals(credentialId(current), credentialId(updated)) == false;
         // The frequency must stay a multiple of the time column's interval.
         boolean frequencyChanged = Objects.equals(current.getFrequency(), updated.getFrequency()) == false;
-        if (searchScopeChanged || frequencyChanged) {
-            return true;
-        }
-        String requiredBefore = requiredSummaryCountField(current, job);
-        String requiredAfter = requiredSummaryCountField(updated, job);
-        return requiredAfter != null && Objects.equals(requiredBefore, requiredAfter) == false;
+        return searchScopeChanged || frequencyChanged;
     }
 
     @Nullable

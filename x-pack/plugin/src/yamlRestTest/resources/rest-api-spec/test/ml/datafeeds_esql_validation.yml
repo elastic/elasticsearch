@@ -53,7 +53,7 @@ setup:
         body: >
           {
             "job_id": "esql-feed-job",
-            "esql_query": "FROM esql-feed-data | KEEP @timestamp, host",
+            "esql_query": "FROM esql-feed-data | EVAL c = 1 | KEEP @timestamp, host, c",
             "delayed_data_check_config": {"enabled": false}
           }
   - match: { datafeed_id: "esql-feed-mapped" }
@@ -298,7 +298,7 @@ setup:
         body: >
           {
             "job_id": "esql-feed-job",
-            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(15 minutes, @timestamp) | KEEP @timestamp, host",
+            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(15 minutes, @timestamp), c = 1 | KEEP @timestamp, host, c",
             "frequency": "30m",
             "delayed_data_check_config": {"enabled": false}
           }
@@ -330,7 +330,7 @@ setup:
         body: >
           {
             "job_id": "esql-feed-job",
-            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(15 minutes, @timestamp) | KEEP @timestamp",
+            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(15 minutes, @timestamp), c = 1 | KEEP @timestamp, c",
             "frequency": "10m",
             "delayed_data_check_config": {"enabled": false}
           }
@@ -361,7 +361,7 @@ setup:
         body: >
           {
             "job_id": "esql-feed-job",
-            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(15 minutes, @timestamp) | KEEP @timestamp",
+            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(15 minutes, @timestamp), c = 1 | KEEP @timestamp, c",
             "frequency": "30m",
             "delayed_data_check_config": {"enabled": false}
           }
@@ -396,6 +396,6 @@ setup:
         body: >
           {
             "job_id": "esql-feed-job",
-            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(1 week, @timestamp) | KEEP @timestamp",
+            "esql_query": "FROM esql-feed-data | EVAL @timestamp = DATE_TRUNC(1 week, @timestamp), c = 1 | KEEP @timestamp, c",
             "delayed_data_check_config": {"enabled": false}
           }

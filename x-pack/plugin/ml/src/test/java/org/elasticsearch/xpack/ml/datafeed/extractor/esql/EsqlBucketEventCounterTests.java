@@ -130,7 +130,7 @@ public class EsqlBucketEventCounterTests extends ESTestCase {
                 USER_QUERY
                     + "\n| STATS "
                     + ML_COUNT_COLUMN
-                    + " = COUNT(*) BY "
+                    + " = COUNT(*)\n   BY "
                     + ML_BUCKET_COLUMN
                     + " = TO_LONG(TO_DATETIME(??timeField)) / ?bucketSpan\n| LIMIT 10000"
             )

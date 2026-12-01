@@ -74,7 +74,7 @@ public class EsqlDatafeedDescribeIntervalIT extends BaseMlIntegTestCase {
     public void testRawQueryShouldNotBeBucketed() throws Exception {
         setUpCluster();
 
-        assertThat(timeBucketMillis("FROM " + INDEX + " | KEEP @timestamp"), equalTo(0L));
+        assertThat(timeBucketMillis("FROM " + INDEX + " | EVAL c = 1 | KEEP @timestamp, c"), equalTo(0L));
     }
 
     public void testHourBucketShouldBeOneHour() throws Exception {
@@ -100,7 +100,7 @@ public class EsqlDatafeedDescribeIntervalIT extends BaseMlIntegTestCase {
         setUpCluster();
 
         assertThat(
-            timeBucketMillis("FROM " + INDEX + " | EVAL @timestamp = DATE_TRUNC(15 minutes, @timestamp) | KEEP @timestamp"),
+            timeBucketMillis("FROM " + INDEX + " | EVAL @timestamp = DATE_TRUNC(15 minutes, @timestamp), c = 1 | KEEP @timestamp, c"),
             equalTo(TimeValue.timeValueMinutes(15).millis())
         );
     }

@@ -20,7 +20,7 @@ public final class Messages {
     public static final String DATAFEED_AGGREGATIONS_REQUIRES_JOB_WITH_SUMMARY_COUNT_FIELD =
         "A job configured with a datafeed with aggregations must set summary_count_field_name; use doc_count or suitable alternative";
     public static final String DATAFEED_ESQL_AGGREGATED_REQUIRES_SUMMARY_COUNT_FIELD =
-        "{0} time column [{1}] is bucketed, so the query returns aggregated rows. A job with an aggregated ES|QL datafeed must set "
+        "{0} time column [{1}] is bucketed, so the datafeed treats its rows as aggregated. The job must set "
             + "summary_count_field_name. Use a column that holds the number of documents in each row, for example "
             + "doc_count = COUNT(*). For rows that are not aggregated, use a column with the value 1.";
     public static final String DATAFEED_ESQL_DELAYED_DATA_MISSING_SUMMARY_COUNT_COLUMN =

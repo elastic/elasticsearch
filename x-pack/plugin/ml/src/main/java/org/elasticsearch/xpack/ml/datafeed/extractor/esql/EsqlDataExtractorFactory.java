@@ -50,7 +50,7 @@ public record EsqlDataExtractorFactory(
         ActionListener<DataExtractorFactory> factoryHandler
     ) {
         String timeField = job.getDataDescription().getTimeField();
-        String summaryCountField = EsqlDatafeedQueryValidator.requiredSummaryCountField(datafeed, job);
+        String summaryCountField = EsqlDatafeedQueryValidator.requiredSummaryCountField(job);
         EsqlDatafeedQueryValidator.describeRequiredColumns(
             queryRunner,
             client,
@@ -64,7 +64,6 @@ public record EsqlDataExtractorFactory(
                     response,
                     timeField,
                     summaryCountField,
-                    EsqlDatafeedQueryValidator.jobHasSummaryCountField(job),
                     job.getAnalysisConfig().getBucketSpan(),
                     datafeed.getFrequency(),
                     datafeed.getId()
@@ -88,7 +87,7 @@ public record EsqlDataExtractorFactory(
             start,
             end,
             datafeed.getHeaders(),
-            EsqlDatafeedQueryValidator.requiredSummaryCountField(datafeed, job),
+            EsqlDatafeedQueryValidator.requiredSummaryCountField(job),
             datafeed.getProjectRouting()
         );
         return new EsqlDataExtractor(client, ctx, timingStatsReporter);

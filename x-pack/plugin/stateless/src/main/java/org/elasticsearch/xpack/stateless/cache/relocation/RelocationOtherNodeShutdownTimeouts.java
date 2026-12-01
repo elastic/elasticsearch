@@ -66,7 +66,7 @@ public class RelocationOtherNodeShutdownTimeouts {
     /// the slots they can use at once. The estimate is only for this shard: the other recoveries are not timed by it, but by their own
     /// plans.
     ///
-    /// The smallest of these shares is the wait. It is a fair heuristic, not a guarantee: it makes it less likely that this shard delays
+    /// The smallest of these shares is the wait. It is a heuristic, not a guarantee: it makes it less likely that this shard delays
     /// the shards of the shutting-down nodes past their grace deadlines, but it does not rule it out.
     ///
     /// A re-evaluation (`previousPlan`) extends the wait only by the time that finished recoveries saved: the part of the fresh equal

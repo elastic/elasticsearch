@@ -3585,6 +3585,32 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         );
     }
 
+    /**
+     * The tasks of a type that is not tied to a blob offset, like hollowing, have the offset 0 and have the same priority as the search
+     * ones. So they go before the search tasks that are past the start of their blob, whenever they were created, and keep the FIFO
+     * order among themselves. The order must be the same for every pair of tasks, so that it is a consistent order for the queue.
+     */
+    public void testAbstractWarmingTaskComparisonByBlobOffsetAcrossTypes() {
+        final var searchDeep = new MyTask(Type.SEARCH, 1, 4096);
+        final var hollowing = new MyTask(Type.HOLLOWING, 2, 0);
+        final var searchMiddle = new MyTask(Type.SEARCH, 3, 1024);
+        final var unhollowing = new MyTask(Type.UNHOLLOWING, 4, 0);
+        final var searchStart = new MyTask(Type.SEARCH, 5, 0);
+
+        final var expected = List.of(hollowing, unhollowing, searchStart, searchMiddle, searchDeep);
+
+        final var queue = new PriorityQueue<MyTask>(shuffledList(List.of(searchDeep, hollowing, searchMiddle, unhollowing, searchStart)));
+        assertThat(Stream.generate(queue::poll).takeWhile(Objects::nonNull).toList(), equalTo(expected));
+
+        // the order is consistent: it is the same whatever the pair of tasks is compared
+        for (int i = 0; i < expected.size(); i++) {
+            for (int j = i + 1; j < expected.size(); j++) {
+                assertThat(expected.get(i).compareTo(expected.get(j)), lessThan(0));
+                assertThat(expected.get(j).compareTo(expected.get(i)), greaterThan(0));
+            }
+        }
+    }
+
     public void testPrioritizationOfWarmingTasks() throws IOException {
         var primaryTerm = 1;
         try (var fakeNode = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm) {

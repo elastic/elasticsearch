@@ -402,8 +402,14 @@ public class SharedBlobCacheWarmingService {
     );
 
     /// Whether the warming tasks of a search shard recovery of the same priority are ordered by their offset in their blob, so that the
-    /// tasks at the start of a blob go before the ones deeper in a blob. When disabled, or for the warming that is not of a search shard
-    /// recovery, the tasks of the same priority run in the order they were created.
+    /// tasks at the start of a blob go before the ones deeper in a blob. When disabled, the tasks of the same priority run in the order
+    /// they were created.
+    ///
+    /// Only the tasks of a search shard recovery have a blob offset, the tasks of the other warmings (including [Type#HOLLOWING] and
+    /// [Type#UNHOLLOWING], which have the same priority as [Type#SEARCH]) have the offset 0. As the offset is a sort key, when enabled
+    /// these tasks go before the tasks of a search shard recovery that are past the first cache region, whenever they were created, and
+    /// keep the order they were created in among themselves. A comparison that ignored the offset for the tasks of different types
+    /// would not be a consistent order, which a priority queue requires.
     ///
     /// When enabled, the offline warming of a blob is also split in one task per cache region, as a task of the whole range of a blob is
     /// ordered by its start, which is always 0, and keeps its slot until the whole range is warmed. The tasks of a blob are created one
@@ -2430,7 +2436,9 @@ public class SharedBlobCacheWarmingService {
         /// The key to order this task by among the tasks of the same priority: the offset in its blob of the first byte this task warms
         /// when the tasks are ordered by it, see [SharedBlobCacheWarmingService#ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING], otherwise 0.
         /// The tasks that warm the start of a blob go before the ones deeper in a blob, so that a warming that has just started gets ahead
-        /// of a warming that has already progressed. Tasks that are not tied to a blob offset have 0.
+        /// of a warming that has already progressed. Tasks that are not tied to a blob offset have 0, so within a priority they go before
+        /// the ordered tasks that are past the start of their blob, whatever their type: the order has to be the same for every pair of
+        /// tasks to be a consistent order.
         long orderingBlobOffset() {
             return 0;
         }

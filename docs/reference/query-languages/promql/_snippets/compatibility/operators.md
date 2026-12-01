@@ -46,6 +46,8 @@ Each [operator reference entry](/reference/query-languages/promql/operators.md) 
 
 `==`, `!=`, `>`, `<`, `>=`, and `<=` between an instant vector and a number, such as `rate(x[5m]) > 100`, with or without `bool`, such as `x > bool 100`.
 
+{applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` Between two aggregated instant vectors with `on(...)` or `ignoring(...)`, such as `sum by (job) (x) > on(job) sum by (job) (y)`, with or without `bool`, also inside another expression.
+
 **Not supported yet**
 
 :::{table}
@@ -55,8 +57,8 @@ Each [operator reference entry](/reference/query-languages/promql/operators.md) 
 |---|---|---|---|---|
 | 16 | Filter with a scalar as the first operand | `100 < x`, `time() <= x` | Swap the operands: `x > 100` | [#158184]({{es-issue}}158184) |
 | 17 | Non-literal scalar as the second operand | `x > time()`, `x > scalar(y)` | - | [#158184]({{es-issue}}158184) |
-| 18 | Two vectors, or `bool` with a scalar as the first operand | `x > y`, `100 > bool x` | For `bool`, swap the operands: `x < bool 100` | [#158184]({{es-issue}}158184) |
-| 19 | Comparison inside another expression | `(x > 100) + 1`, `count(x > 100)` | - | [#158184]({{es-issue}}158184) |
+| 18 | Two vectors without `on(...)` or `ignoring(...)`, or `bool` with a scalar as the first operand | `x > y`, `100 > bool x` | For `bool`, swap the operands: `x < bool 100` | [#158184]({{es-issue}}158184) |
+| 19 | Comparison inside another expression, without `on(...)` or `ignoring(...)` | `(x > 100) + 1`, `count(x > 100)` | - | [#158184]({{es-issue}}158184) |
 :::
 
 #### Logical/set binary operators [prometheus-compatibility-logical-set-binary-operators]

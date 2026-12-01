@@ -26,6 +26,8 @@ import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.MapEsField;
+import org.elasticsearch.xpack.esql.core.type.MapType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.RLike;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.RLikeList;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLikeList;
@@ -84,6 +86,37 @@ public class PlanAnonymizerTests extends ESTestCase {
             assertFalse("'" + secret + "' leaked into logical plan:\n" + out.optimized(), out.optimized().contains(secret));
             assertFalse("'" + secret + "' leaked into physical plan:\n" + out.physical(), out.physical().contains(secret));
             assertFalse("'" + secret + "' leaked into schema:\n" + out.schema(), out.schema().contains(secret));
+        }
+    }
+
+    /** PROTOTYPE (map type): a map column's shape is in the plan's text, its field names redacted like any other identifier. */
+    public void testMapShapeIsAnonymized() {
+        String map = "customer_orders";
+        String sku = "secret_sku";
+        String qty = "secret_quantity";
+        MapType type = MapType.ofDeclaredFields(
+            map,
+            List.of(
+                new MapType.Field(sku, new EsField(sku, DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE), null),
+                new MapType.Field(qty, new EsField(qty, DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE), null)
+            )
+        );
+        EsField column = new MapEsField(new EsField(map, DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE), type);
+        EsRelation relation = new EsRelation(
+            Source.EMPTY,
+            INDEX,
+            IndexMode.STANDARD,
+            Map.of(),
+            Map.of(),
+            Map.of(INDEX, new IndexProperties(IndexMode.STANDARD, 0)),
+            List.<Attribute>of(new FieldAttribute(Source.EMPTY, null, null, map, column))
+        );
+        var out = PlanAnonymizer.forSubmission(randomUUID()).anonymize(null, null, relation, null, null);
+        // the shape is there, fields in name order (secret_quantity, secret_sku), names redacted
+        assertThat(out.optimized(), containsString(": long, "));
+        assertThat(out.optimized(), containsString(": keyword>"));
+        for (String secret : List.of(map, sku, qty)) {
+            assertFalse("'" + secret + "' leaked into logical plan:\n" + out.optimized(), out.optimized().contains(secret));
         }
     }
 

@@ -448,14 +448,15 @@ public final class QueryPragmas implements Writeable {
         return UNAVAILABLE_SHARD_RESOLUTION_ATTEMPTS.get(settings);
     }
 
-    /**
-     * Returns true if each data node should perform a local reduction for sort, limit, topN, stats or false if the coordinator node
-     * will perform the reduction.
-     */
+    /** PROTOTYPE: whether the query plans {@code nested} and {@code flattened} columns as maps; see {@link #MAP_TYPE}. */
     public boolean mapType() {
         return MAP_TYPE.get(settings);
     }
 
+    /**
+     * Returns true if each data node should perform a local reduction for sort, limit, topN, stats or false if the coordinator node
+     * will perform the reduction.
+     */
     public boolean nodeLevelReduction() {
         return NODE_LEVEL_REDUCTION.get(settings);
     }

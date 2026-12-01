@@ -12,6 +12,7 @@ import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
@@ -49,6 +50,7 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
 
@@ -146,16 +148,17 @@ public class AnalyzerMapTypeTests extends AnalyzerTestCase {
         assertThat(names(plan.output()), contains("id", "items.sku"));
     }
 
-    /** Decided: by name, so a column the user made under the collection's name goes too, for both kinds. */
-    public void testExpandConsumesAUserColumnUnderTheName() {
-        consuming().error(
-            "FROM nf | EVAL attrs.foo = 1 | NESTED_EXPAND attrs | KEEP attrs.foo",
-            containsString("Unknown column [attrs.foo]")
-        );
-        consuming().error(
-            "FROM nf | EVAL items.foo = 1 | NESTED_EXPAND items | KEEP items.foo",
-            containsString("Unknown column [items.foo]")
-        );
+    /**
+     * REVIEW-5 S3, decided: consumption is by id, so a column the query made under the map's name is the query's own and stays,
+     * for both kinds. (Before review 5 it went by name, and these were unknown columns.)
+     */
+    public void testExpandKeepsAUserColumnUnderTheName() {
+        LogicalPlan flattened = consuming().statement("FROM nf | EVAL attrs.foo = 1 | NESTED_EXPAND attrs | KEEP attrs.foo, attrs._key");
+        assertThat(names(flattened.output()), contains("attrs.foo", "attrs._key"));
+        assertThat(types(flattened.output()), contains(DataType.INTEGER, DataType.KEYWORD));
+        LogicalPlan nested = consuming().statement("FROM nf | EVAL items.foo = 1 | NESTED_EXPAND items | KEEP items.foo, items.sku");
+        assertThat(names(nested.output()), contains("items.foo", "items.sku"));
+        assertThat(types(nested.output()), contains(DataType.INTEGER, DataType.KEYWORD));
     }
 
     /** Projection is not consumption: without NESTED_EXPAND the collection stays. */
@@ -519,6 +522,69 @@ public class AnalyzerMapTypeTests extends AnalyzerTestCase {
         }
     }
 
+    // --- Review 5 ---
+
+    /**
+     * B1: where the base refuses an expansion because the collection is not readable at that point, the pragma does too, with the
+     * base's text: after a STATS, and for a map under a map already expanded.
+     */
+    public void testRefusalsKeepTheBaseText() {
+        FieldCapabilitiesIndexResponse ne = index(
+            "nf",
+            IndexMode.STANDARD,
+            field("id", "keyword"),
+            field("items", "nested"),
+            field("items.sku", "keyword"),
+            field("items.parts", "nested"),
+            field("items.parts.n", "long")
+        );
+        for (String query : List.of(
+            "FROM nf | STATS c = COUNT(*) BY id | NESTED_EXPAND items",
+            "FROM nf | STATS c = COUNT(*) BY items | NESTED_EXPAND items",
+            "FROM nf | NESTED_EXPAND items | NESTED_EXPAND items.parts"
+        )) {
+            String base = analyzer(false, ne).error(query, containsString("[items"));
+            TestAnalyzer pragma = analyzer(true, ne).configuration(
+                EsqlTestUtils.configuration(new QueryPragmas(Settings.builder().put(QueryPragmas.MAP_TYPE.getKey(), true).build()))
+            );
+            assertThat(query, pragma.error(query, containsString("[items")), equalTo(base));
+        }
+    }
+
+    /** B3: a projection binds only where every node reads the map type; otherwise the name is unknown, as on the base. */
+    public void testProjectionNeedsEveryNodeToReadTheMapType() {
+        TransportVersion older = TransportVersionUtils.getPreviousVersion(MapType.VERSION);
+        assertThat(older.supports(NestedExpand.VERSION), equalTo(true));
+        consuming().minimumTransportVersion(older).error("FROM nf | KEEP items.sku", containsString("Unknown column [items.sku]"));
+        consuming().minimumTransportVersion(older)
+            .error(
+                "FROM nf | NESTED_EXPAND attrs",
+                containsString("NESTED_EXPAND requires all nodes to support map types to read [attrs]")
+            );
+        assertThat(
+            names(consuming().minimumTransportVersion(older).statement("FROM nf | NESTED_EXPAND items").output()),
+            hasItem("items.sku")
+        );
+    }
+
+    /**
+     * S4: a struct field the indices map with different types is projected as the same field of an expansion is kept: a column of
+     * the same type, not an unknown column.
+     */
+    public void testAConflictedStructFieldProjectsAsItExpands() {
+        TestAnalyzer analyzer = analyzer(
+            true,
+            index("a", IndexMode.STANDARD, field("id", "keyword"), field("items", "nested"), field("items.v", "long")),
+            index("b", IndexMode.STANDARD, field("id", "keyword"), field("items", "nested"), field("items.v", "keyword"))
+        ).configuration(
+            EsqlTestUtils.configuration(new QueryPragmas(Settings.builder().put(QueryPragmas.MAP_TYPE.getKey(), true).build()))
+        );
+        LogicalPlan expanded = analyzer.statement("FROM nf | NESTED_EXPAND items | KEEP items.v");
+        LogicalPlan projected = analyzer.statement("FROM nf | KEEP items.v");
+        assertThat(names(projected.output()), contains("items.v"));
+        assertThat(types(projected.output()), equalTo(types(expanded.output())));
+    }
+
     // --- helpers ---
 
     private TestAnalyzer typedOpenSet() {
@@ -542,7 +608,7 @@ public class AnalyzerMapTypeTests extends AnalyzerTestCase {
         return EsqlTestUtils.analyzer()
             .addIndex("typed", IndexResolution.valid(index))
             .stripErrorPrefix(true)
-            .minimumTransportVersion(minimumVersionAtLeast(NestedExpand.VERSION))
+            .minimumTransportVersion(minimumVersionAtLeast(MapType.VERSION))
             .configuration(
                 EsqlTestUtils.configuration(new QueryPragmas(Settings.builder().put(QueryPragmas.MAP_TYPE.getKey(), true).build()))
             );
@@ -573,7 +639,7 @@ public class AnalyzerMapTypeTests extends AnalyzerTestCase {
         TestAnalyzer analyzer = EsqlTestUtils.analyzer()
             .addIndex("nf", resolution)
             .stripErrorPrefix(true)
-            .minimumTransportVersion(minimumVersionAtLeast(NestedExpand.VERSION));
+            .minimumTransportVersion(minimumVersionAtLeast(MapType.VERSION));
         return mapType
             ? analyzer.configuration(
                 EsqlTestUtils.configuration(new QueryPragmas(Settings.builder().put(QueryPragmas.MAP_TYPE.getKey(), true).build()))
@@ -641,7 +707,7 @@ public class AnalyzerMapTypeTests extends AnalyzerTestCase {
         return EsqlTestUtils.analyzer()
             .addIndex("nf", mapType ? AnalyzerTestUtils.mapTypeResolution("nf", caps) : resolution("nf", indices))
             .stripErrorPrefix(true)
-            .minimumTransportVersion(minimumVersionAtLeast(NestedExpand.VERSION));
+            .minimumTransportVersion(minimumVersionAtLeast(MapType.VERSION));
     }
 
     private static NestedExpand expand(LogicalPlan plan) {

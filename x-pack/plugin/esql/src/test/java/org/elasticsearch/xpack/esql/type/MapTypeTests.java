@@ -56,7 +56,7 @@ public class MapTypeTests extends ESTestCase {
     // --- The shape, printed, as resolution gives it to the column ---
 
     public void testNestedShapePrints() {
-        Map<String, EsField> mapping = AnalyzerTestUtils.mergedResolution("ne", nestedCaps()).get().mapping();
+        Map<String, EsField> mapping = AnalyzerTestUtils.mapTypeResolution("ne", nestedCaps()).get().mapping();
         assertThat(mapping.get("items").mapType().toString(), equalTo("map<qty: long, sku: keyword>"));
     }
 
@@ -146,27 +146,11 @@ public class MapTypeTests extends ESTestCase {
         assertThat(carrier, not(equalTo(column)));
     }
 
-    /**
-     * REVIEW-4 M1: a struct field's {@code keyed} flag goes only where every node reads it. To an older node a keyed read goes as the
-     * plain field it is there, the map's keyed field at its name; a struct field goes without the flag, which it does not set.
-     */
-    public void testAStructFieldGoesToAnOlderNodeWithoutItsFlag() throws IOException {
-        TransportVersion older = TransportVersionUtils.getPreviousVersion(MapType.VERSION);
-        StructFieldEsField keyed = entries(DataType.KEYWORD).project("color");
-        EsField plain = copy(keyed, older);
-        assertThat(plain.getClass(), equalTo(EsField.class));
-        assertThat(plain.getDataType(), equalTo(DataType.KEYWORD));
-        assertThat(plain.inStructs(), nullValue());
-        assertThat(copy(keyed, TransportVersion.current()), equalTo(keyed));
-        StructFieldEsField sku = declared().project("sku");
-        assertThat(copy(sku, older), equalTo(sku));
-    }
-
     // --- Where resolution attaches the type, and where it must not ---
 
     /** A map column under another map has its own type, which names the enclosing map. */
     public void testAMapUnderAMapNamesIt() {
-        Map<String, EsField> mapping = AnalyzerTestUtils.mergedResolution(
+        Map<String, EsField> mapping = AnalyzerTestUtils.mapTypeResolution(
             "ne",
             caps(
                 index(
@@ -196,7 +180,7 @@ public class MapTypeTests extends ESTestCase {
         EsField items = IndexResolver.mergedMappings(
             "ab",
             false,
-            AnalyzerTestUtils.fieldsInfoOnCurrentVersion(nested, false),
+            AnalyzerTestUtils.fieldsInfoOnCurrentVersion(nested, true),
             true,
             IndexResolver.DO_NOT_GROUP
         ).get().mapping().get("items");

@@ -17,13 +17,13 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.MapType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
-import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.local.ResolvingProject;
 
@@ -54,7 +54,7 @@ public final class NestedReference {
         plan.forEachDown(p -> {
             if (p.resolved()) {
                 p.output().forEach(attribute -> {
-                    if (attribute instanceof FieldAttribute field && field.synthetic() == false && field.field().mapType() != null) {
+                    if (attribute instanceof FieldAttribute field && field.synthetic() == false && mapColumn(field)) {
                         origins.put(attribute.id(), field);
                     }
                 });
@@ -307,17 +307,6 @@ public final class NestedReference {
         });
     }
 
-    /**
-     * The map type of the map column whose mapped field is {@code origin}, as {@code input} reads it: {@code null} once a
-     * {@code NESTED_EXPAND} in {@code input} expanded that map, whose structs are then rows, so it is not expanded again. The
-     * column itself stays what it is for everything else.
-     */
-    @Nullable
-    public static MapType unexpandedMapType(LogicalPlan input, FieldAttribute origin) {
-        boolean expanded = input.anyMatch(p -> p instanceof NestedExpand expand && expand.bound() && expand.path().equals(origin.name()));
-        return expanded ? null : origin.field().mapType();
-    }
-
     /** The collection a column of {@code input} called {@code name} stands for, or {@code null}. */
     @Nullable
     public static String referencedPath(LogicalPlan input, String name) {
@@ -360,8 +349,20 @@ public final class NestedReference {
         return valueless;
     }
 
-    /** Whether a column is a map column that holds no value of its own: its map type says so. */
+    /**
+     * Whether a column is a map column: one with a map type, which index resolution gives map columns under the pragma
+     * {@code map_type}, or, without it, a {@code nested} column, as on the base.
+     */
+    private static boolean mapColumn(FieldAttribute field) {
+        return field.field().mapType() != null || field.dataType() == DataType.NESTED;
+    }
+
+    /** Whether a column is a map column that holds no value of its own: its map type says so, and without one its nested type. */
     private static boolean valueless(Expression column) {
-        return column instanceof FieldAttribute field && field.field().mapType() != null && field.field().mapType().holdsValue() == false;
+        if (column instanceof FieldAttribute field && mapColumn(field)) {
+            MapType type = field.field().mapType();
+            return type == null || type.holdsValue() == false;
+        }
+        return false;
     }
 }

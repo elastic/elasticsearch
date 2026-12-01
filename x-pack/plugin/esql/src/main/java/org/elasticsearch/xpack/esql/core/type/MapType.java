@@ -18,13 +18,15 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
 /**
  * PROTOTYPE (map type, pragma {@code map_type}). The type of a column whose value is a list of structs: a {@code nested} field,
  * whose struct declares its fields, and a {@code flattened} field, whose struct is {@code <_key, _value>} with names that come from
- * the data. It is the only place that knows what a map is. The implementation is the same for every map; where one differs from
- * another is its {@link Shape}, and nothing else.
+ * the data. Both operations on a map, expansion and projection, ask it, and nothing else. Whether a column is a map is decided
+ * where the column is resolved (IndexResolver, under the pragma), and {@code NESTED_ANY} still reads the private nested schema
+ * instead. The implementation is the same for every map; where one differs from another is its {@link Shape}.
  * <p>
  * The column carries it ({@link EsField#mapType()}). Where a shard keeps the structs (child documents, entries) is not part of it:
  * each shard decides that from its own mapping.
@@ -162,15 +164,16 @@ public final class MapType {
     }
 
     /**
-     * Operation 2, {@code x.name}: the field the name reads from the map. A declared field the indices agree on, of a supported type,
-     * is that struct field across the row's structs. Otherwise a map with open names whose keys are strings reads the value under
+     * Operation 2, {@code x.name}: the field the name reads from the map. A declared field the indices agree on the nested path of
+     * is that struct field across the row's structs, whatever its type: one the indices map with different types is a column of
+     * the type the expansion gives it. Otherwise a map with open names whose keys are strings reads the value under
      * the key {@code name}, typed as its {@code _value}. {@code null} for a name the map does not have, and for any other name of a
      * map whose keys are not strings, which no name in a query can be.
      */
     @Nullable
     public StructFieldEsField project(String name) {
         Field declared = field(name);
-        if (declared != null && declared.conflict() == null && declared.type() != DataType.UNSUPPORTED) {
+        if (declared != null && declared.conflict() == null) {
             return new StructFieldEsField(name, declared.type(), new EsField.InStructs(path, name, false));
         }
         // a name in a query is a string: it can name a key only of a map whose keys are strings
@@ -238,10 +241,15 @@ public final class MapType {
      */
     @Override
     public String toString() {
+        return toString(name -> name);
+    }
+
+    /** As {@link #toString()}, with each identifier, a field's name and the enclosing map's path, emitted through {@code column}. */
+    public String toString(UnaryOperator<String> column) {
         StringBuilder sb = new StringBuilder("map<");
         for (int i = 0; i < shape.fields().size(); i++) {
             Field field = shape.fields().get(i);
-            sb.append(i == 0 ? "" : ", ").append(field.name()).append(": ").append(field.type().typeName());
+            sb.append(i == 0 ? "" : ", ").append(column.apply(field.name())).append(": ").append(field.type().typeName());
         }
         sb.append('>');
         List<String> facts = new ArrayList<>(3);
@@ -252,7 +260,7 @@ public final class MapType {
             facts.add("holds a value");
         }
         if (shape.enclosing() != null) {
-            facts.add("in " + shape.enclosing());
+            facts.add("in " + column.apply(shape.enclosing()));
         }
         if (facts.isEmpty() == false) {
             sb.append(" (").append(String.join(", ", facts)).append(')');

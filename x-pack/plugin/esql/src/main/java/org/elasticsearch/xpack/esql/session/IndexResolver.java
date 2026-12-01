@@ -642,30 +642,44 @@ public class IndexResolver {
         }
 
         /**
-         * PROTOTYPE (pragma {@code map_type}): whether {@code name} is under a root that the merged schema makes a map: a
-         * {@code flattened} field in every index that maps it, outside any nested object, as {@code collectOpenCollections} finds it
-         * on the merged mapping. {@code attrs._key} then reads the struct field and {@code attrs.color} the key {@code color}, both
-         * through the map column (BindMapProjection), so that they follow a rename of the map; the name is no key name and makes no
-         * column of its own. Where another index maps the root as something else there is no map, and the name is a key column as
-         * without the pragma. A column of that name an index maps as a leaf still wins.
+         * PROTOTYPE (pragma {@code map_type}): whether {@code name} is under an open map ({@link #isOpenMap}), deciding on the first
+         * root of the name that some index maps as a field that holds keys. {@code attrs._key} then reads the struct field and
+         * {@code attrs.color} the key {@code color}, both through the map column (BindMapProjection), so that they follow a rename
+         * of the map; the name is no key name and makes no column of its own. Where that root is no open map, the name is a key
+         * column as without the pragma. A column of that name an index maps as a leaf still wins.
          */
         private boolean declaredByAMap(String name) {
             for (int dot = name.indexOf('.'); dot > 0; dot = name.indexOf('.', dot + 1)) {
-                String root = name.substring(0, dot);
-                boolean holdsKeys = false;
-                boolean map = true;
-                for (FieldCapabilitiesIndexResponse response : caps.getIndexResponses()) {
-                    IndexFieldCapabilities fc = response.get().get(root);
-                    if (fc != null) {
-                        holdsKeys |= holdsKeys(fc);
-                        map &= holdsKeys(fc) && NestedScopeField.inNestedScope(fc, response.get()) == false;
-                    }
-                }
-                if (holdsKeys) {
+                Boolean map = openMap(name.substring(0, dot));
+                if (map != null) {
                     return map;
                 }
             }
             return false;
+        }
+
+        /**
+         * PROTOTYPE (pragma {@code map_type}): whether {@code root} is an open map: every index that maps it maps it as a field
+         * that holds keys ({@code flattened}), outside any nested object. The one decision both the key names and the map type the
+         * column gets ({@code collectOpenCollections}) follow, so a root is a key column's parent or a map, never both.
+         */
+        boolean isOpenMap(String root) {
+            return Boolean.TRUE.equals(openMap(root));
+        }
+
+        /** {@link #isOpenMap}, or {@code null} when no index maps {@code root} as a field that holds keys. */
+        @Nullable
+        private Boolean openMap(String root) {
+            boolean holdsKeys = false;
+            boolean map = true;
+            for (FieldCapabilitiesIndexResponse response : caps.getIndexResponses()) {
+                IndexFieldCapabilities fc = response.get().get(root);
+                if (fc != null) {
+                    holdsKeys |= holdsKeys(fc);
+                    map &= holdsKeys(fc) && NestedScopeField.inNestedScope(fc, response.get()) == false;
+                }
+            }
+            return holdsKeys ? map : null;
         }
 
         /**
@@ -799,7 +813,7 @@ public class IndexResolver {
             // <_key, _value>, built here, where the schema of every collection is built; nothing downstream asks whether a column
             // is flattened.
             List<OpenMap> openMaps = new ArrayList<>();
-            collectOpenCollections(rootFields, "", openMaps);
+            collectOpenCollections(rootFields, "", fieldsInfo, openMaps);
             nestedNamespace = NestedScopeField.withCollections(nestedNamespace, openMaps.stream().map(OpenMap::collection).toList());
             for (OpenMap open : openMaps) {
                 // Only where the open collection went into the namespace: a node an index made at that path first (the name is
@@ -809,7 +823,8 @@ public class IndexResolver {
                 }
             }
         }
-        if (nestedNamespace != null) {
+        if (nestedNamespace != null && fieldsInfo.mapType()) {
+            // Under the pragma only, as for flattened: without it a nested column is the plain field the base resolves
             attachDeclaredMapTypes(rootFields, nestedNamespace);
         }
         if (nestedNamespace != null) {
@@ -1243,17 +1258,23 @@ public class IndexResolver {
     /** An open collection of the namespace, and the map type of the {@code flattened} column it is made for. */
     private record OpenMap(NestedScopeField collection, MapType type) {}
 
-    /** Adds an open collection for each {@code flattened} root under {@code fields}, by full name, with the root's map type. */
-    private static void collectOpenCollections(Map<String, EsField> fields, String prefix, List<OpenMap> out) {
+    /**
+     * Adds an open collection for each {@code flattened} root under {@code fields} that is an open map
+     * ({@link FieldsInfo#isOpenMap}), by full name, with the root's map type.
+     */
+    private static void collectOpenCollections(Map<String, EsField> fields, String prefix, FieldsInfo fieldsInfo, List<OpenMap> out) {
         for (EsField field : fields.values()) {
             String fullName = prefix + field.getName();
             if (field.getDataType() == FLATTENED) {
+                if (fieldsInfo.isOpenMap(fullName) == false) {
+                    continue;
+                }
                 // flattened is the case K = V = keyword; nothing past this point assumes a type
                 EsField key = new EsField(MapType.KEY, KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
                 EsField value = new EsField(MapType.VALUE, KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
                 out.add(new OpenMap(NestedScopeField.openCollection(fullName, key, value), MapType.ofEntries(fullName, key, value)));
             } else if (field.getProperties().isEmpty() == false) {
-                collectOpenCollections(field.getProperties(), fullName + ".", out);
+                collectOpenCollections(field.getProperties(), fullName + ".", fieldsInfo, out);
             }
         }
     }
@@ -1336,7 +1357,7 @@ public class IndexResolver {
 
     /**
      * Gives the column of {@code rootFields} at {@code path} the map type {@code type}. The plain field ordinary resolution makes of a
-     * map is wrapped; so is the field inside the wrapper of a field some indices do not map. Any other field is left as it is.
+     * map is wrapped; so is the field inside the wrapper of a field some indices do not map. Any other field is a bug.
      */
     private static void attachMapType(Map<String, EsField> rootFields, String path, MapType type) {
         int dot = path.lastIndexOf('.');
@@ -1351,7 +1372,7 @@ public class IndexResolver {
                 new PotentiallyUnmappedSingleTypeEsField(new MapEsField(unmapped.mappedField(), type), unmapped.mappedIndices())
             );
         } else {
-            assert false : "map column [" + path + "] is a [" + column.getClass().getSimpleName() + "]";
+            throw new IllegalStateException("map column [" + path + "] is a [" + column.getClass().getSimpleName() + "]");
         }
     }
 

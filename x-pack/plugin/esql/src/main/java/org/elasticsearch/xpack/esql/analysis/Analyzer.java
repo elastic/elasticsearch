@@ -1950,11 +1950,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             String name = target.name();
             FieldAttribute origin = NestedReference.origin(expand.child(), name);
             String path = origin != null ? origin.name() : name;
-            MapType type = origin == null ? null : NestedReference.unexpandedMapType(expand.child(), origin);
-            if (type != null) {
-                return consumed(expandMap(expand, target, origin, type), name, context);
-            }
-            // No map column of that name, or one whose map is already expanded: the namespace says why
             String rootName = NestedScopeField.PREFIX + path;
             FieldAttribute root = null;
             Set<String> collections = new HashSet<>();
@@ -1967,6 +1962,15 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         root = field;
                     }
                 }
+            }
+            // PROTOTYPE (map type): a map column whose collection is still readable here expands by its type. Where the collection is
+            // not (an aggregation or an earlier expansion dropped it), the base's checks below report why.
+            MapType type = origin == null ? null : origin.field().mapType();
+            if (type != null && root != null) {
+                if (type.shape().names() == MapType.Names.OPEN && context.minimumVersion().supports(MapType.VERSION) == false) {
+                    throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support map types to read [" + name + "]");
+                }
+                return consumed(expandMap(expand, target, origin, type), name, context);
             }
             if (root == null) {
                 if (childrenOutput.stream().anyMatch(a -> inNestedPath(a.name(), name) || inNestedPath(a.name(), rootName))) {
@@ -2076,21 +2080,18 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (context.configuration().pragmas().mapType() == false) {
                 return bound;
             }
-            // The map model: NESTED_EXPAND consumes the collection. The column it names and every name under that name leave the
-            // output, and so does every struct field of the map whatever its name (bound before a RENAME, say), which the field
-            // itself says, under any alias (NestedReference.projectionsOf); the struct's fields take their place. The same rule for every
-            // kind of map.
-            // Another copy of the map (EVAL a = attrs) is another column, and stays.
+            // The map model: NESTED_EXPAND consumes the collection. The map column it names leaves the output, and so does every
+            // projection of the map whatever its name (bound before a RENAME, say), which the field itself says, under any RENAME
+            // (NestedReference.projectionsOf); the struct's fields take their place. All by id: a column the query made under the
+            // map's name is the query's own, and stays. The same rule for every kind of map. Another copy of the map (EVAL a = attrs)
+            // is another column, and stays.
+            Set<NameId> consumed = NestedReference.projectionsOf(bound.child(), path);
+            bound.child().output().stream().filter(a -> a.synthetic() == false && a.name().equals(name)).forEach(a -> consumed.add(a.id()));
             Set<NameId> kept = new HashSet<>();
             expanded.forEach(a -> kept.add(a.id()));
-            Set<NameId> projections = NestedReference.projectionsOf(bound.child(), path);
             List<Attribute> output = bound.output()
                 .stream()
-                .filter(
-                    a -> kept.contains(a.id())
-                        || a.synthetic()
-                        || (inNestedPath(a.name(), name) == false && projections.contains(a.id()) == false)
-                )
+                .filter(a -> kept.contains(a.id()) || a.synthetic() || consumed.contains(a.id()) == false)
                 .toList();
             return output.size() == bound.output().size() ? bound : new Project(bound.source(), bound, output);
         }

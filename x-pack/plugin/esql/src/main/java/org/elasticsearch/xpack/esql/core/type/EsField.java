@@ -12,6 +12,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 
@@ -257,6 +258,14 @@ public class EsField implements Writeable {
 
     public String getNodeStringName() {
         return "";
+    }
+
+    /**
+     * {@link #getNodeStringName()} with each identifier it names (a field's name) emitted through {@code mapper}, as a plan's text
+     * emits every identifier, so an anonymizing mapper redacts it. The default names none.
+     */
+    public String getNodeStringName(NodeStringMapper mapper) {
+        return getNodeStringName();
     }
 
     /**

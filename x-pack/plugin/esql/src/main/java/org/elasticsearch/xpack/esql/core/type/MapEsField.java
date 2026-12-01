@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.core.type;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 
 import java.io.IOException;
 import java.util.Map;
@@ -17,9 +18,9 @@ import java.util.Objects;
 
 /**
  * PROTOTYPE (map type). The field of a column that is a map: the column's own field, and its {@link MapType}. A plan goes to the data
- * nodes as the coordinator made it, map type included, where every node reads it ({@link MapType#VERSION}). Where one does not, it
- * goes as the plain {@link EsField} it wraps, which is what such a node reads today: the map type is a fact of planning, which only
- * the coordinator does.
+ * nodes as the coordinator made it, map type included, where every node reads it ({@link MapType#VERSION}), so the plan a data node
+ * reads equals the one the coordinator made. Where one does not, it goes as the plain {@link EsField} it wraps, which is what such
+ * a node reads today; no data-node code asks a column's map type.
  */
 public final class MapEsField extends EsField {
     private final MapType mapType;
@@ -64,6 +65,12 @@ public final class MapEsField extends EsField {
     @Override
     public String getNodeStringName() {
         return mapType.toString();
+    }
+
+    /** As {@link #getNodeStringName()}, with the struct's field names and the enclosing map's path emitted through {@code mapper}. */
+    @Override
+    public String getNodeStringName(NodeStringMapper mapper) {
+        return mapType.toString(mapper::column);
     }
 
     @Override

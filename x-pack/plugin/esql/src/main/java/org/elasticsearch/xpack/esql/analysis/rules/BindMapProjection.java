@@ -48,8 +48,8 @@ public final class BindMapProjection {
 
     public static LogicalPlan scope(LogicalPlan plan, Configuration configuration, TransportVersion minimumVersion) {
         if (configuration.pragmas().mapType() == false
-            // every node must read a struct field, as NESTED_EXPAND requires (resolveNestedExpand)
-            || minimumVersion.supports(NestedExpand.VERSION) == false
+            // every node must read a struct field and the map type it projects
+            || minimumVersion.supports(MapType.VERSION) == false
             || plan.children().size() != 1
             || plan instanceof NestedExpand) {
             return plan;

@@ -955,6 +955,11 @@ public abstract class FullTextFunction extends Function
 
         FieldAttribute fieldAttribute = (FieldAttribute) fieldExpression;
 
+        // PROTOTYPE (map type): a field whose values are not at its name, a struct field, is searched at runtime like any column
+        if (LucenePushdownPredicates.isFieldAtName(fieldAttribute) == false) {
+            return null;
+        }
+
         if (isUnsafeAnalysisConversion(field.dataType(), fieldAttribute)) {
             return null;
         }

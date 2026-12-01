@@ -60,6 +60,8 @@ public final class NestedScopeField extends EsField {
     private final String conflict;
     @Nullable
     private final EsField leaf;
+    @Nullable
+    private final EsField openValue;
 
     /**
      * @param conflict how the indices disagree on the nested mapping of this field, or {@code null} if they agree. Only a
@@ -76,11 +78,84 @@ public final class NestedScopeField extends EsField {
         @Nullable String conflict,
         @Nullable EsField leaf
     ) {
+        this(name, type, properties, path, kind, conflict, leaf, null);
+    }
+
+    /**
+     * @param openValue PROTOTYPE (map type): for the {@link Kind#COLLECTION} of a map whose structs hold names, the field of the value
+     *                  under each name; {@code null} for a map whose struct declares its fields
+     */
+    private NestedScopeField(
+        String name,
+        DataType type,
+        Map<String, EsField> properties,
+        String path,
+        Kind kind,
+        @Nullable String conflict,
+        @Nullable EsField leaf,
+        @Nullable EsField openValue
+    ) {
         super(name, type, properties, false, TimeSeriesFieldType.NONE);
         this.path = path;
         this.kind = kind;
         this.conflict = conflict;
         this.leaf = leaf;
+        this.openValue = openValue;
+    }
+
+    /** The name of the private schema entry of the field {@code field} of the structs of the map at {@code path}. */
+    public static String schemaName(String path, String field) {
+        return PREFIX + path + "." + field;
+    }
+
+    /**
+     * PROTOTYPE (map type). For the collection of a map whose structs hold names, an open map, the field of the value under each
+     * name; {@code null} when the struct declares its fields. The schema's own fact, set where the open map's schema is made.
+     */
+    @Nullable
+    public EsField openValue() {
+        return openValue;
+    }
+
+    /** The name of the field of a struct of an open set of names that holds the name. */
+    public static final String KEY = "_key";
+    /** The name of the field of a struct of an open set of names that holds the value. */
+    public static final String VALUE_FIELD = "_value";
+
+    /**
+     * The struct schema of a collection whose names come from the data: one struct per entry, with a {@code _key} of
+     * {@code keyType} and a {@code _value} of {@code valueType}. {@code flattened} is the case where both are {@code keyword}.
+     */
+    public static NestedScopeField openCollection(String path, EsField key, EsField value) {
+        Map<String, EsField> fields = new TreeMap<>();
+        fields.put(KEY, new NestedScopeField(KEY, key.getDataType(), new TreeMap<>(), path, Kind.VALUE, null, key));
+        fields.put(VALUE_FIELD, new NestedScopeField(VALUE_FIELD, value.getDataType(), new TreeMap<>(), path, Kind.VALUE, null, value));
+        String name = path.substring(path.lastIndexOf('.') + 1);
+        return new NestedScopeField(name, DataType.SOURCE, fields, path, Kind.COLLECTION, null, null, value);
+    }
+
+    /**
+     * Adds {@code collections} to the namespace {@code namespace}, which may be {@code null}, at their paths. A path the namespace
+     * already has is left as it is.
+     */
+    public static EsField withCollections(@Nullable EsField namespace, List<NestedScopeField> collections) {
+        if (collections.isEmpty()) {
+            return namespace;
+        }
+        Map<String, EsField> roots = namespace == null ? new TreeMap<>() : new TreeMap<>(namespace.getProperties());
+        for (NestedScopeField collection : collections) {
+            Map<String, EsField> parent = roots;
+            String[] parts = collection.path().split("\\.");
+            for (int i = 0; i < parts.length - 1; i++) {
+                EsField object = parent.computeIfAbsent(
+                    parts[i],
+                    k -> new EsField(k, DataType.OBJECT, new TreeMap<>(), false, TimeSeriesFieldType.NONE)
+                );
+                parent = object.getProperties();
+            }
+            parent.putIfAbsent(parts[parts.length - 1], collection);
+        }
+        return new EsField(NAMESPACE, DataType.OBJECT, roots, false, TimeSeriesFieldType.NONE);
     }
 
     public String path() {
@@ -104,7 +179,7 @@ public final class NestedScopeField extends EsField {
 
     @Override
     public EsField withProperties(Map<String, EsField> properties) {
-        return new NestedScopeField(getName(), getDataType(), properties, path, kind, conflict, leaf);
+        return new NestedScopeField(getName(), getDataType(), properties, path, kind, conflict, leaf, openValue);
     }
 
     @Override
@@ -118,7 +193,8 @@ public final class NestedScopeField extends EsField {
                 path,
                 kind,
                 conflict,
-                leaf == null ? null : leaf.withDataType(esDataType)
+                leaf == null ? null : leaf.withDataType(esDataType),
+                openValue
             );
     }
 
@@ -136,12 +212,13 @@ public final class NestedScopeField extends EsField {
         return path.equals(other.path)
             && kind == other.kind
             && Objects.equals(conflict, other.conflict)
-            && Objects.equals(leaf, other.leaf);
+            && Objects.equals(leaf, other.leaf)
+            && Objects.equals(openValue, other.openValue);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), path, kind, conflict, leaf);
+        return Objects.hash(super.hashCode(), path, kind, conflict, leaf, openValue);
     }
 
     /**

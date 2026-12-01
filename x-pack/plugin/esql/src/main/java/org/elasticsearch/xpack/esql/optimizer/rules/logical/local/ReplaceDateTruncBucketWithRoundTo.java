@@ -101,7 +101,10 @@ public class ReplaceDateTruncBucketWithRoundTo extends ParameterizedRule<Logical
         Rounding.RoundingConvention convention,
         TriFunction<Object, Long, Long, Rounding.Prepared> roundingFunction
     ) {
-        if (field instanceof FieldAttribute fa && fa.field() instanceof UnionTypeEsField == false && isDateTime(fa.dataType())) {
+        if (field instanceof FieldAttribute fa
+            && fa.field() instanceof UnionTypeEsField == false
+            && fa.field().valuesAtName()
+            && isDateTime(fa.dataType())) {
             DataType fieldType = fa.dataType();
             FieldAttribute.FieldName fieldName = fa.fieldName();
             MinMax minMax = minMax(fieldName, searchStats, eval, field);

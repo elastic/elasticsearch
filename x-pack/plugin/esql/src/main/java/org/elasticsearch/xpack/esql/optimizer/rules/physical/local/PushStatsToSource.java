@@ -157,7 +157,7 @@ public class PushStatsToSource extends PhysicalOptimizerRules.ParameterizedOptim
                             }
                             // check if regular field
                             else {
-                                if (target instanceof FieldAttribute fa) {
+                                if (target instanceof FieldAttribute fa && fa.field().valuesAtName()) {
                                     var fName = fa.fieldName();
                                     // Counting the documents that hold the field counts its values only where each holds one
                                     if (context.searchStats().isSingleValue(fName)) {

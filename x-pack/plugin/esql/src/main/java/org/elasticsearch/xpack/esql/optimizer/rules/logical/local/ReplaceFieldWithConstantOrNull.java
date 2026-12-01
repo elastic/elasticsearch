@@ -114,7 +114,9 @@ public class ReplaceFieldWithConstantOrNull extends ParameterizedRule<LogicalPla
             || lookupFields.contains(f)
             || externalFields.contains(f)
             // The expansion reads a child of a nested field from its hidden child documents, which no shard's stats count as a field.
-            || nestedChildren.contains(f);
+            || nestedChildren.contains(f)
+            // PROTOTYPE (map type): a struct field is read from the map's structs, not from its name on the row's document
+            || f.field().valuesAtName() == false;
 
         boolean nullifyUnmappedFields = localLogicalOptimizerContext.searchStats().mayHoldUnmappedFields() == false;
 
@@ -197,7 +199,7 @@ public class ReplaceFieldWithConstantOrNull extends ParameterizedRule<LogicalPla
         Map<Attribute, Expression> attrToConstant
     ) {
         for (Attribute attribute : output) {
-            if (attribute instanceof FieldAttribute fa) {
+            if (attribute instanceof FieldAttribute fa && fa.field().valuesAtName()) {
                 // Do not use the attribute name, this can deviate from the field name for union types; use fieldName() instead.
                 String val = context.searchStats().constantValue(fa.fieldName());
                 if (val != null) {

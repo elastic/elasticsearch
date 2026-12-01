@@ -141,7 +141,9 @@ public class SpatialShapeDocValuesExtraction extends ParameterizedOptimizerRule<
         Set<EsField> fieldsInOtherAggregations,
         LocalPhysicalOptimizerContext ctx
     ) {
+        // PROTOTYPE (map type): the shard's statistics describe a field's values only where they are at its name
         return isShape(field.field().getDataType())
+            && field.field().valuesAtName()
             && fieldsInOtherAggregations.contains(field.field()) == false
             && ctx.searchStats().hasDocValues(field.fieldName());
     }

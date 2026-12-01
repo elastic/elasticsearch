@@ -79,6 +79,12 @@ public final class QueryPragmas implements Writeable {
 
     public static final Setting<Boolean> NODE_LEVEL_REDUCTION = Setting.boolSetting("node_level_reduction", true);
 
+    /**
+     * PROTOTYPE: the one-{@code map}-type model. {@code NESTED_EXPAND x} consumes {@code x}: {@code x} and every name under it
+     * leave the output, and only the struct's fields stay. Off by default, so released and snapshot behaviour is unchanged.
+     */
+    public static final Setting<Boolean> MAP_TYPE = Setting.boolSetting("map_type", false);
+
     public static final Setting<Boolean> TIME_SERIES_SINGLE_PASS = Setting.boolSetting("time_series_single_pass", true);
 
     public static final Setting<Boolean> TIME_SERIES_REDUCE_PER_INDEX = Setting.boolSetting("time_series_reduce_per_index", false);
@@ -278,6 +284,7 @@ public final class QueryPragmas implements Writeable {
         MAX_CONCURRENT_SHARDS_PER_NODE,
         UNAVAILABLE_SHARD_RESOLUTION_ATTEMPTS,
         NODE_LEVEL_REDUCTION,
+        MAP_TYPE,
         FOLD_LIMIT,
         FIELD_EXTRACT_PREFERENCE,
         ROUNDTO_PUSHDOWN_THRESHOLD,
@@ -415,6 +422,10 @@ public final class QueryPragmas implements Writeable {
      * Returns true if each data node should perform a local reduction for sort, limit, topN, stats or false if the coordinator node
      * will perform the reduction.
      */
+    public boolean mapType() {
+        return MAP_TYPE.get(settings);
+    }
+
     public boolean nodeLevelReduction() {
         return NODE_LEVEL_REDUCTION.get(settings);
     }

@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
@@ -39,13 +40,18 @@ import java.util.function.UnaryOperator;
 public final class NestedReference {
     private NestedReference() {}
 
-    /** The mapped nested field each collection column in the rows {@code plan} produces came from, by attribute id. */
+    /**
+     * The mapped field each {@code map} column in the rows {@code plan} produces came from, by attribute id. A column is a {@code map}
+     * when its source gives it a struct schema, whatever kind of field it is: a {@code nested} parent and a {@code flattened} root
+     * alike.
+     */
     public static Map<NameId, FieldAttribute> origins(LogicalPlan plan) {
         Map<NameId, FieldAttribute> origins = new HashMap<>();
         plan.forEachDown(p -> {
             if (p.resolved()) {
+                Map<String, NestedScopeField> schemas = schemas(p.output());
                 p.output().forEach(attribute -> {
-                    if (path(attribute) != null) {
+                    if (mapColumn(attribute, schemas)) {
                         origins.put(attribute.id(), (FieldAttribute) attribute);
                     }
                 });
@@ -64,7 +70,7 @@ public final class NestedReference {
      * that a branch has as a collection column. A merge gives each column an attribute of its own, so those have no origin.
      */
     public static Set<NameId> collectionIds(LogicalPlan plan) {
-        Map<NameId, FieldAttribute> origins = origins(plan);
+        Map<NameId, FieldAttribute> origins = valuelessOrigins(plan);
         Set<NameId> ids = new HashSet<>(origins.keySet());
         plan.forEachUp(MergePlan.class, merge -> {
             if (merge.resolved()) {
@@ -119,7 +125,7 @@ public final class NestedReference {
         for (NamedExpression projection : projections) {
             if (projection instanceof UnresolvedAttribute name) {
                 for (Attribute column : output) {
-                    if (column.name().equals(name.name()) && path(column) != null) {
+                    if (column.name().equals(name.name()) && valueless(column)) {
                         throw new VerificationException(List.of(Failure.fail(projection, notAValue(column.name(), column.name(), false))));
                     }
                 }
@@ -203,6 +209,45 @@ public final class NestedReference {
         };
     }
 
+    /**
+     * A name read under a {@code map} column: the column, the path of the map it stands for, and the struct field the rest of the
+     * name is. PROTOTYPE (map type).
+     */
+    public record MapRead(Attribute column, String path, String field) {}
+
+    /**
+     * The {@code map} column of {@code input} that a leading part of {@code name} is, and the rest. The map is found through the
+     * column's id, as {@link #origin} finds it, so a renamed or copied map reads like the original and the original's name stops
+     * reading it once no column has it. {@code null} when no leading part of the name is a column, or the column that is one is no
+     * map: a column keeps its meaning. PROTOTYPE (map type): projection and consumption both ask this.
+     */
+    @Nullable
+    public static MapRead mapRead(LogicalPlan input, String name) {
+        for (int end = name.lastIndexOf('.'); end > 0; end = name.lastIndexOf('.', end - 1)) {
+            String prefix = name.substring(0, end);
+            for (Attribute column : input.output()) {
+                if (column.synthetic() == false && column.name().equals(prefix)) {
+                    FieldAttribute origin = origins(input).get(column.id());
+                    return origin == null ? null : new MapRead(column, origin.name(), name.substring(end + 1));
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Whether {@code column} projects the {@code map} at {@code path}, whatever its name: a struct field or a keyed read of an open
+     * map, as the field says ({@link EsField#inStructs}). Another copy of the map, or a column whose name merely starts with the
+     * path, is not one.
+     * PROTOTYPE (map type): what {@code NESTED_EXPAND} consumes beyond the names under the map's current name.
+     */
+    public static boolean structFieldOf(Attribute column, String path) {
+        return column instanceof FieldAttribute field
+            && field.synthetic() == false
+            && field.field().inStructs() != null
+            && field.field().inStructs().path().equals(path);
+    }
+
     /** The collection a column of {@code input} called {@code name} stands for, or {@code null}. */
     @Nullable
     public static String referencedPath(LogicalPlan input, String name) {
@@ -210,15 +255,71 @@ public final class NestedReference {
         return origin == null ? null : origin.name();
     }
 
-    /** Whether a column of the rows, not a private schema entry or a collection column, has this name. */
+    /**
+     * Whether a column of the rows, not a private schema entry or a collection column, has this name. PROTOTYPE (map type): nor a
+     * projection of that same struct field, {@code items.sku} as read from the structs of {@code items}, which reads what the name
+     * names rather than replacing it.
+     */
     public static boolean replacedByColumn(List<Attribute> output, Set<NameId> references, String name) {
         return output.stream()
-            .anyMatch(column -> column.synthetic() == false && column.name().equals(name) && references.contains(column.id()) == false);
+            .anyMatch(
+                column -> column.synthetic() == false
+                    && column.name().equals(name)
+                    && references.contains(column.id()) == false
+                    && projects(column, name) == false
+            );
     }
 
-    /** The path of the nested object a mapped column is the parent of, or {@code null} if it is no such column. */
-    @Nullable
-    public static String path(Expression expression) {
-        return expression instanceof FieldAttribute field && field.dataType() == DataType.NESTED ? field.name() : null;
+    /** Whether {@code column} is the struct field that {@code name}, a map's path and a field of its struct, names. */
+    private static boolean projects(Attribute column, String name) {
+        EsField.InStructs in = column instanceof FieldAttribute field ? field.field().inStructs() : null;
+        return in != null && in.keyed() == false && in.name().equals(name);
+    }
+
+    /**
+     * As {@link #origins}, for the {@code map} columns that hold no value of their own: only those stand for a collection and nothing
+     * else, so only those are rejected when read as a value and left out of the result.
+     */
+    public static Map<NameId, FieldAttribute> valuelessOrigins(LogicalPlan plan) {
+        Map<NameId, FieldAttribute> valueless = new HashMap<>();
+        origins(plan).forEach((id, origin) -> {
+            if (valueless(origin)) {
+                valueless.put(id, origin);
+            }
+        });
+        return valueless;
+    }
+
+    /**
+     * Whether a column is a map column that holds no value of its own. PROTOTYPE MODEL SIGNAL: this reads the column's type, not
+     * the struct schema, because the base hides the private schema from the plan ({@code HideNestedScopeFields}) before the
+     * checks that need this run, while the column itself stays. The fact belongs on the column's own struct schema, which is the
+     * merge step 4 of the plan aims at.
+     */
+    private static boolean valueless(Expression column) {
+        return column instanceof FieldAttribute field && field.dataType() == DataType.NESTED;
+    }
+
+    /** The struct schema of each collection in {@code output}, by the path of the column it belongs to. */
+    static Map<String, NestedScopeField> schemas(List<Attribute> output) {
+        Map<String, NestedScopeField> schemas = new HashMap<>();
+        for (Attribute attribute : output) {
+            if (attribute instanceof FieldAttribute field
+                && field.field() instanceof NestedScopeField scope
+                && scope.kind() == NestedScopeField.Kind.COLLECTION) {
+                schemas.put(scope.path(), scope);
+            }
+        }
+        return schemas;
+    }
+
+    /** Whether {@code attribute} is a column of the source that a struct schema in the same output belongs to. */
+    private static boolean mapColumn(Expression attribute, Map<String, NestedScopeField> schemas) {
+        // PROTOTYPE MODEL SIGNAL: a valueless map column is recognised by its type as well, because once the base hides the private
+        // schema from an output, the column is the only description of the collection left there. See valueless.
+        return attribute instanceof FieldAttribute field
+            && field.synthetic() == false
+            && field.field() instanceof NestedScopeField == false
+            && (schemas.containsKey(field.name()) || valueless(field));
     }
 }

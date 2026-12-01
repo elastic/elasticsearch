@@ -339,7 +339,8 @@ public abstract class BinarySpatialFunction extends BinaryScalarFunction
     private static boolean isPushableSpatialAttribute(Expression exp, LucenePushdownPredicates p) {
         // A FunctionEsField is synthesized by the block loader and has no indexed Lucene field behind it, so it must not be pushed,
         // even though it now reports itself as exact (see FunctionEsField).
-        return exp instanceof FieldAttribute fa
+        return LucenePushdownPredicates.isFieldAtName(exp)
+            && exp instanceof FieldAttribute fa
             && fa.field() instanceof FunctionEsField == false
             && DataType.isSpatial(fa.dataType())
             && fa.getExactInfo().hasExact()

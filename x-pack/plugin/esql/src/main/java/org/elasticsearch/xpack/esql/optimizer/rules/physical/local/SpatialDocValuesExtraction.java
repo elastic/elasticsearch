@@ -314,7 +314,8 @@ public class SpatialDocValuesExtraction extends PhysicalOptimizerRules.Parameter
         UnaryExec exec,
         Set<FieldAttribute> foundAttributes
     ) {
-        if (stats.hasDocValues(fieldAttribute.fieldName()) == false) {
+        // PROTOTYPE (map type): the shard's statistics describe a field's values only where they are at its name
+        if (fieldAttribute.field().valuesAtName() == false || stats.hasDocValues(fieldAttribute.fieldName()) == false) {
             return false;
         }
         if (fieldAttribute.dataType() == DataType.GEO_SHAPE || fieldAttribute.dataType() == DataType.CARTESIAN_SHAPE) {

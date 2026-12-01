@@ -111,6 +111,7 @@ public class EsField implements Writeable {
         Map.entry("CompactMultiTypeEsField", CompactMultiTypeEsField::new),
         Map.entry("PotentiallyUnmappedKeywordEsField", PotentiallyUnmappedKeywordEsField::readField),
         Map.entry("TextEsField", TextEsField::new),
+        Map.entry("StructFieldEsField", StructFieldEsField::new),
         Map.entry("UnsupportedEsField", UnsupportedEsField::new)
     );
 
@@ -295,6 +296,42 @@ public class EsField implements Writeable {
      */
     public boolean isAggregatable() {
         return aggregatable;
+    }
+
+    /**
+     * PROTOTYPE (map type). The field of a {@code map}'s structs a column projects, and where its values are read.
+     *
+     * @param path  the path of the map
+     * @param field the struct field, relative to the map; for a map whose structs hold names (an open map), a name
+     * @param keyed {@code false}: the struct field {@code field} across the map's structs (child documents for a {@code nested} map,
+     *              entries for a {@code flattened} one), not at any name on the row's document. {@code true}: the value under the
+     *              name {@code field} of an open map, which the row's document holds at {@link #name()}, the map's keyed field
+     */
+    public record InStructs(String path, String field, boolean keyed) {
+        /** The name the projection has under the map's own name, {@code items.sku} or {@code attrs.color}. */
+        public String name() {
+            return path + "." + field;
+        }
+    }
+
+    /**
+     * PROTOTYPE (map type). The field of a map's structs this column projects, or {@code null} if it projects none. Whatever asks the
+     * mapping or the shard's statistics about a field by its name, or builds a Lucene query or sort on that name, describes the
+     * field's values only when they are there; see {@link #valuesAtName}.
+     */
+    @Nullable
+    public InStructs inStructs() {
+        return null;
+    }
+
+    /**
+     * PROTOTYPE (map type). Whether this field's values are at its name on the row's document, so that the mapping, the shard's
+     * statistics and a Lucene query or sort on that name are about them. The field's own answer, through {@link #inStructs}: true
+     * for every field that projects no map, and for a keyed read of an open map.
+     */
+    public final boolean valuesAtName() {
+        InStructs in = inStructs();
+        return in == null || in.keyed();
     }
 
     /**

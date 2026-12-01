@@ -1,0 +1,281 @@
+// PROTOTYPE: one internal map type, a list of structs. flattened_paths_mapped: f1 attributes {host: a, env: prod},
+// f2 attributes {host: c}. nested_orders: order 1 has items a and b, order 2 none, order 3 item c.
+
+expandFlattened
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM flattened_paths_mapped
+| NESTED_EXPAND attributes
+| KEEP id, attributes._key, attributes._value
+| SORT id, attributes._key
+;
+
+id:keyword | attributes._key:keyword | attributes._value:keyword
+f1         | env                     | prod
+f1         | host                    | a
+f2         | host                    | c
+;
+
+expandRenamedFlattened
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| NESTED_EXPAND a
+| KEEP id, a._key, a._value
+| SORT id, a._key
+;
+
+id:keyword | a._key:keyword | a._value:keyword
+f1         | env            | prod
+f1         | host           | a
+f2         | host           | c
+;
+
+expandRenamedNested
+required_capability: map_type_prototype
+
+FROM nested_orders
+| RENAME items AS o
+| NESTED_EXPAND o
+| KEEP id, o.sku, o.qty
+| SORT id, o.sku
+;
+
+id:keyword | o.sku:keyword | o.qty:long
+1          | a             | 1
+1          | b             | 2
+2          | null          | null
+3          | c             | 5
+;
+
+statsByKey
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM flattened_paths_mapped
+| NESTED_EXPAND attributes
+| STATS c = COUNT(*) BY attributes._key
+| SORT attributes._key
+;
+
+c:long | attributes._key:keyword
+1      | env
+2      | host
+;
+
+// Projection without expansion (pragma map_type): x.name is the field's values across the row's structs, one multivalue per
+// row; the row count never changes and a row with no structs gives null. Same gather for both kinds.
+
+projectNested
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM nested_orders
+| KEEP id, items.sku
+| SORT id
+;
+
+id:keyword | items.sku:keyword
+1          | [a, b]
+2          | null
+3          | c
+;
+
+projectNestedTyped
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM nested_orders
+| KEEP id, items.qty
+| SORT id
+;
+
+id:keyword | items.qty:long
+1          | [1, 2]
+2          | null
+3          | 5
+;
+
+projectNestedInWhere
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM nested_orders
+| WHERE MV_COUNT(items.sku) == 2
+| KEEP id
+;
+
+id:keyword
+1
+;
+
+projectFlattenedKeys
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM flattened_paths_mapped
+| KEEP id, attributes._key
+| SORT id
+;
+
+id:keyword | attributes._key:keyword
+f1         | [env, host]
+f2         | host
+;
+
+projectFlattenedValues
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM flattened_paths_mapped
+| EVAL v = MV_SORT(attributes._value)
+| KEEP id, v
+| SORT id
+;
+
+id:keyword | v:keyword
+f1         | [a, prod]
+f2         | c
+;
+
+statsByKeyWithoutExpand
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM flattened_paths_mapped
+| STATS c = COUNT(*) BY attributes._key
+| SORT attributes._key
+;
+
+c:long | attributes._key:keyword
+1      | env
+2      | host
+;
+
+projectThenExpand
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM nested_orders
+| EVAL n = MV_COUNT(items.sku)
+| NESTED_EXPAND items
+| KEEP id, n, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | n:integer | items.sku:keyword
+1          | 2         | a
+1          | 2         | b
+2          | null      | null
+3          | 1         | c
+;
+
+projectAfterLimit
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM nested_orders
+| SORT id
+| LIMIT 2
+| KEEP id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | [a, b]
+2          | null
+;
+
+projectRenamedNested
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM nested_orders
+| RENAME items AS o
+| KEEP id, o.sku
+| SORT id
+;
+
+id:keyword | o.sku:keyword
+1          | [a, b]
+2          | null
+3          | c
+;
+
+projectRenamedFlattened
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| EVAL k = MV_SORT(a._key)
+| KEEP id, k
+| SORT id
+;
+
+id:keyword | k:keyword
+f1         | [env, host]
+f2         | host
+;
+
+// Iteration 3: a struct field's values are not at its name on the row's document, so nothing on that name is pushed to Lucene.
+
+matchStructField
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM nested_orders
+| WHERE MATCH(items.sku, "a")
+| KEEP id
+;
+
+id:keyword
+1
+;
+
+nestedAnyOverFlattened
+required_capability: map_type_prototype
+required_capability: flattened_keys
+pragma: map_type=true
+
+FROM flattened_paths_mapped
+| WHERE NESTED_ANY(attributes, attributes._key == "env")
+| KEEP id
+;
+
+id:keyword
+f1
+;
+
+projectionThenNestedAny
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM nested_orders
+| WHERE MV_COUNT(items.sku) >= 1
+| WHERE NESTED_ANY(items, items.sku == "c")
+| KEEP id
+;
+
+id:keyword
+3
+;
+
+openNameRenamed
+required_capability: map_type_prototype
+required_capability: flattened_keys
+pragma: map_type=true
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| WHERE a.host IS NOT NULL
+| KEEP id, a.host
+| SORT id
+;
+
+id:keyword | a.host:keyword
+f1         | a
+f2         | c
+;

@@ -279,7 +279,10 @@ public class SearchContextStats implements SearchStats {
         boolean mapped = false;
         for (SearchExecutionContext context : contexts) {
             if (context.isMappedField(field.string())) {
-                if (context.getFieldType(field.string()).isSearchable() == false) {
+                // A field this shard holds outside child documents, such as the key of a flattened map's entries under the pragma
+                // map_type, is no nested query's field: a nested query over its path would match no document here.
+                if (context.getFieldType(field.string()).isSearchable() == false
+                    || context.nestedLookup().hasNestedParent(field.string()) == false) {
                     return false;
                 }
                 mapped = true;

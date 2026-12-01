@@ -2271,7 +2271,12 @@ public class EsqlSession {
         boolean includePrefixFields = configuration.flattenedKeys()
             || unmappedResolution.loadsUnmappedFields()
             || viewSettings.values().stream().anyMatch(settings -> settings.unmappedFields().loadsUnmappedFields());
-        PreAnalysisResult result = FieldNameUtils.resolveFieldNames(parsed, preAnalysis.enriches().isEmpty() == false, includePrefixFields);
+        PreAnalysisResult result = FieldNameUtils.resolveFieldNames(
+            parsed,
+            preAnalysis.enriches().isEmpty() == false,
+            includePrefixFields,
+            configuration.pragmas().mapType()
+        );
         boolean filterAppliesToViewOutput = ViewRequestFilterRewriter.appliesToViewOutputs(requestFilter)
             && parsed.anyMatch(p -> p instanceof BranchPlan vua && vua.viewBranchKeys().isEmpty() == false);
         if (filterAppliesToViewOutput == false || IndexResolver.ALL_FIELDS.equals(result.fieldNames())) {
@@ -3158,6 +3163,7 @@ public class EsqlSession {
                     e.getKey(),
                     e.getValue(),
                     preAnalysis,
+                    configuration.pragmas().mapType(),
                     executionInfo,
                     // A view body resolves under its own definition's unmapped_fields (DEFAULT without a SET), never the
                     // caller's: a view is a virtual index with no _source of its own to load from.
@@ -3183,6 +3189,7 @@ public class EsqlSession {
                     e.getValue(),
                     QuerySettings.PROJECT_ROUTING.get(configuration.resolvedSettings()),
                     preAnalysis,
+                    configuration.pragmas().mapType(),
                     executionInfo,
                     // A view body resolves under its own definition's unmapped_fields (DEFAULT without a SET), never the
                     // caller's: a view is a virtual index with no _source of its own to load from.
@@ -3201,6 +3208,7 @@ public class EsqlSession {
                             sp,
                             QuerySettings.PROJECT_ROUTING.get(configuration.resolvedSettings()),
                             preAnalysis,
+                            configuration.pragmas().mapType(),
                             executionInfo,
                             trackUnmappedFieldIndices,
                             namedFields,
@@ -3232,6 +3240,7 @@ public class EsqlSession {
         IndexPattern indexPattern,
         IndexMode indexMode,
         PreAnalyzer.PreAnalysis preAnalysis,
+        boolean mapType,
         EsqlExecutionInfo executionInfo,
         boolean trackUnmappedFieldIndices,
         @Nullable IndexResolver.NamedFields namedFields,
@@ -3260,6 +3269,7 @@ public class EsqlSession {
                 createQueryFilter(indexMode, requestFilter),
                 includeAllDimensions(indexMode, preAnalysis),
                 result.nestedScope(),
+                mapType,
                 // TODO: In case of subqueries, the different main index resolutions don't know about each other's minimum version.
                 // This is bad because `FROM (FROM remote1:*) (FROM remote2:*)` can have different minimum versions
                 // while resolving each subquery's main index pattern. We'll determine the correct overall minimum transport version
@@ -3289,6 +3299,7 @@ public class EsqlSession {
                             requestFilter,
                             false,
                             result.nestedScope(),
+                            mapType,
                             indexResolution.minimumVersion(),
                             preAnalysis.useAggregateMetricDoubleWhenNotSupported(),
                             preAnalysis.useDenseVectorWhenNotSupported(),
@@ -3379,6 +3390,7 @@ public class EsqlSession {
         LinkedIndexPattern linkedIndexPattern,
         String projectRouting,
         PreAnalyzer.PreAnalysis preAnalysis,
+        boolean mapType,
         EsqlExecutionInfo executionInfo,
         boolean trackUnmappedFieldIndices,
         @Nullable IndexResolver.NamedFields namedFields,
@@ -3395,6 +3407,7 @@ public class EsqlSession {
             createQueryFilter(IndexMode.STANDARD, requestFilter),
             false /* not time-series — shadows are always STANDARD */,
             result.nestedScope(),
+            mapType,
             result.minimumTransportVersion(),
             preAnalysis.useAggregateMetricDoubleWhenNotSupported(),
             preAnalysis.useDenseVectorWhenNotSupported(),
@@ -3420,6 +3433,7 @@ public class EsqlSession {
         IndexMode indexMode,
         String projectRouting,
         PreAnalyzer.PreAnalysis preAnalysis,
+        boolean mapType,
         EsqlExecutionInfo executionInfo,
         boolean trackUnmappedFieldIndices,
         @Nullable IndexResolver.NamedFields namedFields,
@@ -3439,6 +3453,7 @@ public class EsqlSession {
             createQueryFilter(indexMode, requestFilter),
             includeAllDimensions(indexMode, preAnalysis),
             result.nestedScope(),
+            mapType,
             // TODO: Same problem with subqueries as preAnalyzeMainIndices, see above.
             result.minimumTransportVersion(),
             preAnalysis.useAggregateMetricDoubleWhenNotSupported(),
@@ -3465,6 +3480,7 @@ public class EsqlSession {
                         requestFilter,
                         false,
                         result.nestedScope(),
+                        mapType,
                         indexResolution.minimumVersion(),
                         preAnalysis.useAggregateMetricDoubleWhenNotSupported(),
                         preAnalysis.useDenseVectorWhenNotSupported(),

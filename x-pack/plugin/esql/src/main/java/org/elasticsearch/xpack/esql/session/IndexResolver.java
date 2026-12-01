@@ -172,6 +172,7 @@ public class IndexResolver {
         doResolveIndices(
             createResolveFieldRequest(DEFAULT_OPTIONS, indexPattern, null, fieldNames, null, false, false, false, false),
             false, /* lookup indices never read nested fields */
+            false,
             indexPattern,
             false, /* lookup indices should do not be empty */
             minimumVersion,
@@ -216,6 +217,7 @@ public class IndexResolver {
         QueryBuilder requestFilter,
         boolean includeAllDimensions,
         boolean nestedScope,
+        boolean mapType,
         TransportVersion minimumVersion,
         boolean useAggregateMetricDoubleWhenNotSupported,
         boolean useDenseVectorWhenNotSupported,
@@ -241,6 +243,7 @@ public class IndexResolver {
                 hasTimeSeriesAggregation
             ),
             nestedScope,
+            mapType,
             indexPattern,
             true, /* allow empty index resolution when resolving main pattern */
             minimumVersion,
@@ -281,6 +284,7 @@ public class IndexResolver {
         doResolveIndices(
             createResolveFieldRequest(DEFAULT_OPTIONS, indexPattern, null, ALL_FIELDS, requestFilter, false, false, true, false),
             false, /* exemplar data streams never read nested fields */
+            false,
             indexPattern,
             true, /* the derived data streams may not exist */
             minimumVersion,
@@ -331,6 +335,7 @@ public class IndexResolver {
         QueryBuilder requestFilter,
         boolean includeAllDimensions,
         boolean nestedScope,
+        boolean mapType,
         TransportVersion minimumVersion,
         // Used for bwc with 9.2.0, which supports aggregate_metric_double but doesn't provide its version in the field
         // caps response. We'll just assume the type is supported based on usage in the query to not break compatibility
@@ -361,6 +366,7 @@ public class IndexResolver {
                 hasTimeSeriesAggregation
             ),
             nestedScope,
+            mapType,
             indexPattern,
             true, /* flat index expression could resolve to empty */
             minimumVersion,
@@ -396,6 +402,7 @@ public class IndexResolver {
     private void doResolveIndices(
         EsqlResolveFieldsRequest request,
         boolean nestedScope,
+        boolean mapType,
         String indexPattern,
         boolean allowEmpty,
         TransportVersion minimumVersion,
@@ -451,7 +458,8 @@ public class IndexResolver {
                 needsFieldSemantics,
                 flattenedDataTypeEnabled.getAsBoolean(),
                 namedFields,
-                nestedScope
+                nestedScope,
+                mapType
             );
             LOGGER.debug(
                 "previously assumed minimum transport version [{}] updated to effective version [{}]"
@@ -531,6 +539,7 @@ public class IndexResolver {
      * @param namedFields the names the query uses, which may be keys, or {@code null} if the query reads no keys
      * @param nestedScope whether field caps was asked for the nested fields, as a query with {@code NESTED_EXPAND} does. When
      *                    {@code false} it left them out, so no field is looked up as a nested one and the private schema is not built.
+     * @param mapType PROTOTYPE, the pragma {@code map_type}: a {@code flattened} root gets a struct schema only under it
      */
     public record FieldsInfo(
         FieldCapabilitiesResponse caps,
@@ -543,8 +552,38 @@ public class IndexResolver {
         boolean needsFieldSemantics,
         boolean flattenedDataTypeEnabled,
         @Nullable NamedFields namedFields,
-        boolean nestedScope
+        boolean nestedScope,
+        boolean mapType
     ) {
+        public FieldsInfo(
+            FieldCapabilitiesResponse caps,
+            @Nullable TransportVersion minTransportVersion,
+            boolean currentBuildIsSnapshot,
+            boolean useAggregateMetricDoubleWhenNotSupported,
+            boolean useDenseVectorWhenNotSupported,
+            boolean hasTimeSeriesAggregation,
+            boolean needsAnalyzerGroups,
+            boolean needsFieldSemantics,
+            boolean flattenedDataTypeEnabled,
+            @Nullable NamedFields namedFields,
+            boolean nestedScope
+        ) {
+            this(
+                caps,
+                minTransportVersion,
+                currentBuildIsSnapshot,
+                useAggregateMetricDoubleWhenNotSupported,
+                useDenseVectorWhenNotSupported,
+                hasTimeSeriesAggregation,
+                needsAnalyzerGroups,
+                needsFieldSemantics,
+                flattenedDataTypeEnabled,
+                namedFields,
+                nestedScope,
+                false
+            );
+        }
+
         public FieldsInfo(
             FieldCapabilitiesResponse caps,
             @Nullable TransportVersion minTransportVersion,
@@ -566,6 +605,7 @@ public class IndexResolver {
                 false,
                 flattenedDataTypeEnabled,
                 null,
+                false,
                 false
             );
         }
@@ -592,11 +632,38 @@ public class IndexResolver {
             }
             Set<String> keys = new HashSet<>();
             for (String name : namedFields.names()) {
-                if (name.indexOf('.') > 0 && isLeaf(name) == false) {
+                if (name.indexOf('.') > 0 && isLeaf(name) == false && (mapType == false || declaredByAMap(name) == false)) {
                     keys.add(name);
                 }
             }
             return keys;
+        }
+
+        /**
+         * PROTOTYPE (pragma {@code map_type}): whether {@code name} is under a root that the merged schema makes a map: a
+         * {@code flattened} field in every index that maps it, outside any nested object, as {@code collectOpenCollections} finds it
+         * on the merged mapping. {@code attrs._key} then reads the struct field and {@code attrs.color} the key {@code color}, both
+         * through the map column (BindMapProjection), so that they follow a rename of the map; the name is no key name and makes no
+         * column of its own. Where another index maps the root as something else there is no map, and the name is a key column as
+         * without the pragma. A column of that name an index maps as a leaf still wins.
+         */
+        private boolean declaredByAMap(String name) {
+            for (int dot = name.indexOf('.'); dot > 0; dot = name.indexOf('.', dot + 1)) {
+                String root = name.substring(0, dot);
+                boolean holdsKeys = false;
+                boolean map = true;
+                for (FieldCapabilitiesIndexResponse response : caps.getIndexResponses()) {
+                    IndexFieldCapabilities fc = response.get().get(root);
+                    if (fc != null) {
+                        holdsKeys |= holdsKeys(fc);
+                        map &= holdsKeys(fc) && NestedScopeField.inNestedScope(fc, response.get()) == false;
+                    }
+                }
+                if (holdsKeys) {
+                    return map;
+                }
+            }
+            return false;
         }
 
         /**
@@ -725,6 +792,14 @@ public class IndexResolver {
                 }
             )
             : null;
+        if (fieldsInfo.mapType() && fieldsInfo.nestedScope()) {
+            // Prototype (pragma map_type): a flattened root is a map whose names come from the data. Its struct schema is
+            // <_key, _value>, built here, where the schema of every collection is built; nothing downstream asks whether a column
+            // is flattened.
+            List<NestedScopeField> openCollections = new ArrayList<>();
+            collectOpenCollections(rootFields, "", openCollections);
+            nestedNamespace = NestedScopeField.withCollections(nestedNamespace, openCollections);
+        }
         if (nestedNamespace != null) {
             if (rootFields.containsKey(NestedScopeField.NAMESPACE)) {
                 throw new VerificationException("field [{}] conflicts with the nested scope", NestedScopeField.NAMESPACE);
@@ -1151,6 +1226,21 @@ public class IndexResolver {
         Map<String, Set<String>> stringKeyed = new TreeMap<>();
         typesToIndices.forEach((type, indices) -> stringKeyed.put(type.typeName(), indices));
         return new InvalidMappedField(name, stringKeyed, timeSeriesFieldType);
+    }
+
+    /** Adds an open collection for each {@code flattened} root under {@code fields}, by full name. */
+    private static void collectOpenCollections(Map<String, EsField> fields, String prefix, List<NestedScopeField> out) {
+        for (EsField field : fields.values()) {
+            String fullName = prefix + field.getName();
+            if (field.getDataType() == FLATTENED) {
+                // flattened is the case K = V = keyword; nothing past this point assumes a type
+                EsField key = new EsField(NestedScopeField.KEY, KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+                EsField value = new EsField(NestedScopeField.VALUE_FIELD, KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+                out.add(NestedScopeField.openCollection(fullName, key, value));
+            } else if (field.getProperties().isEmpty() == false) {
+                collectOpenCollections(field.getProperties(), fullName + ".", out);
+            }
+        }
     }
 
     /** The field of {@code fields} that {@code name} is under and that holds it as a key, if any. */

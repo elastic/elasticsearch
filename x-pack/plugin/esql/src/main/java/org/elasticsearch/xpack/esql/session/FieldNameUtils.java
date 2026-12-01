@@ -157,7 +157,20 @@ public class FieldNameUtils {
     }
 
     public static PreAnalysisResult resolveFieldNames(LogicalPlan parsed, boolean hasEnriches, boolean includePrefixFields) {
-        return addNestedExpand(parsed, collectFieldNames(parsed, hasEnriches, includePrefixFields));
+        return resolveFieldNames(parsed, hasEnriches, includePrefixFields, false);
+    }
+
+    /**
+     * @param mapType PROTOTYPE (pragma {@code map_type}): every query builds the private struct schema, so a name under a map can be
+     *                projected without a nested command
+     */
+    public static PreAnalysisResult resolveFieldNames(
+        LogicalPlan parsed,
+        boolean hasEnriches,
+        boolean includePrefixFields,
+        boolean mapType
+    ) {
+        return addNestedExpand(parsed, collectFieldNames(parsed, hasEnriches, includePrefixFields), mapType);
     }
 
     /**
@@ -165,7 +178,7 @@ public class FieldNameUtils {
      * {@link PreAnalysisResult#nestedScope()} tells the resolution of the main source to keep those fields in a private schema
      * instead of turning them into ordinary columns.
      */
-    private static PreAnalysisResult addNestedExpand(LogicalPlan parsed, PreAnalysisResult result) {
+    private static PreAnalysisResult addNestedExpand(LogicalPlan parsed, PreAnalysisResult result, boolean mapType) {
         Set<String> collections = new HashSet<>();
         parsed.forEachDown(NestedExpand.class, expand -> {
             if (expand.bound() == false && expand.target() != null) {
@@ -183,7 +196,7 @@ public class FieldNameUtils {
                 collections.add(dot < 0 ? name : name.substring(0, dot));
             });
         });
-        if (collections.isEmpty()) {
+        if (collections.isEmpty() && mapType == false) {
             return result;
         }
         // The target of NESTED_EXPAND, or the first argument of NESTED_ANY, can be a column that an EVAL or a RENAME made of a collection.

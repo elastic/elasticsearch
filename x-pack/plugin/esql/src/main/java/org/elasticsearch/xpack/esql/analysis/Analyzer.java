@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.esql.Column;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerRules.ParameterizedAnalyzerRule;
+import org.elasticsearch.xpack.esql.analysis.rules.BindMapProjection;
 import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
 import org.elasticsearch.xpack.esql.analysis.rules.DistributeNestedOverBranches;
@@ -997,21 +998,85 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     .toList();
                 return new Project(project.source(), project.child(), projections);
             });
-            return frozen.transformUp(p -> hide(p));
+            // PROTOTYPE (map type): each struct field a projection bound takes the place of the schema leaf it reads, by the leaf's id
+            Map<NameId, List<Attribute>> structFields = structFieldsByLeaf(frozen);
+            return frozen.transformUp(p -> hide(p, structFields));
         }
 
-        private static LogicalPlan hide(LogicalPlan plan) {
+        /**
+         * The fields each schema entry is read through, by the entry's id. A projection of a map (BindMapProjection) puts a field
+         * that projects the map ({@link EsField#inStructs}) and that its child does not output in a {@link Project} over a child
+         * whose output has the entry it reads, so the entry is the one of that branch of the plan.
+         */
+        private static Map<NameId, List<Attribute>> structFieldsByLeaf(LogicalPlan plan) {
+            Map<NameId, List<Attribute>> structFields = new HashMap<>();
+            plan.forEachDown(Project.class, project -> {
+                Set<NameId> input = new HashSet<>();
+                project.child().output().forEach(a -> input.add(a.id()));
+                for (NamedExpression projection : project.projections()) {
+                    projection.forEachDown(FieldAttribute.class, field -> {
+                        EsField.InStructs in = field.field().inStructs();
+                        if (in == null || input.contains(field.id())) {
+                            return;
+                        }
+                        for (Attribute candidate : project.child().output()) {
+                            if (candidate instanceof FieldAttribute schema
+                                && schema.field() instanceof NestedScopeField scope
+                                && readsThrough(in, schema, scope)) {
+                                List<Attribute> fields = structFields.computeIfAbsent(candidate.id(), id -> new ArrayList<>());
+                                if (fields.contains(field) == false) {
+                                    fields.add(field);
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            return structFields;
+        }
+
+        /**
+         * Whether a projection of the map field {@code in} takes the place of the schema entry {@code schema}: a struct field the
+         * leaf of that field, a keyed read of an open map the map's collection.
+         */
+        private static boolean readsThrough(EsField.InStructs in, FieldAttribute schema, NestedScopeField scope) {
+            return in.keyed()
+                ? scope.kind() == NestedScopeField.Kind.COLLECTION && scope.path().equals(in.path())
+                : schema.name().equals(NestedScopeField.schemaName(in.path(), in.field()));
+        }
+
+        private static LogicalPlan hide(LogicalPlan plan, Map<NameId, List<Attribute>> structFields) {
             if (plan instanceof EsRelation relation) {
-                List<Attribute> visible = relation.output().stream().filter(a -> isNestedScope(a) == false).toList();
-                return visible.size() == relation.output().size() ? relation : relation.withAttributes(visible);
+                List<Attribute> visible = new ArrayList<>(relation.output().size());
+                for (Attribute a : relation.output()) {
+                    if (isNestedScope(a) == false) {
+                        visible.add(a);
+                    } else if (structFields.containsKey(a.id())) {
+                        visible.addAll(structFields.get(a.id()));
+                    }
+                }
+                return visible.equals(relation.output()) ? relation : relation.withAttributes(visible);
             }
             if (plan instanceof MergePlan merge) {
                 List<Attribute> visible = merge.output().stream().filter(a -> isNestedScope(a) == false).toList();
                 return visible.size() == merge.output().size() ? merge : merge.replaceSubPlansAndOutput(merge.children(), visible);
             }
             if (plan instanceof Project project && project instanceof ResolvingProject == false) {
-                List<? extends NamedExpression> visible = project.projections().stream().filter(p -> isNestedScope(p) == false).toList();
-                return visible.size() == project.projections().size() ? project : project.withProjections(visible);
+                Set<NameId> present = new HashSet<>();
+                project.projections().stream().filter(p -> isNestedScope(p) == false).forEach(p -> present.add(p.id()));
+                List<NamedExpression> visible = new ArrayList<>(project.projections().size());
+                for (NamedExpression p : project.projections()) {
+                    if (isNestedScope(p) == false) {
+                        visible.add(p);
+                    } else if (structFields.containsKey(p.id())) {
+                        for (Attribute field : structFields.get(p.id())) {
+                            if (present.add(field.id())) {
+                                visible.add(field);
+                            }
+                        }
+                    }
+                }
+                return visible.equals(project.projections()) ? project : project.withProjections(visible);
             }
             return plan;
         }
@@ -1895,6 +1960,15 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
             // Nested fields are synthetic, so ordinary resolution cannot see them. Point NESTED_ANY at that schema first.
             plan = BindNestedAny.scope(plan, childrenOutput);
+            // PROTOTYPE (map type): a known field of a map's struct schema is a field of the relation, added below the command
+            LogicalPlan projected = BindMapProjection.scope(plan, childrenOutput, context.configuration(), context.minimumVersion());
+            if (projected != plan) {
+                plan = projected;
+                childrenOutput.clear();
+                for (LogicalPlan child : plan.children()) {
+                    childrenOutput.addAll(child.output());
+                }
+            }
 
             var resolved = switch (plan) {
                 case Aggregate a -> resolveAggregate(a, childrenOutput);
@@ -2013,7 +2087,25 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 expanded.add(fieldAttribute(expand.source(), parentName, childName, ((NestedScopeField) child.field()).leaf(), false));
                 paths.add(relative);
             }
-            return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
+            NestedExpand bound = new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
+            if (context.configuration().pragmas().mapType() == false) {
+                return bound;
+            }
+            // The map model: NESTED_EXPAND consumes the collection. The column it names and every name under that name leave the
+            // output, and so does every struct field of the map whatever its name (bound before a RENAME, say), which the field
+            // itself says (NestedReference.structFieldOf); the struct's fields take their place. The same rule for every kind of map.
+            // Another copy of the map (EVAL a = attrs) is another column, and stays.
+            Set<NameId> kept = new HashSet<>();
+            expanded.forEach(a -> kept.add(a.id()));
+            List<Attribute> output = bound.output()
+                .stream()
+                .filter(
+                    a -> kept.contains(a.id())
+                        || a.synthetic()
+                        || (inNestedPath(a.name(), name) == false && NestedReference.structFieldOf(a, path) == false)
+                )
+                .toList();
+            return output.size() == bound.output().size() ? bound : new Project(expand.source(), bound, output);
         }
 
         private static boolean inNestedPath(String attributeName, String path) {
@@ -2709,7 +2801,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (mergePlan.children().stream().allMatch(LogicalPlan::resolved) == false) {
                 return mergePlan;
             }
-            Set<NameId> collections = NestedReference.origins(mergePlan).keySet();
+            Set<NameId> collections = NestedReference.valuelessOrigins(mergePlan).keySet();
             if (collections.isEmpty()) {
                 return mergePlan;
             }

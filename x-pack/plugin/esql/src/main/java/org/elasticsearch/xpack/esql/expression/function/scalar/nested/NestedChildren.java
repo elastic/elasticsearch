@@ -10,9 +10,12 @@ import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.join.BitSetProducer;
 import org.apache.lucene.util.BitSet;
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.Page;
@@ -33,6 +36,7 @@ import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.BlockLoaderWarnings;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
@@ -45,6 +49,7 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.IntPredicate;
@@ -62,15 +67,28 @@ public final class NestedChildren implements Releasable {
     /**
      * One shard's filters selecting parents and the children of this nested field, both {@code null} where it is not mapped.
      */
-    public record Shard(IndexReader reader, @Nullable BitSetProducer parents, @Nullable BitSetProducer children) {}
+    public record Shard(
+        IndexReader reader,
+        @Nullable BitSetProducer parents,
+        @Nullable BitSetProducer children,
+        @Nullable FlattenedFieldMapper.RootFlattenedFieldType entries
+    ) {
+        public Shard(IndexReader reader, @Nullable BitSetProducer parents, @Nullable BitSetProducer children) {
+            this(reader, parents, children, null);
+        }
+    }
 
     /** {@code reader} is {@code null} when no child field is read, and the children are only counted. */
-    public record Factory(IndexedByShardId<Shard> shards, @Nullable ValuesSourceReaderOperator.Factory reader) {
+    public record Factory(IndexedByShardId<Shard> shards, @Nullable ValuesSourceReaderOperator.Factory reader, List<String> paths) {
+        public Factory(IndexedByShardId<Shard> shards, @Nullable ValuesSourceReaderOperator.Factory reader) {
+            this(shards, reader, List.of());
+        }
+
         public NestedChildren get(DriverContext context) {
             if (reader == null) {
-                return new NestedChildren(context, shards, null, 0);
+                return new NestedChildren(context, shards, null, 0, paths);
             }
-            return new NestedChildren(context, shards, (ValuesSourceReaderOperator) reader.get(context), reader.fields().size());
+            return new NestedChildren(context, shards, (ValuesSourceReaderOperator) reader.get(context), reader.fields().size(), paths);
         }
     }
 
@@ -100,6 +118,10 @@ public final class NestedChildren implements Releasable {
             SearchExecutionContext context = ((EsPhysicalOperationProviders.DefaultShardContext) shard).executionContext();
             NestedObjectMapper nested = context.nestedLookup().getNestedMappers().get(path);
             if (nested == null) {
+                // A map whose names come from the data: its structs are the entries of the root, one per key
+                if (context.getFieldType(path) instanceof FlattenedFieldMapper.RootFlattenedFieldType root) {
+                    return new Shard(shard.searcher().getIndexReader(), null, null, root);
+                }
                 return new Shard(shard.searcher().getIndexReader(), null, null);
             }
             return new Shard(
@@ -109,7 +131,7 @@ public final class NestedChildren implements Releasable {
             );
         });
         if (fields.isEmpty()) {
-            return new Factory(shards, null);
+            return new Factory(shards, null, paths);
         }
         List<ValuesSourceReaderOperator.FieldInfo> infos = new ArrayList<>(fields.size());
         for (int f = 0; f < fields.size(); f++) {
@@ -182,7 +204,8 @@ public final class NestedChildren implements Releasable {
                 0,
                 settings.sourceReservationFactor(),
                 () -> 0
-            )
+            ),
+            paths
         );
     }
 
@@ -220,12 +243,21 @@ public final class NestedChildren implements Releasable {
     private final ValuesSourceReaderOperator reader;
     /** Block 0 of each loaded page is the parent positions and the child fields follow it. */
     private final int[] projection;
+    /** The struct fields read, relative to the collection, in page order. */
+    private final List<String> paths;
 
-    private NestedChildren(DriverContext context, IndexedByShardId<Shard> shards, @Nullable ValuesSourceReaderOperator reader, int fields) {
+    private NestedChildren(
+        DriverContext context,
+        IndexedByShardId<Shard> shards,
+        @Nullable ValuesSourceReaderOperator reader,
+        int fields,
+        List<String> paths
+    ) {
         this.context = context;
         this.shards = shards;
         this.reader = reader;
         this.projection = IntStream.range(1, 2 + fields).toArray();
+        this.paths = paths;
     }
 
     /**
@@ -259,6 +291,15 @@ public final class NestedChildren implements Releasable {
                 Shard shard = shards.get(shardId);
                 int segment = parents.segments().getInt(p);
                 int parent = parents.docs().getInt(p);
+                if (shard.entries() != null) {
+                    // Pages stay in parent order: what is buffered from child documents goes out first
+                    if (count > 0) {
+                        emit(shardIds, segments, docs, positions, count, parents.mayContainDuplicates(), consumer);
+                        count = 0;
+                    }
+                    readEntries(shard, segment, parent, p, consumer);
+                    continue;
+                }
                 if (shard.children() == null || parent == 0) {
                     continue;
                 }
@@ -346,6 +387,74 @@ public final class NestedChildren implements Releasable {
         } finally {
             Releasables.closeExpectNoException(shardVector, segmentVector, docVector, positionVector, children);
         }
+    }
+
+    /**
+     * Emits the structs of one parent whose collection is the entries of a {@code flattened} root: one struct per key, with
+     * {@code _key} the key and {@code _value} all its values. A null value is dropped, as a multivalue cannot hold one. A field
+     * the struct does not have reads as null.
+     */
+    private void readEntries(Shard shard, int segment, int parent, int position, Consumer<Page> consumer) throws IOException {
+        LeafReaderContext leaf = shard.reader().leaves().get(segment);
+        FlattenedFieldMapper.RootFlattenedFieldType.EntriesReader entries = shard.entries().entriesReader(leaf);
+        if (entries == null) {
+            // No silent empty answer: the root has entries this reader cannot see (no doc values, or mapped sub-fields). The
+            // context gives a warning once.
+            context.addWarning(
+                Strings.format(
+                    "Field [%s] cannot be read as entries: it has no doc values or has mapped sub-fields; returning null",
+                    shard.entries().name()
+                )
+            );
+            return;
+        }
+        List<String> keys = new ArrayList<>();
+        List<List<String>> values = new ArrayList<>();
+        entries.read(parent, (key, vs) -> {
+            keys.add(key);
+            values.add(vs);
+        });
+        if (keys.isEmpty()) {
+            return;
+        }
+        context.checkForEarlyTermination();
+        BlockFactory blockFactory = context.blockFactory();
+        int n = keys.size();
+        Block[] blocks = new Block[reader == null ? 1 : 1 + paths.size()];
+        boolean success = false;
+        try {
+            blocks[0] = blockFactory.newConstantIntBlockWith(position, n);
+            for (int f = 0; reader != null && f < paths.size(); f++) {
+                String field = paths.get(f);
+                try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(n)) {
+                    for (int i = 0; i < n; i++) {
+                        if (field.equals(NestedScopeField.KEY)) {
+                            builder.appendBytesRef(new BytesRef(keys.get(i)));
+                        } else if (field.equals(NestedScopeField.VALUE_FIELD)) {
+                            List<String> present = values.get(i).stream().filter(Objects::nonNull).toList();
+                            if (present.isEmpty()) {
+                                builder.appendNull();
+                            } else if (present.size() == 1) {
+                                builder.appendBytesRef(new BytesRef(present.getFirst()));
+                            } else {
+                                builder.beginPositionEntry();
+                                present.forEach(v -> builder.appendBytesRef(new BytesRef(v)));
+                                builder.endPositionEntry();
+                            }
+                        } else {
+                            builder.appendNull();
+                        }
+                    }
+                    blocks[1 + f] = builder.build();
+                }
+            }
+            success = true;
+        } finally {
+            if (success == false) {
+                Releasables.closeExpectNoException(blocks);
+            }
+        }
+        accept(new Page(blocks), consumer);
     }
 
     private static void accept(Page page, Consumer<Page> consumer) {

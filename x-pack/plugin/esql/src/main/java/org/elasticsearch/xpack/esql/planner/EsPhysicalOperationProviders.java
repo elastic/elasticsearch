@@ -93,6 +93,8 @@ import org.elasticsearch.xpack.esql.expression.function.BlockLoaderWarnings;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildren;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedGatherOperator;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
@@ -115,7 +117,9 @@ import org.elasticsearch.xpack.esql.type.EsqlDataTypeRegistry;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -268,13 +272,51 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         Layout.Builder layout = source.layout.builder();
         var sourceAttr = fieldExtractExec.sourceAttribute();
         int docChannel = source.layout.get(sourceAttr.id()).channel();
+        // PROTOTYPE (map type): the struct fields of a map load from its structs, the others from the row's document
+        List<Attribute> loaded = new ArrayList<>();
+        Map<String, List<FieldAttribute>> structFields = new LinkedHashMap<>();
         for (Attribute attr : fieldExtractExec.attributesToExtract()) {
-            layout.append(attr);
+            if (attr instanceof FieldAttribute fa && fa.field().valuesAtName() == false) {
+                structFields.computeIfAbsent(fa.field().inStructs().path(), p -> new ArrayList<>()).add(fa);
+            } else {
+                loaded.add(attr);
+                layout.append(attr);
+            }
         }
-        var fields = extractFields(fieldExtractExec);
-        int docSequenceThreshold = context.queryPragmas()
-            .docSequenceBytesRefFieldThreshold(plannerSettings.docSequenceBytesRefFieldThreshold());
-        return source.with(valuesSourceReader(fields, docChannel, docSequenceThreshold), layout.build());
+        PhysicalOperation operation = source;
+        if (loaded.isEmpty() == false || structFields.isEmpty()) {
+            var fields = structFields.isEmpty()
+                ? extractFields(fieldExtractExec)
+                : extractFields(fieldExtractExec, loaded, fieldExtractExec::fieldExtractPreference);
+            int docSequenceThreshold = context.queryPragmas()
+                .docSequenceBytesRefFieldThreshold(plannerSettings.docSequenceBytesRefFieldThreshold());
+            operation = source.with(valuesSourceReader(fields, docChannel, docSequenceThreshold), layout.build());
+        }
+        for (var map : structFields.entrySet()) {
+            operation = operation.with(gatherStructFields(map.getKey(), map.getValue(), docChannel), appended(operation, map.getValue()));
+        }
+        return operation;
+    }
+
+    /** One read of the structs of the map at {@code path} for all of {@code fields}; see {@link NestedGatherOperator}. */
+    private NestedGatherOperator.Factory gatherStructFields(String path, List<FieldAttribute> fields, int docChannel) {
+        List<DataType> types = fields.stream().map(Attribute::dataType).toList();
+        NestedChildren.Factory children = NestedChildren.factory(
+            shardContexts,
+            path,
+            fields.stream().map(f -> f.field().inStructs().field()).toList(),
+            types,
+            fields.stream().map(EsPhysicalOperationProviders::findUnionTypes).toList(),
+            plannerSettings,
+            configuration
+        );
+        return new NestedGatherOperator.Factory(docChannel, children, path, types.stream().map(PlannerUtils::toElementType).toList());
+    }
+
+    private static Layout appended(PhysicalOperation operation, List<? extends Attribute> attributes) {
+        Layout.Builder layout = operation.layout.builder();
+        attributes.forEach(layout::append);
+        return layout.build();
     }
 
     /**

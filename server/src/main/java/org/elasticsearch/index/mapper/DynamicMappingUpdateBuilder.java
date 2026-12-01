@@ -308,7 +308,7 @@ final class DynamicMappingUpdateBuilder {
         }
         MappingBuilder mappingBuilder = new MappingBuilder(rootBuilder, Map.of(), null);
         mappingBuilder.normalize(MergeReason.MAPPING_AUTO_UPDATE);
-        return new DynamicMappingUpdate(mappingBuilder.toCompressedXContent(), context.mappingLookup());
+        return new DynamicMappingUpdate(mappingBuilder.toCompressedXContent(), context.mappingLookup().cacheKey());
     }
 
     /**

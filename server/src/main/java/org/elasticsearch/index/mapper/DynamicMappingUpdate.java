@@ -15,14 +15,14 @@ import org.elasticsearch.common.compress.CompressedXContent;
  * Dynamic field mappings generated while parsing a Document
  *
  * @param source            the serialized update
- * @param currentMappings   mappings used during parsing
+ * @param currentMappings   the key of the mappings used during parsing
  */
-public record DynamicMappingUpdate(CompressedXContent source, MappingLookup currentMappings) {
+public record DynamicMappingUpdate(CompressedXContent source, MappingLookup.CacheKey currentMappings) {
 
     /**
      * Mappings used when an empty document is added to an index with no existing Mappings
      */
-    public static final DynamicMappingUpdate INITIAL = new DynamicMappingUpdate(Mapping.emptyCompressed(), MappingLookup.EMPTY);
+    public static final DynamicMappingUpdate INITIAL = new DynamicMappingUpdate(Mapping.emptyCompressed(), MappingLookup.EMPTY.cacheKey());
 
     /**
      * Pre-flight check to see if the update is still needed.
@@ -36,6 +36,6 @@ public record DynamicMappingUpdate(CompressedXContent source, MappingLookup curr
      * @param lookup the latest mappings of the index
      */
     public boolean isStaleUpdate(MappingLookup lookup) {
-        return lookup != MappingLookup.EMPTY && lookup != currentMappings;
+        return lookup != MappingLookup.EMPTY && lookup.cacheKey() != currentMappings;
     }
 }

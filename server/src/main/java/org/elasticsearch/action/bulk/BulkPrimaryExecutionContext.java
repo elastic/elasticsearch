@@ -71,10 +71,9 @@ class BulkPrimaryExecutionContext {
     private DocWriteRequest<?> requestToExecute;
     private BulkItemResponse executionResult;
     private int updateRetryCounter;
-    // the mappings that a stale mapping update was last retried for
-    // TODO move mapping version directly onto MappingLookup so that there is
-    // no publishing race in MapperService and we can store a long here instead.
-    private MappingLookup staleMappingUpdateRetryForMappings;
+    // the mappings that a stale mapping update was last retried for, as a key so that the mappings themselves can be released
+    // while a mapping update that is still needed is pending
+    private MappingLookup.CacheKey staleMappingUpdateRetryForMappings;
     // whether an operation of the request required a mapping update
     private boolean hasMappingUpdate;
     private int mappingUpdateLookAheadEnd;
@@ -294,7 +293,8 @@ class BulkPrimaryExecutionContext {
      */
     public void resetForNoopMappingUpdateRetry(MappingLookup mappings) {
         assert assertInvariants(ItemProcessingState.TRANSLATED);
-        if (staleMappingUpdateRetryForMappings == mappings) {
+        final MappingLookup.CacheKey mappingsKey = mappings.cacheKey();
+        if (staleMappingUpdateRetryForMappings == mappingsKey) {
             // this should never happen, if we end up here, there's probably a bug
             // seems like we're in a live lock/infinite loop here
             // we've already re-tried and are about to retry again
@@ -309,7 +309,7 @@ class BulkPrimaryExecutionContext {
             throw new IllegalStateException(message);
         }
         resetForExecutionRetry();
-        staleMappingUpdateRetryForMappings = mappings;
+        staleMappingUpdateRetryForMappings = mappingsKey;
     }
 
     /** resets the current item state, prepare for a new execution */

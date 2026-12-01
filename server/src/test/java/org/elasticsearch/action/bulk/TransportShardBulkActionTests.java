@@ -1990,7 +1990,10 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             {"_doc":{"properties":{"field":{"type":"keyword"}}}}
             """);
         Engine.IndexResult staleUpdate = new Engine.IndexResult(DynamicMappingUpdate.INITIAL, "id");
-        Engine.IndexResult recomputedUpdate = new Engine.IndexResult(new DynamicMappingUpdate(stillNeeded, afterUnrelatedChange), "id");
+        Engine.IndexResult recomputedUpdate = new Engine.IndexResult(
+            new DynamicMappingUpdate(stillNeeded, afterUnrelatedChange.cacheKey()),
+            "id"
+        );
         Engine.IndexResult successfulResult = new FakeIndexResult(1, 1, 10, true, new Translog.Location(42, 42, 42), "id");
 
         MapperService mapperService = mock(MapperService.class);

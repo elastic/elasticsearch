@@ -26,7 +26,7 @@ public class DynamicMappingUpdateTests extends MapperServiceTestCase {
 
         DynamicMappingUpdate update = parseUpdate(mapperService, "fresh");
 
-        assertSame(mapperService.mappingLookup(), update.currentMappings());
+        assertSame(mapperService.mappingLookup().cacheKey(), update.currentMappings());
     }
 
     public void testUpdateIsNeededWhileTheMappingsAreUnchanged() throws IOException {
@@ -70,7 +70,7 @@ public class DynamicMappingUpdateTests extends MapperServiceTestCase {
             .dynamicMappingUpdate();
 
         assertNotNull(update);
-        assertNotSame(MappingLookup.EMPTY, update.currentMappings());
+        assertNotSame(MappingLookup.EMPTY.cacheKey(), update.currentMappings());
         assertFalse(update.isStaleUpdate(MappingLookup.EMPTY));
         assertTrue(update.isStaleUpdate(mapperService.mappingLookup()));
     }

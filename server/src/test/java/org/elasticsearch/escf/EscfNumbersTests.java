@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.nullValue;
 
 /**
  * Checks {@link EscfNumbers} against the x-content path it mirrors: a parser that demands {@code VALUE_NUMBER} and reads
@@ -30,6 +31,9 @@ import static org.hamcrest.Matchers.equalTo;
 public class EscfNumbersTests extends ESTestCase {
 
     private static final String FIELD = "f";
+
+    /** An integer beyond the {@code long} range, which ESCF keeps as a {@code STRING} rather than as a number. */
+    private static final String BEYOND_LONG = "18446744073709551616";
 
     /** Thrown by the error function, so the tests can tell it from any other failure. */
     private static final class Unsupported extends RuntimeException {
@@ -163,6 +167,12 @@ public class EscfNumbersTests extends ESTestCase {
                         assertThat(sources.get(row), equalTo("{}"));
                         continue;
                     }
+                    if (sources.get(row).equals("{\"" + FIELD + "\":" + BEYOND_LONG + "}")) {
+                        // x-content reads it as a double, but ESCF only has its text. Failing makes the batch fall back to the row path,
+                        // which is safe.
+                        assertThat(sources + " row " + row, reader.escf(column, row), nullValue());
+                        continue;
+                    }
                     assertThat(sources + " row " + row, reader.escf(column, row), equalTo(expected));
                 }
             }
@@ -187,6 +197,7 @@ public class EscfNumbersTests extends ESTestCase {
         "9.3e18",
         "-9.3e18",
         "1.8446744073709552E19",
+        BEYOND_LONG,
         "\"1\"",
         "\"x\"",
         "null",

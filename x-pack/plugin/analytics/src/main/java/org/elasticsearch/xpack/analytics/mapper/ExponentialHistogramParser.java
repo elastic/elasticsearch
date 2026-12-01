@@ -87,6 +87,10 @@ public class ExponentialHistogramParser {
     private static final String SUM_KEY = ExponentialHistogramXContent.SUM_FIELD;
     private static final String MIN_KEY = ExponentialHistogramXContent.MIN_FIELD;
     private static final String MAX_KEY = ExponentialHistogramXContent.MAX_FIELD;
+    /** The keys of the sub-objects themselves, which only an empty sub-object has a leaf at. */
+    private static final String ZERO_KEY = ExponentialHistogramXContent.ZERO_FIELD;
+    private static final String POSITIVE_KEY = ExponentialHistogramXContent.POSITIVE_FIELD;
+    private static final String NEGATIVE_KEY = ExponentialHistogramXContent.NEGATIVE_FIELD;
     private static final String ZERO_COUNT_KEY = ExponentialHistogramXContent.ZERO_FIELD
         + "."
         + ExponentialHistogramXContent.ZERO_COUNT_FIELD;
@@ -112,6 +116,9 @@ public class ExponentialHistogramParser {
         SUM_KEY,
         MIN_KEY,
         MAX_KEY,
+        ZERO_KEY,
+        POSITIVE_KEY,
+        NEGATIVE_KEY,
         ZERO_COUNT_KEY,
         ZERO_THRESHOLD_KEY,
         POSITIVE_INDICES_KEY,
@@ -350,7 +357,7 @@ public class ExponentialHistogramParser {
         for (int i = 0; i < indices.size(); i++) {
             results.add(new IndexWithCount(indices.get(i), counts.get(i)));
         }
-        results.sort(Comparator.comparing(IndexWithCount::index));
+        results.sort(Comparator.comparingLong(IndexWithCount::index));
 
         for (int i = 1; i < results.size(); i++) {
             long index = results.get(i).index();
@@ -452,6 +459,9 @@ public class ExponentialHistogramParser {
         EscfColumn sum = null;
         EscfColumn min = null;
         EscfColumn max = null;
+        EscfColumn zeroObject = null;
+        EscfColumn positiveObject = null;
+        EscfColumn negativeObject = null;
         EscfColumn zeroCount = null;
         EscfColumn zeroThreshold = null;
         EscfColumn positiveIndices = null;
@@ -477,6 +487,18 @@ public class ExponentialHistogramParser {
                 case MAX_KEY -> {
                     throwDuplicateExceptionIfNotNull(max, key, onUnsupported);
                     max = column;
+                }
+                case ZERO_KEY -> {
+                    throwDuplicateExceptionIfNotNull(zeroObject, key, onUnsupported);
+                    zeroObject = column;
+                }
+                case POSITIVE_KEY -> {
+                    throwDuplicateExceptionIfNotNull(positiveObject, key, onUnsupported);
+                    positiveObject = column;
+                }
+                case NEGATIVE_KEY -> {
+                    throwDuplicateExceptionIfNotNull(negativeObject, key, onUnsupported);
+                    negativeObject = column;
                 }
                 case ZERO_COUNT_KEY -> {
                     throwDuplicateExceptionIfNotNull(zeroCount, key, onUnsupported);
@@ -530,6 +552,9 @@ public class ExponentialHistogramParser {
         final Function<String, RuntimeException> sumErrors = keyedErrorHandler(SUM_KEY, onUnsupported);
         final Function<String, RuntimeException> minErrors = keyedErrorHandler(MIN_KEY, onUnsupported);
         final Function<String, RuntimeException> maxErrors = keyedErrorHandler(MAX_KEY, onUnsupported);
+        final Function<String, RuntimeException> zeroObjectErrors = keyedErrorHandler(ZERO_KEY, onUnsupported);
+        final Function<String, RuntimeException> positiveObjectErrors = keyedErrorHandler(POSITIVE_KEY, onUnsupported);
+        final Function<String, RuntimeException> negativeObjectErrors = keyedErrorHandler(NEGATIVE_KEY, onUnsupported);
         final int docCount = columns[0].docCount();
         for (int row = 0; row < docCount; row++) {
             if (isPresentInAny(columns, row) == false) {
@@ -542,6 +567,9 @@ public class ExponentialHistogramParser {
             if (scaleValue > ExponentialHistogram.MAX_SCALE || scaleValue < ExponentialHistogram.MIN_SCALE) {
                 throw onUnsupported.apply(scaleOutOfRangeMessage(mappedFieldName, scaleValue));
             }
+            ensureEmptyObjectIfPresent(zeroObject, row, zeroObjectErrors);
+            ensureEmptyObjectIfPresent(positiveObject, row, positiveObjectErrors);
+            ensureEmptyObjectIfPresent(negativeObject, row, negativeObjectErrors);
             final double threshold = zeroThreshold != null && zeroThreshold.isPresent(row)
                 ? EscfNumbers.doubleValue(zeroThreshold, row, zeroThresholdErrors)
                 : ParsedZeroBucket.DEFAULT.threshold();
@@ -587,6 +615,20 @@ public class ExponentialHistogramParser {
             }
         }
         return false;
+    }
+
+    /**
+     * A leaf at a sub-object's own key, which the encoder only produces for an empty object or a value that is no object at all.
+     * {@link #parse} reads an empty sub-object as an absent one and rejects anything else that is not an object.
+     */
+    private static void ensureEmptyObjectIfPresent(EscfColumn column, int row, Function<String, ? extends RuntimeException> onUnsupported) {
+        if (column == null || column.isPresent(row) == false) {
+            return;
+        }
+        final byte type = column.getTypeByte(row);
+        if (type != SourceValueType.KEY_VALUE || column.getKeyValue(row).next()) {
+            throw onUnsupported.apply("value in document [" + row + "] is [" + SourceValueType.name(type) + "], not an empty object");
+        }
     }
 
     /** Prefixes the messages of {@code onUnsupported} with the relative key they are about. */
@@ -687,7 +729,7 @@ public class ExponentialHistogramParser {
             if (indexCount != countCount) {
                 throw onUnsupported.apply(lengthMismatchMessage(mappedFieldName, indicesKey, countsKey, indexCount, countCount));
             }
-            results.sort(Comparator.comparing(IndexWithCount::index));
+            results.sort(Comparator.comparingLong(IndexWithCount::index));
             for (int i = 1; i < results.size(); i++) {
                 if (results.get(i).index() == results.get(i - 1).index()) {
                     throw onUnsupported.apply(duplicateIndexMessage(mappedFieldName, indicesKey, results.get(i).index()));

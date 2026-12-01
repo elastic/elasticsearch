@@ -13,6 +13,7 @@ import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfEncoder;
@@ -44,9 +45,11 @@ import static org.hamcrest.Matchers.nullValue;
 
 /**
  * Runs every case through {@link ExponentialHistogramParser#parse} on a document and through
- * {@link ExponentialHistogramParser#parseColumns} on the ESCF columns of the same document, so that both agree on what
- * they accept and on what they read from it. Where {@code parse} fails, {@code parseColumns} must fail too, so that the
- * batch goes to the row path, which then reports the document's error.
+ * {@link ExponentialHistogramParser#parseColumns} on the ESCF columns of the same document, so that both read the same
+ * from what they accept. Where {@code parse} fails, {@code parseColumns} must fail too, so that the batch goes to the
+ * row path, which then reports the document's error. The reverse does not hold: {@code parseColumns} also fails on some
+ * documents that {@code parse} accepts, which is safe because the row path then indexes them. Those cases go through
+ * {@link #assertOnlyDocumentParses}.
  */
 public class ExponentialHistogramParserTests extends ESTestCase {
 
@@ -296,7 +299,16 @@ public class ExponentialHistogramParserTests extends ESTestCase {
             "{\"scale\":0,\"zero\":\"not_an_object\"}",
             ParsingException.class,
             "Failed to parse object: expecting token of type [START_OBJECT]",
-            "column group has unexpected relative key [zero]"
+            "[zero] value in document [0] is [STRING], not an empty object"
+        );
+    }
+
+    public void testParseZeroNull() {
+        assertParseFails(
+            "{\"scale\":0,\"zero\":null}",
+            ParsingException.class,
+            "Failed to parse object: expecting token of type [START_OBJECT]",
+            "[zero] value in document [0] is [NULL], not an empty object"
         );
     }
 
@@ -348,7 +360,7 @@ public class ExponentialHistogramParserTests extends ESTestCase {
             "{\"scale\":0,\"positive\":\"not_an_object\"}",
             ParsingException.class,
             "Failed to parse object: expecting token of type [START_OBJECT]",
-            "column group has unexpected relative key [positive]"
+            "[positive] value in document [0] is [STRING], not an empty object"
         );
     }
 
@@ -357,7 +369,7 @@ public class ExponentialHistogramParserTests extends ESTestCase {
             "{\"scale\":0,\"negative\":\"not_an_object\"}",
             ParsingException.class,
             "Failed to parse object: expecting token of type [START_OBJECT]",
-            "column group has unexpected relative key [negative]"
+            "[negative] value in document [0] is [STRING], not an empty object"
         );
     }
 
@@ -497,6 +509,54 @@ public class ExponentialHistogramParserTests extends ESTestCase {
         );
     }
 
+    /** An empty sub-object reads as an absent one. The encoder keeps it as a leaf at the sub-object's own key. */
+    public void testParseEmptySubObjects() throws IOException {
+        ExponentialHistogramParser.ParsedExponentialHistogram parsed = doParse("{\"scale\":1,\"zero\":{},\"positive\":{},\"negative\":{}}");
+        assertThat(parsed.scale(), equalTo(1));
+        assertThat(parsed.zeroThreshold(), equalTo(0.0));
+        assertThat(parsed.zeroCount(), equalTo(0L));
+        assertThat(parsed.positiveBuckets(), equalTo(List.of()));
+        assertThat(parsed.negativeBuckets(), equalTo(List.of()));
+    }
+
+    /** Documents with an empty sub-object next to documents whose same sub-object has content, so both kinds of leaf share a batch. */
+    public void testParseEmptyAndNonEmptySubObjectsInOneBatch() throws IOException {
+        List<ExponentialHistogramParser.ParsedExponentialHistogram> parsed = parseAll(
+            "{\"scale\":0,\"zero\":{},\"positive\":{\"indices\":[1],\"counts\":[2]}}",
+            "{\"scale\":0,\"zero\":{\"count\":3},\"positive\":{}}",
+            "{\"scale\":0,\"negative\":{}}"
+        );
+        assertThat(parsed.get(0).zeroCount(), equalTo(0L));
+        assertThat(parsed.get(0).positiveBuckets(), equalTo(List.of(new IndexWithCount(1, 2))));
+        assertThat(parsed.get(1).zeroCount(), equalTo(3L));
+        assertThat(parsed.get(1).positiveBuckets(), equalTo(List.of()));
+        assertThat(parsed.get(2).zeroCount(), equalTo(0L));
+        assertThat(parsed.get(2).negativeBuckets(), equalTo(List.of()));
+    }
+
+    public void testParseEmptySubObjectWithoutScale() {
+        assertParseFails("{\"zero\":{}}", DocumentParsingException.class, "expected field called [scale]");
+    }
+
+    /** ESCF keeps an integer beyond the {@code long} range as its text, which the columns path does not read as a number. */
+    public void testParseIntegerBeyondLongOnlyAsDocument() throws IOException {
+        for (String key : List.of("sum", "min", "max")) {
+            final ExponentialHistogramParser.ParsedExponentialHistogram parsed = assertOnlyDocumentParses(
+                "{\"scale\":0,\"" + key + "\":18446744073709551616,\"positive\":{\"indices\":[1],\"counts\":[1]}}",
+                "[" + key + "] value in document [0] is [STRING], not a number"
+            );
+            if (parsed != null) {
+                final Double value = switch (key) {
+                    case "sum" -> parsed.sum();
+                    case "min" -> parsed.min();
+                    case "max" -> parsed.max();
+                    default -> throw new AssertionError(key);
+                };
+                assertThat(value, equalTo(1.8446744073709552E19));
+            }
+        }
+    }
+
     public void testDuplicateRelativeKey() throws IOException {
         assumeTrue("relative keys only exist for columns", mode == Mode.COLUMNS);
         try (EscfBatch batch = encode("{\"scale\":0}")) {
@@ -557,6 +617,23 @@ public class ExponentialHistogramParserTests extends ESTestCase {
                 assertThat(ex.getMessage(), equalTo(columnsMessage));
             }
         }
+    }
+
+    /**
+     * Asserts that {@code parse} accepts {@code json} while {@code parseColumns} falls back with {@code columnsMessage}.
+     * Returns the histogram {@code parse} read, or {@code null} in {@link Mode#COLUMNS}.
+     */
+    @Nullable
+    private ExponentialHistogramParser.ParsedExponentialHistogram assertOnlyDocumentParses(String json, String columnsMessage)
+        throws IOException {
+        return switch (mode) {
+            case DOCUMENT -> doParse(json);
+            case COLUMNS -> {
+                UnsupportedOperationException ex = expectThrows(UnsupportedOperationException.class, () -> doParse(json));
+                assertThat(ex.getMessage(), equalTo(columnsMessage));
+                yield null;
+            }
+        };
     }
 
     private static ExponentialHistogramParser.ParsedExponentialHistogram parseDocument(String json) throws IOException {

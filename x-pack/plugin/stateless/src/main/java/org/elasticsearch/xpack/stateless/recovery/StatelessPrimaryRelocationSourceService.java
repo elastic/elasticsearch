@@ -351,30 +351,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
 
         final RelocationSourceMetrics.Builder relocationSourceMetricsBuilder = new RelocationSourceMetrics.Builder();
         preFlushStep.<TimeValue>andThen((l, preFlushResult) -> {
-            // get the duration here and pass to next listener so that the flush-duration does not include the waiting time (timeout below)
-            final var initialFlushDuration = getTimeSince(beforeInitialFlush);
-
-            // send the "prewarm" after the "preflush" so the prewarmed shard on the target is closer to the one we flush,
-            // and hence handoff completes sooner, and we hold the permits for less time
-            final long beforePrewarm = threadPool.rawRelativeTimeInMillis();
-            final var prewarmStep = new SubscribableListener<Boolean>();
-            prewarmStep.addTimeout(prewarmWaitTimeout, threadPool, recoveryExecutor);
-            initiatePrewarm(parentClient, request, indexShard, prewarmStep);
-            // prewarming is best-effort, in case of failures we continue
-            prewarmStep.addListener(ActionListener.runAfter(ActionListener.wrap(prewarmSent -> {
-                relocationMetricsCollectorProvider.get()
-                    .recordRelocationSourcePrewarmWait(
-                        threadPool.rawRelativeTimeInMillis() - beforePrewarm,
-                        prewarmSent ? PrewarmWaitOutcome.COMPLETED : PrewarmWaitOutcome.NOT_SENT
-                    );
-            }, e -> {
-                logger.debug(format("%s ignoring prewarm failure or timeout", request.shardId()), e);
-                relocationMetricsCollectorProvider.get()
-                    .recordRelocationSourcePrewarmWait(
-                        threadPool.rawRelativeTimeInMillis() - beforePrewarm,
-                        e instanceof ElasticsearchTimeoutException ? PrewarmWaitOutcome.TIMED_OUT : PrewarmWaitOutcome.FAILED
-                    );
-            }), () -> l.onResponse(initialFlushDuration)));
+            prewarmBestEffort(parentClient, request, indexShard, beforeInitialFlush, l);
 
         }).addListener(listener.delegateFailureAndWrap((listener0, initialFlushDuration) -> {
             final long beforeAcquiringPermits = threadPool.relativeTimeInMillis();
@@ -431,6 +408,41 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
             preFlushStep.onResponse(Engine.FlushResult.FLUSH_REQUEST_PROCESSED_AND_NOT_PERFORMED);
         }
         return preFlushStep;
+    }
+
+    /// Sends the "prewarm" request to the target and completes {@code l} once it settles (success, failure, or timeout) with the
+    /// pre-flush duration. Prewarming is purely best-effort: its own outcome never fails {@code l}, only a metric records it.
+    private void prewarmBestEffort(
+        Client parentClient,
+        StatelessPrimaryRelocationAction.Request request,
+        IndexShard indexShard,
+        long beforeInitialFlush,
+        ActionListener<TimeValue> l
+    ) {
+        // get the duration here and pass to next listener so that the flush-duration does not include the waiting time (timeout below)
+        final var initialFlushDuration = getTimeSince(beforeInitialFlush);
+
+        // send the "prewarm" after the "preflush" so the prewarmed shard on the target is closer to the one we flush,
+        // and hence handoff completes sooner, and we hold the permits for less time
+        final long beforePrewarm = threadPool.rawRelativeTimeInMillis();
+        final var prewarmStep = new SubscribableListener<Boolean>();
+        prewarmStep.addTimeout(prewarmWaitTimeout, threadPool, recoveryExecutor);
+        initiatePrewarm(parentClient, request, indexShard, prewarmStep);
+        // prewarming is best-effort, in case of failures we continue
+        prewarmStep.addListener(ActionListener.runAfter(ActionListener.wrap(prewarmSent -> {
+            relocationMetricsCollectorProvider.get()
+                .recordRelocationSourcePrewarmWait(
+                    threadPool.rawRelativeTimeInMillis() - beforePrewarm,
+                    prewarmSent ? PrewarmWaitOutcome.COMPLETED : PrewarmWaitOutcome.NOT_SENT
+                );
+        }, e -> {
+            logger.debug(format("%s ignoring prewarm failure or timeout", request.shardId()), e);
+            relocationMetricsCollectorProvider.get()
+                .recordRelocationSourcePrewarmWait(
+                    threadPool.rawRelativeTimeInMillis() - beforePrewarm,
+                    e instanceof ElasticsearchTimeoutException ? PrewarmWaitOutcome.TIMED_OUT : PrewarmWaitOutcome.FAILED
+                );
+        }), () -> l.onResponse(initialFlushDuration)));
     }
 
     private void handoffPrimaryContext(

@@ -1032,7 +1032,13 @@ public final class AnalysisRegistry implements Closeable {
                     throw new IllegalArgumentException("analyzer name must not start with '_'. got \"" + analyzer.getKey() + "\"");
                 }
             }
-            IndexAnalyzers result = IndexAnalyzers.of(analyzers, normalizers, whitespaceNormalizers, releasables);
+            IndexAnalyzers result = IndexAnalyzers.of(
+                analyzers,
+                normalizers,
+                whitespaceNormalizers,
+                releasables,
+                context == IndexCreationContext.CREATE_INDEX
+            );
             handedOff = true;
             return result;
         } finally {

@@ -663,7 +663,7 @@ public abstract class ESTestCase extends LuceneTestCase {
 
     @BeforeClass
     public static void openSuiteLeakWindow() {
-        suiteLeakWindow = LeakTracker.newWindow();
+        suiteLeakWindow = LeakTracker.newSuiteWindow();
     }
 
     @AfterClass

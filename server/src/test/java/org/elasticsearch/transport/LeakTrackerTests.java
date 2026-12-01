@@ -65,6 +65,28 @@ public class LeakTrackerTests extends ESTestCase {
         // window.assertNoLeaks() drained the leaked resource, so @After will not double-report.
     }
 
+    public void testSuiteScopedResourceIsOnlyCheckedByTheSuiteWindow() {
+        var testWindow = LeakTracker.newWindow();
+        var suiteWindow = LeakTracker.newSuiteWindow();
+        Releasable leak = LeakTracker.trackUntilSuiteEnd(new Object());
+
+        assertFalse(testWindow.hasLeaks());
+        testWindow.assertNoLeaks();
+        assertTrue(suiteWindow.hasLeaks());
+
+        leak.close();
+        assertFalse(suiteWindow.hasLeaks());
+        suiteWindow.assertNoLeaks();
+    }
+
+    @SuppressWarnings("resource")
+    public void testWillDetectUnclosedSuiteScopedResourceWithSuiteWindow() {
+        var suiteWindow = LeakTracker.newSuiteWindow();
+        LeakTracker.trackUntilSuiteEnd(new Object());
+        expectThrows(AssertionError.class, suiteWindow::assertNoLeaks);
+        // assertNoLeaks() drained the leaked resource, so the enclosing windows will not double-report it.
+    }
+
     public void testWillNotLogErrorWhenTrackedObjectIsClosed() throws IOException {
         // Close before letting it go out of scope
         trackedObjectLifecycle.createAndTrack(reachabilityChecker).close();

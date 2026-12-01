@@ -481,18 +481,18 @@ public class StatelessSnapshotIT extends AbstractStatelessPluginIntegTestCase {
         setNodeRepositoryStrategy(node0, new AssertNoMissingBlobStrategy());
 
         // Block the single SNAPSHOT thread on node0 so the shard snapshot task stays queued.
-        final var snapshotThreadBarrier = new CyclicBarrier(2);
+        final var snapshotThreadBlocked = new CountDownLatch(1);
+        final var unblockSnapshotThread = new CountDownLatch(1);
         internalCluster().getInstance(ThreadPool.class, node0).executor(ThreadPool.Names.SNAPSHOT).execute(() -> {
-            safeAwait(snapshotThreadBarrier);
-            safeAwait(snapshotThreadBarrier);
+            snapshotThreadBlocked.countDown();
+            safeAwait(unblockSnapshotThread);
         });
-        safeAwait(snapshotThreadBarrier);
+        safeAwait(snapshotThreadBlocked);
 
         final var returnRelocationStarted = new CountDownLatch(1);
         final var unblockReturnRelocation = new CountDownLatch(1);
         final var retriedOnNode1 = new CountDownLatch(1);
         final var node1Transport = MockTransportService.getInstance(node1);
-        boolean snapshotThreadUnblocked = false;
         try {
             // Start the snapshot while the primary is on node0 so master assigns the shard snapshot to node0.
             final String snapshotName = randomSnapshotName();
@@ -536,8 +536,7 @@ public class StatelessSnapshotIT extends AbstractStatelessPluginIntegTestCase {
 
             // Unblock node0's SNAPSHOT thread. Local commit acquisition hits the recovering target shard and must
             // treat it as shard-not-available, falling back to TransportGetShardSnapshotCommitInfoAction on node1.
-            safeAwait(snapshotThreadBarrier);
-            snapshotThreadUnblocked = true;
+            unblockSnapshotThread.countDown();
 
             safeAwait(retriedOnNode1);
             unblockReturnRelocation.countDown();
@@ -555,9 +554,7 @@ public class StatelessSnapshotIT extends AbstractStatelessPluginIntegTestCase {
             }
         } finally {
             unblockReturnRelocation.countDown();
-            if (snapshotThreadUnblocked == false) {
-                safeAwait(snapshotThreadBarrier);
-            }
+            unblockSnapshotThread.countDown();
             node1Transport.clearAllRules();
         }
     }

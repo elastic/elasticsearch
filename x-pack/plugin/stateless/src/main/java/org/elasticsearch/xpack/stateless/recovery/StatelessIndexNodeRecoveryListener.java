@@ -23,6 +23,7 @@ import org.elasticsearch.index.engine.NoOpEngine;
 import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.IndexEventListener;
 import org.elasticsearch.index.shard.IndexShard;
+import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.translog.Translog;
@@ -367,10 +368,6 @@ public class StatelessIndexNodeRecoveryListener extends AbstractStatelessRecover
                     snapshotsCommitService.getExtraReferenceConsumers(indexShard.shardId())
                 );
             }
-            // StatelessIndexNodeLifecycleListener registers the shard with the translog replicator earlier in the
-            // beforeIndexShardRecovery chain. Otherwise, markShardCommitUploaded would silently ignore uploaded commits.
-            assert translogReplicator.isRegistered(indexShard.shardId())
-                : indexShard.shardId() + " not registered with translog replicator";
 
             statelessCommitService.addConsumerForNewUploadedBcc(indexShard.shardId(), info -> {
                 Set<String> uploadedFiles = info.uploadedBcc()
@@ -386,10 +383,11 @@ public class StatelessIndexNodeRecoveryListener extends AbstractStatelessRecover
                 );
             });
 
-            statelessCommitService.addConsumerForNewUploadedBcc(
-                indexShard.shardId(),
-                info -> translogReplicator.markShardCommitUploaded(indexShard.shardId(), info.translogReleaseEndFile())
-            );
+            statelessCommitService.addConsumerForNewUploadedBcc(indexShard.shardId(), info -> {
+                assert translogReplicator.isRegistered(indexShard.shardId()) || indexShard.state() == IndexShardState.CLOSED
+                    : indexShard.shardId() + " not registered with translog replicator in state " + indexShard.state();
+                translogReplicator.markShardCommitUploaded(indexShard.shardId(), info.translogReleaseEndFile());
+            });
             return null;
         });
     }

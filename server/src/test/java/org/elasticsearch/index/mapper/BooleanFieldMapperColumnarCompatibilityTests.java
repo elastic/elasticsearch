@@ -17,6 +17,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -199,6 +200,10 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
     // epoch millis: 2024-01-15T12:00:00.000Z
     private static final long ST_TS_A = 1705320000000L;
 
+    private static String tsdbId(long offsetMillis) {
+        return TsidExtractingIdFieldMapper.createId(ST_ROUTING_HASH, ST_TSID, ST_TS_A + offsetMillis);
+    }
+
     private static Settings tsdbSettings() {
         return Settings.builder()
             .put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES.getName())
@@ -374,13 +379,7 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
         );
     }
 
-    /**
-     * {@link BooleanFieldMapper#supportsColumnarParse} accepts {@code doc_values.multi_value=true}.
-     * Multi-valued boolean documents arrive as an ESCF {@code ARRAY} column; the kind switch in
-     * {@link BooleanFieldMapper#mapColumnBatch} throws, causing the chunk to fall back to the row
-     * path. This test pins the gap that fallback papers over.
-     */
-    @AwaitsFix(bugUrl = "columnar mapColumnBatch does not implement multi-valued boolean fields; ARRAY columns fall back to the row path")
+    /** Boolean arrays arrive as a UNION column and must map with the same array offsets as the row path. */
     public void testMultiValue() throws IOException {
         assertColumnarMatchesXContent(
             mapping(b -> b.startObject(FIELD).field("type", "boolean").endObject()),
@@ -389,12 +388,113 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
         );
     }
 
-    /**
-     * A JSON-null ({@code "f":null}) with a {@code null_value} configured arrives as a UNION column,
-     * which the kind switch in {@link BooleanFieldMapper#mapColumnBatch} rejects, falling back to the
-     * row path.
-     */
-    @AwaitsFix(bugUrl = "columnar mapColumnBatch does not implement null boolean values; UNION columns fall back to the row path")
+    public void testMultiValueStringsMixedAndDuplicates() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").endObject()),
+            multiValueColumnarSettings(),
+            batch(
+                "multi-value strings, mixed, duplicates",
+                1L,
+                doc("d1", 1L, "{\"f\":[\"true\",\"false\"]}"),
+                doc("d2", 2L, "{\"f\":[true,\"false\"]}"),
+                doc("d3", 3L, "{\"f\":[true,true,false]}"),
+                doc("d4", 4L, "{\"f\":[false,true,false]}"),
+                doc("d5", 5L, "{\"f\":[]}"),
+                doc("d6", 6L, "{\"f\":false}")
+            )
+        );
+    }
+
+    public void testMultiValueIndexed() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").field("index", true).endObject()),
+            multiValueColumnarSettings(),
+            batch(
+                "multi-value indexed",
+                1L,
+                doc("d1", 1L, "{\"f\":[true,false,true]}"),
+                doc("d2", 2L, "{\"f\":[\"false\",\"false\"]}"),
+                doc("d3", 3L, "{}")
+            )
+        );
+    }
+
+    public void testMultiValueNullValueInArray() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").field("null_value", true).endObject()),
+            multiValueColumnarSettings(),
+            batch(
+                "multi-value null_value in array",
+                1L,
+                doc("d1", 1L, "{\"f\":[false,null,false]}"),
+                doc("d2", 2L, "{\"f\":[null,null]}"),
+                doc("d3", 3L, "{\"f\":null}")
+            )
+        );
+    }
+
+    public void testMultiValueNestedArrays() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").endObject()),
+            multiValueColumnarSettings(),
+            batch(
+                "multi-value nested arrays",
+                1L,
+                doc("d1", 1L, "{\"f\":[[true,false],[true]]}"),
+                doc("d2", 2L, "{\"f\":[[false]]}"),
+                doc("d3", 3L, "{}")
+            )
+        );
+    }
+
+    /** Without offsets, several malformed values in one document are stored together in the sidecar column. */
+    public void testIgnoreMalformedSeveralValuesInDocument() throws IOException {
+        assertColumnarMatchesXContent(mapping(b -> {
+            b.startObject("@timestamp").field("type", "date").endObject();
+            b.startObject("dim").field("type", "keyword").field("time_series_dimension", true).endObject();
+            b.startObject(FIELD).field("type", "boolean").field("ignore_malformed", true).endObject();
+        }),
+            tsdbSettings(),
+            batch(
+                "ignore_malformed with several values per document",
+                1L,
+                doc(tsdbId(0), ST_ROUTING, ST_TSID, 1L, "{\"@timestamp\":" + ST_TS_A + ",\"f\":[\"x\",true,\"y\"]}"),
+                doc(tsdbId(1000L), ST_ROUTING, ST_TSID, 2L, "{\"@timestamp\":" + (ST_TS_A + 1000L) + ",\"f\":[1,\"z\"]}")
+            )
+        );
+    }
+
+    /** With synthetic_source_keep=arrays outside strict columnar the row path records offsets even for {@code [true]}, so the batch falls back. */
+    public void testArrayOutsideStrictColumnarBailsOut() throws IOException {
+        final Settings settings = Settings.builder()
+            .put(tsdbSettings())
+            .put(Mapper.SYNTHETIC_SOURCE_KEEP_INDEX_SETTING_KEY, Mapper.SourceKeepMode.ARRAYS.toString())
+            .build();
+        final var mapperService = createMapperService(settings, mapping(b -> {
+            b.startObject("@timestamp").field("type", "date").endObject();
+            b.startObject("dim").field("type", "keyword").field("time_series_dimension", true).endObject();
+            b.startObject(FIELD).field("type", "boolean").endObject();
+        }));
+        expectThrows(
+            UnsupportedOperationException.class,
+            () -> mapColumnarLeaf(mapperService, FIELD, "{\"@timestamp\":" + ST_TS_A + ",\"f\":[true]}", "{\"@timestamp\":" + ST_TS_A + "}")
+        );
+        expectThrows(
+            UnsupportedOperationException.class,
+            () -> mapColumnarLeaf(mapperService, FIELD, "{\"@timestamp\":" + ST_TS_A + ",\"f\":[true,false]}")
+        );
+    }
+
+    /** A null array element takes a null offsets slot on the row path, which the batch path cannot write, so the batch falls back. */
+    public void testNullInArrayWithoutNullValueBailsOut() throws IOException {
+        final var mapperService = createMapperService(
+            multiValueColumnarSettings(),
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").endObject())
+        );
+        expectThrows(UnsupportedOperationException.class, () -> mapColumnarLeaf(mapperService, FIELD, "{\"f\":[true,null,false]}"));
+    }
+
+    /** A JSON null with a {@code null_value} arrives as a UNION column. */
     public void testNullValue() throws IOException {
         assertColumnarMatchesXContent(
             mapping(b -> b.startObject(FIELD).field("type", "boolean").field("null_value", true).endObject()),
@@ -403,13 +503,6 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
         );
     }
 
-    /**
-     * {@link BooleanFieldMapper#supportsColumnarParse} accepts {@code ignore_malformed=true}. A
-     * malformed value (non-boolean string) throws out of the string parser in
-     * {@link BooleanFieldMapper#booleansToLongs}, causing the chunk to fall back to the row path
-     * which applies {@code ignore_malformed} properly.
-     */
-    @AwaitsFix(bugUrl = "columnar mapColumnBatch does not implement ignore_malformed; malformed booleans fall back to the row path")
     public void testIgnoreMalformed() throws IOException {
         assertColumnarMatchesXContent(
             mapping(b -> b.startObject(FIELD).field("type", "boolean").field("ignore_malformed", true).endObject()),
@@ -422,6 +515,55 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
                 doc("d3", 3L, "{}")
             )
         );
+    }
+
+    public void testIgnoreMalformedNumbersAndBlank() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch(
+                "ignore_malformed numbers and blank",
+                1L,
+                doc("d1", 1L, "{\"f\":42}"),
+                doc("d2", 2L, "{\"f\":1.5}"),
+                doc("d3", 3L, "{\"f\":\"\"}"),
+                doc("d4", 4L, "{\"f\":\"TRUE\"}"),
+                doc("d5", 5L, "{\"f\":false}")
+            )
+        );
+    }
+
+    public void testIgnoreMalformedOnFieldWithoutOffsets() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch(
+                "ignore_malformed, no offsets",
+                1L,
+                doc("d1", 1L, "{\"f\":\"b\"}"),
+                doc("d2", 2L, "{\"f\":7}"),
+                doc("d3", 3L, "{\"f\":\"a\"}"),
+                doc("d4", 4L, "{\"f\":true}")
+            )
+        );
+    }
+
+    /** Without {@code ignore_malformed} the row path rejects the document, so the batch must fall back to it. */
+    public void testMalformedWithoutIgnoreMalformedBailsOut() throws IOException {
+        final var mapperService = createMapperService(
+            columnarSettings(),
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").endObject())
+        );
+        expectThrows(UnsupportedOperationException.class, () -> mapColumnarLeaf(mapperService, FIELD, "{\"f\":\"not-a-boolean\"}"));
+    }
+
+    /** A field that records array offsets also records malformed values with them on the row path, so the batch falls back. */
+    public void testMalformedOnFieldWithOffsetsBailsOut() throws IOException {
+        final var mapperService = createMapperService(
+            multiValueColumnarSettings(),
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").field("ignore_malformed", true).endObject())
+        );
+        expectThrows(UnsupportedOperationException.class, () -> mapColumnarLeaf(mapperService, FIELD, "{\"f\":[true,\"x\"]}"));
     }
 
     public void testMultiValueViolationBailsOutOfColumnarPath() throws IOException {
@@ -474,5 +616,131 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
                 doc("d3", 3L, "{}")
             )
         );
+    }
+
+    // ---- null counting under multi_value=false -------------------------------------------------
+
+    /** Without {@code null_value} a null array element is not a value, so the row path accepts it and so must the batch path. */
+    public void testSingleValueFieldAllowsNullsInArray() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").endObject()),
+            columnarSettings(),
+            batch(
+                "nulls in single-value arrays",
+                1L,
+                doc("d1", 1L, "{\"f\":[true,null]}"),
+                doc("d2", 2L, "{\"f\":[null,null]}"),
+                doc("d3", 3L, "{\"f\":[null]}"),
+                doc("d4", 4L, "{\"f\":[null,false,null]}")
+            )
+        );
+    }
+
+    /** With {@code null_value} a null element counts as a value, so two elements break multi_value=false and the batch must fall back. */
+    public void testNullElementCountsAsValueWithNullValue() throws IOException {
+        final var mapperService = createMapperService(
+            columnarSettings(),
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").field("null_value", true).endObject())
+        );
+        expectThrows(UnsupportedOperationException.class, () -> mapColumnarLeaf(mapperService, FIELD, "{\"f\":[true,null]}"));
+        expectThrows(UnsupportedOperationException.class, () -> mapColumnarLeaf(mapperService, FIELD, "{\"f\":[null,null]}"));
+    }
+
+    // ---- ignore_malformed combined with other options ------------------------------------------
+
+    public void testIgnoreMalformedIndexed() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").field("ignore_malformed", true).field("index", true).endObject()),
+            columnarSettings(),
+            batch(
+                "ignore_malformed with index",
+                1L,
+                doc("d1", 1L, "{\"f\":true}"),
+                doc("d2", 2L, "{\"f\":\"x\"}"),
+                doc("d3", 3L, "{}"),
+                doc("d4", 4L, "{\"f\":7}"),
+                doc("d5", 5L, "{\"f\":\"false\"}")
+            )
+        );
+    }
+
+    public void testIgnoreMalformedWithNullValue() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(
+                b -> b.startObject(FIELD).field("type", "boolean").field("ignore_malformed", true).field("null_value", true).endObject()
+            ),
+            columnarSettings(),
+            batch(
+                "ignore_malformed with null_value",
+                1L,
+                doc("d1", 1L, "{\"f\":null}"),
+                doc("d2", 2L, "{\"f\":\"x\"}"),
+                doc("d3", 3L, "{\"f\":false}"),
+                doc("d4", 4L, "{}")
+            )
+        );
+    }
+
+    // ---- unsupported value types ---------------------------------------------------------------
+
+    public void testObjectInArrayBailsOut() throws IOException {
+        final var mapperService = createMapperService(
+            multiValueColumnarSettings(),
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").endObject())
+        );
+        expectThrows(UnsupportedOperationException.class, () -> mapColumnarLeaf(mapperService, FIELD, "{\"f\":[true,{\"a\":1}]}"));
+    }
+
+    /** The row path reads any blank string, including one of non-ASCII whitespace, as false, and rejects other non-ASCII text. */
+    public void testIgnoreMalformedNonAsciiStrings() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "boolean").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch(
+                "ignore_malformed with non-ASCII strings",
+                1L,
+                doc("d1", 1L, "{\"f\":\"\\u2003\"}"),
+                doc("d2", 2L, "{\"f\":\"\\u00e9\"}"),
+                doc("d3", 3L, "{\"f\":\" \\u2003 \"}"),
+                doc("d4", 4L, "{\"f\":true}")
+            )
+        );
+    }
+
+    // ---- randomized parity ---------------------------------------------------------------------
+
+    public void testRandomSingleValues() throws IOException {
+        final boolean ignoreMalformed = randomBoolean();
+        final boolean indexed = randomBoolean();
+        final Boolean nullValue = randomBoolean() ? null : randomBoolean();
+        final List<String> valid = List.of(
+            "{}",
+            "{\"f\":true}",
+            "{\"f\":false}",
+            "{\"f\":\"true\"}",
+            "{\"f\":\"false\"}",
+            "{\"f\":\"\"}",
+            "{\"f\":null}"
+        );
+        final List<String> malformed = List.of(
+            "{\"f\":\"x\"}",
+            "{\"f\":\"TRUE\"}",
+            "{\"f\":0}",
+            "{\"f\":42}",
+            "{\"f\":1.5}",
+            "{\"f\":\"1\"}"
+        );
+        final Doc[] docs = new Doc[randomIntBetween(5, 20)];
+        for (int i = 0; i < docs.length; i++) {
+            final String source = ignoreMalformed && randomInt(3) == 0 ? randomFrom(malformed) : randomFrom(valid);
+            docs[i] = doc("d" + i, i + 1L, source);
+        }
+        assertColumnarMatchesXContent(mapping(b -> {
+            b.startObject(FIELD).field("type", "boolean").field("ignore_malformed", ignoreMalformed).field("index", indexed);
+            if (nullValue != null) {
+                b.field("null_value", nullValue);
+            }
+            b.endObject();
+        }), columnarSettings(), batch("random single values", 1L, docs));
     }
 }

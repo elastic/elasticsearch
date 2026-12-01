@@ -15,7 +15,6 @@ import org.apache.lucene.document.StoredField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.document.column.LongColumn;
 import org.apache.lucene.document.column.LongTupleCursor;
-import org.apache.lucene.document.column.ObjectTupleCursor;
 import org.apache.lucene.index.IndexableFieldType;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.BooleanClause;
@@ -36,10 +35,12 @@ import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.xcontent.support.XContentMapValues;
 import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.escf.ColumnarOffsetsBuilder;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
 import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
+import org.elasticsearch.escf.EscfColumnTransforms;
 import org.elasticsearch.escf.LuceneBinaryColumn;
 import org.elasticsearch.escf.LuceneLongColumn;
 import org.elasticsearch.escf.PresentDocIterator;
@@ -61,6 +62,7 @@ import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.aggregations.support.CoreValuesSourceType;
 import org.elasticsearch.search.lookup.FieldValues;
 import org.elasticsearch.search.lookup.SearchLookup;
+import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 
@@ -756,8 +758,13 @@ public class BooleanFieldMapper extends FieldMapper {
 
     @Override
     protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
-        // ignore_malformed is not enforced by mapColumnBatch — it falls back per document at parse time.
         return docValuesParameters.enabled() && dimensionAllowsColumnarParse(fieldType(), writeDimensionRouting);
+    }
+
+    /** A {@code null} element is a value only when {@code null_value} replaces it. */
+    @Override
+    protected boolean nullCountsAsValueBatch() {
+        return nullValue != null;
     }
 
     @Override
@@ -768,7 +775,8 @@ public class BooleanFieldMapper extends FieldMapper {
     @Override
     protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn source) {
         switch (source.kind()) {
-            case EscfColumnKind.BOOL, EscfColumnKind.STRING -> {
+            case EscfColumnKind.BOOL, EscfColumnKind.STRING, EscfColumnKind.ARRAY, EscfColumnKind.UNION, EscfColumnKind.LONG,
+                EscfColumnKind.DOUBLE -> {
             } // handled below
             default -> throw new UnsupportedOperationException(
                 Strings.format(
@@ -778,9 +786,20 @@ public class BooleanFieldMapper extends FieldMapper {
                 )
             );
         }
-        EscfColumnData outData = booleansToLongs(source, ctx.recycler());
-        // Register ownership before building the columns so that the buffers are released even if a later step throws.
-        ctx.addResource(outData);
+        // Outside strict columnar the row path records offsets even for a one-element array, which the batch path does not write. Boolean
+        // arrays arrive as UNION, so the generic ARRAY-only check in mapColumnBatch misses them.
+        if (offsetsFieldName != null && indexSettings.getMode().isStrictColumnar() == false && holdsArray(source)) {
+            throw new UnsupportedOperationException(
+                "mapColumnBatch: boolean field [" + fullPath() + "] records array offsets outside a strict-columnar index mode"
+            );
+        }
+        final EscfColumnData outData;
+        try (BatchMalformedValues malformed = ctx.malformedValues(this, storeMalformedFields)) {
+            outData = booleansToLongs(source, ctx.recycler(), malformed);
+            // Register ownership before building the columns so that the buffers are released even if a later step throws.
+            ctx.addResource(outData);
+            malformed.emit();
+        }
         if (fieldType().indexType().hasDocValuesSkipper()) {
             ctx.addColumn(
                 LuceneLongColumn.of(outData, fieldType().name(), SORTED_NUMERIC_DV_INDEXED_FIELD_TYPE, LongColumn.NumericKind.INT)
@@ -798,9 +817,36 @@ public class BooleanFieldMapper extends FieldMapper {
                 ctx.addColumn(LuceneBinaryColumn.of(termsData, fieldType().name(), BOOL_STORED_FIELD_TYPE));
             }
         }
+        if (offsetsFieldName != null && outData.kind() == EscfColumnKind.ARRAY) {
+            LuceneBinaryColumn offsets = ColumnarOffsetsBuilder.build(
+                EscfColumn.from(outData),
+                offsetsFieldName,
+                ctx.recycler(),
+                ctx::addResource
+            );
+            if (offsets != null) {
+                ctx.addColumn(offsets);
+            }
+        }
     }
 
-    private EscfColumnData booleansToLongs(EscfColumn source, Recycler<BytesRef> recycler) {
+    private static boolean holdsArray(EscfColumn source) {
+        if (source.kind() == EscfColumnKind.ARRAY) {
+            return true;
+        }
+        if (source.kind() != EscfColumnKind.UNION) {
+            return false;
+        }
+        for (int doc = 0; doc < source.docCount(); doc++) {
+            final byte type = source.getTypeByte(doc);
+            if (type == SourceValueType.FIXED_ARRAY || type == SourceValueType.UNION_ARRAY) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private EscfColumnData booleansToLongs(EscfColumn source, Recycler<BytesRef> recycler, BatchMalformedValues malformed) {
         try (EscfColumnBuilder builder = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, recycler)) {
             builder.lockScalar(EscfColumnKind.LONG);
             if (source.kind() == EscfColumnKind.BOOL) {
@@ -810,15 +856,45 @@ public class BooleanFieldMapper extends FieldMapper {
                     builder.setLong(doc, (boolValues != null && boolValues.get(doc)) ? 1L : 0L);
                 }
             } else {
-                final ObjectTupleCursor<BytesRef> cursor = source.bytesRefCursor(false);
+                // retainValues=false: each value is consumed (or copied by malformed.record) before the cursor advances.
+                final EscfColumnTransforms.TypedUtf8Cursor cursor = EscfColumnTransforms.typedUtf8Cursor(source, false);
                 for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
                     final BytesRef value = cursor.value();
                     if (value == null) {
                         if (nullValue != null) {
                             builder.setLong(doc, nullValue ? 1L : 0L);
+                        } else if (offsetsFieldName != null && source.isNull(doc) == false) {
+                            // A null inside the field's own array takes a null offsets slot on the row path, which the columnar offsets
+                            // sidecar does not emit. A bare null is the field being absent and records nothing.
+                            throw new UnsupportedOperationException(
+                                "mapColumnBatch: null array element in boolean field [" + fullPath() + "] records a null offsets slot"
+                            );
                         }
-                    } else {
-                        builder.setLong(doc, Booleans.parseBoolean(value.bytes, value.offset, value.length, false) ? 1L : 0L);
+                        continue;
+                    }
+                    final byte type = cursor.valueType();
+                    switch (type) {
+                        case SourceValueType.TRUE -> builder.setLong(doc, 1L);
+                        case SourceValueType.FALSE -> builder.setLong(doc, 0L);
+                        case SourceValueType.STRING -> {
+                            if (Booleans.isBoolean(value.bytes, value.offset, value.length)) {
+                                builder.setLong(doc, Booleans.parseBoolean(value.bytes, value.offset, value.length) ? 1L : 0L);
+                            } else if (value.utf8ToString().isBlank()) {
+                                // As on the row path, a blank string reads as false.
+                                builder.setLong(doc, 0L);
+                            } else {
+                                malformed.record(doc, cursor);
+                            }
+                        }
+                        // The row path's parser rejects a number as a boolean, so it is malformed.
+                        case SourceValueType.INT, SourceValueType.LONG, SourceValueType.FLOAT, SourceValueType.DOUBLE -> malformed.record(
+                            doc,
+                            cursor
+                        );
+                        // The cursor reports a null as a null value and flattens arrays, so nothing else reaches here.
+                        default -> throw new IllegalStateException(
+                            "unexpected value type [" + SourceValueType.name(type) + "] for boolean field [" + fullPath() + "]"
+                        );
                     }
                 }
             }

@@ -16,6 +16,7 @@ import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.search.SearchTransportService;
 import org.elasticsearch.action.support.ActionFilters;
+import org.elasticsearch.action.support.AutoCreateIndex;
 import org.elasticsearch.action.support.HandledTransportAction;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
@@ -167,7 +168,8 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         FederationLicense federationLicense,
         ExternalWorkerReadiness externalWorkerReadiness,
         EscfBulkService escfBulkService,
-        SearchTransportService searchTransportService
+        SearchTransportService searchTransportService,
+        AutoCreateIndex autoCreateIndex
     ) {
         // TODO replace SAME when removing workaround for https://github.com/elastic/elasticsearch/issues/97916
         super(EsqlQueryAction.NAME, transportService, actionFilters, EsqlQueryRequest::new, EsExecutors.DIRECT_EXECUTOR_SERVICE);
@@ -249,7 +251,8 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
             blockFactoryProvider,
             new PlannerSettings.Holder(clusterService),
             crossProjectModeDecider,
-            new BatchIndexingEnabled(clusterService.getClusterSettings())
+            new BatchIndexingEnabled(clusterService.getClusterSettings()),
+            autoCreateIndex
         );
 
         var dataSourceModule = planExecutor.dataSourceModule();

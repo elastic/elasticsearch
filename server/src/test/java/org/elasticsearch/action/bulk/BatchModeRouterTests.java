@@ -225,6 +225,10 @@ public class BatchModeRouterTests extends ESTestCase {
         Map<ShardId, List<BulkItemRequest>> requestsByShard = new HashMap<>();
         int slot = 0;
         for (DocWriteRequest<?> docWriteRequest : bulkRequest.requests) {
+            if (docWriteRequest == null) {
+                slot++;
+                continue;
+            }
             IndexRequest request = (IndexRequest) docWriteRequest;
             BulkItemRequest item = new BulkItemRequest(slot++, request);
             if (skipRows.contains(request.indexSource().rowIndex())) {
@@ -413,6 +417,23 @@ public class BatchModeRouterTests extends ESTestCase {
         assertFalse(bulkRequest.hasPreBuiltBatches());
         // The batch must have been released, once: the check after the test fails if a page is still held, and a
         // second release of the batch trips its own assertion.
+    }
+
+    public void testBulkWhoseItemsAllFailedBeforeRoutingRoutesNothing() throws IOException {
+        EscfBatch batch = buildBatch(3);
+        ProjectMetadata project = project(plainMetadata("myindex", 1));
+        BulkRequest bulkRequest = buildBulkRequest("myindex", batch, 3);
+        // TransportBulkAction nulls the items of an index that it could not create, and answers them with a failure of their own
+        for (int i = 0; i < 3; i++) {
+            bulkRequest.requests.set(i, null);
+        }
+
+        BatchRouterSet router = BatchRouterSet.create(bulkRequest, true, recycler);
+        var requestsByShard = routeAll(router, bulkRequest, project);
+
+        assertThat(requestsByShard, equalTo(Map.of()));
+        assertThat(takeShardBatches(router), equalTo(Map.of()));
+        router.close();
     }
 
     /**

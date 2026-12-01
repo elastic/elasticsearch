@@ -112,6 +112,10 @@ final class BatchRouterSet implements Releasable {
         boolean success = false;
         try {
             for (DocWriteRequest<?> request : bulkRequest.requests()) {
+                if (request == null) {
+                    // The item failed before this, as one does whose index could not be created, and is answered with that failure
+                    continue;
+                }
                 if (request instanceof IndexRequest indexRequest) {
                     if (indexRequest.indexSource().hasSourceRow() == false) {
                         throw new IllegalArgumentException(
@@ -200,6 +204,9 @@ final class BatchRouterSet implements Releasable {
     private static void validateItemRows(List<DocWriteRequest<?>> requests, BatchRouterSet set) {
         Map<BatchModeRouter, BitSet> rowsTaken = new HashMap<>();
         for (DocWriteRequest<?> request : requests) {
+            if (request == null) {
+                continue;
+            }
             final var indexSource = ((IndexRequest) request).indexSource();
             final var router = set.routersByBatch.get(indexSource.sourceBatch());
             if (router == null) {

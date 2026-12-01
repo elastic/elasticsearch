@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
+import org.elasticsearch.action.support.AutoCreateIndex;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.project.ProjectResolver;
@@ -38,5 +39,6 @@ public record TransportActionServices(
     BlockFactoryProvider blockFactoryProvider,
     PlannerSettings.Holder plannerSettings,
     CrossProjectModeDecider crossProjectModeDecider,
-    BatchIndexingEnabled batchIndexingEnabled
+    BatchIndexingEnabled batchIndexingEnabled,
+    AutoCreateIndex autoCreateIndex
 ) {}

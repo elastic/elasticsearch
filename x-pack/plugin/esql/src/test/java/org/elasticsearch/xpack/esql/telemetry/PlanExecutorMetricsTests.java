@@ -151,6 +151,7 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             blockFactoryProvider,
             new PlannerSettings.Holder(clusterService),
             cpsDecider,
+            null,
             null
         );
     }

@@ -9,18 +9,26 @@ package org.elasticsearch.xpack.esql.session;
 
 import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.action.support.AutoCreateIndex;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.metadata.AliasMetadata;
+import org.elasticsearch.cluster.metadata.ComponentTemplate;
+import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.DataSourceReference;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.DatasetMetadata;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.MetadataIndexTemplateService;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.cluster.metadata.ViewMetadata;
+import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.indices.EmptySystemIndices;
+import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
@@ -32,6 +40,7 @@ import org.junit.Before;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
@@ -138,6 +147,113 @@ public class EsqlSessionIntoAuthorizationTests extends ESTestCase {
         );
     }
 
+    public void testMissingDestinationThatATemplateMatchesIsLetThrough() throws Exception {
+        authorize(grantingAuthorizer(), "ROW x = 1 | INTO logs-ip", true, projectWithTemplate("logs-*"));
+
+        assertThat(asked, contains("logs-ip"));
+    }
+
+    public void testMissingDestinationThatATemplateForbidsToCreateIsNotFound() {
+        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault())
+            .put("a-template", ComposableIndexTemplate.builder().indexPatterns(List.of("logs-*")).allowAutoCreate(false).build())
+            .build();
+
+        expectThrows(
+            ElasticsearchStatusException.class,
+            equalTo("INTO destination [logs-ip] does not exist"),
+            () -> authorize(grantingAuthorizer(), "ROW x = 1 | INTO logs-ip", true, project)
+        );
+
+        assertThat("the caller is authorized before being told", asked, contains("logs-ip"));
+    }
+
+    public void testMissingDestinationThatTheClusterForbidsToCreateIsNotFound() {
+        expectThrows(
+            ElasticsearchStatusException.class,
+            equalTo("INTO destination [logs-ip] does not exist"),
+            () -> authorize(
+                grantingAuthorizer(),
+                autoCreateIndex(Settings.builder().put(AutoCreateIndex.AUTO_CREATE_INDEX_SETTING.getKey(), false).build()),
+                "ROW x = 1 | INTO logs-ip",
+                true,
+                projectWithTemplate("logs-*")
+            )
+        );
+    }
+
+    public void testTemplateThatAllowsToCreateOverridesTheCluster() throws Exception {
+        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault())
+            .put("a-template", ComposableIndexTemplate.builder().indexPatterns(List.of("logs-*")).allowAutoCreate(true).build())
+            .build();
+
+        authorize(
+            grantingAuthorizer(),
+            autoCreateIndex(Settings.builder().put(AutoCreateIndex.AUTO_CREATE_INDEX_SETTING.getKey(), false).build()),
+            "ROW x = 1 | INTO logs-ip",
+            true,
+            project
+        );
+
+        assertThat(asked, contains("logs-ip"));
+    }
+
+    public void testDateMathDestinationIsMatchedToATemplateByItsResolvedName() throws Exception {
+        LogicalPlan authorized = authorize(
+            grantingAuthorizer(),
+            "ROW x = 1 | INTO \"<logs-{2026.01.01||/d}>\"",
+            true,
+            projectWithTemplate("logs-*")
+        );
+
+        assertThat(authorized.collect(Into.class).getFirst().destination(), equalTo(DATE_MATH_RESOLVED));
+    }
+
+    public void testViewThatATemplateMatchesIsStillNotADestination() {
+        ProjectMetadata project = ProjectMetadata.builder(projectWithTemplate("a-*"))
+            .putCustom(ViewMetadata.TYPE, new ViewMetadata(Map.of("a-view", new View("a-view", "FROM existing"))))
+            .build();
+
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> authorize(grantingAuthorizer(), "ROW x = 1 | INTO a-view", true, project)
+        );
+
+        assertThat(e.status(), equalTo(RestStatus.NOT_FOUND));
+    }
+
+    public void testDeniedCallerIsNotToldWhatIsWrongWithTheTemplates() {
+        // A restored cluster state can hold a global template that sets index.hidden, which looking up a template for any name fails on
+        ComponentTemplate hidden = new ComponentTemplate(
+            Template.builder().settings(Settings.builder().put(IndexMetadata.SETTING_INDEX_HIDDEN, true)).build(),
+            null,
+            null
+        );
+        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault())
+            .put("hidden-component", hidden)
+            .put(
+                "global-template",
+                ComposableIndexTemplate.builder().indexPatterns(List.of("*")).componentTemplates(List.of("hidden-component")).build()
+            )
+            .build();
+        expectThrows(IllegalStateException.class, () -> MetadataIndexTemplateService.findV2Template(project, "logs-ip", false));
+        IntoDestinationAuthorizer denying = (destination, listener) -> listener.onFailure(
+            new ElasticsearchSecurityException("denied", RestStatus.FORBIDDEN)
+        );
+
+        expectThrows(
+            ElasticsearchSecurityException.class,
+            equalTo("denied"),
+            () -> authorize(denying, "ROW x = 1 | INTO logs-ip", true, project)
+        );
+    }
+
+    private static ProjectMetadata projectWithTemplate(String pattern) {
+        return ProjectMetadata.builder(randomProjectIdOrDefault())
+            .put(index(EXISTING), false)
+            .put("a-template", ComposableIndexTemplate.builder().indexPatterns(List.of(pattern)).build())
+            .build();
+    }
+
     private void assertAnExistingDestination(ProjectMetadata project, String name) throws Exception {
         authorize(grantingAuthorizer(), "ROW x = 1 | INTO " + name, true, project);
         assertThat(asked, contains(name));
@@ -155,27 +271,38 @@ public class EsqlSessionIntoAuthorizationTests extends ESTestCase {
         return authorize(authorizer, query, true);
     }
 
-    private static LogicalPlan authorize(IntoDestinationAuthorizer authorizer, String query, boolean requireExisting) throws Exception {
+    private static LogicalPlan authorize(IntoDestinationAuthorizer authorizer, String query, boolean writes) throws Exception {
         ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault())
             .put(index(EXISTING), false)
             .put(index(DATE_MATH_RESOLVED), false)
             .build();
-        return authorize(authorizer, query, requireExisting, project);
+        return authorize(authorizer, query, writes, project);
+    }
+
+    private static LogicalPlan authorize(IntoDestinationAuthorizer authorizer, String query, boolean writes, ProjectMetadata project)
+        throws Exception {
+        return authorize(authorizer, autoCreateIndex(Settings.EMPTY), query, writes, project);
     }
 
     private static LogicalPlan authorize(
         IntoDestinationAuthorizer authorizer,
+        AutoCreateIndex autoCreateIndex,
         String query,
-        boolean requireExisting,
+        boolean writes,
         ProjectMetadata project
     ) throws Exception {
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
-        EsqlSession.authorizeIntoDestinations(authorizer, TEST_PARSER.parseQuery(query), project, requireExisting, future);
+        EsqlSession.authorizeIntoDestinations(authorizer, autoCreateIndex, TEST_PARSER.parseQuery(query), project, writes, future);
         try {
             return future.get();
         } catch (ExecutionException e) {
             throw (Exception) e.getCause();
         }
+    }
+
+    private static AutoCreateIndex autoCreateIndex(Settings settings) {
+        ClusterSettings clusterSettings = new ClusterSettings(settings, Set.of(AutoCreateIndex.AUTO_CREATE_INDEX_SETTING));
+        return new AutoCreateIndex(settings, clusterSettings, TestIndexNameExpressionResolver.newInstance(), EmptySystemIndices.INSTANCE);
     }
 
     private static IndexMetadata index(String name) {

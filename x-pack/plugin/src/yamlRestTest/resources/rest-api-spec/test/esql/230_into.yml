@@ -15,7 +15,7 @@ setup:
         body:
           persistent:
             indices.batch_indexing: true
-  # INTO never creates its destination, so it must exist. The mapping is explicit so that the rows are searchable right away.
+  # into-dest is the existing destination. The mapping is explicit so that the rows are searchable right away.
   # The replicas are left at their default: a stateless index with no replicas has no search shard, so it cannot be queried at all.
   - do:
       indices.create:
@@ -69,3 +69,76 @@ teardown:
       catch: missing
       indices.get:
         index: into-missing
+
+---
+"INTO a destination that an index template matches creates it from the template":
+  # Replicas are left at their default, as for the existing destination. n is an integer, which a dynamic mapping of the row would not give.
+  - do:
+      indices.put_index_template:
+        name: into-template
+        body:
+          index_patterns: ["into-template-*"]
+          template:
+            settings:
+              number_of_shards: 2
+              index.batch_indexing: true
+            mappings:
+              properties:
+                k:
+                  type: keyword
+                n:
+                  type: integer
+
+  - do:
+      catch: missing
+      indices.get:
+        index: into-template-1
+
+  - do:
+      esql.query:
+        body:
+          query: 'ROW k = ["a", "b"], n = 1 | MV_EXPAND k | INTO into-template-1'
+  - match: { values.0: [2, 2, 0, null] }
+
+  - do:
+      indices.get_mapping:
+        index: into-template-1
+  - match: { into-template-1.mappings.properties.n.type: integer }
+
+  - do:
+      cluster.health:
+        index: into-template-1
+        wait_for_events: languid
+        wait_for_no_initializing_shards: true
+
+  - do:
+      esql.query:
+        body:
+          query: 'FROM into-template-1 | SORT k | KEEP k, n | LIMIT 10'
+  - match: { values: [["a", 1], ["b", 1]] }
+
+---
+"INTO a destination that an index template matches creates nothing when no row is written":
+  - do:
+      indices.put_index_template:
+        name: into-template
+        body:
+          index_patterns: ["into-template-*"]
+          template:
+            settings:
+              index.batch_indexing: true
+            mappings:
+              properties:
+                k:
+                  type: keyword
+
+  - do:
+      esql.query:
+        body:
+          query: 'ROW k = "a" | WHERE false | INTO into-template-empty'
+  - match: { values.0: [0, 0, 0, null] }
+
+  - do:
+      catch: missing
+      indices.get:
+        index: into-template-empty

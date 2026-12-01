@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.Build;
+import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.compute.lucene.query.LuceneQueryEvaluator;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
@@ -5054,8 +5055,9 @@ public class EsqlCapabilities {
 
         /**
          * The {@code INTO} command, which writes a query's rows into an index and returns a summary row of total and created counts.
+         * It writes through batch indexing, so it needs that feature flag as well.
          */
-        INTO_COMMAND(Build.current().isSnapshot()),
+        INTO_COMMAND(Build.current().isSnapshot() && BatchIndexingEnabled.FEATURE_FLAG.isEnabled()),
 
         /**
          * Does the usage information for ESQL count datasource/dataset close and open operations

@@ -26,6 +26,7 @@ import org.elasticsearch.test.cluster.LogType;
 import org.elasticsearch.test.cluster.local.distribution.DistributionType;
 import org.elasticsearch.test.cluster.util.resource.Resource;
 import org.elasticsearch.test.rest.ESRestTestCase;
+import org.elasticsearch.test.rest.ObjectPath;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.action.EsqlIntoDestinationAction;
@@ -59,6 +60,8 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
     private static final String READ_ONLY_USER = "into_read_only_user";
     private static final String CREATE_DOC_USER = "into_create_doc_user";
     private static final String CREATE_DOC_ELSEWHERE_USER = "into_create_doc_elsewhere_user";
+    private static final String CREATE_DOC_TEMPLATED_USER = "into_create_doc_templated_user";
+    private static final String CREATOR_TEMPLATED_USER = "into_creator_templated_user";
 
     @ClassRule
     public static ElasticsearchCluster cluster = ElasticsearchCluster.local()
@@ -78,6 +81,8 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
         .user(READ_ONLY_USER, PASSWORD, "into_read_only", false)
         .user(CREATE_DOC_USER, PASSWORD, "into_create_doc_only", false)
         .user(CREATE_DOC_ELSEWHERE_USER, PASSWORD, "into_create_doc_elsewhere", false)
+        .user(CREATE_DOC_TEMPLATED_USER, PASSWORD, "into_create_doc_templated", false)
+        .user(CREATOR_TEMPLATED_USER, PASSWORD, "into_creator_templated", false)
         .build();
 
     @Override
@@ -291,6 +296,51 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
         ResponseException e = expectThrows(ResponseException.class, () -> intoDestination(CREATE_DOC_USER, "into-nowrite-alias"));
         assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_BAD_REQUEST));
         assertThat(EntityUtils.toString(e.getResponse().getEntity()), containsString("no write index is defined for alias"));
+    }
+
+    public void testTemplateDestinationNeedsThePrivilegeToCreateIt() throws IOException {
+        putTemplate();
+
+        ResponseException denied = expectThrows(
+            ResponseException.class,
+            () -> intoDestination(CREATE_DOC_TEMPLATED_USER, "into-templated-denied")
+        );
+
+        assertThat(denied.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+        String reason = ObjectPath.createFromResponse(denied.getResponse()).evaluate("error.reason");
+        assertThat(
+            reason,
+            equalTo(
+                "INTO [into-templated-denied] failed: action [indices:admin/auto_create] is unauthorized for user [test-admin] run as ["
+                    + CREATE_DOC_TEMPLATED_USER
+                    + "] with effective roles [into_create_doc_templated] on indices [into-templated-denied], "
+                    + "this action is granted by the index privileges [auto_configure,create_index,manage,all]"
+            )
+        );
+        assertFalse("nothing was created", indexExists("into-templated-denied"));
+    }
+
+    public void testCallerWhoMayCreateTheDestinationWritesToItFromTheTemplate() throws IOException {
+        putTemplate();
+
+        assertThat(
+            intoDestination(CREATOR_TEMPLATED_USER, "into-templated-created").getStatusLine().getStatusCode(),
+            equalTo(HttpStatus.SC_OK)
+        );
+        assertThat(countOf("into-templated-created"), equalTo(1));
+    }
+
+    private static void putTemplate() throws IOException {
+        Request template = new Request("PUT", "_index_template/into-templated-template");
+        template.setJsonEntity("""
+            {
+              "index_patterns": ["into-templated-*"],
+              "template": {
+                "settings": {"index.batch_indexing": true},
+                "mappings": {"properties": {"x": {"type": "long"}}}
+              }
+            }""");
+        assertOK(adminClient().performRequest(template));
     }
 
     private static Object countOf(String index) throws IOException {

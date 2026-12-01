@@ -11,7 +11,6 @@ package org.elasticsearch.cluster;
 
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
-import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.routing.RoutingNode;
 import org.elasticsearch.cluster.routing.RoutingNodes;
 import org.elasticsearch.cluster.routing.ShardRouting;
@@ -70,8 +69,8 @@ public final class NodeSearchLoadCalculator {
     /**
      * Sums the per-copy charges on {@code routingNodes}.
      * <p>
-     * Each search node is returned, including a node with no active search copies.
-     * {@code utilCpu} and {@code utilThreads} are both absent when that node has no {@link NodeSearchCapacity}.
+     * A node with no active search copy is absent. {@code utilCpu} and {@code utilThreads} are both absent when that node has no
+     * {@link NodeSearchCapacity}.
      */
     public NodeSearchLoads calculate(RoutingNodes routingNodes) {
         final Map<ShardId, PerReplicaDemand> shardDemands = Maps.newHashMapWithExpectedSize(this.shardDemands.size());
@@ -100,8 +99,7 @@ public final class NodeSearchLoadCalculator {
                     threadCharge += perReplicaDemand.threads();
                 }
             }
-            final boolean searchNode = routingNode.node().getRoles().contains(DiscoveryNodeRole.SEARCH_ROLE);
-            if (searchNode == false && sawSearchCopy == false) {
+            if (sawSearchCopy == false) {
                 continue;
             }
             nodeLoads.put(routingNode.nodeId(), nodeLoad(routingNode.nodeId(), cpuCharge, threadCharge));

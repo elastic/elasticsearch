@@ -119,8 +119,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             Map.of(),
             Map.of(),
             Map.of(),
-            Map.of(),
-            NodeSearchLoadCalculator.NodeSearchLoads.EMPTY
+            Map.of()
         );
     }
 
@@ -147,7 +146,6 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
      * @param shardSearchLoads the search load per shard, for an allocation decider
      * @param searchCopyDemands per-copy search demand keyed by node and shard
      * @param nodeSearchCapacities per-node search capacity keyed by node id
-     * @param nodeSearchLoads per-node search load, and search load per replica shard
      */
     public ClusterInfo(
         Map<String, DiskUsage> leastAvailableSpaceUsage,
@@ -169,8 +167,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         Map<ShardId, Double> shardSearchLaneRequirements,
         Map<ShardId, Double> shardSearchLoads,
         Map<NodeAndShard, SearchCopyDemand> searchCopyDemands,
-        Map<String, NodeSearchCapacity> nodeSearchCapacities,
-        NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads
+        Map<String, NodeSearchCapacity> nodeSearchCapacities
     ) {
         this(
             leastAvailableSpaceUsage,
@@ -194,7 +191,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             shardSearchLoads,
             searchCopyDemands,
             nodeSearchCapacities,
-            nodeSearchLoads
+            NodeSearchLoadCalculator.NodeSearchLoads.EMPTY
         );
     }
 
@@ -608,6 +605,13 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
     }
 
     /**
+     * Returns the per-node search load
+     */
+    public NodeSearchLoadCalculator.NodeSearchLoads getNodeSearchLoads() {
+        return nodeSearchLoads;
+    }
+
+    /**
      * Returns the shard size for the given shardId or <code>null</code> if that metric is not available.
      */
     @Override
@@ -852,7 +856,6 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         private Map<ShardId, Double> shardSearchLoads = Map.of();
         private Map<NodeAndShard, SearchCopyDemand> searchCopyDemands = Map.of();
         private Map<String, NodeSearchCapacity> nodeSearchCapacities = Map.of();
-        private NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads = NodeSearchLoadCalculator.NodeSearchLoads.EMPTY;
 
         public ClusterInfo build() {
             return new ClusterInfo(
@@ -875,8 +878,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
                 shardSearchLaneRequirements,
                 shardSearchLoads,
                 searchCopyDemands,
-                nodeSearchCapacities,
-                nodeSearchLoads
+                nodeSearchCapacities
             );
         }
 

@@ -22,6 +22,7 @@ import org.elasticsearch.cluster.NodeCacheSizeAndCommitments;
 import org.elasticsearch.cluster.NodeHeapEstimates;
 import org.elasticsearch.cluster.NodeHeapMetrics;
 import org.elasticsearch.cluster.NodeSearchCapacity;
+import org.elasticsearch.cluster.NodeSearchLoadCalculator;
 import org.elasticsearch.cluster.SearchCopyDemand;
 import org.elasticsearch.cluster.ShardAndIndexHeapUsage;
 import org.elasticsearch.cluster.TestShardRoutingRoleStrategies;
@@ -1110,6 +1111,43 @@ public class ClusterInfoSimulatorTests extends ESAllocationTestCase {
                     .build()
             )
         );
+    }
+
+    public void testGetClusterInfoReturnsCalculatedNodeSearchLoads() {
+        final int replicas = randomIntBetween(1, 6);
+        final IndexMetadata index = IndexMetadata.builder(randomIdentifier())
+            .settings(indexSettings(IndexVersion.current(), 1, replicas))
+            .build();
+        final String indexNode = randomIdentifier();
+        final String searchNode = randomValueOtherThan(indexNode, ESAllocationTestCase::randomIdentifier);
+        final ShardId shardId = new ShardId(index.getIndex(), 0);
+        final ShardRouting primary = shardRoutingBuilder(shardId, indexNode, true, STARTED).withRole(ShardRouting.Role.INDEX_ONLY).build();
+        final ShardRouting searchCopy = shardRoutingBuilder(shardId, searchNode, false, STARTED).withRole(ShardRouting.Role.SEARCH_ONLY)
+            .build();
+        final SearchCopyDemand measured = new SearchCopyDemand(
+            randomDoubleBetween(0d, 1_000d, true),
+            randomDoubleBetween(0d, 1_000d, true)
+        );
+        final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> demands = Map.of(new ClusterInfo.NodeAndShard(searchNode, shardId), measured);
+        final Map<String, NodeSearchCapacity> capacities = Map.of(
+            searchNode,
+            new NodeSearchCapacity(randomDoubleBetween(0.1, 64.0, true), randomDoubleBetween(0.1, 64.0, true))
+        );
+        final ClusterState state = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(DiscoveryNodes.builder().add(newNode(indexNode)).add(newNode(searchNode)))
+            .metadata(Metadata.builder().put(index, false))
+            .routingTable(RoutingTable.builder().add(IndexRoutingTable.builder(index.getIndex()).addShard(primary).addShard(searchCopy)))
+            .build();
+        final ClusterInfo clusterInfo = ClusterInfo.builder().searchCopyDemands(demands).nodeSearchCapacities(capacities).build();
+        final RoutingAllocation allocation = createRoutingAllocation(state, clusterInfo, SnapshotShardSizeInfo.EMPTY);
+        final ClusterInfoSimulator simulator = new ClusterInfoSimulator(allocation);
+
+        final NodeSearchLoadCalculator.NodeSearchLoads expected = new NodeSearchLoadCalculator(demands, capacities, state.metadata())
+            .calculate(allocation.routingNodes());
+
+        assertThat(simulator.getClusterInfo().getNodeSearchLoads(), equalTo(expected));
+        assertThat(expected.nodeLoads().get(searchNode).cpuCharge(), equalTo(measured.cpuDemand()));
+        assertThat(expected.nodeLoads().get(searchNode).threadCharge(), equalTo(measured.threadDemand()));
     }
 
     private static ClusterState clusterStateWithRoles(

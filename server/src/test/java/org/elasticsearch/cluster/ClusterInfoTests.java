@@ -9,6 +9,9 @@
 package org.elasticsearch.cluster;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.cluster.NodeSearchLoadCalculator.NodeLoad;
+import org.elasticsearch.cluster.NodeSearchLoadCalculator.NodeSearchLoads;
+import org.elasticsearch.cluster.NodeSearchLoadCalculator.PerReplicaDemand;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.Maps;
@@ -25,6 +28,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
 
 public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInfo> {
 
@@ -112,6 +116,52 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
         final var preSearchLoadVersion = TransportVersionUtils.getPreviousVersion(ClusterInfo.SHARD_SEARCH_LOAD_IN_CLUSTER_INFO);
         final var preSearchLoadCopy = copyInstance(clusterInfo, preSearchLoadVersion);
         assertThat(preSearchLoadCopy.getShardSearchLoads(), equalTo(Map.of()));
+    }
+
+    public void testNodeSearchLoadFieldIsNotPartOfEquality() {
+        final ClusterInfo clusterInfo = ClusterInfo.builder().build();
+        final ClusterInfo withLoads = withNodeSearchLoads(clusterInfo, randomNodeSearchLoads());
+
+        assertThat(withLoads, equalTo(clusterInfo));
+        assertThat(withLoads.hashCode(), equalTo(clusterInfo.hashCode()));
+        assertThat(withLoads.getNodeSearchLoads(), not(equalTo(NodeSearchLoads.EMPTY)));
+        assertThat(clusterInfo.getNodeSearchLoads(), equalTo(NodeSearchLoads.EMPTY));
+    }
+
+    // The NodeSearchLoads field should not be written to the wire
+    public void testSerialisedClusterInfoDropsNodeSearchLoadField() throws Exception {
+        final ClusterInfo withLoads = withNodeSearchLoads(ClusterInfo.builder().build(), randomNodeSearchLoads());
+
+        final ClusterInfo streamed = copyInstance(withLoads, TransportVersion.current());
+
+        assertThat(streamed.getNodeSearchLoads(), equalTo(NodeSearchLoads.EMPTY));
+        assertThat(streamed, equalTo(withLoads));
+    }
+
+    private static ClusterInfo withNodeSearchLoads(ClusterInfo clusterInfo, NodeSearchLoads nodeSearchLoads) {
+        return clusterInfo.updateWith(
+            clusterInfo.getNodeLeastAvailableDiskUsages(),
+            clusterInfo.getNodeMostAvailableDiskUsages(),
+            clusterInfo.shardSizes,
+            clusterInfo.reservedSpace,
+            clusterInfo.getNodeHeapMetrics(),
+            clusterInfo.getEstimatedShardHeapUsages(),
+            clusterInfo.getNodeUsageStatsForThreadPools(),
+            clusterInfo.getShardCacheRequirements(),
+            clusterInfo.getNodeCacheSizeAndCommitments(),
+            nodeSearchLoads
+        );
+    }
+
+    private static NodeSearchLoads randomNodeSearchLoads() {
+        final double cpuCharge = randomDoubleBetween(0d, 1_000d, true);
+        final double threadCharge = randomDoubleBetween(0d, 1_000d, true);
+        final double nodeCompute = randomDoubleBetween(0.1, 64.0, true);
+        final double threadBudget = randomDoubleBetween(0.1, 64.0, true);
+        return new NodeSearchLoads(
+            Map.of(randomIdentifier(), new NodeLoad(cpuCharge, threadCharge, cpuCharge / nodeCompute, threadCharge / threadBudget)),
+            Map.of(randomShardId(), new PerReplicaDemand(randomDoubleBetween(0d, 1_000d, true), randomDoubleBetween(0d, 1_000d, true)))
+        );
     }
 
     @Override

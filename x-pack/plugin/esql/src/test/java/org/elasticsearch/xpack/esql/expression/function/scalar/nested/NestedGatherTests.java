@@ -54,6 +54,7 @@ import java.util.List;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -157,6 +158,21 @@ public class NestedGatherTests extends ESTestCase {
             gathered.warnings(),
             contains("Field [attrs] cannot be read as entries: it has no doc values or has mapped sub-fields; returning null")
         );
+    }
+
+    /** A shard whose index does not map the map gives each parent no structs: null, with no error and no warning. */
+    public void testAShardThatDoesNotMapTheFieldGivesNoStructs() throws IOException {
+        String mapping = """
+            { "_doc": { "properties": { "other": { "type": "keyword" } } } }
+            """;
+        List<CheckedConsumer<XContentBuilder, IOException>> docs = List.of(b -> b.field("other", "x"), b -> b.field("other", "y"));
+        Gathered nested = gather(mapping, docs, "items", List.of("sku"), List.of(DataType.KEYWORD));
+        Gathered entries = gather(mapping, docs, "attrs", List.of(NestedScopeField.KEY), List.of(DataType.KEYWORD));
+        for (Gathered gathered : List.of(nested, entries)) {
+            assertThat(gathered.get(0, 0), nullValue());
+            assertThat(gathered.get(0, 1), nullValue());
+            assertThat(gathered.warnings(), empty());
+        }
     }
 
     private Gathered gather(

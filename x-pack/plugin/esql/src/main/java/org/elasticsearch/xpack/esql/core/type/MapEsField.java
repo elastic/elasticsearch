@@ -60,6 +60,12 @@ public final class MapEsField extends EsField {
         return mapType;
     }
 
+    /** The shape, beside the column in a plan's text: {@code items{f(map<qty: long, sku: keyword>)}#3}. */
+    @Override
+    public String getNodeStringName() {
+        return mapType.toString();
+    }
+
     @Override
     public EsField withDataType(DataType esDataType) {
         return esDataType == getDataType() ? this : new MapEsField(super.withDataType(esDataType), mapType);

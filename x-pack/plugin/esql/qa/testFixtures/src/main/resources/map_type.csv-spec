@@ -279,3 +279,63 @@ id:keyword | a.host:keyword
 f1         | a
 f2         | c
 ;
+
+// Iteration 5, the limits of the type. A projection, NESTED_ANY and NESTED_EXPAND on one map: the projection bound before the
+// expansion keeps its multivalue, and the expanded column has one value per row.
+
+projectionNestedAnyAndExpand
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM nested_orders
+| WHERE NESTED_ANY(items, items.qty > 1)
+| EVAL s = items.sku
+| NESTED_EXPAND items
+| KEEP id, s, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | s:keyword | items.sku:keyword
+1          | [a, b]    | a
+1          | [a, b]    | b
+3          | c         | c
+;
+
+// A projection read through a copy of the map survives the expansion of the map under its own name.
+
+projectionThroughACopySurvivesExpansion
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM nested_orders
+| EVAL c = items
+| WHERE c.sku IS NOT NULL
+| NESTED_EXPAND items
+| KEEP id, c.sku, items.qty
+| SORT id, items.qty
+;
+
+id:keyword | c.sku:keyword | items.qty:long
+1          | [a, b]        | 1
+1          | [a, b]        | 2
+3          | c             | 5
+;
+
+// Two maps of one row, each projected and one expanded: expanding one map does not consume the other.
+
+expandOneMapProjectTheOther
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM nested_orders
+| NESTED_EXPAND items
+| KEEP id, items.sku, events.start
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword | events.start:integer
+1          | a                 | 10
+1          | b                 | 10
+2          | null              | null
+3          | c                 | [30, 31]
+;

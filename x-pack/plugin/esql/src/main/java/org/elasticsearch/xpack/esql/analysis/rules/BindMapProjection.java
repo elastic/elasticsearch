@@ -82,8 +82,7 @@ public final class BindMapProjection {
             }
             FieldAttribute attribute = field.inStructs().keyed()
                 ? keyedRead(plan, withFields, field)
-                // an id of its own for each binding
-                : new FieldAttribute(plan.source(), null, null, name, field, Nullability.TRUE, new NameId(), false);
+                : structField(plan, withFields, name, field);
             LogicalPlan carried = NestedReference.withField(withFields, read.origin(), attribute);
             if (carried.outputSet().contains(attribute) == false) {
                 // the field does not travel with the map column here (a merge, a ResolvingProject): the name stays unresolved
@@ -98,6 +97,24 @@ public final class BindMapProjection {
         List<NamedExpression> projections = new ArrayList<>(input.output());
         projections.addAll(fields);
         return plan.replaceChildren(List.of(new Project(plan.source(), withFields, projections)));
+    }
+
+    /**
+     * The struct field {@code field} under the name {@code name}: an id of its own for each binding, unless the plan below already
+     * binds that same field under that same name (a {@code NESTED_EXPAND} consumed it above, and the name reads it again through
+     * another copy of the map), which is then read again rather than given a second column of the same name.
+     */
+    private static FieldAttribute structField(LogicalPlan plan, LogicalPlan input, String name, StructFieldEsField field) {
+        FieldAttribute[] existing = new FieldAttribute[1];
+        input.forEachExpressionDown(FieldAttribute.class, f -> {
+            if (f.name().equals(name) && field.inStructs().equals(f.field().inStructs())) {
+                existing[0] = f;
+            }
+        });
+        if (existing[0] != null) {
+            return existing[0];
+        }
+        return new FieldAttribute(plan.source(), null, null, name, field, Nullability.TRUE, new NameId(), false);
     }
 
     /**

@@ -163,8 +163,9 @@ public final class MapType {
 
     /**
      * Operation 2, {@code x.name}: the field the name reads from the map. A declared field the indices agree on, of a supported type,
-     * is that struct field across the row's structs. Otherwise a map with open names reads the value under the key {@code name},
-     * typed as its {@code _value}. {@code null} for a name the map does not have.
+     * is that struct field across the row's structs. Otherwise a map with open names whose keys are strings reads the value under
+     * the key {@code name}, typed as its {@code _value}. {@code null} for a name the map does not have, and for any other name of a
+     * map whose keys are not strings, which no name in a query can be.
      */
     @Nullable
     public StructFieldEsField project(String name) {
@@ -172,7 +173,8 @@ public final class MapType {
         if (declared != null && declared.conflict() == null && declared.type() != DataType.UNSUPPORTED) {
             return new StructFieldEsField(name, declared.type(), new EsField.InStructs(path, name, false));
         }
-        if (shape.names() == Names.OPEN) {
+        // a name in a query is a string: it can name a key only of a map whose keys are strings
+        if (shape.names() == Names.OPEN && DataType.isString(field(KEY).type())) {
             return new StructFieldEsField(name, field(VALUE).type(), new EsField.InStructs(path, name, true));
         }
         return null;
@@ -228,8 +230,11 @@ public final class MapType {
     }
 
     /**
-     * The shape: {@code map<qty: long, sku: keyword>}, followed by the facts that are not the plain case (closed names, no value, a
-     * field of the row), each when true.
+     * The shape: the struct's fields with their types, then in parentheses each fact that holds: {@code open} for names that come
+     * from the data, {@code holds a value} for a column that is a value too, {@code in <path>} for a map under another map. A map
+     * with none of these, closed, with no value, a field of the row, prints no parentheses. A {@code nested} {@code items} prints
+     * {@code map<qty: long, sku: keyword>}; a {@code flattened} {@code attrs} prints
+     * {@code map<_key: keyword, _value: keyword> (open, holds a value)}.
      */
     @Override
     public String toString() {

@@ -35,6 +35,9 @@ import org.junit.Before;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.containsString;
@@ -79,6 +82,23 @@ public class MapProjectionPhysicalPlanTests extends ESTestCase {
     public void testFieldsOfOneMapExtractedTogether() {
         PhysicalPlan plan = plan("FROM nf | KEEP id, items.sku, items.qty");
         assertThat(extractOf(plan, "items.sku"), equalTo(extractOf(plan, "items.qty")));
+    }
+
+    /**
+     * Iteration 5, two maps: their fields are extracted in one place, and the planner gathers each map's on its own, grouping them by
+     * the map their {@code inStructs} names (EsPhysicalOperationProviders.fieldExtractPhysicalOperation): one map, one path.
+     */
+    public void testFieldsOfTwoMapsExtractedApart() {
+        PhysicalPlan plan = plan("FROM nf | KEEP id, items.sku, items.qty, tags.name");
+        FieldExtractExec extract = extractOf(plan, "items.sku");
+        assertThat(extractOf(plan, "tags.name"), equalTo(extract));
+        Map<String, Set<String>> byMap = new TreeMap<>();
+        for (Attribute attribute : extract.attributesToExtract()) {
+            if (attribute instanceof FieldAttribute field && field.field().inStructs() != null) {
+                byMap.computeIfAbsent(field.field().inStructs().path(), p -> new TreeSet<>()).add(field.name());
+            }
+        }
+        assertThat(byMap, equalTo(Map.of("items", Set.of("items.qty", "items.sku"), "tags", Set.of("tags.name"))));
     }
 
     public void testWhereIsNotPushedAsAParentQuery() {
@@ -163,7 +183,11 @@ public class MapProjectionPhysicalPlanTests extends ESTestCase {
                             "items.sku",
                             field("items.sku", "keyword"),
                             "items.qty",
-                            field("items.qty", "long")
+                            field("items.qty", "long"),
+                            "tags",
+                            field("tags", "nested"),
+                            "tags.name",
+                            field("tags.name", "keyword")
                         ),
                         true,
                         IndexMode.STANDARD,

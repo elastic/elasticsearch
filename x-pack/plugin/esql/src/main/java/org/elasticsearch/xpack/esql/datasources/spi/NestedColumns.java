@@ -42,7 +42,8 @@ public record NestedColumns(Map<String, NestedColumn> columns) {
      *
      * @param path       dotted path, as the query names it
      * @param leaves     each element's fields, by name relative to {@code path}, with their types, sorted by name
-     * @param unreadable why the reader cannot read the column's shape one element at a time, or {@code null} when it can
+     * @param unreadable why the column cannot be read one element at a time, or {@code null} when it can; an unreadable
+     *                   column records no leaves
      */
     public record NestedColumn(String path, Map<String, DataType> leaves, @Nullable String unreadable) {
         public NestedColumn {

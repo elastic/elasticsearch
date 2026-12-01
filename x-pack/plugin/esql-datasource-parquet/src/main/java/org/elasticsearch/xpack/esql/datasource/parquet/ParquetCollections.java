@@ -19,66 +19,60 @@ import java.util.List;
 import java.util.function.Consumer;
 
 /**
- * Parquet's collections: a {@code LIST} whose element is a group. A {@code LIST} of primitives is not one: it is already a
- * multivalued column. A {@code MAP} is not one either. Schema discovery describes them, so a dataset can tell its nested
- * columns from its other ones.
+ * The lists of structs in a Parquet schema: a {@code LIST} whose element is a group. A {@code LIST} of primitives is a
+ * multivalued column and a {@code MAP} is an unsupported one; neither is described. An element may hold plain values and
+ * structs of plain values, which read as dotted fields. Anything else inside an element makes the list unreadable.
  */
 final class ParquetCollections {
     private ParquetCollections() {}
 
     /**
-     * A list of structures in a file's schema, with the fields each of its elements holds. A collection inside another's
-     * element is one of its own, at its dotted path, as an index's {@code nested} field inside another is: it is no leaf of
-     * the outer one.
+     * A list of structs in a file's schema.
      *
-     * @param path        the collection's dotted name in the file's schema
-     * @param leaves      the element's leaves, by name relative to {@code path}, sorted by name
-     * @param unsupported why the collection cannot be read one element at a time, or {@code null} when it can. Set when an
-     *                    element holds more fields than the reader's field cap.
+     * @param path       the list's dotted name in the file's schema, which is the name of the column it reads as
+     * @param leaves     the element's fields, by name relative to {@code path}, sorted by name; empty when unreadable
+     * @param unreadable why the list cannot be read one element at a time, or {@code null} when it can
      */
-    record Collection(String path, List<Leaf> leaves, @Nullable String unsupported) {
+    record Collection(String path, List<Leaf> leaves, @Nullable String unreadable) {
         Collection {
             leaves = List.copyOf(leaves);
         }
     }
 
     /**
-     * One leaf of an element.
+     * One field of an element.
      *
-     * @param name relative to the collection's path; a structure inside the element is dotted
-     * @param type the type it reads as
+     * @param name relative to the list's path; a field of a struct inside the element is dotted
+     * @param type the type the same field has as a column
      */
     record Leaf(String name, DataType type) {}
 
-    /** The collections of {@code schema}, each with its leaves sorted by name. */
+    /** The lists of structs of {@code schema}, in schema order. */
     static List<Collection> describe(MessageType schema) {
         return describe(schema, name -> {}, Integer.MAX_VALUE);
     }
 
     /**
-     * As {@link #describe(MessageType)}, telling {@code charge} the name of every field it visits inside an element, so the
-     * walk is charged as the column walk is. A collection whose element holds more than {@code maxLeaves} fields cannot be
-     * read: it is described with no more of them, and says so.
+     * As {@link #describe(MessageType)}, telling {@code charge} the name of every field it visits inside an element. A list
+     * whose element holds more than {@code maxLeaves} fields is unreadable.
      */
     static List<Collection> describe(MessageType schema, Consumer<String> charge, int maxLeaves) {
         List<Collection> out = new ArrayList<>();
-        Walk walk = new Walk(charge, maxLeaves, out);
+        Walk walk = new Walk(charge, maxLeaves);
         for (Type field : schema.getFields()) {
-            describe(field, field.getName(), out, walk);
+            describe(field, field.getName(), 1, out, walk);
         }
         return out;
     }
 
-    /**
-     * What every element walk shares: the charge for each field visited, the cap on the fields of one element, and the
-     * collections described, to which a collection inside an element is added too.
-     */
-    private record Walk(Consumer<String> charge, int maxLeaves, List<Collection> collections) {}
+    /** What every element walk shares: the charge for each field visited and the cap on the fields of one element. */
+    private record Walk(Consumer<String> charge, int maxLeaves) {}
 
-    private static void describe(Type field, String path, List<Collection> out, Walk walk) {
-        if (field.isPrimitive() || field.getName().indexOf('.') >= 0) {
-            // A collection is named by its dotted path, so one whose own name, or whose structure's name, holds a dot
-            // would resolve to another field or to none; it is not described, and stays an unsupported column
+    private static void describe(Type field, String path, int depth, List<Collection> out, Walk walk) {
+        // Past the flattening depth the column walk emits one unsupported column and names nothing below it. A list is
+        // named by its dotted path, so one whose own name, or whose struct's name, holds a dot would resolve to another
+        // field or to none.
+        if (field.isPrimitive() || depth > ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH || field.getName().indexOf('.') >= 0) {
             return;
         }
         GroupType group = field.asGroupType();
@@ -87,30 +81,26 @@ final class ParquetCollections {
             out.add(collection(path, element, walk));
             return;
         }
-        // A repeated group with no annotation is a list in Parquet's older layout, not a structure: a list of structures below
-        // it would have its elements merged across the outer list's entries, so neither it nor anything under it is described
+        // A repeated group with no annotation is a list in Parquet's older layout, not a struct: the elements of a list
+        // below it would be merged across its entries, so nothing under it is described
         if (group.getLogicalTypeAnnotation() == null && group.isRepetition(Type.Repetition.REPEATED) == false) {
             for (Type child : group.getFields()) {
-                describe(child, path + "." + child.getName(), out, walk);
+                describe(child, path + "." + child.getName(), depth + 1, out, walk);
             }
         }
     }
 
     /**
-     * The element group of a collection, or {@code null} when {@code group} is not one. A list that is itself repeated is
-     * not one: its elements would be merged across the entries of the repetition around it. This is the rule for a field
-     * of the schema; inside an element, see {@link #innerElement}.
+     * The element group of a list of structs, or {@code null} when {@code group} is not one. A list that is itself
+     * repeated is not one: its elements would be merged across the entries of the repetition around it. Nor is a list
+     * whose element is a list or a map.
      */
     @Nullable
     private static GroupType element(GroupType group) {
-        return group.isRepetition(Type.Repetition.REPEATED) ? null : structureElement(group);
-    }
-
-    /** The element of {@code list} when it is a {@code LIST} of structures, or {@code null}. */
-    @Nullable
-    private static GroupType structureElement(GroupType list) {
-        Type elementType = ParquetFormatReader.listElementOf(list);
-        // Only a structure is an element with fields; a list or map as the element is not a list of structures
+        if (group.isRepetition(Type.Repetition.REPEATED)) {
+            return null;
+        }
+        Type elementType = ParquetFormatReader.listElementOf(group);
         if (elementType == null || elementType.isPrimitive() || elementType.getLogicalTypeAnnotation() != null) {
             return null;
         }
@@ -119,78 +109,59 @@ final class ParquetCollections {
 
     private static Collection collection(String path, GroupType element, Walk walk) {
         List<Leaf> leaves = new ArrayList<>();
-        String[] unsupported = new String[1];
-        leaves(element, "", path, leaves, unsupported, walk);
+        String[] unreadable = new String[1];
+        leaves(element, "", path, leaves, unreadable, walk);
+        if (unreadable[0] != null) {
+            return new Collection(path, List.of(), unreadable[0]);
+        }
         leaves.sort(Comparator.comparing(Leaf::name));
-        return new Collection(path, leaves, unsupported[0]);
+        return new Collection(path, leaves, null);
     }
 
     /**
-     * The element's leaves. A structure's fields are further leaves of the same element, and every other field is one leaf,
-     * typed as the same field is as a column ({@link ParquetFormatReader#convertParquetTypeToEsql}): a list of primitives
-     * and a repeated primitive are multivalued leaves, and a field the reader cannot read as a column, a map, a variant or
-     * a list of lists or of maps among them, is an unsupported leaf rather than a missing one.
-     * <p>
-     * A collection inside the element, a {@code LIST} of structures or a repeated group with or without fields of its own
-     * (the older layout of a list), is no leaf: it is described as a collection of its own at its dotted path, as an
-     * index's {@code nested} field inside another is, and a {@code NESTED_EXPAND} of the outer one does not read it.
+     * Adds the element's fields to {@code out}, or sets {@code unreadable} and stops at the first field that cannot be
+     * read. A plain value is one field, typed as the same field is as a column
+     * ({@link ParquetFormatReader#convertParquetTypeToEsql}); a struct's fields are further fields of the same element.
+     * A list in either layout, a map, and a field with no type each make the whole list unreadable.
      */
-    private static void leaves(GroupType group, String prefix, String path, List<Leaf> out, String[] unsupported, Walk walk) {
+    private static void leaves(GroupType group, String prefix, String path, List<Leaf> out, String[] unreadable, Walk walk) {
         for (Type child : group.getFields()) {
+            if (unreadable[0] != null) {
+                return;
+            }
             walk.charge().accept(child.getName());
             if (out.size() >= walk.maxLeaves()) {
-                if (unsupported[0] == null) {
-                    unsupported[0] = "["
-                        + path
-                        + "] holds more than ["
-                        + walk.maxLeaves()
-                        + "] fields in each element, which cannot be read";
-                }
+                unreadable[0] = "[" + path + "] holds more than [" + walk.maxLeaves() + "] fields in each element, which cannot be read";
                 return;
             }
             if (child.getName().indexOf('.') >= 0) {
-                // A leaf is named by its dotted path inside the element, so a field whose own name holds a dot would
+                // A field is named by its dotted path inside the element, so one whose own name holds a dot would
                 // resolve to another field, or to none; it is not offered
                 continue;
             }
             String name = prefix + child.getName();
-            if (child.isPrimitive()) {
-                out.add(new Leaf(name, ParquetFormatReader.convertParquetTypeToEsql(child)));
-                continue;
-            }
-            GroupType childGroup = child.asGroupType();
-            LogicalTypeAnnotation logical = childGroup.getLogicalTypeAnnotation();
-            if (logical instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation
-                || logical instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation
+            String at = "[" + path + "." + name + "]";
+            LogicalTypeAnnotation logical = child.getLogicalTypeAnnotation();
+            if (logical instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation
                 || logical instanceof LogicalTypeAnnotation.MapKeyValueTypeAnnotation) {
-                // An unsupported column, as the same field is outside a list: reading it gives nulls
-                out.add(new Leaf(name, DataType.UNSUPPORTED));
+                unreadable[0] = "[" + path + "] holds a map at " + at + " inside its elements, which cannot be read";
+                return;
+            }
+            // A repeated field with no annotation is a list in Parquet's older layout, of values or of structs
+            if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation || child.isRepetition(Type.Repetition.REPEATED)) {
+                unreadable[0] = "[" + path + "] holds a list at " + at + " inside its elements; only one level of nesting is supported";
+                return;
+            }
+            if (child.isPrimitive() == false && logical instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation == false) {
+                leaves(child.asGroupType(), name + ".", path, out, unreadable, walk);
                 continue;
             }
-            if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation || childGroup.isRepetition(Type.Repetition.REPEATED)) {
-                GroupType inner = innerElement(childGroup);
-                if (inner == null) {
-                    // A list of primitives is a multivalued leaf; a list of lists or of maps is an unsupported one
-                    out.add(new Leaf(name, ParquetFormatReader.convertParquetTypeToEsql(childGroup)));
-                } else {
-                    walk.collections().add(collection(path + "." + name, inner, walk));
-                }
-                continue;
+            DataType type = child.isPrimitive() ? ParquetFormatReader.convertParquetTypeToEsql(child) : DataType.UNSUPPORTED;
+            if (type == DataType.UNSUPPORTED) {
+                unreadable[0] = "[" + path + "] holds a field of an unsupported type at " + at + " inside its elements, which cannot be read";
+                return;
             }
-            leaves(childGroup, name + ".", path, out, unsupported, walk);
+            out.add(new Leaf(name, type));
         }
-    }
-
-    /**
-     * The element group of a list inside an element, or {@code null} when it holds no structures: a repeated group without
-     * an annotation is its own element, the older layout of a list, and a {@code LIST} has one when its element is a
-     * structure.
-     */
-    @Nullable
-    private static GroupType innerElement(GroupType list) {
-        if (list.getLogicalTypeAnnotation() == null && list.isRepetition(Type.Repetition.REPEATED)) {
-            return list;
-        }
-        return structureElement(list);
     }
 }

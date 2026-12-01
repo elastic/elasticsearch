@@ -38,13 +38,15 @@ public class NestedColumnsTests extends ESTestCase {
                     "score",
                     DataType.DOUBLE,
                     "big",
-                    DataType.UNSIGNED_LONG,
-                    "m",
-                    DataType.UNSUPPORTED
+                    DataType.UNSIGNED_LONG
                 ),
                 null
             ),
-            new NestedColumns.NestedColumn("hops", Map.of("host", DataType.KEYWORD), "[hops.links] cannot be read yet"),
+            new NestedColumns.NestedColumn(
+                "hops",
+                Map.of(),
+                "[hops] holds a list at [hops.links] inside its elements; only one level of nesting is supported"
+            ),
             new NestedColumns.NestedColumn("spans", Map.of("id", DataType.INTEGER), null)
         )
     );

@@ -48,7 +48,6 @@ import org.apache.parquet.schema.Types;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
-import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -9248,12 +9247,11 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * A {@code LIST} of structures is a collection with its element's leaves; a {@code LIST} of primitives is a multivalued
-     * column and is not one, and neither is a {@code MAP}; a list inside an element is a multivalued leaf and a map inside an
-     * element is an unsupported leaf, as a map column is an unsupported column; a list of structures inside an element is a
-     * collection of its own at its dotted path, as an index's nested field inside another is, and no leaf of the outer one.
+     * A {@code LIST} of structs is described with its element's fields, a struct's fields dotted; a {@code LIST} of
+     * primitives is a multivalued column and a {@code MAP} an unsupported one, and neither is described. A list of structs
+     * whose element holds another list is unreadable, and that inner list is not described on its own.
      */
-    public void testCollectionsDescribedFromFooter() throws Exception {
+    public void testCollectionsDescribedFromFooter() {
         MessageType schema = MessageTypeParser.parseMessageType("""
             message t {
               required binary id (UTF8);
@@ -9263,10 +9261,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
                   optional group element {
                     optional binary type (UTF8);
                     optional int64 ttl;
-                    optional group flags (LIST) { repeated group list { optional binary element (UTF8); } }
-                    optional group labels (MAP) {
-                      repeated group key_value { required binary key (UTF8); optional binary value (UTF8); }
-                    }
+                    optional group geo { optional double lat; optional double lon; }
                   }
                 }
               }
@@ -9292,22 +9287,211 @@ public class ParquetFormatReaderTests extends ESTestCase {
                     new ParquetCollections.Collection(
                         "answers",
                         List.of(
-                            new ParquetCollections.Leaf("flags", DataType.KEYWORD),
-                            new ParquetCollections.Leaf("labels", DataType.UNSUPPORTED),
+                            new ParquetCollections.Leaf("geo.lat", DataType.DOUBLE),
+                            new ParquetCollections.Leaf("geo.lon", DataType.DOUBLE),
                             new ParquetCollections.Leaf("ttl", DataType.LONG),
                             new ParquetCollections.Leaf("type", DataType.KEYWORD)
                         ),
                         null
                     ),
                     new ParquetCollections.Collection(
-                        "hops.links",
-                        List.of(new ParquetCollections.Leaf("ms", DataType.LONG), new ParquetCollections.Leaf("to", DataType.KEYWORD)),
-                        null
-                    ),
-                    new ParquetCollections.Collection("hops", List.of(new ParquetCollections.Leaf("host", DataType.KEYWORD)), null)
+                        "hops",
+                        List.of(),
+                        "[hops] holds a list at [hops.links] inside its elements; only one level of nesting is supported"
+                    )
                 )
             )
         );
+    }
+
+    /** Any list inside an element, of values or of structs, in either Parquet layout, makes the list unreadable. */
+    public void testListInsideAnElementIsUnreadable() {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message t {
+              optional group a (LIST) { repeated group list { optional group element {
+                optional binary name (UTF8);
+                optional group flags (LIST) { repeated group list { optional binary element (UTF8); } }
+              } } }
+              optional group b (LIST) { repeated group list { optional group element {
+                optional binary name (UTF8);
+                optional group links (LIST) { repeated group list { optional group element { optional binary to (UTF8); } } }
+              } } }
+              optional group c (LIST) { repeated group list { optional group element {
+                optional binary name (UTF8);
+                repeated group parts { optional binary sku (UTF8); optional int64 qty; }
+              } } }
+              optional group d (LIST) { repeated group list { optional group element {
+                optional binary name (UTF8);
+                repeated binary aliases (UTF8);
+              } } }
+              optional group e (LIST) { repeated group list { optional group element {
+                optional binary name (UTF8);
+                optional group meta { optional group tags (LIST) { repeated group list { optional binary element (UTF8); } } }
+              } } }
+            }
+            """);
+        Map<String, String> fields = Map.of("a", "a.flags", "b", "b.links", "c", "c.parts", "d", "d.aliases", "e", "e.meta.tags");
+        List<ParquetCollections.Collection> described = ParquetCollections.describe(schema);
+        assertThat(described.stream().map(ParquetCollections.Collection::path).toList(), equalTo(List.of("a", "b", "c", "d", "e")));
+        for (ParquetCollections.Collection collection : described) {
+            assertThat(collection.leaves(), equalTo(List.of()));
+            assertThat(
+                collection.unreadable(),
+                equalTo(
+                    "["
+                        + collection.path()
+                        + "] holds a list at ["
+                        + fields.get(collection.path())
+                        + "] inside its elements; only one level of nesting is supported"
+                )
+            );
+        }
+    }
+
+    /** A map inside an element makes the list unreadable. */
+    public void testMapInsideAnElementIsUnreadable() {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message t {
+              optional group items (LIST) { repeated group list { optional group element {
+                optional binary name (UTF8);
+                optional group labels (MAP) { repeated group key_value { required binary key (UTF8); optional binary value (UTF8); } }
+              } } }
+            }
+            """);
+        assertThat(
+            ParquetCollections.describe(schema),
+            equalTo(
+                List.of(
+                    new ParquetCollections.Collection(
+                        "items",
+                        List.of(),
+                        "[items] holds a map at [items.labels] inside its elements, which cannot be read"
+                    )
+                )
+            )
+        );
+    }
+
+    /** A field inside an element with no ES|QL type, such as BSON, an interval or a variant, makes the list unreadable. */
+    public void testUntypedFieldInsideAnElementIsUnreadable() {
+        Type bson = Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.bsonType()).named("payload");
+        Type interval = Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY)
+            .length(12)
+            .as(LogicalTypeAnnotation.IntervalLogicalTypeAnnotation.getInstance())
+            .named("payload");
+        Type variant = MessageTypeParser.parseMessageType(
+            "message v { optional group payload (VARIANT(1)) { required binary metadata; required binary value; } }"
+        ).getType("payload");
+        Map<String, Type> payloads = Map.of("x", bson, "y", interval, "z", variant);
+        Types.MessageTypeBuilder message = Types.buildMessage();
+        for (String list : List.of("x", "y", "z")) {
+            message.addField(
+                Types.optionalGroup()
+                    .as(LogicalTypeAnnotation.listType())
+                    .addField(Types.repeatedGroup().addField(Types.optionalGroup().addField(payloads.get(list)).named("element")).named("list"))
+                    .named(list)
+            );
+        }
+        List<ParquetCollections.Collection> described = ParquetCollections.describe(message.named("t"));
+        assertThat(described.stream().map(ParquetCollections.Collection::path).toList(), equalTo(List.of("x", "y", "z")));
+        for (ParquetCollections.Collection collection : described) {
+            assertThat(collection.leaves(), equalTo(List.of()));
+            assertThat(
+                collection.unreadable(),
+                equalTo(
+                    "["
+                        + collection.path()
+                        + "] holds a field of an unsupported type at ["
+                        + collection.path()
+                        + ".payload] inside its elements, which cannot be read"
+                )
+            );
+        }
+    }
+
+    /** The walk stops at the first field that makes the list unreadable, and charges nothing past it. */
+    public void testWalkStopsAtTheFirstUnreadableField() {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message t {
+              optional group items (LIST) { repeated group list { optional group element {
+                optional int64 a;
+                optional group tags (LIST) { repeated group list { optional binary element (UTF8); } }
+                optional int64 b;
+              } } }
+            }
+            """);
+        List<String> visited = new ArrayList<>();
+        ParquetCollections.describe(schema, visited::add, Integer.MAX_VALUE);
+        assertThat(visited, equalTo(List.of("a", "tags")));
+    }
+
+    /**
+     * An element's field is typed as the same field is as a column, by the one mapping both use, for every physical and
+     * logical type a column can have that has an ES|QL type.
+     */
+    public void testElementFieldsAreTypedAsTheirColumns() {
+        List<Type> all = everyColumnType("");
+        List<Type> fields = all.stream().filter(field -> ParquetFormatReader.convertParquetTypeToEsql(field) != DataType.UNSUPPORTED).toList();
+        assertThat(
+            all.stream().filter(field -> fields.contains(field) == false).map(Type::getName).collect(Collectors.toSet()),
+            equalTo(Set.of("bson", "interval"))
+        );
+        MessageType schema = Types.buildMessage()
+            .addField(
+                Types.optionalGroup()
+                    .as(LogicalTypeAnnotation.listType())
+                    .addField(
+                        Types.repeatedGroup()
+                            .addField(Types.optionalGroup().addFields(fields.toArray(Type[]::new)).named("element"))
+                            .named("list")
+                    )
+                    .named("items")
+            )
+            .named("t");
+        List<ParquetCollections.Collection> described = ParquetCollections.describe(schema);
+        assertThat(described.size(), equalTo(1));
+        ParquetCollections.Collection items = described.getFirst();
+        assertThat(items.unreadable(), equalTo(null));
+        Map<String, DataType> leaves = new HashMap<>();
+        for (ParquetCollections.Leaf leaf : items.leaves()) {
+            leaves.put(leaf.name(), leaf.type());
+        }
+        assertThat(leaves.keySet(), equalTo(fields.stream().map(Type::getName).collect(Collectors.toSet())));
+        for (Type field : fields) {
+            assertThat(field.toString(), leaves.get(field.getName()), equalTo(ParquetFormatReader.convertParquetTypeToEsql(field)));
+        }
+        // What the column mapping gives, so the comparison above is not only of the mapping with itself
+        assertThat(leaves.get("dec32"), equalTo(DataType.DOUBLE));
+        assertThat(leaves.get("dec_fixed"), equalTo(DataType.DOUBLE));
+        assertThat(leaves.get("i96"), equalTo(DataType.DATETIME));
+        assertThat(leaves.get("time_ms"), equalTo(DataType.DATETIME));
+        assertThat(leaves.get("time_us"), equalTo(DataType.DATE_NANOS));
+        assertThat(leaves.get("u64"), equalTo(DataType.UNSIGNED_LONG));
+        assertThat(leaves.get("uuid"), equalTo(DataType.KEYWORD));
+    }
+
+    /** A list of structs is described down to the depth the column walk flattens structs to, and not below it. */
+    public void testListBelowTheFlatteningDepthIsNotDescribed() {
+        for (int structs : new int[] { ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH - 1, ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH + 1 }) {
+            Type inner = Types.optionalGroup()
+                .as(LogicalTypeAnnotation.listType())
+                .addField(
+                    Types.repeatedGroup()
+                        .addField(Types.optionalGroup().addField(Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("a")).named("element"))
+                        .named("list")
+                )
+                .named("items");
+            for (int i = structs; i >= 1; i--) {
+                inner = Types.optionalGroup().addField(inner).named("g" + i);
+            }
+            List<ParquetCollections.Collection> described = ParquetCollections.describe(Types.buildMessage().addField(inner).named("t"));
+            if (structs < ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH) {
+                assertThat(described.size(), equalTo(1));
+                assertThat(described.getFirst().path(), endsWith(".items"));
+            } else {
+                assertThat(described, equalTo(List.of()));
+            }
+        }
     }
 
     /** Only a list whose element is a structure is described: a list of lists or of maps is not a list of structures. */
@@ -9400,38 +9584,6 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * A legacy writer repeats a group of fields inside the element directly, without the {@code LIST} annotation. It is a
-     * collection like an annotated one, of its own at its dotted path, and no field of the outer element.
-     */
-    public void testLegacyRepeatedGroupInsideAnElementIsACollection() {
-        MessageType legacy = MessageTypeParser.parseMessageType("""
-            message t {
-              optional group items (LIST) {
-                repeated group list {
-                  optional group element {
-                    optional binary name (UTF8);
-                    repeated group parts { optional binary sku (UTF8); optional int64 qty; }
-                  }
-                }
-              }
-            }
-            """);
-        assertThat(
-            ParquetCollections.describe(legacy),
-            equalTo(
-                List.of(
-                    new ParquetCollections.Collection(
-                        "items.parts",
-                        List.of(new ParquetCollections.Leaf("qty", DataType.LONG), new ParquetCollections.Leaf("sku", DataType.KEYWORD)),
-                        null
-                    ),
-                    new ParquetCollections.Collection("items", List.of(new ParquetCollections.Leaf("name", DataType.KEYWORD)), null)
-                )
-            )
-        );
-    }
-
-    /**
      * A collection is named by its dotted path, so a list of structures whose own name holds a dot is not described,
      * and stays an unsupported column; a struct {@code my} holding a list {@code items} beside it is one collection.
      */
@@ -9448,77 +9600,6 @@ public class ParquetFormatReaderTests extends ESTestCase {
             ParquetCollections.describe(dotted),
             equalTo(List.of(new ParquetCollections.Collection("my.items", List.of(new ParquetCollections.Leaf("b", DataType.LONG)), null)))
         );
-    }
-
-    /**
-     * An element's field is typed as the same field is as a column, by the one mapping both use, for every physical and
-     * logical type a column can have and for a list, a list of lists and a variant. One the reader cannot read, a map among
-     * them, is an unsupported field rather than a missing one, as the same column is an unsupported column. A list of
-     * structures is no field of the element: it is a collection of its own.
-     */
-    public void testElementFieldsAreTypedAsTheirColumns() {
-        List<Type> fields = new ArrayList<>(everyColumnType(""));
-        fields.addAll(everyGroupShape(""));
-        Type map = MessageTypeParser.parseMessageType("""
-            message m { optional group m (MAP) { repeated group key_value { required binary key (UTF8); optional int64 value; } } }
-            """).getType("m");
-        fields.add(map);
-        MessageType schema = Types.buildMessage()
-            .addField(
-                Types.optionalGroup()
-                    .as(LogicalTypeAnnotation.listType())
-                    .addField(
-                        Types.repeatedGroup()
-                            .addField(Types.optionalGroup().addFields(fields.toArray(Type[]::new)).named("element"))
-                            .named("list")
-                    )
-                    .named("items")
-            )
-            .named("t");
-        List<ParquetCollections.Collection> described = ParquetCollections.describe(schema);
-        assertThat(described.stream().map(ParquetCollections.Collection::path).toList(), equalTo(List.of("items.structs", "items")));
-        assertThat(described.getFirst().leaves(), equalTo(List.of(new ParquetCollections.Leaf("a", DataType.LONG))));
-        ParquetCollections.Collection items = described.get(1);
-        assertThat(items.unsupported(), equalTo(null));
-        Map<String, DataType> leaves = new HashMap<>();
-        for (ParquetCollections.Leaf leaf : items.leaves()) {
-            leaves.put(leaf.name(), leaf.type());
-        }
-        List<Type> fieldsOfTheElement = fields.stream().filter(field -> field.getName().equals("structs") == false).toList();
-        assertThat(leaves.keySet(), equalTo(fieldsOfTheElement.stream().map(Type::getName).collect(Collectors.toSet())));
-        for (Type field : fieldsOfTheElement) {
-            assertThat(field.toString(), leaves.get(field.getName()), equalTo(ParquetFormatReader.convertParquetTypeToEsql(field)));
-        }
-        assertThat(leaves.get("m"), equalTo(DataType.UNSUPPORTED));
-        // What the column mapping gives, so the comparison above is not only of the mapping with itself
-        assertThat(leaves.get("dec32"), equalTo(DataType.DOUBLE));
-        assertThat(leaves.get("dec_fixed"), equalTo(DataType.DOUBLE));
-        assertThat(leaves.get("i96"), equalTo(DataType.DATETIME));
-        assertThat(leaves.get("time_ms"), equalTo(DataType.DATETIME));
-        assertThat(leaves.get("time_us"), equalTo(DataType.DATE_NANOS));
-        assertThat(leaves.get("u64"), equalTo(DataType.UNSIGNED_LONG));
-        assertThat(leaves.get("uuid"), equalTo(DataType.KEYWORD));
-        assertThat(leaves.get("bson"), equalTo(DataType.UNSUPPORTED));
-        assertThat(leaves.get("ints"), equalTo(DataType.INTEGER));
-        assertThat(leaves.get("lists"), equalTo(DataType.UNSUPPORTED));
-        assertThat(leaves.get("v"), equalTo(DataType.UNSUPPORTED));
-    }
-
-    /**
-     * One field per group shape an element can hold besides a structure and a map, each named {@code prefix} plus a short
-     * name: a list of primitives, a list of lists, a list of structures and a variant.
-     */
-    static List<Type> everyGroupShape(String prefix) {
-        return MessageTypeParser.parseMessageType(Strings.format("""
-            message g {
-              optional group %1$sints (LIST) { repeated group list { optional int32 element; } }
-              optional group %1$slists (LIST) {
-                repeated group list { optional group element (LIST) { repeated group list { optional int32 element; } } }
-              }
-              optional group %1$sstructs (LIST) { repeated group list { optional group element { optional int64 a; } } }
-              optional group %1$sv (VARIANT(1)) { required binary metadata; required binary value; }
-            }
-            """, prefix)).getFields();
     }
 
     /** One optional field per physical and logical type a column can have, each named {@code prefix} plus a short name. */
@@ -9618,9 +9699,10 @@ public class ParquetFormatReaderTests extends ESTestCase {
             """);
         List<String> visited = new ArrayList<>();
         List<ParquetCollections.Collection> described = ParquetCollections.describe(schema, visited::add, 2);
-        assertThat(described.getFirst().unsupported(), equalTo("[items] holds more than [2] fields in each element, which cannot be read"));
+        assertThat(described.getFirst().unreadable(), equalTo("[items] holds more than [2] fields in each element, which cannot be read"));
+        assertThat(described.getFirst().leaves(), equalTo(List.of()));
         assertThat(visited, equalTo(List.of("a", "b", "c")));
-        assertThat(ParquetCollections.describe(schema, name -> {}, 3).getFirst().unsupported(), equalTo(null));
+        assertThat(ParquetCollections.describe(schema, name -> {}, 3).getFirst().unreadable(), equalTo(null));
     }
 
     /**

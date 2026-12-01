@@ -38,6 +38,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
@@ -182,6 +183,7 @@ import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
@@ -5118,6 +5120,19 @@ public class AnalyzerTests extends ESTestCase {
                     "Mapped types [date_nanos, datetime] of [date_and_date_nanos] cannot be accepted in [date_and_date_nanos::ip]"
                 )
             );
+    }
+
+    // With two groupings of the same name the last wins, so the aggregates refer to it and not to the first (#165753).
+    public void testGroupingTwiceByTheSameNameResolvesToTheLast() {
+        var plan = defaultMapping().query("from test | stats y = count(x) by x = emp_no, x = languages");
+        Aggregate aggregate = plan.collect(Aggregate.class).getFirst();
+        NameId last = as(aggregate.groupings().get(1), Alias.class).id();
+        // Only the references inside y: STATS adds an output reference for each grouping, which would satisfy a check over all of them.
+        Alias y = as(aggregate.aggregates().stream().filter(a -> a.name().equals("y")).findFirst().orElseThrow(), Alias.class);
+        List<NameId> referenced = new ArrayList<>();
+        y.child().forEachDown(ReferenceAttribute.class, reference -> referenced.add(reference.id()));
+        assertThat(referenced.isEmpty(), is(false));
+        assertThat(referenced, everyItem(equalTo(last)));
     }
 
     public void testGroupingOverridesInStats() {

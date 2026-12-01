@@ -79,9 +79,9 @@ public class RelocationOtherNodeShutdownTimeouts {
         if (shareSlotsWithShuttingDownNodes == false || SearchShardRelocations.hasPendingRelocationsOnShuttingDownNodes(state)) {
             return fallbackTimeout();
         }
-        final var deadlineShares = deadlineShares(state, targetNodeId);
+        final var graceDeadlines = graceDeadlines(state, targetNodeId);
         // The latest deadline counts every recovery on the target, so we check it as the worst case
-        if (deadlineShares.isEmpty() || deadlineShares.getFirst().noShardWaitingForRelocationSlot()) {
+        if (graceDeadlines.isEmpty() || graceDeadlines.getFirst().noShardWaitingForRelocationSlot()) {
             // no shutting-down node waits for this target before its deadline, or nobody queues behind anybody: there is nothing to
             // share, so use the plain relocation-with-shutdown timeout.
             return new SearchRecoveryTimeout(
@@ -91,7 +91,7 @@ public class RelocationOtherNodeShutdownTimeouts {
         }
 
         // Use the deadline with the smallest equal share: as a fair heuristic, it is the one this shard is the most likely to delay.
-        final var tightestDeadline = Collections.min(deadlineShares, comparingDouble(DeadlineShare::waitMs));
+        final var tightestDeadline = Collections.min(graceDeadlines, comparingDouble(GraceDeadline::waitMs));
         if (tightestDeadline.remainingMs() == 0) {
             // the warming cap does not free a slot, so the shards of the passed deadline may still be queued for one
             return new SearchRecoveryTimeout(TimeValue.ZERO, TimeoutContext.RELOCATION_SOURCE_NOT_SHUTTING_DOWN_SHUTDOWN_GRACE_ELAPSED);
@@ -110,9 +110,10 @@ public class RelocationOtherNodeShutdownTimeouts {
         );
     }
 
-    /// What each grace deadline leaves to the shards competing for the target, from the latest deadline to the earliest.
+    /// The grace deadlines of the shutting-down nodes, from the latest to the earliest, each with what it leaves to the shards competing
+    /// for the target.
     /// A deadline that has passed leaves nothing: the warming cap does not free a slot, so its shards may still be queued for one.
-    private List<DeadlineShare> deadlineShares(final ClusterState state, final String targetNodeId) {
+    private List<GraceDeadline> graceDeadlines(final ClusterState state, final String targetNodeId) {
         final int recoveriesOnTarget = SearchShardRelocations.countNonCriticalInitializing(state, targetNodeId);
         final int slots = targetRelocationSlotsEstimator.slotsForNonCriticalRecoveries();
         final long now = threadPool.absoluteTimeInMillis();
@@ -120,7 +121,7 @@ public class RelocationOtherNodeShutdownTimeouts {
         final var shardsOfShuttingDownNodes = shardsOfShuttingDownNodes(state, targetNodeId).sorted(
             comparingLong(ShuttingDownNodeShards::graceDeadlineMillis).reversed()
         ).toList();
-        final var deadlineShares = new ArrayList<DeadlineShare>(shardsOfShuttingDownNodes.size());
+        final var graceDeadlines = new ArrayList<GraceDeadline>(shardsOfShuttingDownNodes.size());
         long shardsWithLaterDeadline = 0;
         for (final var nodeShards : shardsOfShuttingDownNodes) {
             final long remainingMs = Math.max(0, nodeShards.graceDeadlineMillis() - now);
@@ -133,10 +134,10 @@ public class RelocationOtherNodeShutdownTimeouts {
             // The recoveries of a deadline are never fewer than the shards of its own node, and there is at least one: they are among the
             // non-critical recoveries on the target, as every relocation is, and only the shards with a later deadline are taken off. So
             // the share, which divides by the recoveries, is well defined. The `max` only guards that, should a state ever break it.
-            deadlineShares.add(new DeadlineShare(remainingMs, Math.max(1, recoveriesOnTarget - shardsWithLaterDeadline), slots));
+            graceDeadlines.add(new GraceDeadline(remainingMs, Math.max(1, recoveriesOnTarget - shardsWithLaterDeadline), slots));
             shardsWithLaterDeadline += nodeShards.relocationsToTarget();
         }
-        return deadlineShares;
+        return graceDeadlines;
     }
 
     private SearchRecoveryTimeout fallbackTimeout() {
@@ -161,10 +162,10 @@ public class RelocationOtherNodeShutdownTimeouts {
     /// before the node's `graceDeadlineMillis`.
     private record ShuttingDownNodeShards(long graceDeadlineMillis, long relocationsToTarget) {}
 
-    /// What one grace deadline leaves to the shards competing for the target: the time left until it, the non-critical recoveries that
-    /// share the target's slots with them, and the slots. The `recoveries` are the shards due by the deadline, this shard, and the other
+    /// A grace deadline of a shutting-down node, with what it leaves to the shards competing for the target: the time left until it, the
+    /// non-critical recoveries that share the target's slots with them, and the slots. The `recoveries` are the shards due by the deadline, this shard, and the other
     /// recoveries on the target, but not the shards with a later deadline.
-    private record DeadlineShare(long remainingMs, long recoveries, long slots) {
+    private record GraceDeadline(long remainingMs, long recoveries, long slots) {
 
         /// The time left per recovery that shares the target's slots with the competing shards. It is what a plan budgets, so that the
         /// other recoveries that finish are taken into account.

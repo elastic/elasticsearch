@@ -9,6 +9,9 @@ package org.elasticsearch.compute.lucene.query;
 
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.SortedDocValues;
+import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
 import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
 
@@ -18,7 +21,7 @@ import java.util.Arrays;
 /**
  * The {@code _tsid}s whose leading {@code prefixBits} bits are in {@code [lower, upper)}.
  */
-public record TsidPrefixRange(int prefixBits, int lower, int upper) {
+public record TsidPrefixRange(int prefixBits, int lower, int upper) implements Writeable {
     public TsidPrefixRange {
         if (prefixBits < 1 || prefixBits >= Integer.SIZE - 1) {
             throw new IllegalArgumentException("prefix bits must be in [1, 30]; got [" + prefixBits + "]");
@@ -26,6 +29,17 @@ public record TsidPrefixRange(int prefixBits, int lower, int upper) {
         if (lower < 0 || lower >= upper || upper > 1 << prefixBits) {
             throw new IllegalArgumentException("invalid range [" + lower + ", " + upper + ") for [" + prefixBits + "] prefix bits");
         }
+    }
+
+    public TsidPrefixRange(StreamInput in) throws IOException {
+        this(in.readVInt(), in.readInt(), in.readInt());
+    }
+
+    @Override
+    public void writeTo(StreamOutput out) throws IOException {
+        out.writeVInt(prefixBits);
+        out.writeInt(lower);
+        out.writeInt(upper);
     }
 
     /**

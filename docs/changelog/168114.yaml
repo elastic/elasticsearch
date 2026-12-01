@@ -1,0 +1,5 @@
+area: "Aggregations, Search"
+issues: []
+pr: 168114
+summary: Add accounting for aggregation allocated bitsets
+type: enhancement

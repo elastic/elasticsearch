@@ -11,8 +11,10 @@ package org.elasticsearch.search.ccs;
 
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse.Cluster;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.store.DirectoryMetrics;
+import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreMetrics;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 
@@ -23,6 +25,11 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 
 public class CrossClusterSearchDirectoryMetricsIT extends AbstractCrossClusterSearchTestCase {
+
+    @Override
+    protected Settings nodeSettings() {
+        return Settings.builder().put(super.nodeSettings()).put(Store.STORE_METRICS_ENABLED_SETTING.getKey(), true).build();
+    }
 
     public void testDirectoryMetricsLocalAndRemoteMinimizeRoundtripsTrue() throws Exception {
         assertStoreBytesRead(true, false);

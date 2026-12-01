@@ -167,7 +167,7 @@ public final class ConstantBytesRefVector extends AbstractVector implements Byte
      * {@link #ramBytesEstimated(BytesRef, long, double)}. For reserving memory before the value is copied.
      */
     public static long ramBytesEstimated(int length, long overestimateThreshold, double overestimateFactor) {
-        long valueBytes = RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + length);
+        long valueBytes = RamUsageEstimator.alignObjectSize((long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + length);
         if (length > overestimateThreshold) {
             valueBytes = Math.round(valueBytes * overestimateFactor);
         }

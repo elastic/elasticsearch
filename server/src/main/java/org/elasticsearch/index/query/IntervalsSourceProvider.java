@@ -39,8 +39,10 @@ import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -58,6 +60,45 @@ import static org.elasticsearch.xcontent.ConstructingObjectParser.optionalConstr
 public abstract class IntervalsSourceProvider implements NamedWriteable, ToXContentFragment {
 
     public abstract IntervalsSource getSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException;
+
+    /**
+     * Builds the source together with the width of every interval it can return, if that width is fixed.
+     * <p>
+     * {@link Disjunction} uses the width to keep alternatives of the same width together. Lucene rewrites a
+     * disjunction under an unordered, ordered or {@code max_gaps} source into one copy of that source per
+     * alternative, so that minimization cannot hide a match of a longer alternative behind a shorter one.
+     * Intervals of the same width can never contain one another, so alternatives that share a fixed width do
+     * not need to be split, and the number of copies drops from the product of the number of alternatives to
+     * the product of the number of distinct widths. This mirrors apache/lucene#17084, which is only available
+     * from Lucene 11.
+     * <p>
+     * Implementations must only report a fixed width when every interval of the source has exactly that width
+     * in every document, including at the start and end of a field. The default reports a variable width.
+     */
+    SizedSource getSizedSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+        return SizedSource.variable(getSource(context, fieldType));
+    }
+
+    /**
+     * An {@link IntervalsSource} together with the width of all of its intervals, or {@link #VARIABLE_WIDTH}
+     * if the width is not fixed. See {@link #getSizedSource}.
+     */
+    record SizedSource(IntervalsSource source, int width) {
+        static final int VARIABLE_WIDTH = -1;
+
+        SizedSource {
+            Objects.requireNonNull(source);
+            assert width > 0 || width == VARIABLE_WIDTH : width;
+        }
+
+        static SizedSource variable(IntervalsSource source) {
+            return new SizedSource(source, VARIABLE_WIDTH);
+        }
+
+        boolean isFixedWidth() {
+            return width != VARIABLE_WIDTH;
+        }
+    }
 
     public abstract void extractFields(Set<String> fields);
 
@@ -168,7 +209,7 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
             this.useField = in.readOptionalString();
         }
 
-        private static IntervalsSource intervals(
+        private static SizedSource intervals(
             TextFamilyFieldType fieldType,
             String text,
             int maxGaps,
@@ -182,11 +223,16 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                     return fieldType.termIntervals(term, context);
                 }
             };
-            return builder.analyzeText(text, maxGaps, ordered);
+            return builder.analyzeTextWithWidth(text, maxGaps, ordered);
         }
 
         @Override
         public IntervalsSource getSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+            return getSizedSource(context, fieldType).source();
+        }
+
+        @Override
+        SizedSource getSizedSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
             NamedAnalyzer analyzer = null;
             if (this.analyzer != null) {
                 analyzer = context.getIndexAnalyzers().get(this.analyzer);
@@ -197,14 +243,15 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
             if (analyzer == null) {
                 analyzer = fieldType.getTextSearchInfo().searchAnalyzer();
             }
-            IntervalsSource source = intervals(fieldType, query, maxGaps, ordered, analyzer, context);
+            SizedSource sized = intervals(fieldType, query, maxGaps, ordered, analyzer, context);
+            IntervalsSource source = sized.source();
             if (useField != null) {
                 source = Intervals.fixField(useField, source);
             }
             if (filter != null) {
-                source = filter.filter(source, context, fieldType);
+                return SizedSource.variable(filter.filter(source, context, fieldType));
             }
-            return source;
+            return new SizedSource(source, sized.width());
         }
 
         @Override
@@ -332,15 +379,55 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
 
         @Override
         public IntervalsSource getSource(SearchExecutionContext ctx, TextFamilyFieldType fieldType) throws IOException {
-            List<IntervalsSource> sources = new ArrayList<>();
+            return getSizedSource(ctx, fieldType).source();
+        }
+
+        @Override
+        SizedSource getSizedSource(SearchExecutionContext ctx, TextFamilyFieldType fieldType) throws IOException {
+            List<SizedSource> sources = new ArrayList<>(subSources.size());
             for (IntervalsSourceProvider provider : subSources) {
-                sources.add(provider.getSource(ctx, fieldType));
+                sources.add(provider.getSizedSource(ctx, fieldType));
             }
-            IntervalsSource source = Intervals.or(sources.toArray(new IntervalsSource[0]));
+            SizedSource source = groupByWidth(sources);
             if (filter == null) {
                 return source;
             }
-            return filter.filter(source, ctx, fieldType);
+            return SizedSource.variable(filter.filter(source.source(), ctx, fieldType));
+        }
+
+        /**
+         * Combines alternatives into a disjunction, keeping alternatives that share a fixed width greater than one
+         * together in a disjunction that Lucene does not split when it is nested in an unordered, ordered or
+         * {@code max_gaps} source. Lucene already keeps alternatives of width one together. See
+         * {@link IntervalsSourceProvider#getSizedSource}.
+         */
+        // TODO: remove the width tracking once we upgrade to Lucene 11, whose disjunctions group alternatives by
+        // IntervalsSource#maxExtent themselves (apache/lucene#17084)
+        static SizedSource groupByWidth(List<SizedSource> alternatives) {
+            Map<Integer, List<IntervalsSource>> fixedByWidth = new LinkedHashMap<>();
+            List<IntervalsSource> others = new ArrayList<>();
+            for (SizedSource alternative : alternatives) {
+                if (alternative.width() > 1) {
+                    fixedByWidth.computeIfAbsent(alternative.width(), w -> new ArrayList<>()).add(alternative.source());
+                } else {
+                    others.add(alternative.source());
+                }
+            }
+            List<IntervalsSource> sources = new ArrayList<>(fixedByWidth.size() + others.size());
+            for (List<IntervalsSource> group : fixedByWidth.values()) {
+                sources.add(group.size() == 1 ? group.get(0) : Intervals.or(false, group));
+            }
+            sources.addAll(others);
+            IntervalsSource source = Intervals.or(sources);
+
+            int width = alternatives.isEmpty() ? SizedSource.VARIABLE_WIDTH : alternatives.get(0).width();
+            for (SizedSource alternative : alternatives) {
+                if (alternative.width() != width) {
+                    width = SizedSource.VARIABLE_WIDTH;
+                    break;
+                }
+            }
+            return new SizedSource(source, width);
         }
 
         @Override
@@ -443,15 +530,28 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
 
         @Override
         public IntervalsSource getSource(SearchExecutionContext ctx, TextFamilyFieldType fieldType) throws IOException {
-            List<IntervalsSource> ss = new ArrayList<>();
+            return getSizedSource(ctx, fieldType).source();
+        }
+
+        @Override
+        SizedSource getSizedSource(SearchExecutionContext ctx, TextFamilyFieldType fieldType) throws IOException {
+            List<IntervalsSource> ss = new ArrayList<>(subSources.size());
+            // an ordered combination without gaps is a block of its sub-sources, so its width is their sum
+            long width = 0;
             for (IntervalsSourceProvider provider : subSources) {
-                ss.add(provider.getSource(ctx, fieldType));
+                SizedSource sized = provider.getSizedSource(ctx, fieldType);
+                ss.add(sized.source());
+                width = sized.isFixedWidth() && width >= 0 ? width + sized.width() : SizedSource.VARIABLE_WIDTH;
             }
             IntervalsSource source = IntervalBuilder.combineSources(ss, maxGaps, ordered);
             if (filter != null) {
-                return filter.filter(source, ctx, fieldType);
+                return SizedSource.variable(filter.filter(source, ctx, fieldType));
             }
-            return source;
+            boolean isBlock = ss.size() == 1 || (ss.size() > 1 && ordered && maxGaps == 0);
+            if (isBlock == false || width <= 0 || width > Integer.MAX_VALUE) {
+                return SizedSource.variable(source);
+            }
+            return new SizedSource(source, (int) width);
         }
 
         @Override
@@ -588,6 +688,12 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
             return source;
         }
 
+        /** Matches single terms, so every interval spans exactly one position. */
+        @Override
+        SizedSource getSizedSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+            return new SizedSource(getSource(context, fieldType), 1);
+        }
+
         @Override
         public void extractFields(Set<String> fields) {
             if (useField != null) {
@@ -705,6 +811,12 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 source = Intervals.fixField(useField, source);
             }
             return source;
+        }
+
+        /** Matches single terms, so every interval spans exactly one position. */
+        @Override
+        SizedSource getSizedSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+            return new SizedSource(getSource(context, fieldType), 1);
         }
 
         @Override
@@ -834,6 +946,12 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 source = Intervals.fixField(useField, source);
             }
             return source;
+        }
+
+        /** Matches single terms, so every interval spans exactly one position. */
+        @Override
+        SizedSource getSizedSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+            return new SizedSource(getSource(context, fieldType), 1);
         }
 
         @Override
@@ -972,6 +1090,12 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 source = Intervals.fixField(useField, source);
             }
             return source;
+        }
+
+        /** Matches single terms, so every interval spans exactly one position. */
+        @Override
+        SizedSource getSizedSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+            return new SizedSource(getSource(context, fieldType), 1);
         }
 
         @Override
@@ -1133,6 +1257,12 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 source = Intervals.fixField(useField, source);
             }
             return source;
+        }
+
+        /** Matches single terms, so every interval spans exactly one position. */
+        @Override
+        SizedSource getSizedSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
+            return new SizedSource(getSource(context, fieldType), 1);
         }
 
         @Override

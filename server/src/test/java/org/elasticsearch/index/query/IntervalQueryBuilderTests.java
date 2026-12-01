@@ -34,6 +34,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.Fuzziness;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.mapper.MapperService;
+import org.elasticsearch.index.mapper.TextFamilyFieldType;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.script.Script;
 import org.elasticsearch.script.ScriptContext;
@@ -1261,5 +1262,118 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
             builder1.toQuery(createSearchExecutionContext());
         });
         assertEquals("Either [gte] or [gt], one of them must be provided", exc.getCause().getMessage());
+    }
+
+    /**
+     * A proximity search over two lists of alternatives, as generated for {@code A near10 B}. Lucene splits the
+     * {@code any_of} lists under {@code max_gaps} into one source per combination of groups. Alternatives with the
+     * same fixed width share a group, so we expect one source per combination of widths, here 3 x 3 rather than
+     * the 3 x 7 sources we get when every multi-term alternative is a group of its own.
+     */
+    public void testFixedWidthAlternativesAreGrouped() throws IOException {
+        String json = Strings.format("""
+            {
+              "intervals": {
+                "%s": {
+                  "all_of": {
+                    "ordered": false,
+                    "max_gaps": 9,
+                    "intervals": [
+                      { "any_of": { "intervals": [
+                        { "match": { "query": "recordkeep" } },
+                        { "all_of": { "ordered": true, "max_gaps": 0, "intervals": [
+                          { "match": { "query": "record" } },
+                          { "prefix": { "prefix": "keep" } } ] } },
+                        { "match": { "query": "separately managed account", "max_gaps": 0, "ordered": true } },
+                        { "prefix": { "prefix": "annuit" } },
+                        { "prefix": { "prefix": "rollover" } } ] } },
+                      { "any_of": { "intervals": [
+                        { "match": { "query": "federal court", "max_gaps": 0, "ordered": true } },
+                        { "match": { "query": "district court", "max_gaps": 0, "ordered": true } },
+                        { "match": { "query": "appeals court", "max_gaps": 0, "ordered": true } },
+                        { "match": { "query": "administrative law judge", "max_gaps": 0, "ordered": true } },
+                        { "match": { "query": "tribunal" } },
+                        { "match": { "query": "arbitration panel", "max_gaps": 0, "ordered": true } },
+                        { "match": { "query": "supervisory review", "max_gaps": 0, "ordered": true } } ] } }
+                    ]
+                  }
+                }
+              }
+            }""", TEXT_FIELD_NAME);
+        IntervalQueryBuilder builder = (IntervalQueryBuilder) parseQuery(json);
+        SearchExecutionContext context = createSearchExecutionContext();
+        IntervalsSource source = builder.getSourceProvider().getSource(context, textFieldType(context));
+        assertEquals(9, source.pullUpDisjunctions().size());
+
+        int maxClauseCount = IndexSearcher.getMaxClauseCount();
+        IntervalsSource recordKeep = Intervals.phrase(Intervals.term("record"), Intervals.prefix(new BytesRef("keep"), maxClauseCount));
+        IntervalsSource expected = Intervals.maxgaps(
+            9,
+            Intervals.unordered(
+                Intervals.or(
+                    recordKeep,
+                    Intervals.phrase("separately", "managed", "account"),
+                    Intervals.term("recordkeep"),
+                    Intervals.prefix(new BytesRef("annuit"), maxClauseCount),
+                    Intervals.prefix(new BytesRef("rollover"), maxClauseCount)
+                ),
+                Intervals.or(
+                    Intervals.or(
+                        false,
+                        Intervals.phrase("federal", "court"),
+                        Intervals.phrase("district", "court"),
+                        Intervals.phrase("appeals", "court"),
+                        Intervals.phrase("arbitration", "panel"),
+                        Intervals.phrase("supervisory", "review")
+                    ),
+                    Intervals.phrase("administrative", "law", "judge"),
+                    Intervals.term("tribunal")
+                )
+            )
+        );
+        assertEquals(expectedQuery(TEXT_FIELD_NAME, expected), builder.toQuery(context));
+    }
+
+    public void testSizedSourceWidths() throws IOException {
+        int variable = IntervalsSourceProvider.SizedSource.VARIABLE_WIDTH;
+        assertEquals(1, width(new IntervalsSourceProvider.Match("hello", -1, false, null, null, null)));
+        assertEquals(2, width(new IntervalsSourceProvider.Match("hello world", 0, true, null, null, null)));
+        assertEquals(variable, width(new IntervalsSourceProvider.Match("hello world", -1, true, null, null, null)));
+        assertEquals(variable, width(new IntervalsSourceProvider.Match("hello world", 0, false, null, null, null)));
+        IntervalsSourceProvider.IntervalFilter filter = new IntervalsSourceProvider.IntervalFilter(
+            new IntervalsSourceProvider.Match("hello", -1, false, null, null, null),
+            "containing"
+        );
+        assertEquals(variable, width(new IntervalsSourceProvider.Match("hello world", 0, true, null, filter, null)));
+
+        assertEquals(1, width(new IntervalsSourceProvider.Prefix("hel", null, null)));
+        assertEquals(1, width(new IntervalsSourceProvider.Wildcard("h?llo", null, null)));
+        assertEquals(1, width(new IntervalsSourceProvider.Regexp("hel.*", null, null)));
+        assertEquals(1, width(new IntervalsSourceProvider.Fuzzy("hello", 0, true, Fuzziness.AUTO, null, null)));
+        assertEquals(1, width(new IntervalsSourceProvider.Range("a", "b", true, true, null, null)));
+
+        IntervalsSourceProvider hello = new IntervalsSourceProvider.Match("hello", -1, false, null, null, null);
+        IntervalsSourceProvider helloWorld = new IntervalsSourceProvider.Match("hello world", 0, true, null, null, null);
+        IntervalsSourceProvider prefix = new IntervalsSourceProvider.Prefix("wor", null, null);
+        assertEquals(3, width(new IntervalsSourceProvider.Combine(List.of(helloWorld, prefix), true, 0, null)));
+        assertEquals(2, width(new IntervalsSourceProvider.Combine(List.of(helloWorld), false, 5, null)));
+        assertEquals(variable, width(new IntervalsSourceProvider.Combine(List.of(helloWorld, prefix), true, 1, null)));
+        assertEquals(variable, width(new IntervalsSourceProvider.Combine(List.of(helloWorld, prefix), false, 0, null)));
+        assertEquals(variable, width(new IntervalsSourceProvider.Combine(List.of(helloWorld, prefix), true, 0, filter)));
+
+        assertEquals(1, width(new IntervalsSourceProvider.Disjunction(List.of(hello, prefix), null)));
+        IntervalsSourceProvider goodbyeWorld = new IntervalsSourceProvider.Match("goodbye world", 0, true, null, null, null);
+        assertEquals(2, width(new IntervalsSourceProvider.Disjunction(List.of(helloWorld, goodbyeWorld), null)));
+        assertEquals(variable, width(new IntervalsSourceProvider.Disjunction(List.of(helloWorld, hello), null)));
+        assertEquals(variable, width(new IntervalsSourceProvider.Disjunction(List.of(helloWorld, goodbyeWorld), filter)));
+    }
+
+    private int width(IntervalsSourceProvider provider) throws IOException {
+        SearchExecutionContext context = createSearchExecutionContext();
+        return provider.getSizedSource(context, textFieldType(context)).width();
+    }
+
+    private static TextFamilyFieldType textFieldType(SearchExecutionContext context) {
+        return (TextFamilyFieldType) context.getFieldType(TEXT_FIELD_NAME);
     }
 }

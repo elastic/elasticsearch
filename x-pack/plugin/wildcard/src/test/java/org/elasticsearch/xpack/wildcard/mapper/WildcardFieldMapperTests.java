@@ -824,6 +824,45 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         });
     }
 
+    /**
+     * Index analysis folds a supplementary character that is not a letter or digit into two characters, so ngrams and short
+     * fragments containing one have a different length than the characters they are made of.
+     */
+    public void testSupplementaryNonLettersSearchResultsVersusKeywordField() throws IOException {
+        List<Integer> alphabet = List.of((int) 'a', (int) 'B', (int) ' ', 0x1F600, 0x1F680);
+        List<String> values = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            values.add(randomString(alphabet, between(1, 8)));
+        }
+        withIndex(values, randomBoolean(), (searcher, wc) -> {
+            MappedFieldType kw = keywordFieldType.fieldType();
+            for (int i = 0; i < 100; i++) {
+                String text = randomFrom(values);
+                String prefix = text.substring(0, text.offsetByCodePoints(0, between(1, text.codePointCount(0, text.length()))));
+                assertSameHits(searcher, kw.termQuery(text, MOCK_CONTEXT), wc.termQuery(text, MOCK_CONTEXT));
+                assertSameHits(
+                    searcher,
+                    kw.prefixQuery(prefix, null, false, MOCK_CONTEXT),
+                    wc.prefixQuery(prefix, null, false, MOCK_CONTEXT)
+                );
+                assertSameHits(
+                    searcher,
+                    kw.wildcardQuery("*" + prefix + "*", null, false, MOCK_CONTEXT),
+                    wc.wildcardQuery("*" + prefix + "*", null, false, MOCK_CONTEXT)
+                );
+                String regexp = ".*\"" + prefix + "\".*";
+                assertSameHits(
+                    searcher,
+                    kw.regexpQuery(regexp, RegExp.ALL, 0, 20000, null, MOCK_CONTEXT),
+                    wc.regexpQuery(regexp, RegExp.ALL, 0, 20000, null, MOCK_CONTEXT)
+                );
+                for (Query[] queries : caseInsensitiveQueries(wc, text)) {
+                    assertSameHits(searcher, queries[0], queries[1]);
+                }
+            }
+        });
+    }
+
     /** Pairs of keyword and wildcard field queries, of each case-insensitive query type, built from the given text. */
     private List<Query[]> caseInsensitiveQueries(MappedFieldType wc, String text) {
         int[] codePoints = text.codePoints().toArray();

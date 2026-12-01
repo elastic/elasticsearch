@@ -839,7 +839,10 @@ public class WildcardFieldMapper extends FieldMapper {
 
             if (foundTokens == 0 && fragment.length() > 0) {
                 // fragment must have been less than NGRAM_SIZE - add a placeholder which may be used in a prefix query e.g. ab*
-                tokens.add(normalizeFragment(fragment));
+                String placeholder = normalizeFragment(fragment);
+                if (isFullNgram(placeholder) == false) {
+                    tokens.add(placeholder);
+                }
             }
         }
 
@@ -993,7 +996,8 @@ public class WildcardFieldMapper extends FieldMapper {
                 }
                 List<Set<String>> charForms = fragment.codePoints().mapToObj(this::forms).toList();
                 if (charForms.size() < NGRAM_SIZE) {
-                    tokens.add(ngramForms(charForms));
+                    Set<String> forms = ngramForms(charForms);
+                    tokens.add(forms.stream().anyMatch(WildcardFieldType::isFullNgram) ? Set.of() : forms);
                 } else {
                     for (int i = 0; i + NGRAM_SIZE <= charForms.size(); i++) {
                         tokens.add(ngramForms(charForms.subList(i, i + NGRAM_SIZE)));
@@ -1034,7 +1038,7 @@ public class WildcardFieldMapper extends FieldMapper {
                 bqBuilder.add(new BooleanClause(Queries.ALL_DOCS_INSTANCE, occur));
             } else if (forms.size() == 1) {
                 addClause(forms.iterator().next(), bqBuilder, occur);
-            } else if (forms.stream().allMatch(form -> form.codePointCount(0, form.length()) == NGRAM_SIZE)) {
+            } else if (forms.stream().allMatch(WildcardFieldType::isFullNgram)) {
                 List<BytesRef> terms = forms.stream().map(BytesRef::new).toList();
                 bqBuilder.add(new BooleanClause(new TermInSetQuery(name(), terms), occur));
             } else {
@@ -1046,8 +1050,14 @@ public class WildcardFieldMapper extends FieldMapper {
             }
         }
 
+        /**
+         * A true ngram always folds to NGRAM_SIZE or more code points
+         */
+        private static boolean isFullNgram(String token) {
+            return token.codePointCount(0, token.length()) >= NGRAM_SIZE;
+        }
+
         private void addClause(String token, BooleanQuery.Builder bqBuilder, Occur occur) {
-            assert token.codePointCount(0, token.length()) <= NGRAM_SIZE;
             int tokenSize = token.codePointCount(0, token.length());
             if (tokenSize < 2 || token.equals(WildcardFieldMapper.TOKEN_END_STRING)) {
                 // there's something concrete to be searched but it's too short
@@ -1055,7 +1065,7 @@ public class WildcardFieldMapper extends FieldMapper {
                 bqBuilder.add(new BooleanClause(Queries.ALL_DOCS_INSTANCE, occur));
                 return;
             }
-            if (tokenSize == NGRAM_SIZE) {
+            if (tokenSize >= NGRAM_SIZE) {
                 TermQuery tq = new TermQuery(new Term(name(), token));
                 bqBuilder.add(new BooleanClause(tq, occur));
             } else {
@@ -1105,8 +1115,7 @@ public class WildcardFieldMapper extends FieldMapper {
                         if (tokenSize < 2 || token.equals(WildcardFieldMapper.TOKEN_END_STRING)) {
                             continue;
                         }
-
-                        if (tokenSize == NGRAM_SIZE) {
+                        if (tokenSize >= NGRAM_SIZE) {
                             TermQuery tq = new TermQuery(new Term(name(), token));
                             bqBuilder.add(new BooleanClause(tq, Occur.FILTER));
                         } else {

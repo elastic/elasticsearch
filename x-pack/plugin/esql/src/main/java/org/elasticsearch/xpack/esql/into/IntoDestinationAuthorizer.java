@@ -51,9 +51,9 @@ public interface IntoDestinationAuthorizer {
      * <p>
      * The privilege to create the destination is not an action that can be sent through the filter, since the action that creates an
      * index does exactly that. It is asked for as the privileges of the caller instead, which is the same decision that the bulk
-     * would get. It is not asked when the request carries no authentication, which is how a node without security shows, where there is nobody to deny: with
-     * security every request that reaches here has been authenticated, and the setting that enables it cannot tell, since it is on
-     * by default whether or not the security plugin is installed.
+     * would get. It is not asked when the request carries no authentication, which is how a node without security shows, where there
+     * is nobody to deny: with security every request that reaches here has been authenticated, and the setting that enables it cannot
+     * tell, since it is on by default whether or not the security plugin is installed.
      */
     static IntoDestinationAuthorizer create(Client client, Executor executor) {
         return (destination, createsDestination, listener) -> {

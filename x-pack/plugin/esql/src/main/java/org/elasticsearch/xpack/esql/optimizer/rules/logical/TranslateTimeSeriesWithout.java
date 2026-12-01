@@ -78,8 +78,9 @@ public final class TranslateTimeSeriesWithout extends AnalyzerRules.Parameterize
 
         for (Expression grouping : aggregate.groupings()) {
             if (Alias.unwrap(grouping) instanceof TimeSeriesWithout fn) {
-                if (fn.children().stream().anyMatch(AnyParam.class::isInstance)) {
-                    // Lowering would turn the marker into the name of an excluded field. Leave it in the plan so the verifier reports it.
+                if (fn.children().stream().anyMatch(child -> child.anyMatch(AnyParam.class::isInstance))) {
+                    // Lowering would silently drop the marker, as it is not an attribute, wherever it is in the argument.
+                    // Leave it in the plan so the verifier reports it.
                     newGroupings.add(grouping);
                     continue;
                 }

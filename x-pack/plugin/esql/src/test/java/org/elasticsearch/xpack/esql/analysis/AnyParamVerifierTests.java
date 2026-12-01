@@ -249,7 +249,7 @@ public class AnyParamVerifierTests extends ESTestCase {
         );
     }
 
-    /** Lowering the {@code WITHOUT} must not turn the marker into the name of an excluded field: it has to stay to be reported. */
+    /** Lowering the {@code WITHOUT} must not drop the marker, wherever it is in the arguments: it has to stay to be reported. */
     public void testMarkerInTimeSeriesWithoutIsReported() {
         TestAnalyzer analyzer = EsqlTestUtils.analyzer().addK8s().stripErrorPrefix(true);
         analyzer.error(
@@ -265,6 +265,16 @@ public class AnyParamVerifierTests extends ESTestCase {
         analyzer.error(
             "TS k8s | STATS m = MAX(network.cost) BY d = WITHOUT(pod, ?x)",
             containsString(anyMessage("?x", "here")),
+            new QueryParams(List.of(paramAsConstant("x", ANY)))
+        );
+        analyzer.error(
+            "TS k8s | STATS m = MAX(network.cost) BY WITHOUT(TO_LOWER(?x))",
+            containsString(anyMessage("?x", "here")),
+            new QueryParams(List.of(paramAsConstant("x", ANY)))
+        );
+        analyzer.error(
+            "TS k8s | STATS m = MAX(network.cost) BY WITHOUT(pod, CONCAT(??x, \"a\"))",
+            containsString(anyMessage("??x", "here")),
             new QueryParams(List.of(paramAsConstant("x", ANY)))
         );
     }

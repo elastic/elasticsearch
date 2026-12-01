@@ -312,10 +312,11 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
         Map<String, String> historyUUIDs = new HashMap<>();
         Map<String, FileInfo> files = new HashMap<>();
         // Every snapshot lists the names of all its files and most of them are shared with other snapshots of the same shard, so we
-        // deduplicate the names to avoid having a separate copy of the same `String` file name. To deduplicate, we re-use the
-        // `fileInfo.name()` that we got when parsing the `files` table, but if we end up parsing the `snapshots` object first we use
-        // this map here to avoid duplicating file names.
-        Map<String, String> fileNamesSeenBeforeFileTable = new HashMap<>();
+        // deduplicate the names to avoid having separate copies of the same `String` file name. To deduplicate, we reuse the
+        // `fileInfo.name()` that we got when parsing the `files` array.
+        // However, if the `snapshots` object comes before the `files` array, `files` is still empty when we parse the snapshots,
+        // so we fall back to this map, which keeps the first copy of each name.
+        Map<String, String> fallbackFileNames = new HashMap<>();
         XContentParserUtils.ensureExpectedToken(XContentParser.Token.START_OBJECT, token, parser);
         String currentFieldName;
         while ((currentFieldName = parser.nextFieldName()) != null) {
@@ -345,10 +346,10 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
                                         final String name = p.text();
                                         final FileInfo fileInfo = files.get(name);
                                         return fileInfo != null
-                                            // we have already got the name when we parsed the `files` table, so return that
+                                            // we already got the name when we parsed the `files` array, so reuse it
                                             ? fileInfo.name()
-                                            // we parse the `snapshots` object first, so store the creeated name
-                                            : fileNamesSeenBeforeFileTable.computeIfAbsent(name, Function.identity());
+                                            // the `files` array has not been parsed yet, so keep the first copy of the name
+                                            : fallbackFileNames.computeIfAbsent(name, Function.identity());
                                     })));
                                 }
                             } else if (Fields.SHARD_STATE_ID.equals(currentFieldName)) {
@@ -372,8 +373,10 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
                     assert INTEGRITY_ASSERTIONS_ENABLED == false : exception;
                     throw exception;
                 }
-                // we keep a single `String` per file name
-                assert file == fileInfo.name() || file == fileNamesSeenBeforeFileTable.get(file)
+
+                // all snapshots that list a file share the same `String` for its name, either the name of its `FileInfo`
+                // if the `files` array was parsed first, otherwise the one in `fallbackFileNames`
+                assert file == fileInfo.name() || file == fallbackFileNames.get(file)
                     : "file name [" + file + "] not deduplicated";
                 fileInfosBuilder.add(fileInfo);
             }

@@ -5640,24 +5640,31 @@ public class VerifierTests extends AnalyzerTestCase {
         assertDedupRejectsLikeLimitBy(unsupportedInEverySubqueryAnalyzer(), "FROM role_conflict | KEEP x", "x");
     }
 
-    public void testDedupRejectsColumnOfUnsupportedAndNullSubqueriesLikeLimitBy() {
+    public void testDedupIgnoresColumnOfUnsupportedAndNullSubqueries() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
         assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        assertDedupRejectsLikeLimitBy(
-            unsupportedInEverySubqueryAnalyzer(),
-            "FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name)",
-            "x"
+        unsupportedInEverySubqueryAnalyzer().query(
+            "FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name) | DEDUP"
         );
     }
 
-    public void testDedupRejectsTimeSeriesRoleConflictMergedWithNullSubqueryLikeLimitBy() {
+    public void testDedupRejectsUnionTypeColumnBeforeUnsupportedSubqueryLikeLimitBy() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
         assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        assertDedupRejectsLikeLimitBy(
-            unsupportedInEverySubqueryAnalyzer(),
-            "FROM (FROM role_conflict | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name)",
-            "x"
+        assertDedupRejectsLikeLimitBy(unsupportedInEverySubqueryAnalyzer(), "FROM (FROM ints_longs | KEEP x), (FROM ranges | KEEP x)", "x");
+    }
+
+    public void testDedupIgnoresColumnEqlCannotExtract() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+        Map<String, EsField> mapping = Map.of(
+            "name",
+            new EsField("name", KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE),
+            "ts_nanos",
+            new EsField("ts_nanos", DataType.DATE_NANOS, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
         );
+        analyzer().addIndex("eql_unconv", IndexResolution.valid(EsIndexGenerator.esIndex("eql_unconv", mapping)))
+            .query("EQL eql_unconv \"process where true\" | DEDUP");
     }
 
     /**
@@ -5689,12 +5696,18 @@ public class VerifierTests extends AnalyzerTestCase {
 
     /**
      * Indices where {@code x} is unsupported in every one: a plain unsupported type in {@code ranges} and {@code other_ranges},
-     * and a time-series role conflict in {@code role_conflict}.
+     * a union of {@code integer} and {@code long} in {@code ints_longs}, and a time-series role conflict in {@code role_conflict}.
      */
     private TestAnalyzer unsupportedInEverySubqueryAnalyzer() {
         EsField name = new EsField("name", KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
         Map<String, EsField> ranges = Map.of("x", new UnsupportedEsField("x", List.of("ip_range")), "name", name);
         Map<String, EsField> otherRanges = Map.of("x", new UnsupportedEsField("x", List.of("integer_range")), "name", name);
+        Map<String, EsField> intsLongs = Map.of(
+            "x",
+            new InvalidMappedField("x", new TreeMap<>(Map.of("integer", Set.of("ints"), "long", Set.of("longs")))),
+            "name",
+            name
+        );
         Map<String, EsField> roleConflict = Map.of(
             "x",
             new InvalidMappedTsField("x", "Cannot use field [x], it is a dimension in [test1] and a metric in [test2]"),
@@ -5703,6 +5716,7 @@ public class VerifierTests extends AnalyzerTestCase {
         );
         return analyzer().addIndex("ranges", IndexResolution.valid(EsIndexGenerator.esIndex("ranges", ranges)))
             .addIndex("other_ranges", IndexResolution.valid(EsIndexGenerator.esIndex("other_ranges", otherRanges)))
+            .addIndex("ints_longs", IndexResolution.valid(EsIndexGenerator.esIndex("ints_longs", intsLongs)))
             .addIndex("role_conflict", IndexResolution.valid(EsIndexGenerator.esIndex("role_conflict", roleConflict)))
             .stripErrorPrefix(true);
     }

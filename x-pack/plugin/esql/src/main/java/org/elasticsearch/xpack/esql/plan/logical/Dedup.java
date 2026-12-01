@@ -76,21 +76,37 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
     /**
      * The columns DEDUP compares, each checked as if it were listed in {@code LIMIT 1 BY}. Synthetic attributes
      * (e.g. union-type conversions pushed into UnionAll branches) are dropped before the final output, so the user
-     * never dedups on them. A column of an unsupported type is always null, so it cannot tell rows apart and is
-     * ignored. Any other {@link UnsupportedAttribute} carries its own error, such as a union-type column (one with
-     * different types across the indices or subqueries it is read from) or a time-series role conflict, so it is a
-     * key and fails verification like it does in {@code LIMIT 1 BY}. The {@code _unmapped_fields} column that
-     * {@code LOAD_ALL} adds is a key like any other: rows that differ only in unmapped fields are different rows.
-     * {@code _doc} is internal and implicitly dropped.
+     * never dedups on them. A column of a type ES|QL (or {@code EQL}) does not support is always null, so it cannot
+     * tell rows apart and is ignored. A type conflict, such as a union-type column (one with different types across
+     * the indices or subqueries it is read from) or a time-series role conflict, has values, so it is a key and fails
+     * verification like it does in {@code LIMIT 1 BY}. The {@code _unmapped_fields} column that {@code LOAD_ALL}
+     * adds is a key like any other: rows that differ only in unmapped fields are different rows. {@code _doc} is
+     * internal and implicitly dropped.
      */
     private static boolean isDedupKey(Attribute attr) {
         if (attr.dataType() == DataType.DOC_DATA_TYPE || attr.synthetic()) {
             return false;
         }
         if (attr instanceof UnsupportedAttribute ua) {
-            return ua.hasCustomMessage();
+            return isTypeConflict(ua);
         }
         return true;
+    }
+
+    /**
+     * A type conflict carries its own error and either no original types (a time-series role conflict) or more than
+     * one, at least one of them supported (a union type). A column whose every type is {@code unsupported} or
+     * {@code null}, such as one merged from subqueries that only supply it as unsupported or {@code null}, is always null.
+     */
+    private static boolean isTypeConflict(UnsupportedAttribute ua) {
+        if (ua.hasCustomMessage() == false) {
+            return false;
+        }
+        List<String> types = ua.originalTypes();
+        return types.isEmpty()
+            || (types.size() > 1
+                && types.stream()
+                    .anyMatch(t -> t.equals(DataType.UNSUPPORTED.typeName()) == false && t.equals(DataType.NULL.typeName()) == false));
     }
 
     @Override

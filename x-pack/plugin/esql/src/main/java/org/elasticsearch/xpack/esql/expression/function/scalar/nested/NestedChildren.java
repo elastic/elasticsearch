@@ -63,6 +63,9 @@ public final class NestedChildren implements Releasable {
 
     private static final int MIN_BUFFER_ROWS = 16;
 
+    /** Rows an {@link Expansion} takes between checks for cancellation, as {@link #read} checks once per {@link #PAGE_SIZE} children. */
+    private static final int CANCELLATION_CHECK_ROWS = PAGE_SIZE;
+
     /**
      * One shard's filters selecting parents and the children of this nested field, both {@code null} where it is not mapped.
      */
@@ -640,6 +643,9 @@ public final class NestedChildren implements Releasable {
             nextRow = 0;
             try {
                 while (rows < maxRows && parent < parents.getPositionCount()) {
+                    if (rows > 0 && rows % CANCELLATION_CHECK_ROWS == 0) {
+                        context.checkForEarlyTermination();
+                    }
                     if (entered == false) {
                         enter();
                     }

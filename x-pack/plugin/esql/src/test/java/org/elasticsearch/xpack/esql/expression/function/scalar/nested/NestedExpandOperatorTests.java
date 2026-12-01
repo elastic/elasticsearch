@@ -33,6 +33,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -348,6 +349,27 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
 
     private NestedChildren.Factory childrenWithoutColumns() {
         return NestedChildren.factory(shards(), "items", List.of(), List.of(), List.of(), PlannerSettings.DEFAULTS, EsqlTestUtils.TEST_CFG);
+    }
+
+    public void testCancellationIsCheckedWhileOneCallTakesManyRows() {
+        assumeTrue("the input needs more than 1024 rows", parentsPerSegment() * shardCount() >= 700);
+        var context = driverContext();
+        AtomicInteger checks = new AtomicInteger();
+        context.initializeEarlyTerminationChecker(() -> {
+            if (checks.incrementAndGet() == 2) {
+                throw new TaskCancelledException("cancelled");
+            }
+        });
+        Page page = parents(context.blockFactory(), 0, 700);
+        DocVector docs = page.<DocBlock>getBlock(0).asVector();
+        try (NestedChildren children = childrenWithoutColumns().get(context)) {
+            try (NestedChildren.Expansion expansion = children.expand(docs, 100_000)) {
+                expectThrows(TaskCancelledException.class, expansion::next);
+            }
+        }
+        page.releaseBlocks();
+        assertThat(checks.get(), equalTo(2));
+        assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 
     public void testFactoryRejectsNonPositivePageSize() {

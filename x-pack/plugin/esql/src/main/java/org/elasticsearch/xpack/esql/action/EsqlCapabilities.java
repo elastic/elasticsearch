@@ -1242,6 +1242,11 @@ public class EsqlCapabilities {
         JOIN_ON_SUBQUERY(Build.current().isSnapshot()),
 
         /**
+         * {@code INNER JOIN} on a subquery, as in {@code FROM a | INNER JOIN (FROM b | ...) ON key}.
+         */
+        INNER_JOIN_ON_SUBQUERY(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
          */
         LOOKUP_JOIN_TEXT(JOIN_LOOKUP_V12.isEnabled()),
@@ -4734,6 +4739,12 @@ public class EsqlCapabilities {
         NAMED_SUBQUERY_LET_METADATA_CLASS_AND_NAME,
 
         /**
+         * A {@code LET} named subquery that is declared but never referenced is analyzed like a referenced one and gets a
+         * warning, instead of failing the query.
+         */
+        NAMED_SUBQUERY_LET_UNREFERENCED_WARNING,
+
+        /**
          * {@code DESCRIBE} returns one row per input column with its role, origin, metric type and unit.
          */
         DESCRIBE_COMMAND,
@@ -5179,6 +5190,14 @@ public class EsqlCapabilities {
          * without the position of the call.
          */
         UNION_TYPES_CONVERSION_WITH_BASE,
+
+        /**
+         * A warning when a query names a new column with a leading {@code _}, e.g. {@code EVAL _x = 1}, and when a view
+         * definition that does so is stored. Such names are reserved for internal columns like {@code _index}, {@code _score}
+         * or {@code _fork}. Only the test of the warning itself requires this: other tests allow the warning, so they keep
+         * running against nodes that don't emit it.
+         */
+        WARN_UNDERSCORE_COLUMN_NAMES,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

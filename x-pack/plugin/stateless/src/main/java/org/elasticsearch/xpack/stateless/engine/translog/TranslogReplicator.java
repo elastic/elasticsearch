@@ -377,9 +377,7 @@ public class TranslogReplicator extends AbstractLifecycleComponent {
 
     public void unregister(ShardId shardId) {
         var unregistered = shardSyncStates.remove(shardId);
-        if (unregistered == null) {
-            // The shard is registered when its recovery starts, so it was closed before its recovery started.
-            logger.debug(() -> format("shard %s was not registered with translog replicator", shardId));
+        if (unregistered == null) { // can happen if the shard was closed before its recovery started.
             return;
         }
         logger.debug(() -> format("shard %s unregistered with translog replicator", shardId));

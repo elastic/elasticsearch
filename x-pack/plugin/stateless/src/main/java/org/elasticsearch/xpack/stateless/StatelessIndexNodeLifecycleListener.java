@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.stateless.engine.IndexEngine;
 import org.elasticsearch.xpack.stateless.engine.translog.TranslogReplicator;
 import org.elasticsearch.xpack.stateless.snapshots.SnapshotsCommitService;
 
+import java.util.EnumSet;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 
@@ -167,8 +168,7 @@ class StatelessIndexNodeLifecycleListener implements IndexEventListener {
             // The shard registers with the translog replicator when its recovery starts, so it is only unregistered if its recovery
             // was still queued (CREATED) or did not complete IndexShard#preRecovery (INIT)
             assert localTranslogReplicator.isRegistered(shardId)
-                || indexShard.recoveryState().getStage() == RecoveryState.Stage.CREATED
-                || indexShard.recoveryState().getStage() == RecoveryState.Stage.INIT
+                || EnumSet.of(RecoveryState.Stage.CREATED, RecoveryState.Stage.INIT).contains(indexShard.recoveryState().getStage())
                 : shardId + " not registered with translog replicator in recovery stage " + indexShard.recoveryState().getStage();
             statelessCommitService.unregisterCommitNotificationSuccessListener(shardId);
             statelessCommitService.closeShard(shardId);

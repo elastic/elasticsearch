@@ -346,7 +346,7 @@ public class DictionaryPredicateEvaluatorTests extends ComputeTestCase {
         try (var eval = evaluator(ctx, FOO).get(ctx); BytesRefVector dict = dictVector(factory, values)) {
             DictionaryPredicateEvaluator dpe = (DictionaryPredicateEvaluator) eval;
             for (int p = 0; p < pages; p++) {
-                try (Page page = sharedDictPage(factory, dict, n, p * n); BooleanBlock result = (BooleanBlock) eval.eval(page)) {
+                try (Page page = sharedDictPage(factory, dict, n, p * n, n); BooleanBlock result = (BooleanBlock) eval.eval(page)) {
                     assertThat(dpe.lastPath(), equalTo(Path.PER_ROW));
                     assertPerRowEquals(page, result, FOO);
                 }
@@ -360,6 +360,33 @@ public class DictionaryPredicateEvaluatorTests extends ComputeTestCase {
                 }
             }
             assertThat(dpe.densityProbes(), equalTo(2));
+        }
+    }
+
+    /**
+     * A clustered chunk: the first page over a shared high-cardinality dictionary fails the gate but
+     * later pages reference only two entries. The memoized dictionary is re-probed after
+     * {@link DictionaryPredicateEvaluator#PROBE_INTERVAL} skipped pages and then stays on the dictionary path.
+     */
+    public void testSharedDictionaryIsReprobed() {
+        BlockFactory factory = blockFactory();
+        DriverContext ctx = driverContext(factory);
+        int n = 100;
+        List<BytesRef> values = new ArrayList<>();
+        values.add(FOO);
+        for (int i = 1; i < 1000; i++) {
+            values.add(new BytesRef("u" + i));
+        }
+        try (var eval = evaluator(ctx, FOO).get(ctx); BytesRefVector dict = dictVector(factory, values)) {
+            DictionaryPredicateEvaluator dpe = (DictionaryPredicateEvaluator) eval;
+            assertPath(eval, sharedDictPage(factory, dict, n, 0, n), Path.PER_ROW);
+            for (int i = 0; i < DictionaryPredicateEvaluator.PROBE_INTERVAL; i++) {
+                assertPath(eval, sharedDictPage(factory, dict, n, 0, 2), Path.PER_ROW);
+            }
+            assertThat(dpe.densityProbes(), equalTo(1));
+            assertPath(eval, sharedDictPage(factory, dict, n, 0, 2), Path.DICTIONARY);
+            assertPath(eval, sharedDictPage(factory, dict, n, 0, 2), Path.DICTIONARY);
+            assertThat(dpe.densityProbes(), equalTo(3));
         }
     }
 
@@ -400,11 +427,11 @@ public class DictionaryPredicateEvaluatorTests extends ComputeTestCase {
         }
     }
 
-    /** One page over a shared dictionary, referencing {@code n} distinct ordinals starting at {@code offset}. */
-    private static Page sharedDictPage(BlockFactory factory, BytesRefVector dict, int n, int offset) {
+    /** One page over a shared dictionary, referencing {@code distinct} ordinals starting at {@code offset}. */
+    private static Page sharedDictPage(BlockFactory factory, BytesRefVector dict, int n, int offset, int distinct) {
         try (var ob = factory.newIntVectorFixedBuilder(n)) {
             for (int i = 0; i < n; i++) {
-                ob.appendInt((offset + i) % dict.getPositionCount());
+                ob.appendInt((offset + i % distinct) % dict.getPositionCount());
             }
             IntVector ords = ob.build();
             dict.incRef();

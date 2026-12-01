@@ -53,15 +53,16 @@ import java.util.Arrays;
  * <ul>
  *   <li>The last dictionary that failed the gate is remembered by identity. Parquet shares one
  *       dictionary vector per column chunk (#167968), so later pages of the same chunk go straight
- *       to {@code perRow}. The memo is a {@link WeakReference}: it never pins the vector's memory
- *       and is only compared with {@code ==}, never dereferenced, so a released vector is safe.
- *       While the referent is reachable no other live vector can be {@code ==} to it.</li>
- *   <li>After {@link #MAX_CONSECUTIVE_GIVE_UPS} give-ups on distinct dictionaries in a row (sources
- *       without stable dictionaries), only one page in {@link #PROBE_INTERVAL} is probed until a
- *       probe succeeds.</li>
+ *       to {@code perRow}, except that every {@link #PROBE_INTERVAL}th such page is probed again so
+ *       a chunk whose later pages are locally dense (sorted or clustered data) can recover. The
+ *       memo is a {@link WeakReference}: it never pins the vector's memory and is only compared
+ *       with {@code ==}, never dereferenced, so a released vector is safe. While the referent is
+ *       reachable no other live vector can be {@code ==} to it.</li>
+ *   <li>After {@link #MAX_CONSECUTIVE_GIVE_UPS} consecutive give-ups (sources without stable
+ *       dictionaries), only one page in {@link #PROBE_INTERVAL} is probed until a probe succeeds.</li>
  * </ul>
- * The identity memo trades away the shortcut for pages of a high-cardinality chunk that happen
- * to be locally dense. Caching per-entry results by dictionary identity across pages is a
+ * Breaker or evaluation failures after the gate passes are not memoized; they are expected to be
+ * rare and transient. Caching per-entry results by dictionary identity across pages is a
  * possible follow-up now that dictionaries are stable; it would have to {@code incRef} the
  * dictionary it holds and account the cache on the breaker.
  * <p>
@@ -117,6 +118,8 @@ public final class DictionaryPredicateEvaluator implements ExpressionEvaluator {
     private boolean nullResultComputed;
     /** Last dictionary that failed the density gate; compared by identity only. */
     private WeakReference<BytesRefVector> gaveUpOn;
+    /** Pages of {@link #gaveUpOn} skipped since it last failed the gate. */
+    private int gaveUpOnSkips;
     private int consecutiveGiveUps;
     private int pagesUntilProbe;
     private int densityProbes;
@@ -267,7 +270,12 @@ public final class DictionaryPredicateEvaluator implements ExpressionEvaluator {
 
     private boolean skipDensityProbe(BytesRefVector dict) {
         if (gaveUpOn != null && gaveUpOn.get() == dict) {
-            return true;
+            if (gaveUpOnSkips < PROBE_INTERVAL) {
+                gaveUpOnSkips++;
+                return true;
+            }
+            // Re-probe the same dictionary: later pages of a sorted or clustered chunk may be dense.
+            return false;
         }
         if (pagesUntilProbe > 0) {
             pagesUntilProbe--;
@@ -277,7 +285,10 @@ public final class DictionaryPredicateEvaluator implements ExpressionEvaluator {
     }
 
     private void recordGiveUp(BytesRefVector dict) {
-        gaveUpOn = new WeakReference<>(dict);
+        if (gaveUpOn == null || gaveUpOn.get() != dict) {
+            gaveUpOn = new WeakReference<>(dict);
+        }
+        gaveUpOnSkips = 0;
         consecutiveGiveUps++;
         if (consecutiveGiveUps >= MAX_CONSECUTIVE_GIVE_UPS) {
             pagesUntilProbe = PROBE_INTERVAL;

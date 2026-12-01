@@ -46,8 +46,8 @@ import java.util.Collection;
  * each qualifying boolean subtree such as {@code f == "a"} or a {@code CASE} condition is wrapped
  * on its own, with its own per-row and dictionary trees. This is intended: the subtree's string
  * work still runs once per referenced dictionary entry when the enclosing expression reads other
- * fields, and a constant subtree result lets an eager {@code CASE} evaluate one branch for the
- * whole page. The cost is one extra evaluator tree per wrapped subtree.
+ * fields. The cost is one extra evaluator tree per wrapped subtree. Later {@code CASE} arms run on
+ * filtered pages, which may no longer be dictionary-encoded and then take the per-row path.
  * <p>
  * {@link EvalMapper#toEvaluatorContext(Layout, EvaluatorMapper.ToEvaluator)} skips this
  * hook so the wrapper is not applied twice on the inner tree: a wrapped subtree never contains

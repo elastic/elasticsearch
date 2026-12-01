@@ -109,7 +109,7 @@ You can use the following settings to control the rebalancing of shards across t
 
 
 `cluster.routing.allocation.desired_balance.start_shards_inline`
-:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Whether the desired balance computation simulates each shard relocation as soon as it is decided, so that it can go on to its next decision straight away. Defaults to `true`. Set it to `false` to make one change at a time, which makes a computation that has to move many shards, for example when a node is drained, take much longer. This affects only the background computation.
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Whether the desired balance computation simulates each shard relocation as soon as it is decided, so that it can go on to its next decision straight away. Defaults to `true`. Set it to `false` to make at most one shard relocation, or one batch of assignments of unassigned shards, at a time, which makes a computation that has to move many shards, for example when a node is drained, take much longer. This affects only the background computation.
 
 ## Shard balancing heuristics settings [shards-rebalancing-heuristics]
 

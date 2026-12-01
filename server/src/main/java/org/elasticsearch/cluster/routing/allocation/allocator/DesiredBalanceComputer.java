@@ -92,7 +92,8 @@ public class DesiredBalanceComputer {
     /**
      * Whether the simulation starts every shard as soon as the delegate allocator initializes it, so that the allocator carries on to its
      * next decision within the same call, and a long drain takes far fewer iterations. When {@code false} the allocator stops at its first
-     * change, which the computer then starts before it calls the allocator again, so every iteration makes at most one change.
+     * change, which the computer then starts before it calls the allocator again, so every iteration makes at most one relocation, or one
+     * batch of assignments of unassigned shards.
      */
     public static final Setting<Boolean> START_SHARDS_INLINE_SETTING = Setting.boolSetting(
         "cluster.routing.allocation.desired_balance.start_shards_inline",

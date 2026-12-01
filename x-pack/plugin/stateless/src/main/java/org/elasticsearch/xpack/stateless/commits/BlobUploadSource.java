@@ -29,10 +29,10 @@ public interface BlobUploadSource extends RefCounted {
     /// blob can be large. It can be closed more than once.
     InputStream openStream() throws IOException;
 
-    /// @return `true` if [#openStream(long, long)] is supported, which allows to upload the parts of the blob concurrently
-    boolean supportsPartialStreams();
+    /// @return `true` if [#openRangedStream(long, long)] is supported, which allows to upload the parts of the blob concurrently
+    boolean supportsRangedStreams();
 
-    /// Opens a stream of a part of the blob, only called if [#supportsPartialStreams()] is `true`. The parts are opened from several
+    /// Opens a stream of a range of the blob, only called if [#supportsRangedStreams()] is `true`. The parts are opened from several
     /// threads, and a part can be opened several times when the repository retries it, possibly after the write failed, the reference
     /// of the upload was released and the listener of the attempt was completed: a call that finds the source gone must throw. Each
     /// stream must keep its part of the source readable until it is closed, which can happen more than once, and must support
@@ -40,5 +40,5 @@ public interface BlobUploadSource extends RefCounted {
     ///
     /// @param offset the offset of the part in the blob
     /// @param length the length of the part
-    InputStream openStream(long offset, long length) throws IOException;
+    InputStream openRangedStream(long offset, long length) throws IOException;
 }

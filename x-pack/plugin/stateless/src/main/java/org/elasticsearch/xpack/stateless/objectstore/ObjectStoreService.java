@@ -1932,7 +1932,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
                 try {
                     if (concurrentMultipartUploads == false
                         || blobContainer.supportsConcurrentMultipartUploads() == false
-                        || blob.supportsPartialStreams() == false) {
+                        || blob.supportsRangedStreams() == false) {
                         try (var inputStream = blob.openStream()) {
                             blobContainer.writeBlobAtomic(
                                 OperationPurpose.INDICES,
@@ -1962,7 +1962,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
 
                             final long partOpenedNanos = threadPool.relativeTimeInNanos();
                             return new OnCloseLocalIOInputStream(
-                                blob.openStream(offset, length),
+                                blob.openRangedStream(offset, length),
                                 () -> bccMultipartUploadPartDurationHistogram.record(
                                     TimeUnit.NANOSECONDS.toMillis(threadPool.relativeTimeInNanos() - partOpenedNanos),
                                     Map.of("multipart", length < totalSizeInBytes)

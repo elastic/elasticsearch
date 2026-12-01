@@ -112,13 +112,13 @@ public class BlobUploadTests extends ESTestCase {
         }
 
         @Override
-        public boolean supportsPartialStreams() {
+        public boolean supportsRangedStreams() {
             return false;
         }
 
         @Override
-        public InputStream openStream(long offset, long length) {
-            throw new UnsupportedOperationException("partial streams are not supported");
+        public InputStream openRangedStream(long offset, long length) {
+            throw new UnsupportedOperationException("ranged streams are not supported");
         }
     }
 
@@ -185,7 +185,7 @@ public class BlobUploadTests extends ESTestCase {
         }
     }
 
-    public void testBlobThatDoesNotSupportPartialStreamsIsUploadedWholeWhateverTheContainer() throws IOException {
+    public void testBlobThatDoesNotSupportRangedStreamsIsUploadedWholeWhateverTheContainer() throws IOException {
         final long primaryTerm = randomLongBetween(1, 42);
         try (
             var node = new FakeStatelessNode(

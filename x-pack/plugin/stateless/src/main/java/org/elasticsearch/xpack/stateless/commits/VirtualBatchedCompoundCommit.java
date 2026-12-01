@@ -863,12 +863,12 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
     }
 
     @Override
-    public boolean supportsPartialStreams() {
+    public boolean supportsRangedStreams() {
         return true;
     }
 
     @Override
-    public InputStream openStream(long offset, long length) {
+    public InputStream openRangedStream(long offset, long length) {
         if (tryIncRef() == false) {
             throw new AlreadyClosedException("cannot open a part of [" + bccBlob + "], the commit is closed");
         }

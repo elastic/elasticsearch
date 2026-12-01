@@ -182,8 +182,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             TransportReadStreamPagesAction.Response response = client().execute(TransportReadStreamPagesAction.TYPE, request)
                 .actionGet(TEST_REQUEST_TIMEOUT);
             try {
-                StoredPage page = response.page();
-                if (page != null) {
+                for (StoredPage page : response.pages()) {
                     assertThat(page.seq(), equalTo(nextSeq));
                     if (nextRow < 0) {
                         assertThat(page.firstRow(), lessThanOrEqualTo(row));
@@ -197,7 +196,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
                 if (response.resultEnded()) {
                     break;
                 }
-                assertNotNull("a read of a result that did not end finds a page", page);
+                assertThat("a read of a result that did not end finds a page", response.pages(), not(empty()));
             } finally {
                 response.decRef();
             }

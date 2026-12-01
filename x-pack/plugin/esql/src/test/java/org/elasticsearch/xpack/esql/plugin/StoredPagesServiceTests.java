@@ -257,7 +257,7 @@ public class StoredPagesServiceTests extends ESTestCase {
         service.read(shardId, RESULT, () -> {
             reads++;
             unreleased++;
-            return new Response(visible, ended, () -> unreleased--);
+            return new Response(visible == null ? List.of() : List.of(visible), ended, () -> unreleased--);
         }, timeout, answers);
         return answers;
     }
@@ -286,7 +286,7 @@ public class StoredPagesServiceTests extends ESTestCase {
         @Override
         public void onResponse(Response response) {
             count++;
-            page = response.page();
+            page = response.pages().isEmpty() ? null : response.pages().getFirst();
         }
 
         @Override

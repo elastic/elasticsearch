@@ -24,9 +24,11 @@ import org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesAction.Stored
 
 import java.io.IOException;
 import java.util.List;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesAction.MAX_WAIT_TIMEOUT;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -43,28 +45,38 @@ public class ReadStreamPagesRequestTests extends ESTestCase {
         assertInvalid(Request.fromRow("r", -5, TimeValue.ZERO), "got [-1] and [-5]");
         assertInvalid(new Request("r", randomIntBetween(Integer.MIN_VALUE, -2), TimeValue.ZERO), "[fromSeq]");
         assertInvalid(new Request("r", 1, TimeValue.timeValueMillis(MAX_WAIT_TIMEOUT.millis() + 1)), "[waitTimeout]");
+        assertInvalid(new Request("r", 1, TimeValue.ZERO, randomIntBetween(Integer.MIN_VALUE, 0), 1), "[maxRows]");
+        assertInvalid(new Request("r", 1, TimeValue.ZERO, 1, randomLongBetween(Long.MIN_VALUE, 0)), "[maxBytes]");
     }
 
     public void testRequestRoundTrip() throws IOException {
         Request request = randomBoolean()
-            ? new Request(randomAlphaOfLength(8), randomIntBetween(0, Integer.MAX_VALUE), randomTimeValue())
+            ? new Request(
+                randomAlphaOfLength(8),
+                randomIntBetween(0, Integer.MAX_VALUE),
+                randomTimeValue(),
+                randomIntBetween(1, Integer.MAX_VALUE),
+                randomLongBetween(1, Long.MAX_VALUE)
+            )
             : Request.fromRow(randomAlphaOfLength(8), randomNonNegativeLong(), TimeValue.ZERO);
         Request copy = copyWriteable(request, new NamedWriteableRegistry(List.of()), Request::new);
         assertThat(copy.streamId(), equalTo(request.streamId()));
         assertThat(copy.fromSeq(), equalTo(request.fromSeq()));
         assertThat(copy.fromRow(), equalTo(request.fromRow()));
         assertThat(copy.waitTimeout(), equalTo(request.waitTimeout()));
+        assertThat(copy.maxRows(), equalTo(request.maxRows()));
+        assertThat(copy.maxBytes(), equalTo(request.maxBytes()));
     }
 
     /**
-     * A response read from another node holds its page as it was written, charged to the breaker of the reading node until it
+     * A response read from another node holds its pages as they were written, charged to the breaker of the reading node until it
      * is released.
      */
     public void testResponseRoundTripChargesBreaker() throws IOException {
-        StoredPage page = randomBoolean() ? null : randomPage(between(0, 1024));
-        long bytes = page == null ? 0 : page.bytes().length();
+        List<StoredPage> pages = IntStream.range(0, between(0, 5)).mapToObj(i -> randomPage(between(0, 1024))).toList();
+        long bytes = pages.stream().mapToLong(page -> page.bytes().length()).sum();
         boolean ended = randomBoolean();
-        Response response = new Response(page, ended, () -> {});
+        Response response = new Response(pages, ended, () -> {});
         CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
         Response copy;
         try (BytesStreamOutput out = new BytesStreamOutput()) {
@@ -76,21 +88,22 @@ public class ReadStreamPagesRequestTests extends ESTestCase {
             response.decRef();
         }
         assertThat(copy.resultEnded(), equalTo(ended));
-        assertThat(copy.page(), equalTo(page));
+        assertThat(copy.pages(), equalTo(pages));
         assertThat(breaker.getUsed(), equalTo(bytes));
         copy.decRef();
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
     /**
-     * A page that trips the breaker of the reading node fails the read there, holding nothing, instead of being read again from
+     * Pages that trip the breaker of the reading node fail the read there, holding nothing, instead of being read again from
      * another copy.
      */
     public void testResponseThatTripsBreakerFailsRead() throws IOException {
-        StoredPage page = randomPage(between(1, 1024));
+        List<StoredPage> pages = IntStream.range(0, between(1, 5)).mapToObj(i -> randomPage(between(1, 1024))).toList();
+        long bytes = pages.stream().mapToLong(page -> page.bytes().length()).sum();
         boolean ended = randomBoolean();
-        Response response = new Response(page, ended, () -> {});
-        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofBytes(between(0, page.bytes().length() - 1)));
+        Response response = new Response(pages, ended, () -> {});
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofBytes(between(0, (int) bytes - 1)));
         Response copy;
         try (BytesStreamOutput out = new BytesStreamOutput()) {
             response.writeTo(out);
@@ -100,7 +113,7 @@ public class ReadStreamPagesRequestTests extends ESTestCase {
         } finally {
             response.decRef();
         }
-        assertThat(copy.page(), nullValue());
+        assertThat(copy.pages(), empty());
         assertThat(copy.resultEnded(), equalTo(ended));
         assertThat(breaker.getUsed(), equalTo(0L));
         PlainActionFuture<Response> future = new PlainActionFuture<>();

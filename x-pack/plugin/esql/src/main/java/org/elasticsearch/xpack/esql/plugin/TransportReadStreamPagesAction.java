@@ -39,6 +39,7 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
@@ -84,8 +85,8 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_PAGES;
 
 /**
- * Reads one page of a stored result straight from the shard holding it. The page is returned as it was stored and is decoded by
- * the caller. Its bytes are charged to the request breaker until the response is released. Stateless clusters read from the
+ * Reads a batch of pages of a stored result straight from the shard holding it. The pages are returned as they were stored and are
+ * decoded by the caller. Their bytes are charged to the request breaker until the response is released. Stateless clusters read from the
  * indexing shard, others from any copy.
  * <p>
  * A read can wait for its page, through {@link StoredPagesService}, unless the result has ended before it. The index is never
@@ -101,6 +102,8 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
     static final String REFRESH_SOURCE = "esql_stored_result_read";
     static final String BREAKER_LABEL = "esql_stored_result_pages";
     static final TimeValue MAX_WAIT_TIMEOUT = TimeValue.timeValueMinutes(1);
+    static final int MAX_BATCH_ROWS = 1000;
+    static final long MAX_BATCH_BYTES = ByteSizeValue.ofMb(1).getBytes();
     /**
      * The seq of the metadata document of a result; its pages of rows start at {@code 0}.
      */
@@ -195,8 +198,9 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
     }
 
     /**
-     * Reads page {@code fromSeq}. A page that trips the breaker fails the read. The response tells whether the result ends with
-     * the page read, or before it if there is none.
+     * Reads the pages from {@code fromSeq} on, while they are stored and within {@code maxRows} and {@code maxBytes}. The first page
+     * is read whatever its size. A page that trips the breaker fails the read. The response tells whether the result ends with
+     * the last page read, or before it if there is none.
      */
     @Override
     protected Response shardOperation(Request request, ShardId shardId) throws IOException {
@@ -216,13 +220,20 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             PageReader reader = new PageReader(context);
             List<Run> runs = runs(searcher, context, request.streamId);
             int fromSeq = request.fromRow >= 0 ? seqForRow(reader, runs, request.fromRow) : request.fromSeq;
-            List<PageDoc> docs = findPages(reader, runs, fromSeq, fromSeq);
+            List<PageDoc> docs = consecutive(findPages(reader, runs, fromSeq, fromSeq + request.maxRows - 1), fromSeq);
             if (docs.isEmpty()) {
-                return new Response(null, endsBefore(searcher, context, reader, runs, fromSeq), () -> {});
+                return new Response(List.of(), endsBefore(searcher, context, reader, runs, fromSeq), () -> {});
             }
-            boolean ended = endsBefore(searcher, context, reader, runs, fromSeq + 1);
-            return readPage(searcher, reader, docs.getFirst(), ended);
+            return readPages(searcher, context, reader, runs, docs, request);
         }
+    }
+
+    private static List<PageDoc> consecutive(List<PageDoc> docs, int fromSeq) {
+        int count = 0;
+        while (count < docs.size() && docs.get(count).seq == fromSeq + count) {
+            count++;
+        }
+        return docs.subList(0, count);
     }
 
     /**
@@ -352,19 +363,37 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
         return fromSeq >= pages.nextValue();
     }
 
-    private Response readPage(Engine.Searcher searcher, PageReader reader, PageDoc doc, boolean resultEnded) throws IOException {
-        LeafPageReader leaf = new LeafPageReader(reader, searcher.getLeafContexts().get(doc.leaf));
-        BytesRef bytes = leaf.page(doc.doc);
-        breaker.addEstimateBytesAndMaybeBreak(bytes.length, BREAKER_LABEL);
-        long charged = bytes.length;
-        StoredPage page;
+    private Response readPages(
+        Engine.Searcher searcher,
+        SearchExecutionContext context,
+        PageReader reader,
+        List<Run> runs,
+        List<PageDoc> docs,
+        Request request
+    ) throws IOException {
+        List<StoredPage> pages = new ArrayList<>();
+        long charged = 0;
         try {
-            page = leaf.storedPage(doc, bytes);
+            long rows = 0;
+            for (PageDoc doc : docs) {
+                LeafPageReader leaf = new LeafPageReader(reader, searcher.getLeafContexts().get(doc.leaf));
+                BytesRef bytes = leaf.page(doc.doc);
+                long pageRows = leaf.rowCount(doc.doc);
+                if (pages.isEmpty() == false && (rows + pageRows > request.maxRows || charged + bytes.length > request.maxBytes)) {
+                    break;
+                }
+                breaker.addEstimateBytesAndMaybeBreak(bytes.length, BREAKER_LABEL);
+                charged += bytes.length;
+                pages.add(leaf.storedPage(doc, bytes));
+                rows += pageRows;
+            }
+            boolean resultEnded = endsBefore(searcher, context, reader, runs, pages.getLast().seq() + 1);
+            long toRelease = charged;
+            return new Response(pages, resultEnded, () -> breaker.addWithoutBreaking(-toRelease));
         } catch (Exception e) {
             breaker.addWithoutBreaking(-charged);
             throw e;
         }
-        return new Response(page, resultEnded, () -> breaker.addWithoutBreaking(-charged));
     }
 
     /**
@@ -454,6 +483,10 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             return page.advanceExact(doc) ? page.nextValue() : new BytesRef();
         }
 
+        long rowCount(int doc) throws IOException {
+            return value(rowCount, doc);
+        }
+
         StoredPage storedPage(PageDoc doc, BytesRef bytes) throws IOException {
             return new StoredPage(
                 doc.seq,
@@ -490,13 +523,15 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
     }
 
     /**
-     * A read of one page of a result, a given page or the page that holds a row.
+     * A read of the pages of a result from a given page or from the page that holds a row, up to a number of rows and bytes.
      */
     public static class Request extends SingleShardRequest<Request> {
         private final String streamId;
         private final int fromSeq;
         private final long fromRow;
         private final TimeValue waitTimeout;
+        private final int maxRows;
+        private final long maxBytes;
 
         /**
          * Reads the page if it is visible, without waiting.
@@ -510,7 +545,7 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
          * before the row.
          */
         public static Request fromRow(String streamId, long row, TimeValue waitTimeout) {
-            return new Request(streamId, -1, row, waitTimeout);
+            return new Request(streamId, -1, row, waitTimeout, MAX_BATCH_ROWS, MAX_BATCH_BYTES);
         }
 
         /**
@@ -518,15 +553,21 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
          * the timeout, or as soon as a document of the result is indexed, which may not be this page.
          */
         public Request(String streamId, int fromSeq, TimeValue waitTimeout) {
-            this(streamId, fromSeq, -1, waitTimeout);
+            this(streamId, fromSeq, waitTimeout, MAX_BATCH_ROWS, MAX_BATCH_BYTES);
         }
 
-        private Request(String streamId, int fromSeq, long fromRow, TimeValue waitTimeout) {
+        public Request(String streamId, int fromSeq, TimeValue waitTimeout, int maxRows, long maxBytes) {
+            this(streamId, fromSeq, -1, waitTimeout, maxRows, maxBytes);
+        }
+
+        private Request(String streamId, int fromSeq, long fromRow, TimeValue waitTimeout, int maxRows, long maxBytes) {
             super(EsqlStreamResultsIndexDescriptor.INDEX);
             this.streamId = streamId;
             this.fromSeq = fromSeq;
             this.fromRow = fromRow;
             this.waitTimeout = waitTimeout;
+            this.maxRows = maxRows;
+            this.maxBytes = maxBytes;
         }
 
         Request(StreamInput in) throws IOException {
@@ -535,6 +576,8 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             this.fromSeq = Math.toIntExact(in.readZLong());
             this.fromRow = in.readZLong();
             this.waitTimeout = in.readTimeValue();
+            this.maxRows = in.readVInt();
+            this.maxBytes = in.readVLong();
         }
 
         @Override
@@ -544,6 +587,8 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             out.writeZLong(fromSeq);
             out.writeZLong(fromRow);
             out.writeTimeValue(waitTimeout);
+            out.writeVInt(maxRows);
+            out.writeVLong(maxBytes);
         }
 
         String streamId() {
@@ -562,6 +607,14 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             return waitTimeout;
         }
 
+        int maxRows() {
+            return maxRows;
+        }
+
+        long maxBytes() {
+            return maxBytes;
+        }
+
         @Override
         public ActionRequestValidationException validate() {
             ActionRequestValidationException e = null;
@@ -574,24 +627,29 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             if (waitTimeout.compareTo(MAX_WAIT_TIMEOUT) > 0) {
                 e = addValidationError("[waitTimeout] must be at most [" + MAX_WAIT_TIMEOUT + "], got [" + waitTimeout + "]", e);
             }
+            if (maxRows < 1) {
+                e = addValidationError("[maxRows] must be at least 1, got [" + maxRows + "]", e);
+            }
+            if (maxBytes < 1) {
+                e = addValidationError("[maxBytes] must be at least 1, got [" + maxBytes + "]", e);
+            }
             return e;
         }
     }
 
     /**
-     * The page read, or none and whether the result ended before it. When there is a page, it tells whether the result ends with it.
-     * On the shard, it holds the memory charged for the page until it is released.
+     * The consecutive pages read, or none and whether the result ended before them. When there are pages, it tells whether the result
+     * ends with the last one. On the shard, it holds the memory charged for the pages until it is released.
      */
     public static class Response extends ActionResponse {
-        @Nullable
-        private final StoredPage page;
+        private final List<StoredPage> pages;
         private final boolean resultEnded;
         @Nullable
         private final CircuitBreakingException tripped;
         private final RefCounted refCounted;
 
-        Response(@Nullable StoredPage page, boolean resultEnded, Releasable onRelease) {
-            this.page = page;
+        Response(List<StoredPage> pages, boolean resultEnded, Releasable onRelease) {
+            this.pages = pages;
             this.resultEnded = resultEnded;
             this.tripped = null;
             this.refCounted = LeakTracker.wrap(AbstractRefCounted.of(onRelease::close));
@@ -604,15 +662,21 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
          */
         Response(StreamInput in, CircuitBreaker breaker) throws IOException {
             ChargingPageReader reader = new ChargingPageReader(breaker);
-            StoredPage read;
+            List<StoredPage> read = new ArrayList<>();
             try {
-                read = in.readBoolean() ? reader.read(in) : null;
+                int count = in.readVInt();
+                for (int i = 0; i < count; i++) {
+                    StoredPage page = reader.read(in);
+                    if (page != null) {
+                        read.add(page);
+                    }
+                }
                 this.resultEnded = in.readBoolean();
             } catch (Exception e) {
                 breaker.addWithoutBreaking(-reader.charged);
                 throw e;
             }
-            this.page = read;
+            this.pages = reader.trip == null ? read : List.of();
             this.tripped = reader.trip;
             long toRelease = reader.charged;
             this.refCounted = LeakTracker.wrap(AbstractRefCounted.of(() -> breaker.addWithoutBreaking(-toRelease)));
@@ -622,7 +686,7 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
          * Whether a read can answer with it rather than wait.
          */
         boolean answers() {
-            return page != null || resultEnded;
+            return pages.isEmpty() == false || resultEnded;
         }
 
         public boolean resultEnded() {
@@ -649,14 +713,13 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             return refCounted.hasReferences();
         }
 
-        @Nullable
-        public StoredPage page() {
-            return page;
+        public List<StoredPage> pages() {
+            return pages;
         }
 
         @Override
         public void writeTo(StreamOutput out) throws IOException {
-            out.writeOptionalWriteable(page);
+            out.writeCollection(pages);
             out.writeBoolean(resultEnded);
         }
 
@@ -680,9 +743,14 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
                 TransportVersion transportVersion = TransportVersion.readVersion(in);
                 // valid until the stream is released
                 BytesReference bytes = in.readSlicedBytesReference();
+                if (trip != null) {
+                    return null;
+                }
                 try {
                     breaker.addEstimateBytesAndMaybeBreak(bytes.length(), BREAKER_LABEL);
                 } catch (CircuitBreakingException e) {
+                    breaker.addWithoutBreaking(-charged);
+                    charged = 0;
                     trip = e;
                     return null;
                 }

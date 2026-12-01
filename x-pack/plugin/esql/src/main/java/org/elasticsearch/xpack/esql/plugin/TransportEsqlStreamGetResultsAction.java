@@ -179,18 +179,21 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
                 ? TransportReadStreamPagesAction.Request.fromRow(request.streamId(), request.offset(), waitTimeout)
                 : new TransportReadStreamPagesAction.Request(request.streamId(), nextSeq, waitTimeout);
             storeClient.execute(TransportReadStreamPagesAction.TYPE, read, ActionListener.wrap(response -> {
-                StoredPage stored = response.page();
-                if (stored == null) {
+                if (response.pages().isEmpty()) {
                     finishWithLatestStream();
                     return;
                 }
-                Page page = decode(stored, request.offset());
                 firstRead = false;
-                nextSeq = stored.seq() + 1;
-                endRow = stored.firstRow() + stored.rowCount();
-                if (producer.addPage(page) == false) {
-                    end();
-                } else if (response.resultEnded()) {
+                for (StoredPage stored : response.pages()) {
+                    Page page = decode(stored, request.offset());
+                    nextSeq = stored.seq() + 1;
+                    endRow = stored.firstRow() + stored.rowCount();
+                    if (producer.addPage(page) == false) {
+                        end();
+                        return;
+                    }
+                }
+                if (response.resultEnded()) {
                     finishWithLatestStream();
                 } else {
                     readWhenRequested();

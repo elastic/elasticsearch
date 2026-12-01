@@ -59,6 +59,7 @@ import java.util.stream.IntStream;
 
 import static org.elasticsearch.search.SearchService.ALLOW_EXPENSIVE_QUERIES;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.not;
@@ -175,7 +176,7 @@ public class ReadStreamPagesIT extends AbstractEsqlIntegTestCase {
         ).actionGet(TEST_REQUEST_TIMEOUT);
         try {
             assertTrue(response.resultEnded());
-            assertThat(response.page(), nullValue());
+            assertThat(response.pages(), empty());
         } finally {
             response.decRef();
         }
@@ -183,8 +184,35 @@ public class ReadStreamPagesIT extends AbstractEsqlIntegTestCase {
         assertThat(readAll(streamId, 0).size(), equalTo(pages));
         assertTrue(resultEnded(new TransportReadStreamPagesAction.Request(streamId, pages - 1)));
         for (int seq = 0; seq < pages - 1; seq++) {
-            assertFalse(resultEnded(new TransportReadStreamPagesAction.Request(streamId, seq)));
+            assertFalse(resultEnded(limited(streamId, seq, 1, Long.MAX_VALUE)));
         }
+    }
+
+    /**
+     * A read returns the consecutive pages from the one asked for, up to the row and byte limits, and the first page whatever the
+     * limits. It tells that the result ended only if the last page of the result is among them. The pages written by
+     * {@link #writePages} hold 10 rows each.
+     */
+    public void testReadReturnsPagesUpToLimits() {
+        String streamId = randomAlphaOfLength(12);
+        int pages = between(5, 10);
+        int pageBytes = 100;
+        StreamMetadata started = running(streamId);
+        writeMetadata(started);
+        writePages(streamId, 0, sameSizeBlobs(pages, pageBytes));
+        writeMetadata(started.complete(false, 10, pages, pages * 10L));
+        refreshPages();
+
+        int byRows = between(1, pages - 1);
+        assertThat(seqsOf(limited(streamId, 0, byRows * 10 + between(0, 9), Long.MAX_VALUE)), equalTo(seqs(0, byRows)));
+        int byBytes = between(1, pages - 1);
+        assertThat(seqsOf(limited(streamId, 0, 1000, byBytes * pageBytes + between(0, pageBytes - 1))), equalTo(seqs(0, byBytes)));
+        int from = between(1, pages - 1);
+        assertThat(seqsOf(limited(streamId, from, 1000, Long.MAX_VALUE)), equalTo(seqs(from, pages)));
+        assertThat(seqsOf(limited(streamId, from, 1, 1)), equalTo(List.of(from)));
+
+        assertFalse(resultEnded(limited(streamId, 0, byRows * 10, Long.MAX_VALUE)));
+        assertTrue(resultEnded(limited(streamId, 0, pages * 10, Long.MAX_VALUE)));
     }
 
     /**
@@ -280,7 +308,7 @@ public class ReadStreamPagesIT extends AbstractEsqlIntegTestCase {
         int pageBytes = 64 * 1024;
         writePages(streamId, 0, sameSizeBlobs(between(2, 4), pageBytes));
         refreshPages();
-        TransportReadStreamPagesAction.Request request = new TransportReadStreamPagesAction.Request(streamId, 1);
+        TransportReadStreamPagesAction.Request request = limited(streamId, 1, 1, Long.MAX_VALUE);
         try {
             setRequestBreakerLimit(pageBytes * 3 / 2 + "b");
             assertThat(read(request).seq(), equalTo(1));
@@ -548,15 +576,35 @@ public class ReadStreamPagesIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * Returns the page of a read, or null if it found none, and releases the response, which the future holds a reference to.
+     * Returns the pages of a read and releases the response, which the future holds a reference to.
      */
-    private static StoredPage pageOf(ActionFuture<TransportReadStreamPagesAction.Response> future) {
+    private static List<StoredPage> pagesOf(ActionFuture<TransportReadStreamPagesAction.Response> future) {
         TransportReadStreamPagesAction.Response response = future.actionGet(TEST_REQUEST_TIMEOUT);
         try {
-            return response.page();
+            return response.pages();
         } finally {
             response.decRef();
         }
+    }
+
+    /**
+     * Returns the first page of a read, or null if it found none.
+     */
+    private static StoredPage pageOf(ActionFuture<TransportReadStreamPagesAction.Response> future) {
+        List<StoredPage> pages = pagesOf(future);
+        return pages.isEmpty() ? null : pages.getFirst();
+    }
+
+    private static TransportReadStreamPagesAction.Request limited(String streamId, int fromSeq, int maxRows, long maxBytes) {
+        return new TransportReadStreamPagesAction.Request(streamId, fromSeq, TimeValue.ZERO, maxRows, maxBytes);
+    }
+
+    private List<Integer> seqsOf(TransportReadStreamPagesAction.Request request) {
+        return pagesOf(client().execute(TransportReadStreamPagesAction.TYPE, request)).stream().map(StoredPage::seq).toList();
+    }
+
+    private static List<Integer> seqs(int from, int to) {
+        return IntStream.range(from, to).boxed().toList();
     }
 
     private StoredPage read(TransportReadStreamPagesAction.Request request) {
@@ -574,14 +622,21 @@ public class ReadStreamPagesIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * Reads the pages from {@code fromSeq} one by one, until a page is not visible.
+     * Reads the pages from {@code fromSeq} batch by batch, until a page is not visible.
      */
     private List<StoredPage> readAll(String streamId, int fromSeq) {
         List<StoredPage> pages = new ArrayList<>();
-        StoredPage page = read(new TransportReadStreamPagesAction.Request(streamId, fromSeq));
-        while (page != null) {
-            pages.add(page);
-            page = read(new TransportReadStreamPagesAction.Request(streamId, fromSeq + pages.size()));
+        List<StoredPage> batch = pagesOf(
+            client().execute(TransportReadStreamPagesAction.TYPE, new TransportReadStreamPagesAction.Request(streamId, fromSeq))
+        );
+        while (batch.isEmpty() == false) {
+            pages.addAll(batch);
+            batch = pagesOf(
+                client().execute(
+                    TransportReadStreamPagesAction.TYPE,
+                    new TransportReadStreamPagesAction.Request(streamId, fromSeq + pages.size())
+                )
+            );
         }
         return pages;
     }

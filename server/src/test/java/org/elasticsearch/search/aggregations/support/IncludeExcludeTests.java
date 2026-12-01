@@ -243,7 +243,9 @@ public class IncludeExcludeTests extends ESTestCase {
 
     /**
      * A value list and an exclude pattern build a second set to AND with the first. It is reserved on the breaker while it is live, so
-     * a breaker with room for one set but not two trips, and the reservation is released either way.
+     * a breaker that refuses it fails the build, and the reservation is released either way. The breaker refuses only this label:
+     * compiling the pattern reserves at least {@code AutomatonQueryCostEstimator}'s floor of 128 KiB on the same breaker, more than the
+     * set, so no byte limit could let the pattern compile and still stop the set.
      */
     public void testSecondBitSetOfValueListAndPatternIsReserved() throws IOException {
         int valueCount = 1_000_000;
@@ -251,38 +253,49 @@ public class IncludeExcludeTests extends ESTestCase {
         long bitSetBytes = new LongBitSet(valueCount).ramBytesUsed();
         IncludeExclude inexcl = new IncludeExclude(null, "t-0000002", new TreeSet<>(Set.of(term(1), term(2))), null);
 
-        CircuitBreaker small = newLimitedBreaker(ByteSizeValue.ofBytes(bitSetBytes / 2));
-        expectThrows(
-            CircuitBreakingException.class,
-            () -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, small, DO_NOTHING)
-                .acceptedGlobalOrdinals(ords)
-        );
-        assertEquals("the reservation is released on failure", 0L, small.getUsed());
+        AcceptedOrdinalsBreaker refusing = new AcceptedOrdinalsBreaker(true);
+        OrdinalsFilter refused = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, refusing, DO_NOTHING);
+        expectThrows(CircuitBreakingException.class, () -> refused.acceptedGlobalOrdinals(ords));
+        assertEquals("the second set is checked against the breaker", bitSetBytes, refusing.reserved);
+        assertEquals("nothing is held after the refusal", 0L, refusing.held);
 
-        AtomicLong reserved = new AtomicLong();
-        AtomicLong held = new AtomicLong();
-        CircuitBreaker recording = new NoopCircuitBreaker("test") {
-            @Override
-            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
-                if (label.equals(IncludeExclude.ACCEPTED_ORDINALS_LABEL)) {
-                    reserved.addAndGet(bytes);
-                    held.addAndGet(bytes);
-                }
-            }
-
-            @Override
-            public void addWithoutBreaking(long bytes, String label) {
-                if (label.equals(IncludeExclude.ACCEPTED_ORDINALS_LABEL)) {
-                    held.addAndGet(bytes);
-                }
-            }
-        };
+        AcceptedOrdinalsBreaker recording = new AcceptedOrdinalsBreaker(false);
         LongBitSet accepted = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, recording, DO_NOTHING)
             .acceptedGlobalOrdinals(ords);
         assertTrue(accepted.get(1));
         assertFalse(accepted.get(2));
-        assertEquals("the second set is reserved under the label", bitSetBytes, reserved.get());
-        assertEquals("and released after the build", 0L, held.get());
+        assertEquals("the second set is reserved under the label", bitSetBytes, recording.reserved);
+        assertEquals("and released after the build", 0L, recording.held);
+    }
+
+    /** Records reservations under {@link IncludeExclude#ACCEPTED_ORDINALS_LABEL}, and optionally refuses them; other labels pass. */
+    private static final class AcceptedOrdinalsBreaker extends NoopCircuitBreaker {
+        private final boolean refuse;
+        private long reserved;
+        private long held;
+
+        AcceptedOrdinalsBreaker(boolean refuse) {
+            super("test");
+            this.refuse = refuse;
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+            if (label.equals(IncludeExclude.ACCEPTED_ORDINALS_LABEL)) {
+                reserved += bytes;
+                if (refuse) {
+                    throw new CircuitBreakingException("refused [" + bytes + "] for [" + label + "]", bytes, 0, Durability.TRANSIENT);
+                }
+                held += bytes;
+            }
+        }
+
+        @Override
+        public void addWithoutBreaking(long bytes, String label) {
+            if (label.equals(IncludeExclude.ACCEPTED_ORDINALS_LABEL)) {
+                held += bytes;
+            }
+        }
     }
 
     private static BytesRef term(int ord) {

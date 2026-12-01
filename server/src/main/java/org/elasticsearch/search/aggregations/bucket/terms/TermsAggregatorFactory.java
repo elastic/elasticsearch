@@ -448,6 +448,9 @@ public class TermsAggregatorFactory extends ValuesSourceAggregatorFactory {
                 SortedSetDocValues values = globalOrdsValues(context, ordinalsValuesSource);
                 // Built once: the filter-by-filter attempt below can decline and fall through to the standard aggregator,
                 // and compiling the include/exclude regex twice per shard doubles the cost this class bounds.
+                // The accepted ordinals stay charged until the request ends even if filter-by-filter succeeds and drops them.
+                // That is tolerated: filter-by-filter needs at most MAX_ORDS_TO_TRY_FILTERS ordinals, so the bit set is at most
+                // about 170 bytes, less than the filters built from it.
                 LongPredicate acceptedOrds = gloabalOrdsFilter(includeExclude, valuesSourceConfig.format(), values, context);
                 long maxOrd = values.getValueCount();
                 if (maxOrd > 0

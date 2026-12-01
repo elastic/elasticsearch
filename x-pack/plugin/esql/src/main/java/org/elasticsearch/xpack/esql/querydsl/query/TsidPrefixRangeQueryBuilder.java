@@ -18,6 +18,7 @@ import org.elasticsearch.index.query.LeafQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xpack.esql.expression.predicate.TsidPrefixInRange;
 
 import java.io.IOException;
 
@@ -25,7 +26,6 @@ import java.io.IOException;
  * A query builder of {@link TsidPrefixRangeQuery}.
  */
 public class TsidPrefixRangeQueryBuilder extends LeafQueryBuilder<TsidPrefixRangeQueryBuilder> {
-    public static final TransportVersion TSID_PREFIX_RANGE_QUERY = TransportVersion.fromName("tsid_prefix_range_query");
 
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         QueryBuilder.class,
@@ -41,14 +41,12 @@ public class TsidPrefixRangeQueryBuilder extends LeafQueryBuilder<TsidPrefixRang
 
     TsidPrefixRangeQueryBuilder(StreamInput in) throws IOException {
         super(in);
-        this.range = new TsidPrefixRange(in.readInt(), in.readInt(), in.readInt());
+        this.range = new TsidPrefixRange(in);
     }
 
     @Override
     protected void doWriteTo(StreamOutput out) throws IOException {
-        out.writeInt(range.prefixBits());
-        out.writeInt(range.lower());
-        out.writeInt(range.upper());
+        range.writeTo(out);
     }
 
     public TsidPrefixRange range() {
@@ -77,7 +75,7 @@ public class TsidPrefixRangeQueryBuilder extends LeafQueryBuilder<TsidPrefixRang
 
     @Override
     public TransportVersion getMinimalSupportedVersion() {
-        return TSID_PREFIX_RANGE_QUERY;
+        return TsidPrefixInRange.ESQL_TSID_PREFIX_IN_RANGE;
     }
 
     @Override

@@ -1,0 +1,138 @@
+setup:
+  - do:
+      inference.put:
+        task_type: sparse_embedding
+        inference_id: context-engine-test-inference
+        body: >
+          {
+            "service": "test_service",
+            "service_settings": {
+              "model": "my_model",
+              "api_key": "abc64"
+            },
+            "task_settings": {
+            }
+          }
+
+---
+teardown:
+  - do:
+      inference.delete:
+        inference_id: context-engine-test-inference
+        force: true
+        ignore: 404
+
+---
+"Remember creates a memory and revises it":
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "default"
+          user_id: "remember-user-1"
+          session_id: "session-1"
+          ai_index_ids: [ "ops-memory" ]
+          content: "checkout-service latency alert fired."
+          attributes: { incident: "INC-4211" }
+
+  - match: { result: "created" }
+  - is_true: id
+  - set: { id: memory_id }
+
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          id: $memory_id
+          space: "default"
+          user_id: "remember-user-1"
+          session_id: "session-1"
+          content: "checkout-service latency alert fired. Root cause is a connection pool limit."
+
+  - match: { id: $memory_id }
+  - match: { result: "updated" }
+
+---
+"Remember returns 404 when the id is not an active memory of the user in the space":
+  - do:
+      catch: missing
+      context_engine.remember:
+        body:
+          id: "no-such-memory"
+          space: "default"
+          user_id: "remember-user-2"
+          session_id: "session-1"
+          content: "A revision of nothing."
+
+  - match: { error.type: "resource_not_found_exception" }
+
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "default"
+          user_id: "remember-user-2"
+          session_id: "session-1"
+          content: "Only remember-user-2 in the default space can revise this."
+
+  - set: { id: memory_id }
+
+  - do:
+      catch: missing
+      context_engine.remember:
+        body:
+          id: $memory_id
+          space: "default"
+          user_id: "remember-user-3"
+          session_id: "session-1"
+          content: "Another user."
+
+  - do:
+      catch: missing
+      context_engine.remember:
+        body:
+          id: $memory_id
+          space: "marketing"
+          user_id: "remember-user-2"
+          session_id: "session-1"
+          content: "Another space."
+
+---
+"Remember rejects an invalid request":
+  - do:
+      catch: bad_request
+      context_engine.remember:
+        body:
+          space: "default"
+          user_id: " "
+          session_id: "session-1"
+          content: ""
+
+  - match: { error.type: "action_request_validation_exception" }
+  - match: { error.reason: "Validation Failed: 1: [user_id] must not be blank;2: [content] must not be blank;" }
+
+  - do:
+      catch: bad_request
+      context_engine.remember:
+        body:
+          user_id: "remember-user-4"
+          session_id: "session-1"
+          content: "No space."
+
+---
+"The session memory data stream cannot be accessed directly":
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "default"
+          user_id: "remember-user-5"
+          session_id: "session-1"
+          content: "Stored in an internal system data stream."
+
+  - do:
+      catch: bad_request
+      search:
+        index: ".context-engine-session-memory"
+
+  - match: { error.reason: "Data stream(s) [.context-engine-session-memory] use and access is reserved for system operations" }

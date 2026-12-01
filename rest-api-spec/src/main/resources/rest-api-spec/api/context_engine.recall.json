@@ -1,0 +1,32 @@
+{
+  "context_engine.recall": {
+    "documentation": {
+      "url": null,
+      "description": "Searches Context Engine session memory and session events. Designed for indirect use by Kibana, direct use is not supported."
+    },
+    "stability": "experimental",
+    "visibility": "private",
+    "headers": {
+      "accept": [
+        "application/json"
+      ],
+      "content_type": [
+        "application/json"
+      ]
+    },
+    "url": {
+      "paths": [
+        {
+          "path": "/_context_engine/_recall",
+          "methods": [
+            "POST"
+          ]
+        }
+      ]
+    },
+    "body": {
+      "description": "The request definition",
+      "required": true
+    }
+  }
+}

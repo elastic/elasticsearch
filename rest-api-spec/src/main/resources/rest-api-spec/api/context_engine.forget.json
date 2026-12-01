@@ -1,0 +1,43 @@
+{
+  "context_engine.forget": {
+    "documentation": {
+      "url": null,
+      "description": "Forgets Context Engine session memories. Designed for indirect use by Kibana, direct use is not supported."
+    },
+    "stability": "experimental",
+    "visibility": "private",
+    "headers": {
+      "accept": [
+        "application/json"
+      ],
+      "content_type": [
+        "application/json"
+      ]
+    },
+    "url": {
+      "paths": [
+        {
+          "path": "/_context_engine/memory/_forget",
+          "methods": [
+            "POST"
+          ]
+        }
+      ]
+    },
+    "params": {
+      "refresh": {
+        "type": "enum",
+        "options": [
+          "true",
+          "false",
+          "wait_for"
+        ],
+        "description": "If `true` then refresh the affected shards to make this operation visible to search, if `wait_for` then wait for a refresh to make this operation visible to search, if `false` (the default) then do nothing with refreshes."
+      }
+    },
+    "body": {
+      "description": "The request definition",
+      "required": true
+    }
+  }
+}

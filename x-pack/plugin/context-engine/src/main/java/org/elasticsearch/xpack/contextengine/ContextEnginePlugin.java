@@ -17,20 +17,39 @@ import org.elasticsearch.action.datastreams.DeleteDataStreamAction.Request;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
+import org.elasticsearch.cluster.metadata.Template;
+import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.indices.ExecutorNames;
 import org.elasticsearch.indices.SystemDataStreamDescriptor;
 import org.elasticsearch.indices.SystemIndexDescriptor;
 import org.elasticsearch.indices.SystemIndexDescriptor.Type;
+import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.SystemIndexPlugin;
+import org.elasticsearch.rest.RestHandler;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.contextengine.aiindex.AiIndexTemplateRegistry;
+import org.elasticsearch.xpack.contextengine.memory.ForgetAction;
+import org.elasticsearch.xpack.contextengine.memory.RecallAction;
+import org.elasticsearch.xpack.contextengine.memory.RememberAction;
+import org.elasticsearch.xpack.contextengine.memory.RestForgetAction;
+import org.elasticsearch.xpack.contextengine.memory.RestRecallAction;
+import org.elasticsearch.xpack.contextengine.memory.RestRememberAction;
+import org.elasticsearch.xpack.contextengine.memory.RestSaveEventAction;
+import org.elasticsearch.xpack.contextengine.memory.SaveEventAction;
+import org.elasticsearch.xpack.contextengine.memory.TransportForgetAction;
+import org.elasticsearch.xpack.contextengine.memory.TransportRecallAction;
+import org.elasticsearch.xpack.contextengine.memory.TransportRememberAction;
+import org.elasticsearch.xpack.contextengine.memory.TransportSaveEventAction;
+import org.elasticsearch.xpack.core.action.XPackInfoFeatureAction;
+import org.elasticsearch.xpack.core.action.XPackUsageFeatureAction;
 import org.elasticsearch.xpack.core.template.TemplateUtils;
 
 import java.io.IOException;
@@ -39,15 +58,28 @@ import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
+
+import static org.elasticsearch.xpack.core.ClientHelper.CONTEXT_ENGINE_ORIGIN;
 
 /**
  * Hosts the Elasticsearch components owned by Context Engine.
  */
-public class ContextEnginePlugin extends Plugin implements SystemIndexPlugin {
+public class ContextEnginePlugin extends Plugin implements ActionPlugin, SystemIndexPlugin {
 
     private static final List<String> KIBANA_PRODUCT_ORIGIN = List.of("kibana");
 
-    private static final String KIBANA_ORIGIN = "kibana";
+    /**
+     * Overrides the inference endpoint that embeds session memories and session events. When unset, the {@code semantic_text} default
+     * applies.
+     */
+    public static final Setting<String> MEMORY_INFERENCE_ID = Setting.simpleString(
+        "xpack.context_engine.memory.inference_id",
+        Setting.Property.NodeScope
+    );
+
+    private static final String SEMANTIC_TEXT_DEFAULT_INFERENCE_ID_SETTING = "index.semantic_text.default_inference_id";
 
     /** Substitution key for the stack version in each Context Engine data stream template. */
     public static final String CONTEXT_ENGINE_VERSION_VARIABLE = "kibana.context.engine.version";
@@ -104,7 +136,7 @@ public class ContextEnginePlugin extends Plugin implements SystemIndexPlugin {
 
     @Override
     public List<Setting<?>> getSettings() {
-        return List.of(AiIndexTemplateRegistry.AI_INDEX_REGISTRY_ENABLED);
+        return List.of(AiIndexTemplateRegistry.AI_INDEX_REGISTRY_ENABLED, MEMORY_INFERENCE_ID);
     }
 
     @Override
@@ -119,6 +151,27 @@ public class ContextEnginePlugin extends Plugin implements SystemIndexPlugin {
         );
         aiIndexTemplateRegistry.initialize();
         return List.of(aiIndexTemplateRegistry);
+    }
+
+    @Override
+    public List<ActionHandler> getActions() {
+        return List.of(
+            new ActionHandler(RememberAction.INSTANCE, TransportRememberAction.class),
+            new ActionHandler(ForgetAction.INSTANCE, TransportForgetAction.class),
+            new ActionHandler(SaveEventAction.INSTANCE, TransportSaveEventAction.class),
+            new ActionHandler(RecallAction.INSTANCE, TransportRecallAction.class),
+            new ActionHandler(XPackUsageFeatureAction.CONTEXT_ENGINE, ContextEngineUsageTransportAction.class),
+            new ActionHandler(XPackInfoFeatureAction.CONTEXT_ENGINE, ContextEngineInfoTransportAction.class)
+        );
+    }
+
+    @Override
+    public Collection<RestHandler> getRestHandlers(
+        RestHandlersServices restHandlersServices,
+        Supplier<DiscoveryNodes> nodesInCluster,
+        Predicate<NodeFeature> clusterSupportsFeature
+    ) {
+        return List.of(new RestRememberAction(), new RestForgetAction(), new RestSaveEventAction(), new RestRecallAction());
     }
 
     @Override
@@ -146,7 +199,7 @@ public class ContextEnginePlugin extends Plugin implements SystemIndexPlugin {
         );
     }
 
-    private static SystemDataStreamDescriptor contextEngineSessionDataStreamDescriptor(
+    private SystemDataStreamDescriptor contextEngineSessionDataStreamDescriptor(
         String dataStreamName,
         String description,
         String templateResource,
@@ -169,14 +222,27 @@ public class ContextEnginePlugin extends Plugin implements SystemIndexPlugin {
             ) {
                 composableIndexTemplate = ComposableIndexTemplate.parse(parser);
             }
+            if (MEMORY_INFERENCE_ID.exists(settings)) {
+                Template template = composableIndexTemplate.template();
+                composableIndexTemplate = composableIndexTemplate.toBuilder()
+                    .template(
+                        Template.builder(template)
+                            .settings(
+                                Settings.builder()
+                                    .put(template.settings())
+                                    .put(SEMANTIC_TEXT_DEFAULT_INFERENCE_ID_SETTING, MEMORY_INFERENCE_ID.get(settings))
+                            )
+                    )
+                    .build();
+            }
             return new SystemDataStreamDescriptor(
                 dataStreamName,
                 description,
-                SystemDataStreamDescriptor.Type.EXTERNAL,
+                SystemDataStreamDescriptor.Type.INTERNAL,
                 composableIndexTemplate,
                 Map.of(),
-                KIBANA_PRODUCT_ORIGIN,
-                KIBANA_ORIGIN,
+                List.of(),
+                CONTEXT_ENGINE_ORIGIN,
                 ExecutorNames.DEFAULT_SYSTEM_DATA_STREAM_THREAD_POOLS
             );
         } catch (IOException e) {

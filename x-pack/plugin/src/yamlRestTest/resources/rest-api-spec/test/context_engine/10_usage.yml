@@ -1,0 +1,28 @@
+---
+"context_engine usage":
+  - do: { xpack.usage: { } }
+  - match: { context_engine.available: true }
+  - match: { context_engine.enabled: true }
+  - match: { context_engine.memory.session_memories: 0 }
+  - gte: { context_engine.memory.session_events: 0 }
+
+  - do:
+      context_engine.save_event:
+        refresh: true
+        body:
+          space: "default"
+          user_id: "usage-user-1"
+          session_id: "session-1"
+          events:
+            - id: "evt-001"
+              type: "meta"
+              turn_id: "turn-1"
+              event_at: "2026-11-16T09:58:00.000Z"
+
+  - match: { results.0: { id: "evt-001", result: "created" } }
+
+  - do: { xpack.usage: { } }
+  - match: { context_engine.available: true }
+  - match: { context_engine.enabled: true }
+  - match: { context_engine.memory.session_memories: 0 }
+  - gte: { context_engine.memory.session_events: 1 }

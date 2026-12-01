@@ -1,0 +1,121 @@
+setup:
+  - do:
+      inference.put:
+        task_type: sparse_embedding
+        inference_id: context-engine-test-inference
+        body: >
+          {
+            "service": "test_service",
+            "service_settings": {
+              "model": "my_model",
+              "api_key": "abc64"
+            },
+            "task_settings": {
+            }
+          }
+
+---
+teardown:
+  - do:
+      inference.delete:
+        inference_id: context-engine-test-inference
+        force: true
+        ignore: 404
+
+---
+"Forget reports one result per unique id in request order":
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "default"
+          user_id: "forget-user-1"
+          session_id: "session-1"
+          content: "A memory to forget."
+
+  - set: { id: memory_id }
+
+  - do:
+      context_engine.forget:
+        refresh: true
+        body:
+          space: "default"
+          user_id: "forget-user-1"
+          ids: [ $memory_id, "no-such-memory", $memory_id ]
+
+  - length: { results: 2 }
+  - match: { results.0.id: $memory_id }
+  - match: { results.0.result: "forgotten" }
+  - match: { results.1.id: "no-such-memory" }
+  - match: { results.1.result: "not_found" }
+
+  - do:
+      context_engine.forget:
+        body:
+          space: "default"
+          user_id: "forget-user-1"
+          ids: [ $memory_id ]
+
+  - match: { results.0.result: "already_forgotten" }
+
+  - do:
+      catch: missing
+      context_engine.remember:
+        body:
+          id: $memory_id
+          space: "default"
+          user_id: "forget-user-1"
+          session_id: "session-1"
+          content: "A forgotten memory cannot be revised."
+
+---
+"Forget hides a memory of another user or another space":
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "default"
+          user_id: "forget-user-2"
+          session_id: "session-1"
+          content: "Only forget-user-2 in the default space can forget this."
+
+  - set: { id: memory_id }
+
+  - do:
+      context_engine.forget:
+        body:
+          space: "default"
+          user_id: "forget-user-3"
+          ids: [ $memory_id ]
+
+  - match: { results.0.result: "not_found" }
+
+  - do:
+      context_engine.forget:
+        body:
+          space: "marketing"
+          user_id: "forget-user-2"
+          ids: [ $memory_id ]
+
+  - match: { results.0.result: "not_found" }
+
+  - do:
+      context_engine.forget:
+        body:
+          space: "default"
+          user_id: "forget-user-2"
+          ids: [ $memory_id ]
+
+  - match: { results.0.result: "forgotten" }
+
+---
+"Forget rejects an invalid request":
+  - do:
+      catch: bad_request
+      context_engine.forget:
+        body:
+          space: "default"
+          user_id: "forget-user-4"
+          ids: [ ]
+
+  - match: { error.reason: "Validation Failed: 1: [ids] must name at least one memory;" }

@@ -10,7 +10,9 @@ module org.elasticsearch.xpack.contextengine {
     requires org.elasticsearch.server;
     requires org.elasticsearch.xcontent;
     requires org.elasticsearch.xcore;
+    requires org.apache.lucene.core;
 
     exports org.elasticsearch.xpack.contextengine;
     exports org.elasticsearch.xpack.contextengine.aiindex;
+    exports org.elasticsearch.xpack.contextengine.memory;
 }

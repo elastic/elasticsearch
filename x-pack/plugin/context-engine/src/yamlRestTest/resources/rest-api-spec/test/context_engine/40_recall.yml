@@ -1,0 +1,177 @@
+setup:
+  - do:
+      inference.put:
+        task_type: sparse_embedding
+        inference_id: context-engine-test-inference
+        body: >
+          {
+            "service": "test_service",
+            "service_settings": {
+              "model": "my_model",
+              "api_key": "abc64"
+            },
+            "task_settings": {
+            }
+          }
+
+---
+teardown:
+  - do:
+      inference.delete:
+        inference_id: context-engine-test-inference
+        force: true
+        ignore: 404
+
+---
+"Recall returns the latest revision of a memory and skips forgotten memories":
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "default"
+          user_id: "recall-user-1"
+          session_id: "session-1"
+          content: "checkout latency alert fired."
+          attributes: { incident: "INC-4211" }
+
+  - set: { id: memory_id }
+
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          id: $memory_id
+          space: "default"
+          user_id: "recall-user-1"
+          session_id: "session-1"
+          content: "checkout latency alert fired. Root cause is a connection pool limit."
+          attributes: { incident: "INC-4211" }
+
+  - do:
+      context_engine.recall:
+        body:
+          space: "default"
+          user_id: "recall-user-1"
+          query: "Why was checkout latency up?"
+          include: [ "session_memory", "ai_index:ops-memory" ]
+
+  - gte: { took: 0 }
+  - length: { results: 1 }
+  - match: { results.0.id: $memory_id }
+  - match: { results.0.source: "session_memory" }
+  - is_true: results.0.date
+  - match: { results.0.content: "checkout latency alert fired. Root cause is a connection pool limit." }
+  - match: { results.0.attributes: { incident: "INC-4211" } }
+
+  - do:
+      context_engine.forget:
+        refresh: true
+        body:
+          space: "default"
+          user_id: "recall-user-1"
+          ids: [ $memory_id ]
+
+  - do:
+      context_engine.recall:
+        body:
+          space: "default"
+          user_id: "recall-user-1"
+          query: "Why was checkout latency up?"
+          include: [ "session_memory" ]
+
+  - length: { results: 0 }
+
+---
+"Recall searches session memory and session events of one user in one space":
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "default"
+          user_id: "recall-user-2"
+          session_id: "session-1"
+          content: "The billing export job runs at midnight."
+
+  - do:
+      context_engine.save_event:
+        refresh: true
+        body:
+          space: "default"
+          user_id: "recall-user-2"
+          session_id: "session-2"
+          events:
+            - id: "evt-001"
+              type: "user"
+              turn_id: "turn-1"
+              event_at: "2026-11-16T09:58:00.000Z"
+              content: "When does the billing export job run?"
+
+  - do:
+      context_engine.recall:
+        body:
+          space: "default"
+          user_id: "recall-user-2"
+          query: "billing export job"
+          include: [ "session_memory", "session_events" ]
+
+  - length: { results: 2 }
+
+  - do:
+      context_engine.recall:
+        body:
+          space: "default"
+          user_id: "recall-user-2"
+          query: "billing export job"
+          include: [ "session_memory", "session_events" ]
+          session_ids: [ "session-2" ]
+
+  - length: { results: 1 }
+  - match: { results.0.source: "session_events" }
+
+  - do:
+      context_engine.recall:
+        body:
+          space: "default"
+          user_id: "recall-user-3"
+          query: "billing export job"
+          include: [ "session_memory", "session_events" ]
+
+  - length: { results: 0 }
+
+  - do:
+      context_engine.recall:
+        body:
+          space: "marketing"
+          user_id: "recall-user-2"
+          query: "billing export job"
+          include: [ "session_memory", "session_events" ]
+
+  - length: { results: 0 }
+
+---
+"Recall returns nothing for AI index entries":
+  - do:
+      context_engine.recall:
+        body:
+          space: "default"
+          user_id: "recall-user-4"
+          query: "anything"
+          include: [ "ai_index:*" ]
+
+  - gte: { took: 0 }
+  - length: { results: 0 }
+
+---
+"Recall rejects an invalid request":
+  - do:
+      catch: bad_request
+      context_engine.recall:
+        body:
+          space: "default"
+          user_id: "recall-user-5"
+          query: "anything"
+          include: [ "sessions" ]
+          token_budget: 10
+
+  - match:
+      error.reason: "Validation Failed: 1: [include] entry [sessions] is not a recall store: use session_events, session_memory, ai_index:* or ai_index:<id>;2: [token_budget] must be between 1000 and 25000;"

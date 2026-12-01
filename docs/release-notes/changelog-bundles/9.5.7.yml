@@ -1,6 +1,6 @@
 version: 9.5.7
-released: false
-generated: 2026-11-23T10:08:51.740153Z
+released: true
+generated: 2026-11-23T14:03:21.540828878Z
 changelogs:
   - pr: 155085
     summary: Improve inferring non-null aggregation constraints

@@ -32,6 +32,7 @@ import static org.elasticsearch.xpack.esql.telemetry.FeatureMetric.FROM;
 import static org.elasticsearch.xpack.esql.telemetry.FeatureMetric.GROK;
 import static org.elasticsearch.xpack.esql.telemetry.FeatureMetric.INLINE_STATS;
 import static org.elasticsearch.xpack.esql.telemetry.FeatureMetric.IN_SUBQUERY;
+import static org.elasticsearch.xpack.esql.telemetry.FeatureMetric.JOIN_SUBQUERY;
 import static org.elasticsearch.xpack.esql.telemetry.FeatureMetric.KEEP;
 import static org.elasticsearch.xpack.esql.telemetry.FeatureMetric.LET;
 import static org.elasticsearch.xpack.esql.telemetry.FeatureMetric.LIMIT;
@@ -262,6 +263,14 @@ public class VerifierMetricsTests extends ESTestCase {
         assertMetrics(c, Map.of(EVAL, 1L, STATS, 1L, FROM, 1L, RENAME, 1L, LOOKUP_JOIN_ON_EXPRESSION, 1L), Map.of("max", 1L));
     }
 
+    public void testJoinSubquery() {
+        assumeTrue("JOIN on a subquery required", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
+        Counters c = esql("""
+            row key = 1, left_value = "left"
+            | left outer join (row key = 1, right_value = "right" | keep key, right_value) on key""");
+        assertMetrics(c, Map.of(ROW, 1L, KEEP, 1L, JOIN_SUBQUERY, 1L));
+    }
+
     public void testBinaryPlanAfterInlineStats() {
         assumeTrue("INLINE STATS required", EsqlCapabilities.Cap.INLINE_STATS.isEnabled());
         Counters c = esql("""
@@ -413,7 +422,7 @@ public class VerifierMetricsTests extends ESTestCase {
     }
 
     public void testInto() {
-        assumeTrue("INTO is only enabled in snapshot builds", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
+        assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
         Counters c = esql("ROW a = 1 | INTO dst");
         assertMetrics(c, Map.of(FeatureMetric.INTO, 1L, ROW, 1L));
     }

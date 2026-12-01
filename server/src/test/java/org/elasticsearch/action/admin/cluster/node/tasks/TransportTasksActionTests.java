@@ -962,7 +962,7 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
     }
 
     private void respondWhen(BooleanSupplier ready, Runnable respond, Consumer<Exception> fail) {
-        respondWhen(ready, System.nanoTime() + TimeUnit.SECONDS.toNanos(10), respond, fail);
+        respondWhen(ready, System.nanoTime() + TimeUnit.SECONDS.toNanos(5), respond, fail);
     }
 
     private void respondWhen(BooleanSupplier ready, long deadlineNanos, Runnable respond, Consumer<Exception> fail) {

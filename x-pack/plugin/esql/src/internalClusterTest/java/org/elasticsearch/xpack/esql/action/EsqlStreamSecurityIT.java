@@ -39,6 +39,8 @@ import org.elasticsearch.xpack.core.security.action.apikey.CreateApiKeyResponse;
 import org.elasticsearch.xpack.core.security.action.apikey.InvalidateApiKeyAction;
 import org.elasticsearch.xpack.core.security.action.apikey.InvalidateApiKeyRequest;
 import org.elasticsearch.xpack.core.security.action.apikey.InvalidateApiKeyResponse;
+import org.elasticsearch.xpack.core.security.action.user.AuthenticateAction;
+import org.elasticsearch.xpack.core.security.action.user.AuthenticateRequest;
 import org.elasticsearch.xpack.core.security.authc.Authentication;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationServiceField;
@@ -222,9 +224,10 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         indexDocs();
         Map<String, String> streamOfUser1 = storedSecurityHeaders(USER_1);
         Map<String, String> streamOfUser2 = storedSecurityHeaders(USER_2);
-        // The authentications the security plugin made for the two users, which a later request of theirs has too.
-        Authentication user1 = AuthenticationContextSerializer.decode(streamOfUser1.get(AuthenticationField.AUTHENTICATION_KEY));
-        Authentication user2 = AuthenticationContextSerializer.decode(streamOfUser2.get(AuthenticationField.AUTHENTICATION_KEY));
+        // The authentication of a later request of each user, which the security plugin makes from the user's credentials. It is
+        // not taken from the stored stream: the check must hold for what a real request has, whatever was stored.
+        Authentication user1 = authenticate(USER_1);
+        Authentication user2 = authenticate(USER_2);
 
         assertThat(hasAccess(user1, streamOfUser1), equalTo(true));
         assertThat(hasAccess(user2, streamOfUser2), equalTo(true));
@@ -232,6 +235,14 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         assertThat(hasAccess(user2, streamOfUser1), equalTo(false));
         // a request that is not authenticated is nobody's
         assertThat(hasAccess(null, streamOfUser1), equalTo(false));
+    }
+
+    /** The authentication the security plugin gives a request with the credentials of this user. */
+    private static Authentication authenticate(String user) {
+        return client().filterWithHeader(Map.of("Authorization", basicAuthHeaderValue(user, PASSWORD)))
+            .execute(AuthenticateAction.INSTANCE, AuthenticateRequest.INSTANCE)
+            .actionGet()
+            .authentication();
     }
 
     /** The security headers stored with a stream that this user starts. */

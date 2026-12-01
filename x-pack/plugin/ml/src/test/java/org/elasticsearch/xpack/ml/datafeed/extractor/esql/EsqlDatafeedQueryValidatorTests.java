@@ -122,7 +122,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             Map.of("@timestamp", "UTC")
         );
 
-        TimeColumn timeColumn = EsqlDatafeedQueryValidator.checkDescription(description, "@timestamp", null, "datafeed-1");
+        TimeColumn timeColumn = EsqlDatafeedQueryValidator.checkDescription(description, "@timestamp", null, false, "datafeed-1");
 
         assertThat(timeColumn, equalTo(new TimeColumn("@timestamp", TimeValue.timeValueHours(2).millis())));
     }
@@ -131,7 +131,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         // A DESCRIBE without the origin column (an older ES|QL) cannot show a rename, so the column is taken by its name.
         EsqlQueryDescription description = new EsqlQueryDescription(Map.of("@timestamp", "date"), Map.of(), Map.of(), Map.of(), Map.of());
 
-        TimeColumn timeColumn = EsqlDatafeedQueryValidator.checkDescription(description, "@timestamp", null, null);
+        TimeColumn timeColumn = EsqlDatafeedQueryValidator.checkDescription(description, "@timestamp", null, false, null);
 
         assertThat(timeColumn, equalTo(new TimeColumn("@timestamp", 0L)));
     }
@@ -240,8 +240,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
 
         assertThat(failure, instanceOf(IllegalArgumentException.class));
         assertThat(failure.getMessage(), containsString(SUMMARY_COUNT_FIELD));
-        assertThat(failure.getMessage(), containsString("numeric count column"));
-        assertThat(failure.getMessage(), containsString("disable delayed-data checking"));
+        assertThat(failure.getMessage(), containsString("must output the summary_count_field_name column"));
     }
 
     public void testNonIntegerSummaryCountColumnShouldFailValidation() {
@@ -441,6 +440,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             null,
             TIME_FIELD,
             null,
+            false,
             HARNESS_BUCKET_SPAN,
             null,
             ActionListener.wrap(remote::set, e -> fail("unexpected failure " + e)),
@@ -459,6 +459,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             null,
             TIME_FIELD,
             null,
+            false,
             HARNESS_BUCKET_SPAN,
             null,
             ActionListener.wrap(remote -> fail("expected failure"), failure::set),
@@ -805,7 +806,36 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
     private static void checkColumns(List<ColumnInfo> columns, String timeField, String requiredSummaryCountField, String datafeedId) {
         Map<String, String> types = new LinkedHashMap<>();
         columns.forEach(column -> types.put(column.name(), column.outputType()));
-        EsqlDatafeedQueryValidator.checkRequiredColumns(types, timeField, requiredSummaryCountField, datafeedId);
+        EsqlDatafeedQueryValidator.checkRequiredColumns(types, timeField, requiredSummaryCountField, true, datafeedId);
+    }
+
+    public void testNonIntegerSummaryCountColumnShouldPassCheckWhenTheDelayedDataCheckDoesNotSumIt() {
+        // Autodetect reads the same text for "5" and 5, so only the delayed data SUM needs a numeric ES|QL type.
+        Map<String, String> types = Map.of(TIME_FIELD, "date", SUMMARY_COUNT_FIELD, "keyword");
+
+        EsqlDatafeedQueryValidator.checkRequiredColumns(types, TIME_FIELD, SUMMARY_COUNT_FIELD, false, null);
+    }
+
+    public void testMissingSummaryCountColumnShouldFailCheckWhenTheDelayedDataCheckDoesNotSumIt() {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> EsqlDatafeedQueryValidator.checkRequiredColumns(Map.of(TIME_FIELD, "date"), TIME_FIELD, SUMMARY_COUNT_FIELD, false, null)
+        );
+
+        assertThat(e.getMessage(), containsString(SUMMARY_COUNT_FIELD));
+        assertThat(e.getMessage(), not(containsString("delayed-data")));
+    }
+
+    public void testSummaryCountColumnShouldBeNumericOnlyWhileTheDelayedDataCheckIsEnabled() {
+        DatafeedConfig enabled = new DatafeedConfig.Builder("df", "job").setIndices(List.of("logs"))
+            .setDelayedDataCheckConfig(DelayedDataCheckConfig.enabledDelayedDataCheckConfig(TimeValue.timeValueHours(1)))
+            .build();
+        DatafeedConfig disabled = new DatafeedConfig.Builder(enabled).setDelayedDataCheckConfig(
+            DelayedDataCheckConfig.disabledDelayedDataCheckConfig()
+        ).build();
+
+        assertThat(EsqlDatafeedQueryValidator.summaryCountMustBeNumeric(enabled), is(true));
+        assertThat(EsqlDatafeedQueryValidator.summaryCountMustBeNumeric(disabled), is(false));
     }
 
     public void testAllRequiredColumnsPresentShouldSucceedCheck() {
@@ -887,7 +917,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             () -> checkColumns(columns, TIME_FIELD, SUMMARY_COUNT_FIELD, null)
         );
         assertThat(e.getMessage(), containsString(SUMMARY_COUNT_FIELD));
-        assertThat(e.getMessage(), containsString("numeric count column"));
+        assertThat(e.getMessage(), containsString("must output the summary_count_field_name column"));
     }
 
     public void testBothRequiredColumnsMissingShouldListBothInError() {
@@ -899,7 +929,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         assertThat(e.getMessage(), containsString(TIME_FIELD));
         assertThat(e.getMessage(), containsString(SUMMARY_COUNT_FIELD));
         assertThat(e.getMessage(), containsString("final ES|QL output"));
-        assertThat(e.getMessage(), containsString("numeric count column"));
+        assertThat(e.getMessage(), containsString("must output the summary_count_field_name column"));
     }
 
     public void testEmptyColumnsShouldThrowFromColumnCheck() {
@@ -1033,6 +1063,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
         private String projectRouting;
         private String timeField = TIME_FIELD;
         private String summaryCountField;
+        private boolean summaryCountMustBeNumeric = true;
 
         Validation query(String query) {
             this.query = query;
@@ -1054,6 +1085,11 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
             return this;
         }
 
+        Validation summaryCountMustBeNumeric(boolean summaryCountMustBeNumeric) {
+            this.summaryCountMustBeNumeric = summaryCountMustBeNumeric;
+            return this;
+        }
+
         void run(ValidatorHarness harness, ActionListener<Boolean> listener) {
             harness.validator.validateQuery(
                 null,
@@ -1062,6 +1098,7 @@ public class EsqlDatafeedQueryValidatorTests extends ESTestCase {
                 projectRouting,
                 timeField,
                 summaryCountField,
+                summaryCountMustBeNumeric,
                 HARNESS_BUCKET_SPAN,
                 null,
                 listener,

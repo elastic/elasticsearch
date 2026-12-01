@@ -839,6 +839,7 @@ public class JobConfigProvider {
             effectiveConfig.getProjectRouting(),
             job.getDataDescription().getTimeField(),
             EsqlDatafeedQueryValidator.requiredSummaryCountField(job),
+            EsqlDatafeedQueryValidator.summaryCountMustBeNumeric(effectiveConfig),
             job.getAnalysisConfig().getBucketSpan(),
             effectiveConfig.getFrequency(),
             listener,

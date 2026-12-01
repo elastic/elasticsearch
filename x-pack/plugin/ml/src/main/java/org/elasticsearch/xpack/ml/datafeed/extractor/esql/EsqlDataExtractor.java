@@ -201,7 +201,13 @@ public class EsqlDataExtractor implements DataExtractor {
             // Runtime extraction has no datafeed id for column-check messages.
             Map<String, String> columnTypes = columns.stream()
                 .collect(Collectors.toMap(ColumnInfo::name, ColumnInfo::outputType, (first, second) -> second, LinkedHashMap::new));
-            EsqlDatafeedQueryValidator.checkRequiredColumns(columnTypes, context.timeField(), context.requiredSummaryCountField(), null);
+            EsqlDatafeedQueryValidator.checkRequiredColumns(
+                columnTypes,
+                context.timeField(),
+                context.requiredSummaryCountField(),
+                context.summaryCountMustBeNumeric(),
+                null
+            );
             BytesStreamOutput out = new BytesStreamOutput();
             EsqlToJsonProcessor.TimeWindow timeWindow = new EsqlToJsonProcessor.TimeWindow(
                 context.jobId(),

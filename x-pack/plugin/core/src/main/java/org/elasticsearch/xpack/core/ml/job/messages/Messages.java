@@ -23,9 +23,9 @@ public final class Messages {
         "{0} time column [{1}] is bucketed, so the datafeed treats its rows as aggregated. The job must set "
             + "summary_count_field_name. Use a column that holds the number of documents in each row, for example "
             + "doc_count = COUNT(*). For rows that are not aggregated, use a column with the value 1.";
-    public static final String DATAFEED_ESQL_DELAYED_DATA_MISSING_SUMMARY_COUNT_COLUMN =
-        "The ES|QL query must produce the summary_count_field_name [{0}] as a numeric count column when delayed-data checking is "
-            + "enabled; produce a numeric count column and set summary_count_field_name, or disable delayed-data checking";
+    public static final String DATAFEED_ESQL_MISSING_SUMMARY_COUNT_COLUMN =
+        "The ES|QL query must output the summary_count_field_name column [{0}]. Add the column to the query or change "
+            + "summary_count_field_name in the job";
     public static final String DATAFEED_ESQL_DELAYED_DATA_SUMMARY_COUNT_NOT_INTEGER =
         "The summary_count_field_name column [{0}] has type [{1}]. When delayed-data checking is enabled, this column must have type "
             + "long or integer. Use COUNT(*) to produce the column, or disable delayed-data checking";

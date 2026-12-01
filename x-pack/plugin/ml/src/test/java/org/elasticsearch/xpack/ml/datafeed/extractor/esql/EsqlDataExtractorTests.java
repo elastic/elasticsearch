@@ -346,7 +346,7 @@ public class EsqlDataExtractorTests extends ESTestCase {
 
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, extractor::next);
         assertThat(e.getMessage(), containsString(SUMMARY_COUNT_FIELD));
-        assertThat(e.getMessage(), containsString("numeric count column"));
+        assertThat(e.getMessage(), containsString("must output the summary_count_field_name column"));
     }
 
     public void testSummaryCountFieldPresentShouldSucceedOnNext() throws IOException {
@@ -786,11 +786,11 @@ public class EsqlDataExtractorTests extends ESTestCase {
     }
 
     private static EsqlDataExtractorContext context(long start, long end) {
-        return new EsqlDataExtractorContext(JOB_ID, DEFAULT_QUERY, TIME_FIELD, start, end, Map.of(), null, null);
+        return new EsqlDataExtractorContext(JOB_ID, DEFAULT_QUERY, TIME_FIELD, start, end, Map.of(), null, false, null);
     }
 
     private static EsqlDataExtractorContext contextWithHeaders(long start, long end, Map<String, String> headers) {
-        return new EsqlDataExtractorContext(JOB_ID, DEFAULT_QUERY, TIME_FIELD, start, end, headers, null, null);
+        return new EsqlDataExtractorContext(JOB_ID, DEFAULT_QUERY, TIME_FIELD, start, end, headers, null, false, null);
     }
 
     private RecordingSyncQuery createExtractor(long start, long end, String esqlQuery, String timeField, String requiredSummaryCountField) {
@@ -802,6 +802,7 @@ public class EsqlDataExtractorTests extends ESTestCase {
             end,
             Collections.emptyMap(),
             requiredSummaryCountField,
+            false,
             null
         );
         return new RecordingSyncQuery(client, context, timingStatsReporter);

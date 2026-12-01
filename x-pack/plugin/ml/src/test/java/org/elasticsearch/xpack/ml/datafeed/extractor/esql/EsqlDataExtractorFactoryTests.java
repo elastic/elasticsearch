@@ -260,6 +260,19 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         assertThat(failure.getMessage(), containsString(SUMMARY_COUNT_FIELD));
     }
 
+    public void testCreateShouldAcceptANonIntegerSummaryCountColumnWhenDelayedDataCheckIsDisabled() {
+        Job job = buildJob("job-1", TIME_FIELD, SUMMARY_COUNT_FIELD);
+        DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", DelayedDataCheckConfig.disabledDelayedDataCheckConfig(), null);
+        StubRunner runner = new StubRunner(
+            describeResponse(
+                row(TIME_FIELD, "date", "time", null, "computed", null),
+                row(SUMMARY_COUNT_FIELD, "keyword", "metric", null, "computed", null)
+            )
+        );
+
+        createFactory(runner, datafeed, job);
+    }
+
     public void testCreateShouldFailWhenOnlyRemoteWasSkippedWithoutDescribeRows() {
         EsqlQueryResponse response = describeResponse(List.of(new EsqlClusterInfo("east", "logs-*", EsqlClusterInfo.Status.SKIPPED)));
 

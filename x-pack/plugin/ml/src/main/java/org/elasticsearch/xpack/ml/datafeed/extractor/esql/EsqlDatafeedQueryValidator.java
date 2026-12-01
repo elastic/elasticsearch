@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQuer
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.ExecutionMetadata;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
+import org.elasticsearch.xpack.core.ml.datafeed.DelayedDataCheckConfig;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.core.ml.job.messages.Messages;
 import org.elasticsearch.xpack.core.ml.utils.ExceptionsHelper;
@@ -112,6 +113,12 @@ public class EsqlDatafeedQueryValidator {
         return Strings.isNullOrEmpty(summaryCountField) ? null : summaryCountField;
     }
 
+    /** Whether the delayed data check sums the summary count column, so that it must have an integer type. */
+    public static boolean summaryCountMustBeNumeric(DatafeedConfig datafeed) {
+        DelayedDataCheckConfig delayedDataCheckConfig = datafeed.getDelayedDataCheckConfig();
+        return delayedDataCheckConfig != null && delayedDataCheckConfig.isEnabled();
+    }
+
     /**
      * Runs {@code esqlQuery | DESCRIBE} filtered to the required columns and checks that the time column is a date and the summary
      * count column, and that a bucketed time column fits {@code bucketSpan} and {@code frequency}. Tolerates deferred source existence.
@@ -123,6 +130,7 @@ public class EsqlDatafeedQueryValidator {
         @Nullable String projectRouting,
         String timeField,
         @Nullable String summaryCountField,
+        boolean summaryCountMustBeNumeric,
         TimeValue bucketSpan,
         @Nullable TimeValue frequency,
         ActionListener<Boolean> listener,
@@ -135,6 +143,7 @@ public class EsqlDatafeedQueryValidator {
             projectRouting,
             timeField,
             summaryCountField,
+            summaryCountMustBeNumeric,
             bucketSpan,
             frequency,
             Phase.PUT,
@@ -156,6 +165,7 @@ public class EsqlDatafeedQueryValidator {
         @Nullable String projectRouting,
         String timeField,
         @Nullable String summaryCountField,
+        boolean summaryCountMustBeNumeric,
         TimeValue bucketSpan,
         @Nullable TimeValue frequency,
         ActionListener<List<String>> listener,
@@ -168,6 +178,7 @@ public class EsqlDatafeedQueryValidator {
             projectRouting,
             timeField,
             summaryCountField,
+            summaryCountMustBeNumeric,
             bucketSpan,
             frequency,
             Phase.START,
@@ -190,6 +201,7 @@ public class EsqlDatafeedQueryValidator {
         @Nullable String projectRouting,
         String timeField,
         @Nullable String summaryCountField,
+        boolean summaryCountMustBeNumeric,
         TimeValue bucketSpan,
         @Nullable TimeValue frequency,
         Phase phase,
@@ -209,7 +221,7 @@ public class EsqlDatafeedQueryValidator {
                         return;
                     }
                 }
-                checkResponse(response, timeField, summaryCountField, bucketSpan, frequency, datafeedId);
+                checkResponse(response, timeField, summaryCountField, summaryCountMustBeNumeric, bucketSpan, frequency, datafeedId);
                 for (EsqlClusterInfo cluster : response.response().clusters()) {
                     String alias = cluster.clusterAlias();
                     if (alias.equals(EsqlClusterInfo.LOCAL_CLUSTER_ALIAS) || alias.equals(ProjectRoutingResolver.ORIGIN)) {
@@ -314,6 +326,7 @@ public class EsqlDatafeedQueryValidator {
         EsqlQueryResponse response,
         String timeField,
         @Nullable String summaryCountField,
+        boolean summaryCountMustBeNumeric,
         TimeValue bucketSpan,
         @Nullable TimeValue frequency,
         @Nullable String datafeedId
@@ -329,7 +342,13 @@ public class EsqlDatafeedQueryValidator {
                 )
             );
         }
-        TimeColumn timeColumn = checkDescription(EsqlQueryDescription.from(response.response()), timeField, summaryCountField, datafeedId);
+        TimeColumn timeColumn = checkDescription(
+            EsqlQueryDescription.from(response.response()),
+            timeField,
+            summaryCountField,
+            summaryCountMustBeNumeric,
+            datafeedId
+        );
         // A bucketed time column is how DESCRIBE shows aggregated rows, as for a DSL datafeed with aggregations. Autodetect then needs
         // the row weight. DESCRIBE has no aggregation flag, so raw rows with EVAL @timestamp = DATE_TRUNC(...) are rejected too, and
         // STATS ... BY @timestamp without BUCKET has no interval and passes.
@@ -397,10 +416,11 @@ public class EsqlDatafeedQueryValidator {
         EsqlQueryDescription description,
         String timeField,
         @Nullable String summaryCountField,
+        boolean summaryCountMustBeNumeric,
         @Nullable String datafeedId
     ) {
         Map<String, String> columnTypes = description.columnTypes();
-        checkRequiredColumns(columnTypes, timeField, summaryCountField, datafeedId);
+        checkRequiredColumns(columnTypes, timeField, summaryCountField, summaryCountMustBeNumeric, datafeedId);
         String subject = esqlDatafeedSubject(datafeedId);
         String timeType = columnTypes.get(timeField);
         assert timeType != null : "checkRequiredColumns accepted a missing time column [" + timeField + "]";
@@ -621,6 +641,7 @@ public class EsqlDatafeedQueryValidator {
         Map<String, String> columnTypes,
         String timeField,
         @Nullable String requiredSummaryCountField,
+        boolean summaryCountMustBeNumeric,
         @Nullable String datafeedId
     ) {
         boolean foundTimeField = columnTypes.containsKey(timeField);
@@ -631,17 +652,17 @@ public class EsqlDatafeedQueryValidator {
                 throw new IllegalArgumentException(
                     missingTimeColumnMessage(timeField, datafeedId)
                         + " "
-                        + Messages.getMessage(Messages.DATAFEED_ESQL_DELAYED_DATA_MISSING_SUMMARY_COUNT_COLUMN, requiredSummaryCountField)
+                        + Messages.getMessage(Messages.DATAFEED_ESQL_MISSING_SUMMARY_COUNT_COLUMN, requiredSummaryCountField)
                 );
             }
             if (foundTimeField == false) {
                 throw new IllegalArgumentException(missingTimeColumnMessage(timeField, datafeedId));
             }
             throw new IllegalArgumentException(
-                Messages.getMessage(Messages.DATAFEED_ESQL_DELAYED_DATA_MISSING_SUMMARY_COUNT_COLUMN, requiredSummaryCountField)
+                Messages.getMessage(Messages.DATAFEED_ESQL_MISSING_SUMMARY_COUNT_COLUMN, requiredSummaryCountField)
             );
         }
-        if (requiredSummaryCountField != null && isIntegerCountColumnType(summaryCountColumnType) == false) {
+        if (requiredSummaryCountField != null && summaryCountMustBeNumeric && isIntegerCountColumnType(summaryCountColumnType) == false) {
             throw new IllegalArgumentException(
                 Messages.getMessage(
                     Messages.DATAFEED_ESQL_DELAYED_DATA_SUMMARY_COUNT_NOT_INTEGER,

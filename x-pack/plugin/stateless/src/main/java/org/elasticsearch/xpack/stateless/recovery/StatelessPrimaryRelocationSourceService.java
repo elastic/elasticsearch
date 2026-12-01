@@ -472,56 +472,8 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
 
         final var shardId = indexShard.shardId();
         final boolean hasRecentIdLookup = engine.hasRecentIdLookup(idLookupRecencyThreshold);
-        if (engine instanceof IndexEngine indexEngine) {
-            if (hollowShardsService.isHollowableIndexShard(indexShard, false)) {
-                // Resetting the IndexEngine hollows the shard and switches to a HollowIndexEngine and blocks ingestion
-                // The block will be removed when the source shard is successfully relocated and closed,
-                // or will remain in place if the relocation fails until the shard is unhollowed.
-                logger.debug(() -> "hollowing index engine for shard " + shardId);
-
-                final var idxVersion = indexShard.indexSettings().getIndexVersionCreated();
-                if (idxVersion.before(IndexVersions.READ_SI_FILES_FROM_MEMORY_FOR_HOLLOW_COMMITS)) {
-                    // The HollowIndexEngine potentially needs to read referenced .si files.
-                    // On or after the READ_SI_FILES_FROM_MEMORY_FOR_HOLLOW_COMMITS index version those files wil be read from
-                    // memory but before that version, we should prewarm to brings them in the cache in parallel, rather than
-                    // letting the engine fetch them on-demand sequentially.
-                    indexShardCacheWarmer.preWarmIndexShardCache(indexShard, SharedBlobCacheWarmingService.Type.HOLLOWING);
-                }
-
-                long startTime = threadPool.relativeTimeInMillisSupplier().getAsLong();
-                try {
-                    indexShard.resetEngine(newEngine -> {
-                        assert newEngine instanceof HollowIndexEngine : shardId + " has non-hollow engine " + newEngine;
-                        assert newEngine.getEngineConfig().getEngineResetLock().isWriteLockedByCurrentThread() : shardId;
-                        newEngine.refresh("hollowing"); // warms up reader managers
-                    });
-                } catch (Exception e) {
-                    indexShard.failShard("failed to reset index engine for shard " + shardId, e);
-                    throw e;
-                }
-                hollowShardsService.addHollowShard(indexShard, "hollowing");
-                hollowShardsMetrics.hollowSuccessCounter().increment();
-                hollowShardsMetrics.hollowTimeMs().record(threadPool.relativeTimeInMillisSupplier().getAsLong() - startTime);
-                engine = indexShard.getEngineOrNull();
-                assert engine == null || engine instanceof HollowIndexEngine : engine;
-                if (engine == null) {
-                    throw new AlreadyClosedException("shard " + shardId + " closed during relocation");
-                }
-            } else {
-                indexEngine.flush(false, true, ActionListener.noop());
-            }
-        } else if (engine instanceof HollowIndexEngine) {
-            hollowShardsService.ensureHollowShard(
-                indexShard.shardId(),
-                true,
-                "hollow shard " + shardId + " should have an ingestion blocker"
-            );
-        }
-        logShardStats("flush after acquiring primary context completed", indexShard, engine);
-        final boolean relocatedAsHollow = engine instanceof HollowIndexEngine;
-        long lastFlushedGeneration = engine instanceof HollowIndexEngine hollowEngine
-            ? hollowEngine.getHollowCommitMetadata().generation()
-            : engine.getLastCommittedSegmentInfos().getGeneration();
+        final FlushOutcome flushOutcome = finalFlushOrHollow(indexShard, engine);
+        logShardStats("flush after acquiring primary context completed", indexShard, flushOutcome.engine());
 
         final var localCheckpoints = new HashMap<>(primaryContext.getCheckpointStates());
         final var sourceCheckpoints = localCheckpoints.get(indexShard.routingEntry().allocationId().getId());
@@ -550,7 +502,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         final StatelessCommitService statelessCommitService = statelessCommitServiceProvider.get();
         ActionListener<Void> handoffCompleteListener = statelessCommitService.markRelocating(
             indexShard.shardId(),
-            lastFlushedGeneration,
+            flushOutcome.lastFlushedGeneration(),
             markedShardAsRelocating
         );
 
@@ -579,7 +531,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
                     fields.put("elasticsearch.primary.relocation.source_node", clusterService.localNode().getName());
                     fields.put("elasticsearch.primary.relocation.target_node", request.targetNode().getName());
                     fields.put("elasticsearch.primary.relocation.shutting_down", shuttingDown);
-                    fields.put("elasticsearch.primary.relocation.hollow", relocatedAsHollow);
+                    fields.put("elasticsearch.primary.relocation.hollow", flushOutcome.relocatedAsHollow());
                     fields.put("elasticsearch.primary.relocation.duration", relocationDuration.millis());
                     fields.put("elasticsearch.primary.relocation.initial_flush_duration", initialFlushDuration.millis());
                     fields.put("elasticsearch.primary.relocation.acquire_permits_duration", acquirePermitsDuration.millis());
@@ -692,6 +644,61 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
                 finalHandoffListener
             );
         }), recoveryExecutor, threadContext);
+    }
+
+    /// The outcome of {@link #finalFlushOrHollow}: the (possibly new, if the shard was hollowed) engine, whether it ended up
+    /// hollow, and the generation to mark as relocating from.
+    private record FlushOutcome(Engine engine, boolean relocatedAsHollow, long lastFlushedGeneration) {}
+
+    /// Performs the final flush right after acquiring the primary context, hollowing the shard if it's eligible.
+    private FlushOutcome finalFlushOrHollow(IndexShard indexShard, Engine engine) throws Exception {
+        final var shardId = indexShard.shardId();
+        if (engine instanceof IndexEngine indexEngine) {
+            if (hollowShardsService.isHollowableIndexShard(indexShard, false)) {
+                // Resetting the IndexEngine hollows the shard and switches to a HollowIndexEngine and blocks ingestion
+                // The block will be removed when the source shard is successfully relocated and closed,
+                // or will remain in place if the relocation fails until the shard is unhollowed.
+                logger.debug(() -> "hollowing index engine for shard " + shardId);
+
+                final var idxVersion = indexShard.indexSettings().getIndexVersionCreated();
+                if (idxVersion.before(IndexVersions.READ_SI_FILES_FROM_MEMORY_FOR_HOLLOW_COMMITS)) {
+                    // The HollowIndexEngine potentially needs to read referenced .si files.
+                    // On or after the READ_SI_FILES_FROM_MEMORY_FOR_HOLLOW_COMMITS index version those files wil be read from
+                    // memory but before that version, we should prewarm to brings them in the cache in parallel, rather than
+                    // letting the engine fetch them on-demand sequentially.
+                    indexShardCacheWarmer.preWarmIndexShardCache(indexShard, SharedBlobCacheWarmingService.Type.HOLLOWING);
+                }
+
+                long startTime = threadPool.relativeTimeInMillisSupplier().getAsLong();
+                try {
+                    indexShard.resetEngine(newEngine -> {
+                        assert newEngine instanceof HollowIndexEngine : shardId + " has non-hollow engine " + newEngine;
+                        assert newEngine.getEngineConfig().getEngineResetLock().isWriteLockedByCurrentThread() : shardId;
+                        newEngine.refresh("hollowing"); // warms up reader managers
+                    });
+                } catch (Exception e) {
+                    indexShard.failShard("failed to reset index engine for shard " + shardId, e);
+                    throw e;
+                }
+                hollowShardsService.addHollowShard(indexShard, "hollowing");
+                hollowShardsMetrics.hollowSuccessCounter().increment();
+                hollowShardsMetrics.hollowTimeMs().record(threadPool.relativeTimeInMillisSupplier().getAsLong() - startTime);
+                engine = indexShard.getEngineOrNull();
+                assert engine == null || engine instanceof HollowIndexEngine : engine;
+                if (engine == null) {
+                    throw new AlreadyClosedException("shard " + shardId + " closed during relocation");
+                }
+            } else {
+                indexEngine.flush(false, true, ActionListener.noop());
+            }
+        } else if (engine instanceof HollowIndexEngine) {
+            hollowShardsService.ensureHollowShard(shardId, true, "hollow shard " + shardId + " should have an ingestion blocker");
+        }
+        final boolean relocatedAsHollow = engine instanceof HollowIndexEngine;
+        long lastFlushedGeneration = engine instanceof HollowIndexEngine hollowEngine
+            ? hollowEngine.getHollowCommitMetadata().generation()
+            : engine.getLastCommittedSegmentInfos().getGeneration();
+        return new FlushOutcome(engine, relocatedAsHollow, lastFlushedGeneration);
     }
 
     /**

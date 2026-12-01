@@ -325,6 +325,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             streamId = writer.createStarted(
                 resultStream.taskId(),
                 Instant.ofEpochMilli(client.threadPool().absoluteTimeInMillis() + keepAlive.millis()),
+                zoneId,
                 List.copyOf(columns),
                 Map.of(),
                 List.of()

@@ -34,6 +34,7 @@ import org.junit.Before;
 import org.junit.BeforeClass;
 
 import java.time.Instant;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -75,8 +76,9 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
         List<ColumnInfo> columns = List.of(new ColumnInfoImpl("value", "integer", null));
         Map<String, String> headers = Map.of(randomIdentifier(), randomIdentifier());
         List<String> warnings = List.of(randomAlphaOfLengthBetween(5, 30));
+        ZoneId zoneId = randomZone();
 
-        String streamId = writer.createStarted(taskId, expiration, columns, headers, warnings);
+        String streamId = writer.createStarted(taskId, expiration, zoneId, columns, headers, warnings);
         var capacity = new CountDownLatch(1);
         writer.onCapacity(capacity::countDown);
         safeAwait(capacity);
@@ -94,7 +96,7 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
 
         assertMetadata(
             streamId,
-            StreamMetadata.started(streamId, taskId, expiration, columns, headers, warnings).complete(false, 10, pages.length, rows)
+            StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings).complete(false, 10, pages.length, rows)
         );
         for (PageSpec page : pages) {
             assertPage(streamId, page, transportVersion);
@@ -108,8 +110,9 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
         List<ColumnInfo> columns = List.of(new ColumnInfoImpl("value", "integer", null));
         Map<String, String> headers = Map.of(randomIdentifier(), randomIdentifier());
         List<String> warnings = List.of(randomAlphaOfLengthBetween(5, 30));
+        ZoneId zoneId = randomZone();
 
-        String streamId = writer.createStarted(taskId, expiration, columns, headers, warnings);
+        String streamId = writer.createStarted(taskId, expiration, zoneId, columns, headers, warnings);
         awaitCapacity(writer);
         writer.markComplete(false, 10, 0, 0);
         awaitCapacity(writer);
@@ -123,7 +126,7 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
 
         assertMetadata(
             streamId,
-            StreamMetadata.started(streamId, taskId, expiration, columns, headers, warnings).complete(false, 10, 0, 0)
+            StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings).complete(false, 10, 0, 0)
         );
         assertFalse(client().prepareGet(INDEX, streamId + "_1").setRouting(streamId).get().isExists());
     }
@@ -135,12 +138,13 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
         List<ColumnInfo> columns = List.of(new ColumnInfoImpl("value", "integer", null));
         Map<String, String> headers = Map.of(randomIdentifier(), randomIdentifier());
         List<String> warnings = List.of(randomAlphaOfLengthBetween(5, 30));
+        ZoneId zoneId = randomZone();
 
-        String streamId = writer.createStarted(taskId, expiration, columns, headers, warnings);
+        String streamId = writer.createStarted(taskId, expiration, zoneId, columns, headers, warnings);
         writer.markCanceled();
         awaitCapacity(writer);
 
-        assertMetadata(streamId, StreamMetadata.started(streamId, taskId, expiration, columns, headers, warnings).canceled());
+        assertMetadata(streamId, StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings).canceled());
     }
 
     private SystemIndexStreamWriter newWriter(TransportVersion transportVersion) {
@@ -163,6 +167,7 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
         writer.createStarted(
             new TaskId(randomIdentifier(), randomNonNegativeLong()),
             Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600)),
+            randomZone(),
             List.of(),
             Map.of(),
             List.of()
@@ -192,6 +197,7 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
         writer.createStarted(
             new TaskId(randomIdentifier(), randomNonNegativeLong()),
             Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600)),
+            randomZone(),
             List.of(),
             Map.of(),
             List.of()

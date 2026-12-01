@@ -23,8 +23,11 @@ import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.AbstractEsqlIntegTestCase;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
+import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.Before;
 
 import java.util.List;
@@ -38,7 +41,7 @@ import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 @LuceneTestCase.SuppressCodecs("*")
-public class TsidPrefixHistogramIT extends AbstractEsqlIntegTestCase {
+public class SplitTimeSeriesIT extends AbstractEsqlIntegTestCase {
     private static final String[] INDICES = { "ts-1", "ts-2" };
     private static final Map<String, OriginalIndices> LOCAL_INDICES = Map.of(
         RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY,
@@ -143,6 +146,72 @@ public class TsidPrefixHistogramIT extends AbstractEsqlIntegTestCase {
             0
         );
         assertThat(noHost.totalPrefixes(), equalTo(0));
+    }
+
+    public void testSplitRateQueries() {
+        assumeTrue("query pragmas require a snapshot build", canUseQueryPragmas());
+        String stats = " | STATS n = SUM(CHANGES(cpu))";
+        String statsByHost = stats + " BY host | SORT host";
+        var timeFilter = QueryBuilders.rangeQuery("@timestamp").gte(START + 5000).format("epoch_millis");
+        var request = syncEsqlQueryRequest("TS ts-*" + statsByHost);
+        request.filter(QueryBuilders.boolQuery().filter(QueryBuilders.termsQuery("host", "host-0", "host-2")).filter(timeFilter));
+        request.profile(true);
+        List<List<Object>> unsplit;
+        try (var response = run(request)) {
+            unsplit = EsqlTestUtils.getValuesList(response);
+            assertEquals(2, unsplit.size());
+        }
+
+        Settings.Builder queryPragmas = Settings.builder()
+            .put(QueryPragmas.TIME_SERIES_MAX_SPLITS.getKey(), 2)
+            .put(QueryPragmas.TIME_SERIES_SPLIT_TARGET_MEMORY.getKey(), "1b");
+
+        request.acceptedPragmaRisks(true);
+        for (int parallelBranches : List.of(1, 2)) {
+            var pragmas = new QueryPragmas(queryPragmas.put(QueryPragmas.BRANCH_PARALLEL_DEGREE.getKey(), parallelBranches).build());
+            request.pragmas(pragmas);
+            try (var response = run(request)) {
+                assertEquals(unsplit, EsqlTestUtils.getValuesList(response));
+                assertEquals(
+                    "expected splitting only when fewer than branches can run concurrently",
+                    parallelBranches == 1,
+                    readsTsidRange(response)
+                );
+            }
+        }
+        request.pragmas(new QueryPragmas(queryPragmas.put(QueryPragmas.BRANCH_PARALLEL_DEGREE.getKey(), 1).build()));
+        request.query("TS ts-*" + stats);
+        try (var response = run(request)) {
+            // Each host contributes its changes to the same final result, across both ranges.
+            long total = unsplit.stream().mapToLong(row -> (long) row.getFirst()).sum();
+            assertEquals(List.of(List.of(total)), EsqlTestUtils.getValuesList(response));
+            assertTrue(readsTsidRange(response));
+        }
+
+        request.filter(timeFilter);
+        for (String where : List.of("host IN (\"host-0\", \"host-2\")", "host RLIKE \"host-[02]\"", "host LIKE (\"host-0\", \"host-2\")")) {
+            request.query("TS ts-* | WHERE " + where + statsByHost);
+            try (var response = run(request)) {
+                assertEquals(where, unsplit, EsqlTestUtils.getValuesList(response));
+                assertTrue(where, readsTsidRange(response));
+            }
+        }
+
+        request.query("TS ts-* | WHERE host == \"no-such-host\"" + statsByHost);
+        try (var response = run(request)) {
+            assertEquals(0, EsqlTestUtils.getValuesList(response).size());
+            assertFalse(readsTsidRange(response));
+        }
+
+        request.query("TS ts-* | WHERE LENGTH(host) == 6" + statsByHost);
+        try (var response = run(request)) {
+            assertEquals(5, EsqlTestUtils.getValuesList(response).size());
+            assertFalse(readsTsidRange(response));
+        }
+    }
+
+    private static boolean readsTsidRange(EsqlQueryResponse response) {
+        return response.profile().plans().stream().anyMatch(p -> p.planTree() != null && p.planTree().contains("esql_tsid_prefix_range"));
     }
 
     public void testUnassignedShardIsReported() {

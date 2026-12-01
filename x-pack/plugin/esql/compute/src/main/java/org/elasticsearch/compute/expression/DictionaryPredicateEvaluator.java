@@ -218,6 +218,7 @@ public final class DictionaryPredicateEvaluator implements ExpressionEvaluator {
         }
         gaveUpOn = null;
         consecutiveGiveUps = 0;
+        pagesUntilProbe = 0;
         int d = referenced.size();
         if (d == 0) {
             Boolean nr = nullResult();
@@ -285,11 +286,13 @@ public final class DictionaryPredicateEvaluator implements ExpressionEvaluator {
     }
 
     private void recordGiveUp(BytesRefVector dict) {
-        if (gaveUpOn == null || gaveUpOn.get() != dict) {
+        boolean distinct = gaveUpOn == null || gaveUpOn.get() != dict;
+        if (distinct) {
             gaveUpOn = new WeakReference<>(dict);
+            // Only distinct dictionaries count toward the throttle; a re-probe of the remembered one must not.
+            consecutiveGiveUps++;
         }
         gaveUpOnSkips = 0;
-        consecutiveGiveUps++;
         if (consecutiveGiveUps >= MAX_CONSECUTIVE_GIVE_UPS) {
             pagesUntilProbe = PROBE_INTERVAL;
         }

@@ -185,6 +185,7 @@ public class DictionaryPredicateDifferentialTests extends ESTestCase {
         pages.add(paddedOrdinals(factory, 48, 200, 4));
         pages.add(paddedOrdinals(factory, 32, 10_000, 4));
         pages.add(denseOrdinals(factory, 40, 4, true));
+        pages.add(tailPaddedNullableOrdinals(factory, 32, 10_000));
         pages.add(allNullOrdinals(factory, 32));
         pages.add(denseOrdinals(factory, 5, 2, false));
         pages.add(mvOrdinals(factory, 24, 4));
@@ -282,6 +283,32 @@ public class DictionaryPredicateDifferentialTests extends ESTestCase {
                 dict = null;
                 return page;
             }
+        } finally {
+            Releasables.close(dict);
+        }
+    }
+
+    /** Hash path ({@code k > 2n}) with null rows and sparse, non-consecutive ordinals at the end of the dictionary. */
+    private static Page tailPaddedNullableOrdinals(BlockFactory factory, int n, int dictSize) {
+        int[] referenced = { dictSize - 1, dictSize - 5, dictSize - 9 };
+        BytesRefVector dict;
+        try (BytesRefVector.Builder db = factory.newBytesRefVectorBuilder(dictSize)) {
+            for (int i = 0; i < dictSize; i++) {
+                db.appendBytesRef(i >= dictSize - 9 ? VOCAB[i % VOCAB.length] : new BytesRef("pad" + i));
+            }
+            dict = db.build();
+        }
+        try (IntBlock.Builder ob = factory.newIntBlockBuilder(n)) {
+            for (int i = 0; i < n; i++) {
+                if (i % 5 == 0) {
+                    ob.appendNull();
+                } else {
+                    ob.appendInt(referenced[i % referenced.length]);
+                }
+            }
+            Page page = new Page(new OrdinalBytesRefBlock(ob.build(), dict));
+            dict = null;
+            return page;
         } finally {
             Releasables.close(dict);
         }

@@ -911,6 +911,23 @@ public class EvalBenchmark {
                 return keywordOrdinalsPage(N1000, 2000, 4, false);
             }
         },
+        /** Unwrapped Equals on the same large-dictionary, low-reference page as {@link #EQ_KEYWORD_ORDS_N1000_K2000}. */
+        EQ_KEYWORD_ORDS_N1000_K2000_UNWRAPPED("eq_keyword_ords_n1000_k2000_unwrapped") {
+            @Override
+            ExpressionEvaluator evaluator() {
+                return eqKeywordEvaluatorUnwrapped("foo");
+            }
+
+            @Override
+            void checkExpected(Page actual) {
+                checkEqKeywordExpected(this, actual, false);
+            }
+
+            @Override
+            Page page() {
+                return keywordOrdinalsPage(N1000, 2000, 4, false);
+            }
+        },
         EQ_KEYWORD_ORDS_N256_K5000("eq_keyword_ords_n256_k5000") {
             @Override
             ExpressionEvaluator evaluator() {

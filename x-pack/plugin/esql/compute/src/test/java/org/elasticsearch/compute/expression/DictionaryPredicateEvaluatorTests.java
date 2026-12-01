@@ -420,6 +420,61 @@ public class DictionaryPredicateEvaluatorTests extends ComputeTestCase {
         }
     }
 
+    /**
+     * Re-probing the one remembered dictionary must not count toward the distinct-dictionary throttle, or a
+     * long chunk would starve the first pages of the next chunk's dictionary.
+     */
+    public void testReprobesOfSameDictionaryDoNotThrottleNextDictionary() {
+        BlockFactory factory = blockFactory();
+        DriverContext ctx = driverContext(factory);
+        int n = 100;
+        List<BytesRef> values = new ArrayList<>();
+        values.add(FOO);
+        for (int i = 1; i < 1000; i++) {
+            values.add(new BytesRef("u" + i));
+        }
+        try (var eval = evaluator(ctx, FOO).get(ctx); BytesRefVector dict = dictVector(factory, values)) {
+            for (int probe = 0; probe < DictionaryPredicateEvaluator.MAX_CONSECUTIVE_GIVE_UPS; probe++) {
+                assertPath(eval, sharedDictPage(factory, dict, n, 0, n), Path.PER_ROW);
+                for (int i = 0; i < DictionaryPredicateEvaluator.PROBE_INTERVAL; i++) {
+                    assertPath(eval, sharedDictPage(factory, dict, n, 0, n), Path.PER_ROW);
+                }
+            }
+            assertPath(eval, ordinalsPage(factory, n, List.of(FOO, BAR), 2, false, false), Path.DICTIONARY);
+        }
+    }
+
+    /**
+     * A successful re-probe of the remembered dictionary clears a pending throttle countdown so the next
+     * dictionary is probed immediately.
+     */
+    public void testSuccessfulReprobeClearsThrottleCountdown() {
+        BlockFactory factory = blockFactory();
+        DriverContext ctx = driverContext(factory);
+        int n = 100;
+        List<BytesRef> values = new ArrayList<>();
+        values.add(FOO);
+        for (int i = 1; i < 1000; i++) {
+            values.add(new BytesRef("u" + i));
+        }
+        List<BytesRef> unique = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            unique.add(new BytesRef("v" + i));
+        }
+        unique.set(0, FOO);
+        try (var eval = evaluator(ctx, FOO).get(ctx); BytesRefVector dict = dictVector(factory, values)) {
+            for (int i = 0; i < DictionaryPredicateEvaluator.MAX_CONSECUTIVE_GIVE_UPS - 1; i++) {
+                assertPath(eval, ordinalsPage(factory, n, unique, n, false, false), Path.PER_ROW);
+            }
+            assertPath(eval, sharedDictPage(factory, dict, n, 0, n), Path.PER_ROW);
+            for (int i = 0; i < DictionaryPredicateEvaluator.PROBE_INTERVAL; i++) {
+                assertPath(eval, sharedDictPage(factory, dict, n, 0, 2), Path.PER_ROW);
+            }
+            assertPath(eval, sharedDictPage(factory, dict, n, 0, 2), Path.DICTIONARY);
+            assertPath(eval, ordinalsPage(factory, n, List.of(FOO, BAR), 2, false, false), Path.DICTIONARY);
+        }
+    }
+
     private static void assertPath(ExpressionEvaluator eval, Page page, Path expected) {
         try (page; BooleanBlock result = (BooleanBlock) eval.eval(page)) {
             assertThat(((DictionaryPredicateEvaluator) eval).lastPath(), equalTo(expected));

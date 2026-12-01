@@ -1,8 +1,8 @@
 # Native library cross-compilation toolchain
 
 Every native library under `libs/` (libvec in `libs/simdvec`, libsimdjson in `libs/simdjson`, ...) is
-built with the toolchain in this directory. Each library keeps its own `Makefile` in
-`libs/<library>/native/`, and declares how Gradle builds and publishes it in `libs/<library>/build.gradle`.
+built with the toolchain in this directory. Each library keeps its own build (a `Makefile`, a script, ...)
+in `libs/<library>/native/`, and declares how Gradle builds and publishes it in `libs/<library>/build.gradle`.
 
 The compiled targets — `darwin-aarch64`, `linux-aarch64`, `linux-x64`, `windows-x64` — are all
 cross-compiled inside a single toolchain image. Windows uses llvm-mingw (clang, mingw-w64 and UCRT),
@@ -29,12 +29,25 @@ run from the repository root.
 | `darwin-sysroot/versions.env` | Pinned Apple component tags and libc++ version.                                                             |
 | `darwin-sysroot/assemble.sh` | Assembles the Darwin sysroot. Runs during the image build only.                                             |
 | `darwin-sysroot/probe.cpp` | Declares which system headers the sysroot must support.                                                     |
-| `libs/<library>/native/Makefile` | Compile and link rules for one library.                                                    |
+| `libs/<library>/native/` | The sources of one library, and the build (`Makefile`, script, ...) that compiles and links them. |
 | `libs/<library>/build.gradle` | The `nativeLibraryBuild {}` block: hashed sources, toolchain image, build commands, and where the binaries and debug info are collected from. |
 
 `probe.cpp` is the one to know about: `assemble.sh` compiles it to decide which xnu headers to
 keep, so the sysroot contains exactly the system headers reachable from the includes listed
 there.
+
+## Where the code goes
+
+| Location | What lives there |
+|---|---|
+| `libs/<library>/` | One self-contained project: Java bindings, `native/` (build scripts and sources), `build.gradle`. For example: `libs/simdvec`, `libs/simdjson`, `libs/zstd` |
+| `libs/native-toolchain/` | The shared cross-compilation toolchain (this directory) |
+| `libs/foreign-library/` | The Java binding framework: annotations, the annotation processor (`processor/`), and test support (`testing/`) |
+| `libs/foreign-adapter/` | JDK 21 vs 22+ shims for the FFM API, used by generated code |
+| `libs/native/` | Only platform bindings (libc, kernel32); new libraries do not go here |
+
+This document covers the native side: building, toolchain and publishing. How to write the Java
+bindings, and how to test and benchmark them, is in [`libs/foreign-library/README.md`](../foreign-library/README.md).
 
 ## Build and test a library
 
@@ -61,13 +74,14 @@ To try a toolchain image you built locally, point the build at it with `NATIVE_T
 
 ```sh
 libs/native-toolchain/build_cross_toolchain_image.sh --local  # tags es-native-cross-toolchain:local
-rm -rf libs/simdvec/native/build                              # make does not see an image change
+rm -rf libs/simdvec/native/build                              # the build does not see an image change
 NATIVE_TOOLCHAIN_IMAGE=es-native-cross-toolchain:local VEC_NATIVE_BUILD=docker \
   ./gradlew --no-daemon :libs:simdvec:test
 ```
 
-`make` only rebuilds what is out of date relative to the sources, so delete the library's
-`native/build` whenever the outputs must be rebuilt for another reason, such as a new image.
+How each library builds, and the environment variables its build reads (such as a compiler
+override), is documented in the library's README.
+
 `--no-daemon` avoids a reused Gradle daemon whose environment cannot start `docker` ("A problem
 occurred starting process 'command 'docker''").
 
@@ -99,17 +113,36 @@ To fix it, you will need to add the missing system header(s) to the Darwin sysro
    library against it with `NATIVE_TOOLCHAIN_IMAGE=es-native-cross-toolchain:local` (see
    *Build and test a library*).
 3. Bump `VERSION` in `build_cross_toolchain_image.sh`, then
-   `./build_cross_toolchain_image.sh` to push it.
+   `./build_cross_toolchain_image.sh` to push it. Pushing needs `docker.elastic.co` rights; the
+   script's comments explain how to log in.
 4. Point the library that needs the header at the new tag (its `toolchainImage`). Moving the other
    libraries to it (`git grep es-native-cross-toolchain:` finds them all) is optional: the image is
    part of each library's hash, so moving one makes CI rebuild and republish it.
 
-Steps 3 and 4 are needed because the sysroot is baked into the image.
+Steps 3 and 4 are needed because the sysroot is baked into the image. CI pulls the image by tag, so
+the new image must be pushed before the PR that uses it can build in CI; keep the `probe.cpp` change
+and the `toolchainImage` change in the same PR, so reviewers see what the new tag contains.
+
+The Linux targets take their headers from the Debian `*-cross` packages installed in
+`Dockerfile.cross-toolchain`: a missing Linux header means a missing package there. Add it, then follow
+with the same rebuild, bump and push sequence.
 
 ## Add a native library
 
-1. Create `libs/<library>/native/` with a `Makefile`, modelled on the existing ones. Have it keep
-   the debug info separate from the stripped binaries (`.dSYM`, `.so.debug`, `.pdb`), as they do.
+1. Create `libs/<library>/native/` with the sources and build files. The Gradle plugin is agnostic
+   wrt the build: it runs a docker command, which must build every supported platform
+   inside the image into the paths `collect` maps, and a host command, which receives an output
+   directory and must put the current platform's library in `<output dir>/<os>-<arch>/`. You can look
+   at the existing libraries as examples: `libs/simdvec` and `libs/simdjson` build with a `Makefile`,
+   `libs/zstd` with a shell script. Whatever the mechanism, the build must:
+   - keep debug info separate from the stripped binaries (`.dSYM`, `.so.debug`, `.pdb`);
+   - export the functions the Java bindings call with C linkage and default visibility (see e.g. the
+     `EXPORT` macro in `libs/simdvec/native/src/vec/headers/vec.h`).
+
+   Linux binaries must load on the oldest supported distribution, RHEL 8 (glibc 2.28,
+   GLIBCXX 3.4.25). For C++, the image ships GCC 8 libstdc++ cross headers;
+   `libs/simdjson/native/Makefile` shows how to build against them, and its `verify-linux-abi` target
+   how to check the result.
 2. Copy the Darwin flags verbatim. The `-isystem` order must be kept as is for the C pre-processor to resolve headers correctly:
 
    ```make
@@ -126,14 +159,24 @@ Steps 3 and 4 are needed because the sysroot is baked into the image.
 3. Wire the build into Gradle: apply `elasticsearch.native-library-build` in
    `libs/<library>/build.gradle` and declare a `nativeLibraryBuild {}` block, modelled on
    `libs/simdvec/build.gradle`:
-   - the mode variable;
-   - `workingDir`, where the build runs;
-   - `sources`, relative to the project directory, covering every file that determines the binaries;
-   - the toolchain image;
-   - `supportedPlatforms`;
-   - the repository variables (`artifactRepositoryUrl`, `artifactName`, `publishCredentialEnvironmentVariable`);
-   - the docker and host commands;
+   - `modeEnvironmentVariable`, conventionally named `<LIBRARY>_NATIVE_BUILD` (modes are described in
+     *Publish a library*);
+   - `workingDir`, where the build runs, normally `native/`;
+   - `sources`, relative to the project directory, covering every file that determines the binaries
+     (sources, headers, `Makefile`, scripts). Third-party inputs can be pinned by URL and SHA-256 in a
+     hashed file (see e.g. `libs/zstd/native/zstd-inputs.sh`);
+   - `toolchainImage`: the newest tag in use (`git grep es-native-cross-toolchain:`), pinned by
+     digest (`:<N>@sha256:<digest>`);
+   - `forwardedEnvironment`, the environment variables the build reads (e.g. simdvec and simdjson forward
+     `CLANG_CXX`). Only listed variables reach the build, and those that are set are part of the hash
+     (see *Publish a library*);
+   - `supportedPlatforms`, in step with the `unavailableOn` of the Java bindings;
+   - the repository variables (`artifactRepositoryUrl`, `artifactName`, `publishCredentialEnvironmentVariable`),
+     the same as the existing libraries;
+   - `dockerCommand` and `hostCommand`;
    - where each platform's output is collected from (`collect`), and its debug info (`debugInfoCollect`).
+     Library file names must be what `System.mapLibraryName` produces (`libfoo.so`, `libfoo.dylib`,
+     `foo.dll`), because that is how the runtime loader looks for them.
 4. Build it with `<LIBRARY>_NATIVE_BUILD=docker`. If a system header is missing, follow
    *Add a system header* above.
 5. Have CI build it: in `.buildkite/hooks/pre-command`, default `<LIBRARY>_NATIVE_BUILD` to `docker`
@@ -146,11 +189,11 @@ Applying the plugin does two things:
 
 There is no version to declare either: every build resolves the library by the hash of its sources.
 
-When the library ships in the distribution, also add a test for it to
-`qa/packaging/src/test/java/org/elasticsearch/packaging/test/NativeLibraryTests.java`, which loads
-the shipped libraries on every packaging platform. If its Java module lands in the distribution's
-`lib/`, add the module to `EXPECTED_ES_SERVER_MODULES` in `InternalDistributionModuleCheckTaskProvider`
-(the `checkModules` task fails otherwise).
+When the library ships in the distribution, add at least one test for it to
+`qa/packaging/src/test/java/org/elasticsearch/packaging/test/NativeLibraryTests.java`, so it is
+exercised through Elasticsearch on the packaging distro matrix (old glibc included); see the zstd and
+simdvec tests there. If its Java module lands in the distribution's
+`lib/`, add the module to `EXPECTED_ES_SERVER_MODULES` in `InternalDistributionModuleCheckTaskProvider`.
 
 ## Bump the sysroot components
 
@@ -221,7 +264,7 @@ VEC_NATIVE_BUILD=docker ./gradlew --no-daemon :libs:simdvec:buildNativeLibrary  
 ```
 
 The binaries land in `libs/<library>/build/native-libs/<os>-<arch>/`, and the debug info stays where
-`make` wrote it, under `libs/<library>/native/build/`.
+the library's build wrote it (e.g. under `native/build/`).
 
 When the current hash is already published, Gradle downloads it rather than building (the log will read `Using published <name> for hash <hash>`). To build anyway, you can use offline mode (`--offline`), which skips the
 repository entirely.

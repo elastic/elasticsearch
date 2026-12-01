@@ -109,6 +109,15 @@ Or cross-compile every platform inside the toolchain container:
 SIMDJSON_NATIVE_BUILD=docker ./gradlew :libs:simdjson:buildNativeLibrary
 ```
 
+The `Makefile` uses `clang++-21`, the version in the toolchain image. For a host build on a machine
+without it, set `CLANG_CXX`, for example
+`CLANG_CXX=clang++ SIMDJSON_NATIVE_BUILD=host ./gradlew --no-daemon :libs:simdjson:test`. Gradle
+forwards `CLANG_CXX` to the build, and makes it part of the hash (see *Publish a library* in
+[`libs/native-toolchain`](../native-toolchain/README.md#publish-a-library)).
+
+`make` only rebuilds what is out of date relative to the sources: delete `native/build` when the
+outputs must be rebuilt for another reason, such as a new toolchain image.
+
 When `SIMDJSON_NATIVE_BUILD` is unset (or set to `artifactory`), the binary is
 resolved from Artifactory like other elasticsearch-native artifacts.
 

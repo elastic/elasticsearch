@@ -91,6 +91,15 @@ A problem occurred starting process 'command 'docker''
 ```
 add `--no-daemon` to the Gradle command line.
 
+The `Makefile` uses `clang++-21`, the version in the toolchain image. For a host build on a machine
+without it, set `CLANG_CXX`, for example
+`CLANG_CXX=clang++ VEC_NATIVE_BUILD=host ./gradlew --no-daemon :libs:simdvec:test`. Gradle forwards
+`CLANG_CXX` to the build, and makes it part of the hash (see *Publish a library* in
+[`libs/native-toolchain`](../native-toolchain/README.md#publish-a-library)).
+
+`make` only rebuilds what is out of date relative to the sources: delete `native/build` when the
+outputs must be rebuilt for another reason, such as a new toolchain image.
+
 When `VEC_NATIVE_BUILD` is unset (or set to `artifactory`), the binary is
 fetched from Artifactory (no compiler or Docker required).
 

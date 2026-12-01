@@ -28,6 +28,7 @@ import org.elasticsearch.compute.data.BytesRefArrayUtils;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.IntBlock;
+import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.UninitializedArrays;
 import org.elasticsearch.compute.data.Utf8Sanitizer;
@@ -320,9 +321,43 @@ final class PageColumnReader implements Releasable {
         if (positions.length != survivorCount) {
             positions = Arrays.copyOf(positions, survivorCount);
         }
-        Block filtered = source.filter(false, positions);
+        boolean keepDictionary = source instanceof OrdinalBytesRefBlock ordinal
+            && OrdinalBytesRefBlock.isDense(survivorCount, ordinal.getDictionaryVector().getPositionCount());
+        Block filtered = keepDictionary
+            ? filterKeepingDictionary((OrdinalBytesRefBlock) source, positions, blockFactory)
+            : source.filter(false, positions);
         source.close();
         return filtered;
+    }
+
+    /**
+     * Filters only the ordinals and keeps the dictionary vector, which every batch of the column
+     * chunk shares. {@link OrdinalBytesRefBlock#filter} would copy every surviving value's bytes
+     * instead. The caller does this only when the survivors are dense over the dictionary
+     * ({@link OrdinalBytesRefBlock#isDense}): consumers with a dictionary fast path (hashing,
+     * per-entry evaluation, lookups) do work proportional to the dictionary, which only pays
+     * off then, and a sparse filtered block is cheap to copy. Survivors without nulls that all
+     * hold one value become a constant block, as {@link #buildOrdinalResult} does for a batch.
+     * Leaves {@code source} open; on a throw nothing has been taken from it.
+     */
+    private static BytesRefBlock filterKeepingDictionary(OrdinalBytesRefBlock source, int[] positions, BlockFactory blockFactory) {
+        BytesRefVector dictionary = source.getDictionaryVector();
+        IntVector ordinalsVector = source.getOrdinalsBlock().asVector();
+        if (ordinalsVector != null) {
+            int first = ordinalsVector.getInt(positions[0]);
+            boolean constant = true;
+            for (int i = 1; i < positions.length && constant; i++) {
+                constant = ordinalsVector.getInt(positions[i]) == first;
+            }
+            if (constant) {
+                // newConstantBytesRefBlockWith deep-copies the value, so the block holds no dictionary ref.
+                return blockFactory.newConstantBytesRefBlockWith(dictionary.getBytesRef(first, new BytesRef()), positions.length);
+            }
+        }
+        IntBlock ordinals = source.getOrdinalsBlock().filter(false, positions);
+        // Nothing below can throw, so the dictionary ref is handed to the result as soon as it is taken.
+        dictionary.incRef();
+        return new OrdinalBytesRefBlock(ordinals, dictionary);
     }
 
     /**

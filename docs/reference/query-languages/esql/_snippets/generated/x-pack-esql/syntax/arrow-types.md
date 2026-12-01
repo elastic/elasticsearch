@@ -4,39 +4,39 @@
 
 | ES\|QL type | Arrow type for a single value | May be <br> multivalued |
 | --- | --- | --- |
-| `_source` | `VarChar` | yes |
-| `_tsid` | `VarBinary` | yes |
-| `aggregate_metric_double` | `Struct{ ` <br>&nbsp;&nbsp;`min: Float64?` <br>&nbsp;&nbsp;`max: Float64?` <br>&nbsp;&nbsp;`sum: Float64?` <br>&nbsp;&nbsp;`value_count: Int32?` <br>  `}` | no |
-| `boolean` | `Boolean` | yes |
-| `cartesian_point` | `VarBinary` | yes |
-| `cartesian_shape` | `VarBinary` | yes |
-| `counter_double` | `Float64` | yes |
-| `counter_integer` | `Int32` | yes |
-| `counter_long` | `Int64` | yes |
-| `date` | `TimeStampMilli` | yes |
-| `date_nanos` | `TimeStampNano` | yes |
-| `date_range` | `Struct{ ` <br>&nbsp;&nbsp;`from: TimeStampMilli?` <br>&nbsp;&nbsp;`to: TimeStampMilli?` <br>  `}` | yes |
-| `dense_vector` | `List(Float32)` | no |
-| `double` | `Float64` | yes |
-| `double_range` | `Struct{ ` <br>&nbsp;&nbsp;`from: Float64?` <br>&nbsp;&nbsp;`to: Float64?` <br>  `}` | yes |
-| `exponential_histogram` | `Struct{ ` <br>&nbsp;&nbsp;`scale: Int32` <br>&nbsp;&nbsp;`sum: Float64?` <br>&nbsp;&nbsp;`min: Float64?` <br>&nbsp;&nbsp;`max: Float64?` <br>&nbsp;&nbsp;`zero: Struct{ ` <br>&nbsp;&nbsp;&nbsp;&nbsp;`count: Int64` <br>&nbsp;&nbsp;&nbsp;&nbsp;`threshold: Float64` <br> &nbsp;&nbsp; `}` <br>&nbsp;&nbsp;`positive: Struct{ ` <br>&nbsp;&nbsp;&nbsp;&nbsp;`indices: List(Int64)` <br>&nbsp;&nbsp;&nbsp;&nbsp;`counts: List(Int64)` <br> &nbsp;&nbsp; `}` <br>&nbsp;&nbsp;`negative: Struct{ ` <br>&nbsp;&nbsp;&nbsp;&nbsp;`indices: List(Int64)` <br>&nbsp;&nbsp;&nbsp;&nbsp;`counts: List(Int64)` <br> &nbsp;&nbsp; `}` <br>  `}` | yes |
-| `flattened` | `VarChar` | yes |
-| `geo_point` | `VarBinary` | yes |
-| `geo_shape` | `VarBinary` | yes |
-| `geohash` | `UInt64` | yes |
-| `geohex` | `Int64` | yes |
-| `geotile` | `Struct{ ` <br>&nbsp;&nbsp;`zoom: UInt8` <br>&nbsp;&nbsp;`x: UInt32` <br>&nbsp;&nbsp;`y: UInt32` <br>  `}` | yes |
-| `histogram` | `Struct{ ` <br>&nbsp;&nbsp;`values: List(Float64)` <br>&nbsp;&nbsp;`counts: List(Int64)` <br>  `}` | yes |
-| `integer` | `Int32` | yes |
-| `ip` | `VarBinary` | yes |
-| `keyword` | `VarChar` | yes |
-| `long` | `Int64` | yes |
-| `null` | `Null` | no |
-| `tdigest` | `Struct{ ` <br>&nbsp;&nbsp;`min: Float64?` <br>&nbsp;&nbsp;`max: Float64?` <br>&nbsp;&nbsp;`sum: Float64?` <br>&nbsp;&nbsp;`centroids: List(Float64)` <br>&nbsp;&nbsp;`counts: List(Int64)` <br>  `}` | no |
-| `text` | `VarChar` | yes |
-| `unsigned_long` | `UInt64` | yes |
-| `unsupported` | `Null` | no |
-| `version` | `VarChar` | yes |
+| `_source`  | `VarChar` | yes |
+| `_tsid` {applies_to}`stack: ga 9.7+` | `VarBinary` | yes |
+| `aggregate_metric_double` {applies_to}`stack: ga 9.7+` | `Struct{ ` <br>&nbsp;&nbsp;`min: Float64?` <br>&nbsp;&nbsp;`max: Float64?` <br>&nbsp;&nbsp;`sum: Float64?` <br>&nbsp;&nbsp;`value_count: Int32?` <br>  `}` | no |
+| `boolean`  | `Boolean` | yes |
+| `cartesian_point`  | `VarBinary` | yes |
+| `cartesian_shape`  | `VarBinary` | yes |
+| `counter_double`  | `Float64` | yes |
+| `counter_integer`  | `Int32` | yes |
+| `counter_long`  | `Int64` | yes |
+| `date`  | `TimeStampMilli` | yes |
+| `date_nanos` {applies_to}`stack: ga 9.6+` | `TimeStampNano` | yes |
+| `date_range` {applies_to}`stack: ga 9.6+` | `Struct{ ` <br>&nbsp;&nbsp;`from: TimeStampMilli?` <br>&nbsp;&nbsp;`to: TimeStampMilli?` <br>  `}` | yes |
+| `dense_vector` {applies_to}`stack: ga 9.7+` | `List(Float32)` | no |
+| `double`  | `Float64` | yes |
+| `double_range` {applies_to}`stack: ga 9.7+` | `Struct{ ` <br>&nbsp;&nbsp;`from: Float64?` <br>&nbsp;&nbsp;`to: Float64?` <br>  `}` | yes |
+| `exponential_histogram` {applies_to}`stack: ga 9.7+` | `Struct{ ` <br>&nbsp;&nbsp;`scale: Int32` <br>&nbsp;&nbsp;`sum: Float64?` <br>&nbsp;&nbsp;`min: Float64?` <br>&nbsp;&nbsp;`max: Float64?` <br>&nbsp;&nbsp;`zero: Struct{ ` <br>&nbsp;&nbsp;&nbsp;&nbsp;`count: Int64` <br>&nbsp;&nbsp;&nbsp;&nbsp;`threshold: Float64` <br> &nbsp;&nbsp; `}` <br>&nbsp;&nbsp;`positive: Struct{ ` <br>&nbsp;&nbsp;&nbsp;&nbsp;`indices: List(Int64)` <br>&nbsp;&nbsp;&nbsp;&nbsp;`counts: List(Int64)` <br> &nbsp;&nbsp; `}` <br>&nbsp;&nbsp;`negative: Struct{ ` <br>&nbsp;&nbsp;&nbsp;&nbsp;`indices: List(Int64)` <br>&nbsp;&nbsp;&nbsp;&nbsp;`counts: List(Int64)` <br> &nbsp;&nbsp; `}` <br>  `}` | yes |
+| `flattened`  | `VarChar` | yes |
+| `geo_point`  | `VarBinary` | yes |
+| `geo_shape`  | `VarBinary` | yes |
+| `geohash` {applies_to}`stack: ga 9.7+` | `UInt64` | yes |
+| `geohex` {applies_to}`stack: ga 9.7+` | `Int64` | yes |
+| `geotile` {applies_to}`stack: ga 9.7+` | `Struct{ ` <br>&nbsp;&nbsp;`zoom: UInt8` <br>&nbsp;&nbsp;`x: UInt32` <br>&nbsp;&nbsp;`y: UInt32` <br>  `}` | yes |
+| `histogram` {applies_to}`stack: ga 9.7+` | `Struct{ ` <br>&nbsp;&nbsp;`values: List(Float64)` <br>&nbsp;&nbsp;`counts: List(Int64)` <br>  `}` | yes |
+| `integer`  | `Int32` | yes |
+| `ip`  | `VarBinary` | yes |
+| `keyword`  | `VarChar` | yes |
+| `long`  | `Int64` | yes |
+| `null`  | `Null` | no |
+| `tdigest` {applies_to}`stack: ga 9.7+` | `Struct{ ` <br>&nbsp;&nbsp;`min: Float64?` <br>&nbsp;&nbsp;`max: Float64?` <br>&nbsp;&nbsp;`sum: Float64?` <br>&nbsp;&nbsp;`centroids: List(Float64)` <br>&nbsp;&nbsp;`counts: List(Int64)` <br>  `}` | no |
+| `text`  | `VarChar` | yes |
+| `unsigned_long` {applies_to}`stack: ga 9.7+` | `UInt64` | yes |
+| `unsupported`  | `Null` | no |
+| `version`  | `VarChar` | yes |
 
 ### Detailed type mappings
 
@@ -46,8 +46,6 @@
 
 ::::{tab-item} Single value
 
-:::{schema-tree} Arrow schema
-
 * Type: `VarChar` nullable
 
   Metadata: `ARROW:extension:metadata = ""`
@@ -56,13 +54,9 @@
 
   Metadata: `elastic:type = "_source"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -76,8 +70,6 @@
 
     Metadata: `elastic:type = "_source"`
 
-:::
-
 ::::
 
 :::::
@@ -86,23 +78,19 @@
 
 ::::::{dropdown} _tsid
 
+{applies_to}`stack: ga 9.7+`
+
 :::::{tab-set}
 
 ::::{tab-item} Single value
-
-:::{schema-tree} Arrow schema
 
 * Type: `VarBinary` nullable
 
   Metadata: `elastic:type = "_tsid"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -112,8 +100,6 @@
 
     Metadata: `elastic:type = "_tsid"`
 
-:::
-
 ::::
 
 :::::
@@ -122,7 +108,7 @@
 
 ::::::{dropdown} aggregate_metric_double
 
-:::{schema-tree} Arrow schema
+{applies_to}`stack: ga 9.7+`
 
 * Type: `Struct` nullable
 
@@ -136,8 +122,6 @@
 
   * `value_count`: `Int32` nullable
 
-:::
-
 ::::::
 
 ::::::{dropdown} boolean
@@ -146,19 +130,13 @@
 
 ::::{tab-item} Single value
 
-:::{schema-tree} Arrow schema
-
 * Type: `Boolean` nullable
 
   Metadata: `elastic:type = "boolean"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -167,8 +145,6 @@
   * `$data$`: `Boolean` non-null
 
     Metadata: `elastic:type = "boolean"`
-
-:::
 
 ::::
 
@@ -182,21 +158,15 @@
 
 ::::{tab-item} Single value
 
-:::{schema-tree} Arrow schema
-
 * Type: `VarBinary` nullable
 
   Metadata: `ARROW:extension:name = "geoarrow.wkb"`
 
   Metadata: `elastic:type = "cartesian_point"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -207,8 +177,6 @@
     Metadata: `ARROW:extension:name = "geoarrow.wkb"`
 
     Metadata: `elastic:type = "cartesian_point"`
-
-:::
 
 ::::
 
@@ -222,21 +190,15 @@
 
 ::::{tab-item} Single value
 
-:::{schema-tree} Arrow schema
-
 * Type: `VarBinary` nullable
 
   Metadata: `ARROW:extension:name = "geoarrow.wkb"`
 
   Metadata: `elastic:type = "cartesian_shape"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -247,8 +209,6 @@
     Metadata: `ARROW:extension:name = "geoarrow.wkb"`
 
     Metadata: `elastic:type = "cartesian_shape"`
-
-:::
 
 ::::
 
@@ -262,19 +222,13 @@
 
 ::::{tab-item} Single value
 
-:::{schema-tree} Arrow schema
-
 * Type: `Float64` nullable
 
   Metadata: `elastic:type = "counter_double"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -283,8 +237,6 @@
   * `$data$`: `Float64` non-null
 
     Metadata: `elastic:type = "counter_double"`
-
-:::
 
 ::::
 
@@ -298,19 +250,13 @@
 
 ::::{tab-item} Single value
 
-:::{schema-tree} Arrow schema
-
 * Type: `Int32` nullable
 
   Metadata: `elastic:type = "counter_integer"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -319,8 +265,6 @@
   * `$data$`: `Int32` non-null
 
     Metadata: `elastic:type = "counter_integer"`
-
-:::
 
 ::::
 
@@ -334,19 +278,13 @@
 
 ::::{tab-item} Single value
 
-:::{schema-tree} Arrow schema
-
 * Type: `Int64` nullable
 
   Metadata: `elastic:type = "counter_long"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -355,8 +293,6 @@
   * `$data$`: `Int64` non-null
 
     Metadata: `elastic:type = "counter_long"`
-
-:::
 
 ::::
 
@@ -370,19 +306,13 @@
 
 ::::{tab-item} Single value
 
-:::{schema-tree} Arrow schema
-
 * Type: `TimeStampMilli` nullable
 
   Metadata: `elastic:type = "date"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -392,8 +322,6 @@
 
     Metadata: `elastic:type = "date"`
 
-:::
-
 ::::
 
 :::::
@@ -402,23 +330,19 @@
 
 ::::::{dropdown} date_nanos
 
+{applies_to}`stack: ga 9.6+`
+
 :::::{tab-set}
 
 ::::{tab-item} Single value
-
-:::{schema-tree} Arrow schema
 
 * Type: `TimeStampNano` nullable
 
   Metadata: `elastic:type = "date_nanos"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -428,8 +352,6 @@
 
     Metadata: `elastic:type = "date_nanos"`
 
-:::
-
 ::::
 
 :::::
@@ -438,11 +360,11 @@
 
 ::::::{dropdown} date_range
 
+{applies_to}`stack: ga 9.6+`
+
 :::::{tab-set}
 
 ::::{tab-item} Single value
-
-:::{schema-tree} Arrow schema
 
 * Type: `Struct` nullable
 
@@ -452,13 +374,9 @@
 
   * `to`: `TimeStampMilli` nullable
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -472,8 +390,6 @@
 
     * `to`: `TimeStampMilli` nullable
 
-:::
-
 ::::
 
 :::::
@@ -482,7 +398,7 @@
 
 ::::::{dropdown} dense_vector
 
-:::{schema-tree} Arrow schema
+{applies_to}`stack: ga 9.7+`
 
 * Type: `List` nullable
 
@@ -492,8 +408,6 @@
 
     Metadata: `elastic:type = "dense_vector"`
 
-:::
-
 ::::::
 
 ::::::{dropdown} double
@@ -502,19 +416,13 @@
 
 ::::{tab-item} Single value
 
-:::{schema-tree} Arrow schema
-
 * Type: `Float64` nullable
 
   Metadata: `elastic:type = "double"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -524,8 +432,6 @@
 
     Metadata: `elastic:type = "double"`
 
-:::
-
 ::::
 
 :::::
@@ -534,11 +440,11 @@
 
 ::::::{dropdown} double_range
 
+{applies_to}`stack: ga 9.7+`
+
 :::::{tab-set}
 
 ::::{tab-item} Single value
-
-:::{schema-tree} Arrow schema
 
 * Type: `Struct` nullable
 
@@ -548,13 +454,9 @@
 
   * `to`: `Float64` nullable
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -568,8 +470,6 @@
 
     * `to`: `Float64` nullable
 
-:::
-
 ::::
 
 :::::
@@ -578,11 +478,11 @@
 
 ::::::{dropdown} exponential_histogram
 
+{applies_to}`stack: ga 9.7+`
+
 :::::{tab-set}
 
 ::::{tab-item} Single value
-
-:::{schema-tree} Arrow schema
 
 * Type: `Struct` nullable
 
@@ -622,13 +522,9 @@
 
       * `$data$`: `Int64` non-null
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -672,8 +568,6 @@
 
         * `$data$`: `Int64` non-null
 
-:::
-
 ::::
 
 :::::
@@ -686,8 +580,6 @@
 
 ::::{tab-item} Single value
 
-:::{schema-tree} Arrow schema
-
 * Type: `VarChar` nullable
 
   Metadata: `ARROW:extension:metadata = ""`
@@ -696,13 +588,9 @@
 
   Metadata: `elastic:type = "flattened"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -716,8 +604,6 @@
 
     Metadata: `elastic:type = "flattened"`
 
-:::
-
 ::::
 
 :::::
@@ -730,8 +616,6 @@
 
 ::::{tab-item} Single value
 
-:::{schema-tree} Arrow schema
-
 * Type: `VarBinary` nullable
 
   Metadata: `ARROW:extension:metadata = "{"crs":"OGC:CRS84","crs_type":"authority_code"}"`
@@ -740,13 +624,9 @@
 
   Metadata: `elastic:type = "geo_point"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -760,8 +640,6 @@
 
     Metadata: `elastic:type = "geo_point"`
 
-:::
-
 ::::
 
 :::::
@@ -774,8 +652,6 @@
 
 ::::{tab-item} Single value
 
-:::{schema-tree} Arrow schema
-
 * Type: `VarBinary` nullable
 
   Metadata: `ARROW:extension:metadata = "{"crs":"OGC:CRS84","crs_type":"authority_code"}"`
@@ -784,13 +660,9 @@
 
   Metadata: `elastic:type = "geo_shape"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -804,8 +676,6 @@
 
     Metadata: `elastic:type = "geo_shape"`
 
-:::
-
 ::::
 
 :::::
@@ -814,23 +684,19 @@
 
 ::::::{dropdown} geohash
 
+{applies_to}`stack: ga 9.7+`
+
 :::::{tab-set}
 
 ::::{tab-item} Single value
-
-:::{schema-tree} Arrow schema
 
 * Type: `UInt64` nullable
 
   Metadata: `elastic:type = "geohash"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -840,8 +706,6 @@
 
     Metadata: `elastic:type = "geohash"`
 
-:::
-
 ::::
 
 :::::
@@ -850,23 +714,19 @@
 
 ::::::{dropdown} geohex
 
+{applies_to}`stack: ga 9.7+`
+
 :::::{tab-set}
 
 ::::{tab-item} Single value
-
-:::{schema-tree} Arrow schema
 
 * Type: `Int64` nullable
 
   Metadata: `elastic:type = "geohex"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -876,8 +736,6 @@
 
     Metadata: `elastic:type = "geohex"`
 
-:::
-
 ::::
 
 :::::
@@ -886,11 +744,11 @@
 
 ::::::{dropdown} geotile
 
+{applies_to}`stack: ga 9.7+`
+
 :::::{tab-set}
 
 ::::{tab-item} Single value
-
-:::{schema-tree} Arrow schema
 
 * Type: `Struct` nullable
 
@@ -902,13 +760,9 @@
 
   * `y`: `UInt32` non-null
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -924,8 +778,6 @@
 
     * `y`: `UInt32` non-null
 
-:::
-
 ::::
 
 :::::
@@ -934,11 +786,11 @@
 
 ::::::{dropdown} histogram
 
+{applies_to}`stack: ga 9.7+`
+
 :::::{tab-set}
 
 ::::{tab-item} Single value
-
-:::{schema-tree} Arrow schema
 
 * Type: `Struct` nullable
 
@@ -952,13 +804,9 @@
 
     * `$data$`: `Int64` non-null
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -976,8 +824,6 @@
 
       * `$data$`: `Int64` non-null
 
-:::
-
 ::::
 
 :::::
@@ -990,19 +836,13 @@
 
 ::::{tab-item} Single value
 
-:::{schema-tree} Arrow schema
-
 * Type: `Int32` nullable
 
   Metadata: `elastic:type = "integer"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -1011,8 +851,6 @@
   * `$data$`: `Int32` non-null
 
     Metadata: `elastic:type = "integer"`
-
-:::
 
 ::::
 
@@ -1026,19 +864,13 @@
 
 ::::{tab-item} Single value
 
-:::{schema-tree} Arrow schema
-
 * Type: `VarBinary` nullable
 
   Metadata: `elastic:type = "ip"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -1047,8 +879,6 @@
   * `$data$`: `VarBinary` non-null
 
     Metadata: `elastic:type = "ip"`
-
-:::
 
 ::::
 
@@ -1062,19 +892,13 @@
 
 ::::{tab-item} Single value
 
-:::{schema-tree} Arrow schema
-
 * Type: `VarChar` nullable
 
   Metadata: `elastic:type = "keyword"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -1083,8 +907,6 @@
   * `$data$`: `VarChar` non-null
 
     Metadata: `elastic:type = "keyword"`
-
-:::
 
 ::::
 
@@ -1098,19 +920,13 @@
 
 ::::{tab-item} Single value
 
-:::{schema-tree} Arrow schema
-
 * Type: `Int64` nullable
 
   Metadata: `elastic:type = "long"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -1120,8 +936,6 @@
 
     Metadata: `elastic:type = "long"`
 
-:::
-
 ::::
 
 :::::
@@ -1130,19 +944,15 @@
 
 ::::::{dropdown} null
 
-:::{schema-tree} Arrow schema
-
 * Type: `Null` nullable
 
   Metadata: `elastic:type = "null"`
-
-:::
 
 ::::::
 
 ::::::{dropdown} tdigest
 
-:::{schema-tree} Arrow schema
+{applies_to}`stack: ga 9.7+`
 
 * Type: `Struct` nullable
 
@@ -1162,8 +972,6 @@
 
     * `$data$`: `Int64` non-null
 
-:::
-
 ::::::
 
 ::::::{dropdown} text
@@ -1172,19 +980,13 @@
 
 ::::{tab-item} Single value
 
-:::{schema-tree} Arrow schema
-
 * Type: `VarChar` nullable
 
   Metadata: `elastic:type = "text"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -1194,8 +996,6 @@
 
     Metadata: `elastic:type = "text"`
 
-:::
-
 ::::
 
 :::::
@@ -1204,23 +1004,19 @@
 
 ::::::{dropdown} unsigned_long
 
+{applies_to}`stack: ga 9.7+`
+
 :::::{tab-set}
 
 ::::{tab-item} Single value
-
-:::{schema-tree} Arrow schema
 
 * Type: `UInt64` nullable
 
   Metadata: `elastic:type = "unsigned_long"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -1230,8 +1026,6 @@
 
     Metadata: `elastic:type = "unsigned_long"`
 
-:::
-
 ::::
 
 :::::
@@ -1240,13 +1034,9 @@
 
 ::::::{dropdown} unsupported
 
-:::{schema-tree} Arrow schema
-
 * Type: `Null` nullable
 
   Metadata: `elastic:type = "unsupported"`
-
-:::
 
 ::::::
 
@@ -1256,19 +1046,13 @@
 
 ::::{tab-item} Single value
 
-:::{schema-tree} Arrow schema
-
 * Type: `VarChar` nullable
 
   Metadata: `elastic:type = "version"`
 
-:::
-
 ::::
 
 ::::{tab-item} Multivalue
-
-:::{schema-tree} Arrow schema
 
 * Type: `List` nullable
 
@@ -1277,8 +1061,6 @@
   * `$data$`: `VarChar` non-null
 
     Metadata: `elastic:type = "version"`
-
-:::
 
 ::::
 

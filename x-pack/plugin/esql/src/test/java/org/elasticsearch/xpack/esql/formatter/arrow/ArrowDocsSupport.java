@@ -36,7 +36,7 @@ final class ArrowDocsSupport {
         for (var type : types) {
             var formatter = ArrowResponse.ESQL_FORMATTERS.get(type);
             var multivalued = mayBeMultivalued(type, formatter) ? "yes" : "no";
-            reference.append("| `").append(type.outputType()).append("` | `");
+            reference.append("| `").append(type.outputType()).append("` ").append(appliesTo(type)).append(" | `");
             renderField(reference, ArrowResponse.arrowField(formatter, "value", formatter.alwaysList()), 0, true);
             reference.append("` | ").append(multivalued).append(" |\n");
         }
@@ -45,6 +45,11 @@ final class ArrowDocsSupport {
         for (var type : types) {
             var formatter = ArrowResponse.ESQL_FORMATTERS.get(type);
             reference.append("::::::{dropdown} ").append(type.outputType()).append("\n\n");
+            var appliesTo = appliesTo(type);
+            if (appliesTo.isEmpty() == false) {
+                reference.append(appliesTo);
+                reference.append("\n\n");
+            }
             if (mayBeMultivalued(type, formatter)) {
                 reference.append(":::::{tab-set}\n\n");
                 reference.append("::::{tab-item} Single value\n\n");
@@ -68,6 +73,33 @@ final class ArrowDocsSupport {
             && ArrowResponseTests.SINGLE_VALUED_TYPES.contains(type) == false
             && type != DataType.NULL
             && type != DataType.UNSUPPORTED;
+    }
+
+    /** The inline {@code {applies_to}} annotation for a type, or an empty string if none. */
+    private static String appliesTo(DataType type) {
+        var since = sinceVersion(type);
+        return since == null ? "" : "{applies_to}`stack: ga " + since + "`";
+    }
+
+    /**
+     * The stack version in which Arrow output was added for a type, or {@code null} if it was there from the start.
+     * Every type that is representable in outputs is listed explicitly, so that adding a new type requires a decision here.
+     */
+    static String sinceVersion(DataType type) {
+        return switch (type) {
+            case INTEGER, LONG, DOUBLE, COUNTER_INTEGER, COUNTER_LONG, COUNTER_DOUBLE, GEO_POINT, GEO_SHAPE, CARTESIAN_POINT,
+                CARTESIAN_SHAPE, DATETIME, NULL, BOOLEAN, KEYWORD, TEXT, IP, VERSION, SOURCE, FLATTENED, UNSUPPORTED -> null;
+            case DATE_NANOS, DATE_RANGE -> "9.6+";
+            case DOUBLE_RANGE, UNSIGNED_LONG, DENSE_VECTOR, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TSID_DATA_TYPE, GEOHASH, GEOHEX,
+                GEOTILE, HISTOGRAM, TDIGEST -> "9.7+";
+            default -> {
+                if (DataType.isRepresentableInOutput(type)) {
+                    throw new IllegalArgumentException("Type [" + type + "] is missing version information");
+                } else {
+                    yield null;
+                }
+            }
+        };
     }
 
     private static void appendSchema(StringBuilder reference, Field field) {

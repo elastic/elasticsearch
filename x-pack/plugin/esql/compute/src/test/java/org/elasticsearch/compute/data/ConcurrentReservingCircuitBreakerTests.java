@@ -39,10 +39,10 @@ public class ConcurrentReservingCircuitBreakerTests extends ESTestCase {
         assertThat(parent.getUsed(), equalTo(1100L));
         breaker.addEstimateBytesAndMaybeBreak(900, "test");
         assertThat(parent.getUsed(), equalTo(1100L));
-        // 100 left in the reserve: 101 refills with bytes + chunk
+        // 100 left in the reserve: 101 takes it and charges the missing byte plus a chunk
         breaker.addEstimateBytesAndMaybeBreak(101, "test");
-        assertThat(parent.getUsed(), equalTo(2201L));
-        assertThat(breaker.reservedBytes(), equalTo(1100L));
+        assertThat(parent.getUsed(), equalTo(2101L));
+        assertThat(breaker.reservedBytes(), equalTo(1000L));
         // release directly on the parent: only the total matters, not which breaker the bytes are returned through
         parent.addWithoutBreaking(-1101);
         breaker.close();
@@ -147,6 +147,66 @@ public class ConcurrentReservingCircuitBreakerTests extends ESTestCase {
         assertThat(parent.getUsed(), equalTo(0L));
         assertThat(breaker.reservedBytes(), equalTo(0L));
         breaker.close();
+    }
+
+    /**
+     * A charge larger than the reserve uses the reserve for part of it, so it fits as long as the reserve and the
+     * rest of the headroom together cover it.
+     */
+    public void testChargeLargerThanReserveUsesReserveNearLimit() {
+        CircuitBreaker parent = newLimitedBreaker(ByteSizeValue.ofBytes(2000));
+        ConcurrentReservingCircuitBreaker breaker = new ConcurrentReservingCircuitBreaker(parent, 1000);
+        breaker.addEstimateBytesAndMaybeBreak(1000, "test");
+        breaker.addWithoutBreaking(-1000);
+        assertThat(breaker.reservedBytes(), equalTo(1000L));
+        assertThat(parent.getUsed(), equalTo(1000L));
+
+        // 1000 from the reserve plus 500 more fits the 2000 limit
+        breaker.addEstimateBytesAndMaybeBreak(1500, "test");
+        assertThat(breaker.reservedBytes(), equalTo(0L));
+        assertThat(parent.getUsed(), equalTo(1500L));
+
+        breaker.addWithoutBreaking(-1500);
+        breaker.close();
+        assertThat(parent.getUsed(), equalTo(0L));
+    }
+
+    public void testTripPutsBackWhatWasTakenFromReserve() {
+        CircuitBreaker parent = newLimitedBreaker(ByteSizeValue.ofBytes(2000));
+        ConcurrentReservingCircuitBreaker breaker = new ConcurrentReservingCircuitBreaker(parent, 1000);
+        breaker.addEstimateBytesAndMaybeBreak(1000, "test");
+        breaker.addWithoutBreaking(-1000);
+        assertThat(breaker.reservedBytes(), equalTo(1000L));
+
+        expectThrows(CircuitBreakingException.class, () -> breaker.addEstimateBytesAndMaybeBreak(2500, "test"));
+        assertThat(breaker.reservedBytes(), equalTo(1000L));
+        assertThat(parent.getUsed(), equalTo(1000L));
+
+        breaker.close();
+        assertThat(parent.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * The wrapped breaker trips on its usage times its overhead, so the refill's headroom must account for the
+     * overhead or it would trip a charge that fits.
+     */
+    public void testTaperAccountsForOverhead() {
+        long limit = ByteSizeValue.ofMb(10).getBytes();
+        OverheadBreaker parent = new OverheadBreaker(limit, 2.0);
+        ConcurrentReservingCircuitBreaker breaker = new ConcurrentReservingCircuitBreaker(parent, ByteSizeValue.ofKb(512).getBytes());
+        long headroom = ByteSizeValue.ofKb(100).getBytes();
+        long elsewhere = limit / 2 - headroom;
+        parent.addEstimateBytesAndMaybeBreak(elsewhere, "elsewhere");
+
+        // fits: (elsewhere + headroom / 2) * 2 < limit. A refill sized from the raw limit would trip it.
+        breaker.addEstimateBytesAndMaybeBreak(headroom / 2, "test");
+        assertThat(parent.getUsed(), equalTo(elsewhere + headroom / 2));
+        assertThat(breaker.reservedBytes(), equalTo(0L));
+
+        breaker.addWithoutBreaking(-headroom / 2);
+        breaker.close();
+        assertThat(parent.getUsed(), equalTo(elsewhere));
+        parent.addWithoutBreaking(-elsewhere);
     }
 
     public void testTaperRefillsAFractionOfHeadroom() {
@@ -426,6 +486,38 @@ public class ConcurrentReservingCircuitBreakerTests extends ESTestCase {
         @Override
         public long getLimit() {
             return limit;
+        }
+    }
+
+    /**
+     * Trips like {@code ChildMemoryCircuitBreaker}: when the new usage times the overhead exceeds the limit.
+     */
+    private static class OverheadBreaker extends LimitedBreaker {
+        private final long limit;
+        private final double overhead;
+
+        OverheadBreaker(long limit, double overhead) {
+            super("test", ByteSizeValue.ofBytes(Long.MAX_VALUE));
+            this.limit = limit;
+            this.overhead = overhead;
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+            if ((long) ((getUsed() + bytes) * overhead) > limit) {
+                throw new CircuitBreakingException("over limit", bytes, limit, Durability.TRANSIENT);
+            }
+            super.addEstimateBytesAndMaybeBreak(bytes, label);
+        }
+
+        @Override
+        public long getLimit() {
+            return limit;
+        }
+
+        @Override
+        public double getOverhead() {
+            return overhead;
         }
     }
 

@@ -56,6 +56,28 @@ public class LayeredSizeMapTests extends ESTestCase {
         assertThat(map.with("b", 2L), sameInstance(map));
     }
 
+    public void testLayersStayFewWhenEntriesAreOverwritten() {
+        final var base = new HashMap<String, Long>();
+        for (int i = 0; i < 100; i++) {
+            base.put("base-" + i, (long) i);
+        }
+        var map = LayeredSizeMap.of(Map.copyOf(base));
+        final var expected = new HashMap<>(base);
+        // a few keys written over and over, each write with a value that changes it, so merged layers are far smaller than their weight
+        final int keys = between(2, 20);
+        final int writes = between(2_000, 5_000);
+        int maxLayers = 0;
+        for (int i = 0; i < writes; i++) {
+            final String key = "key-" + (i % keys);
+            map = map.with(key, i);
+            expected.put(key, (long) i);
+            maxLayers = Math.max(maxLayers, map.layerCount());
+        }
+        // the base plus at most one layer per power of two
+        assertThat(maxLayers, lessThanOrEqualTo(2 + (int) Math.ceil(Math.log(writes) / Math.log(2))));
+        assertThat(map, equalTo(expected));
+    }
+
     public void testLayersStayFewAsEntriesAreAdded() {
         var map = LayeredSizeMap.of(Map.of("base", 0L));
         final int entries = between(1_000, 5_000);

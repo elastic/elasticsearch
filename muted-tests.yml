@@ -671,3 +671,8 @@ tests:
   - :x-pack:plugin:stateless:javaRestTest
   method: testBasicIndexAndSearchVectors
   issue: https://github.com/elastic/elasticsearch/issues/168015
+- class: org.elasticsearch.xpack.inference.integration.CCMServiceIT
+  tasks:
+  - :x-pack:plugin:inference:internalClusterTest
+  method: testDisableCCM_RemovesAuthorizationTask
+  issue: https://github.com/elastic/elasticsearch/issues/155579

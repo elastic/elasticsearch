@@ -12,8 +12,10 @@ package org.elasticsearch.reindex;
 import org.elasticsearch.Version;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ProjectState;
+import org.elasticsearch.cluster.metadata.AliasMetadata;
 import org.elasticsearch.cluster.metadata.ComponentTemplate;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
@@ -65,6 +67,41 @@ public class ReindexIdTests extends AbstractAsyncBulkByPaginatedSearchActionTest
 
     public void testMissingIndexWithTsdbTemplateClearsId() throws Exception {
         assertThat(action(stateWithTemplate(tsdbSettings())).buildRequest(doc()).getId(), nullValue());
+    }
+
+    public void testAliasToStandardIndexCopiesId() throws Exception {
+        assertThat(action(stateWithAliasedIndex(standardSettings())).buildRequest(doc()).getId(), equalTo(doc().getId()));
+    }
+
+    /**
+     * The destination names an alias, so the index mode has to come from the alias's write index and not from a lookup by name.
+     */
+    public void testAliasToTsdbIndexClearsId() throws Exception {
+        assertThat(action(stateWithAliasedIndex(tsdbSettings())).buildRequest(doc()).getId(), nullValue());
+    }
+
+    /**
+     * The write backing index wins over the template: the template may have changed since the backing index was created, and the
+     * documents are written to the backing index.
+     */
+    public void testDataStreamUsesWriteIndexMode() throws Exception {
+        assertThat(action(stateWithDataStream(tsdbSettings(), standardSettings(), false)).buildRequest(doc()).getId(), nullValue());
+        assertThat(
+            action(stateWithDataStream(standardSettings(), tsdbSettings(), false)).buildRequest(doc()).getId(),
+            equalTo(doc().getId())
+        );
+    }
+
+    /**
+     * A data stream that is marked for lazy rollover is rolled over by the first bulk request, so the documents are written to a
+     * backing index created from the template and the current write index does not matter.
+     */
+    public void testDataStreamAwaitingLazyRolloverUsesTemplateMode() throws Exception {
+        assertThat(action(stateWithDataStream(standardSettings(), tsdbSettings(), true)).buildRequest(doc()).getId(), nullValue());
+        assertThat(
+            action(stateWithDataStream(tsdbSettings(), standardSettings(), true)).buildRequest(doc()).getId(),
+            equalTo(doc().getId())
+        );
     }
 
     public void testConversionErrorContainsDocId() {
@@ -161,6 +198,53 @@ public class ReindexIdTests extends AbstractAsyncBulkByPaginatedSearchActionTest
             .numberOfShards(1);
         return ClusterState.builder(ClusterState.EMPTY_STATE)
             .putProjectMetadata(ProjectMetadata.builder(projectId).put(meta))
+            .build()
+            .projectState(projectId);
+    }
+
+    /**
+     * A state in which the destination of {@link #request()} is an alias of an index with the given settings.
+     */
+    private ProjectState stateWithAliasedIndex(Settings.Builder settings) {
+        final var projectId = randomProjectIdOrDefault();
+        IndexMetadata.Builder meta = IndexMetadata.builder("aliased_index")
+            .settings(settings.put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current()))
+            .numberOfReplicas(0)
+            .numberOfShards(1)
+            .putAlias(AliasMetadata.builder(request().getDestination().index()));
+        return ClusterState.builder(ClusterState.EMPTY_STATE)
+            .putProjectMetadata(ProjectMetadata.builder(projectId).put(meta))
+            .build()
+            .projectState(projectId);
+    }
+
+    /**
+     * A state in which the destination of {@link #request()} is a data stream with a single backing index that has the given settings,
+     * and whose matching template has the given, possibly different, settings.
+     */
+    private ProjectState stateWithDataStream(
+        Settings.Builder backingIndexSettings,
+        Settings.Builder templateSettings,
+        boolean lazyRollover
+    ) {
+        final var projectId = randomProjectIdOrDefault();
+        final String dataStreamName = request().getDestination().index();
+        IndexMetadata backingIndex = IndexMetadata.builder(DataStream.getDefaultBackingIndexName(dataStreamName, 1))
+            .settings(backingIndexSettings.put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current()))
+            .numberOfReplicas(0)
+            .numberOfShards(1)
+            .build();
+        DataStream dataStream = DataStream.builder(
+            dataStreamName,
+            DataStream.DataStreamIndices.backingIndicesBuilder(List.of(backingIndex.getIndex())).setRolloverOnWrite(lazyRollover).build()
+        ).setGeneration(1).build();
+        ComposableIndexTemplate template = ComposableIndexTemplate.builder()
+            .indexPatterns(List.of(dataStreamName))
+            .template(new Template(templateSettings.build(), null, null))
+            .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+            .build();
+        return ClusterState.builder(ClusterState.EMPTY_STATE)
+            .putProjectMetadata(ProjectMetadata.builder(projectId).put(backingIndex, false).put(dataStream).put("t", template))
             .build()
             .projectState(projectId);
     }

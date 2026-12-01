@@ -342,6 +342,16 @@ from standard with a custom ID to a tsdb alias:
   - match: { hits.total.value: 1 }
   - match: { hits.hits.0._source.k8s.pod.uid: reindexed-pod }
 
+  # The id is recomputed from the time series dimensions, the custom source id is not kept.
+  - do:
+      search:
+        index: tsdb_new
+        body:
+          query:
+            ids:
+              values: [custom-id]
+  - match: { hits.total.value: 0 }
+
 ---
 from tsdb to tsdb modifying timestamp:
   - requires:

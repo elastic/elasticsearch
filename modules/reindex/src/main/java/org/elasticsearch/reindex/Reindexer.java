@@ -36,6 +36,7 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.ParentTaskAssigningClient;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ProjectState;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.MetadataIndexTemplateService;
@@ -1045,13 +1046,31 @@ public class Reindexer {
             );
             ProjectMetadata projectMetadata = state.metadata();
             String destination = request.getDestination().index();
-            IndexAbstraction target = projectMetadata.getIndicesLookup().get(destination);
-            Index writeIndex = target == null ? null : target.getWriteIndex();
-            IndexMetadata destinationMetadata = writeIndex == null ? null : projectMetadata.index(writeIndex);
+            IndexMetadata destinationMetadata = destinationWriteIndexMetadata(projectMetadata, destination);
             this.destinationIndexIdMapper = destinationIndexMode(projectMetadata, destination, destinationMetadata)
                 .idTransformerForReindex();
             this.destinationSliceEnabled = SliceIndexing.SLICE_FEATURE_FLAG.isEnabled()
                 && destinationSliceEnabled(projectMetadata, destination, destinationMetadata);
+        }
+
+        /**
+         * The metadata of the index that writes to the destination land in, so that an alias or a data stream is judged by its write
+         * index rather than by its own name. Returns {@code null} when that index does not exist yet and will be created from the
+         * templates matching the destination, in which case the caller reads the template settings instead.
+         */
+        @Nullable
+        private static IndexMetadata destinationWriteIndexMetadata(ProjectMetadata projectMetadata, String destination) {
+            IndexAbstraction target = projectMetadata.getIndicesLookup().get(destination);
+            if (target == null) {
+                return null;
+            }
+            if (target instanceof DataStream dataStream && dataStream.rolloverOnWrite()) {
+                // The first bulk request rolls the data stream over before it writes, so the documents land in a backing index that
+                // is created from the current template and not in the write index that exists now.
+                return null;
+            }
+            Index writeIndex = target.getWriteIndex();
+            return writeIndex == null ? null : projectMetadata.index(writeIndex);
         }
 
         private static boolean destinationSliceEnabled(

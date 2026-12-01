@@ -7,43 +7,78 @@
 
 package org.elasticsearch.xpack.esql.into;
 
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.test.ESTestCase;
+
+import java.util.List;
 
 public class IntoDestinationFieldsTests extends ESTestCase {
     private static final String MAPPING = """
         {
           "properties": {
             "n": { "type": "unsigned_long" },
-            "o": { "properties": { "p": { "type": "unsigned_long" } } }
+            "o": { "properties": { "p": { "type": "unsigned_long" } } },
+            "flat": {
+              "subobjects": false,
+              "properties": { "metrics.count": { "type": "unsigned_long" } }
+            }
           }
         }""";
 
-    private static ProjectMetadata project() {
-        IndexMetadata index = IndexMetadata.builder("dest")
-            .settings(indexSettings(IndexVersion.current(), 1, 0))
-            .putMapping(MAPPING)
-            .build();
-        return ProjectMetadata.builder(randomProjectIdOrDefault()).put(index, false).build();
+    private static IndexMetadata index(String name) {
+        return IndexMetadata.builder(name).settings(indexSettings(IndexVersion.current(), 1, 0)).putMapping(MAPPING).build();
+    }
+
+    private static IntoDestinationFields fields() {
+        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).put(index("dest"), false).build();
+        return IntoDestinationFields.of(project, "dest");
+    }
+
+    private static IntoDestinationFields dataStreamFields(boolean rolloverOnWrite) {
+        IndexMetadata backingIndex = index(DataStream.getDefaultBackingIndexName("logs", 1));
+        DataStream dataStream = DataStream.builder(
+            "logs",
+            DataStream.DataStreamIndices.backingIndicesBuilder(List.of(backingIndex.getIndex())).setRolloverOnWrite(rolloverOnWrite).build()
+        ).build();
+        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).put(backingIndex, false).put(dataStream).build();
+        return IntoDestinationFields.of(project, "logs");
     }
 
     public void testMappedField() {
-        assertTrue(IntoDestinationFields.isMappedExplicitly(project(), "dest", "n"));
+        assertTrue(fields().isMappedExplicitly("n"));
     }
 
     public void testFieldOfAnObjectIsFoundByItsDottedName() {
-        assertTrue(IntoDestinationFields.isMappedExplicitly(project(), "dest", "o.p"));
+        assertTrue(fields().isMappedExplicitly("o.p"));
+    }
+
+    public void testFieldOfAnObjectWithoutSubobjectsIsFoundByItsDottedName() {
+        assertTrue(fields().isMappedExplicitly("flat.metrics.count"));
     }
 
     public void testFieldThatDynamicMappingWouldAddIsNotMapped() {
-        assertFalse(IntoDestinationFields.isMappedExplicitly(project(), "dest", "other"));
-        assertFalse(IntoDestinationFields.isMappedExplicitly(project(), "dest", "o.other"));
-        assertFalse(IntoDestinationFields.isMappedExplicitly(project(), "dest", "n.deeper"));
+        IntoDestinationFields fields = fields();
+        assertFalse(fields.isMappedExplicitly("other"));
+        assertFalse(fields.isMappedExplicitly("o.other"));
+        assertFalse(fields.isMappedExplicitly("n.deeper"));
+        assertFalse(fields.isMappedExplicitly("flat.metrics"));
+        assertFalse(fields.isMappedExplicitly("flat.metrics.other"));
     }
 
     public void testMissingDestinationHasNoMappedField() {
-        assertFalse(IntoDestinationFields.isMappedExplicitly(project(), "missing", "n"));
+        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).put(index("dest"), false).build();
+        assertFalse(IntoDestinationFields.of(project, "missing").isMappedExplicitly("n"));
+    }
+
+    public void testDataStreamIsReadThroughItsWriteIndex() {
+        assertTrue(dataStreamFields(false).isMappedExplicitly("n"));
+    }
+
+    // The write creates a new backing index first, so the current write index says nothing about the mapping of the one written to
+    public void testDataStreamDueToRollOverOnWriteHasNoMappedField() {
+        assertFalse(dataStreamFields(true).isMappedExplicitly("n"));
     }
 }

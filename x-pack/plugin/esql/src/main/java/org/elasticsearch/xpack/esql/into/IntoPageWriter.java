@@ -354,11 +354,15 @@ public final class IntoPageWriter {
          * value above {@link Long#MAX_VALUE} be written as a string, see {@link PageToEscfBatch}.
          */
         public static Set<String> unsignedLongColumnsMappedExplicitly(ProjectMetadata project, String target, List<Attribute> output) {
-            return output.stream()
+            Set<String> unsignedLongColumns = output.stream()
                 .filter(column -> column.dataType() == DataType.UNSIGNED_LONG)
                 .map(Attribute::name)
-                .filter(name -> IntoDestinationFields.isMappedExplicitly(project, target, name))
                 .collect(Collectors.toUnmodifiableSet());
+            if (unsignedLongColumns.isEmpty()) {
+                return unsignedLongColumns;
+            }
+            IntoDestinationFields fields = IntoDestinationFields.of(project, target);
+            return unsignedLongColumns.stream().filter(fields::isMappedExplicitly).collect(Collectors.toUnmodifiableSet());
         }
 
         /**

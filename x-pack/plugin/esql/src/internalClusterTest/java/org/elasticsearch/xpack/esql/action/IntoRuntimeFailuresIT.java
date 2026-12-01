@@ -15,6 +15,7 @@ import org.elasticsearch.action.datastreams.CreateDataStreamAction;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Template;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
@@ -49,11 +50,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.matchesPattern;
 
-/**
- * What {@code INTO} does with a row that the destination refuses at runtime, because of its value and not because of its type: a
- * planning-time check cannot see these values, so the destination's mapper decides. The query fails with the mapper's reason, or
- * under {@code keep_going} counts the row as a failure and writes the rest.
- */
+// A planning-time check cannot see the values of the rows, so the destination's mapper refuses some of them at runtime.
 @ESIntegTestCase.ClusterScope(minNumDataNodes = 2)
 public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
 
@@ -67,39 +64,31 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
     private record Refusal(String name, String fieldMapping, String good, String bad) {}
 
     private static final List<Refusal> REFUSALS = List.of(
-        new Refusal("long-into-integer", "{ \"type\": \"integer\" }", "1::long", "3000000000"),
-        new Refusal("integer-into-short", "{ \"type\": \"short\" }", "1", "40000"),
-        new Refusal("negative-long-into-unsigned-long", "{ \"type\": \"unsigned_long\" }", "1::long", "TO_LONG(-1)"),
-        new Refusal(
-            "unsigned-long-max-into-long",
-            "{ \"type\": \"long\" }",
-            "TO_UNSIGNED_LONG(1)",
-            "TO_UNSIGNED_LONG(\"18446744073709551615\")"
-        ),
-        new Refusal("keyword-that-is-not-a-number-into-long", "{ \"type\": \"long\" }", "\"12\"", "\"abc\""),
+        new Refusal("long-into-integer", """
+            { "type": "integer" }""", "1::long", "3000000000"),
+        new Refusal("integer-into-short", """
+            { "type": "short" }""", "1", "40000"),
+        new Refusal("negative-long-into-unsigned-long", """
+            { "type": "unsigned_long" }""", "1::long", "TO_LONG(-1)"),
+        new Refusal("unsigned-long-max-into-long", """
+            { "type": "long" }""", "TO_UNSIGNED_LONG(1)", "TO_UNSIGNED_LONG(\"18446744073709551615\")"),
+        new Refusal("keyword-that-is-not-a-number-into-long", """
+            { "type": "long" }""", "\"12\"", "\"abc\""),
         // Without coercion no string parses as a long, so the good row leaves the field out.
-        new Refusal("numeric-keyword-into-long-without-coercion", "{ \"type\": \"long\", \"coerce\": false }", "null::keyword", "\"12\""),
-        new Refusal("keyword-into-boolean", "{ \"type\": \"boolean\" }", "\"true\"", "\"maybe\""),
-        new Refusal("keyword-into-ip", "{ \"type\": \"ip\" }", "\"192.168.1.1\"", "\"not-an-ip\""),
-        new Refusal(
-            "datetime-before-the-epoch-into-date-nanos",
-            "{ \"type\": \"date_nanos\" }",
-            "TO_DATETIME(\"2026-01-01T00:00:00Z\")",
-            "TO_DATETIME(\"1960-01-01T00:00:00Z\")"
-        ),
-        new Refusal("keyword-that-is-not-a-date-into-date", "{ \"type\": \"date\" }", "\"2026-01-01T00:00:00Z\"", "\"not-a-date\""),
-        new Refusal(
-            "dense-vector-with-other-dimensions",
-            "{ \"type\": \"dense_vector\", \"dims\": 3, \"index\": false }",
-            "TO_DENSE_VECTOR([1.0, 2.0, 3.0])",
-            "TO_DENSE_VECTOR([1.0, 2.0])"
-        ),
-        new Refusal(
-            "keyword-into-constant-keyword-with-another-value",
-            "{ \"type\": \"constant_keyword\", \"value\": \"fixed\" }",
-            "\"fixed\"",
-            "\"other\""
-        )
+        new Refusal("numeric-keyword-into-long-without-coercion", """
+            { "type": "long", "coerce": false }""", "null::keyword", "\"12\""),
+        new Refusal("keyword-into-boolean", """
+            { "type": "boolean" }""", "\"true\"", "\"maybe\""),
+        new Refusal("keyword-into-ip", """
+            { "type": "ip" }""", "\"192.168.1.1\"", "\"not-an-ip\""),
+        new Refusal("datetime-before-the-epoch-into-date-nanos", """
+            { "type": "date_nanos" }""", "TO_DATETIME(\"2026-01-01T00:00:00Z\")", "TO_DATETIME(\"1960-01-01T00:00:00Z\")"),
+        new Refusal("keyword-that-is-not-a-date-into-date", """
+            { "type": "date" }""", "\"2026-01-01T00:00:00Z\"", "\"not-a-date\""),
+        new Refusal("dense-vector-with-other-dimensions", """
+            { "type": "dense_vector", "dims": 3, "index": false }""", "TO_DENSE_VECTOR([1.0, 2.0, 3.0])", "TO_DENSE_VECTOR([1.0, 2.0])"),
+        new Refusal("keyword-into-constant-keyword-with-another-value", """
+            { "type": "constant_keyword", "value": "fixed" }""", "\"fixed\"", "\"other\"")
     );
 
     @Override
@@ -138,9 +127,6 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
         assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
         assumeTrue("INTO writes through batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
     }
-
-    // Pairs a mapping check at planning would allow, but whose values the destination refuses on some rows.
-    // Each runs a good row then a bad row, in one page so the bad row is last, once failing the query and once under keep_going.
 
     public void testRuntimeRefusals() {
         for (Refusal refusal : REFUSALS) {
@@ -183,9 +169,10 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
         );
     }
 
-    /** The first row maps a new field as a date by date detection, so a later row whose value is not a date is refused. */
+    // The first row maps f as a date by date detection, so a later row that is not a date is refused
     public void testRuntimeDynamicDateDetectionRefusesALaterRow() {
-        String mapping = "{ \"properties\": { \"k\": { \"type\": \"keyword\" } } }";
+        String mapping = """
+            { "properties": { "k": { "type": "keyword" } } }""";
         for (String destination : runtimeDestinations(RUNTIME_DESTINATION)) {
             assertAcked(
                 indicesAdmin().prepareCreate(destination).setSettings(batchIndexingSettings().put(singleShard())).setMapping(mapping)
@@ -194,9 +181,10 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
         assertRefusedAtRuntime(RUNTIME_DESTINATION, "f", "\"2026-01-01\"", "\"abc\"", "[f]");
     }
 
-    /** With {@code ignore_malformed} the destination keeps the row and drops the value, so nothing fails. */
+    // With ignore_malformed the destination keeps the row and drops the value, so nothing fails
     public void testRuntimeIgnoreMalformedKeepsTheRow() {
-        createRuntimeDestination(RUNTIME_DESTINATION, "{ \"type\": \"integer\", \"ignore_malformed\": true }");
+        createRuntimeDestination(RUNTIME_DESTINATION, """
+            { "type": "integer", "ignore_malformed": true }""");
         assertIntoTarget(goodThenBad("f", "1::long", "3000000000"), RUNTIME_DESTINATION, 2);
         refresh(RUNTIME_DESTINATION);
         try (EsqlQueryResponse response = run("FROM " + RUNTIME_DESTINATION + " METADATA _ignored | KEEP k, f, _ignored | SORT k")) {
@@ -204,13 +192,14 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    /** An unsigned_long above Long.MAX_VALUE is written as a decimal string, which an unsigned_long field parses exactly. */
+    // Above Long.MAX_VALUE it is written as a decimal string, which an unsigned_long field parses exactly
     public void testRuntimeUnsignedLongMaxRoundTrips() {
-        createRuntimeDestination(RUNTIME_DESTINATION, "{ \"type\": \"unsigned_long\" }");
+        createRuntimeDestination(RUNTIME_DESTINATION, """
+            { "type": "unsigned_long" }""");
         assertIntoTarget(
-            "ROW k = [\"many\", \"max\"] | MV_EXPAND k"
-                + " | EVAL f = CASE(k == \"max\", TO_UNSIGNED_LONG(\"18446744073709551615\"),"
-                + " TO_UNSIGNED_LONG([\"7\", \"18446744073709551614\"]))",
+            """
+                ROW k = ["many", "max"] | MV_EXPAND k
+                | EVAL f = CASE(k == "max", TO_UNSIGNED_LONG("18446744073709551615"), TO_UNSIGNED_LONG(["7", "18446744073709551614"]))""",
             RUNTIME_DESTINATION,
             2
         );
@@ -228,6 +217,25 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    // Dynamic mapping takes a field's type from the first value, so a string would make it a text field and later numbers would be
+    // stored as strings without a failure. The write fails instead, whatever the order of the rows.
+    public void testRuntimeUnsignedLongMaxIntoADynamicallyMappedFieldFails() {
+        for (String order : List.of("small-first", "large-first")) {
+            String destination = RUNTIME_DESTINATION + "-" + order;
+            assertAcked(indicesAdmin().prepareCreate(destination).setSettings(batchIndexingSettings().put(singleShard())).setMapping("""
+                { "properties": { "k": { "type": "keyword" } } }"""));
+            String small = "TO_UNSIGNED_LONG(1)";
+            String large = "TO_UNSIGNED_LONG(\"18446744073709551615\")";
+            String values = order.equals("small-first") ? small + ", " + large : large + ", " + small;
+            String query = Strings.format("""
+                ROW k = ["a", "b"] | MV_EXPAND k | EVAL f = CASE(k == "a", %s) | INTO %s""", values, destination);
+            ElasticsearchStatusException e = expectThrows(ElasticsearchStatusException.class, () -> run(query).close());
+            assertThat(order, e.status(), equalTo(RestStatus.BAD_REQUEST));
+            assertThat(order, e.getMessage(), containsString("column [f]"));
+            assertThat(order, e.getMessage(), containsString("dynamic mapping"));
+        }
+    }
+
     public void testKeepGoingCountsEveryRowOfALargeWrite() {
         assertKeepGoingCountsEveryRowOfALargeWrite(this::run);
     }
@@ -242,7 +250,8 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
         long created = LARGE_WRITE_ROWS - 1L;
         long failures = 1L;
         createLargeWriteSource(indexSettings(between(2, 5), 0));
-        createRuntimeDestination(RUNTIME_DESTINATION, "{ \"type\": \"integer\" }");
+        createRuntimeDestination(RUNTIME_DESTINATION, """
+            { "type": "integer" }""");
         try (EsqlQueryResponse response = runner.apply(largeWriteQuery(" WITH {\"keep_going\": true}"))) {
             List<Object> summary = getValuesList(response).getFirst();
             assertThat(summary.subList(0, 5), equalTo(List.of(total, created, 0L, 0L, failures)));
@@ -278,13 +287,15 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
 
     /**
      * Runs the query through the async API. The shard bulks are held until the submission has returned, so the query is certain to
-     * still be running then, and its result is always fetched afterwards.
+     * still be running then, and its result is always fetched afterwards. They are held at the primary action: a bulk that reaches a
+     * remote primary through its reroute step is received as the shard action, but one whose primary is on the node that sends it
+     * goes straight to the primary action, so only that one is common to every bulk.
      */
     private EsqlQueryResponse runAsync(String query) {
         CountDownLatch submitted = new CountDownLatch(1);
         for (String node : internalCluster().getNodeNames()) {
             MockTransportService.getInstance(node)
-                .addRequestHandlingBehavior(TransportShardBulkAction.ACTION_NAME, (handler, request, channel, task) -> {
+                .addRequestHandlingBehavior(TransportShardBulkAction.ACTION_NAME + "[p]", (handler, request, channel, task) -> {
                     safeAwait(submitted);
                     handler.messageReceived(request, channel, task);
                 });
@@ -335,7 +346,8 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
 
     /** One page of two rows, the good one first, so the bad one is the last row of the only bulk. */
     private static String goodThenBad(String field, String good, String bad) {
-        return "ROW k = [\"good\", \"bad\"] | MV_EXPAND k | EVAL `" + field + "` = CASE(k == \"good\", " + good + ", " + bad + ")";
+        return Strings.format("""
+            ROW k = ["good", "bad"] | MV_EXPAND k | EVAL `%s` = CASE(k == "good", %s, %s)""", field, good, bad);
     }
 
     private static List<String> runtimeDestinations(String base) {
@@ -344,8 +356,8 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
 
     /** A destination of one shard, so that rows are indexed in the order they are written. */
     private void createRuntimeDestination(String name, String fieldMapping) {
-        String mapping = """
-            { "dynamic": "strict", "properties": { "k": { "type": "keyword" }, "f": %s } }""".formatted(fieldMapping);
+        String mapping = Strings.format("""
+            { "dynamic": "strict", "properties": { "k": { "type": "keyword" }, "f": %s } }""", fieldMapping);
         assertAcked(indicesAdmin().prepareCreate(name).setSettings(batchIndexingSettings().put(singleShard())).setMapping(mapping));
     }
 

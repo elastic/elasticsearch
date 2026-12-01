@@ -51,21 +51,9 @@ PUT my-index-000001
 
 
 
-The default {{infer}} endpoint varies by deployment type and version. The following table shows the default model and where it runs. The version is the version of the index when it was created, not the current version of the cluster. Upgrading the cluster does not change the default stored on an existing index.
+The default {{infer}} endpoint varies by deployment type and version. The following table shows the default model and where it runs. **Index version** is the version of the index when it was created, not the current version of the cluster. Upgrading the cluster does not change the default model stored on an existing index.
 
 :::::{applies-switch}
-
-::::{applies-item} serverless: ga
-
-On {{serverless-full}}:
-
-There are no versions on {{serverless-short}} project types.
-
-| Model | Runs on |
-| --- | --- |
-| `.jina-embeddings-v5-text-small` | [EIS](docs-content://explore-analyze/elastic-inference/eis.md) |
-
-::::
 
 ::::{applies-item} ech: ga
 
@@ -76,6 +64,16 @@ On {{ech}}:
 | {applies_to}`stack: ga 9.4+` | `.jina-embeddings-v5-text-small` | [EIS](docs-content://explore-analyze/elastic-inference/eis.md) |
 | {applies_to}`stack: ga =9.3` | `.elser-2-elastic` | [EIS](docs-content://explore-analyze/elastic-inference/eis.md#elser-on-eis) |
 | {applies_to}`stack: ga 9.0-9.2` | `.elser-2-elasticsearch` | {{ml}} node, through the `elasticsearch` service |
+
+::::
+
+::::{applies-item} serverless: ga
+
+On {{serverless-full}}:
+
+| Index version | Model | Runs on |
+| --- | --- | --- |
+| There are no versions on {{serverless-short}} project types. Indices created earlier can still contain embeddings from other models. For details, refer to [potential issues when mixing embedding models across indices](#default-endpoint-considerations). | `.jina-embeddings-v5-text-small` | [EIS](docs-content://explore-analyze/elastic-inference/eis.md) |
 
 ::::
 
@@ -93,13 +91,17 @@ On {{ece}}, {{eck}}, and self-managed clusters:
 
 :::::
 
+:::{note}
+To set a different default than the one in the tables, set `index.semantic_text.default_inference_id` on the index or in an index template.
+:::
+
 If you use the default {{infer}} endpoint, it might be updated to a newer version and use a different embedding model than the previous default endpoints. Queries that target these indices together can produce unexpected ranking results.
 For details, refer to [potential issues when mixing embedding models across indices](#default-endpoint-considerations).
 
 :::::{dropdown} Potential issues when mixing embedding models across indices
 :name: default-endpoint-considerations
 
-If a `semantic_text` field relies on the default {{infer}} endpoint, the model used to generate embeddings might change across versions or deployments. This can result in indices using different embedding models. The default is fixed when the index is created, so upgrading the cluster does not change an existing index.
+If a `semantic_text` field relies on the default {{infer}} endpoint, the model used to generate embeddings might change across versions or deployments. This can result in indices using different embedding models. {{es}} selects the default {{infer}} endpoint when the `semantic_text` field is mapped, not when the index is created. An existing field mapping keeps the selected endpoint. A field mapped later can use a different default {{infer}} endpoint.
 
 For example, if the `semantic_text` field is created without specifying `inference_id`, indices created on {{ecloud}} 9.3 use the `.elser-2-elastic` endpoint by default, while indices created on {{ecloud}} 9.4+ use `.jina-embeddings-v5-text-small`. As a result, older indices contain ELSER embeddings while newer indices contain Jina embeddings. On {{ece}}, {{eck}}, and self-managed clusters, the split can also follow [Cloud Connect](docs-content://explore-analyze/elastic-inference/connect-self-managed-cluster-to-eis.md). Indices created before that connection use `.elser-2-elasticsearch`. Indices created on 9.3 after the connection use `.elser-2-elastic`, and indices created on 9.4 or later use `.jina-embeddings-v5-text-small`.
 

@@ -9,8 +9,12 @@
 
 package org.elasticsearch.index.codec.vectors.diskbbq.next;
 
+import org.apache.lucene.codecs.KnnVectorsReader;
+import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
+import org.apache.lucene.index.CodecReader;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.KnnVectorValues;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.SegmentReadState;
 import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
@@ -35,19 +39,24 @@ import org.elasticsearch.index.codec.vectors.diskbbq.FlatCentroidIndex;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.index.codec.vectors.diskbbq.PrefetchingCentroidIterator;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.lucene.store.MemorySegmentAccessInputAccess;
 import org.elasticsearch.search.vectors.ESAcceptDocs;
 import org.elasticsearch.search.vectors.QueryTransformCache;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * ASH-specific implementation of {@link IVFVectorsReader}. Scores posting lists using
  * {@link AshPostingsVisitor} with a precomputed projection matrix ({@link AshProjectionMatrix}).
  */
-public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVectorsReader.ASHFieldEntry> {
+public final class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVectorsReader.ASHFieldEntry> {
+
+    private static final Logger logger = LogManager.getLogger(ESNextDiskASHVectorsReader.class);
 
     /*
      * The int8 W^T that queries use, by field; merges read the float W^T from the segment when they need it.
@@ -59,6 +68,9 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
      * cache holds it weakly, so the readers that use it are what keep it in memory.
      */
     private final ConcurrentHashMap<String, CachedSupplier<AshQueryProjection>> queryProjections;
+
+    // the projection matrices the shard's segments share, to which this reader offers its segment's as seeds
+    private final AshProjectionRegistry projectionRegistry;
 
     private final int queryBitsPerDim;
 
@@ -87,12 +99,44 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
         );
         this.queryProjections = new ConcurrentHashMap<>();
         this.queryBitsPerDim = queryBitsPerDim;
+        this.projectionRegistry = AshProjectionRegistry.of(state.segmentInfo.dir);
+        // last, once this reader can read its matrices: a writer may read a seed's W as soon as it is offered
+        for (FieldInfo fieldInfo : fieldInfos) {
+            offerSeed(fieldInfo);
+        }
+    }
+
+    /**
+     * Offers the field's W as a seed of the shard's shared W, see {@link AshProjectionRegistry}. A seed is a hint, so failing
+     * to read its header doesn't fail opening the segment: whatever is wrong surfaces when the W is used.
+     */
+    private void offerSeed(FieldInfo fieldInfo) {
+        try {
+            AshProjectionMatrix.Header header = getProjectionMatrixHeader(fieldInfo);
+            if (header != null) {
+                long size = getFloatVectorValues(fieldInfo.name).size();
+                projectionRegistry.offerSeed(new ESNextDiskASHVectorsWriter.InheritanceCandidate(header, size, this, fieldInfo));
+            }
+        } catch (IOException e) {
+            logger.debug(() -> "could not read the ASH projection matrix header of field [" + fieldInfo.name + "]", e);
+        } catch (RuntimeException e) {
+            logger.warn(() -> "could not read the ASH projection matrix header of field [" + fieldInfo.name + "]", e);
+        }
     }
 
     private ESNextDiskASHVectorsReader(ESNextDiskASHVectorsReader other, GenericFlatVectorReaders genericReaders) {
         super(other, genericReaders);
         this.queryProjections = other.queryProjections;
+        // a merge instance offers no seeds of its own, so it has none to withdraw
+        this.projectionRegistry = other.projectionRegistry;
         this.queryBitsPerDim = other.queryBitsPerDim;
+    }
+
+    @Override
+    public void close() throws IOException {
+        // a writer that already took this reader's seeds may still read them, see AshProjectionRegistry#shared
+        projectionRegistry.withdrawSeeds(this);
+        super.close();
     }
 
     @Override
@@ -255,6 +299,26 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
     AshProjectionMatrix getProjectionMatrix(FieldInfo fieldInfo) throws IOException {
         IndexInput slice = projectionMatrixSliceIfPresent(fieldInfo);
         return slice == null ? null : AshProjectionMatrix.read(slice);
+    }
+
+    /**
+     * Returns the id of the ASH projection matrix the given segment uses for {@code field}, or {@code null} if the field is
+     * not ASH-encoded in that segment. For diagnostics, such as counting how many distinct projection matrices a shard's
+     * segments use, which is how many projections a search of the shard computes for its query.
+     */
+    public static UUID projectionMatrixId(LeafReader leafReader, String field) throws IOException {
+        if (leafReader instanceof CodecReader codecReader) {
+            KnnVectorsReader vectorsReader = codecReader.getVectorReader();
+            if (vectorsReader instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
+                vectorsReader = fieldsReader.getFieldReader(field);
+            }
+            FieldInfo fieldInfo = leafReader.getFieldInfos().fieldInfo(field);
+            if (vectorsReader instanceof ESNextDiskASHVectorsReader ashReader && fieldInfo != null) {
+                AshProjectionMatrix.Header header = ashReader.getProjectionMatrixHeader(fieldInfo);
+                return header == null ? null : header.id();
+            }
+        }
+        return null;
     }
 
     /**

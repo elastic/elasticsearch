@@ -48,7 +48,12 @@ import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TopDocsCollector;
 import org.apache.lucene.search.TopKnnCollector;
 import org.apache.lucene.search.Weight;
+import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.FilterDirectory;
+import org.apache.lucene.store.FilterIndexInput;
+import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
@@ -61,6 +66,7 @@ import org.elasticsearch.index.codec.vectors.diskbbq.IvfFlushConfigSource;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfMergeConfigResolver;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
+import org.elasticsearch.index.store.ShardCodecStateDirectory;
 import org.elasticsearch.search.vectors.ESAcceptDocs;
 import org.elasticsearch.search.vectors.ESAcceptDocs.SliceAcceptDocs;
 
@@ -93,6 +99,7 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 
 /**
  * Tests for {@link ESNextDiskASHVectorsFormat}.
@@ -718,6 +725,246 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
             assertThat(merged.get(0).id(), not(in(ids(inputs))));
             assertThat(merged.get(0).kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
         }
+    }
+
+    /** A writer over a shard directory, see {@link #shardDirectory}, writing a segment per commit. */
+    private static IndexWriter shardWriter(Directory raw) throws IOException {
+        return new IndexWriter(shardDirectory(raw), segmentPerCommitConfig(ashTestFormat()));
+    }
+
+    /**
+     * Flushes learn their own W until one learns it from a full sample; later flushes then use it, keeping its id, except
+     * one too small to learn W from, and a merge of them keeps it.
+     */
+    public void testShardSegmentsShareFullSampleProjection() throws IOException {
+        int[] docs = new int[] {
+            randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 1),
+            randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 1),
+            randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE),
+            randomIntBetween(MIN_LEARNED, 2 * FULL_SAMPLE),
+            randomIntBetween(1, MIN_LEARNED - 1) };
+        try (Directory raw = newDirectory(); IndexWriter w = shardWriter(raw)) {
+            writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), docs);
+            List<AshProjectionMatrix> segments = projectionMatrices(w);
+            assertThat(segments, hasSize(docs.length));
+            assertLearned(segments.get(0), false);
+            assertLearned(segments.get(1), false);
+            assertThat("each learns its own", segments.get(0).id(), not(equalTo(segments.get(1).id())));
+            AshProjectionMatrix shared = segments.get(2);
+            assertLearned(shared, true);
+            assertThat(shared.id(), not(in(ids(segments.subList(0, 2)))));
+            assertThat(segments.get(3).id(), equalTo(shared.id()));
+            assertThat(segments.get(3).wT(), equalTo(shared.wT()));
+            assertThat("too small to learn W from", segments.get(4).kind(), equalTo(AshProjectionMatrix.Kind.SEEDED));
+
+            w.forceMerge(1);
+            assertThat(projectionMatrices(w).get(0).id(), equalTo(shared.id()));
+        }
+    }
+
+    /** A merge reuses the shard's shared W even when no input uses it, as its segment was deleted. */
+    public void testMergeUsesSharedProjectionOfNoInput() throws IOException {
+        int sharedDocs = randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE);
+        int[] docs = new int[] {
+            randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 1),
+            randomIntBetween(MIN_LEARNED, FULL_SAMPLE - 1),
+            sharedDocs };
+        try (Directory raw = newDirectory(); IndexWriter w = shardWriter(raw)) {
+            int[] firstIds = writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), docs);
+            List<AshProjectionMatrix> segments = projectionMatrices(w);
+            AshProjectionMatrix shared = segments.get(2);
+            assertLearned(shared, true);
+            assertLearned(segments.get(0), false);
+            assertLearned(segments.get(1), false);
+            for (int i = 0; i < sharedDocs; i++) {
+                w.deleteDocuments(new Term("id", Integer.toString(firstIds[2] + i)));
+            }
+            w.commit();
+            assertThat("the segment using the shared W is gone", projectionMatrices(w), hasSize(2));
+
+            w.forceMerge(1);
+            assertThat(projectionMatrices(w).get(0).id(), equalTo(shared.id()));
+        }
+    }
+
+    /**
+     * A flush whose vectors the shared W doesn't fit, as after a shift, learns its own W, which replaces the shared W for
+     * later flushes. What a W from a partial sample does is the registry's rule, see {@link AshProjectionRegistryTests}.
+     */
+    public void testFlushReplacesSharedProjectionThatDoesNotFit() throws IOException {
+        float[] shifted = plantedSubspace(MERGE_DIMS);
+        try (Directory raw = newDirectory(); IndexWriter w = shardWriter(raw)) {
+            writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), new int[] { randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE) });
+            writeSegments(
+                w,
+                MERGE_DIMS,
+                shifted,
+                new int[] { randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE), randomIntBetween(MIN_LEARNED, 2 * FULL_SAMPLE) }
+            );
+            List<AshProjectionMatrix> segments = projectionMatrices(w);
+            assertThat(segments, hasSize(3));
+            assertLearned(segments.get(0), true);
+            assertThat("does not fit the shifted vectors", segments.get(1).id(), not(equalTo(segments.get(0).id())));
+            assertLearned(segments.get(1), true);
+            assertThat(segments.get(2).id(), equalTo(segments.get(1).id()));
+        }
+    }
+
+    /**
+     * As {@link #testFlushReplacesSharedProjectionThatDoesNotFit}, for a merge: the vectors after the shift are flushed in
+     * segments too small to learn W, which use the seeded projection without checking the shared W.
+     */
+    public void testMergeReplacesSharedProjectionThatDoesNotFit() throws IOException {
+        float[] shifted = plantedSubspace(MERGE_DIMS);
+        try (Directory raw = newDirectory(); IndexWriter w = shardWriter(raw)) {
+            int sharedDocs = randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE);
+            writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), new int[] { sharedDocs });
+            // as many vectors after the shift as before it
+            int[] tinySegments = new int[sharedDocs / (MIN_LEARNED - 1) + 1];
+            Arrays.fill(tinySegments, MIN_LEARNED - 1);
+            writeSegments(w, MERGE_DIMS, shifted, tinySegments);
+            List<AshProjectionMatrix> inputs = projectionMatrices(w);
+            AshProjectionMatrix shared = inputs.get(0);
+            assertLearned(shared, true);
+            inputs.subList(1, inputs.size()).forEach(tiny -> assertThat(tiny.kind(), equalTo(AshProjectionMatrix.Kind.SEEDED)));
+
+            w.forceMerge(1);
+            AshProjectionMatrix merged = projectionMatrices(w).get(0);
+            assertThat(merged.id(), not(equalTo(shared.id())));
+            assertLearned(merged, true);
+
+            writeSegments(w, MERGE_DIMS, shifted, new int[] { randomIntBetween(MIN_LEARNED, 2 * FULL_SAMPLE) });
+            assertThat(projectionMatrices(w).get(1).id(), equalTo(merged.id()));
+        }
+    }
+
+    /** A reopened shard, with a new registry, seeds it from its segments' readers, so the first flush uses their shared W. */
+    public void testReopenedShardSeedsSharedProjectionFromItsSegments() throws IOException {
+        float[] planted = plantedSubspace(MERGE_DIMS);
+        try (Directory raw = newDirectory()) {
+            AshProjectionMatrix shared;
+            try (IndexWriter w = shardWriter(raw)) {
+                writeSegments(
+                    w,
+                    MERGE_DIMS,
+                    planted,
+                    new int[] { randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE), randomIntBetween(MIN_LEARNED, 2 * FULL_SAMPLE) }
+                );
+                List<AshProjectionMatrix> segments = projectionMatrices(w);
+                shared = segments.get(0);
+                assertThat(segments.get(1).id(), equalTo(shared.id()));
+            }
+            // opening a reader, as a shard does before indexing, offers the seeds
+            try (IndexWriter w = shardWriter(raw); IndexReader opened = DirectoryReader.open(w)) {
+                assertThat(opened.leaves(), hasSize(2));
+                writeSegments(w, MERGE_DIMS, planted, new int[] { randomIntBetween(MIN_LEARNED, 2 * FULL_SAMPLE) });
+                assertThat(projectionMatrices(w).get(2).id(), equalTo(shared.id()));
+            }
+        }
+    }
+
+    /**
+     * Readers withdraw their seeds when they close, so that the shard's registry doesn't keep closed readers: the seeds'
+     * entries are what the registry's memory accounting sees of them.
+     */
+    public void testClosedReadersWithdrawTheirSeeds() throws IOException {
+        try (Directory raw = newDirectory()) {
+            try (IndexWriter w = shardWriter(raw)) {
+                writeSegments(
+                    w,
+                    MERGE_DIMS,
+                    plantedSubspace(MERGE_DIMS),
+                    new int[] { randomIntBetween(MIN_LEARNED, 2 * FULL_SAMPLE), randomIntBetween(MIN_LEARNED, 2 * FULL_SAMPLE) }
+                );
+            }
+            Directory shard = shardDirectory(raw);
+            AshProjectionRegistry registry = AshProjectionRegistry.of(shard);
+            long withSeeds;
+            try (IndexReader reader = DirectoryReader.open(shard)) {
+                assertThat(reader.leaves(), hasSize(2));
+                withSeeds = registry.ramBytesUsed();
+            }
+            assertThat(withSeeds - registry.ramBytesUsed(), equalTo(2 * AshProjectionRegistry.SEED_RAM_BYTES_USED));
+        }
+    }
+
+    /**
+     * Seeding is a hint: if the selected seed's W can't be read, as its reader closed after a writer took the seeds, the
+     * shard starts without a shared W rather than fail the writer.
+     */
+    public void testSeedThatCannotBeReadLeavesNoSharedProjection() throws IOException {
+        // a directory whose closed inputs throw AlreadyClosedException, as MMapDirectory's do; MockDirectoryWrapper's throw a
+        // plain RuntimeException, which is logged as a warning
+        try (Directory raw = new ByteBuffersDirectory()) {
+            try (IndexWriter w = new IndexWriter(raw, segmentPerCommitConfig(ashTestFormat()))) {
+                writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), new int[] { randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE) });
+            }
+            Directory shard = shardDirectory(raw);
+            AshProjectionRegistry registry = AshProjectionRegistry.of(shard);
+            ESNextDiskASHVectorsWriter.InheritanceCandidate seed;
+            try (IndexReader reader = DirectoryReader.open(shard)) {
+                LeafReader leaf = getOnlyLeafReader(reader);
+                FieldInfo fieldInfo = leaf.getFieldInfos().fieldInfo("f");
+                ESNextDiskASHVectorsReader ashReader = ashReader(leaf, "f");
+                seed = new ESNextDiskASHVectorsWriter.InheritanceCandidate(
+                    ashReader.getProjectionMatrixHeader(fieldInfo),
+                    leaf.maxDoc(),
+                    ashReader,
+                    fieldInfo
+                );
+                assertLearned(seed.read(), true);
+            }
+            // as if a writer had taken the seed before its reader closed
+            registry.offerSeed(seed);
+            int nDims = IvfSegmentConfig.AshConfig.defaults().projectedDims(MERGE_DIMS);
+            assertThat(registry.shared("f", MERGE_DIMS, nDims, FULL_SAMPLE), nullValue());
+        }
+    }
+
+    /** A seed is a hint: failing to read its W's header doesn't fail opening the segment, which offers no seed then. */
+    public void testUnreadableSeedDoesNotFailOpeningSegment() throws IOException {
+        try (Directory raw = newDirectory()) {
+            // not a compound file, so that the reader opens the centroid file from the directory below
+            IndexWriterConfig iwc = segmentPerCommitConfig(ashTestFormat()).setUseCompoundFile(false);
+            try (IndexWriter w = new IndexWriter(raw, iwc)) {
+                writeSegments(w, MERGE_DIMS, plantedSubspace(MERGE_DIMS), new int[] { randomIntBetween(MIN_LEARNED, 2 * FULL_SAMPLE) });
+            }
+            Directory failing = new FilterDirectory(raw) {
+                @Override
+                public IndexInput openInput(String name, IOContext context) throws IOException {
+                    IndexInput in = super.openInput(name, context);
+                    if (name.endsWith("." + ESNextDiskASHVectorsFormat.CENTROID_EXTENSION) == false) {
+                        return in;
+                    }
+                    return new FilterIndexInput(name, in) {
+                        @Override
+                        public IndexInput slice(String sliceDescription, long offset, long length) throws IOException {
+                            if (sliceDescription.equals("ash-preconditioner")) {
+                                throw new IOException("cannot read the projection matrix");
+                            }
+                            return in.slice(sliceDescription, offset, length);
+                        }
+                    };
+                }
+
+                @Override
+                public void close() {}
+            };
+            Directory shard = ShardCodecStateDirectory.wrap(failing);
+            long empty = AshProjectionRegistry.of(new ByteBuffersDirectory()).ramBytesUsed();
+            try (IndexReader reader = DirectoryReader.open(shard)) {
+                assertThat(reader.leaves(), hasSize(1));
+                assertThat("no seed offered", AshProjectionRegistry.of(shard).ramBytesUsed(), equalTo(empty));
+            }
+        }
+    }
+
+    /** A shard's directory over {@code raw}, wrapped as {@code Store} wraps it, which closing leaves open, to reopen it. */
+    private static Directory shardDirectory(Directory raw) {
+        return ShardCodecStateDirectory.wrap(new FilterDirectory(raw) {
+            @Override
+            public void close() {}
+        });
     }
 
     /** A writer configuration that writes a segment per commit, and merges only when forced to. */

@@ -87,6 +87,8 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
     private final IvfFlushConfigSource flushConfigSource;
     private final IvfMergeConfigResolver mergeConfigResolver;
     private final AshConfigResolver ashConfigResolver;
+    // the projection matrices the shard's segments share
+    private final AshProjectionRegistry projectionRegistry;
 
     // Temporary storage for ASH projection matrix between buildAndWritePostingsLists and writePreconditioner
     private AshProjectionMatrix pendingAshMatrix;
@@ -132,10 +134,27 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         this.flushConfigSource = flushConfigSource != null ? flushConfigSource : IvfFlushConfigSource.empty();
         this.mergeConfigResolver = mergeConfigResolver != null ? mergeConfigResolver : IvfMergeConfigResolver.useCodecDefault();
         this.ashConfigResolver = ashConfigResolver;
+        this.projectionRegistry = AshProjectionRegistry.of(state.segmentInfo.dir);
     }
 
     private IvfSegmentConfig.AshConfig ashConfig(FieldInfo fieldInfo) {
         return ashConfigResolver.resolve(fieldInfo.getVectorDimension());
+    }
+
+    /** The sample a W must have been learned from to be shared or reused as-is: a merge's full sample. */
+    private static int sharedSampleSize(IvfSegmentConfig.AshConfig config, int originalDim) {
+        return config.trainingFactor() * originalDim;
+    }
+
+    /** Returns the shard's shared W of the configured shape, or {@code null}; never without dimensionality reduction. */
+    private AshProjectionMatrix sharedProjection(FieldInfo fieldInfo) throws IOException {
+        int originalDim = fieldInfo.getVectorDimension();
+        IvfSegmentConfig.AshConfig config = ashConfig(fieldInfo);
+        int nDims = config.projectedDims(originalDim);
+        if (nDims == originalDim) {
+            return null;
+        }
+        return projectionRegistry.shared(fieldInfo.name, originalDim, nDims, sharedSampleSize(config, originalDim));
     }
 
     @Override
@@ -180,6 +199,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         OverspillAssignments overspillAssignments,
         IvfSegmentConfig ivfSegmentConfig
     ) throws IOException {
+        AshProjectionMatrix shared = sharedProjection(fieldInfo);
         return buildAndWriteAshPostingsLists(
             fieldInfo,
             centroidSupplier,
@@ -190,7 +210,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             overspillAssignments,
             ivfSegmentConfig,
             quantizerExec,
-            new AshPostingsListWriter.ProjectionSource.Train(),
+            shared == null ? new AshPostingsListWriter.ProjectionSource.Train() : new AshPostingsListWriter.ProjectionSource.Shared(shared),
             ivfSegmentConfig.ashConfig().flushTrainingFactor()
         );
     }
@@ -224,9 +244,10 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
     }
 
     /**
-     * Returns where the merged segment's W comes from, see {@link AshProjectionMatrix}: an input W to reuse if it fits
-     * ({@link #selectShareableCandidate}), with dimensionality reduction only; an input W to warm-start from
-     * ({@link #selectInheritanceCandidate}); or training. Only the selected input's matrix is read.
+     * Returns where the merged segment's W comes from, see {@link AshProjectionMatrix}: with dimensionality reduction, the
+     * shard's shared W ({@link AshProjectionRegistry}) or an input W ({@link #selectShareableCandidate}), reused if it fits;
+     * an input W to warm-start from ({@link #selectInheritanceCandidate}); or training. Only the selected input's matrix is
+     * read.
      */
     private AshPostingsListWriter.ProjectionSource mergeProjectionSource(FieldInfo fieldInfo, MergeState mergeState) throws IOException {
         int originalDim = fieldInfo.getVectorDimension();
@@ -235,9 +256,13 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             return new AshPostingsListWriter.ProjectionSource.Train();
         }
         int nDims = config.projectedDims(originalDim);
+        AshProjectionMatrix shared = sharedProjection(fieldInfo);
+        if (shared != null) {
+            return new AshPostingsListWriter.ProjectionSource.ReuseIfFits(shared);
+        }
         List<InheritanceCandidate> candidates = inheritanceCandidates(fieldInfo, mergeState, nDims);
         if (nDims < originalDim) {
-            InheritanceCandidate shareable = selectShareableCandidate(config.trainingFactor() * originalDim, candidates);
+            InheritanceCandidate shareable = selectShareableCandidate(sharedSampleSize(config, originalDim), candidates);
             if (shareable != null) {
                 return new AshPostingsListWriter.ProjectionSource.ReuseIfFits(shareable.read());
             }
@@ -288,8 +313,9 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
     }
 
     /**
-     * An input segment whose W a merge may reuse or inherit: W's header, the segment's live vectors, and its reader and own
-     * {@link FieldInfo}, to read W only if it is selected. The reader is the {@link MergeState}'s, open for the whole merge.
+     * A segment whose W may be selected, with W's header, the segment's vectors, and its reader and own {@link FieldInfo} to
+     * read W. A merge input's vectors are its live ones, and its reader is open for the whole merge; a seed's
+     * ({@link AshProjectionRegistry}) include deleted ones, and its reader may close.
      */
     record InheritanceCandidate(AshProjectionMatrix.Header header, long size, ESNextDiskASHVectorsReader reader, FieldInfo fieldInfo) {
         /** Reads the segment's matrix, with the segment's own field number. */
@@ -379,7 +405,36 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             trainingFactor
         );
         pendingAshMatrix = ashWriter.getAshProjectionMatrix();
+        updateSharedProjection(fieldInfo, projectionSource, pendingAshMatrix);
         return new CentroidOffsetAndLength(result.offsets(), result.lengths());
+    }
+
+    /**
+     * Tells the shard's registry which W a segment was written with: a learned W other than the one it was given replaces
+     * that one ({@link AshProjectionRegistry#replace}); any other W is offered ({@link AshProjectionRegistry#offer}).
+     */
+    private void updateSharedProjection(
+        FieldInfo fieldInfo,
+        AshPostingsListWriter.ProjectionSource projectionSource,
+        AshProjectionMatrix written
+    ) {
+        int originalDim = fieldInfo.getVectorDimension();
+        IvfSegmentConfig.AshConfig config = ashConfig(fieldInfo);
+        if (config.projectedDims(originalDim) == originalDim) {
+            return;
+        }
+        int requiredSampleSize = sharedSampleSize(config, originalDim);
+        AshProjectionMatrix given = switch (projectionSource) {
+            case AshPostingsListWriter.ProjectionSource.Shared(AshProjectionMatrix matrix) -> matrix;
+            case AshPostingsListWriter.ProjectionSource.ReuseIfFits(AshProjectionMatrix matrix) -> matrix;
+            case AshPostingsListWriter.ProjectionSource.WarmStart warmStart -> null;
+            case AshPostingsListWriter.ProjectionSource.Train train -> null;
+        };
+        if (given != null && written.kind() == AshProjectionMatrix.Kind.LEARNED && given.id().equals(written.id()) == false) {
+            projectionRegistry.replace(fieldInfo.name, given, written, requiredSampleSize);
+        } else {
+            projectionRegistry.offer(fieldInfo.name, written, requiredSampleSize);
+        }
     }
 
     @Override

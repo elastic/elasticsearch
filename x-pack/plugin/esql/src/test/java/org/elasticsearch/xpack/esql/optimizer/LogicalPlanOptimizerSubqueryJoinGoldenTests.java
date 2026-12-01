@@ -23,9 +23,9 @@ import java.util.EnumSet;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 
 /**
- * Captures the analyzed, optimized and physical plans of {@code LEFT OUTER JOIN} on a subquery. The optimized plan has the
- * {@link HashJoin} that {@link ReplaceSubqueryJoinWithHashJoin} replaces the {@link SubqueryJoin} with. The physical plans show
- * whether the {@link HashJoin} runs on the coordinator or on the data nodes.
+ * Captures the analyzed, optimized and physical plans of {@code LEFT OUTER JOIN} and {@code INNER JOIN} on a subquery. The
+ * optimized plan has the {@link HashJoin} that {@link ReplaceSubqueryJoinWithHashJoin} replaces the {@link SubqueryJoin} with. The
+ * physical plans show whether the {@link HashJoin} runs on the coordinator or on the data nodes.
  */
 public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase {
 
@@ -396,5 +396,83 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
         builder(JOIN_LANGUAGES + "| STATS c = COUNT(*) BY language_name").stages(STAGES)
             .expectationChangesAt(HASH_JOIN_ON_DATA_NODES)
             .run();
+    }
+
+    // -- INNER JOIN --
+
+    public void testInnerJoinIsReplacedWithInnerHashJoin() {
+        builder("""
+            FROM employees
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | KEEP emp_no, language_name
+            """).stages(STAGES).since(HASH_JOIN_ON_DATA_NODES).run();
+    }
+
+    /**
+     * A left row that a filter rejects can't be in the join's output, so the filter is pushed below the join, as for
+     * {@code LEFT OUTER JOIN}.
+     */
+    public void testFilterOnLeftColumnIsPushedBelowInnerJoin() {
+        builder("""
+            FROM employees
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | WHERE emp_no > 10
+            """).stages(STAGES).since(HASH_JOIN_ON_DATA_NODES).run();
+    }
+
+    /**
+     * Pushed below the join, a full-text function on a left column reaches the data nodes.
+     */
+    public void testFullTextFunctionOnLeftColumnIsPushedBelowInnerJoin() {
+        builder("""
+            FROM employees
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | WHERE MATCH(first_name, "Anna")
+            """).stages(STAGES).since(HASH_JOIN_ON_DATA_NODES).run();
+    }
+
+    /**
+     * Unlike for {@code LEFT OUTER JOIN}, a {@code LIMIT} after the join is not copied to the left side: the join drops the left
+     * rows without a match, so the first rows of the left side may not be enough.
+     */
+    public void testLimitIsNotPushedBelowInnerJoin() {
+        builder("""
+            FROM employees
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | LIMIT 10
+            """).stages(STAGES).since(HASH_JOIN_ON_DATA_NODES).run();
+    }
+
+    /**
+     * Since the {@code LIMIT} is not copied below the join, a {@code SORT} before the join would stay unbounded. It is moved above the
+     * join, as for {@code INLINE STATS}, and becomes a {@code TopN} with the {@code LIMIT}.
+     */
+    public void testSortBeforeInnerJoinIsMovedAboveIt() {
+        builder("""
+            FROM employees
+            | EVAL language_code = languages
+            | SORT emp_no
+            | INNER JOIN (FROM languages) ON language_code
+            | LIMIT 10
+            """).stages(STAGES).since(HASH_JOIN_ON_DATA_NODES).run();
+    }
+
+    /**
+     * The subquery's {@code language_name} replaces the left one that the {@code SORT} reads, so the sort moves above the join on a
+     * copy of the left column, which is dropped after it.
+     */
+    public void testSortOnColumnShadowedBySubqueryIsMovedAboveInnerJoin() {
+        builder("""
+            FROM employees
+            | EVAL language_code = languages, language_name = first_name
+            | SORT language_name
+            | INNER JOIN (FROM languages) ON language_code
+            | KEEP emp_no, language_name
+            | LIMIT 10
+            """).stages(STAGES).since(HASH_JOIN_ON_DATA_NODES).run();
     }
 }

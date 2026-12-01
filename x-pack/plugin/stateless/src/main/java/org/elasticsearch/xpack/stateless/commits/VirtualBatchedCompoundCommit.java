@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.stateless.commits;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.index.IndexFileNames;
+import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.store.IOContext;
@@ -103,7 +104,7 @@ import static org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit.
  * </p>
  *
  * */
-public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements Closeable, AbstractBatchedCompoundCommit {
+public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements Closeable, AbstractBatchedCompoundCommit, BlobUploadSource {
 
     private static final Logger logger = LogManager.getLogger(VirtualBatchedCompoundCommit.class);
 
@@ -846,6 +847,43 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         return bccBlob.blobName();
     }
 
+    @Override
+    public BccBlob blob() {
+        return bccBlob;
+    }
+
+    @Override
+    public long length() {
+        return getTotalSizeInBytes();
+    }
+
+    @Override
+    public InputStream openStream() {
+        return getFrozenInputStreamForUpload();
+    }
+
+    @Override
+    public boolean supportsRangedStreams() {
+        return true;
+    }
+
+    @Override
+    public InputStream openRangedStream(long offset, long length) {
+        if (tryIncRef() == false) {
+            throw new AlreadyClosedException("cannot open a part of [" + bccBlob + "], the commit is closed");
+        }
+        try {
+            return getFrozenInputStreamForUpload(offset, length);
+        } finally {
+            decRef();
+        }
+    }
+
+    @Override
+    public ShardId shardId() {
+        return shardId;
+    }
+
     public ShardId getShardId() {
         return shardId;
     }
@@ -1096,7 +1134,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
             return maxSeqNo;
         }
 
-        StatelessCommitRef getCommitReference() {
+        public StatelessCommitRef getCommitReference() {
             return reference;
         }
 

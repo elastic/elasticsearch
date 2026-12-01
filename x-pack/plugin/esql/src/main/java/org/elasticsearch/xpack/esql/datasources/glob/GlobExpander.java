@@ -2051,6 +2051,12 @@ public final class GlobExpander {
                 restoredUntrusted = true;
                 walk = walk == null ? null : walk.withoutPrunedClaim();
                 for (StorageEntry excluded : valueExcluded) {
+                    if (matched.size() >= maxFiles) {
+                        // The bound is on what the listing returns: a put-back past it would answer to
+                        // max_discovered_files for files a bounded listing was not asked for.
+                        truncated = true;
+                        break;
+                    }
                     fileHintAnchor = addOrStashAnchor(excluded, fileHints, matched, fileHintAnchor, maxDiscoveredFiles, walk);
                 }
             }
@@ -2092,6 +2098,11 @@ public final class GlobExpander {
                     restoredUntrusted = true;
                     walk = walk == null ? null : walk.withoutPrunedClaim();
                     for (StorageEntry excluded : valueExcluded) {
+                        if (matched.size() >= maxFiles) {
+                            // Same bound as the put-back above.
+                            truncated = true;
+                            break;
+                        }
                         fileHintAnchor = addOrStashAnchor(excluded, fileHints, matched, fileHintAnchor, maxDiscoveredFiles, walk);
                     }
                 }
@@ -2112,8 +2123,7 @@ public final class GlobExpander {
             return emptyListing(pattern, exclusionNotice, truncated);
         }
 
-        // Put-back already restored the superset. Re-running the closed-range pass would drop those
-        // folders again.
+        // The put-back restored files the closed-range pass would drop again.
         if (restoredUntrusted == false) {
             List<StorageEntry> inRange = withoutFoldersOutsideClosedRange(matched, hints, partitionConfig, glob);
             if (inRange.isEmpty() && truncated == false && maxDiscoveredFiles > 0) {

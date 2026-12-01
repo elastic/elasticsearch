@@ -62,26 +62,72 @@ public class ClosedRangeTruncationTests extends ESTestCase {
         assertFalse(result.isTruncated());
     }
 
+    /**
+     * A value prune that is not proven puts the dropped files back only up to the bound. {@code region} is an
+     * integer over the one kept file and a keyword over all three, so {@code year == 2025} is not trusted; the
+     * bounded listing must not answer to a discovery cap of two for the files past its bound.
+     */
+    public void testUntrustedPruneOnBoundedListingPutsBackOnlyUpToTheBound() throws IOException {
+        for (String glob : List.of("s3://bucket/data/year=*/region=*/*.parquet", "s3://bucket/data/*/*/*.parquet")) {
+            assertPutBackStopsAtTheBound(glob, "year=2024/region=us/a", "year=2024/region=us/b", "year=2025/region=01/c");
+        }
+    }
+
+    /** Same when the prune kept nothing: the stray {@code us} folder voids detection, so no anchor is proven. */
+    public void testUntrustedAllPrunedBoundedListingPutsBackOnlyUpToTheBound() throws IOException {
+        assertPutBackStopsAtTheBound("s3://bucket/data/*/*/*.parquet", "year=2024/region=us/a", "year=2024/region=us/b", "year=2024/us/c");
+    }
+
+    private static void assertPutBackStopsAtTheBound(String glob, String... files) throws IOException {
+        List<StorageEntry> entries = new ArrayList<>();
+        for (String file : files) {
+            entries.add(entry("s3://bucket/data/" + file + ".parquet"));
+        }
+        List<PartitionFilterHint> hints = List.of(new PartitionFilterHint("year", Operator.EQUALS, List.of(2025)));
+        for (int bound = 1; bound < files.length; bound++) {
+            FileList result = expand(glob, entries, hints, 2, bound);
+            assertEquals(glob, bound, result.fileCount());
+            assertTrue(glob, result.isTruncated());
+        }
+        FileList all = expand(glob, entries, hints, files.length, files.length);
+        assertEquals(glob, files.length, all.fileCount());
+        assertFalse("the bound left nothing out", all.isTruncated());
+    }
+
     private static FileList expandClosedRange(String glob) throws IOException {
         List<StorageEntry> entries = new ArrayList<>();
         for (int year = 1990; year < 2000; year++) {
-            entries.add(new StorageEntry(StoragePath.of("s3://bucket/data/year=" + year + "/a.parquet"), 100, Instant.EPOCH));
+            entries.add(entry("s3://bucket/data/year=" + year + "/a.parquet"));
         }
         List<PartitionFilterHint> hints = List.of(
             new PartitionFilterHint("year", Operator.GREATER_THAN_OR_EQUAL, List.of(2024)),
             new PartitionFilterHint("year", Operator.LESS_THAN_OR_EQUAL, List.of(2026))
         );
+        return expand(glob, entries, hints, Integer.MAX_VALUE, 3);
+    }
+
+    private static StorageEntry entry(String path) {
+        return new StorageEntry(StoragePath.of(path), 100, Instant.EPOCH);
+    }
+
+    private static FileList expand(
+        String glob,
+        List<StorageEntry> entries,
+        List<PartitionFilterHint> hints,
+        int maxDiscovered,
+        int maxFiles
+    ) throws IOException {
         return doExpandGlob(
             glob,
             new FixedListing(entries),
             hints,
             PartitionConfig.fromConfig(Map.of()),
-            Integer.MAX_VALUE,
+            maxDiscovered,
             Integer.MAX_VALUE,
             Integer.MAX_VALUE,
             ExclusionConfig.fromConfig(Map.of()).compile(),
             FileOrderConfig.DEFAULT,
-            new ListingExtents(3),
+            new ListingExtents(maxFiles),
             PlanningMemory.NONE
         );
     }

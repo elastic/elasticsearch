@@ -1,5 +1,5 @@
 area: ES|QL
 issues: []
 pr: 168136
-summary: Esql/ds/hive glob prunning
+summary: Apply Hive partition filters to external dataset globs with bare `*` directory levels
 type: enhancement

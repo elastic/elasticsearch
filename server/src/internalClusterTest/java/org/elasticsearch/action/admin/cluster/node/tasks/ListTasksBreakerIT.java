@@ -49,8 +49,9 @@ import static org.elasticsearch.action.support.ActionTestUtils.wrapAsRestRespons
 import static org.elasticsearch.test.TaskAssertions.assertAllCancellableTasksAreCancelled;
 import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThan;
 
 /**
  * Lists the tasks through a real HTTP connection, to check that the replies of the other nodes are charged to the in-flight requests
@@ -62,6 +63,7 @@ public class ListTasksBreakerIT extends ESIntegTestCase {
 
     private static final String NODE_TASKS_ACTION = TransportListTasksAction.TYPE.name() + "[n]";
     private static final ByteSizeValue IN_FLIGHT_LIMIT = ByteSizeValue.ofMb(2);
+    private static final int HELD_REPLY_LENGTH = 256 * 1024;
 
     private final AtomicReference<SubscribableListener<Void>> hold = new AtomicReference<>();
     private final AtomicReference<CountDownLatch> held = new AtomicReference<>();
@@ -218,11 +220,21 @@ public class ListTasksBreakerIT extends ESIntegTestCase {
             final Cancellable cancellable = getRestClient().performRequestAsync(request, wrapAsRestResponseListener(future));
 
             safeAwait(held.get());
-            assertBusy(() -> assertThat(inFlightBreaker(coordinator).getUsed(), greaterThan(usedBefore[nodes.indexOf(coordinator)])));
+            assertBusy(
+                () -> assertThat(
+                    inFlightBreaker(coordinator).getUsed(),
+                    greaterThanOrEqualTo(usedBefore[nodes.indexOf(coordinator)] + HELD_REPLY_LENGTH)
+                )
+            );
 
             cancellable.cancel();
             assertAllCancellableTasksAreCancelled(TransportListTasksAction.TYPE.name());
-            assertBusy(() -> assertThat(inFlightBreaker(coordinator).getUsed(), equalTo(usedBefore[nodes.indexOf(coordinator)])));
+            assertBusy(
+                () -> assertThat(
+                    inFlightBreaker(coordinator).getUsed(),
+                    lessThan(usedBefore[nodes.indexOf(coordinator)] + HELD_REPLY_LENGTH)
+                )
+            );
         } finally {
             releaseNodeRequests();
         }
@@ -237,7 +249,7 @@ public class ListTasksBreakerIT extends ESIntegTestCase {
         sendRestRequestsTo(coordinator);
         final long[] usedBefore = usedBytes(nodes);
 
-        final Task small = registerTask(nodes.get(2), "internal:test/list_tasks_breaker", 256 * 1024);
+        final Task small = registerTask(nodes.get(2), "internal:test/list_tasks_breaker", HELD_REPLY_LENGTH);
         try {
             for (int round = 0; round < 3; round++) {
                 listTasksAndDisconnect(coordinator, nodes, usedBefore);

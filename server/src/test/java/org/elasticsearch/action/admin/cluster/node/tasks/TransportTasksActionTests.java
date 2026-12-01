@@ -1002,14 +1002,12 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
         request.setActions("internal:testAction[n]");
         final TestTasksResponse response = ActionTestUtils.executeBlocking(tasksActions[0], request);
 
-        final FailedNodeException nodeFailure = response.getNodeFailures()
-            .stream()
-            .map(FailedNodeException.class::cast)
-            .filter(failure -> testNodes[bigReplyNode].getNodeId().equals(failure.nodeId()))
-            .findFirst()
-            .orElseThrow(() -> new AssertionError("no failure for the node with the big reply"));
+        assertThat(response.tasks, hasSize(nodesCount - 1));
+        assertThat(response.getNodeFailures(), hasSize(1));
+        final FailedNodeException nodeFailure = (FailedNodeException) response.getNodeFailures().get(0);
+        assertThat(nodeFailure.nodeId(), equalTo(testNodes[bigReplyNode].getNodeId()));
         assertNotNull(ExceptionsHelper.unwrap(nodeFailure, CircuitBreakingException.class));
-        assertThat(breaker.getTrippedCount(), greaterThan(trippedBefore));
+        assertThat(breaker.getTrippedCount(), equalTo(trippedBefore + 1));
         assertBusy(() -> assertThat(breaker.getUsed(), equalTo(usedBefore)));
 
         checkLatch.countDown();

@@ -809,3 +809,8 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/156415
+- class: org.elasticsearch.xpack.security.EnableSecurityOnBasicLicenseIT
+  tasks:
+  - :x-pack:plugin:security:qa:basic-enable-security:javaRestTest
+  method: testSecurityEnabledSetup
+  issue: https://github.com/elastic/elasticsearch/issues/168185

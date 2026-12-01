@@ -419,15 +419,19 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         assertNull(indicesService.getShardOrNull(shardRouting.shardId()));
     }
 
-    public void testAbortClearsInFlightTicketWithoutNotifyingMaster() {
+    public void testAbortReplacesInFlightTicketWithoutNotifyingMaster() {
         ShardRouting shardRouting = applyInitializingPrimary();
         assertNotNull(indicesService.lastRecoveryListener);
+        int retries = randomIntBetween(1, 5);
+        handleRecoveryFailureWithRetries(shardRouting, retries);
+        deterministicTaskQueue.runAllRunnableTasks();
+        assertThat(currentInFlight(shardRouting).localRecoveryRetries(), equalTo(retries));
 
-        // ABORT is the symptom of a shard closing; master is told through other means (or already knows),
-        // so this must only release the ticket, never notify master.
+        // ABORT is the symptom of a shard closing; master is told through other means (or already knows), so this
+        // must only replace the ticket with AttemptConcluded, carrying the retry count forward, never notify master.
         indicesService.failRecoveryViaListener(ABORT);
 
-        assertFalse(indicesClusterStateService.pendingAllocationStates.containsKey(allocationKey(shardRouting)));
+        assertThat(attemptConcludedRetryCount(shardRouting), equalTo(retries));
         verify(shardStateAction, never()).localShardFailed(any(), anyString(), any(), any(), any());
     }
 

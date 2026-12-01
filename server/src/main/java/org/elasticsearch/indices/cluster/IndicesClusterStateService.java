@@ -223,9 +223,10 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         /// Hold primaryTerm so that [updatePendingAllocationTracker] can correctly cleanup stale ticket.
         record AwaitingRecoveryRetry(int localRecoveryRetries, long primaryTerm) implements PendingAllocationState {}
 
-        /// A local attempt just concluded -- either recovery succeeded and [RecoveryListener#onRecoveryDone] sent
-        /// `shardStarted`, or a failure was handled without a local retry ([FailureStrategy#FAIL_SILENT]) -- but this
-        /// node's own cluster state hasn't yet caught up to reflect that outcome. Retains the retry count for
+        /// A local attempt just concluded -- recovery succeeded and [RecoveryListener#onRecoveryDone] sent
+        /// `shardStarted`, a failure was handled without a local retry ([FailureStrategy#FAIL_SILENT]), or the
+        /// recovery was aborted because something else already closed the shard ([FailureStrategy#ABORT]) -- but
+        /// this node's own cluster state hasn't yet caught up to reflect that outcome. Retains the retry count for
         /// [#getLocalRecoveryRetryCount] during that gap, so the health report doesn't briefly look healthier than it
         /// is. Unlike [AwaitingRecoveryRetry], nothing is scheduled to continue this attempt: a later [createShard]
         /// for this allocation is free to proceed (this doesn't block, unlike [FailureReported]) but starts its own
@@ -1667,9 +1668,16 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 // We don't need to notify master of anything here because recovery abortion is a
                 // symptom of a shard that is closing and this is communicated to master through other
                 // means (or the master already knows because the master initiated it, e.g. by moving the shard).
+                // Replaced with AttemptConcluded rather than removed, so the retry count stays visible to
+                // getLocalRecoveryRetryCount until this node's cluster state reflects whatever happens to this
+                // allocation next -- same as FAIL_SILENT, and equally non-blocking for a future createShard.
                 final var key = ShardAllocationId.fromRouting(shardRouting);
-                if (pendingAllocationStates.remove(key, inFlightTicket)) {
-                    logger.trace("{} recovery aborted; cleared InFlight ticket", key);
+                if (pendingAllocationStates.replace(
+                    key,
+                    inFlightTicket,
+                    new PendingAllocationState.AttemptConcluded(inFlightTicket.localRecoveryRetries(), primaryTerm)
+                )) {
+                    logger.trace("{} recovery aborted; ticket now AttemptConcluded", key);
                 } else {
                     logger.trace("{} recovery aborted; ticket no longer the current attempt", key);
                 }

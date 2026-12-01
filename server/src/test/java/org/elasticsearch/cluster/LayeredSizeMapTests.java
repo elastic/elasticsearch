@@ -1,0 +1,73 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.cluster;
+
+import org.elasticsearch.test.ESTestCase;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
+
+public class LayeredSizeMapTests extends ESTestCase {
+
+    public void testBehavesLikeAMapAndLeavesEarlierVersionsAlone() {
+        final var base = Map.of("a", 1L, "b", 2L);
+        final var expected = new HashMap<>(base);
+        var map = LayeredSizeMap.of(base);
+        final var versions = new ArrayList<LayeredSizeMap>();
+        final var expectedVersions = new ArrayList<Map<String, Long>>();
+
+        for (int i = 0; i < 200; i++) {
+            final String key = randomFrom("a", "b", "c" + between(0, 60));
+            final long value = randomLongBetween(0, 5);
+            map = map.with(key, value);
+            expected.put(key, value);
+            versions.add(map);
+            expectedVersions.add(new HashMap<>(expected));
+            assertThat(map.get(key), equalTo(value));
+            assertThat(map.size(), equalTo(expected.size()));
+        }
+
+        for (int i = 0; i < versions.size(); i++) {
+            assertThat(versions.get(i), equalTo(expectedVersions.get(i)));
+            assertThat(versions.get(i).hashCode(), equalTo(expectedVersions.get(i).hashCode()));
+            assertThat(versions.get(i).get("missing"), nullValue());
+            assertThat(versions.get(i).containsKey("missing"), equalTo(false));
+        }
+        assertThat(base, equalTo(Map.of("a", 1L, "b", 2L)));
+    }
+
+    public void testAddingAnEntryItAlreadyHasReturnsTheSameMap() {
+        final var map = LayeredSizeMap.of(Map.of("a", 1L)).with("b", 2L);
+        assertThat(map.with("a", 1L), sameInstance(map));
+        assertThat(map.with("b", 2L), sameInstance(map));
+    }
+
+    public void testLayersStayFewAsEntriesAreAdded() {
+        var map = LayeredSizeMap.of(Map.of("base", 0L));
+        final int entries = between(1_000, 5_000);
+        final List<Integer> layerCounts = new ArrayList<>();
+        for (int i = 0; i < entries; i++) {
+            map = map.with("key-" + i, i);
+            layerCounts.add(map.layerCount());
+        }
+        // the base plus at most one layer per power of two
+        final int bound = 2 + (int) Math.ceil(Math.log(entries) / Math.log(2));
+        assertThat(layerCounts.stream().mapToInt(Integer::intValue).max().orElseThrow(), lessThanOrEqualTo(bound));
+        assertThat(map.size(), equalTo(entries + 1));
+        assertThat(map.get("key-" + (entries - 1)), equalTo((long) entries - 1));
+    }
+}

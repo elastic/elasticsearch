@@ -11,6 +11,8 @@ package org.elasticsearch.index.fielddata.fieldcomparator;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.DocValuesSkipper;
+import org.apache.lucene.index.DocValuesType;
+import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NumericDocValues;
@@ -392,8 +394,10 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
             BytesRef last = rawHostNameValueAt(reader, maxDoc - 1);
             return first != null && first.equals(last);
         }
-        // host.name has no doc values at all in this segment (e.g. the field is absent).
-        return true;
+        // host.name has no doc values at all in this segment (e.g. the field is absent). Any other type, such as a numeric field, can
+        // group the segment by host, and this method cannot read it.
+        FieldInfo info = reader.getFieldInfos().fieldInfo("host.name");
+        return info == null || info.getDocValuesType() == DocValuesType.NONE;
     }
 
     /** The single-valued {@code host.name} stored at {@code doc}, or {@code null} if {@code doc} has none. */

@@ -76,6 +76,11 @@ public record NestedColumns(Map<String, NestedColumn> columns) {
         return kept.size() == columns.size() ? this : new NestedColumns(kept);
     }
 
+    /** Whether {@code sourceMetadata} records nested columns, which {@link #read} would return and {@link #NONE} would remove. */
+    public static boolean isRecordedIn(@Nullable Map<String, Object> sourceMetadata) {
+        return sourceMetadata != null && sourceMetadata.containsKey(KEY);
+    }
+
     /**
      * The nested columns recorded in {@code sourceMetadata}, or {@link #NONE} when it records none.
      *

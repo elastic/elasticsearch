@@ -81,7 +81,7 @@ public class ParquetNestedColumnsResolutionTests extends ESTestCase {
               }
             }
             """));
-        ExternalSourceResolution.ResolvedSource resolved = resolve(files).resolvedSource(new ExternalSourceSpec(GLOB, unionByName()));
+        ExternalSourceResolution.ResolvedSource resolved = resolve(files, unionByName(), true);
         assertEquals(
             NestedColumns.of(List.of(new NestedColumns.NestedColumn("items", Map.of("qty", DataType.LONG, "sku", DataType.KEYWORD), null))),
             resolved.metadata().nestedColumns()
@@ -104,22 +104,72 @@ public class ParquetNestedColumnsResolutionTests extends ESTestCase {
               }
             }
             """));
-        Exception e = expectThrows(Exception.class, () -> resolve(files));
-        StringBuilder messages = new StringBuilder();
-        for (Throwable t = e; t != null; t = t.getCause()) {
-            messages.append(t.getMessage()).append(" | ");
+        Exception e = expectThrows(Exception.class, () -> resolve(files, unionByName(), true));
+        assertThat(messages(e), containsString("nested field [items.price] is a value in [a.parquet] and a structure in [b.parquet]"));
+    }
+
+    private static final String ITEMS_QTY = """
+        message t {
+          required int64 id;
+          optional group items (LIST) { repeated group list { optional group element { optional int32 qty; } } }
         }
-        assertThat(
-            messages.toString(),
-            containsString("nested field [items.price] is a value in [a.parquet] and a structure in [b.parquet]")
+        """;
+
+    private static final String ITEMS_QTY_LONG = """
+        message t {
+          required int64 id;
+          optional group items (LIST) { repeated group list { optional group element { optional int64 qty; } } }
+        }
+        """;
+
+    public void testStrictPublishesTheCommonDescriptionAndFailsADifferentOne() throws Exception {
+        Map<String, byte[]> same = new LinkedHashMap<>();
+        same.put(PREFIX + "a.parquet", write(ITEMS_QTY));
+        same.put(PREFIX + "b.parquet", write(ITEMS_QTY));
+        assertEquals(
+            NestedColumns.of(List.of(new NestedColumns.NestedColumn("items", Map.of("qty", DataType.INTEGER), null))),
+            resolve(same, strict(), true).metadata().nestedColumns()
         );
+
+        Map<String, byte[]> different = new LinkedHashMap<>();
+        different.put(PREFIX + "a.parquet", write(ITEMS_QTY));
+        different.put(PREFIX + "b.parquet", write(ITEMS_QTY_LONG));
+        Exception e = expectThrows(Exception.class, () -> resolve(different, strict(), true));
+        assertThat(messages(e), containsString("[b.parquet]: nested field [items.qty] is [long], in [a.parquet] it is [integer]"));
+    }
+
+    /** Discovery records a real footer's lists in every build; with the feature off nothing of it leaves the resolver. */
+    public void testDisabledPublishesNoDescriptionOfARealFooter() throws Exception {
+        Map<String, byte[]> files = new LinkedHashMap<>();
+        files.put(PREFIX + "a.parquet", write(ITEMS_QTY));
+        files.put(PREFIX + "b.parquet", write(ITEMS_QTY_LONG));
+        assertTrue(
+            "the footer is described, or this checks nothing",
+            NestedColumns.isRecordedIn(resolve(files, Map.of(), true).metadata().sourceMetadata())
+        );
+        for (Map<String, Object> config : List.of(unionByName(), strict(), Map.<String, Object>of())) {
+            ExternalSourceResolution.ResolvedSource resolved = resolve(files, config, false);
+            assertFalse(config.toString(), NestedColumns.isRecordedIn(resolved.metadata().sourceMetadata()));
+        }
+    }
+
+    private static String messages(Throwable failure) {
+        StringBuilder all = new StringBuilder();
+        for (Throwable t = failure; t != null; t = t.getCause()) {
+            all.append(t.getMessage()).append(" | ");
+        }
+        return all.toString();
+    }
+
+    private static Map<String, Object> strict() {
+        return Map.of("schema_resolution", "strict");
     }
 
     private static Map<String, Object> unionByName() {
         return Map.of("schema_resolution", "union_by_name");
     }
 
-    private ExternalSourceResolution resolve(Map<String, byte[]> files) {
+    private ExternalSourceResolution.ResolvedSource resolve(Map<String, byte[]> files, Map<String, Object> config, boolean enabled) {
         StorageProvider provider = new InMemoryStorageProvider(files);
         DataSourcePlugin storage = new DataSourcePlugin() {
             @Override
@@ -143,10 +193,11 @@ public class ParquetNestedColumnsResolutionTests extends ESTestCase {
             () -> false
         );
         ExternalSourceResolver resolver = new ExternalSourceResolver(EsExecutors.DIRECT_EXECUTOR_SERVICE, module);
-        resolver.nestedColumnsEnabled(true);
+        resolver.nestedColumnsEnabled(enabled);
+        ExternalSourceSpec spec = new ExternalSourceSpec(GLOB, config);
         PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
-        resolver.resolve(List.of(new ExternalSourceSpec(GLOB, unionByName())), null, null, null, null, null, future);
-        return future.actionGet();
+        resolver.resolve(List.of(spec), null, null, null, null, null, future);
+        return future.actionGet().resolvedSource(spec);
     }
 
     private static byte[] write(String schemaText) throws IOException {

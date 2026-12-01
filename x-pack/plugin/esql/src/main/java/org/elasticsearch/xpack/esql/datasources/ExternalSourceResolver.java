@@ -1890,12 +1890,12 @@ public class ExternalSourceResolver {
     ExternalSourceResolution.ResolvedSource publishNestedColumns(ExternalSourceResolution.ResolvedSource source) {
         ExternalSourceMetadata metadata = source.metadata();
         Map<String, Object> sourceMetadata = metadata.sourceMetadata();
-        if (sourceMetadata == null || sourceMetadata.containsKey(NestedColumns.KEY) == false) {
+        if (NestedColumns.isRecordedIn(sourceMetadata) == false) {
             return source;
         }
         ExternalSourceMetadata published;
         if (nestedColumnsEnabled == false) {
-            published = withSourceMetadata(metadata, Collections.unmodifiableMap(withoutKeys(sourceMetadata, NestedColumns.KEY::equals)));
+            published = withSourceMetadata(metadata, Collections.unmodifiableMap(NestedColumns.NONE.writeTo(sourceMetadata)));
         } else {
             Set<String> unsupported = new HashSet<>();
             for (Attribute attribute : metadata.schema()) {
@@ -1913,8 +1913,14 @@ public class ExternalSourceResolver {
         return new ExternalSourceResolution.ResolvedSource(published, source.fileList(), source.schemaMap(), source.declaredReadSpec());
     }
 
-    /** {@code base} recording {@code nested} as its nested columns, in place of any it recorded. */
+    /**
+     * {@code base} recording {@code nested} as its nested columns, in place of any it recorded; {@code base} itself when it
+     * records none and there are none to record, which is every dataset without a list of structures.
+     */
     static ExternalSourceMetadata withNestedColumns(ExternalSourceMetadata base, NestedColumns nested) {
+        if (nested.columns().isEmpty() && NestedColumns.isRecordedIn(base.sourceMetadata()) == false) {
+            return base;
+        }
         return withSourceMetadata(base, Map.copyOf(nested.writeTo(base.sourceMetadata())));
     }
 
@@ -1971,7 +1977,11 @@ public class ExternalSourceResolver {
         };
     }
 
-    /** Returns a wrapper that delegates to {@code base} but replaces {@code sourceMetadata()} with {@code replacement}. */
+    /**
+     * Returns a wrapper that delegates {@code location}, {@code schema}, {@code sourceType} and {@code config} to {@code base}
+     * and replaces {@code sourceMetadata()} with {@code replacement}. It keeps only those five: statistics, partition columns,
+     * widened columns and warnings fall back to their empty defaults. {@link #withSourceMetadata} keeps them.
+     */
     private static ExternalSourceMetadata replaceSourceMetadata(ExternalSourceMetadata base, Map<String, Object> replacement) {
         return new ExternalSourceMetadata() {
             @Override

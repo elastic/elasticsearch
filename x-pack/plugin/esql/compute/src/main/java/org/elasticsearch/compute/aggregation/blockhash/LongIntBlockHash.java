@@ -550,7 +550,7 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
 
     @Override
     public long estimatedBytesForPartitioning() {
-        return (long) numKeys() * (Long.BYTES * 2);
+        return (long) numKeys() * (seenBlocks ? Long.BYTES * 2 : Long.BYTES + Integer.BYTES);
     }
 
     @Override
@@ -578,6 +578,7 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     @Override
     public void clear() {
         hash.clear();
+        seenBlocks = false;
     }
 
     private record PartitionedHashKeysWithSeenBlocks(PartitionedHashKeys delegate, boolean seenBlocks) implements PartitionedHashKeys {
@@ -600,7 +601,8 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     @Override
     public PartitionedHashKeys splitPartition(CircuitBreaker breaker, PartitionSplitter partitionSplitter) {
         if (hash instanceof LongLongSwissHash swiss) {
-            return new PartitionedHashKeysWithSeenBlocks(swiss.splitPartition(breaker, partitionSplitter), seenBlocks);
+            var keyType = seenBlocks ? LongLongSwissHash.PartitionKeyType.LONG_LONG : LongLongSwissHash.PartitionKeyType.LONG_INT;
+            return new PartitionedHashKeysWithSeenBlocks(swiss.splitPartition(breaker, partitionSplitter, keyType), seenBlocks);
         }
         throw new UnsupportedOperationException(getClass().getSimpleName() + " doesn't support partitioning");
     }

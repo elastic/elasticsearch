@@ -330,6 +330,18 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
             return size == preSize + len;
         }
 
+        boolean mergeKeys(long[] key1s, int[] key2s, int[] ids, int len) {
+            final int preSize = size;
+            for (int i = 0; i < len; i++) {
+                long k1 = key1s[i];
+                long k2 = Integer.toUnsignedLong(key2s[i]);
+                long hash = hash(k1, k2);
+                int id = add(k1, k2, hash);
+                ids[i] = id >= 0 ? id : -1 - id;
+            }
+            return size == preSize + len;
+        }
+
         void transitionToBigCore(int minSize) {
             do {
                 growTracking();
@@ -732,6 +744,39 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
             return size == preSize + len;
         }
 
+        boolean mergeKeys(long[] key1s, int[] key2s, int[] ids, int len) {
+            final int preSize = size;
+            if (preSize == 0) {
+                int pageIndex = 0;
+                byte[] keyPage = keyPages[0];
+                int indexInPage = 0;
+                for (int id = 0; id < len; id++) {
+                    long key1 = key1s[id];
+                    long key2 = Integer.toUnsignedLong(key2s[id]);
+                    long hash = hash(key1, key2);
+                    insert((int) hash, control(hash), id);
+                    if (indexInPage == PageCacheRecycler.PAGE_SIZE_IN_BYTES) {
+                        keyPage = keyPages[++pageIndex];
+                        indexInPage = 0;
+                    }
+                    LONG_HANDLE.set(keyPage, indexInPage, key1);
+                    LONG_HANDLE.set(keyPage, indexInPage + Long.BYTES, key2);
+                    indexInPage += KEY_SIZE;
+                    ids[id] = id;
+                }
+                size = len;
+                return true;
+            }
+            for (int i = 0; i < len; i++) {
+                long k1 = key1s[i];
+                long k2 = Integer.toUnsignedLong(key2s[i]);
+                long hash = hash(k1, k2);
+                int id = addImpl(k1, k2, hash);
+                ids[i] = id >= 0 ? id : -1 - id;
+            }
+            return size == preSize + len;
+        }
+
         private boolean equalKeys(final long keyOffset, final long key1, final long key2) {
             final byte[] page = keyPages[(int) (keyOffset >> PAGE_SHIFT)];
             final int indexInPage = (int) (keyOffset & PAGE_MASK);
@@ -814,8 +859,23 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         return BASE_RAM_BYTES_USED + (smallCore != null ? smallCore.ramBytesUsed() : bigCore.ramBytesUsed());
     }
 
-    static final class LongLongPartitionedHashKeys implements PartitionedHashKeys {
-        final int[] partitionCounts;
+    public enum PartitionKeyType {
+        LONG_LONG,
+        LONG_INT
+    }
+
+    abstract static class PartitionedKeys implements PartitionedHashKeys {
+        final int[] partitionCounts = new int[NUM_PARTITIONS];
+
+        abstract void splitKeys(CircuitBreaker breaker, byte[][] keyPages, int idOffset, short[] positions, int[] fills);
+
+        @Override
+        public final int keysInPartition(int partition) {
+            return partitionCounts[partition];
+        }
+    }
+
+    static final class LongLongPartitionedHashKeys extends PartitionedKeys {
         final long[][] partitionKeys;
 
         LongLongPartitionedHashKeys(CircuitBreaker breaker, int estimatePartitionCount) {
@@ -827,9 +887,9 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
                 partitionKeys[i] = new long[estimatePartitionCount * 2];
             }
             this.partitionKeys = partitionKeys;
-            this.partitionCounts = new int[NUM_PARTITIONS];
         }
 
+        @Override
         void splitKeys(CircuitBreaker breaker, byte[][] keyPages, int idOffset, short[] positions, int[] fills) {
             assert NUM_PARTITIONS * PARTITION_WRITE_BATCH < Short.MAX_VALUE : "shifted ids of one batch must fit in the short value range";
             for (int p = 0; p < NUM_PARTITIONS; p++) {
@@ -875,11 +935,6 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         }
 
         @Override
-        public int keysInPartition(int partition) {
-            return partitionCounts[partition];
-        }
-
-        @Override
         public void releaseAll(CircuitBreaker breaker) {
             long bytes = (long) NUM_PARTITIONS * Integer.BYTES;
             for (long[] sub : partitionKeys) {
@@ -891,15 +946,101 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         }
     }
 
+    static final class LongIntPartitionedHashKeys extends PartitionedKeys {
+        private static final int BYTES_PER_KEY = Long.BYTES + Integer.BYTES;
+        final long[][] partitionKey1s;
+        final int[][] partitionKey2s;
+
+        LongIntPartitionedHashKeys(CircuitBreaker breaker, int estimatePartitionCount) {
+            estimatePartitionCount = ArrayUtil.oversize(estimatePartitionCount, Long.BYTES);
+            long usedBytes = (long) NUM_PARTITIONS * Integer.BYTES + (long) NUM_PARTITIONS * estimatePartitionCount * BYTES_PER_KEY;
+            breaker.addEstimateBytesAndMaybeBreak(usedBytes, "LongLongSwissHash#partition");
+            final long[][] partitionKey1s = new long[NUM_PARTITIONS][];
+            final int[][] partitionKey2s = new int[NUM_PARTITIONS][];
+            for (int i = 0; i < NUM_PARTITIONS; i++) {
+                partitionKey1s[i] = new long[estimatePartitionCount];
+                partitionKey2s[i] = new int[estimatePartitionCount];
+            }
+            this.partitionKey1s = partitionKey1s;
+            this.partitionKey2s = partitionKey2s;
+        }
+
+        @Override
+        void splitKeys(CircuitBreaker breaker, byte[][] keyPages, int idOffset, short[] positions, int[] fills) {
+            assert NUM_PARTITIONS * PARTITION_WRITE_BATCH < Short.MAX_VALUE : "shifted ids of one batch must fit in the short value range";
+            for (int p = 0; p < NUM_PARTITIONS; p++) {
+                final int c = fills[p];
+                if (c == 0) {
+                    continue;
+                }
+                int writeOffset = partitionCounts[p];
+                ensureCapacity(breaker, p, writeOffset + c);
+                final long[] key1s = partitionKey1s[p];
+                final int[] key2s = partitionKey2s[p];
+                final int base = p * PARTITION_WRITE_BATCH;
+                for (int i = 0; i < c; i++) {
+                    final int id = idOffset + (positions[base + i] & 0xFFFF);
+                    final long keyOffset = (long) id * KEY_SIZE;
+                    final byte[] keyPage = keyPages[(int) (keyOffset >> PAGE_SHIFT)];
+                    final int indexInPage = (int) (keyOffset & PAGE_MASK);
+                    final long key2 = (long) LONG_HANDLE.get(keyPage, indexInPage + Long.BYTES);
+                    assert key2 == Integer.toUnsignedLong((int) key2) : "key2 [" + key2 + "] doesn't fit in an unsigned int";
+                    key1s[writeOffset] = (long) LONG_HANDLE.get(keyPage, indexInPage);
+                    key2s[writeOffset] = (int) key2;
+                    writeOffset++;
+                }
+            }
+        }
+
+        private void ensureCapacity(CircuitBreaker breaker, int p, int minLength) {
+            final int currentLength = partitionKey1s[p].length;
+            if (currentLength >= minLength) {
+                return;
+            }
+            final int newLength = ArrayUtil.oversize(minLength, Long.BYTES);
+            breaker.addEstimateBytesAndMaybeBreak((long) newLength * BYTES_PER_KEY, "LongLongSwissHash#partition");
+            partitionKey1s[p] = Arrays.copyOf(partitionKey1s[p], newLength);
+            partitionKey2s[p] = Arrays.copyOf(partitionKey2s[p], newLength);
+            breaker.addWithoutBreaking(-(long) currentLength * BYTES_PER_KEY);
+        }
+
+        @Override
+        public void releasePartition(CircuitBreaker breaker, int partition) {
+            long bytes = (long) partitionKey1s[partition].length * BYTES_PER_KEY;
+            partitionKey1s[partition] = null;
+            partitionKey2s[partition] = null;
+            breaker.addWithoutBreaking(-bytes);
+        }
+
+        @Override
+        public void releaseAll(CircuitBreaker breaker) {
+            long bytes = (long) NUM_PARTITIONS * Integer.BYTES;
+            for (long[] key1s : partitionKey1s) {
+                if (key1s != null) {
+                    bytes += (long) key1s.length * BYTES_PER_KEY;
+                }
+            }
+            breaker.addWithoutBreaking(-bytes);
+        }
+    }
+
     @Override
     public PartitionedHashKeys splitPartition(CircuitBreaker breaker, PartitionSplitter partitionSplitter) {
+        return splitPartition(breaker, partitionSplitter, PartitionKeyType.LONG_LONG);
+    }
+
+    public PartitionedHashKeys splitPartition(CircuitBreaker breaker, PartitionSplitter partitionSplitter, PartitionKeyType keyType) {
         final int[] batchPartitionCounts = new int[NUM_PARTITIONS];
         final short[] shiftedIds = new short[PARTITION_WRITE_BATCH * NUM_PARTITIONS];
         int batchStart = 0;
         int pageIndex = 0;
         byte[] keyPage = keyPages[0];
         int indexInPage = 0;
-        var partitionedKeys = new LongLongPartitionedHashKeys(breaker, Math.max(Math.ceilDiv(size, NUM_PARTITIONS), 1));
+        final int estimatePartitionCount = Math.max(Math.ceilDiv(size, NUM_PARTITIONS), 1);
+        final PartitionedKeys partitionedKeys = switch (keyType) {
+            case LONG_LONG -> new LongLongPartitionedHashKeys(breaker, estimatePartitionCount);
+            case LONG_INT -> new LongIntPartitionedHashKeys(breaker, estimatePartitionCount);
+        };
         final int[] partitionOffsets = partitionedKeys.partitionCounts;
         boolean success = false;
         try {
@@ -953,6 +1094,9 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     @Override
     public boolean combinePartition(PartitionedHashKeys keys, int partitionIndex, int[] resultIds) {
         Objects.requireNonNull(resultIds);
+        if (keys instanceof LongIntPartitionedHashKeys longIntKeys) {
+            return combinePartition(longIntKeys, partitionIndex, resultIds);
+        }
         final LongLongPartitionedHashKeys subKeys = (LongLongPartitionedHashKeys) keys;
         assert subKeys.partitionKeys[partitionIndex] != null : "partition [" + partitionIndex + "] was already released";
         final int keysInPartition = subKeys.keysInPartition(partitionIndex);
@@ -964,6 +1108,20 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         } else {
             return bigCore.mergeKeys(subKeys.partitionKeys[partitionIndex], resultIds, keysInPartition);
         }
+    }
+
+    private boolean combinePartition(LongIntPartitionedHashKeys keys, int partitionIndex, int[] resultIds) {
+        final long[] key1s = keys.partitionKey1s[partitionIndex];
+        final int[] key2s = keys.partitionKey2s[partitionIndex];
+        assert key1s != null : "partition [" + partitionIndex + "] was already released";
+        final int keysInPartition = keys.keysInPartition(partitionIndex);
+        Objects.checkFromIndexSize(0, keysInPartition, key1s.length);
+        Objects.checkFromIndexSize(0, keysInPartition, key2s.length);
+        Objects.checkFromIndexSize(0, keysInPartition, resultIds.length);
+        ensureCapacity(Math.addExact(size, keysInPartition));
+        return smallCore != null
+            ? smallCore.mergeKeys(key1s, key2s, resultIds, keysInPartition)
+            : bigCore.mergeKeys(key1s, key2s, resultIds, keysInPartition);
     }
 
     /**

@@ -53,6 +53,7 @@ public class LongLongSwissHashPartitionTests extends PartitionedHashTestCase {
         var hash2 = new LongLongSwissHash(recycler, breaker, randomIntBetween(1, 4096));
         SumAgg agg2 = new SumAgg(breaker);
         List<PartitionedKeyAndAggs> gens = new ArrayList<>();
+        final boolean intKey2 = randomBoolean();
         try {
             int numBlocks = between(1, 1000);
             for (int i = 0; i < numBlocks; i++) {
@@ -64,7 +65,11 @@ public class LongLongSwissHashPartitionTests extends PartitionedHashTestCase {
                 }
                 final long[] keys2 = new long[positions];
                 for (int v = 0; v < positions; v++) {
-                    keys2[v] = collisions ? randomLongBetween(-100, 100) : randomLong();
+                    if (intKey2) {
+                        keys2[v] = Integer.toUnsignedLong(collisions ? randomIntBetween(-100, 100) : randomInt());
+                    } else {
+                        keys2[v] = collisions ? randomLongBetween(-100, 100) : randomLong();
+                    }
                 }
                 final int[] values = new int[positions];
                 for (int v = 0; v < positions; v++) {
@@ -74,13 +79,13 @@ public class LongLongSwissHashPartitionTests extends PartitionedHashTestCase {
                 addInput(hash2, agg2, keys1, keys2, values);
 
                 if (hash2.size() >= partitionSize) {
-                    gens.add(partition(breaker, hash2, hash2.size, agg2));
+                    gens.add(partition(breaker, hash2, agg2, intKey2));
                     hash2.clear();
                     agg2.clear();
                 }
             }
             if (hash2.size > 0) {
-                gens.add(partition(breaker, hash2, hash2.size, agg2));
+                gens.add(partition(breaker, hash2, agg2, intKey2));
                 hash2.clear();
                 agg2.clear();
             }
@@ -96,6 +101,11 @@ public class LongLongSwissHashPartitionTests extends PartitionedHashTestCase {
             gens.forEach(g -> g.release(breaker));
         }
         assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    private PartitionedKeyAndAggs partition(CircuitBreaker breaker, LongLongSwissHash hash, SumAgg agg, boolean intKey2) {
+        var keyType = intKey2 ? randomFrom(LongLongSwissHash.PartitionKeyType.values()) : LongLongSwissHash.PartitionKeyType.LONG_LONG;
+        return partition(breaker, (b, splitter) -> hash.splitPartition(b, splitter, keyType), hash.size, agg);
     }
 
     Set<KeyAndSum> combinePartitions(CircuitBreaker breaker, LongLongSwissHash hash, SumAgg agg, List<PartitionedKeyAndAggs> gens) {

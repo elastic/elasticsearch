@@ -16,6 +16,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.Arrays;
+import java.util.function.BiFunction;
 
 /**
  * Base class for {@link PartitionedHashTable} tests
@@ -34,12 +35,21 @@ public abstract class PartitionedHashTestCase extends ESTestCase {
     }
 
     PartitionedKeyAndAggs partition(CircuitBreaker breaker, PartitionedHashTable hash, int hashSize, SumAgg agg) {
+        return partition(breaker, hash::splitPartition, hashSize, agg);
+    }
+
+    PartitionedKeyAndAggs partition(
+        CircuitBreaker breaker,
+        BiFunction<CircuitBreaker, PartitionedHashTable.PartitionSplitter, PartitionedHashTable.PartitionedHashKeys> split,
+        int hashSize,
+        SumAgg agg
+    ) {
         int estimatePartitionSize = ArrayUtil.oversize(Math.ceilDiv(hashSize, PartitionedHashTable.NUM_PARTITIONS), Long.BYTES);
         var partitionSum = new PartitionedSum(breaker, estimatePartitionSize);
         var aggSplitter = agg.splitter(breaker, partitionSum);
         boolean success = false;
         try {
-            var partitionedHash = hash.splitPartition(breaker, aggSplitter);
+            var partitionedHash = split.apply(breaker, aggSplitter);
             success = true;
             return new PartitionedKeyAndAggs(partitionedHash, partitionSum);
         } finally {

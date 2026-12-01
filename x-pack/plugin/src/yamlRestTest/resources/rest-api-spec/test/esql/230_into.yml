@@ -69,7 +69,7 @@ teardown:
 ---
 "INTO with collisions keep leaves an existing document and counts the conflict":
   - requires:
-      test_runner_features: capabilities
+      test_runner_features: [capabilities, allowed_warnings]
       capabilities:
         - method: POST
           path: /_query
@@ -83,7 +83,10 @@ teardown:
         refresh: true
         body: { k: "old", n: 1 }
 
+  # A column named _id sets the id of each document, and a query that names a column with a leading _ gets a warning
   - do:
+      allowed_warnings:
+        - "Line 1:41: Column name [_id] starts with [_], which is reserved for internal columns"
       esql.query:
         body:
           query: 'ROW k = ["a", "b"] | MV_EXPAND k | EVAL _id = k, n = 2 | INTO into-dest WITH {"collisions": "keep"}'
@@ -101,7 +104,7 @@ teardown:
 ---
 "INTO with collisions replace overwrites an existing document and counts the update":
   - requires:
-      test_runner_features: capabilities
+      test_runner_features: [capabilities, allowed_warnings]
       capabilities:
         - method: POST
           path: /_query
@@ -115,7 +118,10 @@ teardown:
         refresh: true
         body: { k: "old", n: 1 }
 
+  # A column named _id sets the id of each document, and a query that names a column with a leading _ gets a warning
   - do:
+      allowed_warnings:
+        - "Line 1:41: Column name [_id] starts with [_], which is reserved for internal columns"
       esql.query:
         body:
           query: 'ROW k = ["a", "b"] | MV_EXPAND k | EVAL _id = k, n = 2 | INTO into-dest WITH {"collisions": "replace"}'

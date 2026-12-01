@@ -75,29 +75,38 @@ final class ArrowDocsSupport {
             && type != DataType.UNSUPPORTED;
     }
 
-    /** The inline {@code {applies_to}} annotation for a type, or an empty string if none. */
+    /**
+     * The inline {@code {applies_to}} annotation for a type, or an empty string if none. It follows the lifecycle of the Arrow
+     * format itself (experimental until 9.6, GA from 9.7), so a type's first supported version is never reported as GA.
+     */
     private static String appliesTo(DataType type) {
         var since = sinceVersion(type);
-        return since == null ? "" : "{applies_to}`stack: ga " + since + "`";
+        if (since == null) {
+            return "";
+        }
+        return switch (since) {
+            case "9.5" -> "{applies_to}`stack: experimental 9.5-9.6, ga 9.7+`";
+            case "9.7" -> "{applies_to}`stack: ga 9.7+`";
+            default -> throw new IllegalArgumentException("Unexpected version [" + since + "]");
+        };
     }
 
     /**
-     * The stack version in which Arrow output was added for a type, or {@code null} if it was there from the start.
-     * Every type that is representable in outputs is listed explicitly, so that adding a new type requires a decision here.
+     * The stack version in which Arrow output was added for a type, or {@code null} if it was there from the start (or if the type
+     * never appears in outputs). Every {@link DataType} is listed explicitly, so that adding a new type requires a decision here.
      */
     static String sinceVersion(DataType type) {
         return switch (type) {
             case INTEGER, LONG, DOUBLE, COUNTER_INTEGER, COUNTER_LONG, COUNTER_DOUBLE, GEO_POINT, GEO_SHAPE, CARTESIAN_POINT,
-                CARTESIAN_SHAPE, DATETIME, NULL, BOOLEAN, KEYWORD, TEXT, IP, VERSION, SOURCE, FLATTENED, UNSUPPORTED -> null;
-            case DATE_NANOS, DATE_RANGE -> "9.6+";
+                CARTESIAN_SHAPE, DATETIME, NULL, BOOLEAN, KEYWORD, TEXT, IP, VERSION, SOURCE, UNSUPPORTED -> null;
+            case DATE_NANOS, DATE_RANGE, FLATTENED -> "9.5";
             case DOUBLE_RANGE, UNSIGNED_LONG, DENSE_VECTOR, AGGREGATE_METRIC_DOUBLE, EXPONENTIAL_HISTOGRAM, TSID_DATA_TYPE, GEOHASH, GEOHEX,
-                GEOTILE, HISTOGRAM, TDIGEST -> "9.7+";
-            default -> {
-                if (DataType.isRepresentableInOutput(type)) {
-                    throw new IllegalArgumentException("Type [" + type + "] is missing version information");
-                } else {
-                    yield null;
-                }
+                GEOTILE, HISTOGRAM, TDIGEST -> "9.7";
+            // Types that are not representable in outputs never reach Arrow
+            case OBJECT, DATE_PERIOD, TIME_DURATION, BYTE, SHORT, FLOAT, SCALED_FLOAT, HALF_FLOAT, PARTIAL_AGG, DOC_DATA_TYPE,
+                TIME_SERIES_METADATA_DATA_TYPE -> {
+                assert DataType.isRepresentableInOutput(type) == false : "Type [" + type + "] is missing version information";
+                yield null;
             }
         };
     }

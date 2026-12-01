@@ -14,13 +14,13 @@
 | `counter_integer`  | `Int32` | yes |
 | `counter_long`  | `Int64` | yes |
 | `date`  | `TimeStampMilli` | yes |
-| `date_nanos` {applies_to}`stack: ga 9.6+` | `TimeStampNano` | yes |
-| `date_range` {applies_to}`stack: ga 9.6+` | `Struct{ ` <br>&nbsp;&nbsp;`from: TimeStampMilli?` <br>&nbsp;&nbsp;`to: TimeStampMilli?` <br>  `}` | yes |
+| `date_nanos` {applies_to}`stack: experimental 9.5-9.6, ga 9.7+` | `TimeStampNano` | yes |
+| `date_range` {applies_to}`stack: experimental 9.5-9.6, ga 9.7+` | `Struct{ ` <br>&nbsp;&nbsp;`from: TimeStampMilli?` <br>&nbsp;&nbsp;`to: TimeStampMilli?` <br>  `}` | yes |
 | `dense_vector` {applies_to}`stack: ga 9.7+` | `List(Float32)` | no |
 | `double`  | `Float64` | yes |
 | `double_range` {applies_to}`stack: ga 9.7+` | `Struct{ ` <br>&nbsp;&nbsp;`from: Float64?` <br>&nbsp;&nbsp;`to: Float64?` <br>  `}` | yes |
 | `exponential_histogram` {applies_to}`stack: ga 9.7+` | `Struct{ ` <br>&nbsp;&nbsp;`scale: Int32` <br>&nbsp;&nbsp;`sum: Float64?` <br>&nbsp;&nbsp;`min: Float64?` <br>&nbsp;&nbsp;`max: Float64?` <br>&nbsp;&nbsp;`zero: Struct{ ` <br>&nbsp;&nbsp;&nbsp;&nbsp;`count: Int64` <br>&nbsp;&nbsp;&nbsp;&nbsp;`threshold: Float64` <br> &nbsp;&nbsp; `}` <br>&nbsp;&nbsp;`positive: Struct{ ` <br>&nbsp;&nbsp;&nbsp;&nbsp;`indices: List(Int64)` <br>&nbsp;&nbsp;&nbsp;&nbsp;`counts: List(Int64)` <br> &nbsp;&nbsp; `}` <br>&nbsp;&nbsp;`negative: Struct{ ` <br>&nbsp;&nbsp;&nbsp;&nbsp;`indices: List(Int64)` <br>&nbsp;&nbsp;&nbsp;&nbsp;`counts: List(Int64)` <br> &nbsp;&nbsp; `}` <br>  `}` | yes |
-| `flattened`  | `VarChar` | yes |
+| `flattened` {applies_to}`stack: experimental 9.5-9.6, ga 9.7+` | `VarChar` | yes |
 | `geo_point`  | `VarBinary` | yes |
 | `geo_shape`  | `VarBinary` | yes |
 | `geohash` {applies_to}`stack: ga 9.7+` | `UInt64` | yes |
@@ -330,7 +330,7 @@
 
 ::::::{dropdown} date_nanos
 
-{applies_to}`stack: ga 9.6+`
+{applies_to}`stack: experimental 9.5-9.6, ga 9.7+`
 
 :::::{tab-set}
 
@@ -360,7 +360,7 @@
 
 ::::::{dropdown} date_range
 
-{applies_to}`stack: ga 9.6+`
+{applies_to}`stack: experimental 9.5-9.6, ga 9.7+`
 
 :::::{tab-set}
 
@@ -575,6 +575,8 @@
 ::::::
 
 ::::::{dropdown} flattened
+
+{applies_to}`stack: experimental 9.5-9.6, ga 9.7+`
 
 :::::{tab-set}
 

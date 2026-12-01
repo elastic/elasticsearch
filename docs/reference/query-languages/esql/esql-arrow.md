@@ -11,6 +11,7 @@ products:
 
 The {{esql}} REST API returns results in the [Apache Arrow IPC streaming format](https://arrow.apache.org/docs/format/Columnar.html#ipc-streaming-format) when the
 `format=arrow` request parameter or the `Accept: application/vnd.apache.arrow.stream` header are present.
+If both `format` and `Accept` are set, `format` takes precedence.
 
 The response is then a binary Arrow stream starting with a schema, followed by record batches.
 
@@ -30,13 +31,14 @@ Elasticsearch accepts both single values and multiple values for
 most field types. Since this isn't part of the index mapping definition, the Arrow encoding
 adapts its schema to the data present in the {{esql}} response. If a result column contains
 multivalued entries, the Arrow schema will be a `list`. Otherwise,
-it will be of the type indicated in the mapping table.
+it will be of the type indicated in the mapping table. A column whose rows are all single-valued
+may still be encoded as a `List`, so don't infer the layout from row cardinality.
 
 A column with multivalued entries is a nullable `List` field. Its child field is non-nullable
 because {{esql}} multivalue positions cannot contain null elements.
 
-This means that, depending on the data present in your indices, you may have to inspect the
-column schema to determine if a column is single valued or multivalued.
+This means that, depending on the data present in your indices, you must inspect the
+column schema of the stream to determine if a column is single valued or multivalued.
 
 Note also that some types are never multivalued, and some others are always multivalued. This is
 indicated in the table below with the "May be multivalued" column.

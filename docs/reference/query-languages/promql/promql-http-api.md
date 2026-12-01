@@ -23,28 +23,31 @@ For an introduction to running queries with {{promql}} through the HTTP API, go 
 
 ## Index scoping [promql-http-api-index-scope]
 
-The base URL you give the client chooses which indices each call reads. Every path has two forms:
+The base URL you give the client chooses which metrics indices each call considers. Every path has two forms:
 
-- `/_prometheus/api/v1/<path>` reads indices that match `metrics-*`.
-- `/_prometheus/{index}/api/v1/<path>` reads the indices in the `{index}` expression, such as `metrics-generic.prometheus-*`.
+- `/_prometheus/api/v1/<path>` considers indices that match `metrics-*`.
+- `/_prometheus/{index}/api/v1/<path>` considers the indices in the `{index}` expression, such as `metrics-generic.prometheus-*`.
 
 An alias is accepted in `{index}`. API key privileges apply to the alias name.
 
-Calls read indices with `index.mode: time_series`, such as [time series data streams](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md) (TSDS).
+Those calls consider indices with `index.mode: time_series`, such as [time series data streams](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md) (TSDS).
 
-The [build information]({{es-apis}}operation/operation-prometheus-status-buildinfo) call accepts `{index}` so a client can use one scoped base URL for every call. The response is the same for either path.
+{applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` The [query exemplars]({{es-apis}}operation/operation-prometheus-query-exemplars) call still uses `{index}` for the metrics indices, then also reads the matching `exemplars-*` data streams (`metrics-<name>` maps to `exemplars-<name>`). An API key that can read only the metrics indices cannot run that call.
+
+{applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga` The [build information]({{es-apis}}operation/operation-prometheus-status-buildinfo) call accepts `{index}` so a client can use one scoped base URL for every call. The response is the same for either path.
 
 ## Request parameter formats [promql-http-api-parameters]
 
 Parameter encodings match the [{{prom}} HTTP API](https://prometheus.io/docs/prometheus/latest/querying/api/). See the upstream [format overview](https://prometheus.io/docs/prometheus/latest/querying/api/#format-overview).
 
 For `GET` requests, send parameters in the query string.
-For endpoints that support `POST`, send parameters in an `application/x-www-form-urlencoded` request body.
-Do not repeat a parameter in both the URL and the form body.
 
-::::{note}
+{applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga` For endpoints that support `POST`, send parameters in an `application/x-www-form-urlencoded` request body. Do not repeat a parameter in both the URL and the form body.
+
+:::{note}
+:applies_to: { "stack": "ga 9.5+", "serverless": "ga" }
 Form-encoded `POST` requests are accepted only when [security](/reference/elasticsearch/configuration-reference/security-settings.md) is enabled, [`xpack.security.http.ssl.enabled`](/reference/elasticsearch/configuration-reference/security-settings.md) is `true` on the {{es}} HTTP interface, and the request is authenticated (not anonymous). The check uses the {{es}} HTTP TLS setting, so deployments that terminate TLS before {{es}} and expose plain HTTP to the node must use `GET` with query-string parameters instead. Unauthenticated or plain-HTTP `POST` requests with `application/x-www-form-urlencoded` bodies return HTTP `406 Not Acceptable`.
-::::
+:::
 
 ## Response format [promql-http-api-response]
 

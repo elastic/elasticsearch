@@ -848,6 +848,34 @@ redirects:
       'esql-task-management-get-all': 'query-task-management-list'
       'esql-task-management-cancelEsqlQueryRequestTests': 'query-task-management-cancel'
 
+  # Endpoint sections moved off the PromQL HTTP API overview into the API reference.
+  # Redirects cannot target API Explorer pages, so those fragments land at the page root.
+  'reference/query-languages/promql/promql-http-api.md':
+    to: 'reference/query-languages/promql/promql-http-api.md'
+    anchors: {} # pass-through unlisted anchors in the `many` ruleset
+    many:
+      - to: 'reference/query-languages/promql/promql-http-api.md'
+        anchors:
+          'promql-http-api-query-endpoints':
+          'promql-http-api-query-range':
+          'promql-http-api-query-instant':
+          'promql-http-api-query-exemplars':
+          'promql-http-api-metadata':
+          'promql-http-api-labels':
+          'promql-http-api-label-values':
+          'promql-http-api-series':
+          'promql-http-api-metadata-endpoint':
+          'promql-http-api-status':
+          'promql-http-api-buildinfo':
+          'promql-http-api-param-timestamp': 'promql-http-api-parameters'
+          'promql-http-api-param-match': 'promql-http-api-parameters'
+          'promql-http-api-param-step': 'promql-http-api-parameters'
+          'promql-http-api-timeout': 'promql-http-api-parameters'
+          'promql-http-api-limit': 'promql-http-api-parameters'
+      - to: 'reference/query-languages/promql/prometheus-compatibility.md'
+        anchors:
+          'promql-http-api-differences': 'prometheus-compatibility-http-api'
+
   # The PromQL limitations page is now the Prometheus compatibility page.
   'reference/query-languages/promql/promql-limitations.md':
     to: 'reference/query-languages/promql/prometheus-compatibility.md'

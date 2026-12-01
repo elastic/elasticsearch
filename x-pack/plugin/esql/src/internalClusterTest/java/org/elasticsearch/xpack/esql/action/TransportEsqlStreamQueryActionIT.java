@@ -33,11 +33,13 @@ import org.elasticsearch.xpack.core.security.authc.Authentication;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
 import org.elasticsearch.xpack.core.security.authc.support.AuthenticationContextSerializer;
 import org.elasticsearch.xpack.core.security.user.User;
+import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
 
 import java.io.IOException;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -56,6 +58,7 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_STATUS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_PAGES;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_ROWS;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ZONE_ID;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -86,7 +89,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
     public void testStoreNone() throws Exception {
         int docCount = indexDocs();
 
-        List<String> lines = executeStream("FROM " + SOURCE_INDEX + " | LIMIT " + docCount, StreamOptions.Store.NONE);
+        List<String> lines = executeStream("FROM " + SOURCE_INDEX + " | LIMIT " + docCount, unlimited(StreamOptions.Store.NONE));
 
         assertThat(lines, hasSize(docCount + 2));// + header and footer
         assertThat(parseJson(lines.getFirst()), not(hasKey(STREAM_ID_FIELD)));
@@ -96,7 +99,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
     public void testStoreAll() throws Exception {
         int docCount = indexDocs();
 
-        List<String> lines = executeStream("FROM " + SOURCE_INDEX + " | LIMIT " + docCount, StreamOptions.Store.ALL);
+        List<String> lines = executeStream("FROM " + SOURCE_INDEX + " | LIMIT " + docCount, unlimited(StreamOptions.Store.ALL));
 
         assertThat(lines, hasSize(docCount + 2));// + header and footer
         String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
@@ -151,8 +154,8 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
                 asOwner,
                 client(),
                 internalCluster().getInstance(EscfBulkService.class),
-                query,
-                new StreamOptions(store, StreamOptions.NO_LIMIT, StreamOptions.NO_LIMIT)
+                EsqlQueryRequest.syncEsqlQueryRequest(query),
+                unlimited(store)
             );
 
             String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
@@ -171,7 +174,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
     public void testStoredStreamWithoutAnOwner() throws Exception {
         int docCount = indexDocs();
 
-        List<String> lines = executeStream("FROM " + SOURCE_INDEX + " | LIMIT " + docCount, StreamOptions.Store.ALL);
+        List<String> lines = executeStream("FROM " + SOURCE_INDEX + " | LIMIT " + docCount, unlimited(StreamOptions.Store.ALL));
 
         String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
         assertBusy(() -> assertThat(getMetadataDocument(streamId).get(STREAM_STATUS), equalTo("COMPLETE")));
@@ -241,10 +244,9 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
     }
 
     public void testStoreWhenQueryReturnsNoRows() throws Exception {
-        indexDocs();
         StreamOptions.Store store = randomFrom(StreamOptions.Store.OVERFLOW, StreamOptions.Store.ALL);
 
-        List<String> lines = executeStream("FROM " + SOURCE_INDEX + " | WHERE value < 0", store);
+        List<String> lines = executeStream("ROW x = 1 | WHERE x < 0", unlimited(store));
 
         assertThat(lines, hasSize(2));// header and footer
         Map<String, Object> footer = parseJson(lines.getLast());
@@ -259,6 +261,27 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         assertThat(((Number) metadata.get(STREAM_TOTAL_ROWS)).longValue(), equalTo(0L));
         assertThat(((Number) metadata.get(STREAM_TOTAL_PAGES)).longValue(), equalTo(0L));
         assertThat("there is nothing to store", getPageDocuments(streamId), empty());
+    }
+
+    public void testStoresTimeZone() throws Exception {
+        ZoneId zone = randomZone();
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest("ROW x = 1").set(QuerySettings.TIME_ZONE, zone);
+
+        List<String> lines = executeStream(
+            client(),
+            internalCluster().getInstance(EscfBulkService.class),
+            request,
+            new StreamOptions(
+                randomFrom(StreamOptions.Store.OVERFLOW, StreamOptions.Store.ALL),
+                StreamOptions.NO_LIMIT,
+                StreamOptions.NO_LIMIT
+            )
+        );
+
+        String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
+        assertNotNull("the first line must carry the stream id", streamId);
+        assertBusy(() -> assertThat(getMetadataDocument(streamId).get(STREAM_STATUS), equalTo("COMPLETE")));
+        assertThat(getMetadataDocument(streamId).get(STREAM_ZONE_ID), equalTo(zone.normalized().getId()));
     }
 
     public void testStoreFailureIsReportedInTheLastLine() throws Exception {
@@ -321,33 +344,39 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         return docCount;
     }
 
-    private List<String> executeStream(String query, StreamOptions.Store store) throws IOException {
-        return executeStream(query, new StreamOptions(store, StreamOptions.NO_LIMIT, StreamOptions.NO_LIMIT));
+    private static StreamOptions unlimited(StreamOptions.Store store) {
+        return new StreamOptions(store, StreamOptions.NO_LIMIT, StreamOptions.NO_LIMIT);
     }
 
     private List<String> executeStream(String query, StreamOptions options) throws IOException {
-        return executeStream(client(), query, options);
-    }
-
-    private List<String> executeStream(Client storeClient, String query, StreamOptions options) throws IOException {
-        return executeStream(storeClient, internalCluster().getInstance(EscfBulkService.class), query, options);
+        return executeStream(client(), internalCluster().getInstance(EscfBulkService.class), query, options);
     }
 
     private List<String> executeStream(Client storeClient, EscfBulkService bulks, String query, StreamOptions options) throws IOException {
-        return executeStream(client(), storeClient, bulks, query, options);
+        return executeStream(storeClient, bulks, EsqlQueryRequest.syncEsqlQueryRequest(query), options);
+    }
+
+    private List<String> executeStream(Client storeClient, EscfBulkService bulks, EsqlQueryRequest queryRequest, StreamOptions options)
+        throws IOException {
+        return executeStream(client(), storeClient, bulks, queryRequest, options);
     }
 
     /**
      * @param queryClient the client that runs the query, which carries the headers of the user who starts it
      */
-    private List<String> executeStream(Client queryClient, Client storeClient, EscfBulkService bulks, String query, StreamOptions options)
-        throws IOException {
+    private List<String> executeStream(
+        Client queryClient,
+        Client storeClient,
+        EscfBulkService bulks,
+        EsqlQueryRequest queryRequest,
+        StreamOptions options
+    ) throws IOException {
         return StreamQueryTestUtils.executeStreamRequestOverRest(
             queryClient,
             storeClient,
             bulks,
             internalCluster().getInstance(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST),
-            query,
+            queryRequest,
             options
         );
     }

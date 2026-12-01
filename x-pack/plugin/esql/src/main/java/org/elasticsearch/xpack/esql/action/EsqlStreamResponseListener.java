@@ -318,7 +318,14 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 this::onStoreFailure
             );
             // the security headers of the user who started the query: who may read or delete the stream is checked against them
-            streamId = writer.createStarted(resultStream.taskId(), null, List.copyOf(columns), resultStream.originHeaders(), List.of());
+            streamId = writer.createStarted(
+                resultStream.taskId(),
+                null,
+                zoneId,
+                List.copyOf(columns),
+                resultStream.originHeaders(),
+                List.of()
+            );
         }
         resultStream.publisher().subscribe(subscriber);
         subscribed = true;

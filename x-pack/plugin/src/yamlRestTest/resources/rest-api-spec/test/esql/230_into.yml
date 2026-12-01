@@ -23,7 +23,6 @@ setup:
         body:
           settings:
             number_of_shards: 2
-            index.batch_indexing: true
           mappings:
             properties:
               k:

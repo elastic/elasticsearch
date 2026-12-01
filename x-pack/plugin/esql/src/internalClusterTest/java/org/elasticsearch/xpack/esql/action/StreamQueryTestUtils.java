@@ -52,7 +52,7 @@ public final class StreamQueryTestUtils {
         Client storeClient,
         EscfBulkService bulks,
         CircuitBreaker breaker,
-        String query,
+        EsqlQueryRequest queryRequest,
         StreamOptions options
     ) throws IOException {
         PlainActionFuture<RestResponse> responseFuture = new PlainActionFuture<>();
@@ -73,12 +73,7 @@ public final class StreamQueryTestUtils {
         );
         queryClient.execute(
             EsqlStreamQueryAction.INSTANCE,
-            new EsqlStreamQueryRequest(
-                EsqlQueryRequest.syncEsqlQueryRequest(query),
-                listener.resultStreamListener(),
-                false,
-                listener::setPreHeaderFailureFooter
-            ),
+            new EsqlStreamQueryRequest(queryRequest, listener.resultStreamListener(), false, listener::setPreHeaderFailureFooter),
             listener
         );
         try (RestResponse response = ESTestCase.safeGet(responseFuture)) {

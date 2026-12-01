@@ -18,13 +18,14 @@ import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.SortedDocValues;
 import org.apache.lucene.index.SortedNumericDocValues;
 import org.apache.lucene.index.SortedSetDocValues;
+import org.elasticsearch.lucene.store.DocValuesDiskUsage;
 
 import java.io.IOException;
 
 /**
  * Implementation that allows wrapping another {@link DocValuesProducer} and alter behaviour of the wrapped instance.
  */
-public abstract class FilterDocValuesProducer extends DocValuesProducer {
+public abstract class FilterDocValuesProducer extends DocValuesProducer implements DocValuesDiskUsage {
     private final DocValuesProducer in;
 
     protected FilterDocValuesProducer(DocValuesProducer in) {
@@ -62,8 +63,18 @@ public abstract class FilterDocValuesProducer extends DocValuesProducer {
     }
 
     @Override
+<<<<<<< HEAD
     public void checkIntegrity(MergePolicy.OneMerge merge) throws IOException {
         in.checkIntegrity(merge);
+=======
+    public boolean visitDiskUsage(FieldInfo field, Visitor visitor) throws IOException {
+        return in instanceof DocValuesDiskUsage diskUsage && diskUsage.visitDiskUsage(field, visitor);
+    }
+
+    @Override
+    public void checkIntegrity() throws IOException {
+        in.checkIntegrity();
+>>>>>>> aa576674c5af7cf307ead7173cbfd14b93ac67c0
     }
 
     @Override

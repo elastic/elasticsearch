@@ -2,12 +2,17 @@ area: ES|QL
 breaking:
   area: ES|QL
   details: >-
-    `DEDUP` now fails when a column in scope has different types in the indices or subqueries it reads (a union type), with the same
-    error `LIMIT 1 BY` gives for that column. Previously such a column was returned as `null` and left out of the comparison, so rows
-    that differed only in that column were merged into one.
+    `DEDUP` compares every column and keeps one copy of each row. Previously, if a column had different types in the indices or
+    subqueries the query reads (a union type), `DEDUP` skipped that column: rows that differed only there were merged, and the column
+    came back as `null`. For example, if `emp_no` is `integer` in `employees` and `long` in `employees_incompatible`, `FROM employees,
+    employees_incompatible | KEEP emp_no | DEDUP` returned 1 row instead of 100. `DEDUP` now fails on such a column with the same error
+    `LIMIT 1 BY` gives for it, as `STATS` and `LIMIT ... BY` already do. A column of an unsupported type is still skipped, because its
+    value is always `null`. Queries with no such column are unchanged.
   impact: >-
-    Queries such as `FROM logs-* | DEDUP` fail if any column in scope is a union type. Before `DEDUP`, convert each such column to a single
-    type, for example `EVAL x = x::long`, or remove it with `DROP x`.
+    Queries that run `DEDUP` over a column with conflicting types now fail. To keep the column and treat different values as different
+    rows, convert it to a single type before `DEDUP`, for example `EVAL emp_no = emp_no::long | DEDUP`. To leave it out, so rows that
+    differ only in it become one row, drop it first, for example `DROP emp_no | DEDUP`. `DEDUP` is in technical preview, so only preview
+    users can be affected.
   notable: false
   title: "[Dedup] Reject union-type columns like LIMIT BY"
 issues:

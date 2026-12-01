@@ -6,8 +6,10 @@ setup:
         - method: POST
           path: /_query
           parameters: []
-          capabilities: [into_command, into_authorizes_destination]
-      reason: "INTO is only available in snapshot builds, and older nodes create a missing destination instead of failing"
+          capabilities: [into_command, into_authorizes_destination, into_collisions]
+      reason: >
+        INTO is only available in snapshot builds. Older nodes create a missing destination instead of failing, and do not know the
+        collisions option or the columns of its summary.
   # Test clusters randomly turn this kill switch off, and INTO only writes through batch indexing. It is dynamic, so the test sets it
   # instead of every suite that runs this file having to configure its cluster.
   - do:

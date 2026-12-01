@@ -63,7 +63,9 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -929,6 +931,42 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         assertResponseRecorded(StreamMetrics.Termination.FAILED, false, false, 0);
     }
 
+    /**
+     * The send fails after the response is released, and the time the listener spends handling that failure must not count toward the
+     * duration. The clock is moved forward right after the close, so a duration that ended at the later metric recording would be
+     * a second longer.
+     */
+    public void testDurationOfAFailedSendEndsAtTheRelease() {
+        AtomicLong clock = new AtomicLong();
+        PageStreamPublisher publisher = new PageStreamPublisher();
+        PageStreamPublisher.Producer producer = publisher.registerProducer();
+        ThrowingOkChannel channel = new ThrowingOkChannel(() -> clock.addAndGet(TimeUnit.SECONDS.toNanos(1)));
+        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(
+            channel,
+            new ThreadContext(Settings.EMPTY),
+            null,
+            null,
+            null,
+            null,
+            StreamOptions.NONE,
+            streamMetrics,
+            clock::get
+        );
+        listener.resultStreamListener()
+            .onResponse(
+                new EsqlStreamQueryAction.ResultStream(simpleColumns(), publisher, null, ZoneOffset.UTC, null, () -> false, Set::of)
+            );
+
+        clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(5));
+        producer.finish();
+        publisher.completeWithFooter(0L, List.of(), false);
+
+        assertThat(channel.okAttempts, equalTo(1));
+        assertThat(channel.errorResponses, equalTo(1));
+        assertResponseRecorded(StreamMetrics.Termination.FAILED, false, false, 0);
+        assertThat(onlyMeasurement(InstrumentType.LONG_HISTOGRAM, StreamMetrics.RESPONSE_DURATION_HISTOGRAM).getLong(), equalTo(5L));
+    }
+
     /** The limit is decided before the columns line is sent, but the send fails, so the response is a failure and not a limit. */
     public void testMetricsForAFailedSendWithMaxRowsZero() {
         PageStreamPublisher publisher = new PageStreamPublisher();
@@ -977,13 +1015,25 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
     /**
      * Fails every 200 OK write. Like {@code DefaultRestChannel}, it closes the response before it throws, which runs the listener's
      * release inside {@code sendResponse}, before the listener has seen the exception.
+     *
+     * <p>Unlike the real {@code RestController} channel, which refuses a second response for a request, it accepts the error send
+     * that follows. So {@code errorResponses} shows that the listener attempts that send, not that a client would receive it.</p>
+     *
+     * <p>{@code afterClose} runs between the close and the throw, which is where the listener handles the failure after the response
+     * is already released.</p>
      */
     private static class ThrowingOkChannel extends AbstractRestChannel {
+        private final Runnable afterClose;
         int okAttempts;
         int errorResponses;
 
         ThrowingOkChannel() {
+            this(() -> {});
+        }
+
+        ThrowingOkChannel(Runnable afterClose) {
             super(new FakeRestRequest(), true);
+            this.afterClose = afterClose;
         }
 
         @Override
@@ -991,6 +1041,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             if (response.status() == RestStatus.OK) {
                 okAttempts++;
                 response.close();
+                afterClose.run();
                 throw new RuntimeException("simulated channel failure on 200 OK write");
             } else {
                 errorResponses++;

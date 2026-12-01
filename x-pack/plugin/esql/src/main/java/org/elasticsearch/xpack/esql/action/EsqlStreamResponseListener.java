@@ -56,6 +56,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.ElasticsearchException.REST_EXCEPTION_SKIP_STACK_TRACE;
@@ -123,7 +124,8 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private final StreamOptions options;
     private final StreamMetrics metrics;
 
-    private final long startNanos = System.nanoTime();
+    private final LongSupplier nanoTime;
+    private final long startNanos;
     private final AtomicBoolean terminalEmitted = new AtomicBoolean(false);
     /**
      * How the response ended. It is set once, by whichever path wins {@link #terminalEmitted}, so it names what the response did
@@ -198,6 +200,23 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         StreamOptions options,
         StreamMetrics metrics
     ) {
+        this(channel, threadContext, client, projectId, escfBulkService, breaker, options, metrics, System::nanoTime);
+    }
+
+    /** The clock is a parameter so that tests can control the durations this listener reports. */
+    EsqlStreamResponseListener(
+        RestChannel channel,
+        ThreadContext threadContext,
+        Client client,
+        ProjectId projectId,
+        EscfBulkService escfBulkService,
+        CircuitBreaker breaker,
+        StreamOptions options,
+        StreamMetrics metrics,
+        LongSupplier nanoTime
+    ) {
+        this.nanoTime = nanoTime;
+        this.startNanos = nanoTime.getAsLong();
         this.channel = channel;
         this.threadContext = threadContext;
         this.client = client;
@@ -263,7 +282,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         if (failure != null) {
             return new NdjsonFooterBodyPart(fallbackFailureFooter(failure), false);
         }
-        long elapsedMillis = (System.nanoTime() - startNanos) / 1_000_000L;
+        long elapsedMillis = (nanoTime.getAsLong() - startNanos) / 1_000_000L;
         PageStreamPublisher.StreamFooter footer = new PageStreamPublisher.StreamFooter(
             RestStatus.OK.getStatus(),
             elapsedMillis,
@@ -329,7 +348,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     }
 
     private PageStreamPublisher.StreamFooter fallbackFailureFooter(Exception e) {
-        long elapsedMillis = (System.nanoTime() - startNanos) / 1_000_000L;
+        long elapsedMillis = (nanoTime.getAsLong() - startNanos) / 1_000_000L;
         return new PageStreamPublisher.StreamFooter(
             ExceptionsHelper.status(e).getStatus(),
             elapsedMillis,
@@ -441,7 +460,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     }
 
     private void release() {
-        releasedMillis.compareAndSet(-1, (System.nanoTime() - startNanos) / 1_000_000L);
+        releasedMillis.compareAndSet(-1, (nanoTime.getAsLong() - startNanos) / 1_000_000L);
         if (deferredSendState.compareAndSet(SEND_IN_PROGRESS, SEND_RELEASED_IN_PROGRESS) == false) {
             recordMetrics();
         }
@@ -514,9 +533,13 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     /**
      * Handles a failed send of the first part. This overwrites the outcome with {@code set}, where most paths only set it if none
      * was set: {@code onComplete}, {@code finishAtLimit} and {@code onError} decide the outcome before they send, but when the
-     * send fails an error response replaces whatever they decided, so the response must not be recorded as completed or as ended
+     * send fails what they decided never reached the client, so the response must not be recorded as completed or as ended
      * at a limit. This takes effect because the metrics are not recorded while the send is in progress, see
      * {@link #deferredSendState}.
+     *
+     * <p>The error response sent at the end is best effort. On the real REST path the channel has already marked the response as
+     * sent, so it rejects this second send and the rejection is only logged: the client gets no error body. See
+     * {@link StreamMetrics.Termination#FAILED}.</p>
      */
     private void onDeferredSendFailure(RestStatus status, Exception e) {
         logger.warn("failed to send streaming response", e);
@@ -634,7 +657,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null) {
                     writer.markCanceled();
                 } else {
-                    writer.markFailed(isPartial.getAsBoolean(), (System.nanoTime() - startNanos) / 1_000_000L, e);
+                    writer.markFailed(isPartial.getAsBoolean(), (nanoTime.getAsLong() - startNanos) / 1_000_000L, e);
                 }
             }
             if (terminalEmitted.compareAndSet(false, true)) {
@@ -805,7 +828,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 rowsWritten.addAndGet(written);
                 bytesWritten.addAndGet(chunkStream.size());
                 if (written > 0) {
-                    firstRowMillis.compareAndSet(-1, (System.nanoTime() - startNanos) / 1_000_000L);
+                    firstRowMillis.compareAndSet(-1, (nanoTime.getAsLong() - startNanos) / 1_000_000L);
                 }
                 if (rows.allRowsWritten() || limitInsidePage) {
                     encoded = true;

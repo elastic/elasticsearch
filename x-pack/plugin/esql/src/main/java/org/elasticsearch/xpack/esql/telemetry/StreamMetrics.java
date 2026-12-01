@@ -93,11 +93,12 @@ public class StreamMetrics {
         /** The whole result was sent, and the last line says so. */
         COMPLETED,
         /**
-         * The query or the response failed. Usually the error reaches the client, in the last line or, when the first part of
-         * the response could not be sent, as an error response in its place. But when encoding a chunk fails on the server, the
-         * connection is closed with no valid last line, so the client gets a truncated body and no error. That case overwrites an
-         * outcome already decided, such as {@code COMPLETED}. A sample with this value therefore does not mean the client got an
-         * error.
+         * The query or the response failed. Usually the error reaches the client, in the last line. But there are two cases where
+         * it does not. When encoding a chunk fails on the server, the connection is closed with no valid last line, so the client
+         * gets a truncated body and no error. When sending the first part of the response fails, no error response follows: the
+         * REST layer has already marked the response as sent and refuses a second one for the same request, so the client gets no
+         * body, or a closed connection. Both cases overwrite an outcome already decided, such as {@code COMPLETED}. A sample with
+         * this value therefore does not mean the client got an error.
          */
         FAILED,
         /** The response ended at {@code max_rows}, with rows left over. */

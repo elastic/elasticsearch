@@ -15,6 +15,7 @@ setup:
           settings:
             index.mode: columnar
             index.number_of_shards: 1
+            index.number_of_replicas: 0
             index.mapping.source.mode: synthetic
           mappings:
             properties:
@@ -28,6 +29,7 @@ setup:
           settings:
             index.mode: columnar
             index.number_of_shards: 1
+            index.number_of_replicas: 0
             index.mapping.source.mode: columnar_stored
           mappings:
             properties:

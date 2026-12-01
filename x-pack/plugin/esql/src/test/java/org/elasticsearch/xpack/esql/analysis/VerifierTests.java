@@ -5619,12 +5619,6 @@ public class VerifierTests extends AnalyzerTestCase {
         );
     }
 
-    public void testDedupRejectsUnionTypeColumnBeforeUnsupportedSubqueryLikeLimitBy() {
-        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
-        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        assertDedupRejectsLikeLimitBy(unsupportedInEverySubqueryAnalyzer(), "FROM (FROM ints_longs | KEEP x), (FROM ranges | KEEP x)", "x");
-    }
-
     public void testDedupIgnoresColumnOfUnsupportedTypesInEverySubquery() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
         assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
@@ -5643,25 +5637,27 @@ public class VerifierTests extends AnalyzerTestCase {
 
     public void testDedupRejectsTimeSeriesRoleConflictLikeLimitBy() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
-        Map<String, EsField> mapping = Map.of(
-            "role_conflict",
-            new InvalidMappedTsField(
-                "role_conflict",
-                "Cannot use field [role_conflict], it is a dimension in [test1] and a metric in [test2]"
-            )
-        );
-        TestAnalyzer analyzer = analyzer().addIndex("test*", IndexResolution.valid(EsIndexGenerator.esIndex("test*", mapping)))
-            .stripErrorPrefix(true);
-        assertDedupRejectsLikeLimitBy(analyzer, "FROM test* | KEEP role_conflict", "role_conflict");
+        assertDedupRejectsLikeLimitBy(unsupportedInEverySubqueryAnalyzer(), "FROM role_conflict | KEEP x", "x");
     }
 
-    public void testDedupIgnoresColumnOfUnsupportedAndNullSubqueries() {
+    public void testDedupRejectsColumnOfUnsupportedAndNullSubqueriesLikeLimitBy() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
         assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        TestAnalyzer analyzer = unsupportedInEverySubqueryAnalyzer();
-        String query = "FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name)";
-        analyzer.error(query + " | LIMIT 1 BY x", containsString("conflicting data types in subqueries: [unsupported, null]"));
-        analyzer.query(query + " | DEDUP");
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsTimeSeriesRoleConflictMergedWithNullSubqueryLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM role_conflict | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name)",
+            "x"
+        );
     }
 
     /**
@@ -5693,21 +5689,21 @@ public class VerifierTests extends AnalyzerTestCase {
 
     /**
      * Indices where {@code x} is unsupported in every one: a plain unsupported type in {@code ranges} and {@code other_ranges},
-     * and a union of {@code integer} and {@code long} in {@code ints_longs}.
+     * and a time-series role conflict in {@code role_conflict}.
      */
     private TestAnalyzer unsupportedInEverySubqueryAnalyzer() {
         EsField name = new EsField("name", KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
         Map<String, EsField> ranges = Map.of("x", new UnsupportedEsField("x", List.of("ip_range")), "name", name);
         Map<String, EsField> otherRanges = Map.of("x", new UnsupportedEsField("x", List.of("integer_range")), "name", name);
-        Map<String, EsField> intsLongs = Map.of(
+        Map<String, EsField> roleConflict = Map.of(
             "x",
-            new InvalidMappedField("x", new TreeMap<>(Map.of("integer", Set.of("ints"), "long", Set.of("longs")))),
+            new InvalidMappedTsField("x", "Cannot use field [x], it is a dimension in [test1] and a metric in [test2]"),
             "name",
             name
         );
         return analyzer().addIndex("ranges", IndexResolution.valid(EsIndexGenerator.esIndex("ranges", ranges)))
             .addIndex("other_ranges", IndexResolution.valid(EsIndexGenerator.esIndex("other_ranges", otherRanges)))
-            .addIndex("ints_longs", IndexResolution.valid(EsIndexGenerator.esIndex("ints_longs", intsLongs)))
+            .addIndex("role_conflict", IndexResolution.valid(EsIndexGenerator.esIndex("role_conflict", roleConflict)))
             .stripErrorPrefix(true);
     }
 

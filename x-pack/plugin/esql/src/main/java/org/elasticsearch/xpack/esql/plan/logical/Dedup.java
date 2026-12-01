@@ -76,35 +76,21 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
     /**
      * The columns DEDUP compares, each checked as if it were listed in {@code LIMIT 1 BY}. Synthetic attributes
      * (e.g. union-type conversions pushed into UnionAll branches) are dropped before the final output, so the user
-     * never dedups on them. A column that is always null, such as one of an unsupported type, cannot tell rows apart
-     * and is ignored. Any other {@link UnsupportedAttribute}, such as a union-type column (one with different types
-     * across the indices or subqueries it is read from) or a time-series role conflict, is a key and fails
-     * verification like it does in {@code LIMIT 1 BY}. The {@code _unmapped_fields} column that {@code LOAD_ALL}
-     * adds is a key like any other: rows that differ only in unmapped fields are different rows. {@code _doc} is
-     * internal and implicitly dropped.
+     * never dedups on them. A column of an unsupported type is always null, so it cannot tell rows apart and is
+     * ignored. Any other {@link UnsupportedAttribute} carries its own error, such as a union-type column (one with
+     * different types across the indices or subqueries it is read from) or a time-series role conflict, so it is a
+     * key and fails verification like it does in {@code LIMIT 1 BY}. The {@code _unmapped_fields} column that
+     * {@code LOAD_ALL} adds is a key like any other: rows that differ only in unmapped fields are different rows.
+     * {@code _doc} is internal and implicitly dropped.
      */
     private static boolean isDedupKey(Attribute attr) {
         if (attr.dataType() == DataType.DOC_DATA_TYPE || attr.synthetic()) {
             return false;
         }
         if (attr instanceof UnsupportedAttribute ua) {
-            return isAlwaysNull(ua) == false;
+            return ua.hasCustomMessage();
         }
         return true;
-    }
-
-    /**
-     * Whether the column is {@code null} in every row: its type is unsupported, or every type merged into it from the subqueries of a
-     * {@code FROM} is unsupported or {@code null}. A column that is unusable because of a conflict or a restriction, such as a field
-     * mapped to different types across indices, carries a custom message and is not always null.
-     */
-    private static boolean isAlwaysNull(UnsupportedAttribute ua) {
-        if (ua.hasCustomMessage() == false) {
-            return true;
-        }
-        List<String> types = ua.originalTypes();
-        return types.isEmpty() == false
-            && types.stream().allMatch(type -> type.equals(DataType.UNSUPPORTED.typeName()) || type.equals(DataType.NULL.typeName()));
     }
 
     @Override

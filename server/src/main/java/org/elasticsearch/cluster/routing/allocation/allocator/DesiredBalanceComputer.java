@@ -52,7 +52,6 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 
@@ -102,23 +101,8 @@ public class DesiredBalanceComputer {
         Setting.Property.NodeScope
     );
 
-    /**
-     * How long a single call to the delegate allocator may keep making relocations in the simulation, checked after each relocation, so
-     * a call can overrun it by the time one relocation and the pass it is in take. {@code -1} (the default) means unlimited. It bounds the
-     * time between the computer's checks that its result is still wanted, and applies only when
-     * {@link #START_SHARDS_INLINE_SETTING} is {@code true}.
-     */
-    public static final Setting<TimeValue> MAX_TIME_PER_ITERATION_SETTING = Setting.timeSetting(
-        "cluster.routing.allocation.desired_balance.max_time_per_iteration",
-        TimeValue.MINUS_ONE,
-        TimeValue.MINUS_ONE,
-        Setting.Property.Dynamic,
-        Setting.Property.NodeScope
-    );
-
     private TimeValue progressLogInterval;
     private volatile boolean startShardsInline;
-    private volatile long maxTimePerIterationMillis;
     private long maxBalanceComputationTimeDuringIndexCreationMillis;
     private long numComputeCallsSinceLastConverged;
     private long numIterationsSinceLastConverged;
@@ -148,7 +132,6 @@ public class DesiredBalanceComputer {
         this.convergenceLogMsgLevel = Level.DEBUG;
         clusterSettings.initializeAndWatch(PROGRESS_LOG_INTERVAL_SETTING, value -> this.progressLogInterval = value);
         clusterSettings.initializeAndWatch(START_SHARDS_INLINE_SETTING, value -> this.startShardsInline = value);
-        clusterSettings.initializeAndWatch(MAX_TIME_PER_ITERATION_SETTING, value -> this.maxTimePerIterationMillis = value.millis());
         clusterSettings.initializeAndWatch(
             MAX_BALANCE_COMPUTATION_TIME_DURING_INDEX_CREATION_SETTING,
             value -> this.maxBalanceComputationTimeDuringIndexCreationMillis = value.millis()
@@ -389,9 +372,7 @@ public class DesiredBalanceComputer {
         // this the allocator is stopped at its first change and the loop below starts it.
         final var startedInline = new AtomicInteger();
         final var newlyCreatedShardAssigned = new AtomicBoolean(false);
-        final var iterationStartedMillis = new AtomicLong();
         final boolean startShardsInline = this.startShardsInline;
-        final long timePerIterationMillis = maxTimePerIterationMillis;
         if (startShardsInline) {
             routingAllocation.setSimulatedShardStarter(new SimulatedShardStarter() {
                 @Override
@@ -399,9 +380,7 @@ public class DesiredBalanceComputer {
                     // The conditions on which the computation loop below ends an iteration early, which it can only check between calls
                     // of the allocator, and so would not meet while one call makes many moves: newer input to yield to, and the time
                     // allowed for assigning the shards of newly created indices.
-                    return (timePerIterationMillis < 0
-                        || timeProvider.relativeTimeInMillis() - iterationStartedMillis.get() < timePerIterationMillis)
-                        && isFresh.test(desiredBalanceInput)
+                    return isFresh.test(desiredBalanceInput)
                         && (newlyCreatedShardAssigned.get() == false
                             || timeProvider.relativeTimeInMillis()
                                 - computationStartedTime < maxBalanceComputationTimeDuringIndexCreationMillis);
@@ -450,11 +429,7 @@ public class DesiredBalanceComputer {
 
             routingAllocation.setSimulatedClusterInfo(clusterInfoSimulator.getClusterInfo());
             logger.trace("running delegate allocator");
-            if (startShardsInline) {
-                if (timePerIterationMillis >= 0) {
-                    iterationStartedMillis.set(timeProvider.relativeTimeInMillis());
-                }
-            } else {
+            if (startShardsInline == false) {
                 // the allocator stops at its first change, so each call needs a hook that has seen none
                 routingAllocation.setSimulatedShardStarter(SimulatedShardStarter.stopsAfterFirstChange());
             }

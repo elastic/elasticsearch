@@ -370,8 +370,8 @@ public class PushFiltersToSourceTests extends ESTestCase {
      * {@code Pushability.YES} conjunct the FilterExec is already gone, so suppressing the filter downstream would
      * leak unfiltered rows instead.
      * <p>
-     * Both arms below read the same files; only the declared column set differs, and it used to decide this on its
-     * own.
+     * Both arms below read the same files and differ only in the declared column set, which must not change the
+     * answer.
      */
     public void testDoesNotPushWhenReaderCannotDropRowsUnderPushedFilter() {
         for (Set<String> declaredTypeColumns : List.of(Set.of("salary"), Set.<String>of())) {

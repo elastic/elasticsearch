@@ -1876,7 +1876,7 @@ public class ExternalSourceResolver {
      * <p>
      * Narrowing is possible when the read type of a column is not reachable losslessly from the type the file
      * holds it as, and also whenever a file's own types were never read - an unexamined file may hold anything.
-     * Every rail passes through here, so no rail can be left answering from provenance.
+     * Every resolution path passes through here, so none of them answers from how the schema was produced.
      * Written on every resolve, true or false, so a data node can tell "this coordinator says no" from "this
      * coordinator never said" - the second is a pre-stamp plan and is read conservatively.
      * <p>
@@ -1917,12 +1917,12 @@ public class ExternalSourceResolver {
         // The types the query reads the columns AT, which is the only target a conversion can narrow toward. It has
         // to come from the read schema rather than from each file's own entry: fileSchema is the pinned read schema
         // on a first-file-wins read but the file's own schema under union-by-name, so comparing a file's types with
-        // its own entry asked whether the file converts to itself and answered "lossless" for every rail that does
-        // not pin.
+        // its own entry would ask whether the file converts to itself and answer "lossless" on every resolution
+        // path that does not pin.
         List<Attribute> readSchema = source.metadata().schema();
         for (SchemaReconciliation.FileSchemaInfo info : schemaMap.values()) {
-            // No snapshot means nobody recorded what this file holds, so it may hold anything. Every rail that
-            // opens a file records them, so this asks the record rather than working it out from how the schema
+            // No snapshot means nobody recorded what this file holds, so it may hold anything. Every resolution
+            // path that opens a file records them, so this asks the record rather than working it out from how the schema
             // was authored.
             Map<String, DataType> nativeTypes = info.inferredTypes();
             if (nativeTypes == null) {
@@ -1932,14 +1932,14 @@ public class ExternalSourceResolver {
                 // The read schema carries LOGICAL names (a declaration's path rename is already applied to it)
                 // while inferredTypes is keyed PHYSICALLY, so the rename has to be undone to find the file's own
                 // type - the same translation normalizeSplitStats and fileBackedPhysicalColumns perform. Reading
-                // the logical name out of the physical map silently found nothing and called the column safe.
+                // the logical name out of the physical map would find nothing and call the column safe.
                 // A column this file does not supply is absent from the map and null-fills, converting nothing.
                 DataType readAt = attr.dataType();
                 if (readAt == DataType.NULL || readAt == DataType.UNSUPPORTED) {
                     // No reader decodes such a column, so no value of it can fail to convert. Both reader-side
                     // askers of the same question skip these first (OrcFormatReader#conversionCanNull,
-                    // ParquetFormatReader); without the same guard here one such column stamped the whole source
-                    // may-narrow, which costs a skip_row read its pushdown for a column nobody reads.
+                    // ParquetFormatReader); without the same guard here one such column would stamp the whole
+                    // source may-narrow and cost a skip_row read its pushdown for a column nobody reads.
                     continue;
                 }
                 String physical = PhysicalNames.translate(attr.name(), renames);
@@ -1955,10 +1955,9 @@ public class ExternalSourceResolver {
     /**
      * Returns a wrapper that delegates to {@code base} but replaces {@code sourceMetadata()} with
      * {@code replacement}. Every other member of the interface is forwarded, including the ones whose default
-     * implementations would otherwise answer empty: a wrapper that forwarded only the members its first caller
-     * happened to need silently dropped this source's statistics, warnings, widened columns and partition columns.
-     * That mattered little while three first-file-wins call sites used it and matters generally now that the
-     * may-narrow stamp passes every resolve through here.
+     * implementations would otherwise answer empty: a wrapper that forwarded only some of them would silently
+     * drop this source's statistics, warnings, widened columns and partition columns. The may-narrow stamp passes
+     * every resolve through here.
      * <p>
      * When the base carries statistics, they must describe the same values the replacement's {@code _stats.*}
      * keys carry: {@code ExternalRelation.toPhysicalExec} re-embeds {@code metadata.statistics()} over

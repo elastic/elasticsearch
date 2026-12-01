@@ -193,9 +193,8 @@ public final class DeclaredTypeCoercions {
      * {@code NULL} and {@code UNSUPPORTED} always return {@code false} (the readers cannot
      * decode such a column, so there is no value to coerce). This is THE castability predicate:
      * resolution-time rejects consult it directly; the reader-side per-file null-fill validation
-     * consults it for every column, so a lossy narrowing is admitted wherever the two types permit it. It used
-     * to be consulted only for a declared column, which left an inferred one null-filled whole however
-     * convertible its values were — see {@code ParquetFormatReader.validatePlannerTypesAgainstFile}.
+     * consults it for every column, declared or inferred, so a lossy narrowing is admitted wherever the two types
+     * permit it — see {@code ParquetFormatReader.validatePlannerTypesAgainstFile}.
      */
     public static boolean supports(DataType from, DataType to) {
         if (from == to) {
@@ -602,8 +601,8 @@ public final class DeclaredTypeCoercions {
      * The {@code fail_fast} message of {@link #onUncoercibleColumn}. Resolution raises it too, for the files whose types
      * it already knows, so a query fails with the same text wherever the drift is caught.
      * <p>
-     * Names the type the query reads the column as, without saying where that type came from: the same failure now
-     * reaches a column whose type was inferred, and "its declared type" was untrue of those.
+     * Names the type the query reads the column as, without saying where that type came from, because the same
+     * failure reaches a column whose type was inferred as well as one whose type was declared.
      */
     public static String uncoercibleColumnFailure(String columnName, String fileLocation, DataType fileType, DataType queryType) {
         return "column ["

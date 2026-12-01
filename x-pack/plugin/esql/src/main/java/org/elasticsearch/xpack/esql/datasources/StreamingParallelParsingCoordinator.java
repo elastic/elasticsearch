@@ -1458,9 +1458,9 @@ public final class StreamingParallelParsingCoordinator {
          * nor says one is not: it is empty when the optimizer pruned
          * every column ({@code COUNT(*)}) even though the planner settled one, and non-empty on a read with no
          * pin at all, where the file's own schema is what this inference resolves. A reader left to read its own
-         * {@code resolvedSchema} therefore bounded the file by what the query asked for - refusing a file under
-         * {@code COUNT(*)} that it read under a {@code KEEP}, and admitting one up to the ceiling where the cap
-         * should have held it.
+         * {@code resolvedSchema} would cap the file by what the query asked for - refusing a file under
+         * {@code COUNT(*)} that it reads under a {@code KEEP}, and admitting one up to the ceiling where the cap
+         * should hold it.
          * <p>
          * So the width is taken off {@link #readSchema} in both directions: the settled schema when there is
          * one, and nothing when there is not, which leaves the reader on {@code schema_max_fields} - correct,
@@ -1482,7 +1482,7 @@ public final class StreamingParallelParsingCoordinator {
             }
             if (bound instanceof SegmentableFormatReader segBound) {
                 // A settled schema lifted the width above schema_max_fields, so what was bound can be as wide as
-                // the file. Charge it. Same condition as the bound above, read off the same field, so the charge
+                // the file. Charge it. Same condition as the width choice above, read off the same field, so the charge
                 // cannot be skipped on a read the cap did not bound: without a settled schema the resolve runs on
                 // schema_max_fields and the cap bounds what is bound here already.
                 if (settled) {

@@ -79,14 +79,13 @@ public final class SourceStatisticsSerializer {
      * deferred extraction - and each of them moves the page away from the point where the reader drops a row.
      * <p>
      * Written on every resolve, {@code true} or {@code false}, so that ABSENT means something different: a
-     * coordinator that predates the key, which said nothing. Absent must not be read as "cannot fail" - the
-     * predicate this replaced answered YES for a declared read, so a new data node taking absent as no would push
-     * a filter the old coordinator withheld, during a rolling upgrade. Readers use
+     * coordinator that predates the key, which said nothing. Absent must not be read as "cannot fail": a
+     * coordinator that predates the key withholds the filter for a read that declares column types, and a data
+     * node taking absent as no would push it during a rolling upgrade. Readers use
      * {@link #conversionNarrowingStamped} to tell the two apart and read an unstamped plan CONSERVATIVELY - as
-     * though a value may fail. That is not the old plan: the predicate this replaced answered no for an undeclared
-     * read, so such a read is now planned without the pushdown it used to get, for the length of the upgrade
-     * window. Reproducing the old plan exactly would mean asking which columns were declared, which is the read
-     * this change exists to remove.
+     * though a value may fail - which also withholds the pushdown from an unstamped read that declares nothing,
+     * for the length of the upgrade window. Telling those apart would mean asking which columns were declared,
+     * and a read must not turn on that.
      * <p>
      * Like {@link #PARTITION_COLUMNS_KEY}, deliberately
      * not under the {@code _stats.} prefix, so the statistics merges preserve it. Value: {@code Boolean}.
@@ -160,10 +159,9 @@ public final class SourceStatisticsSerializer {
      * coordinator that predates the stamp - is assumed to be able to fail, which withholds the filter pushdown and
      * the deferred extraction for the length of a rolling upgrade and costs nothing but speed.
      * <p>
-     * It deliberately does NOT fall back to asking whether the dataset declared any column types. That question
-     * would reproduce the old plan exactly, and it is schema provenance wearing another name: a signal whose value
-     * is decided by how the schema was produced, consulted while reading. Reintroducing it here would put that
-     * read back for every plan in the upgrade window.
+     * It deliberately does NOT fall back to asking whether the dataset declared any column types. That question is
+     * schema provenance under another name: a signal whose value is decided by how the schema was produced,
+     * consulted while reading.
      */
     static boolean conversionMayNarrowOrIsUnstamped(Map<String, Object> sourceMetadata) {
         return conversionNarrowingStamped(sourceMetadata) == false || conversionMayNarrow(sourceMetadata);

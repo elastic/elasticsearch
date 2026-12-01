@@ -91,9 +91,8 @@ public class OrcFormatReaderDynamicThresholdTests extends ESTestCase {
      * stripe skip only where the column's decode can turn a stored value into a null, because the stripe statistics
      * describe the stored values. A declared date {@code format} does that; being named in a declaration does not.
      * <p>
-     * It used to decline for any column the dataset declared a type for, without comparing that type to the file's,
-     * so {@code id} declared and read at its own {@code bigint} read all three stripes while the same bytes read
-     * without a declaration read one.
+     * A column read at its own type converts nothing, so its dominated stripes are skipped whether or not a type was
+     * declared for it.
      */
     public void testStripeSkipDeclinedOnlyWhereDecodeCanNull() throws Exception {
         byte[] data = createMultiStripeOrcFile(3, (stripeIndex, batch) -> {
@@ -313,7 +312,7 @@ public class OrcFormatReaderDynamicThresholdTests extends ESTestCase {
     }
 
     /**
-     * Reads with the given per-column date parse patterns, which is what now puts a sort column beyond the stripe
+     * Reads with the given per-column date parse patterns, which is what puts a sort column beyond the stripe
      * skip: the pattern parses each value and nulls what it cannot parse, so the raw stripe statistics are not in the
      * unit the column decodes into.
      */

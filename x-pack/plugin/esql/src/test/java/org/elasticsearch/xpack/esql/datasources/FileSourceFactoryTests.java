@@ -214,9 +214,8 @@ public class FileSourceFactoryTests extends ESTestCase {
      * the scan may have to convert. Both halves are read the same way the two planner rules read them, so the
      * plan and the factory cannot reach different verdicts for one read.
      * <p>
-     * The second half used to be "does the dataset declare any column types", which is why a declared read lost
-     * deferred extraction and an inferred read over the same files kept it. The declared
-     * spec is now passed on both axes to show it no longer moves the answer.
+     * Every arm runs once with a spec that declares a column type and once with one that declares none, to show that
+     * a declaration does not move the answer.
      */
     public void testDeferredExtractionFollowsWhetherAValueCanFailToConvert() {
         FileSourceFactory factory = newFileSourceFactory(new ExtractorAwareStubFormatReader("test-parquet", ".parquet"));

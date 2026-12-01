@@ -35,12 +35,12 @@ import java.util.Set;
  *       declaration (as opposed to inference). <b>No reader reads this.</b> Whether a value is converted or the column
  *       is nulled is decided from the type pair alone, by
  *       {@link org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions}: who typed a column does not
- *       change whether a conversion can fail, and keying a read on it made one set of bytes behave two ways.
- *       Nothing left asks <em>which</em> columns are in the set; every reader asks only
- *       whether it is <em>empty</em>, through {@link #isEmpty()} or
- *       {@link #declaresNoStatsAffectingInstructions()} — the latter is how a split decides whether a footer
- *       statistic still describes the read. Retiring the field needs a transport version, so it still crosses
- *       the wire.
+ *       change whether a conversion can fail, so the same bytes read the same way either way.
+ *       Nothing asks <em>which</em> columns are in the set; callers ask only whether it is <em>empty</em>,
+ *       through {@link #isEmpty()} or {@link #declaresNoStatsAffectingInstructions()} — the latter is how a split
+ *       decides whether a footer statistic still describes the read. The field still crosses the wire because a
+ *       data node on an older version keys its reads on it during a rolling upgrade; dropping it needs a
+ *       transport version.
  *       Empty when the mapping declares no column types.</li>
  *   <li>{@code provenance} — whether the {@code readSchema} this spec accompanies is a
  *       {@link SchemaProvenance#DECLARED} claim (bind by name, report absent columns) or was
@@ -129,8 +129,8 @@ public record DeclaredReadSpec(
      * <p>
      * Deliberately blind to {@link #provenance}, unlike {@link #isEmpty()}. The binding mode is an instruction to
      * the text readers and has to survive the wire, which is why {@code isEmpty()} consults it; it says nothing
-     * about whether a footer statistic still describes the read. Asking {@code isEmpty()} here made the split-side
-     * statistics decision turn on whether a declaration existed.
+     * about whether a footer statistic still describes the read, so the split-side statistics decision must not
+     * turn on it.
      */
     public boolean declaresNoStatsAffectingInstructions() {
         return renames.isEmpty() && dateFormats.isEmpty() && declaredTypeColumns.isEmpty();

@@ -363,9 +363,8 @@ public class CsvFormatReaderTests extends ESTestCase {
 
     /**
      * Resolving a schema from a headerless file wider than the cap is refused whatever the reader was told about where
-     * its types came from. Declaring the columns used to lift the cap here, so the same file was refused when its types
-     * were inferred and resolved when they were declared; what decides the bound now is whether a
-     * schema is already pinned, and nothing is pinned on this reader - {@code schema()} is what settles the schema.
+     * its types came from: which limit applies is decided by whether a schema is already pinned, and nothing is
+     * pinned on this reader - {@code schema()} is what settles the schema.
      * A read that does carry a pin is bounded by {@link CsvFormatReader#MAX_HEADER_SPLIT_COLUMNS} instead, which
      * {@code CsvDeclaredHeaderMultiChunkTests} pins. Raising the cap resolves it, and the streaming read's headerless
      * inference then agrees with the plain read, which binds the declared columns without inferring. The synthesized
@@ -470,7 +469,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      * One declared column binds against a header 500 times wider than {@code schema_max_fields}, and the names split
      * from that header are charged to the breaker and released. The cap bounds the schema a read resolves; this split
      * resolves none, it locates {@code c7} among names it then discards, so {@link CsvFormatReader#MAX_HEADER_SPLIT_COLUMNS}
-     * bounds it instead and the cap of 10 is never consulted. Lowering that bound to the cap is what this test catches.
+     * bounds it instead and the cap of 10 is never consulted. Lowering that limit to the cap is what this test catches.
      */
     public void testDeclaredBindingChargesWideHeaderToTheBreakerAndReleasesIt() throws Exception {
         int columns = 5_000;

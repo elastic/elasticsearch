@@ -320,11 +320,8 @@ public class ParquetColumnExtractorTests extends ESTestCase {
     /**
      * An {@code int64} column read as {@code integer} on the deferred path narrows per value, so values in range
      * come back as integers rather than nulls. The deferred-extraction twin of
-     * {@code ParquetFormatReaderTests.testInt64IntegerNarrowsPerValue}: a column must read the same whether or not
-     * extraction was deferred.
-     * <p>
-     * This was two tests, one asserting that the same read null-filled the whole column when nobody had declared
-     * the target type. Nothing about the file or the query differed between them.
+     * {@code ParquetFormatReaderTests.testInt64ReadAsIntegerNarrowsPerValue}: a column must read the same whether or not
+     * extraction was deferred, and whether or not anyone declared the target type.
      */
     public void testDeferredIntegerOverInt64NarrowsPerValue() throws IOException {
         byte[] data = writeSingleInt64File(new long[] { 5L, 7L, 9L });

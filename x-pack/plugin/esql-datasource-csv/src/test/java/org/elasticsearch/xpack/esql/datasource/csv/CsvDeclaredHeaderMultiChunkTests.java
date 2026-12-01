@@ -75,9 +75,9 @@ public class CsvDeclaredHeaderMultiChunkTests extends ESTestCase {
      * A file wider than the cap is readable through a schema the planner pinned: the cap bounds the schema a read
      * resolves, and this read resolves none. The file spans several chunks, so chunk 0 binds from its own header and
      * every later chunk from the width and names the coordinator captured through {@code metadata()} - the one path
-     * that asks the reader to resolve a schema from the file after the pin, and so the one that has to take its bound
-     * from the pin rather than from the call site. Leaving the cap at its default is what makes this a test of that:
-     * raising it to the file's width would pass whatever the bound did.
+     * that asks the reader to resolve a schema from the file after the pin, and so the one that has to take its width
+     * cap from the pin rather than from the call site. Leaving the cap at its default is what makes this a test of
+     * that: raising it to the file's width would pass whatever cap the reader chose.
      */
     public void testDeclaredSchemaOverFileWiderThanTheCapReadsAcrossChunks() throws Exception {
         int columns = ExternalSourceSettings.DEFAULT_SCHEMA_MAX_FIELDS + 201;

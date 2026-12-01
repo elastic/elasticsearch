@@ -145,9 +145,8 @@ public class NdJsonFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * The field cap bounds a declared read too. It used to be lifted for one, so the same wide file was refused when
-     * its types were inferred and read when they were declared - one file, two behaviours, decided by how the
-     * dataset was written down rather than by anything about the file. Raising the cap is the
+     * The field cap bounds a declared read exactly as it bounds an inferred one: the same wide file is refused either
+     * way, because the cap is about the file and not about how the dataset was written down. Raising the cap is the
      * way to read a wide file, and it works the same either way.
      */
     public void testTheFieldCapBoundsADeclaredReadToo() throws IOException {

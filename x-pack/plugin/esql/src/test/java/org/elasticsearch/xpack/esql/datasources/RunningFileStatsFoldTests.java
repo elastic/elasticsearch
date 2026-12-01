@@ -173,8 +173,7 @@ public class RunningFileStatsFoldTests extends ESTestCase {
             ),
             true
         );
-        // Converted per value: the merged counts are dropped. Two arms used to live here, differing only
-        // in a declared-column set that decided whether the drop happened at all.
+        // Converted per value: the merged counts are dropped, whether or not the column was declared.
         assertFirstFileWinsMatches(
             List.of(
                 file("file:///part-a.parquet", DataType.INTEGER, 1L, 2L, 2L),
@@ -183,7 +182,7 @@ public class RunningFileStatsFoldTests extends ESTestCase {
             true
         );
         // Not convertible at all, so the footer reader null-fills the column whole and the harvest
-        // becomes the all-null contract. This is the arm the pair above used to take.
+        // becomes the all-null contract.
         assertFirstFileWinsMatches(
             List.of(
                 file("file:///part-a.parquet", DataType.BOOLEAN, 0L, 1L, 2L),

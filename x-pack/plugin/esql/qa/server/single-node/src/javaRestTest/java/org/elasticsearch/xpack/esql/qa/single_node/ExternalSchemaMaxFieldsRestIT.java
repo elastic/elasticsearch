@@ -179,8 +179,8 @@ public class ExternalSchemaMaxFieldsRestIT extends ESRestTestCase {
     /**
      * {@code first_file_wins} resolves a schema from the anchor alone, so the cap is met there and nowhere else. A wide
      * later file is read: the schema is already settled, and that file's header is split only to locate the anchor's two
-     * columns in it, which is bounded separately. CSV and TSV used to refuse that file unless the dataset declared its
-     * columns, so the same glob was readable or not by how it was written down.
+     * columns in it, which is bounded separately. CSV and TSV read it whether or not the dataset declares its columns,
+     * so the same glob is readable however it was written down.
      * <p>
      * {@code COUNT(*)} runs first, before anything has warmed this glob's files, and with every column pruned - the one
      * shape where the reader is pinned to nothing and so cannot tell a settled schema from none. A {@code KEEP} ahead of
@@ -313,8 +313,8 @@ public class ExternalSchemaMaxFieldsRestIT extends ESRestTestCase {
      * resolve of the first chunk runs after the planner has settled the declared schema, so the file's own width must
      * not decide the read there either. {@code COUNT(*)} runs first, with every column pruned and
      * nothing warmed: the state in which the reader carries no schema of its own, so only the schema the planner
-     * settled can bound that resolve. The first-file-wins twin above is the case that was refused before the bound
-     * moved; this one guards the declared side of the same decision against a later change to how the pin travels.
+     * settled can bound that resolve. The first-file-wins twin above guards the inferred side of the same decision;
+     * this one guards the declared side against a change to how the pin travels.
      */
     public void testDeclaredSchemaOverWideGzippedFileIsRead() throws IOException {
         Map<String, Object> mappings = Map.of(

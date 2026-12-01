@@ -2743,8 +2743,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 super.addEstimateBytesAndMaybeBreak(bytes, label);
             }
         };
-        // Raise the width cap directly. This exercises the schema budget, not the binding mode; the cap used to be
-        // lifted here by claiming a declared read, which no longer lifts it.
+        // Raise the width cap directly. This exercises the schema budget, not the binding mode, and a declared read
+        // does not lift the cap.
         ParquetFormatReader reader = new ParquetFormatReader(new BlockFactory(roomy, blockFactory.bigArrays())).withSchemaMaxFields(
             Integer.MAX_VALUE
         );
@@ -7373,8 +7373,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
      * {@code ParquetColumnExtractorTests.testDeferredIntegerOverInt64NarrowsPerValue}, and of the ORC pair, because a
      * column must read the same across all three paths.
      * <p>
-     * Under {@code fail_fast} this read used to return a column of nulls and a warning, for values a 32-bit integer
-     * holds comfortably, because nobody had declared the target type.
+     * Under {@code fail_fast} the values come back even though nobody declared the target type: whether a value can be
+     * read as the query's type turns on the two types alone.
      */
     public void testInt64ReadAsIntegerNarrowsPerValue() throws Exception {
         MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("x").named("test_schema");
@@ -8797,8 +8797,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
 
     /**
      * A {@code boolean} column read as {@code double} is a pair nothing can convert, so {@code fail_fast} fails the
-     * read naming the column, and {@code null_field} nulls it. Both arms used to null it: the failure arm was
-     * reachable only for a column the dataset declared a type for.
+     * read naming the column, and {@code null_field} nulls it. Neither arm needs the dataset to have declared a type
+     * for the column.
      */
     public void testSchemaMismatchBooleanVsDoubleFollowsErrorMode() throws Exception {
         MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.BOOLEAN).named("x").named("test_schema");
@@ -8846,7 +8846,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
      */
     public void testSchemaMismatchEmitsResponseWarningHeader() throws Exception {
         // A pair even ingest cannot coerce (a number has no ip form) keeps the whole-column null + Warning fallback,
-        // under a mode that keeps reading. fail_fast now fails such a read for any column, not only a declared one.
+        // under a mode that keeps reading. fail_fast fails such a read for any column, declared or not.
         MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT32).named("x").named("test_schema");
         byte[] parquetData = createParquetFile(schema, factory -> {
             Group g = factory.newGroup();
@@ -8898,8 +8898,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
         });
         StorageObject storageObject = createStorageObject(parquetData, "s3://bucket/warn.parquet");
         ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
-        // A pair nothing can convert, under a mode that keeps reading: int32 -> keyword is now converted per value,
-        // and fail_fast would throw rather than warn, and this test is about where the warning goes.
+        // A pair nothing can convert, under a mode that keeps reading: int32 -> keyword is converted per value, and
+        // fail_fast would throw rather than warn, and this test is about where the warning goes.
         List<Attribute> plannerTypes = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.IP));
         List<String> sunk = new ArrayList<>();
 
@@ -13708,10 +13708,11 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * An INFERRED {@code date} over a file rendering {@code date_nanos} is not a widening pair, so both routes null
-     * the column. Reachable under first_file_wins, where a later file's drift is left to the readers.
+     * A {@code date} the dataset never declared, over a file rendering {@code date_nanos}, converts per value on both
+     * routes, as a declared one does: the read follows the pair of types, not who typed the column. Reachable under
+     * first_file_wins, where a later file's drift is left to the readers.
      */
-    public void testInferredDatetimeOverADateNanosFileNullsOnEveryRoute() throws Exception {
+    public void testDatetimeOverADateNanosFileConvertsOnEveryRoute() throws Exception {
         MessageType schema = Types.buildMessage()
             .required(PrimitiveType.PrimitiveTypeName.INT64)
             .as(LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.MICROS))
@@ -13723,7 +13724,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             return List.of(g);
         });
         StorageObject storageObject = createStorageObject(parquetData, "memory://inferred_date_nanos.parquet");
-        ParquetFormatReader reader = new ParquetFormatReader(blockFactory); // NOT declared: inferred planner type
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
         List<Attribute> asDatetime = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
         Object eager;
         try (
@@ -13751,8 +13752,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 Releasables.close(blocks);
             }
         }
-        assertNull("the eager scan must null an inferred narrowing", eager);
-        assertEquals("eager vs deferred for an inferred date over a date_nanos file", eager, deferred);
+        assertEquals("the eager scan narrows the instant to milliseconds", 971211336000L, eager);
+        assertEquals("eager vs deferred for an undeclared date over a date_nanos file", eager, deferred);
     }
 
     /** The LIST twin: the sink reaches {@code decodeList} too. Reverting that argument to {@code null} throws. */
@@ -13868,8 +13869,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
         }
     }
 
-    /** The same, for {@code long -> date} over a bare INT64 column. */
-    public void testInferredDatetimeOverABareInt64NullsOnEveryRoute() throws Exception {
+    /** The same, for {@code long -> date} over a bare INT64 column, read as epoch milliseconds. */
+    public void testDatetimeOverABareInt64ConvertsOnEveryRoute() throws Exception {
         MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("ts").named("test_schema");
         byte[] parquetData = createParquetFile(schema, factory -> {
             Group g = factory.newGroup();
@@ -13905,8 +13906,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 Releasables.close(blocks);
             }
         }
-        assertNull("the eager scan must null an inferred narrowing", eager);
-        assertEquals("eager vs deferred for an inferred date over a bare INT64 file", eager, deferred);
+        assertEquals("the eager scan converts the value whether or not the column was declared", 971211336000L, eager);
+        assertEquals("eager vs deferred for an undeclared date over a bare INT64 file", eager, deferred);
     }
 
 }

@@ -1568,8 +1568,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
     /**
      * The fold's view of the same rule: an INTEGER anchor with a LONG second file converts per value, so
-     * the merged extrema and counts are dropped whoever declared the schema. Passing a declared-column
-     * set used to be what turned this on.
+     * the merged extrema and counts are dropped whoever declared the schema; no declared-column set is
+     * passed, because none is needed.
      */
     public void testFfwFooterAggregateSafeMissesAConvertedColumn() {
         Map<String, Object> agg = ExternalSourceResolver.aggregateFileStatistics(
@@ -1851,20 +1851,16 @@ public class ExternalSourceResolverTests extends ESTestCase {
     }
 
     /**
-     * The strict declared rail ({@code dynamic: false}) opens the anchor for its coercibility check and nothing else,
-     * so the anchor's own footer types are recorded and every later file's record is empty. The first-file-wins rail
+     * The strict declared path ({@code dynamic: false}) opens the anchor for its coercibility check and nothing else,
+     * so the anchor's own footer types are recorded and every later file's record is empty. The first-file-wins path
      * above snapshots each file's own footer type, because it opens them all.
      * <p>
-     * An empty record therefore means one thing only: nobody opened that file. It used to mean that as well as "the
-     * schema was declared", because the rail keyed every file to one shared record carrying the declaration, and a
-     * file whose footer differed from the declaration was not identifiable from the map at all.
-     * <p>
-     * The readers no longer care - they compare the file's actual type to the one being read, per file, at read time.
-     * What this costs is statistics for the files nobody opened: they safe-miss their extrema, because nothing has
-     * established what they hold. The ANCHOR is different, and that is what this pins: its footer was read at
-     * resolution for the coercibility check, so its own types are recorded rather than discarded, which is what used
-     * to make the whole read answer from the declaration instead. Neither file carries statistics out of resolution -
-     * this rail harvests none, as the assertions below state; what the anchor keeps is its types.
+     * An empty record therefore means one thing only: nobody opened that file. The readers do not consult it - they
+     * compare the file's actual type to the one being read, per file, at read time. What it costs is statistics for
+     * the files nobody opened: they safe-miss their extrema, because nothing has established what they hold. The
+     * ANCHOR is different, and that is what this pins: its footer was read at resolution for the coercibility check,
+     * so its own types are recorded rather than discarded. Neither file carries statistics out of resolution - the
+     * strict declared path harvests none, as the assertions below state; what the anchor keeps is its types.
      */
     public void testStrictDeclaredMultiFileRecordsOnlyTheAnchorsTypes() throws Exception {
         String anchorPath = "s3://bucket/data/a.parquet";
@@ -1913,10 +1909,9 @@ public class ExternalSourceResolverTests extends ESTestCase {
             driftInfo.fileSchema().attributes().get(0).dataType()
         );
         assertEquals("with no snapshot, no column reads as pinned", Set.of(), ExternalSourceResolver.pinnedColumnsOf(driftInfo));
-        // And the stamp the whole read carries, which no assertion here used to read. The anchor's int32 widens to
-        // the declared long losslessly, so the anchor alone would say no; the file nobody opened may hold anything,
-        // and that is what makes the answer yes. Conservative, and derived from what was read rather than from the
-        // declaration existing - under the old rule this read answered yes because a column had been declared.
+        // And the stamp the whole read carries. The anchor's int32 widens to the declared long losslessly, so the
+        // anchor alone would say no; the file nobody opened may hold anything, and that is what makes the answer
+        // yes. Conservative, and derived from what was read rather than from the declaration existing.
         assertTrue(
             "a file whose types were never read may hold anything, so a value may fail",
             SourceStatisticsSerializer.conversionMayNarrow(resolved.metadata().sourceMetadata())
@@ -2640,7 +2635,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
     }
 
     /**
-     * A file's types are unknown when nobody read them, which the record now states outright rather than
+     * A file's types are unknown when nobody read them, which the record states outright rather than
      * leaving to be inferred from a null type map - that null is also what a file whose own schema IS the
      * read schema carries.
      */
@@ -5463,8 +5458,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
     /**
      * With the schema pinned from one file, a file carrying no type snapshot was never examined and may hold
-     * anything, so the stamp goes on. This is the arm that used to be answered from provenance, where a declared
-     * read asserted the types rather than having read them.
+     * anything, so the stamp goes on, whether or not the read schema was declared: a declaration asserts types, it
+     * does not read them.
      */
     public void testConversionMayNarrowStampIsOnForAnUnexaminedFileOfAPinnedRead() {
         ExternalSchema readAsLong = new ExternalSchema(List.of(attr("x", DataType.LONG)));
@@ -5488,12 +5483,12 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
     /**
      * An explicitly named single file's own schema IS its types, so nothing is being converted and the stamp stays
-     * off. Reading an absent snapshot as "unknown" here withheld filter pushdown from the commonest read there is.
+     * off. Reading an absent snapshot as "unknown" here would withhold filter pushdown from the commonest read there
+     * is.
      * <p>
      * Driven through the resolver, because what makes this answerable is the PRODUCER: the single-file path records
      * the column types it just read out of the file, so the stamp is computed by comparing them with the types being
-     * read. It used to hand over nothing, which left the question answerable only by asking how the schema had been
-     * authored - the read this change exists to remove.
+     * read, rather than by asking how the schema was authored.
      */
     public void testASingleInferredFileRecordsItsOwnTypesAndStampsNoNarrowing() throws Exception {
         String filePath = "s3://bucket/data/only.parquet";
@@ -5673,9 +5668,9 @@ public class ExternalSourceResolverTests extends ESTestCase {
     /**
      * A strict single-file read reads that file's footer for the coercibility check, so its types are recorded and
      * the stamp is computed by comparing them with the declared types - it is NOT decided by the declaration
-     * merely existing. The sync footer check used to discard what it read, which made every {@code dynamic: false}
-     * single-file dataset answer "a value may fail" whatever the file held: the flag renamed, which is exactly
-     * the proxy this must not establish.
+     * merely existing. The sync footer check keeps what it read; discarding it would make every
+     * {@code dynamic: false} single-file dataset answer "a value may fail" whatever the file held, which is the
+     * declaration flag under another name.
      */
 
     public void testAStrictSingleFileStampsFromTheFilesTypesNotFromTheDeclaration() throws Exception {
@@ -5708,15 +5703,13 @@ public class ExternalSourceResolverTests extends ESTestCase {
     }
 
     /**
-     * The criterion this change is held to: no decision taken after the schema is settled may be decided by whether
-     * a declaration exists. Two files holding the same type, read at that type, must stamp the same whether the
-     * dataset declares the column or not, on every schema_resolution rail.
+     * No decision taken after the schema is settled may be decided by whether a declaration exists. Two files holding
+     * the same type, read at that type, must stamp the same whether the dataset declares the column or not, on every
+     * schema_resolution path.
      * <p>
-     * Before this change the strict and union-by-name rails recorded no per-file types, so the undeclared arm fell
-     * through to "a value may fail" while the declared arm's overlay synthesized a type map from the file schema and
-     * stamped "nothing can fail". Same bytes, same types, different plan - under skip_row the declared arm pushed a
-     * filter the undeclared arm withheld. Reverting either reconcile rail to the three-arg FileSchemaInfo turns the
-     * union_by_name and strict arms of this test red.
+     * The strict and union-by-name paths record each file's own types, so both arms answer from what the files hold.
+     * Reverting either reconcile path to the three-arg FileSchemaInfo records no per-file types, so that path stamps
+     * "a value may fail" and the union_by_name or strict arm of this test goes red.
      */
     public void testTheStampDoesNotDependOnWhetherAColumnWasDeclared() throws Exception {
         List<Attribute> fileSchema = List.of(attr("x", DataType.LONG));
@@ -5732,8 +5725,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 }
                 Map<String, List<StorageEntry>> listingsByPrefix = Map.of(StoragePath.of(DECLARED_GLOB).patternPrefix().toString(), files);
                 ExternalSourceResolver resolver = createResolver(schemasByPath, listingsByPrefix);
-                // dynamic:true, so the schema is still inferred from the files and only the type is declared. This is
-                // the arm whose overlay used to synthesize the per-file types the rails had not recorded.
+                // dynamic:true, so the schema is still inferred from the files and only the type is declared.
                 Map<String, DatasetMapping> mappings = declared
                     ? Map.of(
                         DECLARED_GLOB,
@@ -5761,7 +5753,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 if (resolution.equals("first_file_wins")) {
                     // The anchor pins the schema and the files after it have nothing recorded on a cold cache, so the
                     // read is planned as though a value may fail. Both arms get that same answer, which is what this
-                    // test is about; the cost of it is named in the PR body rather than being a defect.
+                    // test is about; under skip_row it costs these reads their filter pushdown, and is not a defect.
                     assertTrue(resolution + ", declared=" + declared + ": the files after the anchor are unexamined", stamped);
                 } else {
                     assertFalse(
@@ -5774,7 +5766,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
     }
 
     /**
-     * A glob matching one file under {@code dynamic: false}: the strict rail opens that file for its coercibility
+     * A glob matching one file under {@code dynamic: false}: the strict declared path opens that file for its coercibility
      * check, so its own types are recorded and the stamp is answered from them. No later file is left unexamined, so
      * the answer is the file's, which is the whole point - a one-file glob and a one-file path state the same thing
      * about the same bytes, and so must stamp alike whether or not the columns were written down
@@ -5813,7 +5805,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
     /**
      * A file with no recorded types is one nobody opened, so nothing has established what it holds and the stamp must
      * say a value can fail. A declaration is the schema someone asked for, not what is there, so it cannot stand in:
-     * comparing the declared type against itself called every such read safe. The strict declared rail reaches this
+     * comparing the declared type against itself would call every such read safe. The strict declared path reaches this
      * state for every file after the anchor
      * ({@link #testStrictDeclaredMultiFileRecordsOnlyTheAnchorsTypes}); this builds it directly.
      */

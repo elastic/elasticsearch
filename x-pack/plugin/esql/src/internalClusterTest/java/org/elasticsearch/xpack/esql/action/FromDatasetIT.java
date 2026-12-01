@@ -2376,8 +2376,8 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
         // A declared INTEGER target over a physical int64 column, reached through the non-strict overlay and a `path`
         // rename: FileSourceFactory physicalizes the target to `emp_no` and the reader narrows int64 -> integer per
         // value. The Integer-valued (not Long) non-null results prove both that the conversion happened and that the
-        // target type is INTEGER. This used to be the contrast to an inferred first_file_wins clash, which null-filled
-        // the same column whole (parquet-multifile.parquetFfwAllRows); that read now narrows too, so the two agree.
+        // target type is INTEGER. An inferred first_file_wins clash over the same column narrows the same way
+        // (parquet-multifile.parquetFfwAllRows).
         assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest("local_ds", Map.of())));
         Path parquet = writeParquetRenameFixture(); // physical emp_no int64 = 1,2,3 (all fit in integer)
         Map<String, DatasetFieldMapping> properties = new LinkedHashMap<>();
@@ -6661,8 +6661,7 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
         assertThat(firstRowOf("FROM drift_pq_type_ffw | WHERE x IS NOT NULL | STATS c = COUNT(x)"), equalTo(List.of(4L)));
         assertThat(firstRowOf("FROM drift_pq_type_ffw | STATS c = COUNT(x)"), equalTo(List.of(4L)));
         // A converted column's footer statistics describe the values before conversion, so they are withheld and
-        // the aggregate is answered by scanning. It used to be served warm because the column read as all-null,
-        // which made the statistics trivially right about a column the user should never have been given.
+        // the aggregate is answered by scanning.
         assertThat(documentsReadBy("FROM drift_pq_type_ffw | STATS c = COUNT(x)"), greaterThan(0L));
         assertThat(
             firstRowOf("FROM drift_pq_type_ffw | WHERE x IS NOT NULL | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"),
@@ -6852,8 +6851,8 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
         assertAcked(client().execute(PutDatasetAction.INSTANCE, putDatasetRequest("re_put_legacy_omit", FILE_DS, resource, settings)));
         Dataset second = getDataset("re_put_legacy_omit");
         assertThat(second.settings().get("schema_resolution"), equalTo("first_file_wins"));
-        // Both resolutions now count every row: under first_file_wins part-b's int64 x narrows into the anchor's
-        // int32 rather than reading as null, so the count no longer distinguishes them - the stored setting does.
+        // Both resolutions count every row: under first_file_wins part-b's int64 x narrows into the anchor's int32
+        // rather than reading as null, so the count does not distinguish them - the stored setting does.
         assertThat(firstRowOf("FROM re_put_legacy_omit | STATS c = COUNT(x)"), equalTo(List.of(4L)));
     }
 

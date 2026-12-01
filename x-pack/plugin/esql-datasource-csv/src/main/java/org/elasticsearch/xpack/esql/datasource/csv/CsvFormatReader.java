@@ -3559,7 +3559,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * The pin is what this reads, never where the pin came from: the planner pins a declared schema and an anchor
      * file's inferred schema through the same field, so a {@code first_file_wins} glob's wide later file and a
      * {@code dynamic: false} dataset's wide file are bounded alike. A streaming read asks this
-     * reader for its first chunk's metadata after the pin, which is why the bound has to follow the pin rather than the
+     * reader for its first chunk's metadata after the pin, which is why the width cap has to follow the pin rather than the
      * call site; the two sites that can only ever be locating names take {@link #MAX_HEADER_SPLIT_COLUMNS} directly.
      */
     private int widthBound() {
@@ -3662,7 +3662,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * it, and raising the cap is the remedy, so the message names the setting. At the ceiling raising it is rejected
      * too, and the same number bounds a split locating a settled schema's columns
      * ({@link #MAX_HEADER_SPLIT_COLUMNS}), which no setting raises, so the message states the width instead of offering
-     * a remedy that does not work. It speaks of the file rather than the schema because at that bound the file's own
+     * a remedy that does not work. It speaks of the file rather than the schema because at that cap the file's own
      * header is what is too wide, whether or not a schema was being resolved from it.
      */
     static String columnCapMessage(int maxFields) {

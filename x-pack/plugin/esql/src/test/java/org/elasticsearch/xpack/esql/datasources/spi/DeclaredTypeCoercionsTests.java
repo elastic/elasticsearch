@@ -81,11 +81,10 @@ public class DeclaredTypeCoercionsTests extends ESTestCase {
     );
 
     /**
-     * The licence an inferred column has today is {@link TypeWidening}'s lossless promotion; the licence a declared
-     * column has is {@link DeclaredTypeCoercions#supports}. These are now collapsed, so a file's column type is
-     * read the same way whatever produced the schema, and that collapse is only safe in one direction: every
-     * pair an inferred column may widen through must already be a supported pair, or giving both columns the
-     * {@code supports} licence would silently REFUSE a read that works today.
+     * A file's column type is read under {@link DeclaredTypeCoercions#supports} whatever produced the schema, while an
+     * inferred schema settles a cross-file clash through {@link TypeWidening}'s lossless promotion. That is only safe
+     * in one direction: every pair an inferred column may widen through must also be a supported pair, or the
+     * {@code supports} check would silently REFUSE a read the widening admitted.
      * <p>
      * Enumerated over every pair {@code EsqlDataTypeConverter.commonType} admits rather than over the promotions by
      * name, so a widening it starts admitting without a matching {@code supports} arm fails here instead of narrowing

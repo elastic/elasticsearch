@@ -34,7 +34,7 @@ package org.elasticsearch.xpack.esql.datasources;
  * Reading it to decide per-value coercion, the error mode's reach, which statistics a column may publish, filter
  * pushdown or a reader's column-count cap makes the same bytes read two different ways depending on whether the
  * dataset happens to carry a mapping. Do not add such a read. One cap decision sits outside the readers: the strict
- * rail's coercibility probe raises the column cap at resolution time for a declared dataset.
+ * declared path's coercibility probe raises the column cap at resolution time for a declared dataset.
  * <p>
  * Under {@code dynamic:true} the schema is {@code INFERRED} (read from the file); under {@code dynamic:false} it is
  * a {@code DECLARED} claim. One exception, in the resolver: a {@code dynamic:true} text source whose declaration

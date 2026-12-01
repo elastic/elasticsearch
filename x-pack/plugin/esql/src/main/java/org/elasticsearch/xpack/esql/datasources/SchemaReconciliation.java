@@ -159,8 +159,9 @@ public final class SchemaReconciliation {
          * Derived from {@link #inferredTypes} rather than stored, so the two cannot disagree. Storing it would
          * admit a true with no type map: {@code normalizeSplitStats} would then take the pinned read schema for
          * the file's own types, which is the wrong schema. False therefore means one thing only - no
-         * rail opened this file, which is the case for a file a declared-strict read never examined and for a
-         * first-file-wins file with no cached snapshot. Every rail that does read a file's schema records it.
+         * resolution path opened this file, which is the case for a file a declared-strict read never examined and
+         * for a first-file-wins file with no cached snapshot. Every resolution path that reads a file's schema
+         * records it.
          */
         public boolean nativeTypesRead() {
             return inferredTypes != null;
@@ -334,9 +335,8 @@ public final class SchemaReconciliation {
                 mapping = interner.intern(new ColumnMapping(identity, null));
             }
             // Strict read every file's schema to compare them, so each file's own types are known here.
-            // Recording them keeps null meaning "never examined" rather than "examined by a rail that
-            // did not bother to write it down", which is what made the read decision depend on whether a
-            // declaration happened to exist.
+            // Recording them keeps null meaning "never examined" rather than also "examined but not written
+            // down", so the read decision cannot depend on whether a declaration happens to exist.
             perFileInfo.put(filePath, new FileSchemaInfo(interner.intern(canonical), mapping, stats, sharedTypeMap(typeMaps, canonical)));
         }
 
@@ -741,7 +741,7 @@ public final class SchemaReconciliation {
      * already interned and charged, so a per-file map would be the only structure in {@link FileSchemaInfo} that grows
      * with the file count outside the planning reservation - every file of a strict glob has the same schema by
      * definition, so that is one map for the whole read rather than one per file. The key is the interned list, so
-     * files sharing a shape share its map. Immutable because it is now shared: nothing may retype one file's entry.
+     * files sharing a shape share its map. Immutable because it is shared: nothing may retype one file's entry.
      */
     private static Map<String, DataType> sharedTypeMap(Map<List<Attribute>, Map<String, DataType>> cache, List<Attribute> canonical) {
         return cache.computeIfAbsent(canonical, schema -> Collections.unmodifiableMap(typeMap(schema)));

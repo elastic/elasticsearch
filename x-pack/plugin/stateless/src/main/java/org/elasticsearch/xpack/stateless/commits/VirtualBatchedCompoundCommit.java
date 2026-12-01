@@ -104,7 +104,7 @@ import static org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit.
  * </p>
  *
  * */
-public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements Closeable, AbstractBatchedCompoundCommit, UploadableBlob {
+public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements Closeable, AbstractBatchedCompoundCommit, BlobUploadSource {
 
     private static final Logger logger = LogManager.getLogger(VirtualBatchedCompoundCommit.class);
 

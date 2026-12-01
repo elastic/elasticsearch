@@ -77,11 +77,11 @@ import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BccUploadMetrics;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
+import org.elasticsearch.xpack.stateless.commits.BlobUploadSource;
 import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.StaleCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
-import org.elasticsearch.xpack.stateless.commits.UploadableBlob;
 import org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
@@ -970,7 +970,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
      */
     void uploadBlob(
         BlobContainer blobContainer,
-        UploadableBlob blob,
+        BlobUploadSource blob,
         Map<String, Object> blobAttributes,
         ActionListener<UploadTiming> listener
     ) {
@@ -983,7 +983,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         );
     }
 
-    private static boolean assertContainerOfBlob(BlobContainer blobContainer, UploadableBlob blob) {
+    private static boolean assertContainerOfBlob(BlobContainer blobContainer, BlobUploadSource blob) {
         final var parts = blobContainer.path().parts();
         final var shardId = blob.shardId();
         assert parts.size() >= 3
@@ -1889,13 +1889,13 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     static final String UPLOAD_SUCCESS_ATTRIBUTE_KEY = "es_upload_success";
 
     /**
-     * Uploads an {@link UploadableBlob}, whatever its kind. The listener is completed successfully only if the upload did not fail, which
+     * Uploads a {@link BlobUploadSource}, whatever its kind. The listener is completed successfully only if the upload did not fail, which
      * is critical since completing the listener successfully for a failed write can lead to erroneously deleted files.
      */
     private class BlobUploadTask extends AbstractRunnable {
         private final long enqueuedAtNanos;
         private final BlobContainer blobContainer;
-        private final UploadableBlob blob;
+        private final BlobUploadSource blob;
         private final Map<String, Object> blobAttributes;
         private final ActionListener<UploadTiming> listener;
         private final boolean isDebugEnabled;
@@ -1903,7 +1903,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         BlobUploadTask(
             long enqueuedAtNanos,
             BlobContainer blobContainer,
-            UploadableBlob blob,
+            BlobUploadSource blob,
             Map<String, Object> blobAttributes,
             ActionListener<UploadTiming> listener
         ) {

@@ -15,7 +15,7 @@ import java.io.InputStream;
 
 /// A blob to upload to the object store: what to write and how to read its bytes. The caller keeps the source of the bytes readable
 /// until the listener of the upload is completed, and the upload holds a reference of its own while it writes the blob.
-public interface UploadableBlob extends RefCounted {
+public interface BlobUploadSource extends RefCounted {
 
     ShardId shardId();
 

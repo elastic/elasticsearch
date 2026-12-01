@@ -24,8 +24,8 @@ import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.stateless.commits.BccUploadMetrics;
 import org.elasticsearch.xpack.stateless.commits.Blob;
+import org.elasticsearch.xpack.stateless.commits.BlobUploadSource;
 import org.elasticsearch.xpack.stateless.commits.MergeBlob;
-import org.elasticsearch.xpack.stateless.commits.UploadableBlob;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService.UploadTiming;
 import org.elasticsearch.xpack.stateless.test.FakeStatelessNode;
@@ -57,7 +57,7 @@ public class BlobUploadTests extends ESTestCase {
     /**
      * A blob whose bytes are held in memory, that counts what the upload does with it.
      */
-    private static class TestBlob extends AbstractRefCounted implements UploadableBlob {
+    private static class TestBlob extends AbstractRefCounted implements BlobUploadSource {
         private final ShardId shardId;
         private final MergeBlob blob;
         private final byte[] bytes;

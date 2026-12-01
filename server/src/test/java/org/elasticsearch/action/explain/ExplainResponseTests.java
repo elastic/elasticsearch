@@ -113,6 +113,7 @@ public class ExplainResponseTests extends AbstractXContentSerializingTestCase<Ex
                 () -> randomExplanation(randomExplanation(randomExplanation()), randomExplanation())
             );
             case 3 -> getResult = mutateGetResult(getResult);
+            default -> throw new IllegalArgumentException("invalid randomization case");
         }
         return new ExplainResponse(index, id, instance.isExists(), explanation, getResult);
     }
@@ -134,6 +135,7 @@ public class ExplainResponseTests extends AbstractXContentSerializingTestCase<Ex
             case 1 -> source = randomValueOtherThan(source, () -> RandomObjects.randomSource(random()));
             case 2 -> documentFields = randomFieldsMap();
             case 3 -> metaFields = randomFieldsMap();
+            default -> throw new IllegalArgumentException("invalid randomization case");
         }
         return new GetResult(
             toMutate.getIndex(),

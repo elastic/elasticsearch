@@ -55,7 +55,8 @@ public class QueryExplanationTests extends AbstractXContentSerializingTestCase<Q
             case 1 -> shard = randomValueOtherThan(shard, () -> randomInt(100));
             case 2 -> valid = valid == false;
             case 3 -> explanation = randomValueOtherThan(explanation, () -> randomAlphaOfLength(randomIntBetween(10, 100)));
-            default -> error = randomValueOtherThan(error, () -> randomAlphaOfLength(randomIntBetween(10, 100)));
+            case 4 -> error = randomValueOtherThan(error, () -> randomAlphaOfLength(randomIntBetween(10, 100)));
+            default -> throw new IllegalArgumentException("invalid randomization case");
         }
         return new QueryExplanation(index, shard, valid, explanation, error);
     }

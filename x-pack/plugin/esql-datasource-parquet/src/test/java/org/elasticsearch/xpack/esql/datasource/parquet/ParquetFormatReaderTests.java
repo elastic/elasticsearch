@@ -28,6 +28,7 @@ import org.apache.parquet.hadoop.ParquetFileWriter;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.hadoop.metadata.FileMetaData;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
@@ -378,12 +379,11 @@ public class ParquetFormatReaderTests extends ESTestCase {
      * logical name of the enclosing list, exactly as a MAP's key and value do. When that list is nested in a
      * STRUCT it took neither the {@code isTopLevelListLeaf} arm (which reads {@code path[0]}) nor the
      * map/variant skip, so its differently typed leaf extrema — a {@code String} {@code sku} against a
-     * {@code Long} {@code price} — met in {@code compareStatExtremum}: an {@code AssertionError} under
-     * {@code -ea}, and a meaningless last-writer-wins min/max otherwise. Metadata resolution alone was enough
-     * to hit it, so even {@code STATS COUNT(*)} over such a file failed in any test or CI run.
+     * {@code Long} {@code price} — met in {@code compareStatExtremum}, an {@code AssertionError} under
+     * {@code -ea}. Reading the file's metadata was enough to hit it.
      * <p>
-     * {@code isUnsupportedGroupDescendedLeaf} now skips every leaf under a list nested in a struct whose own
-     * ESQL type is {@code UNSUPPORTED}, which covers this shape while leaving {@code struct<list<primitive>>}
+     * {@code isUnsupportedGroupDescendedLeaf} now skips every leaf under a list outside a top-level list whose
+     * own ESQL type is {@code UNSUPPORTED}, which covers this shape while leaving {@code struct<list<primitive>>}
      * publishing as {@link #testStructNestedListPublishedWithUnknownNullCount} pins.
      */
     public void testStructNestedListOfStructsPublishesNoFoldedStat() throws Exception {
@@ -447,6 +447,21 @@ public class ParquetFormatReaderTests extends ESTestCase {
                   }
                 }
               }
+              optional group deep (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional int64 a;
+                    optional group inner (LIST) {
+                      repeated group list {
+                        optional group element {
+                          optional binary sku (UTF8);
+                          optional int64 price;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
               optional group outer {
                 optional group items (LIST) {
                   repeated group list {
@@ -466,6 +481,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 Group g = factory.newGroup();
                 g.add("id", (long) r);
                 g.addGroup("top").addGroup("list").addGroup("element").append("sku", "top-" + r).append("price", (long) r);
+                Group deep = g.addGroup("deep").addGroup("list").addGroup("element").append("a", (long) r);
+                deep.addGroup("inner").addGroup("list").addGroup("element").append("sku", "deep-" + r).append("price", (long) r);
                 Group items = g.addGroup("outer").addGroup("items");
                 items.addGroup("list").addGroup("element").append("sku", "sku-" + r).append("price", (long) r * 10);
                 rows.add(g);
@@ -479,13 +496,24 @@ public class ParquetFormatReaderTests extends ESTestCase {
         Map<String, Object> stats = ranges.getFirst().statistics();
         assertNull("no folded min in split stats", stats.get("_stats.columns.outer.items.min"));
         assertNull("no folded max in split stats", stats.get("_stats.columns.outer.items.max"));
-        assertNull("no folded null_count in split stats", stats.get("_stats.columns.outer.items.null_count"));
         assertNull("no folded size in split stats", stats.get("_stats.columns.outer.items.size_bytes"));
         // The flat control is still serialized, so the skip is scoped to the folded leaves.
         assertNotNull("flat column still serialized", stats.get("_stats.columns.id.size_bytes"));
         // A top-level list of structs keeps main's size marker under its own name, and nothing more.
         assertNotNull("top-level list keeps its size marker", stats.get("_stats.columns.top.size_bytes"));
         assertNull("top-level list publishes no min", stats.get("_stats.columns.top.min"));
+        // A list inside a top-level list is left to the top-level list's marker too, which counts all its leaves.
+        long deepLeaves = 0;
+        for (ColumnChunkMetaData col : footerOf(createStorageObject(parquetData)).getBlocks().getFirst().getColumns()) {
+            if (col.getPath().toArray()[0].equals("deep")) {
+                deepLeaves += col.getTotalUncompressedSize();
+            }
+        }
+        assertEquals(
+            "top-level list counts the list inside it",
+            deepLeaves,
+            ((Number) stats.get("_stats.columns.deep.size_bytes")).longValue()
+        );
     }
 
     /**

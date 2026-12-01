@@ -2017,7 +2017,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 ColumnDescriptor desc = parquetSchema.getColumnDescription(path);
                 if (desc != null && isUnsupportedGroupDescendedLeaf(parquetSchema, path)) {
                     // A MAP's key/value leaves, a VARIANT's metadata/value/typed_value.* leaves, and the leaves of
-                    // a list of structs inside a struct all collapse to the same logical name (they stop at the
+                    // an unsupported list such as a list of structs inside a struct all collapse to the same logical name (they stop at the
                     // enclosing annotated group) and can be heterogeneously typed, so folding their footer stats
                     // into one entry trips the heterogeneity net in the min/max merge. Every such group is
                     // UNSUPPORTED downstream and its stats are never consumed, so skip those leaves entirely.
@@ -2037,7 +2037,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 }
                 // Key non-top-level leaves on the flattener's logical leaf name so the stats bind to the
                 // same attribute name the planner uses (a struct-nested list leaf answers.text.list.element
-                // is surfaced as answers.text). MAP and VARIANT leaves, and a struct-nested list of structs'
+                // is surfaced as answers.text). MAP and VARIANT leaves, and an unsupported struct-nested list's
                 // leaves, are excluded above (isUnsupportedGroupDescendedLeaf) because several of them share
                 // this one name yet can be heterogeneously typed, which would fold into one entry and trip the
                 // min/max merge net.
@@ -2423,12 +2423,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             ColumnDescriptor desc = parquetSchema.getColumnDescription(path);
             if (desc != null && isUnsupportedGroupDescendedLeaf(parquetSchema, path)) {
                 // Skip leaves under a group that folds several of them onto one logical name (a MAP, a VARIANT,
-                // or a list of structs inside a struct): put() here would silently record wrong last-writer-wins
-                // stats (value-over-key for a MAP, one Variant internal over another, one element field over
-                // its sibling), and every such group is UNSUPPORTED downstream so the stats are never consumed. Unlike extractStatistics
-                // there is no UNSUPPORTED
-                // publish filter here, so this skip is the only thing keeping those keys out of a split's
-                // serialized stats. Mirrors extractStatistics.
+                // or an unsupported list such as a list of structs inside a struct): put() here would silently
+                // record wrong last-writer-wins stats (value-over-key for a MAP, one Variant internal over
+                // another, one element field over its sibling), and every such group is UNSUPPORTED downstream
+                // so the stats are never consumed. Unlike extractStatistics there is no UNSUPPORTED publish
+                // filter here, so this skip is the only thing keeping those keys out of a split's serialized
+                // stats. Mirrors extractStatistics.
                 continue;
             }
             if (desc != null && desc.getMaxRepetitionLevel() > 0 && isTopLevelListLeaf(parquetSchema, path)) {
@@ -2444,8 +2444,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // Publish non-top-level leaves under the flattener's logical leaf name (which stops at an
             // enclosing LIST/MAP/VARIANT) so a COUNT/MIN/MAX(answers.text) lookup resolves. The raw leaf path
             // "answers.text.list.element" would never be found by the planner's attribute name.
-            // See extractStatistics for the logical-name keying rationale; MAP and VARIANT leaves, and a
-            // struct-nested list of structs' leaves, are skipped above (isUnsupportedGroupDescendedLeaf) since
+            // See extractStatistics for the logical-name keying rationale; MAP and VARIANT leaves, and an
+            // unsupported struct-nested list's leaves, are skipped above (isUnsupportedGroupDescendedLeaf) since
             // several of theirs collapse to one shared name.
             String colName = desc != null ? logicalLeafName(parquetSchema, path) : col.getPath().toDotString();
             stats.put(SourceStatisticsSerializer.columnSizeBytesKey(colName), col.getTotalUncompressedSize());
@@ -2578,9 +2578,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         // Last-resort net: heterogeneously typed extrema (e.g. a MAP key String against a value Long, or a
         // VARIANT's BINARY metadata against a shredded INT32 typed_value) must not cross-cast into a raw
-        // ClassCastException. The statistics producers already skip every leaf folded onto a shared name
-        // (isUnsupportedGroupDescendedLeaf), so in production only same-type extrema reach here — a mismatch means
-        // a fold regression upstream. Fail loudly under -ea (tests/CI) to catch it, and fall back to a safe 0
+        // ClassCastException. The statistics producers skip the leaves of a MAP, a VARIANT and an
+        // unsupported list outside a top-level list (isUnsupportedGroupDescendedLeaf); a mismatch here means a
+        // fold those skips do not cover. Fail loudly under -ea (tests/CI) to catch it, and fall back to a safe 0
         // in production rather than crashing on the cross-cast.
         if (a.getClass() != b.getClass()) {
             assert false
@@ -3918,7 +3918,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
 
     /**
      * Whether the leaf reached by {@code descriptorPath} sits under a {@code MAP} or {@code VARIANT} group at
-     * any depth, or under a list of structs below the top level. Each is a group whose several physical leaves
+     * any depth, or under an unsupported {@code LIST} that is not inside a top-level list. Each is a group whose several physical leaves
      * {@link #logicalLeafName} collapses onto the group's single dotted name, and each resolves to
      * {@link DataType#UNSUPPORTED} downstream — so their
      * footer statistics are never consumed, and folding them is actively harmful in two ways:
@@ -3937,13 +3937,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * heuristic, so it covers every shape at any depth: {@code struct<map>}, {@code map<string,list>},
      * {@code map<string,struct>}, and both unshredded and shredded VARIANT.
      * <p>
-     * A {@code LIST} below the top level is skipped when its own ESQL type is {@link DataType#UNSUPPORTED}, as a
-     * list of structs is: {@code struct<list<struct>>} folds its element fields onto the list's one name exactly
-     * as a MAP folds its key and value. {@link #convertGroupTypeToEsql} resolves a list of one primitive to that
-     * primitive's type, so a struct-nested list of primitives keeps its statistics. A top-level list is left to
-     * {@link #isTopLevelListLeaf}, which publishes its size marker.
+     * A {@code LIST} is skipped when its own ESQL type is {@link DataType#UNSUPPORTED}, as a list of structs is:
+     * {@code struct<list<struct>>} folds its element fields onto the list's one name exactly as a MAP folds its
+     * key and value. {@link #convertGroupTypeToEsql} resolves a list of one primitive to that primitive's type,
+     * so a struct-nested list of primitives keeps its statistics. Every leaf under a top-level {@code LIST},
+     * including one under a list inside it, is left to {@link #isTopLevelListLeaf}, which publishes the
+     * top-level list's size marker as on main.
      */
     private static boolean isUnsupportedGroupDescendedLeaf(GroupType schema, String[] descriptorPath) {
+        boolean underTopLevelList = schema.getType(descriptorPath[0])
+            .getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation;
         Type current = schema;
         for (String segment : descriptorPath) {
             // The descriptor path is always resolvable within the schema it came from, so every
@@ -3955,7 +3958,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     || logical instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation) {
                     return true;
                 }
-                if (current != schema
+                if (underTopLevelList == false
                     && logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation
                     && convertGroupTypeToEsql(child.asGroupType()) == DataType.UNSUPPORTED) {
                     return true;

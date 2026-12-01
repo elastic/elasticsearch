@@ -253,10 +253,10 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
         }
     }
 
-    public void testBuffersAreReservedOncePerOperator() {
+    public void testBuffersAreReservedOncePerOperatorAndCapAtPageSize() {
         long small = breakerUsedWhileOperatorIdle(10);
         long large = breakerUsedWhileOperatorIdle(50);
-        assertThat(large - small, equalTo(5L * Integer.BYTES * 40));
+        assertThat(large - small, equalTo(5L * Integer.BYTES * (16 - 10)));
     }
 
     /** The bytes the breaker holds once the operator has given back every row of three input pages, which it still holds. */
@@ -281,23 +281,58 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
         return used[0];
     }
 
+    public void testBuffersAreNotReservedForPageSizeTheRowsDoNotUse() {
+        var context = driverContext();
+        Page page = parentsAt(context.blockFactory(), 0);
+        DocVector docs = page.<DocBlock>getBlock(0).asVector();
+        try (NestedChildren children = factory(1_000_000).children().get(context)) {
+            long before = context.breaker().getUsed();
+            try (NestedChildren.Expansion expansion = children.expand(docs, 1_000_000)) {
+                assertThat(context.breaker().getUsed(), equalTo(before));
+                releaseFields(expansion.next());
+                assertThat(expansion.hasNext(), is(false));
+            }
+            assertThat(context.breaker().getUsed() - before, equalTo(5L * Integer.BYTES * 16));
+        }
+        page.releaseBlocks();
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    private static void releaseFields(NestedChildren.Rows rows) {
+        for (Block field : rows.fields()) {
+            field.close();
+        }
+    }
+
     public void testExpansionsOpenOneAtATimeAndBuffersGrowForLargerPages() {
         var context = driverContext();
         Page page = parents(context.blockFactory(), 0, 4);
         DocVector docs = page.<DocBlock>getBlock(0).asVector();
-        try (NestedChildren children = factory(2).children().get(context)) {
+        NestedChildren.Factory withoutColumns = NestedChildren.factory(
+            shards(),
+            "items",
+            List.of(),
+            List.of(),
+            List.of(),
+            PlannerSettings.DEFAULTS,
+            EsqlTestUtils.TEST_CFG
+        );
+        try (NestedChildren children = withoutColumns.get(context)) {
             long before = context.breaker().getUsed();
             try (NestedChildren.Expansion first = children.expand(docs, 2)) {
                 expectThrows(IllegalStateException.class, () -> children.expand(docs, 2));
+                assertThat(context.breaker().getUsed(), equalTo(before));
+                first.next();
                 assertThat(first.hasNext(), is(true));
                 assertThat(context.breaker().getUsed() - before, equalTo(5L * Integer.BYTES * 2));
             }
             try (NestedChildren.Expansion second = children.expand(docs, 2)) {
+                second.next();
                 assertThat(second.hasNext(), is(true));
                 assertThat(context.breaker().getUsed() - before, equalTo(5L * Integer.BYTES * 2));
             }
             try (NestedChildren.Expansion third = children.expand(docs, 8)) {
-                assertThat(third.hasNext(), is(true));
+                third.next();
                 assertThat(context.breaker().getUsed() - before, equalTo(5L * Integer.BYTES * 8));
             }
         }
@@ -418,28 +453,64 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
         assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 
-    public void testBufferReservationTrippingTheBreakerLeavesNothingReserved() {
-        Page page = parents(blockFactory(), 0, 4);
+    public void testBufferGrowthTrippingTheBreakerLeavesNothingReserved() {
+        assumeTrue("the input needs more rows than the breaker holds buffers for", parentsPerSegment() * shardCount() >= 700);
+        var input = driverContext();
+        Page page = parents(input.blockFactory(), 0, 700);
         DocVector docs = page.<DocBlock>getBlock(0).asVector();
         DriverContext context = limitedContext();
-        try (NestedChildren children = factory(2).children().get(context)) {
-            long before = context.breaker().getUsed();
-            expectThrows(CircuitBreakingException.class, () -> children.expand(docs, 1_024));
-            assertThat(context.breaker().getUsed(), equalTo(before));
-            try (NestedChildren.Expansion expansion = children.expand(docs, 2)) {
-                assertThat(expansion.hasNext(), is(true));
-            }
+        long before = context.breaker().getUsed();
+        try (NestedChildren children = factory(1_024).children().get(context)) {
+            expectThrows(CircuitBreakingException.class, () -> {
+                try (NestedChildren.Expansion expansion = children.expand(docs, 1_024)) {
+                    expansion.next();
+                }
+            });
         }
+        assertThat(context.breaker().getUsed(), equalTo(before));
         page.releaseBlocks();
-        assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 
-    public void testBufferReservationTrippingTheBreakerReleasesTheInputPage() {
+    public void testBufferGrowthTrippingTheBreakerOnOutputReleasesTheInputPage() {
+        assumeTrue("the input needs more rows than the breaker holds buffers for", parentsPerSegment() * shardCount() >= 700);
+        var input = driverContext();
         DriverContext context = limitedContext();
         Operator operator = factory(1_024).get(context);
-        Page page = parents(context.blockFactory(), 0, 4);
-        expectThrows(CircuitBreakingException.class, () -> operator.addInput(page));
+        operator.addInput(parents(input.blockFactory(), 0, 700));
+        expectThrows(CircuitBreakingException.class, operator::getOutput);
         operator.close();
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+        assertThat(input.breaker().getUsed(), equalTo(0L));
+    }
+
+    /**
+     * The reader gives one child per page, so after the first rows it still holds the rest of the children the closed
+     * expansion asked for. The next expansion must still read every child.
+     */
+    public void testExpansionOpenedAfterOneClosedWhileReaderHeldChildrenGivesEveryRow() {
+        assumeTrue("the reader only splits children of one segment of one shard", parentsPerSegment() >= 100 && shardCount() == 1);
+        PlannerSettings oneChildPerReadPage = PlannerSettings.DEFAULTS.valuesLoadingJumboSize(ByteSizeValue.ofBytes(1));
+        var context = driverContext();
+        Page page = parents(context.blockFactory(), 0, 100);
+        DocVector docs = page.<DocBlock>getBlock(0).asVector();
+        try (NestedChildren children = factory(64, oneChildPerReadPage).children().get(context)) {
+            try (NestedChildren.Expansion first = children.expand(docs, 64)) {
+                NestedChildren.Rows rows = first.next();
+                assertThat(rows.count(), lessThan(64));
+                releaseFields(rows);
+                assertThat(first.hasNext(), is(true));
+            }
+            int total = 0;
+            try (NestedChildren.Expansion second = children.expand(docs, 64)) {
+                while (second.hasNext()) {
+                    NestedChildren.Rows rows = second.next();
+                    total += rows.count();
+                    releaseFields(rows);
+                }
+            }
+            assertThat(total, equalTo(expectedRows(range(0, 100)).size()));
+        }
+        page.releaseBlocks();
         assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 

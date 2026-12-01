@@ -62,6 +62,8 @@ public final class NestedChildren implements Releasable {
 
     static final int PAGE_SIZE = 1024;
 
+    private static final int MIN_BUFFER_ROWS = 16;
+
     /**
      * One shard's filters selecting parents and the children of this nested field, both {@code null} where it is not mapped.
      */
@@ -71,10 +73,10 @@ public final class NestedChildren implements Releasable {
     public record Factory(IndexedByShardId<Shard> shards, @Nullable ValuesSourceReaderOperator.Factory reader) {
         public NestedChildren get(DriverContext context) {
             if (reader == null) {
-                return new NestedChildren(context, shards, null, new ElementType[0]);
+                return new NestedChildren(context, shards, null, null, new ElementType[0]);
             }
             ElementType[] types = reader.fields().stream().map(ValuesSourceReaderOperator.FieldInfo::type).toArray(ElementType[]::new);
-            return new NestedChildren(context, shards, (ValuesSourceReaderOperator) reader.get(context), types);
+            return new NestedChildren(context, shards, reader, (ValuesSourceReaderOperator) reader.get(context), types);
         }
     }
 
@@ -222,7 +224,11 @@ public final class NestedChildren implements Releasable {
     private final DriverContext context;
     private final IndexedByShardId<Shard> shards;
     @Nullable
-    private final ValuesSourceReaderOperator reader;
+    private final ValuesSourceReaderOperator.Factory readerFactory;
+    @Nullable
+    private ValuesSourceReaderOperator reader;
+    /** The reader still holds children of an expansion that was closed before it read them. */
+    private boolean readerBusy;
     private final ElementType[] types;
     /** Block 0 of each page the reader gives is the child documents and the child fields follow it. */
     private final int[] fieldsProjection;
@@ -235,11 +241,13 @@ public final class NestedChildren implements Releasable {
     private NestedChildren(
         DriverContext context,
         IndexedByShardId<Shard> shards,
+        @Nullable ValuesSourceReaderOperator.Factory readerFactory,
         @Nullable ValuesSourceReaderOperator reader,
         ElementType[] types
     ) {
         this.context = context;
         this.shards = shards;
+        this.readerFactory = readerFactory;
         this.reader = reader;
         this.types = types;
         this.fieldsProjection = IntStream.range(1, 1 + types.length).toArray();
@@ -395,54 +403,62 @@ public final class NestedChildren implements Releasable {
         if (expanding) {
             throw new IllegalStateException("the previous expansion is still open");
         }
-        if (buffers == null || buffers.rows < maxRows) {
-            Releasables.close(buffers);
-            buffers = null;
-            buffers = new Buffers(maxRows);
+        if (readerBusy) {
+            Releasables.closeExpectNoException(reader);
+            reader = (ValuesSourceReaderOperator) readerFactory.get(context);
+            readerBusy = false;
+        }
+        if (buffers == null) {
+            buffers = new Buffers();
         }
         expanding = true;
         return new Expansion(parents, maxRows, buffers);
     }
 
-    /** The arrays an {@link Expansion} fills, reserved on the breaker until this is closed. */
+    /** The arrays an {@link Expansion} fills, which grow with the rows it takes and stay reserved on the breaker until this is closed. */
     private final class Buffers implements Releasable {
         private static final int ARRAYS = 5;
 
-        private final int rows;
-        private final long reserved;
+        private long reserved;
         /** Parent position of each row of the batch. */
-        private final int[] rowParents;
+        private int[] rowParents = new int[0];
         /** Index in {@link #docs} of the child each row of the batch holds, or -1 for the row of a parent without children. */
-        private final int[] rowChildren;
-        private final int[] childShards;
-        private final int[] childSegments;
-        private final int[] docs;
+        private int[] rowChildren = new int[0];
+        private int[] childShards = new int[0];
+        private int[] childSegments = new int[0];
+        private int[] docs = new int[0];
 
-        private Buffers(int rows) {
-            this.rows = rows;
-            this.reserved = (long) ARRAYS * rows * Integer.BYTES;
-            context.breaker().addEstimateBytesAndMaybeBreak(reserved, BREAKER_LABEL);
-            this.rowParents = new int[rows];
-            this.rowChildren = new int[rows];
-            this.childShards = new int[rows];
-            this.childSegments = new int[rows];
-            this.docs = new int[rows];
+        int capacity() {
+            return rowParents.length;
+        }
+
+        void grow(int rows) {
+            long bytes = (long) ARRAYS * (rows - capacity()) * Integer.BYTES;
+            context.breaker().addEstimateBytesAndMaybeBreak(bytes, BREAKER_LABEL);
+            reserved += bytes;
+            rowParents = Arrays.copyOf(rowParents, rows);
+            rowChildren = Arrays.copyOf(rowChildren, rows);
+            childShards = Arrays.copyOf(childShards, rows);
+            childSegments = Arrays.copyOf(childSegments, rows);
+            docs = Arrays.copyOf(docs, rows);
         }
 
         @Override
         public void close() {
             context.breaker().addWithoutBreaking(-reserved);
+            reserved = 0;
         }
     }
 
     final class Expansion implements Releasable {
-        private final DocVector parents;
+        private DocVector parents;
         private final int maxRows;
-        private final int[] rowParents;
-        private final int[] rowChildren;
-        private final int[] childShards;
-        private final int[] childSegments;
-        private final int[] docs;
+        private final Buffers buffers;
+        private int[] rowParents;
+        private int[] rowChildren;
+        private int[] childShards;
+        private int[] childSegments;
+        private int[] docs;
         private int rows;
         private int children;
         private int nextRow;
@@ -461,6 +477,11 @@ public final class NestedChildren implements Releasable {
         private Expansion(DocVector parents, int maxRows, Buffers buffers) {
             this.parents = parents;
             this.maxRows = maxRows;
+            this.buffers = buffers;
+            useBuffers();
+        }
+
+        private void useBuffers() {
             this.rowParents = buffers.rowParents;
             this.rowChildren = buffers.rowChildren;
             this.childShards = buffers.childShards;
@@ -469,7 +490,7 @@ public final class NestedChildren implements Releasable {
         }
 
         boolean hasNext() {
-            return nextRow < rows || parent < parents.getPositionCount();
+            return closed == false && (nextRow < rows || parent < parents.getPositionCount());
         }
 
         /**
@@ -599,6 +620,10 @@ public final class NestedChildren implements Releasable {
                     if (entered == false) {
                         enter();
                     }
+                    if (rows == rowParents.length) {
+                        buffers.grow(Math.min(maxRows, Math.max(MIN_BUFFER_ROWS, rows * 2)));
+                        useBuffers();
+                    }
                     rowParents[rows] = parent;
                     if (siblings == null) {
                         rowChildren[rows++] = -1;
@@ -696,6 +721,8 @@ public final class NestedChildren implements Releasable {
             if (closed == false) {
                 closed = true;
                 expanding = false;
+                parents = null;
+                readerBusy = reader != null && pendingChildren > 0;
             }
         }
     }

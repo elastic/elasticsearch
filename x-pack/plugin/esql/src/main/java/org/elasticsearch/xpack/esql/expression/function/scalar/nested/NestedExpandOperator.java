@@ -12,6 +12,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.AbstractPageMappingToIteratorOperator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.ReleasableIterator;
 import org.elasticsearch.core.Releasables;
 
@@ -55,9 +56,10 @@ public final class NestedExpandOperator extends AbstractPageMappingToIteratorOpe
 
     /** Pages of the rows of {@code page} with its objects. Owns {@code page} until the last rows are given or it is closed. */
     private static final class Expanded implements ReleasableIterator<Page> {
-        private final Page page;
-        private final NestedChildren.Expansion expansion;
-        private boolean released;
+        @Nullable
+        private Page page;
+        @Nullable
+        private NestedChildren.Expansion expansion;
 
         private Expanded(Page page, NestedChildren.Expansion expansion) {
             this.page = page;
@@ -66,7 +68,7 @@ public final class NestedExpandOperator extends AbstractPageMappingToIteratorOpe
 
         @Override
         public boolean hasNext() {
-            return released == false && expansion.hasNext();
+            return expansion != null && expansion.hasNext();
         }
 
         @Override
@@ -94,9 +96,12 @@ public final class NestedExpandOperator extends AbstractPageMappingToIteratorOpe
 
         @Override
         public void close() {
-            if (released == false) {
-                released = true;
-                Releasables.closeExpectNoException(page::releaseBlocks, expansion);
+            if (expansion != null) {
+                Page input = page;
+                NestedChildren.Expansion open = expansion;
+                page = null;
+                expansion = null;
+                Releasables.closeExpectNoException(input::releaseBlocks, open);
             }
         }
     }

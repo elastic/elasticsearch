@@ -18,7 +18,8 @@ import java.util.List;
 public class ColumnarOrderContractTests extends AbstractColumnarOrderContractTestCase {
 
     // The reconstructed _source returns the values of the field sorted, not in the order of the input, or without a repeated value.
-    private static final String NOT_PRESERVED = "https://github.com/elastic/elasticsearch/issues/166868";
+    private static final String GEO_POINT_NOT_PRESERVED = "https://github.com/elastic/elasticsearch/issues/168074";
+    private static final String RANGE_NOT_PRESERVED = "https://github.com/elastic/elasticsearch/issues/168072";
 
     private static final List<String> NUMBERS = List.of("long", "integer", "short", "byte", "double", "float", "half_float");
     // NOTE: a date, a date_nanos, a boolean and a geo_point do not map a column of arrays as a batch today, and a binary field is never
@@ -93,12 +94,12 @@ public class ColumnarOrderContractTests extends AbstractColumnarOrderContractTes
         assertAllKept(TYPES, IndexingStrategy.BATCH, this::assertSequenceKeptAroundNulls);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NOT_PRESERVED)
+    @LuceneTestCase.AwaitsFix(bugUrl = GEO_POINT_NOT_PRESERVED)
     public void testGeoPointOrderKeptDocument() throws IOException {
         assertOrderKept(scenario("geo_point"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NOT_PRESERVED)
+    @LuceneTestCase.AwaitsFix(bugUrl = GEO_POINT_NOT_PRESERVED)
     public void testGeoPointOrderKeptBatch() throws IOException {
         assertOrderKept(scenario("geo_point"), IndexingStrategy.BATCH);
     }
@@ -111,62 +112,62 @@ public class ColumnarOrderContractTests extends AbstractColumnarOrderContractTes
         assertDuplicatesKept(scenario("geo_point"), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NOT_PRESERVED)
+    @LuceneTestCase.AwaitsFix(bugUrl = GEO_POINT_NOT_PRESERVED)
     public void testGeoPointSequenceKeptDocument() throws IOException {
         assertSequenceKept(scenario("geo_point"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NOT_PRESERVED)
+    @LuceneTestCase.AwaitsFix(bugUrl = GEO_POINT_NOT_PRESERVED)
     public void testGeoPointSequenceKeptAroundNullsDocument() throws IOException {
         assertSequenceKeptAroundNulls(scenario("geo_point"), IndexingStrategy.DOCUMENT);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NOT_PRESERVED)
+    @LuceneTestCase.AwaitsFix(bugUrl = GEO_POINT_NOT_PRESERVED)
     public void testGeoPointSequenceKeptBatch() throws IOException {
         assertSequenceKept(scenario("geo_point"), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NOT_PRESERVED)
+    @LuceneTestCase.AwaitsFix(bugUrl = GEO_POINT_NOT_PRESERVED)
     public void testGeoPointSequenceKeptAroundNullsBatch() throws IOException {
         assertSequenceKeptAroundNulls(scenario("geo_point"), IndexingStrategy.BATCH);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NOT_PRESERVED)
+    @LuceneTestCase.AwaitsFix(bugUrl = RANGE_NOT_PRESERVED)
     public void testRangeOrderKeptDocument() throws IOException {
         assertAllKept(ColumnarNullContractTests.RANGES, IndexingStrategy.DOCUMENT, this::assertOrderKept);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NOT_PRESERVED)
+    @LuceneTestCase.AwaitsFix(bugUrl = RANGE_NOT_PRESERVED)
     public void testRangeOrderKeptBatch() throws IOException {
         assertAllKept(ColumnarNullContractTests.RANGES, IndexingStrategy.BATCH, this::assertOrderKept);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NOT_PRESERVED)
+    @LuceneTestCase.AwaitsFix(bugUrl = RANGE_NOT_PRESERVED)
     public void testRangeDuplicatesKeptDocument() throws IOException {
         assertAllKept(ColumnarNullContractTests.RANGES, IndexingStrategy.DOCUMENT, this::assertDuplicatesKept);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NOT_PRESERVED)
+    @LuceneTestCase.AwaitsFix(bugUrl = RANGE_NOT_PRESERVED)
     public void testRangeDuplicatesKeptBatch() throws IOException {
         assertAllKept(ColumnarNullContractTests.RANGES, IndexingStrategy.BATCH, this::assertDuplicatesKept);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NOT_PRESERVED)
+    @LuceneTestCase.AwaitsFix(bugUrl = RANGE_NOT_PRESERVED)
     public void testRangeSequenceKeptDocument() throws IOException {
         assertAllKept(ColumnarNullContractTests.RANGES, IndexingStrategy.DOCUMENT, this::assertSequenceKept);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NOT_PRESERVED)
+    @LuceneTestCase.AwaitsFix(bugUrl = RANGE_NOT_PRESERVED)
     public void testRangeSequenceKeptAroundNullsDocument() throws IOException {
         assertAllKept(ColumnarNullContractTests.RANGES, IndexingStrategy.DOCUMENT, this::assertSequenceKeptAroundNulls);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NOT_PRESERVED)
+    @LuceneTestCase.AwaitsFix(bugUrl = RANGE_NOT_PRESERVED)
     public void testRangeSequenceKeptBatch() throws IOException {
         assertAllKept(ColumnarNullContractTests.RANGES, IndexingStrategy.BATCH, this::assertSequenceKept);
     }
 
-    @LuceneTestCase.AwaitsFix(bugUrl = NOT_PRESERVED)
+    @LuceneTestCase.AwaitsFix(bugUrl = RANGE_NOT_PRESERVED)
     public void testRangeSequenceKeptAroundNullsBatch() throws IOException {
         assertAllKept(ColumnarNullContractTests.RANGES, IndexingStrategy.BATCH, this::assertSequenceKeptAroundNulls);
     }

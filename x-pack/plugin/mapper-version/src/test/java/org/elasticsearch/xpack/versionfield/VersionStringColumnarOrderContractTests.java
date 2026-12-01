@@ -20,7 +20,7 @@ import java.util.List;
 public class VersionStringColumnarOrderContractTests extends AbstractColumnarOrderContractTestCase {
 
     // The reconstructed _source returns the values of a version field sorted and without a repeated value.
-    private static final String NOT_PRESERVED = "https://github.com/elastic/elasticsearch/issues/166868";
+    private static final String NOT_PRESERVED = "https://github.com/elastic/elasticsearch/issues/168071";
 
     @Override
     protected Collection<? extends Plugin> getPlugins() {

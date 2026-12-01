@@ -20,7 +20,7 @@ import java.util.List;
 public class SpatialColumnarOrderContractTests extends AbstractColumnarOrderContractTestCase {
 
     // The reconstructed _source returns the values of a point field sorted.
-    private static final String NOT_PRESERVED = "https://github.com/elastic/elasticsearch/issues/166868";
+    private static final String NOT_PRESERVED = "https://github.com/elastic/elasticsearch/issues/168073";
 
     @Override
     protected Collection<? extends Plugin> getPlugins() {

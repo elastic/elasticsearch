@@ -1093,6 +1093,36 @@ public class DataSourceCrudIT extends ESIntegTestCase {
     }
 
     /**
+     * With {@code action.destructive_requires_name=false}, {@code _all} is a target like {@code *}: it closes and opens every dataset
+     * and never reaches a regular index, instead of being taken for the name of a dataset.
+     */
+    public void testCloseOpenAllTargetWhenTheGuardIsOff() throws Exception {
+        final String dsName = "toggle_all_ds";
+        final String index = "toggle_all_regular_index";
+        updateClusterSettings(Settings.builder().put(DestructiveOperations.REQUIRES_NAME_SETTING.getKey(), false));
+        try {
+            assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest(dsName, Map.of("region", "us-east-1"))));
+            assertAcked(client().execute(PutDatasetAction.INSTANCE, putDatasetRequest("toggle_all_a", dsName, "test://a/", Map.of())));
+            assertAcked(client().execute(PutDatasetAction.INSTANCE, putDatasetRequest("toggle_all_b", dsName, "test://b/", Map.of())));
+            assertAcked(client().execute(TransportCreateIndexAction.TYPE, new CreateIndexRequest(index)).get(30, TimeUnit.SECONDS));
+
+            assertAcked(client().execute(CloseDatasetAction.INSTANCE, closeDatasetRequest("_all")));
+            for (Dataset dataset : client().execute(GetDatasetAction.INSTANCE, getDatasetRequest("toggle_all_*")).get().getDatasets()) {
+                assertThat(dataset.name(), dataset.enabled(), equalTo(false));
+            }
+            assertAcked(client().execute(OpenDatasetAction.INSTANCE, openDatasetRequest("_all")));
+            for (Dataset dataset : client().execute(GetDatasetAction.INSTANCE, getDatasetRequest("toggle_all_*")).get().getDatasets()) {
+                assertThat(dataset.name(), dataset.enabled(), equalTo(true));
+            }
+            assertThat(indexExists(index), equalTo(true));
+        } finally {
+            assertAcked(client().execute(DeleteDatasetAction.INSTANCE, deleteDatasetRequest("toggle_all_*")));
+            assertAcked(client().execute(DeleteDataSourceAction.INSTANCE, deleteDataSourceRequest(dsName)));
+            updateClusterSettings(Settings.builder().putNull(DestructiveOperations.REQUIRES_NAME_SETTING.getKey()));
+        }
+    }
+
+    /**
      * Close and open feed the config-change phone-home counters, and count only changes of state: closing a closed
      * resource, or opening an open one, is acknowledged but not counted, and a refused one is counted as rejected.
      */

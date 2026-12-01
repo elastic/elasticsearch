@@ -4122,6 +4122,57 @@ public class EsqlSecurityIT extends ESRestTestCase {
         }
     }
 
+    /**
+     * With the destructive guard off, {@code _all} closes and opens the datasets the caller may manage, as {@code *} does, instead of
+     * being refused as the name of a dataset that does not exist. Security expands {@code _all} before the action runs.
+     */
+    public void testAllTargetClosesAndOpensDatasetsUnderSecurity() throws IOException {
+        assumeTrue("data_sources REST API not supported by cluster", dataSourcesApiSupported());
+        ensureSecurityItDatasourcesForTests();
+        final String datasetName = "security_it_ds_all_" + randomAlphaOfLength(6).toLowerCase(Locale.ROOT);
+        Request put = new Request("PUT", "/_query/dataset/" + datasetName);
+        XContentBuilder body = JsonXContent.contentBuilder();
+        body.startObject();
+        body.field("data_source", SECURITY_IT_SHARED_DATASOURCE);
+        body.field("resource", "s3://bucket/all/*.parquet");
+        body.endObject();
+        put.setJsonEntity(Strings.toString(body));
+        setUser(put, "test-admin");
+        assertOK(client().performRequest(put));
+        try {
+            setDestructiveRequiresName("false");
+            Request close = new Request("POST", "/_query/dataset/_all/_close");
+            setUser(close, "ds_dataset_manage");
+            assertOK(client().performRequest(close));
+            assertThat(stateOf(datasetName), equalTo("closed"));
+
+            Request open = new Request("POST", "/_query/dataset/_all/_open");
+            setUser(open, "ds_dataset_manage");
+            assertOK(client().performRequest(open));
+            assertThat(stateOf(datasetName), equalTo("open"));
+        } finally {
+            Request reopen = new Request("POST", "/_query/dataset/_all/_open");
+            setUser(reopen, "ds_dataset_manage");
+            try {
+                client().performRequest(reopen);
+            } catch (ResponseException ignored) {
+                // the datasets are reopened, or the call itself is what failed above
+            }
+            setDestructiveRequiresName(null);
+            Request delete = new Request("DELETE", "/_query/dataset/" + datasetName);
+            setUser(delete, "test-admin");
+            client().performRequest(delete);
+        }
+    }
+
+    /** The {@code state} of a dataset, as the administrator sees it. */
+    private String stateOf(String datasetName) throws IOException {
+        Request get = new Request("GET", "/_query/dataset/" + datasetName);
+        setUser(get, "test-admin");
+        String json = EntityUtils.toString(client().performRequest(get).getEntity());
+        return json.contains("\"state\":\"closed\"") ? "closed" : json.contains("\"state\":\"open\"") ? "open" : json;
+    }
+
     private void setDestructiveRequiresName(String value) throws IOException {
         Request request = new Request("PUT", "/_cluster/settings");
         request.setJsonEntity(

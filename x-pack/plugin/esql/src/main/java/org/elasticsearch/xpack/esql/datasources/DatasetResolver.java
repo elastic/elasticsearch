@@ -36,6 +36,7 @@ import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings.WildcardsStop;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -144,6 +145,21 @@ public class DatasetResolver {
             return;
         }
 
+        // A wildcard skips closed datasets, so a query that only reaches closed datasets through a wildcard reads no external data:
+        // it needs neither the license nor a lookup, and counts as no use of federation. A closed dataset named exactly still goes
+        // on, to be refused as closed. The split is made on the snapshot of this query, like the rewrite that follows.
+        DatasetMetadata datasetMetadata = DatasetMetadata.get(projectMetadata);
+        DataSourceMetadata dataSourceMetadata = DataSourceMetadata.get(projectMetadata);
+        Set<String> openDatasetNames = new HashSet<>();
+        Set<String> closedDatasetNames = new HashSet<>();
+        for (String name : datasetNames) {
+            if (DatasetRewriter.isClosed(name, datasetMetadata, dataSourceMetadata)) {
+                closedDatasetNames.add(name);
+            } else {
+                openDatasetNames.add(name);
+            }
+        }
+
         // Collect the relations worth a round-trip: skip remote-prefixed (datasets are local-only, CCS sees the original
         // FROM) and skip any relation whose patterns could not match a registered dataset name (ordinary FROM <index>).
         // Per relation: inside a view body, only the view definition's own SET makes wildcards match datasets
@@ -157,13 +173,14 @@ public class DatasetResolver {
             if (DatasetRewriter.hasRemotePattern(patterns)) {
                 return;
             }
-            if (DatasetRewriter.anyPatternCouldMatchDataset(patterns, datasetNames, relationWildcards)) {
+            if (DatasetRewriter.anyPatternCouldMatchDataset(patterns, openDatasetNames, relationWildcards)
+                || namesAClosedDataset(patterns, closedDatasetNames)) {
                 relations.add(new ScopedRelation(r, relationWildcards));
             }
             // TS never reads datasets, so the view's setting changes nothing there.
             if (stop != null && r.indexMode() != IndexMode.TIME_SERIES) {
                 List<String> probePatterns = probePatterns(patterns, stop, indexViewOrigins);
-                if (wildcardCouldMatchUnnamedDataset(probePatterns, datasetNames)) {
+                if (wildcardCouldMatchUnnamedDataset(probePatterns, openDatasetNames)) {
                     stoppedRelations.add(new StoppedRelation(probePatterns, stop));
                 }
             }
@@ -232,7 +249,11 @@ public class DatasetResolver {
         boolean crossProjectEnabled = crossProjectModeDecider.crossProjectEnabled();
         chain.andThenApply(ignored -> {
             // Record federation usage only now that resolution has confirmed at least one dataset was matched.
-            boolean anyDatasetResolved = resolutions.values().stream().anyMatch(r -> r.resolvedExternalDatasets().isEmpty() == false);
+            // A closed dataset is refused or skipped by the rewrite below, so it is not a use of federation.
+            boolean anyDatasetResolved = resolutions.values()
+                .stream()
+                .flatMap(r -> r.resolvedExternalDatasets().stream())
+                .anyMatch(name -> DatasetRewriter.isClosed(name, datasetMetadata, dataSourceMetadata) == false);
             if (anyDatasetResolved) {
                 federationLicense.isAllowed(); // records feature-usage telemetry; license already checked above
             }
@@ -250,6 +271,19 @@ public class DatasetResolver {
             );
             return DatasetRewriter.rewrite(parsed, projectMetadata, resolutions, crossProjectEnabled, pragmas, flags);
         }).addListener(listener);
+    }
+
+    /** Whether the query names, exactly, one of the closed datasets: it must still reach the rewrite, which refuses it. */
+    private static boolean namesAClosedDataset(List<String> patterns, Set<String> closedDatasetNames) {
+        if (closedDatasetNames.isEmpty()) {
+            return false;
+        }
+        for (String name : DatasetRewriter.exactNames(patterns)) {
+            if (closedDatasetNames.contains(name)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

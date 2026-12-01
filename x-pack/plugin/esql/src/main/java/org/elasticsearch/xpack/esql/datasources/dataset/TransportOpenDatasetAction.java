@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources.dataset;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ActionFilters;
+import org.elasticsearch.action.support.DestructiveOperations;
 import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.action.support.master.AcknowledgedTransportMasterNodeProjectAction;
 import org.elasticsearch.cluster.ProjectState;
@@ -31,6 +32,7 @@ import java.util.List;
 public class TransportOpenDatasetAction extends AcknowledgedTransportMasterNodeProjectAction<OpenDatasetAction.Request> {
     private final DatasetService datasetService;
     private final DatasetResolutionService datasetResolutionService;
+    private final DestructiveOperations destructiveOperations;
 
     @Inject
     public TransportOpenDatasetAction(
@@ -40,7 +42,8 @@ public class TransportOpenDatasetAction extends AcknowledgedTransportMasterNodeP
         ActionFilters actionFilters,
         DatasetService datasetService,
         ProjectResolver projectResolver,
-        IndexNameExpressionResolver indexNameExpressionResolver
+        IndexNameExpressionResolver indexNameExpressionResolver,
+        DestructiveOperations destructiveOperations
     ) {
         super(
             OpenDatasetAction.NAME,
@@ -54,6 +57,17 @@ public class TransportOpenDatasetAction extends AcknowledgedTransportMasterNodeP
         );
         this.datasetService = datasetService;
         this.datasetResolutionService = new DatasetResolutionService(indexNameExpressionResolver);
+        this.destructiveOperations = destructiveOperations;
+    }
+
+    /**
+     * Opening every dataset with one wildcard follows {@code action.destructive_requires_name}, as opening an index does. The check
+     * is on the names the caller sent: under security the request names are already expanded when this runs.
+     */
+    @Override
+    protected void doExecute(Task task, OpenDatasetAction.Request request, ActionListener<AcknowledgedResponse> listener) {
+        destructiveOperations.failDestructive(request.requestedNames());
+        super.doExecute(task, request, listener);
     }
 
     @Override

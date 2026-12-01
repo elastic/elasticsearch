@@ -62,11 +62,12 @@ public class TransportCloseDatasetAction extends AcknowledgedTransportMasterNode
 
     /**
      * Closing every dataset with one wildcard takes them all out of service, so it follows {@code action.destructive_requires_name}
-     * like closing an index and deleting a dataset do. Opening is not guarded: it restores service.
+     * like closing an index and deleting a dataset do. The check is on the names the caller sent: under security the request names
+     * are already expanded when this runs.
      */
     @Override
     protected void doExecute(Task task, CloseDatasetAction.Request request, ActionListener<AcknowledgedResponse> listener) {
-        destructiveOperations.failDestructive(request.names());
+        destructiveOperations.failDestructive(request.requestedNames());
         super.doExecute(task, request, listener);
     }
 

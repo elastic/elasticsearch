@@ -917,7 +917,14 @@ These events also have **one** of the following extra attributes (in addition to
     * {applies_to}`stack: preview 9.6+` `data_source` or `dataset`
 
 `change`
-:   The object representation of the security config that is being changed. It can be the `password`, `enable` or `disable`, config object for native or built-in users. If an API key is updated, the config object will be an `apikey`. {applies_to}`stack: preview 9.7+` If a data source or dataset is closed or opened, the config object will be a `data_source` or `dataset` that lists the `names` in the request. Closing a closed data source or dataset, or opening an open one, succeeds and changes nothing, but it is still audited, so the event does not prove that a state changed.
+:   The object representation of the security config that is being changed. The config object depends on what changes:
+
+    * For native or built-in users, it can be the `password`, `enable` or `disable` config object.
+    * If an API key is updated, it is an `apikey`.
+    * {applies_to}`stack: preview 9.7+` If a data source is closed or opened, it is a `data_source` that lists the `names` in the request.
+    * {applies_to}`stack: preview 9.7+` If a dataset is closed or opened, it is a `dataset` that lists the `names` in the request.
+
+    Closing a closed data source or dataset, or opening an open one, succeeds and changes nothing, but it is still audited, so the event does not prove that a state changed.
 
 `create`
 :   The object representation of the new security config that is being created. This is used for API keys and service account token auditing. If the API key is created using the [create API key API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-create-api-key) it only contains an `apikey` config object. If the API key is created using the [grant API key API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-security-grant-api-key) it also contains a `grant` config object.

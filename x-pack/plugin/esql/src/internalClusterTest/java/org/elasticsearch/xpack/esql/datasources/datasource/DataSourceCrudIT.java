@@ -1045,10 +1045,11 @@ public class DataSourceCrudIT extends ESIntegTestCase {
     }
 
     /**
-     * With {@code action.destructive_requires_name=true} (the production default) closing datasets with a wildcard is rejected
-     * before any dataset is touched, as closing an index and deleting a dataset are. A named close, and a wildcard open, still work.
+     * With {@code action.destructive_requires_name=true} (the production default) closing or opening datasets with a wildcard, or
+     * with {@code _all}, is rejected before any dataset is touched, as closing and opening an index are. Named requests still work.
+     * Security rewrites the request names before the action runs, which is why {@code EsqlSecurityIT} repeats this with security.
      */
-    public void testCloseWildcardGuardedByDestructiveRequiresName() throws Exception {
+    public void testWildcardCloseAndOpenGuardedByDestructiveRequiresName() throws Exception {
         final String dsName = "close_guard_ds";
         final String datasetName = "close_guard_dataset";
         updateClusterSettings(Settings.builder().put(DestructiveOperations.REQUIRES_NAME_SETTING.getKey(), true));
@@ -1057,14 +1058,18 @@ public class DataSourceCrudIT extends ESIntegTestCase {
             assertAcked(client().execute(PutDatasetAction.INSTANCE, putDatasetRequest(datasetName, dsName, "test://x/", Map.of())));
 
             for (String wildcard : new String[] { "*", "close_guard_*", "_all" }) {
-                ExecutionException guarded = expectThrows(
-                    ExecutionException.class,
-                    () -> client().execute(CloseDatasetAction.INSTANCE, closeDatasetRequest(wildcard)).get()
-                );
-                assertThat(guarded.getCause(), instanceOf(IllegalArgumentException.class));
-                assertThat(guarded.getCause().getMessage(), containsString("Wildcard expressions or all indices are not allowed"));
+                for (boolean close : new boolean[] { true, false }) {
+                    ExecutionException guarded = expectThrows(
+                        ExecutionException.class,
+                        () -> (close
+                            ? client().execute(CloseDatasetAction.INSTANCE, closeDatasetRequest(wildcard))
+                            : client().execute(OpenDatasetAction.INSTANCE, openDatasetRequest(wildcard))).get()
+                    );
+                    assertThat(wildcard + (close ? " close" : " open"), guarded.getCause(), instanceOf(IllegalArgumentException.class));
+                    assertThat(guarded.getCause().getMessage(), containsString("Wildcard expressions or all indices are not allowed"));
+                }
             }
-            // Nothing was closed, and a named close works
+            // Nothing was closed, and the named requests work
             assertThat(
                 client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get().getDatasets().iterator().next().enabled(),
                 equalTo(true)
@@ -1074,8 +1079,7 @@ public class DataSourceCrudIT extends ESIntegTestCase {
                 client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get().getDatasets().iterator().next().enabled(),
                 equalTo(false)
             );
-            // Opening restores service, so a wildcard open is not guarded
-            assertAcked(client().execute(OpenDatasetAction.INSTANCE, openDatasetRequest("close_guard_*")));
+            assertAcked(client().execute(OpenDatasetAction.INSTANCE, openDatasetRequest(datasetName)));
             assertThat(
                 client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get().getDatasets().iterator().next().enabled(),
                 equalTo(true)
@@ -1104,6 +1108,7 @@ public class DataSourceCrudIT extends ESIntegTestCase {
             final long sourcesOpened = configCounter(sources + "opened");
             final long setsClosed = configCounter(sets + "closed");
             final long setsOpened = configCounter(sets + "opened");
+            final long sourcesRejected = configCounter(sources + "rejected");
             final long setsRejected = configCounter(sets + "rejected");
 
             assertAcked(client().execute(CloseDataSourceAction.INSTANCE, closeDataSourceRequest(dsName)));
@@ -1121,10 +1126,18 @@ public class DataSourceCrudIT extends ESIntegTestCase {
             assertAcked(client().execute(OpenDatasetAction.INSTANCE, openDatasetRequest("toggle_tel_*")));
             assertThat(configCounter(sets + "opened"), equalTo(setsOpened + 2));
 
+            // A refused close is counted as rejected, for a data source and for a dataset
+            assertThat(configCounter(sources + "rejected"), equalTo(sourcesRejected));
+            expectThrows(
+                ExecutionException.class,
+                () -> client().execute(CloseDataSourceAction.INSTANCE, closeDataSourceRequest("toggle_tel_missing")).get()
+            );
+            assertThat(configCounter(sources + "rejected"), equalTo(sourcesRejected + 1));
+
             assertThat(configCounter(sets + "rejected"), equalTo(setsRejected));
             expectThrows(
                 ExecutionException.class,
-                () -> client().execute(CloseDatasetAction.INSTANCE, closeDatasetRequest("toggle_tel_missing")).get()
+                () -> client().execute(CloseDatasetAction.INSTANCE, closeDatasetRequest("toggle_tel_missing_dataset")).get()
             );
             assertThat(configCounter(sets + "rejected"), equalTo(setsRejected + 1));
         } finally {

@@ -4041,6 +4041,87 @@ public class EsqlSecurityIT extends ESRestTestCase {
         }
     }
 
+    /**
+     * With {@code action.destructive_requires_name=true}, the production default, a wildcard close, open or delete of datasets is
+     * rejected before anything changes, as it is for indices. Security rewrites the request names to the datasets the caller may
+     * manage before the action runs, so this checks that the guard still sees the wildcard the caller sent, for a superuser and for
+     * a user who may only manage the datasets.
+     */
+    public void testWildcardDatasetToggleIsGuardedByDestructiveRequiresNameUnderSecurity() throws IOException {
+        assumeTrue("data_sources REST API not supported by cluster", dataSourcesApiSupported());
+        ensureSecurityItDatasourcesForTests();
+        final String datasetName = "security_it_ds_guard_" + randomAlphaOfLength(6).toLowerCase(Locale.ROOT);
+        Request put = new Request("PUT", "/_query/dataset/" + datasetName);
+        XContentBuilder body = JsonXContent.contentBuilder();
+        body.startObject();
+        body.field("data_source", SECURITY_IT_SHARED_DATASOURCE);
+        body.field("resource", "s3://bucket/guard/*.parquet");
+        body.endObject();
+        put.setJsonEntity(Strings.toString(body));
+        setUser(put, "test-admin");
+        assertOK(client().performRequest(put));
+        try {
+            setDestructiveRequiresName("true");
+            // Control: the same guard rejects a wildcard delete of indices under security, so the setting is in force
+            Request createControl = new Request("PUT", "/security_it_ds_guard_control_" + datasetName.substring(datasetName.length() - 6));
+            setUser(createControl, "test-admin");
+            assertOK(client().performRequest(createControl));
+            Request wildcardIndexDelete = new Request("DELETE", "/security_it_ds_guard_control_*");
+            setUser(wildcardIndexDelete, "test-admin");
+            ResponseException controlEx = expectThrows(ResponseException.class, () -> client().performRequest(wildcardIndexDelete));
+            assertThat(controlEx.getMessage(), containsString("Wildcard expressions or all indices are not allowed"));
+            deleteIndexQuietly("security_it_ds_guard_control_" + datasetName.substring(datasetName.length() - 6));
+            // Record every outcome first, so a failure shows all of the requests that got through, not only the first one
+            java.util.List<String> notRejected = new java.util.ArrayList<>();
+            for (String user : new String[] { "test-admin", "ds_dataset_manage" }) {
+                for (String request : new String[] {
+                    "POST /_query/dataset/security_it_ds_guard_*/_close",
+                    "POST /_query/dataset/security_it_ds_guard_*/_open",
+                    "DELETE /_query/dataset/security_it_ds_guard_*" }) {
+                    String[] parts = request.split(" ");
+                    Request wildcard = new Request(parts[0], parts[1]);
+                    setUser(wildcard, user);
+                    try {
+                        client().performRequest(wildcard);
+                        notRejected.add(user + " " + request + " -> accepted");
+                    } catch (ResponseException ex) {
+                        int status = ex.getResponse().getStatusLine().getStatusCode();
+                        boolean guarded = status == HttpStatus.SC_BAD_REQUEST
+                            && ex.getMessage().contains("Wildcard expressions or all indices are not allowed");
+                        if (guarded == false) {
+                            notRejected.add(user + " " + request + " -> " + status + " " + ex.getMessage().replace('\n', ' '));
+                        }
+                    }
+                    // Put the dataset back, named, whatever the request did to it
+                    Request restore = new Request("PUT", "/_query/dataset/" + datasetName);
+                    XContentBuilder restoreBody = JsonXContent.contentBuilder();
+                    restoreBody.startObject();
+                    restoreBody.field("data_source", SECURITY_IT_SHARED_DATASOURCE);
+                    restoreBody.field("resource", "s3://bucket/guard/*.parquet");
+                    restoreBody.endObject();
+                    restore.setJsonEntity(Strings.toString(restoreBody));
+                    setUser(restore, "test-admin");
+                    assertOK(client().performRequest(restore));
+                    Request reopen = new Request("POST", "/_query/dataset/" + datasetName + "/_open");
+                    setUser(reopen, "test-admin");
+                    assertOK(client().performRequest(reopen));
+                }
+            }
+            assertThat("wildcard requests that the guard did not reject", notRejected, org.hamcrest.Matchers.empty());
+            // Nothing was closed or deleted: the dataset is still there, and open
+            Request get = new Request("GET", "/_query/dataset/" + datasetName);
+            setUser(get, "test-admin");
+            Response response = client().performRequest(get);
+            assertOK(response);
+            assertThat(EntityUtils.toString(response.getEntity()), containsString("\"state\":\"open\""));
+        } finally {
+            setDestructiveRequiresName(null);
+            Request delete = new Request("DELETE", "/_query/dataset/" + datasetName);
+            setUser(delete, "test-admin");
+            client().performRequest(delete);
+        }
+    }
+
     private void setDestructiveRequiresName(String value) throws IOException {
         Request request = new Request("PUT", "/_cluster/settings");
         request.setJsonEntity(

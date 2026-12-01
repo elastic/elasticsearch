@@ -162,7 +162,7 @@ A closed dataset behaves as follows:
 * A query that is already running may finish, or fail if the node that reads the dataset starts after you close it.
 * You can still get, list, and replace the dataset.
 
-To close datasets with a wildcard, such as `POST /_query/dataset/*/_close`, set [`action.destructive_requires_name`](/reference/elasticsearch/configuration-reference/index-management-settings.md#action-destructive-requires-name) to `false`. It is `true` by default, which rejects the request, as it does for closing indices and deleting datasets. Opening with a wildcard is always allowed.
+To close or open datasets with a wildcard, such as `POST /_query/dataset/*/_close`, set [`action.destructive_requires_name`](/reference/elasticsearch/configuration-reference/index-management-settings.md#action-destructive-requires-name) to `false`. It is `true` by default, which rejects the request, as it does for closing and opening indices and for deleting datasets.
 
 Closing and opening are refused until every node in the cluster supports them, for example during a rolling upgrade. Both actions are recorded in the [audit log](esql-data-federation-manage-datasets.md#audit-logging).
 

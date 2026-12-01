@@ -44,16 +44,24 @@ public class CloseDatasetAction extends ActionType<AcknowledgedResponse> {
 
     public static class Request extends AcknowledgedRequest<Request> implements IndicesRequest.Replaceable, SecurityConfigChangeRequest {
         private String[] names;
+        /**
+         * What the caller sent, as it was sent. Security replaces {@link #names} with the datasets it expanded the request to before
+         * the action runs, so a wildcard is no longer visible there. {@code action.destructive_requires_name} is about the wildcard
+         * the caller wrote, so it is checked on these. Not serialized: it is checked on the node that received the request.
+         */
+        private final String[] requestedNames;
         private ResolvedIndexExpressions resolvedIndexExpressions;
 
         public Request(TimeValue masterNodeTimeout, TimeValue ackTimeout, String[] names) {
             super(masterNodeTimeout, ackTimeout);
             this.names = Objects.requireNonNull(names, "names cannot be null");
+            this.requestedNames = this.names;
         }
 
         public Request(StreamInput in) throws IOException {
             super(in);
             this.names = in.readStringArray();
+            this.requestedNames = this.names;
         }
 
         @Override
@@ -72,6 +80,11 @@ public class CloseDatasetAction extends ActionType<AcknowledgedResponse> {
 
         public String[] names() {
             return names;
+        }
+
+        /** The names as the caller sent them, before security expanded them. See the field. */
+        public String[] requestedNames() {
+            return requestedNames;
         }
 
         @Override

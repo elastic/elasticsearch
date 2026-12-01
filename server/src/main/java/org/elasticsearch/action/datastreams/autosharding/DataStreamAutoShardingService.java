@@ -37,6 +37,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalDouble;
@@ -400,23 +401,30 @@ public class DataStreamAutoShardingService {
          * ones captured when the decision was made.
          */
         String toCompactString() {
+            // When the result is an increase, the summary already carries the increase calculation, so we do not repeat it.
+            String increaseDetails = result.type() == AutoShardingType.INCREASE_SHARDS
+                ? ""
+                : Strings.format(
+                    " | increase: %d shards using %s load %g",
+                    increaseCalculation.optimalShardCountForIncrease,
+                    metricName(inputs.increaseShardsMetric),
+                    increaseCalculation.writeIndexLoadForIncrease
+                );
             return Strings.format(
-                "[%s] %s: %s | load all/recent/peak=%g/%g/%g | inc: %d (%s %g) | dec: %s | cooldown inc/dec=%s/%s, threads=%d-%d",
+                "[%s] %s: %s | load all-time/recent/peak=%g/%g/%g%s | decrease: %s | cooldown inc/dec=%s/%s, threads=%d-%d",
                 TIMESTAMP_FORMATTER.formatMillis(inputs.timestampMillis),
                 inputs.writeIndex,
-                compactResult(result),
+                compactResult(),
                 inputs.writeIndexAllTimeLoad,
                 inputs.writeIndexRecentLoad,
                 inputs.writeIndexPeakLoad,
-                increaseCalculation.optimalShardCountForIncrease,
-                inputs.increaseShardsMetric,
-                increaseCalculation.writeIndexLoadForIncrease,
+                increaseDetails,
                 decreaseCalculation == null
                     ? "skipped"
                     : Strings.format(
-                        "%d (%s %g, %s, min %d)",
+                        "%d shards using %s load %g (%s, min %d)",
                         decreaseCalculation.optimalShardCountForDecrease,
-                        inputs.decreaseShardsMetric,
+                        metricName(inputs.decreaseShardsMetric),
                         decreaseCalculation.maxLoadWithinCooldown.load,
                         decreaseCalculation.maxLoadWithinCooldown.previousIndexWithMaxLoad != null
                             ? decreaseCalculation.maxLoadWithinCooldown.previousIndexWithMaxLoad
@@ -430,19 +438,41 @@ public class DataStreamAutoShardingService {
             );
         }
 
-        private static String compactResult(AutoShardingResult result) {
+        private static String metricName(WriteLoadMetric metric) {
+            return metric.name().toLowerCase(Locale.ROOT);
+        }
+
+        /**
+         * Describes the recommendation in plain words, including the load that led to it when it is an increase.
+         */
+        private String compactResult() {
             return switch (result.type()) {
-                case INCREASE_SHARDS -> Strings.format("INCREASE %d->%d", result.currentNumberOfShards(), result.targetNumberOfShards());
-                case DECREASE_SHARDS -> Strings.format("DECREASE %d->%d", result.currentNumberOfShards(), result.targetNumberOfShards());
-                case COOLDOWN_PREVENTED_INCREASE, COOLDOWN_PREVENTED_DECREASE -> Strings.format(
-                    "%s %d->%d (remaining %s)",
-                    result.type(),
+                case INCREASE_SHARDS -> Strings.format(
+                    "increase shards from %d to %d using %s load %g",
+                    result.currentNumberOfShards(),
+                    result.targetNumberOfShards(),
+                    metricName(inputs.increaseShardsMetric),
+                    increaseCalculation.writeIndexLoadForIncrease
+                );
+                case DECREASE_SHARDS -> Strings.format(
+                    "decrease shards from %d to %d",
+                    result.currentNumberOfShards(),
+                    result.targetNumberOfShards()
+                );
+                case COOLDOWN_PREVENTED_INCREASE -> Strings.format(
+                    "increase shards from %d to %d prevented by cooldown (remaining %s)",
                     result.currentNumberOfShards(),
                     result.targetNumberOfShards(),
                     result.coolDownRemaining()
                 );
-                case NO_CHANGE_REQUIRED -> Strings.format("NO_CHANGE %d", result.currentNumberOfShards());
-                case NOT_APPLICABLE -> "NOT_APPLICABLE";
+                case COOLDOWN_PREVENTED_DECREASE -> Strings.format(
+                    "decrease shards from %d to %d prevented by cooldown (remaining %s)",
+                    result.currentNumberOfShards(),
+                    result.targetNumberOfShards(),
+                    result.coolDownRemaining()
+                );
+                case NO_CHANGE_REQUIRED -> Strings.format("no change at %d shards", result.currentNumberOfShards());
+                case NOT_APPLICABLE -> "not applicable";
             };
         }
     }
@@ -925,7 +955,7 @@ public class DataStreamAutoShardingService {
         private static void logFlushedDecision(FlushedDecisions decisions) {
             if (decisions.highestLoadIncreaseDecisions.isEmpty() == false) {
                 logger.info(
-                    "Data stream auto-sharding decisions [last {}, top {} by load] with increase recommendation:{}",
+                    "Data stream auto-sharding decisions [last {}, top {} by load] with increase shards recommendation:{}",
                     TimeValue.timeValueMillis(FLUSH_INTERVAL_MILLIS),
                     BUFFER_SIZE,
                     formatDecisions(decisions.highestLoadIncreaseDecisions)
@@ -933,7 +963,7 @@ public class DataStreamAutoShardingService {
             }
             if (decisions.highestLoadNonIncreaseDecisions.isEmpty() == false) {
                 logger.info(
-                    "Data stream auto-sharding decisions [last {}, top {} by load] without increase recommendation:{}",
+                    "Data stream auto-sharding decisions [last {}, top {} by load] without increase shards recommendation:{}",
                     TimeValue.timeValueMillis(FLUSH_INTERVAL_MILLIS),
                     BUFFER_SIZE,
                     formatDecisions(decisions.highestLoadNonIncreaseDecisions)
@@ -960,7 +990,7 @@ public class DataStreamAutoShardingService {
         static String formatDecisions(List<Decision> sortedDecisions) {
             StringBuilder sb = new StringBuilder();
             groupDecisions(sortedDecisions).forEach((dataStream, decisions) -> {
-                sb.append("\n ").append(dataStream);
+                sb.append("\n").append(dataStream);
                 for (Decision decision : decisions) {
                     sb.append("\n  - ").append(decision.toCompactString());
                 }

@@ -200,7 +200,7 @@ public final class MetadataManipulationFunction extends PromqlFunctionCall {
         boolean overwrites = concrete
             ? child().output().stream().anyMatch(label -> TranslationContext.mapFinite(label).equals(name))
             : context.cmd().child().output().stream().anyMatch(field -> PromqlLabels.labelName(field).equals(name));
-        if (context.containerFunctions() && overwrites && concrete == false) {
+        if (context.enableTsMetaFunctions() && overwrites && concrete == false) {
             childRequired = union(childRequired, TranslationSchema.open());
         }
         IntermediateResult child = context.withRequired(childRequired).translate(child());
@@ -232,7 +232,7 @@ public final class MetadataManipulationFunction extends PromqlFunctionCall {
         Alias derived = new Alias(source, destination.name(), destinationValue, destination.id());
         LogicalPlan plan = new Eval(context.cmd().source(), aggregated.plan(), List.of(computed, derived));
         boolean opaque = aggregated.schema().isOpen();
-        if (context.containerFunctions() && opaque) {
+        if (context.enableTsMetaFunctions() && opaque) {
             // The label is written into the table's label container, its finest packing, when it holds the label, so the
             // series' identity is the relabeled one; every coarser packing derives from it.
             Set<String> finest = aggregated.schema().finestSkip();
@@ -266,7 +266,7 @@ public final class MetadataManipulationFunction extends PromqlFunctionCall {
         // every label of a series: the label columns of a concrete input, or the packing with the label columns it leaves out.
         Set<String> finest = schema.finestSkip();
         boolean complete = concrete || finest != null && schema.labels().containsAll(finest);
-        if (context.containerFunctions() && overwrites && complete) {
+        if (context.enableTsMetaFunctions() && overwrites && complete) {
             var labels = new ArrayList<Attribute>();
             Attribute packing = opaque ? TranslationContext.find(plan.output(), TranslationContext.mapOpen(schema.finestSkip())) : null;
             if (packing != null) {

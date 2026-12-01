@@ -47,7 +47,8 @@ public class OpenDatasetAction extends ActionType<AcknowledgedResponse> {
         /**
          * What the caller sent, as it was sent. Security replaces {@link #names} with the datasets it expanded the request to before
          * the action runs, so a wildcard is no longer visible there. {@code action.destructive_requires_name} is about the wildcard
-         * the caller wrote, so it is checked on these. Not serialized: it is checked on the node that received the request.
+         * the caller wrote, so it is checked on these. They are also what is sent to the master, which authorizes and expands them
+         * again, and what the audit event lists.
          */
         private final String[] requestedNames;
         private ResolvedIndexExpressions resolvedIndexExpressions;
@@ -67,7 +68,10 @@ public class OpenDatasetAction extends ActionType<AcknowledgedResponse> {
         @Override
         public void writeTo(StreamOutput out) throws IOException {
             super.writeTo(out);
-            out.writeStringArray(names);
+            // What the caller sent, not what security expanded it to on this node: the master authorizes the request again and
+            // expands it again, and a wildcard that was expanded here to concrete names would turn the regular indices it matched
+            // into explicit targets there, which are not datasets.
+            out.writeStringArray(requestedNames);
         }
 
         @Override
@@ -122,7 +126,8 @@ public class OpenDatasetAction extends ActionType<AcknowledgedResponse> {
 
         @Override
         public Map<String, Object> auditFields() {
-            return Map.of("names", List.of(names));
+            // As submitted, which is what the audit documentation says: the datasets a wildcard reached are not the request
+            return Map.of("names", List.of(requestedNames));
         }
 
         @Override

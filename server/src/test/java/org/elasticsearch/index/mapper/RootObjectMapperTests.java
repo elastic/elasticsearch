@@ -16,11 +16,8 @@ import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
-import org.elasticsearch.index.IndexVersion;
-import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.mapper.MapperService.MergeReason;
-import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 
@@ -1057,10 +1054,5 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
         // Ensure the new guard does not affect non-columnar indices.
         MapperService mapperService = createMapperService(topMapping(b -> b.field("enabled", false)));
         assertFalse(mapperService.documentMapper().mapping().getRoot().isEnabled());
-    }
-
-    /** Indices created before this version still accept {@code enabled: false} on objects in strict columnar modes. */
-    private static IndexVersion beforeEnabledFalseRejection() {
-        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_REJECTS_ENABLED_FALSE_ON_OBJECTS);
     }
 }

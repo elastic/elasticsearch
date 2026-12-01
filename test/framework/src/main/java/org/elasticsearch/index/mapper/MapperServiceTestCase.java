@@ -328,6 +328,11 @@ public abstract class MapperServiceTestCase extends FieldTypeTestCase {
         );
     }
 
+    /** Indices created before this version still accept {@code enabled: false} on objects in strict columnar modes. */
+    static IndexVersion beforeEnabledFalseRejection() {
+        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_REJECTS_ENABLED_FALSE_ON_OBJECTS);
+    }
+
     protected final MapperService createMapperService(IndexVersion indexVersion, Settings settings, XContentBuilder mappings)
         throws IOException {
         MapperService mapperService = createMapperService(indexVersion, settings, () -> true, mappings);

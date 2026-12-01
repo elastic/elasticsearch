@@ -1613,9 +1613,4 @@ public class DocValuesParameterTests extends MapperServiceTestCase {
             }
         }
     }
-
-    /** Indices created before this version still accept {@code enabled: false} on objects in strict columnar modes. */
-    private static IndexVersion beforeEnabledFalseRejection() {
-        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_REJECTS_ENABLED_FALSE_ON_OBJECTS);
-    }
 }

@@ -20,11 +20,14 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -85,6 +88,7 @@ import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasSize;
@@ -2493,6 +2497,44 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
         LogicalPlan rows = test().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
             .statement(setUnmappedLoadAll("TS test | SORT @timestamp | LIMIT 10"));
         assertThat(outputNames(rows), hasItem(UnmappedFieldsAttribute.ATTRIBUTE_NAME));
+    }
+
+    /**
+     * With two groupings of the same name the last wins, and the aggregates refer to it. When the last is an unmapped field, which is
+     * not resolved until the unmapped fields are, the aggregates used to bind to the first one, that the aggregate then drops.
+     */
+    public void testStatsGroupingTwiceByTheSameNameResolvesToTheLastWhenItIsUnmapped() {
+        assertAggregateReferToTheGrouping("FROM test | STATS x = MAX(emp_no), y = COUNT(x) BY x = emp_no, x = does_not_exist", "y", 1);
+    }
+
+    /** Another unmapped grouping between the two of the same name does not change which of them the aggregates refer to. */
+    public void testStatsGroupingTwiceByTheSameNameWithAnotherUnmappedGroupingInBetween() {
+        String query = "FROM test | STATS y = COUNT(x), z = COUNT(w) BY x = emp_no, w = does_not_exist, x = does_not_exist2";
+        assertAggregateReferToTheGrouping(query, "y", 2);
+        assertAggregateReferToTheGrouping(query, "z", 1);
+    }
+
+    /** The mirror of the first: the last grouping of the name is mapped, and the first is unmapped. */
+    public void testStatsGroupingTwiceByTheSameNameResolvesToTheLastWhenTheFirstIsUnmapped() {
+        assertAggregateReferToTheGrouping("FROM test | STATS y = COUNT(x) BY x = does_not_exist, x = emp_no", "y", 1);
+    }
+
+    /**
+     * Analyzes the query under each mode, and checks that every reference inside the aggregate {@code aggregate} is to the given
+     * grouping. The references are those of that aggregate alone, not of the whole aggregate list: STATS adds an output reference for
+     * each grouping, which would satisfy a check by name even when the argument of the aggregate is bound to another grouping.
+     */
+    private void assertAggregateReferToTheGrouping(String query, String aggregate, int grouping) {
+        for (String mode : new String[] { "nullify", "load" }) {
+            LogicalPlan plan = test().statement("SET unmapped_fields=\"" + mode + "\"; " + query);
+            Aggregate stats = plan.collect(Aggregate.class).getFirst();
+            NameId expected = as(stats.groupings().get(grouping), Alias.class).id();
+            Alias function = as(stats.aggregates().stream().filter(a -> a.name().equals(aggregate)).findFirst().orElseThrow(), Alias.class);
+            List<NameId> referenced = new ArrayList<>();
+            function.child().forEachDown(ReferenceAttribute.class, reference -> referenced.add(reference.id()));
+            assertThat(mode, referenced.isEmpty(), is(false));
+            assertThat(mode, referenced, everyItem(equalTo(expected)));
+        }
     }
 
     /**

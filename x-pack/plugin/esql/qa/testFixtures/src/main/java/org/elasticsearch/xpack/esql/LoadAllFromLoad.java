@@ -38,6 +38,9 @@ public final class LoadAllFromLoad {
         "unmapped-load.loadUnmappedFieldInOneSubqueryBranchNoOuterKeep"
     );
 
+    /** Tests of a command that {@code LOAD_ALL} doesn't support yet. */
+    private static final Set<String> UNSUPPORTED_BY_LOAD_ALL = Set.of("describe.describePartiallyMappedFieldHasNoOriginalTypes");
+
     public static final String UNMAPPED_FIELDS_COLUMN = "_unmapped_fields";
 
     private static final Pattern LOAD_SETTING = Pattern.compile("(?i)(unmapped_fields\\s*=\\s*)\"load\"");
@@ -75,6 +78,9 @@ public final class LoadAllFromLoad {
         }
         if (COMMAND_UNSUPPORTED_BY_LOAD_ALL.contains(testId)) {
             return "LOAD_ALL does not support NESTED_EXPAND";
+        }
+        if (UNSUPPORTED_BY_LOAD_ALL.contains(testId)) {
+            return "LOAD_ALL doesn't support DESCRIBE yet";
         }
         return null;
     }

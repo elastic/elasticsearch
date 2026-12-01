@@ -15,6 +15,7 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 
 import java.time.Instant;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
 
@@ -22,6 +23,7 @@ public record StreamMetadata(
     String streamId,
     TaskId taskId,
     Instant expiration,
+    ZoneId zoneId,
     List<ColumnInfo> columns,
     Map<String, String> headers,
     List<String> warnings,
@@ -50,15 +52,16 @@ public record StreamMetadata(
         String streamId,
         TaskId taskId,
         Instant expiration,
+        ZoneId zoneId,
         List<ColumnInfo> columns,
         Map<String, String> headers,
         List<String> warnings
     ) {
-        return new StreamMetadata(streamId, taskId, expiration, columns, headers, warnings, Status.RUNNING, null);
+        return new StreamMetadata(streamId, taskId, expiration, zoneId, columns, headers, warnings, Status.RUNNING, null);
     }
 
     public StreamMetadata withExpiration(Instant newExpiration) {
-        return new StreamMetadata(streamId, taskId, newExpiration, columns, headers, warnings, status, completionInfo);
+        return new StreamMetadata(streamId, taskId, newExpiration, zoneId, columns, headers, warnings, status, completionInfo);
     }
 
     public StreamMetadata complete(boolean partial, long tookMillis, long pages, long rows) {
@@ -66,6 +69,7 @@ public record StreamMetadata(
             streamId,
             taskId,
             expiration,
+            zoneId,
             columns,
             headers,
             warnings,
@@ -79,6 +83,7 @@ public record StreamMetadata(
             streamId,
             taskId,
             expiration,
+            zoneId,
             columns,
             headers,
             warnings,
@@ -88,6 +93,6 @@ public record StreamMetadata(
     }
 
     public StreamMetadata canceled() {
-        return new StreamMetadata(streamId, taskId, expiration, columns, headers, warnings, Status.CANCELED, null);
+        return new StreamMetadata(streamId, taskId, expiration, zoneId, columns, headers, warnings, Status.CANCELED, null);
     }
 }

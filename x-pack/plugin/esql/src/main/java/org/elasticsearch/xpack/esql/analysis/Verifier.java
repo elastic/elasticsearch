@@ -463,10 +463,11 @@ public class Verifier {
                         return;
                     }
 
-                    // Do not fail multiple times in case the children are already unresolved.
-                    boolean onlyWaitingAnyParamsUnresolved = ae.children()
-                        .stream()
-                        .allMatch(c -> c.resolved() || waitingForOthers.contains(c));
+                    // Do not fail multiple times in case the children are already unresolved. The exception is an unknown function whose
+                    // only unresolved arguments are "Any" markers: the markers are not the reason that it is unresolved, and it has to
+                    // be reported as unknown. For any other node, asking its type with a marker as a child would fail.
+                    boolean onlyWaitingAnyParamsUnresolved = ae instanceof UnresolvedFunction
+                        && ae.children().stream().allMatch(c -> c.resolved() || waitingForOthers.contains(c));
                     if (ae.childrenResolved() == false && onlyWaitingAnyParamsUnresolved == false) {
                         return;
                     }

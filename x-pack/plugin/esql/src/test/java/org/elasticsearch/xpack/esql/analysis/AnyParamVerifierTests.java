@@ -10,14 +10,25 @@ package org.elasticsearch.xpack.esql.analysis;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.expression.AnyParam;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.junit.BeforeClass;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.List;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsConstant;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.paramAsIdentifier;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
@@ -188,6 +199,28 @@ public class AnyParamVerifierTests extends ESTestCase {
         assertThat(error, not(containsString("\"Any\"")));
         error = analyzer().error("FROM test | WHERE MV_CONTAIN(nope, ?x)", containsString("Unknown column [nope]"), params);
         assertThat(error, not(containsString("\"Any\"")));
+    }
+
+    /**
+     * Only an unknown function is checked with a marker as its only unresolved argument, to be reported as unknown. Any other node
+     * is skipped like it is for any unresolved child, and the marker is reported: asking the type of {@code IN} with a marker in its
+     * list would throw an {@code UnresolvedException}. The parser and {@code ReplaceAnyParams} don't let a query get there, so the
+     * plan is built by hand.
+     */
+    public void testMarkerInTheListOfInIsReportedAndNotTypeChecked() {
+        TestAnalyzer analyzer = analyzer();
+        LogicalPlan plan = analyzer.query("FROM test | WHERE emp_no > 1");
+        Filter filter = as(plan.collect(Filter.class::isInstance).getFirst(), Filter.class);
+        Expression field = as(filter.condition(), GreaterThan.class).left();
+        AnyParam marker = new AnyParam(Source.EMPTY, "?x", ANY, false);
+        In in = new In(Source.EMPTY, field, List.of(Literal.integer(Source.EMPTY, 1), marker));
+        LogicalPlan withMarker = plan.transformUp(Filter.class, f -> f.with(in));
+
+        VerificationException e = expectThrows(
+            VerificationException.class,
+            () -> analyzer.buildAnalyzer().verify(withMarker, new BitSet())
+        );
+        assertThat(e.getMessage(), containsString(anyMessage("?x", "here")));
     }
 
     /** What stays unsupported is reported next to the other errors, not instead of them. */

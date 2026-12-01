@@ -224,7 +224,12 @@ public final class SliceIndexing {
         for (String sliceValue : slices) {
             validateUserSliceValue(sliceValue);
         }
-        return new ParsedRouting(String.join(",", slices), true);
+        return new ParsedRouting(normalizeSearchSlice(pathSlice), true);
+    }
+
+    /** A list of slices as it is kept as routing: without the empty entries a trailing comma leaves. Does not validate. */
+    public static String normalizeSearchSlice(String slices) {
+        return String.join(",", Strings.splitStringByCommaToArray(slices));
     }
 
     /**

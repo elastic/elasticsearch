@@ -47,6 +47,7 @@ import java.util.List;
 
 import static java.util.Collections.emptyMap;
 import static org.elasticsearch.test.EqualsHashCodeTestUtils.checkEqualsAndHashCode;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 public class SearchRequestTests extends AbstractSearchTestCase {
@@ -643,5 +644,60 @@ public class SearchRequestTests extends AbstractSearchTestCase {
 
         request.clearProjectRouting();
         assertNull(request.validate());
+    }
+
+    public void testPointInTimeSliceIsTheSearchSlice() throws IOException {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        SearchRequest request = pointInTimeSearch("tenant-a,tenant-b");
+        assertTrue(request.isRoutingFromSlice());
+        assertEquals("tenant-a,tenant-b", request.routing());
+        assertEquals("tenant-a,tenant-b", request.searchSlice());
+        assertNull(request.validate());
+
+        // a point in time set on a source that is already attached, as the search endpoint parses it
+        SearchRequest attachedFirst = new SearchRequest().source(new SearchSourceBuilder());
+        attachedFirst.source().pointInTimeBuilder(new PointInTimeBuilder(new BytesArray("pit-id")).setSearchSlice("tenant-a"));
+        assertEquals("tenant-a", attachedFirst.searchSlice());
+
+        // the same slice given on the request as well, as a multi search header does
+        SearchRequest sameSlice = pointInTimeSearch("tenant-a");
+        sameSlice.searchSlice("tenant-a");
+        assertEquals("tenant-a", sameSlice.searchSlice());
+        assertNull(sameSlice.validate());
+
+        // the slice is not sent with the point in time, so the request sends it as its own
+        SearchRequest received = copyWriteable(request, namedWriteableRegistry, SearchRequest::new);
+        assertNull(received.pointInTimeBuilder().getSearchSlice());
+        assertTrue(received.isRoutingFromSlice());
+        assertEquals("tenant-a,tenant-b", received.searchSlice());
+
+        // a trailing comma is dropped when the slice is stored, as it is for a slice in the path
+        assertEquals("tenant-a", pointInTimeSearch("tenant-a,").searchSlice());
+
+        SearchRequest noPitSlice = pointInTimeSearch(null);
+        assertFalse(noPitSlice.isRoutingFromSlice());
+        assertNull(noPitSlice.routing());
+    }
+
+    public void testPointInTimeSliceConflictsAreInvalid() {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        SearchRequest withRouting = pointInTimeSearch("tenant-a");
+        withRouting.routing("r1");
+        assertThat(withRouting.validate().getMessage(), containsString("[routing] cannot be used with point in time"));
+
+        SearchRequest otherSlice = pointInTimeSearch("tenant-a");
+        otherSlice.searchSlice("tenant-b");
+        assertThat(
+            otherSlice.validate().getMessage(),
+            containsString("[_slice] of the request [tenant-b] differs from the [_slice] of its point in time [tenant-a]")
+        );
+
+        SearchRequest invalidSlice = pointInTimeSearch("_all");
+        assertThat(invalidSlice.validate().getMessage(), containsString("invalid [_slice] value [_all]"));
+    }
+
+    private static SearchRequest pointInTimeSearch(String pitSlice) {
+        PointInTimeBuilder pit = new PointInTimeBuilder(new BytesArray("pit-id")).setSearchSlice(pitSlice);
+        return new SearchRequest().source(new SearchSourceBuilder().pointInTimeBuilder(pit));
     }
 }

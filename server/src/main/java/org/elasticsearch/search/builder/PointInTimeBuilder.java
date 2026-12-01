@@ -62,9 +62,9 @@ public final class PointInTimeBuilder implements Writeable, ToXContentFragment {
     private TimeValue keepAlive;
     /**
      * The optional {@code _slice} supplied inside the {@code pit} object. A point-in-time search targets no index and therefore
-     * cannot carry the slice as a {@code /{index}/{_slice}/_search} path segment; it is instead provided here and applied to the
-     * search request by the REST layer. It is intentionally not serialized: the coordinator translates it into the search request's
-     * slice routing before dispatching to data nodes, so it does not need to cross the wire as part of the PIT.
+     * cannot carry the slice as a {@code /{index}/{_slice}/_search} path segment; it is instead provided here, and the search
+     * request reads it from here as its slice. It is intentionally not serialized: the search request sends it as its own slice
+     * routing, so it does not need to cross the wire as part of the PIT.
      */
     @Nullable
     private transient String searchSlice;
@@ -136,10 +136,11 @@ public final class PointInTimeBuilder implements Writeable, ToXContentFragment {
     }
 
     /**
-     * Sets the optional {@code _slice} supplied inside the {@code pit} object. See {@link #searchSlice}.
+     * Sets the optional {@code _slice} supplied inside the {@code pit} object. See {@link #searchSlice}. It is normalized
+     * here and validated by the search request.
      */
     public PointInTimeBuilder setSearchSlice(@Nullable String searchSlice) {
-        this.searchSlice = searchSlice;
+        this.searchSlice = searchSlice == null ? null : SliceIndexing.normalizeSearchSlice(searchSlice);
         return this;
     }
 

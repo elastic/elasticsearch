@@ -31,7 +31,6 @@ import org.elasticsearch.rest.action.RestCancellableNodeClient;
 import org.elasticsearch.rest.action.RestRefCountedChunkedToXContentListener;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchService;
-import org.elasticsearch.search.builder.PointInTimeBuilder;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
 import org.elasticsearch.search.fetch.StoredFieldsContext;
@@ -309,7 +308,6 @@ public class RestSearchAction extends BaseRestHandler {
         }
         final SliceIndexing.ParsedRouting parsedRouting = SliceIndexing.parseSearchRoutingOrSliceWithProvenance(request, sliceSupported);
         searchRequest.routing(parsedRouting.routing()).setRoutingFromSlice(parsedRouting.fromSlice());
-        applyPointInTimeSlice(searchRequest);
         searchRequest.preference(request.param("preference"));
         IndicesOptions indicesOptions = IndicesOptions.fromRequest(request, searchRequest.indicesOptions());
         if (crossProjectEnabled.orElse(false) && searchRequest.allowsCrossProject()) {
@@ -461,37 +459,6 @@ public class RestSearchAction extends BaseRestHandler {
             }
         }
         return null;
-    }
-
-    /**
-     * Copies the {@code _slice} of the {@code pit} object onto the search request. Nothing past the REST layer reads it from the
-     * pit object, so every endpoint that parses a search body calls this once the source is set.
-     */
-    public static void applyPointInTimeSlice(SearchRequest searchRequest) {
-        final PointInTimeBuilder pit = searchRequest.pointInTimeBuilder();
-        if (pit == null || pit.getSearchSlice() == null) {
-            return;
-        }
-        final SliceIndexing.ParsedRouting pitSlice = SliceIndexing.parsePitSearchSlice(pit.getSearchSlice());
-        if (searchRequest.routing() != null) {
-            if (searchRequest.isRoutingFromSlice() == false) {
-                throw new IllegalArgumentException("[routing] is not allowed together with [" + SliceIndexing.FIELD_NAME + "]");
-            }
-            if (searchRequest.routing().equals(pitSlice.routing()) == false) {
-                throw new IllegalArgumentException(
-                    "["
-                        + SliceIndexing.FIELD_NAME
-                        + "] of the request ["
-                        + searchRequest.routing()
-                        + "] differs from the ["
-                        + SliceIndexing.FIELD_NAME
-                        + "] of its point in time ["
-                        + pitSlice.routing()
-                        + "]"
-                );
-            }
-        }
-        searchRequest.routing(pitSlice.routing()).setRoutingFromSlice(pitSlice.fromSlice());
     }
 
     static void preparePointInTime(SearchRequest request, RestRequest restRequest) {

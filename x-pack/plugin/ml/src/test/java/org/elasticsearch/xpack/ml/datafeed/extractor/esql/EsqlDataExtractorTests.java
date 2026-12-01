@@ -359,6 +359,25 @@ public class EsqlDataExtractorTests extends ESTestCase {
         assertThat(ndjson, containsString("\"" + SUMMARY_COUNT_FIELD + "\":5"));
     }
 
+    public void testKeywordSummaryCountShouldBeEmittedWhenTheDelayedDataCheckDoesNotSumIt() throws IOException {
+        RecordingSyncQuery extractor = createExtractor(0L, 10000L, DEFAULT_QUERY, TIME_FIELD, SUMMARY_COUNT_FIELD, false);
+        extractor.enqueueRow(List.of(column(TIME_FIELD, DATE), column(SUMMARY_COUNT_FIELD, KEYWORD)), isoAtEpochMillis(100L), "5");
+
+        DataExtractor.Result result = extractor.next();
+
+        assertThat(asString(result.data().get()), containsString("\"" + SUMMARY_COUNT_FIELD + "\":\"5\""));
+    }
+
+    public void testKeywordSummaryCountShouldThrowWhenTheDelayedDataCheckSumsIt() {
+        RecordingSyncQuery extractor = createExtractor(0L, 10000L, DEFAULT_QUERY, TIME_FIELD, SUMMARY_COUNT_FIELD, true);
+        extractor.enqueueRow(List.of(column(TIME_FIELD, DATE), column(SUMMARY_COUNT_FIELD, KEYWORD)), isoAtEpochMillis(100L), "5");
+
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, extractor::next);
+
+        assertThat(e.getMessage(), containsString("[" + SUMMARY_COUNT_FIELD + "]"));
+        assertThat(e.getMessage(), containsString("long or integer"));
+    }
+
     public void testNoRowsShouldReturnEmptyOptionalOnNext() throws IOException {
         RecordingSyncQuery extractor = createExtractor(0L, 10000L, DEFAULT_QUERY, TIME_FIELD);
         extractor.enqueueRows(List.of(column(TIME_FIELD, DATE)), List.of());
@@ -794,6 +813,17 @@ public class EsqlDataExtractorTests extends ESTestCase {
     }
 
     private RecordingSyncQuery createExtractor(long start, long end, String esqlQuery, String timeField, String requiredSummaryCountField) {
+        return createExtractor(start, end, esqlQuery, timeField, requiredSummaryCountField, false);
+    }
+
+    private RecordingSyncQuery createExtractor(
+        long start,
+        long end,
+        String esqlQuery,
+        String timeField,
+        String requiredSummaryCountField,
+        boolean summaryCountMustBeNumeric
+    ) {
         EsqlDataExtractorContext context = new EsqlDataExtractorContext(
             JOB_ID,
             esqlQuery,
@@ -802,7 +832,7 @@ public class EsqlDataExtractorTests extends ESTestCase {
             end,
             Collections.emptyMap(),
             requiredSummaryCountField,
-            false,
+            summaryCountMustBeNumeric,
             null
         );
         return new RecordingSyncQuery(client, context, timingStatsReporter);

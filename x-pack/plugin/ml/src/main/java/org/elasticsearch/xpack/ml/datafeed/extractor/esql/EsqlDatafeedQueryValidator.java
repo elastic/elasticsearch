@@ -516,10 +516,11 @@ public class EsqlDatafeedQueryValidator {
     }
 
     /**
-     * An ES|QL datafeed update needs the probe when its project routing, credential or frequency changed. Other updates cannot change
+     * An ES|QL datafeed update needs the probe when its project routing, credential or frequency changed, or when it enables the
+     * delayed data check for a job with a summary count field, because the check needs a numeric column. Other updates cannot change
      * the probe outcome. A PUT always probes and does not use this method.
      */
-    public static boolean updateNeedsProbe(DatafeedConfig current, DatafeedConfig updated) {
+    public static boolean updateNeedsProbe(DatafeedConfig current, DatafeedConfig updated, Job job) {
         if (updated.getEsqlQuery() == null) {
             return false;
         }
@@ -527,7 +528,10 @@ public class EsqlDatafeedQueryValidator {
             || Objects.equals(credentialId(current), credentialId(updated)) == false;
         // The frequency must stay a multiple of the time column's interval.
         boolean frequencyChanged = Objects.equals(current.getFrequency(), updated.getFrequency()) == false;
-        return searchScopeChanged || frequencyChanged;
+        if (searchScopeChanged || frequencyChanged) {
+            return true;
+        }
+        return requiredSummaryCountField(job) != null && summaryCountMustBeNumeric(updated) && summaryCountMustBeNumeric(current) == false;
     }
 
     @Nullable

@@ -794,7 +794,7 @@ public class JobConfigProvider {
         Map<String, String> headers,
         ActionListener<Boolean> listener
     ) {
-        validateDatafeedJobAndProbe(updated, headers, job -> EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated), listener);
+        validateDatafeedJobAndProbe(updated, headers, job -> EsqlDatafeedQueryValidator.updateNeedsProbe(current, updated, job), listener);
     }
 
     private void validateDatafeedJobAndProbe(

@@ -15,6 +15,7 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 
 import java.time.Instant;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -40,10 +41,11 @@ public class InMemoryStreamStore implements StreamStorage {
         Map<String, String> headers,
         List<ColumnInfo> columns,
         long expirationMillis,
+        ZoneId zoneId,
         ActionListener<Void> listener
     ) {
         ActionListener.completeWith(listener, () -> {
-            var stream = new Stream(streamId, taskId, headers, columns, Instant.ofEpochMilli(expirationMillis));
+            var stream = new Stream(streamId, taskId, headers, columns, Instant.ofEpochMilli(expirationMillis), zoneId);
             if (streams.putIfAbsent(streamId, stream) != null) {
                 throw new IllegalStateException("stream [" + streamId + "] already exists");
             }
@@ -145,6 +147,7 @@ public class InMemoryStreamStore implements StreamStorage {
         private final TaskId taskId;
         private final Map<String, String> headers;
         private final List<ColumnInfo> columns;
+        private final ZoneId zoneId;
         private final List<Entry> pages = new ArrayList<>();
         private Instant ttl;
         private StreamMetadata.Status status = StreamMetadata.Status.RUNNING;
@@ -155,12 +158,13 @@ public class InMemoryStreamStore implements StreamStorage {
         /** Set once the stream is deleted. A writer or reader that looked the stream up before the delete must not touch its pages. */
         private boolean closed;
 
-        Stream(String streamId, TaskId taskId, Map<String, String> headers, List<ColumnInfo> columns, Instant ttl) {
+        Stream(String streamId, TaskId taskId, Map<String, String> headers, List<ColumnInfo> columns, Instant ttl, ZoneId zoneId) {
             this.streamId = streamId;
             this.taskId = taskId;
             this.headers = headers;
             this.columns = columns;
             this.ttl = ttl;
+            this.zoneId = zoneId;
         }
 
         synchronized void extendTtl(Instant ttl) {
@@ -226,7 +230,7 @@ public class InMemoryStreamStore implements StreamStorage {
                     (long) rows,
                     exception != null ? StreamMetadata.StreamFailure.of(exception) : null
                 );
-            return new StreamMetadata(streamId, taskId, ttl, columns, headers, List.of(), status, completionInfo);
+            return new StreamMetadata(streamId, taskId, ttl, zoneId, columns, headers, List.of(), status, completionInfo);
         }
 
         synchronized List<Page> getPages(long offset, long rows) {

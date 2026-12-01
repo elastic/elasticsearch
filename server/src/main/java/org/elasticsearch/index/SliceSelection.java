@@ -24,7 +24,11 @@ import java.util.List;
 public record SliceSelection(Kind kind, List<String> names) {
 
     public enum Kind {
-        /** No slice was selected. Every slice is read, unless the field mapper that builds a query needs them by name. */
+        /**
+         * No slice was selected. The shard reads every slice, unless the field mapper that builds a query needs them by name. A
+         * search of a slice-enabled index is rejected before it gets here, so only an internal reader such as reindex, or a
+         * request on an index without slices, reaches a shard this way.
+         */
         UNSPECIFIED,
         /** One or more slices were selected by name. */
         NAMED

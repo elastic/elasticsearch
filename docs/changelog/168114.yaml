@@ -1,5 +1,5 @@
-area: "Aggregations, Search"
-issues: []
+area: Aggregations
+issues: [ 166396 ]
 pr: 168114
-summary: Add accounting for aggregation allocated bitsets
+summary: Add circuit breaker accounting for aggregation allocated bitsets
 type: enhancement

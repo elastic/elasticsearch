@@ -257,11 +257,12 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     // Visible for tests
     final ConcurrentMap<ShardAllocationId, PendingAllocationState> pendingAllocationStates = ConcurrentCollections.newConcurrentMap();
 
-    /// Whether this shard has any pending allocation state (a recovery attempt in flight, awaiting local
-    /// retry, or a reported failure). Used by tests outside this package, which cannot see
-    /// [pendingAllocationStates] or the package-private [ShardAllocationId].
-    public boolean hasPendingAllocationState(ShardId shardId) {
-        return pendingAllocationStates.keySet().stream().anyMatch(key -> key.shardId().equals(shardId));
+    /// Whether this shard has a live [PendingAllocationState.InFlight] ticket. Used by tests outside this package,
+    /// which cannot see [pendingAllocationStates].
+    public boolean hasInFlightAllocationState(ShardId shardId) {
+        return pendingAllocationStates.entrySet()
+            .stream()
+            .anyMatch(entry -> entry.getKey().shardId().equals(shardId) && entry.getValue() instanceof PendingAllocationState.InFlight);
     }
 
     /// Local recovery retry count for the shard allocation identified by `routing`, which must be

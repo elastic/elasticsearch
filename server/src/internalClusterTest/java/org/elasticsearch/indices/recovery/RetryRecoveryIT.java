@@ -262,7 +262,7 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
                 safeAwait(barrier);
                 safeGet(closed);
                 try {
-                    assertBusy(() -> assertFalse(indicesClusterStateService.hasPendingAllocationState(shardId)));
+                    assertBusy(() -> assertFalse(indicesClusterStateService.hasInFlightAllocationState(shardId)));
                 } catch (Exception e) {
                     throw new AssertionError(e);
                 }
@@ -321,7 +321,7 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
                 safeAwait(barrier);
                 safeGet(closed);
                 try {
-                    assertBusy(() -> assertFalse(indicesClusterStateService.hasPendingAllocationState(shardId)));
+                    assertBusy(() -> assertFalse(indicesClusterStateService.hasInFlightAllocationState(shardId)));
                 } catch (Exception e) {
                     throw new AssertionError(e);
                 }
@@ -385,7 +385,7 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
                 safeAwait(barrier);
                 safeGet(closed);
                 try {
-                    assertBusy(() -> assertFalse(indicesClusterStateService.hasPendingAllocationState(shardId)));
+                    assertBusy(() -> assertFalse(indicesClusterStateService.hasInFlightAllocationState(shardId)));
                 } catch (Exception e) {
                     throw new AssertionError(e);
                 }
@@ -455,7 +455,7 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
                 safeAwait(barrier);
                 safeGet(closed);
                 try {
-                    assertBusy(() -> assertFalse(indicesClusterStateService.hasPendingAllocationState(shardId)));
+                    assertBusy(() -> assertFalse(indicesClusterStateService.hasInFlightAllocationState(shardId)));
                 } catch (Exception e) {
                     throw new AssertionError(e);
                 }

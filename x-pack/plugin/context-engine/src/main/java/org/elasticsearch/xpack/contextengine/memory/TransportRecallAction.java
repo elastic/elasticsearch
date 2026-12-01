@@ -66,7 +66,7 @@ public class TransportRecallAction extends HandledTransportAction<RecallAction.R
 
     @Override
     protected void doExecute(Task task, RecallAction.Request request, ActionListener<RecallAction.Response> listener) {
-        long startedAt = threadPool.relativeTimeInMillis();
+        long startedAt = threadPool.rawRelativeTimeInMillis();
         List<String> dataStreams = new ArrayList<>();
         if (request.include().contains(RecallAction.SESSION_MEMORY)) {
             dataStreams.add(CONTEXT_ENGINE_SESSION_MEMORY_DATA_STREAM_NAME);
@@ -178,7 +178,7 @@ public class TransportRecallAction extends HandledTransportAction<RecallAction.R
     }
 
     private long took(long startedAt) {
-        return Math.max(0, threadPool.relativeTimeInMillis() - startedAt);
+        return Math.max(0, threadPool.rawRelativeTimeInMillis() - startedAt);
     }
 
     private record Candidate(boolean memory, Map<String, Object> source) {}

@@ -76,7 +76,7 @@ public class FilterableTermsEnum extends TermsEnum {
      *                  leaf's charge is released as soon as that leaf's matches are in their bit set. It should not cache, since every
      *                  leaf is visited only once.
      * @param keptBytes called with each change, in bytes, to the heap of the bit sets this enum keeps, which the caller owns from then
-     *                  on. 
+     *                  on.
      */
     public FilterableTermsEnum(IndexSearcher searcher, String field, int docsEnumFlag, @Nullable Query filter, LongConsumer keptBytes)
         throws IOException {

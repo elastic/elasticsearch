@@ -41,6 +41,7 @@ import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.NoOpEngine;
 import org.elasticsearch.index.seqno.ReplicationTracker;
 import org.elasticsearch.index.seqno.RetentionLeaseNotFoundException;
+import org.elasticsearch.index.seqno.RetentionLeases;
 import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.IllegalIndexShardStateException;
 import org.elasticsearch.index.shard.IndexEventListener;
@@ -78,6 +79,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
@@ -558,61 +560,17 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
 
             assert assertLastCommitSequenceNumberConsistency(indexShard, sourceCheckpoints, false);
 
-            // We send info about the latest BCC and blobs, so target node can avoid LISTing the object store.
-            final BatchedCompoundCommit latestBcc = statelessCommitService.getLatestUploadedBcc(shardId);
-            assert latestBcc != null : "no uploaded BCC for shard " + shardId;
-            final long blobLength = latestBcc.calculateBccBlobLength();
-            final BccBlob latestBccBlob = latestBcc.toBccBlob();
-            final Set<BccBlob> lastCommitBlobs = new HashSet<>();
-            for (Blob blob : latestBcc.lastCompoundCommit().getBlobs()) {
-                // TODO(merge-blobs) Ignoring merge blobs here until the feature is fully supported
-                if (blob instanceof BccBlob bccBlob) {
-                    lastCommitBlobs.add(bccBlob);
-                }
-            }
-            final var lastCommitIsHollow = latestBcc.lastCompoundCommit().hollow();
-            // This happens after markRelocating() has triggered the listener. The latest uploaded BCC will be the last. No new
-            // BCCs will be uploaded after that. However, there could still be VBCCs after the last BCC that we need to ignore.
-            // Thus, we pass the generation of the last BCC.
-            final Set<BccBlob> otherBccBlobs = statelessCommitService.getTrackedUploadedBccBlobsUpTo(
-                shardId,
-                latestBcc.primaryTermAndGeneration().generation()
-            );
-            otherBccBlobs.remove(latestBccBlob);
-            latestBccBlobLength.set(blobLength);
-            otherBlobFilesCount.set(otherBccBlobs.size());
-
-            final var handoffEngine = indexShard.getEngineOrNull();
-            if (handoffEngine == null) {
-                finalHandoffListener.onFailure(new AlreadyClosedException("shard " + shardId + " closed during relocation"));
-                return;
-            }
-            final HollowShardRecoveryState hollowRecoveryState = transferHollowCommitMetadata
-                && handoffEngine instanceof HollowIndexEngine hollowEngine
-                    ? hollowRecoveryState(shardId, hollowEngine.getHollowCommitMetadata(), latestBcc)
-                    : null;
-            parentClient.execute(
-                TransportStatelessPrimaryRelocationHandoffAction.TYPE,
-                new TransportStatelessPrimaryRelocationHandoffAction.HandoffRequest(
-                    request.targetNode(),
-                    new TransportStatelessPrimaryRelocationHandoffAction.Request(
-                        request.recoveryId(),
-                        request.shardId(),
-                        new ReplicationTracker.PrimaryContext(
-                            primaryContext.clusterStateVersion(),
-                            localCheckpoints,
-                            primaryContext.getRoutingTable()
-                        ),
-                        retentionLeases,
-                        statelessCommitService.getSearchNodesPerCommit(indexShard.shardId()),
-                        new BlobFileWithLength(latestBccBlob, blobLength),
-                        otherBccBlobs,
-                        hasRecentIdLookup,
-                        lastCommitBlobs,
-                        lastCommitIsHollow,
-                        hollowRecoveryState
-                    )
-                ),
+            sendHandoff(
+                parentClient,
+                request,
+                indexShard,
+                statelessCommitService,
+                primaryContext,
+                localCheckpoints,
+                retentionLeases,
+                hasRecentIdLookup,
+                latestBccBlobLength,
+                otherBlobFilesCount,
                 finalHandoffListener
             );
         }), recoveryExecutor, threadContext);
@@ -730,6 +688,76 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
             slowRelocationWarningThreshold
         ).withFields(fields);
         logger.log(Level.INFO, message);
+    }
+
+    /// Builds and sends the primary-context handoff request to the target: the final step before permits are released.
+    private void sendHandoff(
+        Client parentClient,
+        StatelessPrimaryRelocationAction.Request request,
+        IndexShard indexShard,
+        StatelessCommitService statelessCommitService,
+        ReplicationTracker.PrimaryContext primaryContext,
+        Map<String, ReplicationTracker.CheckpointState> localCheckpoints,
+        RetentionLeases retentionLeases,
+        boolean hasRecentIdLookup,
+        AtomicLong latestBccBlobLength,
+        AtomicLong otherBlobFilesCount,
+        ActionListener<ActionResponse.Empty> finalHandoffListener
+    ) {
+        final var shardId = indexShard.shardId();
+        // We send info about the latest BCC and blobs, so target node can avoid LISTing the object store.
+        final BatchedCompoundCommit latestBcc = statelessCommitService.getLatestUploadedBcc(shardId);
+        assert latestBcc != null : "no uploaded BCC for shard " + shardId;
+        final long blobLength = latestBcc.calculateBccBlobLength();
+        final BccBlob latestBccBlob = latestBcc.toBccBlob();
+        final Set<BccBlob> lastCommitBlobs = new HashSet<>();
+        for (Blob blob : latestBcc.lastCompoundCommit().getBlobs()) {
+            // TODO(merge-blobs) Ignoring merge blobs here until the feature is fully supported
+            if (blob instanceof BccBlob bccBlob) {
+                lastCommitBlobs.add(bccBlob);
+            }
+        }
+        final var lastCommitIsHollow = latestBcc.lastCompoundCommit().hollow();
+        // This happens after markRelocating() has triggered the listener. The latest uploaded BCC will be the last. No new
+        // BCCs will be uploaded after that. However, there could still be VBCCs after the last BCC that we need to ignore.
+        // Thus, we pass the generation of the last BCC.
+        final Set<BccBlob> otherBccBlobs = statelessCommitService.getTrackedUploadedBccBlobsUpTo(
+            shardId,
+            latestBcc.primaryTermAndGeneration().generation()
+        );
+        otherBccBlobs.remove(latestBccBlob);
+        latestBccBlobLength.set(blobLength);
+        otherBlobFilesCount.set(otherBccBlobs.size());
+
+        final var handoffEngine = indexShard.getEngineOrNull();
+        if (handoffEngine == null) {
+            finalHandoffListener.onFailure(new AlreadyClosedException("shard " + shardId + " closed during relocation"));
+            return;
+        }
+        final HollowShardRecoveryState hollowRecoveryState = transferHollowCommitMetadata
+            && handoffEngine instanceof HollowIndexEngine hollowEngine
+                ? hollowRecoveryState(shardId, hollowEngine.getHollowCommitMetadata(), latestBcc)
+                : null;
+        parentClient.execute(
+            TransportStatelessPrimaryRelocationHandoffAction.TYPE,
+            new TransportStatelessPrimaryRelocationHandoffAction.HandoffRequest(
+                request.targetNode(),
+                new TransportStatelessPrimaryRelocationHandoffAction.Request(
+                    request.recoveryId(),
+                    request.shardId(),
+                    new ReplicationTracker.PrimaryContext(primaryContext.clusterStateVersion(), localCheckpoints, primaryContext.getRoutingTable()),
+                    retentionLeases,
+                    statelessCommitService.getSearchNodesPerCommit(indexShard.shardId()),
+                    new BlobFileWithLength(latestBccBlob, blobLength),
+                    otherBccBlobs,
+                    hasRecentIdLookup,
+                    lastCommitBlobs,
+                    lastCommitIsHollow,
+                    hollowRecoveryState
+                )
+            ),
+            finalHandoffListener
+        );
     }
 
     /**

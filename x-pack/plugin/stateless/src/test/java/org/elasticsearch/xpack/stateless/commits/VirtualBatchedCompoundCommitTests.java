@@ -539,24 +539,31 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
         try (var fakeNode = createFakeNode(primaryTerm)) {
             var commits = fakeNode.generateIndexCommits(randomIntBetween(1, 3));
             var vbcc = newVbcc(fakeNode, primaryTerm, commits);
-            assertTrue(vbcc.freeze());
+            boolean creatorReferenceReleased = false;
+            try {
+                assertTrue(vbcc.freeze());
 
-            final BytesReference wholeBytes;
-            try (var output = new BytesStreamOutput(); var uploadStream = vbcc.openStream()) {
-                Streams.copy(uploadStream, output, false);
-                wholeBytes = output.bytes();
+                final BytesReference wholeBytes;
+                try (var output = new BytesStreamOutput(); var uploadStream = vbcc.openStream()) {
+                    Streams.copy(uploadStream, output, false);
+                    wholeBytes = output.bytes();
+                }
+                final int offset = randomIntBetween(0, wholeBytes.length() - 1);
+                final int length = randomIntBetween(1, wholeBytes.length() - offset);
+
+                try (var rangedStream = vbcc.openRangedStream(offset, length)) {
+                    vbcc.close();
+                    creatorReferenceReleased = true;
+                    assertTrue("an open part must keep the commit referenced", vbcc.hasReferences());
+                    assertThat(new BytesArray(rangedStream.readAllBytes()), equalTo(wholeBytes.slice(offset, length)));
+                }
+                assertFalse("closing the last part must release the commit", vbcc.hasReferences());
+                expectThrows(AlreadyClosedException.class, () -> vbcc.openRangedStream(offset, length));
+            } finally {
+                if (creatorReferenceReleased == false) {
+                    vbcc.close();
+                }
             }
-            final int offset = randomIntBetween(0, wholeBytes.length() - 1);
-            final int length = randomIntBetween(1, wholeBytes.length() - offset);
-
-            final var rangedStream = vbcc.openRangedStream(offset, length);
-            vbcc.close();
-            assertTrue("an open part must keep the commit referenced", vbcc.hasReferences());
-            assertThat(new BytesArray(rangedStream.readAllBytes()), equalTo(wholeBytes.slice(offset, length)));
-
-            rangedStream.close();
-            assertFalse("closing the last part must release the commit", vbcc.hasReferences());
-            expectThrows(AlreadyClosedException.class, () -> vbcc.openRangedStream(offset, length));
         }
     }
 

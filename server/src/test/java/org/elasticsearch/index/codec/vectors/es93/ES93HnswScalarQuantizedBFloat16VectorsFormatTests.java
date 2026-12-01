@@ -16,7 +16,9 @@ import org.apache.lucene.tests.util.TestUtil;
 import org.elasticsearch.index.codec.vectors.BFloat16;
 import org.elasticsearch.index.codec.vectors.BaseQuantizedHnswBFloat16VectorsFormatTestCase;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
+import org.elasticsearch.test.junit.runner.ESRandomizedRunner;
 import org.junit.AssumptionViolatedException;
+import org.junit.runner.RunWith;
 
 import java.io.IOException;
 import java.util.concurrent.ExecutorService;
@@ -29,6 +31,7 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.hasToString;
 
+@RunWith(ESRandomizedRunner.class)
 public class ES93HnswScalarQuantizedBFloat16VectorsFormatTests extends BaseQuantizedHnswBFloat16VectorsFormatTestCase {
 
     @Override

@@ -134,3 +134,13 @@ javax.xml.xpath.XPathFactory#newDefaultInstance()
 javax.xml.xpath.XPathFactory#newInstance()
 javax.xml.xpath.XPathFactory#newInstance(java.lang.String)
 javax.xml.xpath.XPathFactory#newInstance(java.lang.String, java.lang.String, java.lang.ClassLoader)
+
+# Native libraries are loaded and bound by the framework in libs/foreign-library, from @LibrarySpecification interfaces.
+# The few other uses (platform bindings, entitlement tests) are reviewed and suppressed per use with @SuppressForbidden.
+@defaultMessage Declare the library with @LibrarySpecification instead; see libs/foreign-library/README.md
+java.lang.foreign.Linker#downcallHandle(java.lang.foreign.MemorySegment, java.lang.foreign.FunctionDescriptor, java.lang.foreign.Linker$Option[])
+java.lang.foreign.Linker#downcallHandle(java.lang.foreign.FunctionDescriptor, java.lang.foreign.Linker$Option[])
+java.lang.foreign.SymbolLookup#libraryLookup(java.lang.String, java.lang.foreign.Arena)
+java.lang.foreign.SymbolLookup#libraryLookup(java.nio.file.Path, java.lang.foreign.Arena)
+java.lang.System#load(java.lang.String)
+java.lang.System#loadLibrary(java.lang.String)

@@ -9,6 +9,8 @@
 
 package org.elasticsearch.entitlement.qa.test;
 
+import org.elasticsearch.core.SuppressForbidden;
+
 import static org.elasticsearch.entitlement.qa.test.EntitlementTest.ExpectedAccess.PLUGINS;
 
 @SuppressWarnings({ "unused" /* called via reflection */ })
@@ -24,6 +26,7 @@ class LoadNativeLibrariesCheckActions {
     }
 
     @EntitlementTest(expectedAccess = PLUGINS)
+    @SuppressForbidden(reason = "tests the entitlement check on System.load")
     static void systemLoad() {
         try {
             System.load(FileCheckActions.readDir().resolve("libSomeLibFile.so").toString());
@@ -42,6 +45,7 @@ class LoadNativeLibrariesCheckActions {
     }
 
     @EntitlementTest(expectedAccess = PLUGINS)
+    @SuppressForbidden(reason = "tests the entitlement check on System.loadLibrary")
     static void systemLoadLibrary() {
         try {
             System.loadLibrary("SomeLib");

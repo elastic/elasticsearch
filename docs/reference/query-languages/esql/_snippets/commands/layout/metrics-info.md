@@ -66,6 +66,11 @@ The output contains the following columns, all of type `keyword`:
 :   The dimension field names associated with this metric (multi-valued). The union of dimension
     keys across all time series for that metric.
 
+### Time range [esql-metrics-info-time-range]
+
+:::{include} ../../common/info-commands-time-range.md
+:::
+
 ### Restrictions
 
 - `METRICS_INFO` can only be used after a [`TS`](/reference/query-languages/esql/commands/ts.md) source command.

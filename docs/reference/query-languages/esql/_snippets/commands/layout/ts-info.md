@@ -73,6 +73,11 @@ The output contains the following columns, all of type `keyword`:
 :   A JSON-encoded object containing the dimension key/value pairs that identify the time series (single-valued).
     For example: `{"job":"elasticsearch","instance":"instance_1"}`.
 
+### Time range [esql-ts-info-time-range]
+
+:::{include} ../../common/info-commands-time-range.md
+:::
+
 ### Restrictions
 
 - `TS_INFO` can only be used after a [`TS`](/reference/query-languages/esql/commands/ts.md) source command.

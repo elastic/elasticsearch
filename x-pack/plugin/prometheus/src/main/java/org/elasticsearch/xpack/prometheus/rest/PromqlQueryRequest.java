@@ -129,6 +129,15 @@ public class PromqlQueryRequest extends PreparedEsqlQueryRequest {
         return PROMQL_TYPE;
     }
 
+    /**
+     * The endpoints that read metrics and series with {@code METRICS_INFO} and {@code TS_INFO} set the time range in their
+     * plan, from {@code start} and {@code end}. The cap doesn't read it and would have a time range in the past return nothing.
+     */
+    @Override
+    public boolean capsInfoCommandsTimeRange() {
+        return false;
+    }
+
     @Override
     public QueryParams params() {
         if (params != null && params.size() > 0) {

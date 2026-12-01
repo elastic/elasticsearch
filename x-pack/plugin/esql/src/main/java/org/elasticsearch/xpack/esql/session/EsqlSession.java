@@ -42,6 +42,7 @@ import org.elasticsearch.compute.operator.FailureCollector;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
@@ -836,7 +837,7 @@ public class EsqlSession {
                         // Cap how far back METRICS_INFO and TS_INFO read
                         plan = MetricsInfoTimeRangeRewriter.capTimeRange(
                             afterViewFilter,
-                            flags.metricsInfoMaxTimeRange(),
+                            request.capsInfoCommandsTimeRange() ? flags.metricsInfoMaxTimeRange() : TimeValue.MINUS_ONE,
                             request.filter(),
                             finalConfiguration.now()
                         );

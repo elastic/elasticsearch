@@ -1410,6 +1410,8 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
             Settings.builder()
                 .put(PlannerSettings.TS_INFO_SAMPLE_MIN_ROWS.getKey(), minRows)
                 .put(PlannerSettings.TS_INFO_SAMPLE_LIMIT_MULTIPLIER.getKey(), multiplier)
+                // the documents are older than the most recent day that TS_INFO reads by default
+                .put(EsqlFlags.ESQL_METRICS_INFO_MAX_TIME_RANGE.getKey(), TimeValue.MINUS_ONE)
         );
         try {
             EsqlQueryRequest request = new EsqlQueryRequest();
@@ -1470,6 +1472,7 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
                 Settings.builder()
                     .putNull(PlannerSettings.TS_INFO_SAMPLE_MIN_ROWS.getKey())
                     .putNull(PlannerSettings.TS_INFO_SAMPLE_LIMIT_MULTIPLIER.getKey())
+                    .putNull(EsqlFlags.ESQL_METRICS_INFO_MAX_TIME_RANGE.getKey())
             );
         }
     }
@@ -1489,7 +1492,7 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
                         .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
                         .put(
                             IndexSettings.TIME_SERIES_START_TIME.getKey(),
-                            Instant.ofEpochMilli(now - TimeValue.timeValueHours(6).millis()).toString()
+                            Instant.ofEpochMilli(now - TimeValue.timeValueDays(3).millis()).toString()
                         )
                         .put(
                             IndexSettings.TIME_SERIES_END_TIME.getKey(),
@@ -1501,25 +1504,42 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
                     "type=" + timestampType,
                     "host",
                     "type=keyword,time_series_dimension=true",
+                    "stale_metric",
+                    "type=double,time_series_metric=gauge",
                     "old_metric",
                     "type=double,time_series_metric=gauge",
                     "new_metric",
                     "type=double,time_series_metric=gauge"
                 )
                 .get();
+            long twoDaysAgo = now - TimeValue.timeValueDays(2).millis();
             long threeHoursAgo = now - TimeValue.timeValueHours(3).millis();
             long tenMinutesAgo = now - TimeValue.timeValueMinutes(10).millis();
             var bulk = client().prepareBulk();
+            bulk.add(client().prepareIndex(index).setSource("@timestamp", twoDaysAgo, "host", "h0", "stale_metric", 0.0));
             bulk.add(client().prepareIndex(index).setSource("@timestamp", threeHoursAgo, "host", "h1", "old_metric", 1.0));
             bulk.add(client().prepareIndex(index).setSource("@timestamp", tenMinutesAgo, "host", "h2", "new_metric", 2.0));
             var bulkResponse = bulk.get();
             assertFalse(bulkResponse.buildFailureMessage(), bulkResponse.hasFailures());
             client().admin().indices().prepareRefresh(index).get();
 
+            // The cap is a day by default, so no time range in the request reads the last day
             assertInfo(index, null, "old_metric", "new_metric");
+            // A range wider than a day is narrowed to its most recent day
+            assertInfo(index, timestampRange(now - TimeValue.timeValueDays(3).millis(), now + 60_000), "old_metric", "new_metric");
+            // A range within a day is kept, however far back it is
+            assertInfo(
+                index,
+                timestampRange(now - TimeValue.timeValueHours(60).millis(), now - TimeValue.timeValueHours(40).millis()),
+                "stale_metric"
+            );
 
-            updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_METRICS_INFO_MAX_TIME_RANGE.getKey(), "1h"));
             try {
+                // Without a cap, everything is read
+                updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_METRICS_INFO_MAX_TIME_RANGE.getKey(), TimeValue.MINUS_ONE));
+                assertInfo(index, null, "stale_metric", "old_metric", "new_metric");
+
+                updateClusterSettings(Settings.builder().put(EsqlFlags.ESQL_METRICS_INFO_MAX_TIME_RANGE.getKey(), "1h"));
                 // No time range in the request reads the last hour
                 assertInfo(index, null, "new_metric");
                 // A range wider than the cap is narrowed to its most recent hour

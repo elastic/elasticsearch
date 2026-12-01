@@ -456,11 +456,13 @@ public class OTLPMetricsIndexingRestIT extends AbstractOTLPIndexingRestIT {
         assertThat(evaluate(metrics, "delta_counter.type"), equalTo("long"));
         assertThat(evaluate(metrics, "delta_counter.time_series_metric"), equalTo("counter"));
 
-        // Verify temporality is stored as a TSID dimension
+        // Verify temporality is stored as a TSID dimension. TS_INFO warns if the request has no time range, as it then only reads
+        // the most recent day.
         Request tsInfoRequest = new Request("POST", "/_query");
         tsInfoRequest.setJsonEntity("""
             {
-                "query": "TS metrics-generic.otel-default | TS_INFO | KEEP metric_name, dimensions | SORT metric_name | LIMIT 100"
+                "query": "TS metrics-generic.otel-default | TS_INFO | KEEP metric_name, dimensions | SORT metric_name | LIMIT 100",
+                "filter": { "range": { "@timestamp": { "gte": "now-1h", "lte": "now" } } }
             }
             """);
         ObjectPath tsInfoResponse = ObjectPath.createFromResponse(client().performRequest(tsInfoRequest));
@@ -503,10 +505,12 @@ public class OTLPMetricsIndexingRestIT extends AbstractOTLPIndexingRestIT {
         assertThat(evaluate(metrics, "up_down_counter_delta.type"), equalTo("long"));
         assertThat(evaluate(metrics, "up_down_counter_delta.time_series_metric"), equalTo("gauge"));
 
+        // TS_INFO warns if the request has no time range, as it then only reads the most recent day
         Request esqlRequest = new Request("POST", "/_query");
         esqlRequest.setJsonEntity("""
             {
-                "query": "TS metrics-generic.otel-default | TS_INFO | KEEP metric_name, dimensions | SORT metric_name | LIMIT 100"
+                "query": "TS metrics-generic.otel-default | TS_INFO | KEEP metric_name, dimensions | SORT metric_name | LIMIT 100",
+                "filter": { "range": { "@timestamp": { "gte": "now-1h", "lte": "now" } } }
             }
             """);
         ObjectPath esqlResponse = ObjectPath.createFromResponse(client().performRequest(esqlRequest));

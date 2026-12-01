@@ -222,6 +222,16 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
         return false;
     }
 
+    /**
+     * Whether {@code esql.query.metrics_info_max_time_range} caps the time range of {@code METRICS_INFO} and {@code TS_INFO}.
+     * The cap takes the requested time range from the request filter only. A caller that sets the time range in the plan it
+     * builds instead turns the cap off, as these commands would otherwise read the most recent time range before now,
+     * whatever time range the plan asks for.
+     */
+    public boolean capsInfoCommandsTimeRange() {
+        return true;
+    }
+
     public EsqlQueryRequest columnar(boolean columnar) {
         this.columnar = columnar;
         return this;

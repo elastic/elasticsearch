@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168159
+summary: Default external sources to 4096-row pages
+type: enhancement

@@ -10,6 +10,7 @@ dependencies {
   testImplementation(testArtifact(project(":x-pack:plugin:security:qa:service-account"), "javaRestTest"))
   restXpackTestConfig project(path: ':x-pack:plugin:downsample:qa:rest', configuration: "basicRestSpecs")
   restXpackTestConfig project(path: ':x-pack:plugin:stack', configuration: "basicRestSpecs")
+  restXpackTestConfig project(path: ':x-pack:plugin:context-engine', configuration: "basicRestSpecs")
 }
 
 // let the yamlRestTests see the classpath of test
@@ -49,6 +50,7 @@ tasks.named("yamlRestTest").configure {
     '^ml/data_frame_analytics_crud/*',
     '^ml/datafeed_cat_apis/*',
     '^ml/datafeeds_crud/*',
+    '^ml/datafeeds_esql_validation/*',
     '^ml/delete_expired_data/*',
     '^ml/delete_job_force/*',
     '^ml/explain_data_frame_analytics/*',

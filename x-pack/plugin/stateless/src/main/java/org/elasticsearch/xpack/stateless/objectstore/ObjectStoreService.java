@@ -42,7 +42,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
-import org.elasticsearch.common.util.concurrent.PrioritizedThrottledTaskRunner;
+import org.elasticsearch.common.util.concurrent.InstrumentedThrottledTaskRunner;
 import org.elasticsearch.common.util.concurrent.ThrottledTaskRunner;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.Assertions;
@@ -73,10 +73,11 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
 import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BccUploadMetrics;
-import org.elasticsearch.xpack.stateless.commits.BlobFile;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
+import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.StaleCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
@@ -102,6 +103,7 @@ import java.util.NavigableMap;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentSkipListMap;
@@ -119,9 +121,8 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.core.Strings.format;
-import static org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit.parseGenerationFromBlobName;
-import static org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit.startsWithBlobPrefix;
-import static org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit.startsWithMergeBlobPrefix;
+import static org.elasticsearch.xpack.stateless.commits.BccBlob.parseGenerationFromBlobName;
+import static org.elasticsearch.xpack.stateless.commits.BccBlob.startsWithBlobPrefix;
 import static org.elasticsearch.xpack.stateless.commits.BlobFileRanges.computeBlobFileRanges;
 
 public class ObjectStoreService extends AbstractLifecycleComponent implements ClusterStateApplier {
@@ -273,13 +274,13 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
 
     public record IndexingShardState(
         BatchedCompoundCommit latestCommit,
-        Set<BlobFile> otherBlobs,
+        Set<BccBlob> otherBlobs,
         Map<String, BlobFileRanges> blobFileRanges
     ) {
         public static IndexingShardState EMPTY = new IndexingShardState(null, Set.of(), Map.of());
 
         /** Reconstructs a hollow commit's file locations from its metadata, without reading referenced blobs. */
-        public static IndexingShardState forHollowCommit(BatchedCompoundCommit latestBcc, Set<BlobFile> otherBlobs) {
+        public static IndexingShardState forHollowCommit(BatchedCompoundCommit latestBcc, Set<BccBlob> otherBlobs) {
             // We re-calculate the blob locations of all commit's files, by replacing the referenced blob location for
             // replicated .si files in the CC's extra content with their extra content blob location instead.
             // We do not calculate blob file ranges for internal files using replicated headers/footers, since we do not
@@ -367,17 +368,6 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     );
 
     /**
-     * How often to capture hot threads while a batched compound commit (VBCC) upload is in flight. Set to {@code 0} to disable.
-     */
-    public static final Setting<TimeValue> OBJECT_STORE_UPLOAD_HOT_THREADS_LOG_INTERVAL = Setting.timeSetting(
-        "stateless.object_store.upload_hot_threads_log_interval",
-        TimeValue.ZERO,
-        TimeValue.ZERO,
-        Setting.Property.NodeScope,
-        Setting.Property.Dynamic
-    );
-
-    /**
      * Translog uploads that exceed this threshold are logged at WARN instead of DEBUG level.
      */
     public static final Setting<TimeValue> OBJECT_STORE_SLOW_TRANSLOG_UPLOAD_LOG_THRESHOLD_SETTING = Setting.timeSetting(
@@ -414,14 +404,20 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     static final String GCS_MULTIPART_THRESHOLD_SETTING_KEY = "multipart_upload_chunk_size";
     static final String AZURE_MULTIPART_THRESHOLD_SETTING_KEY = "max_single_part_upload_size";
     static final String AZURE_MULTIPART_PART_SIZE_SETTING_KEY = "multipart_upload_part_size";
+    static final String AZURE_CLIENT_SETTING_PREFIX = "azure.client";
+    static final String S3_CLIENT_SETTING_PREFIX = "s3.client";
+    static final String MAX_CONNECTIONS_SETTING_KEY = "max_connections";
 
     private static final int UPLOAD_PERMITS = Integer.MAX_VALUE;
 
     private final Settings settings;
     private final RepositoriesService repositoriesService;
     private final ThreadPool threadPool;
-    private final PrioritizedThrottledTaskRunner<TranslogFileUploadTask> uploadTranslogTaskRunner;
-    private final PrioritizedThrottledTaskRunner<ObjectStoreTask> uploadTaskRunner;
+    private final ThrottledTaskRunner uploadTranslogTaskRunner;
+    private final InstrumentedThrottledTaskRunner<ActionListener<Releasable>> uploadTaskRunner;
+    private final Map<Directory, PrimaryTermAndGeneration> lastRequestedCommitUploads = Assertions.ENABLED
+        ? Collections.synchronizedMap(new WeakHashMap<>())
+        : null;
     private final ConcurrentLinkedQueue<String> translogBlobsToDelete = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<StaleCompoundCommit> commitBlobsToDelete = new ConcurrentLinkedQueue<>();
     private final Map<ShardId, Set<StaleCompoundCommit>> commitBlobsDeletionsInProgress = ConcurrentCollections.newConcurrentMap();
@@ -460,12 +456,12 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         this.repositoriesService = repositoriesService;
         this.threadPool = threadPool;
         this.clusterService = clusterService;
-        this.uploadTranslogTaskRunner = new PrioritizedThrottledTaskRunner<>(
+        this.uploadTranslogTaskRunner = new ThrottledTaskRunner(
             getClass().getSimpleName() + "#upload-translog-file-task-runner",
             threadPool.info(StatelessThreadPools.TRANSLOG_THREAD_POOL).getMax(),
             threadPool.executor(StatelessThreadPools.TRANSLOG_THREAD_POOL)
         );
-        this.uploadTaskRunner = new PrioritizedThrottledTaskRunner<>(
+        this.uploadTaskRunner = new InstrumentedThrottledTaskRunner<>(
             "upload_task_runner",
             threadPool.info(StatelessThreadPools.SHARD_WRITE_THREAD_POOL).getMax(),
             threadPool.executor(StatelessThreadPools.SHARD_WRITE_THREAD_POOL),
@@ -517,6 +513,36 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
             "milliseconds",
             UploadDurationBuckets.BOUNDARIES_IN_MILLIS
         );
+    }
+
+    /// Returns a set of settings that are needed to configure connection pools of object store client used.
+    /// Note this assumes that `stateless.object_store.type` and `stateless.object_store.client` is available.
+    public static Settings connectionPoolSettings(Settings settings, StatelessThreadPools.ThreadPoolConfig threadPoolConfig) {
+        ObjectStoreType type = TYPE_SETTING.get(settings);
+        if (type != ObjectStoreType.S3 && type != ObjectStoreType.AZURE) {
+            return Settings.EMPTY;
+        }
+
+        String client = CLIENT_SETTING.get(settings);
+
+        // Add a 10% buffer to account for possible miscalculations.
+        // This is translated into the maximum size of a connection pool, and we will only use as much as we need.
+        // We only bump the ceiling.
+        int objectStoreAccessConcurrency = threadPoolConfig.expectedBlobStoreConcurrency() + threadPoolConfig.expectedBlobStoreConcurrency()
+            / 10;
+        assert objectStoreAccessConcurrency > 0 : "Object store access concurrency can't be negative";
+
+        logger.info("Setting max_connections for blob store client based on calculated concurrency of " + objectStoreAccessConcurrency);
+
+        if (type == ObjectStoreType.S3) {
+            return Settings.builder()
+                .put(S3_CLIENT_SETTING_PREFIX + "." + client + "." + MAX_CONNECTIONS_SETTING_KEY, objectStoreAccessConcurrency)
+                .build();
+        } else {
+            return Settings.builder()
+                .put(AZURE_CLIENT_SETTING_PREFIX + "." + client + "." + MAX_CONNECTIONS_SETTING_KEY, objectStoreAccessConcurrency)
+                .build();
+        }
     }
 
     @Override
@@ -841,7 +867,8 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     }
 
     private boolean isRunning() {
-        return lifecycleState() == Lifecycle.State.STARTED;
+        final Lifecycle.State state = lifecycleState();
+        return state != Lifecycle.State.INITIALIZED && state != Lifecycle.State.CLOSED;
     }
 
     private void ensureRunning() {
@@ -893,11 +920,16 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     ) {
         enqueueTask(
             listener,
-            uploadTranslogTaskRunner,
+            uploadTranslogTaskRunner::enqueueTask,
             l -> new TranslogFileUploadTask(fileName, reference, isAlreadyUploaded, onBeforeUpload, l)
         );
     }
 
+    /**
+     * Uploads a batched compound commit to the object store. Queued uploads are dequeued in FIFO order, but the runner executes several
+     * uploads concurrently so this does not order uploads across shards, nor the completion of uploads. The caller must request the
+     * commits of a shard in generation order and wait for earlier uploads of the shard to complete before the next one can proceed.
+     */
     public void uploadBatchedCompoundCommitFile(
         long primaryTerm,
         Directory directory,
@@ -905,9 +937,10 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         VirtualBatchedCompoundCommit pendingCommit,
         ActionListener<BccUploadObjectStoreTiming> listener
     ) {
+        assert assertRequestedInGenerationOrder(directory, pendingCommit);
         enqueueTask(
             listener,
-            uploadTaskRunner,
+            uploadTaskRunner::enqueueTask,
             l -> new BatchedCommitFileUploadTask(
                 enqueuedAtNanos,
                 pendingCommit,
@@ -915,6 +948,18 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
                 l
             )
         );
+    }
+
+    /**
+     * Tracked per directory, which lives as long as one shard allocation, so that a new allocation of the same shard on this node (e.g. a
+     * retried relocation) is not compared with the commits requested by an abandoned one, and entries do not outlive the shard.
+     */
+    private boolean assertRequestedInGenerationOrder(Directory directory, VirtualBatchedCompoundCommit commit) {
+        final var requested = commit.getPrimaryTermAndGeneration();
+        final var previous = lastRequestedCommitUploads.put(BlobStoreCacheDirectory.unwrapDirectory(directory), requested);
+        assert previous == null || previous.primaryTerm() != requested.primaryTerm() || previous.generation() <= requested.generation()
+            : commit.getShardId() + " upload of commit " + requested + " requested after the upload of " + previous;
+        return true;
     }
 
     public void asyncDeleteTranslogFile(String fileToDelete) {
@@ -945,10 +990,10 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         }
     }
 
-    private <R, T extends AbstractRunnable & Comparable<T>> void enqueueTask(
+    private <R> void enqueueTask(
         ActionListener<R> listener,
-        PrioritizedThrottledTaskRunner<T> runner,
-        Function<ActionListener<R>, T> task
+        Consumer<ActionListener<Releasable>> runner,
+        Function<ActionListener<R>, AbstractRunnable> task
     ) {
         try {
             ensureRunning();
@@ -958,7 +1003,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
             final var releasable = Releasables.releaseOnce(permits::release);
             boolean enqueued = false;
             try {
-                runner.enqueueTask(task.apply(ActionListener.releaseAfter(listener, releasable)));
+                runner.accept(asRunnerTask(task.apply(ActionListener.releaseAfter(listener, releasable))));
                 enqueued = true;
             } finally {
                 if (enqueued == false) {
@@ -968,9 +1013,34 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         } catch (Exception e) {
             // Enqueueing can fail once the service is shutting down while uploads are still in flight: notify the listener so callers
             // release the references they hold (e.g. commit refs) rather than leaking them.
-            assert isRunning() == false : "enqueue task failed while object store service is running: " + e;
             listener.onFailure(e);
         }
+    }
+
+    private static ActionListener<Releasable> asRunnerTask(AbstractRunnable task) {
+        return new ActionListener<>() {
+            @Override
+            public void onResponse(Releasable releasable) {
+                try (releasable) {
+                    task.run();
+                }
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                assert e instanceof EsRejectedExecutionException : e;
+                try {
+                    task.onRejection(e);
+                } finally {
+                    task.onAfter();
+                }
+            }
+
+            @Override
+            public String toString() {
+                return task.toString();
+            }
+        };
     }
 
     /**
@@ -990,7 +1060,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         for (var blob : blobs.entrySet()) {
             if (startsWithBlobPrefix(blob.getKey())) {
                 map.put(new PrimaryTermAndGeneration(blobPrimaryTerm, parseGenerationFromBlobName(blob.getKey())), blob.getValue());
-            } else if (startsWithMergeBlobPrefix(blob.getKey())) {
+            } else if (MergeBlob.startsWithPrefix(blob.getKey())) {
                 logger.trace(() -> format("ignoring merge blob [%s] in [%s]", blob.getKey(), blobContainer.path().buildAsString()));
             } else {
                 logger.warn(
@@ -1022,7 +1092,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         PrimaryTermAndGeneration blobTermAndGen,
         long maxBlobLength
     ) throws IOException {
-        var blobName = BatchedCompoundCommit.blobNameFromGeneration(blobTermAndGen.generation());
+        var blobName = BccBlob.blobNameFromGeneration(blobTermAndGen.generation());
         var blobReader = getBlobReader(directory, context, blobTermAndGen, maxBlobLength);
         return BatchedCompoundCommit.readFromStore(blobName, maxBlobLength, blobReader, true);
     }
@@ -1033,7 +1103,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
      * {@link BlobStoreCacheDirectory} and therefore populating the cache for every region that contains a compound commit header.
      *
      * @param directory         the {@link BlobStoreCacheDirectory} used to read the blob in the object store
-     * @param blobFile          the blob to read
+     * @param bccBlob          the blob to read
      * @param maxBlobLength     the blob's maximum length to read
      * @return                  an iterator over {@link StatelessCompoundCommit} objects that lazily reads compound commits
      *                          from the blob store with caching support
@@ -1041,11 +1111,11 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     private static Iterator<StatelessCompoundCommit> readBatchedCompoundCommitIncrementallyUsingCache(
         BlobStoreCacheDirectory directory,
         IOContext context,
-        BlobFile blobFile,
+        BccBlob bccBlob,
         long maxBlobLength
     ) {
-        var blobReader = getBlobReader(directory, context, blobFile.termAndGeneration(), maxBlobLength);
-        return BatchedCompoundCommit.readFromStoreIncrementally(blobFile.blobName(), maxBlobLength, blobReader, false);
+        var blobReader = getBlobReader(directory, context, bccBlob.termAndGeneration(), maxBlobLength);
+        return BatchedCompoundCommit.readFromStoreIncrementally(bccBlob.blobName(), maxBlobLength, blobReader, false);
     }
 
     private static BatchedCompoundCommit.BlobReader getBlobReader(
@@ -1055,7 +1125,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         long maxBlobLength
     ) {
         assert directory.getBlobContainer(blobTermAndGen.primaryTerm()) != null;
-        var blobName = BatchedCompoundCommit.blobNameFromGeneration(blobTermAndGen.generation());
+        var blobName = BccBlob.blobNameFromGeneration(blobTermAndGen.generation());
         logger.trace(
             () -> format(
                 "%s reading blob [name=%s, length=%d]%s from object store using cache",
@@ -1066,7 +1136,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
             )
         );
         var dir = directory.createPerBccMetadataReadDirectory(
-            Map.of(blobName, new BlobFileRanges(new BlobLocation(new BlobFile(blobName, blobTermAndGen), 0L, maxBlobLength))),
+            Map.of(blobName, new BlobFileRanges(new BlobLocation(new BccBlob(blobName, blobTermAndGen), 0L, maxBlobLength))),
             maxBlobLength
         );
 
@@ -1217,7 +1287,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     ) {
         assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.GENERIC);
 
-        final ActionListener<Tuple<BatchedCompoundCommit, Set<BlobFile>>> blobsListener = listener.delegateFailureAndWrap(
+        final ActionListener<Tuple<BatchedCompoundCommit, Set<BccBlob>>> blobsListener = listener.delegateFailureAndWrap(
             (l, bccAndBlobs) -> {
                 assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.GENERIC);
 
@@ -1227,7 +1297,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
                     ActionListener.completeWith(l, () -> IndexingShardState.EMPTY);
                     return;
                 }
-                final Set<BlobFile> otherBlobs = bccAndBlobs.v2();
+                final Set<BccBlob> otherBlobs = bccAndBlobs.v2();
                 logger.trace(
                     () -> format(
                         "%s found non-latest blobs in [%s]: %s",
@@ -1267,12 +1337,12 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
 
         if (blobsInfo != null) {
             // Short-circuit during relocation to avoid unnecessary LISTing when we get passed the blobs info from source.
-            SubscribableListener.<Tuple<BatchedCompoundCommit, Set<BlobFile>>>newForked(l -> ActionListener.completeWith(l, () -> {
+            SubscribableListener.<Tuple<BatchedCompoundCommit, Set<BccBlob>>>newForked(l -> ActionListener.completeWith(l, () -> {
                 BatchedCompoundCommit latestBcc = ObjectStoreService.readLatestBccUsingCache(
                     directory,
                     context,
-                    blobsInfo.latestBlobFile().termAndGeneration(),
-                    new BlobMetadata(blobsInfo.latestBlobFile().blobName(), blobsInfo.latestBlobFileLength())
+                    blobsInfo.latestBccBlob().termAndGeneration(),
+                    new BlobMetadata(blobsInfo.latestBccBlob().blobName(), blobsInfo.latestBlobFileLength())
                 );
                 return new Tuple<>(latestBcc, blobsInfo.otherBlobs());
             })).addListener(blobsListener);
@@ -1320,16 +1390,16 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
                         }
                     }
                 })
-                .<Tuple<BatchedCompoundCommit, Set<BlobFile>>>andThen((l, blobs) -> {
+                .<Tuple<BatchedCompoundCommit, Set<BccBlob>>>andThen((l, blobs) -> {
                     // Find the most recent batched compound commit and read its headers using cache
                     final BatchedCompoundCommit latestBcc = ObjectStoreService.readLatestBccUsingCache(directory, context, blobs);
-                    final Set<BlobFile> otherBlobs;
+                    final Set<BccBlob> otherBlobs;
                     if (latestBcc != null) {
                         // List of non latest blobs found in the object store
                         otherBlobs = blobs.entrySet()
                             .stream()
                             .filter(entry -> Objects.equals(entry.getKey(), latestBcc.primaryTermAndGeneration()) == false)
-                            .map(entry -> new BlobFile(entry.getValue().name(), entry.getKey()))
+                            .map(entry -> new BccBlob(entry.getValue().name(), entry.getKey()))
                             .collect(Collectors.toUnmodifiableSet());
                     } else {
                         // No blobs found
@@ -1341,12 +1411,13 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         }
     }
 
-    public void copyShard(CancellableTask task, ShardId source, ShardId destination, long primaryTerm) throws IOException {
+    public void copyShard(CancellableTask task, ShardId source, ShardId destination, PrimaryTermAndGeneration latestCommitToCopy)
+        throws IOException {
         assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.GENERIC);
         assert projectResolver.supportsMultipleProjects() == false || assertShardsAreInSameProject(source, destination);
 
         var sourceShardContainer = getProjectBlobContainer(source);
-        var blobContainersWithTerms = getContainersToSearch(sourceShardContainer, primaryTerm);
+        var blobContainersWithTerms = getContainersToSearch(sourceShardContainer, latestCommitToCopy.primaryTerm());
 
         record BlobCopyTask(BlobContainer src, BlobContainer dst, BlobMetadata blob) {}
         final List<BlobCopyTask> tasks = new ArrayList<>();
@@ -1355,6 +1426,13 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
             Map<String, BlobMetadata> blobs = sourceContainerForTerm.listBlobs(OperationPurpose.INDICES);
             var destinationContainerForTerm = getProjectBlobContainer(destination, blobContainerWithTerm.v1());
             for (BlobMetadata blob : blobs.values()) {
+                if (startsWithBlobPrefix(blob.name())
+                    && new PrimaryTermAndGeneration(blobContainerWithTerm.v1(), parseGenerationFromBlobName(blob.name())).after(
+                        latestCommitToCopy
+                    )) {
+                    logger.debug("CopyShard skipping {} as it was uploaded after {}", blob.name(), latestCommitToCopy);
+                    continue;
+                }
                 tasks.add(new BlobCopyTask(sourceContainerForTerm, destinationContainerForTerm, blob));
             }
         }
@@ -1413,14 +1491,14 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     }
 
     /**
-     * Computes a map of blobs ({@code BlobFile}) referenced from the passed-in {@param commitFiles} where the map values
+     * Computes a map of blobs ({@link BccBlob}) referenced from the passed-in {@param commitFiles} where the map values
      * contain the set of file names, together with their maximum offset, in the blob file.
      */
-    private static Map<BlobFile, ReferencedFilesAndMaxBlobOffset> groupReferencedFilesByBlob(Map<String, BlobLocation> commitFiles) {
-        var referencedFilesByBlob = new HashMap<BlobFile, ReferencedFilesAndMaxBlobOffset>();
+    private static Map<BccBlob, ReferencedFilesAndMaxBlobOffset> groupReferencedFilesByBlob(Map<String, BlobLocation> commitFiles) {
+        var referencedFilesByBlob = new HashMap<BccBlob, ReferencedFilesAndMaxBlobOffset>();
         for (var commitFile : commitFiles.entrySet()) {
             var blobLocation = commitFile.getValue();
-            referencedFilesByBlob.compute(blobLocation.blobFile(), (ignored, existing) -> {
+            referencedFilesByBlob.compute(blobLocation.bccBlob(), (ignored, existing) -> {
                 long maxBlobOffset = blobLocation.offset();
                 if (existing == null) {
                     return new ReferencedFilesAndMaxBlobOffset(maxBlobOffset, Set.of(commitFile.getKey()));
@@ -1453,7 +1531,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         IOContext context,
         Executor bccHeaderReadExecutor,
         Consumer<StatelessCompoundCommitReferenceWithInternalFiles> referencedCCsConsumer,
-        ObjLongConsumer<BlobFile> bccBlobSizeConsumer,
+        ObjLongConsumer<BccBlob> bccBlobSizeConsumer,
         ActionListener<Void> listener
     ) {
         readReferencedCompoundCommits(
@@ -1471,9 +1549,9 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     private static void readReferencedCompoundCommits(
         Map<String, BlobLocation> commitFiles,
         Executor bccHeaderReadExecutor,
-        BiFunction<BlobFile, Long, Iterator<StatelessCompoundCommit>> getCompoundCommitsIteratorForBlobFile,
+        BiFunction<BccBlob, Long, Iterator<StatelessCompoundCommit>> getCompoundCommitsIteratorForBlobFile,
         Consumer<StatelessCompoundCommitReferenceWithInternalFiles> referencedCCsConsumer,
-        ObjLongConsumer<BlobFile> bccBlobSizeConsumer,
+        ObjLongConsumer<BccBlob> bccBlobSizeConsumer,
         ActionListener<Void> listener
     ) {
         var referencedFilesByBlob = groupReferencedFilesByBlob(commitFiles);
@@ -1528,14 +1606,13 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     public record StatelessCompoundCommitReference(
         StatelessCompoundCommit compoundCommit,
         // the blob that contains the stateless compound commit
-        BlobFile bccBlobFile,
+        BccBlob bccBlob,
         // the offset in the blob where the header for the stateless compound commit sits
         long headerOffsetInTheBccBlobFile
     ) {
         public StatelessCompoundCommitReference {
-            assert compoundCommit.primaryTerm() == bccBlobFile.primaryTerm() : "the CC term is different from the holder BCC's term";
-            assert compoundCommit.generation() >= bccBlobFile.generation()
-                : "the CC generation is smaller than the holder BCC's generation";
+            assert compoundCommit.primaryTerm() == bccBlob.primaryTerm() : "the CC term is different from the holder BCC's term";
+            assert compoundCommit.generation() >= bccBlob.generation() : "the CC generation is smaller than the holder BCC's generation";
         }
     }
 
@@ -1554,11 +1631,8 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
 
     /**
      * Abstract class for commit and files upload tasks.
-     *
-     * Tasks belonging to the same shard are ordered by commit generation. Tasks belonging to different shards are ordered by the commit
-     * enqueue time.
      */
-    private abstract static class ObjectStoreTask extends AbstractRunnable implements Comparable<ObjectStoreTask> {
+    private abstract static class ObjectStoreTask extends AbstractRunnable {
 
         protected final ShardId shardId;
         protected final long generation;
@@ -1569,29 +1643,12 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
             this.generation = generation;
             this.timeInNanos = timeInNanos;
         }
-
-        @Override
-        public final int compareTo(ObjectStoreTask other) {
-            if (shardId.equals(other.shardId)) {
-                return Long.compare(generation, other.generation);
-            }
-
-            // Nano time requires relative comparisons
-            long diff = timeInNanos - other.timeInNanos;
-            if (diff == 0) {
-                return 0;
-            } else if (diff > 0) {
-                return 1;
-            } else {
-                return -1;
-            }
-        }
     }
 
     /**
      * {@link TranslogFileUploadTask} uploads the compound translog file to the object store
      */
-    private class TranslogFileUploadTask extends AbstractRunnable implements Comparable<TranslogFileUploadTask> {
+    private class TranslogFileUploadTask extends AbstractRunnable {
 
         private final String fileName;
         private final BytesReference reference;
@@ -1647,12 +1704,6 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
             }
 
             listener.onResponse(null);
-        }
-
-        @Override
-        public int compareTo(TranslogFileUploadTask o) {
-            // TODO: Implement
-            return 0;
         }
     }
 

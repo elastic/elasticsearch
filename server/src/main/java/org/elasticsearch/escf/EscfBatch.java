@@ -84,17 +84,6 @@ public final class EscfBatch implements SourceBatch {
         return EscfBatchCodec.parse(data, releasable);
     }
 
-    /**
-     * In-memory construction path for builders outside this package that manage their own
-     * {@link SourceSchema} and {@link EscfColumnData} array. Builders with a fixed, pre-registered schema can
-     * use {@link EscfFillingBatchBuilder} instead of managing the columns themselves.
-     * Equivalent to the package-internal constructor used by {@link EscfBatchBuilder#buildPartition} and
-     * {@link EscfFillingBatchBuilder#build}.
-     */
-    public static EscfBatch of(SourceSchema schema, int docCount, EscfColumnData[] columnData, Releasable releasable) {
-        return new EscfBatch(schema, docCount, columnData, releasable);
-    }
-
     @Override
     public int docCount() {
         return docCount;

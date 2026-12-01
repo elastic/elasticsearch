@@ -10,7 +10,6 @@
 package org.elasticsearch.common.lucene.index;
 
 import org.apache.lucene.index.ImpactsEnum;
-import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.PostingsEnum;
 import org.apache.lucene.index.TermState;
@@ -69,52 +68,28 @@ public class FilterableTermsEnum extends TermsEnum {
     protected BytesRef current;
     protected final int docsEnumFlag;
 
-    public FilterableTermsEnum(IndexReader reader, String field, int docsEnumFlag, @Nullable Query filter) throws IOException {
-        this(reader, null, field, docsEnumFlag, filter, bytes -> {});
-    }
-
     /**
-     * Like {@link #FilterableTermsEnum(IndexReader, String, int, Query)}, for a caller that accounts for the memory the filter takes.
      * A filter is run once per leaf and its matches are kept in a bit set for as long as this enum lives.
      *
-     * @param filterSearcher searches the reader and rewrites and weighs {@code filter}. If it charges the memory its scorers allocate
-     *                       to a circuit breaker, as a searcher derived from a {@code ContextIndexSearcher} does, each leaf's charge
-     *                       is released as soon as that leaf's matches are in their bit set. It should not cache, since every leaf is
-     *                       visited only once.
-     * @param keptBytes      called with each change, in bytes, to the heap of the bit sets this enum keeps, which the caller owns from
-     *                       then on. It is called before a set is allocated and may throw to refuse it. A dense set is reported once
-     *                       and exactly. A sparse set is reported as the most it can take for the cost of the filter's scorer, and
-     *                       again once it is filled with the difference to what it took. That difference is negative unless the
-     *                       scorer matched more documents than its cost said.
+     * @param searcher  searches the reader whose terms are enumerated, and rewrites and weighs {@code filter}. If it charges the memory
+     *                  its scorers allocate to a circuit breaker, as a searcher derived from a {@code ContextIndexSearcher} does, each
+     *                  leaf's charge is released as soon as that leaf's matches are in their bit set. It should not cache, since every
+     *                  leaf is visited only once.
+     * @param keptBytes called with each change, in bytes, to the heap of the bit sets this enum keeps, which the caller owns from then
+     *                  on. 
      */
-    public FilterableTermsEnum(IndexSearcher filterSearcher, String field, int docsEnumFlag, @Nullable Query filter, LongConsumer keptBytes)
+    public FilterableTermsEnum(IndexSearcher searcher, String field, int docsEnumFlag, @Nullable Query filter, LongConsumer keptBytes)
         throws IOException {
-        this(filterSearcher.getIndexReader(), filterSearcher, field, docsEnumFlag, filter, keptBytes);
-    }
-
-    private FilterableTermsEnum(
-        IndexReader reader,
-        @Nullable IndexSearcher filterSearcher,
-        String field,
-        int docsEnumFlag,
-        @Nullable Query filter,
-        LongConsumer keptBytes
-    ) throws IOException {
         if ((docsEnumFlag != PostingsEnum.FREQS) && (docsEnumFlag != PostingsEnum.NONE)) {
             throw new IllegalArgumentException("invalid docsEnumFlag of " + docsEnumFlag);
         }
         this.docsEnumFlag = docsEnumFlag;
-        List<LeafReaderContext> leaves = reader.leaves();
+        List<LeafReaderContext> leaves = searcher.getIndexReader().leaves();
         List<Holder> enums = new ArrayList<>(leaves.size());
         final Weight weight;
         if (filter == null) {
             weight = null;
         } else {
-            IndexSearcher searcher = filterSearcher;
-            if (searcher == null) {
-                searcher = new IndexSearcher(reader);
-                searcher.setQueryCache(null);
-            }
             weight = searcher.createWeight(searcher.rewrite(filter), ScoreMode.COMPLETE_NO_SCORES, 1f);
         }
         // Owns what the filter's scorer charges on a leaf, until that leaf's matches are copied out of it.

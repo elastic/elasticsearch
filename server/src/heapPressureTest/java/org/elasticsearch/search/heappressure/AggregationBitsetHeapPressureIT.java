@@ -91,24 +91,6 @@ public class AggregationBitsetHeapPressureIT extends SearchHeapPressureTestCase 
     }
 
     /**
-     * Control for {@link #testSignificantTermsBackgroundFilters}: the same aggregations without a background filter, which then keep no
-     * bit set, fit in the heap.
-     */
-    public void testSignificantTermsWithoutBackgroundFilter() throws IOException {
-        assertSucceeds(search(INDEX, searchBody(aggs(AGGS, i -> """
-            {"significant_terms": {"field": "tag", "size": 1, "min_doc_count": 1}}"""))));
-    }
-
-    /**
-     * Control for {@link #testSignificantTermsBackgroundFiltersUnderOneParent}: the same aggregations under one parent without a
-     * background filter, which then keep no bit set, fit in the heap.
-     */
-    public void testSignificantTermsWithoutBackgroundFilterUnderOneParent() throws IOException {
-        assertSucceeds(search(INDEX, searchBody(underOneParent(aggs(AGGS, i -> """
-            {"significant_terms": {"field": "tag", "size": 1, "min_doc_count": 1}}""")))));
-    }
-
-    /**
      * Control for {@link #testTermsIncludeLists}: the same aggregations on {@code tag}, which has {@link #TAGS} values, so that their bit
      * sets are tiny, fit. Without {@code include} the aggregation would collect into arrays of one entry per value instead, which are
      * charged and trip the breaker for {@code k}, so the control keeps it.

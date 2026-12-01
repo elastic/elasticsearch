@@ -9,7 +9,6 @@
 
 package org.elasticsearch.search.aggregations.bucket.terms;
 
-import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.PostingsEnum;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.TermsEnum;
@@ -269,18 +268,13 @@ class SignificanceLookup implements Releasable {
         if (termsEnum != null) {
             return termsEnum;
         }
-        if (backgroundFilter == null) {
-            IndexReader reader = context.searcher().getIndexReader();
-            termsEnum = new FilterableTermsEnum(reader, fieldType.name(), PostingsEnum.NONE, null);
-        } else {
-            termsEnum = new FilterableTermsEnum(
-                backgroundFilterSearcher(),
-                fieldType.name(),
-                PostingsEnum.NONE,
-                backgroundFilter,
-                this::chargeBackgroundFilterBytes
-            );
-        }
+        termsEnum = new FilterableTermsEnum(
+            backgroundFilterSearcher(),
+            fieldType.name(),
+            PostingsEnum.NONE,
+            backgroundFilter,
+            this::chargeBackgroundFilterBytes
+        );
         return termsEnum;
     }
 

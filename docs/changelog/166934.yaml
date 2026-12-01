@@ -1,4 +1,4 @@
-area: Authentication
+area: Authorization
 issues: []
 pr: 166934
 summary: Coalesce role lookups in `CompositeRolesStore`

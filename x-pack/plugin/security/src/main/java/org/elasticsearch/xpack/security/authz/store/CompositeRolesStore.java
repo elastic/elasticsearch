@@ -312,14 +312,7 @@ public class CompositeRolesStore {
             sharedLookup.addListener(new ContextPreservingActionListener<>(threadContext.newRestorableContext(false), roleActionListener));
             return;
         }
-        // Only the request that starts the lookup logs role deprecations, in its own context.
         final AtomicReference<List<RoleDeprecation>> roleDeprecations = new AtomicReference<>(List.of());
-        sharedLookup.addListener(
-            new ContextPreservingActionListener<>(
-                threadContext.newRestorableContext(false),
-                ActionListener.runBefore(roleActionListener, () -> logRoleDeprecations(roleDeprecations.get()))
-            )
-        );
 
         // Detach the shared lookup from caller authentication while preserving project and tracing headers.
         final Map<String, List<String>> resolutionResponseHeaders;
@@ -376,8 +369,19 @@ public class CompositeRolesStore {
             // Relies on API key parsing, which emits deprecation warnings, being synchronous; later async headers are not captured.
             resolutionResponseHeaders = threadContext.getResponseHeaders();
         }
-        // Return those warnings to the request that started the lookup, as before the lookup was shared.
-        resolutionResponseHeaders.forEach((name, values) -> values.forEach(value -> threadContext.addResponseHeader(name, value)));
+        // The shared lookup retains its result if it completes inline. Register the initiating request once its context is restored
+        // and the resolution headers are available, so its continuation sees the warnings on either completion path.
+        sharedLookup.addListener(
+            new ContextPreservingActionListener<>(
+                threadContext.newRestorableContext(false),
+                ActionListener.runBefore(roleActionListener, () -> {
+                    resolutionResponseHeaders.forEach(
+                        (name, values) -> values.forEach(value -> threadContext.addResponseHeader(name, value))
+                    );
+                    logRoleDeprecations(roleDeprecations.get());
+                })
+            )
+        );
     }
 
     private void invalidateRoleCache(ProjectScoped<RoleKey> cacheKey, SubscribableListener<Role> sharedLookup) {

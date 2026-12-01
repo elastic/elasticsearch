@@ -1044,14 +1044,24 @@ public class CompositeRolesStoreTests extends ESTestCase {
      * Response headers emitted synchronously while resolving a role reference, such as API key deprecation warnings, are emitted
      * inside the detached shared lookup context. They must still reach the request that started the lookup.
      */
-    public void testResolutionResponseHeadersReachRequestThatStartedLookup() throws IOException {
+    public void testResolutionResponseHeadersReachRequestWithInlineRoleBuild() {
+        assertResolutionResponseHeadersReachRequestThatStartedLookup(false);
+    }
+
+    public void testResolutionResponseHeadersReachRequestWithAsyncRoleBuild() {
+        assertResolutionResponseHeadersReachRequestThatStartedLookup(true);
+    }
+
+    private void assertResolutionResponseHeadersReachRequestThatStartedLookup(boolean asyncBuild) {
         final ThreadContext threadContext = new ThreadContext(SECURITY_ENABLED_SETTINGS);
-        final CompositeRolesStore store = setupRolesStore(
-            SECURITY_ENABLED_SETTINGS,
-            threadContext,
-            listener -> fail("unexpected role retrieval"),
-            listener -> fail("unexpected application privileges")
-        );
+        final AtomicReference<ActionListener<Collection<ApplicationPrivilegeDescriptor>>> privileges = new AtomicReference<>();
+        final CompositeRolesStore store = setupRolesStore(SECURITY_ENABLED_SETTINGS, threadContext, listener -> {
+            fail("unexpected role retrieval");
+        }, listener -> {
+            assertTrue("unexpected application privileges lookup", asyncBuild);
+            assertTrue(privileges.compareAndSet(null, listener));
+        });
+        final RoleDescriptor descriptor = asyncBuild ? roleWithApplicationPrivilege("shared-role", "app", "read") : SHARED_ROLE;
         // Like API key role references, this emits a response header synchronously while parsing its own descriptors.
         final RoleReference roleReference = new RoleReference() {
             @Override
@@ -1063,27 +1073,53 @@ public class CompositeRolesStoreTests extends ESTestCase {
             public void resolve(RoleReferenceResolver resolver, ActionListener<RolesRetrievalResult> listener) {
                 threadContext.addResponseHeader("resolution-warning", "deprecated field");
                 final RolesRetrievalResult result = new RolesRetrievalResult();
-                result.addDescriptors(Set.of(SHARED_ROLE));
+                result.addDescriptors(Set.of(descriptor));
                 listener.onResponse(result);
             }
         };
         final ProjectId projectId = randomUniqueProjectId();
+        final PlainActionFuture<Role> first = new PlainActionFuture<>();
         try (ThreadContext.StoredContext ignored = threadContext.newEmptyContext()) {
             threadContext.addResponseHeader("request-response", "first");
-            final PlainActionFuture<Role> first = new PlainActionFuture<>();
-            store.buildRoleFromRoleReference(roleReference, projectId, first);
-            first.actionGet();
-            assertEquals(
-                Map.of("request-response", List.of("first"), "resolution-warning", List.of("deprecated field")),
-                threadContext.getResponseHeaders()
+            store.buildRoleFromRoleReference(
+                roleReference,
+                projectId,
+                ActionListener.runBefore(
+                    first,
+                    () -> assertEquals(
+                        Map.of("request-response", List.of("first"), "resolution-warning", List.of("deprecated field")),
+                        threadContext.getResponseHeaders()
+                    )
+                )
             );
+            assertEquals(asyncBuild == false, first.isDone());
+        }
+        if (asyncBuild) {
+            final PlainActionFuture<Role> joined = new PlainActionFuture<>();
+            try (ThreadContext.StoredContext ignored = threadContext.newEmptyContext()) {
+                threadContext.addResponseHeader("request-response", "joined");
+                store.buildRoleFromRoleReference(
+                    roleReference,
+                    projectId,
+                    ActionListener.runBefore(
+                        joined,
+                        () -> assertEquals(Map.of("request-response", List.of("joined")), threadContext.getResponseHeaders())
+                    )
+                );
+                assertFalse(joined.isDone());
+            }
+            privileges.get().onResponse(List.of());
+            assertSame(first.actionGet(), joined.actionGet());
         }
         // A cache hit does not resolve again, so it emits no resolution warnings.
         try (ThreadContext.StoredContext ignored = threadContext.newEmptyContext()) {
-            final PlainActionFuture<Role> second = new PlainActionFuture<>();
-            store.buildRoleFromRoleReference(roleReference, projectId, second);
-            second.actionGet();
-            assertEquals(Map.of(), threadContext.getResponseHeaders());
+            final PlainActionFuture<Role> cached = new PlainActionFuture<>();
+            store.buildRoleFromRoleReference(
+                roleReference,
+                projectId,
+                ActionListener.runBefore(cached, () -> assertEquals(Map.of(), threadContext.getResponseHeaders()))
+            );
+            assertSame(first.actionGet(), cached.actionGet());
         }
     }
 

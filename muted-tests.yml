@@ -656,10 +656,6 @@ tests:
   - :x-pack:plugin:ml:internalClusterTest
   method: testNodeChurnDuringRealtimeShouldRecoverAndKeepDatafeedStarted
   issue: https://github.com/elastic/elasticsearch/issues/166780
-- class: org.elasticsearch.xpack.esql.expression.function.aggregate.TopTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  issue: https://github.com/elastic/elasticsearch/issues/167247
 - class: org.elasticsearch.repositories.gcs.GoogleCloudStorageBlobContainerStatsTests
   tasks:
   - :modules:repository-gcs:test
@@ -746,11 +742,6 @@ tests:
   - :x-pack:plugin:security:internalClusterTest
   method: testThatPluginIsLoaded
   issue: https://github.com/elastic/elasticsearch/issues/167800
-- class: org.elasticsearch.xpack.esql.datasource.parquet.GzipPageInflaterTests
-  tasks:
-  - :x-pack:plugin:esql-datasource-parquet:test
-  method: testHeaderOnlySuffixAfterCompleteMemberIsEos
-  issue: https://github.com/elastic/elasticsearch/issues/167805
 - class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderTests
   tasks:
   - :x-pack:plugin:esql:test

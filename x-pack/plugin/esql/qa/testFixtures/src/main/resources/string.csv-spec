@@ -2079,24 +2079,30 @@ emp_no:integer  | first_name:keyword
 
 equalsToLowerDivByZeroFolded
 required_capability: fn_to_lower_fix_null_folded_comparison
+// 1/0 stays on its own line so the warning column is unchanged when the flattened
+// variant wraps first_name in field_extract(first_name, "v").
 from employees
-| where to_lower(first_name) == to_string(1/0)
+| where to_lower(first_name) == to_string(
+1/0)
 | keep emp_no, first_name
 ;
-warning:Line 2:43: evaluation of [1/0] failed, treating result as null. Only first 20 failures recorded.
-warning:Line 2:43: java.lang.ArithmeticException: / by zero
+warning:Line 3:1: evaluation of [1/0] failed, treating result as null. Only first 20 failures recorded.
+warning:Line 3:1: java.lang.ArithmeticException: / by zero
 
 emp_no:integer  | first_name:keyword
 ;
 
 notEqualsToUpperDivByZeroFolded
 required_capability: fn_to_upper_fix_null_folded_comparison
+// 1/0 stays on its own line so the warning column is unchanged when the flattened
+// variant wraps first_name in field_extract(first_name, "v").
 from employees
-| where to_upper(first_name) != to_string(1/0)
+| where to_upper(first_name) != to_string(
+1/0)
 | keep emp_no, first_name
 ;
-warning:Line 2:43: evaluation of [1/0] failed, treating result as null. Only first 20 failures recorded.
-warning:Line 2:43: java.lang.ArithmeticException: / by zero
+warning:Line 3:1: evaluation of [1/0] failed, treating result as null. Only first 20 failures recorded.
+warning:Line 3:1: java.lang.ArithmeticException: / by zero
 
 emp_no:integer  | first_name:keyword
 ;

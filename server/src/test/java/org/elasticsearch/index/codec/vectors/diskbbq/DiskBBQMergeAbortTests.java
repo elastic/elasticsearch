@@ -12,11 +12,13 @@ package org.elasticsearch.index.codec.vectors.diskbbq;
 import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
+import org.apache.lucene.document.KnnByteVectorField;
 import org.apache.lucene.document.KnnFloatVectorField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.index.NoMergePolicy;
@@ -24,6 +26,7 @@ import org.apache.lucene.index.OneMergeWrappingMergePolicy;
 import org.apache.lucene.index.SerialMergeScheduler;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.TieredMergePolicy;
+import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.AcceptDocs;
 import org.apache.lucene.search.TopDocs;
@@ -48,6 +51,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 import static org.apache.lucene.tests.index.BaseKnnVectorsFormatTestCase.randomVector;
+import static org.apache.lucene.tests.index.BaseKnnVectorsFormatTestCase.randomVector8;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -63,6 +67,9 @@ import static org.hamcrest.Matchers.not;
  * <p>
  * Merges are wrapped the same way {@code IndexEngine} wraps them in stateless, with an {@code isAborted()} override,
  * so the polls counted here are exactly the ones through which a relocation-triggered abort takes effect.
+ * <p>
+ * Byte fields are merged natively by the ESNext format only. Their centroids are clustered for the second level from
+ * an on-heap copy that does not poll, so the byte scenario does not expect, or abort at, a second-level poll.
  */
 public class DiskBBQMergeAbortTests extends ESTestCase {
 
@@ -105,6 +112,7 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
                 mergeExecutorService,
                 numMergeWorkers
             ),
+            VectorEncoding.FLOAT32,
             "ES920DiskBBQVectorsWriter",
             false
         );
@@ -130,6 +138,7 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
                 precondition,
                 ES940DiskBBQVectorsFormat.DEFAULT_PRECONDITIONING_BLOCK_DIMENSION
             ),
+            VectorEncoding.FLOAT32,
             "ES940DiskBBQVectorsWriter",
             false
         );
@@ -154,6 +163,7 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
                 IvfAutoCalibration.mergeConfigResolver(VECTORS_PER_CLUSTER, IvfAutoCalibrationProfile.QUALITY),
                 false
             ),
+            VectorEncoding.FLOAT32,
             "ES950DiskBBQVectorsWriter",
             true
         );
@@ -179,6 +189,31 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
                 IvfAutoCalibration.mergeConfigResolver(VECTORS_PER_CLUSTER, IvfAutoCalibrationProfile.QUALITY),
                 false
             ),
+            VectorEncoding.FLOAT32,
+            "ESNextDiskBBQVectorsWriter",
+            true
+        );
+    }
+
+    public void testESNextByteMergeAbort() throws IOException {
+        runAbortScenario(
+            () -> new ESNextDiskBBQVectorsFormat(
+                QuantEncoding.ONE_BIT_4BIT_QUERY,
+                VECTORS_PER_CLUSTER,
+                CENTROIDS_PER_PARENT_CLUSTER,
+                DenseVectorFieldMapper.ElementType.BYTE,
+                false,
+                mergeExecutorService,
+                numMergeWorkers,
+                false,
+                ESNextDiskBBQVectorsFormat.DEFAULT_PRECONDITIONING_BLOCK_DIMENSION,
+                0,
+                null,
+                IvfFlushConfigSource.empty(),
+                IvfAutoCalibration.mergeConfigResolver(VECTORS_PER_CLUSTER, IvfAutoCalibrationProfile.QUALITY),
+                false
+            ),
+            VectorEncoding.BYTE,
             "ESNextDiskBBQVectorsWriter",
             true
         );
@@ -201,6 +236,7 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
                 IvfMergeConfigResolver.useCodecDefault(),
                 false
             ),
+            VectorEncoding.FLOAT32,
             null, // ASH reads every vector it encodes through the off-heap values, which poll on their own
             false
         );
@@ -216,21 +252,28 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
      *
      * @param format             builds the vectors format under test; it may use the merge executor of this test and
      *                           must build an equivalent format on every call so all runs poll in the same order
+     * @param encoding           the encoding of the indexed vectors, which decides the off-heap values class the
+     *                           clustering reads through and whether a second-level poll is expected
      * @param postingsWriterClass the class that writes the posting lists from the quantized temp file and is expected to
      *                           poll for an abort once per centroid, or {@code null} when the format has no such pass
      * @param expectCalibration  whether auto calibration runs on merge for this format and is expected to poll
      */
-    private void runAbortScenario(Supplier<KnnVectorsFormat> format, String postingsWriterClass, boolean expectCalibration)
-        throws IOException {
+    private void runAbortScenario(
+        Supplier<KnnVectorsFormat> format,
+        VectorEncoding encoding,
+        String postingsWriterClass,
+        boolean expectCalibration
+    ) throws IOException {
         if (randomBoolean()) {
             numMergeWorkers = randomIntBetween(2, 4);
             mergeExecutorService = Executors.newFixedThreadPool(numMergeWorkers);
         }
         int dims = randomIntBetween(16, 32);
-        float[][] vectors = new float[NUM_DOCS][];
-        for (int i = 0; i < NUM_DOCS; i++) {
-            vectors[i] = randomVector(dims);
-        }
+        TestVectors vectors = switch (encoding) {
+            case FLOAT32 -> FloatVectors.random(NUM_DOCS, dims);
+            case BYTE -> ByteVectors.random(NUM_DOCS, dims);
+        };
+        boolean expectSecondLevel = encoding == VectorEncoding.FLOAT32;
         int liveDocs = NUM_DOCS - NUM_DOCS / DELETE_EVERY;
 
         // dry run: the merge completes, and we learn which polls come from the IVF code
@@ -240,7 +283,7 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
             try (IndexWriter writer = newIndexWriter(dir, format.get(), vectors)) {
                 writer.getConfig().setMergePolicy(dryRun);
                 writer.forceMerge(1);
-                assertMergedAndSearchable(writer, liveDocs, vectors[0]);
+                assertMergedAndSearchable(writer, liveDocs, vectors);
             }
         }
         List<Long> ivfPolls = new ArrayList<>();
@@ -254,10 +297,13 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
             }
         }
         assertThat("the IVF merge code never polled for an abort", ivfPolls, not(empty()));
-        assertThat("the second-level clustering never polled for an abort", secondLevelPolls, not(empty()));
         // the raw-vector dump and the hand-over to the flat vectors delegate poll from the base writer, clustering and
         // quantization poll through the off-heap values they read the vectors from, the postings pass polls per centroid
-        List<String> expectedPhases = new ArrayList<>(List.of("IVFVectorsWriter", "KMeansFloatVectorValues", SECOND_LEVEL_PHASE));
+        List<String> expectedPhases = new ArrayList<>(List.of("IVFVectorsWriter", vectors.valuesClass()));
+        if (expectSecondLevel) {
+            assertThat("the second-level clustering never polled for an abort", secondLevelPolls, not(empty()));
+            expectedPhases.add(SECOND_LEVEL_PHASE);
+        }
         if (postingsWriterClass != null) {
             expectedPhases.add(postingsWriterClass);
         }
@@ -267,15 +313,22 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
         assertThat(phases, hasItems(expectedPhases.toArray(String[]::new)));
 
         abortAndVerify(format, vectors, liveDocs, phases, randomFrom(ivfPolls));
-        abortAndVerify(format, vectors, liveDocs, phases, randomFrom(secondLevelPolls));
+        if (expectSecondLevel) {
+            abortAndVerify(format, vectors, liveDocs, phases, randomFrom(secondLevelPolls));
+        }
     }
 
     /**
      * Aborts the merge at the {@code abortAt}th poll, which must be one of the IVF polls recorded in
      * {@code dryRunPhases}, and checks the merge leaves the index untouched and mergeable.
      */
-    private void abortAndVerify(Supplier<KnnVectorsFormat> format, float[][] vectors, int liveDocs, List<String> dryRunPhases, long abortAt)
-        throws IOException {
+    private void abortAndVerify(
+        Supplier<KnnVectorsFormat> format,
+        TestVectors vectors,
+        int liveDocs,
+        List<String> dryRunPhases,
+        long abortAt
+    ) throws IOException {
         List<String> abortPhases = new ArrayList<>();
         AbortingMergePolicy aborting = new AbortingMergePolicy(abortAt, abortPhases);
         try (Directory dir = newDirectory()) {
@@ -314,7 +367,7 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
             config.setMergePolicy(new AbortingMergePolicy(Long.MAX_VALUE, new ArrayList<>()));
             try (IndexWriter writer = new IndexWriter(dir, config)) {
                 writer.forceMerge(1);
-                assertMergedAndSearchable(writer, liveDocs, vectors[0]);
+                assertMergedAndSearchable(writer, liveDocs, vectors);
             }
         }
     }
@@ -323,27 +376,27 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
      * Indexes {@code vectors} into {@link #NUM_SEGMENTS} segments and deletes every {@link #DELETE_EVERY}th document,
      * so the merge has to deal with deleted vectors.
      */
-    private static IndexWriter newIndexWriter(Directory dir, KnnVectorsFormat format, float[][] vectors) throws IOException {
+    private static IndexWriter newIndexWriter(Directory dir, KnnVectorsFormat format, TestVectors vectors) throws IOException {
         IndexWriterConfig config = newIndexWriterConfig();
         config.setCodec(TestUtil.alwaysKnnVectorsFormat(format));
         config.setMergePolicy(NoMergePolicy.INSTANCE);
         // merges run on the thread calling forceMerge, so the polls are deterministic between the two runs
         config.setMergeScheduler(new SerialMergeScheduler());
         // only the explicit flushes below create segments
-        config.setMaxBufferedDocs(vectors.length + 1);
+        config.setMaxBufferedDocs(vectors.size() + 1);
         config.setRAMBufferSizeMB(IndexWriterConfig.DISABLE_AUTO_FLUSH);
         IndexWriter writer = new IndexWriter(dir, config);
-        int docsPerSegment = vectors.length / NUM_SEGMENTS;
-        for (int i = 0; i < vectors.length; i++) {
+        int docsPerSegment = vectors.size() / NUM_SEGMENTS;
+        for (int i = 0; i < vectors.size(); i++) {
             Document document = new Document();
             document.add(new StringField(ID_FIELD, Integer.toString(i), Field.Store.NO));
-            document.add(new KnnFloatVectorField(VECTOR_FIELD, vectors[i], VectorSimilarityFunction.EUCLIDEAN));
+            document.add(vectors.field(i));
             writer.addDocument(document);
             if ((i + 1) % docsPerSegment == 0) {
                 writer.flush();
             }
         }
-        for (int i = 0; i < vectors.length; i += DELETE_EVERY) {
+        for (int i = 0; i < vectors.size(); i += DELETE_EVERY) {
             writer.deleteDocuments(new Term(ID_FIELD, Integer.toString(i)));
         }
         writer.commit();
@@ -353,16 +406,97 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
         return writer;
     }
 
-    private static void assertMergedAndSearchable(IndexWriter writer, int liveDocs, float[] query) throws IOException {
+    private static void assertMergedAndSearchable(IndexWriter writer, int liveDocs, TestVectors vectors) throws IOException {
         try (DirectoryReader reader = DirectoryReader.open(writer)) {
             assertEquals(1, reader.leaves().size());
-            LeafReader leafReader = reader.leaves().get(0).reader();
-            assertEquals(liveDocs, leafReader.getFloatVectorValues(VECTOR_FIELD).size());
-            TopDocs topDocs = leafReader.searchNearestVectors(
+            vectors.assertSearchable(reader.leaves().get(0).reader(), liveDocs);
+        }
+    }
+
+    /**
+     * The vectors of one scenario in the encoding under test: how they are indexed, which off-heap values class the
+     * clustering reads them through at merge time, and how the merged segment is searched.
+     */
+    private interface TestVectors {
+        int size();
+
+        IndexableField field(int ord);
+
+        String valuesClass();
+
+        void assertSearchable(LeafReader reader, int liveDocs) throws IOException;
+    }
+
+    private record FloatVectors(float[][] vectors) implements TestVectors {
+        static FloatVectors random(int numDocs, int dims) {
+            float[][] vectors = new float[numDocs][];
+            for (int i = 0; i < numDocs; i++) {
+                vectors[i] = randomVector(dims);
+            }
+            return new FloatVectors(vectors);
+        }
+
+        @Override
+        public int size() {
+            return vectors.length;
+        }
+
+        @Override
+        public IndexableField field(int ord) {
+            return new KnnFloatVectorField(VECTOR_FIELD, vectors[ord], VectorSimilarityFunction.EUCLIDEAN);
+        }
+
+        @Override
+        public String valuesClass() {
+            return "KMeansFloatVectorValues";
+        }
+
+        @Override
+        public void assertSearchable(LeafReader reader, int liveDocs) throws IOException {
+            assertEquals(liveDocs, reader.getFloatVectorValues(VECTOR_FIELD).size());
+            TopDocs topDocs = reader.searchNearestVectors(
                 VECTOR_FIELD,
-                query,
+                vectors[0],
                 10,
-                AcceptDocs.fromLiveDocs(leafReader.getLiveDocs(), leafReader.maxDoc()),
+                AcceptDocs.fromLiveDocs(reader.getLiveDocs(), reader.maxDoc()),
+                Integer.MAX_VALUE
+            );
+            assertThat(topDocs.scoreDocs.length, greaterThan(0));
+        }
+    }
+
+    private record ByteVectors(byte[][] vectors) implements TestVectors {
+        static ByteVectors random(int numDocs, int dims) {
+            byte[][] vectors = new byte[numDocs][];
+            for (int i = 0; i < numDocs; i++) {
+                vectors[i] = randomVector8(dims);
+            }
+            return new ByteVectors(vectors);
+        }
+
+        @Override
+        public int size() {
+            return vectors.length;
+        }
+
+        @Override
+        public IndexableField field(int ord) {
+            return new KnnByteVectorField(VECTOR_FIELD, vectors[ord], VectorSimilarityFunction.EUCLIDEAN);
+        }
+
+        @Override
+        public String valuesClass() {
+            return "KMeansByteVectorValues";
+        }
+
+        @Override
+        public void assertSearchable(LeafReader reader, int liveDocs) throws IOException {
+            assertEquals(liveDocs, reader.getByteVectorValues(VECTOR_FIELD).size());
+            TopDocs topDocs = reader.searchNearestVectors(
+                VECTOR_FIELD,
+                vectors[0],
+                10,
+                AcceptDocs.fromLiveDocs(reader.getLiveDocs(), reader.maxDoc()),
                 Integer.MAX_VALUE
             );
             assertThat(topDocs.scoreDocs.length, greaterThan(0));

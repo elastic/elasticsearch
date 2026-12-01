@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.admin.indices.alias.IndicesAliasesRequest;
@@ -43,6 +44,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
@@ -113,9 +115,9 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
     @Before
     public void createDestination() {
-        assumeTrue("INTO is only enabled in snapshot builds", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
+        assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
         assumeTrue("INTO writes through batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
-        assertAcked(indicesAdmin().prepareCreate(DESTINATION).setSettings(batchIndexingSettings()).setMapping(MAPPING));
+        assertAcked(indicesAdmin().prepareCreate(DESTINATION).setMapping(MAPPING));
     }
 
     public void testTypes() {
@@ -149,7 +151,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         String resolvedDest = IndexNameExpressionResolver.resolveDateMathExpression(dateMathDest);
         assertAcked(
             indicesAdmin().prepareCreate(resolvedDest)
-                .setSettings(batchIndexingSettings())
+
                 .setMapping("{\"properties\":{\"k\":{\"type\":\"keyword\"}}}")
         );
         assertIntoTarget("ROW k = \"x\"", dateMathDest, 1);
@@ -161,7 +163,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         String resolvedDest = IndexNameExpressionResolver.resolveDateMathExpression(dateMathDest);
         assertAcked(
             indicesAdmin().prepareCreate(resolvedDest)
-                .setSettings(batchIndexingSettings())
+
                 .setMapping("{\"properties\":{\"k\":{\"type\":\"keyword\"}}}")
         );
 
@@ -171,7 +173,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         );
         assertThat(
             e.getMessage(),
-            containsString("INTO destination [" + dateMathDest + "] is also read by the query, through [" + resolvedDest + "]")
+            containsString("INTO destination [" + resolvedDest + "] is also read by the query, through [" + resolvedDest + "]")
         );
     }
 
@@ -191,6 +193,16 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
             assertThat(plans, hasItem(containsString("IntoExec")));
         }
         assertReadBack(List.of());
+    }
+
+    /** An EXPLAIN never writes, so a destination that is not there is fine, and the EXPLAIN does not create it. */
+    public void testExplainIntoMissingDestinationDoesNotCreateIt() {
+        String missing = "dest-into-missing";
+        try (EsqlQueryResponse response = run("EXPLAIN (ROW k = \"explained\" | INTO " + missing + ")")) {
+            List<String> plans = getValuesList(response).stream().map(row -> (String) row.getLast()).toList();
+            assertThat(plans, hasItem(containsString("IntoExec")));
+        }
+        assertFalse(indexExists(missing));
     }
 
     public void testRefusedRowFailsTheQuery() {
@@ -290,7 +302,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     public void testDescribeOutputIsWritten() {
         createSource();
         String describeDestination = "dest-describe";
-        assertAcked(indicesAdmin().prepareCreate(describeDestination).setSettings(batchIndexingSettings()).setMapping("""
+        assertAcked(indicesAdmin().prepareCreate(describeDestination).setMapping("""
             {
               "dynamic": "strict",
               "properties": {
@@ -545,6 +557,53 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         assertReadBack("STATS c = COUNT(*) BY k | STATS most = MAX(c)", List.of(List.of(1L)));
     }
 
+    /**
+     * The destination passes the coordinator's check and then gets an ingest pipeline, before a data node plans the write. The coordinator
+     * is the one that authorizes the caller, so the data node must not tell the caller what is wrong with the destination. A single shard
+     * means a single data node request, which is held until the destination has changed.
+     */
+    public void testDestinationThatChangesBeforeADataNodePlansTheWriteFailsWithoutSayingWhy() throws Exception {
+        createSource(indexSettings(1, 0), MAPPING);
+        indexRandom(true, client().prepareIndex(SOURCE).setSource("k", "a"));
+        CountDownLatch requestArrived = new CountDownLatch(1);
+        CountDownLatch destinationChanged = new CountDownLatch(1);
+        for (String node : internalCluster().getNodeNames()) {
+            MockTransportService.getInstance(node)
+                .addRequestHandlingBehavior(ComputeService.DATA_ACTION_NAME, (handler, request, channel, task) -> {
+                    requestArrived.countDown();
+                    destinationChanged.await();
+                    handler.messageReceived(request, channel, task);
+                });
+        }
+        try {
+            // The query is expected to fail. The listener only borrows a response, which the action releases afterwards.
+            PlainActionFuture<Exception> outcome = new PlainActionFuture<>();
+            client().execute(
+                EsqlQueryAction.INSTANCE,
+                syncEsqlQueryRequest("FROM " + SOURCE + " | KEEP k | INTO " + DESTINATION).pragmas(getPragmas()),
+                ActionListener.wrap(response -> outcome.onResponse(null), outcome::onResponse)
+            );
+            try {
+                safeAwait(requestArrived);
+                assertAcked(
+                    indicesAdmin().prepareUpdateSettings(DESTINATION)
+                        .setSettings(Settings.builder().put(IndexSettings.DEFAULT_PIPELINE.getKey(), "some-pipeline"))
+                );
+            } finally {
+                destinationChanged.countDown();
+            }
+            Exception failure = safeGet(outcome);
+            assertNotNull("the query was expected to fail", failure);
+            ElasticsearchStatusException e = (ElasticsearchStatusException) ExceptionsHelper.unwrapCause(failure);
+            assertThat(e.status(), equalTo(RestStatus.CONFLICT));
+            assertThat(e.getMessage(), not(containsString("pipeline")));
+        } finally {
+            for (String node : internalCluster().getNodeNames()) {
+                MockTransportService.getInstance(node).clearAllRules();
+            }
+        }
+    }
+
     public void testAllowPartialResultsDoesNotBypassRowFailure() {
         ElasticsearchStatusException failed = expectThrows(
             ElasticsearchStatusException.class,
@@ -582,7 +641,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     public void testRefreshSkipsAClosedNonWriteMemberOfTheDestinationAlias() {
         String older = "dest-into-older";
         String alias = "dest-into-alias";
-        assertAcked(indicesAdmin().prepareCreate(older).setSettings(batchIndexingSettings()).setMapping(MAPPING));
+        assertAcked(indicesAdmin().prepareCreate(older).setMapping(MAPPING));
         assertAcked(
             indicesAdmin().prepareAliases(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
                 .addAliasAction(IndicesAliasesRequest.AliasActions.add().index(older).alias(alias).writeIndex(false))
@@ -679,7 +738,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
         assertAcked(
             indicesAdmin().prepareCreate(pipelineDest)
-                .setSettings(batchIndexingSettings().put("index.default_pipeline", pipeline))
+                .setSettings(Settings.builder().put(IndexSettings.DEFAULT_PIPELINE.getKey(), pipeline))
                 .setMapping("""
                     {
                       "dynamic": "strict",
@@ -709,10 +768,6 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
             );
         }, warnings::onFailure));
         return warnings.actionGet(30, TimeUnit.SECONDS);
-    }
-
-    private static Settings.Builder batchIndexingSettings() {
-        return Settings.builder().put(IndexSettings.BATCH_INDEXING.getKey(), true);
     }
 
     private void assertInto(String producer, long rows) {

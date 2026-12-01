@@ -76,6 +76,7 @@ import org.elasticsearch.xpack.esql.view.ViewResolver;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -87,6 +88,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import static org.elasticsearch.xpack.esql.plugin.TransportEsqlQueryAction.getOrCreateSessionID;
 
@@ -261,6 +263,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         }));
         AtomicReference<Map<NameId, Map<String, Object>>> columnMetadataRef = new AtomicReference<>();
         DriverCompletionInfo.AtomicAccumulator completedWork = new DriverCompletionInfo.AtomicAccumulator();
+        BooleanSupplier isPartialSoFar = partialSoFar(executionInfo, completedWork);
         // The metrics of the query are reported once, with the first outcome that is decided for it.
         AtomicBoolean metricsCollected = new AtomicBoolean();
 
@@ -320,7 +323,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                             nullColumns,
                             QuerySettings.TIME_ZONE.get(configuration.resolvedSettings()),
                             new TaskId(clusterService.localNode().getId(), task.getId()),
-                            executionInfo::isPartial
+                            isPartialSoFar,
+                            completedWork::warnings
                         );
                         if (startFailure != null) {
                             resultListener.onFailure(startFailure);
@@ -398,7 +402,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             services,
             externalBlobStoreExecutor(),
             externalSourceConcurrency(),
-            ((CancellableTask) task)::isCancelled,
+            (CancellableTask) task,
             coordination.breaker(),
             ActionListener.wrap(versionedResult -> {
                 Result result = versionedResult.inner();
@@ -428,7 +432,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                         request.dropNullColumns() ? new boolean[columns.size()] : null,
                         QuerySettings.TIME_ZONE.get(result.configuration().resolvedSettings()),
                         new TaskId(clusterService.localNode().getId(), task.getId()),
-                        executionInfo::isPartial
+                        isPartialSoFar,
+                        completedWork::warnings
                     );
                     if (startFailure != null) {
                         // The compute completed and nobody reads the result: its work is still reported.
@@ -527,10 +532,13 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         boolean[] nullColumns,
         ZoneId zoneId,
         TaskId taskId,
-        BooleanSupplier isPartial
+        BooleanSupplier isPartial,
+        Supplier<Set<String>> completedWarnings
     ) {
         request.resultStreamListener()
-            .onResponse(new EsqlStreamQueryAction.ResultStream(columns, publisher, nullColumns, zoneId, taskId, isPartial));
+            .onResponse(
+                new EsqlStreamQueryAction.ResultStream(columns, publisher, nullColumns, zoneId, taskId, isPartial, completedWarnings)
+            );
         Exception startFailure = publisher.failure();
         if (startFailure != null) {
             return startFailure;
@@ -640,7 +648,12 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
     }
 
     public static List<String> footerWarnings(ThreadContext threadContext, DriverCompletionInfo completionInfo) {
-        LinkedHashSet<String> warnings = new LinkedHashSet<>(completionInfo.warnings());
+        return footerWarnings(threadContext, completionInfo.warnings());
+    }
+
+    /** The driver warnings followed by the warning headers in the thread context, without duplicates. */
+    public static List<String> footerWarnings(ThreadContext threadContext, Collection<String> driverWarnings) {
+        LinkedHashSet<String> warnings = new LinkedHashSet<>(driverWarnings);
         for (String header : threadContext.getResponseHeaders().getOrDefault("Warning", List.of())) {
             warnings.add(HeaderWarning.decodeAndUnescape(HeaderWarning.extractWarningValueFromWarningHeader(header, false)));
         }
@@ -649,6 +662,15 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
 
     static long tookMillis(EsqlExecutionInfo executionInfo) {
         return executionInfo.tookOrElapsed().millis();
+    }
+
+    /**
+     * A live view of whether the query is partial so far: the execution info's flag, or work already completed by an earlier
+     * phase. This is the same condition {@link #failureFooter} reports, so a response that ends at a limit agrees with one that fails.
+     * The warnings that explain it travel alongside, as {@link DriverCompletionInfo.AtomicAccumulator#warnings()}.
+     */
+    static BooleanSupplier partialSoFar(EsqlExecutionInfo executionInfo, DriverCompletionInfo.AtomicAccumulator completedWork) {
+        return () -> executionInfo.isPartial() || completedWork.partial();
     }
 
     static PageStreamPublisher.StreamFooter failureFooter(

@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.junit.Before;
@@ -40,8 +39,8 @@ public class CrossClusterIntoIT extends AbstractCrossClusterTestCase {
     }
 
     @Before
-    public void requiresSnapshot() {
-        assumeTrue("INTO is only enabled in snapshot builds", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
+    public void requiresIntoCommand() {
+        assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
     }
 
     public void testRemoteSourceIsRejected() throws Exception {
@@ -60,12 +59,7 @@ public class CrossClusterIntoIT extends AbstractCrossClusterTestCase {
     public void testRemoteThatTheQueryExcludesIsNotARemoteSource() throws Exception {
         assumeTrue("INTO writes through batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
         setupClusters(2);
-        assertAcked(
-            client(LOCAL_CLUSTER).admin()
-                .indices()
-                .prepareCreate("dest-into")
-                .setSettings(Settings.builder().put(IndexSettings.BATCH_INDEXING.getKey(), true))
-        );
+        assertAcked(client(LOCAL_CLUSTER).admin().indices().prepareCreate("dest-into"));
 
         String query = "FROM logs-*," + REMOTE_CLUSTER_1 + ":logs-*,-" + REMOTE_CLUSTER_1 + ":* | KEEP v | INTO dest-into";
         try (EsqlQueryResponse response = runQuery(query, null)) {

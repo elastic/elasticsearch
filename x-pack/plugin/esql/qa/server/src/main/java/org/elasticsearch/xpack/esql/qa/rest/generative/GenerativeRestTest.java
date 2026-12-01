@@ -214,6 +214,9 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
         // see https://github.com/elastic/elasticsearch/issues/145694
         "Found a single entry with .* entries",
         "All SPARKLINE functions in a single STATS command must share the same timestamp, buckets, from, and to value",
+        // FILLNULL with a wildcard over a wide schema, repeated per FORK branch, can exceed esql.query.max_fillnull_fields;
+        // the generator cannot predict how many columns a pattern matches.
+        "FILLNULL would fill \\d+ columns in this query, .* exceeding the limit of \\d+",
 
         // Awaiting fixes for query failure
         "Unknown column \\[<all-fields-projected>\\]", // https://github.com/elastic/elasticsearch/issues/121741,
@@ -1179,10 +1182,17 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
                 return newSchema.stream().map(col -> new Column(col.name(), col.type(), col.originalTypes(), false)).toList();
             }
             case FillNullGenerator.FILL_NULL -> {
-                // FILLNULL turns each filled column into a reference attribute. The all-fields form may fill any
-                // column, so conservatively clear the flag for all of them; the targeted form only touches its targets.
+                // FILLNULL turns each filled column into a reference attribute. The all-fields form fills every column
+                // except the internals and those whose name starts with an underscore (FillNull#leftAloneByAllFields),
+                // so clear the flag for all but the underscore columns; the targeted form only touches its targets. An
+                // underscore column keeps its previous indexMapped flag (newSchema is rebuilt from the REST response with
+                // every flag set to true, so a derived column such as a keyword renamed to _foo must inherit prevMapped
+                // rather than be taken as mapped).
                 if (Boolean.TRUE.equals(command.context().get(FillNullGenerator.ALL_FIELDS))) {
-                    return newSchema.stream().map(col -> new Column(col.name(), col.type(), col.originalTypes(), false)).toList();
+                    return newSchema.stream().map(col -> {
+                        boolean mapped = col.name().startsWith("_") && prevMapped.getOrDefault(col.name(), false);
+                        return new Column(col.name(), col.type(), col.originalTypes(), mapped);
+                    }).toList();
                 }
                 Object filled = command.context().get(FillNullGenerator.FILLED_FIELDS);
                 if (filled instanceof List<?> list) {

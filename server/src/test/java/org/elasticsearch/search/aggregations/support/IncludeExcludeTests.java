@@ -44,6 +44,7 @@ import java.util.SortedSet;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongConsumer;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -53,6 +54,7 @@ public class IncludeExcludeTests extends ESTestCase {
 
     private static final int DEFAULT_MAX_REGEX_LENGTH = IndexSettings.MAX_REGEX_LENGTH_SETTING.getDefault(Settings.EMPTY);
     private static final CircuitBreaker BREAKER = new NoopCircuitBreaker("test");
+    private static final LongConsumer DO_NOTHING = bytes -> {};
 
     public static IncludeExclude randomIncludeExclude() {
         switch (randomInt(7)) {
@@ -84,12 +86,12 @@ public class IncludeExcludeTests extends ESTestCase {
 
     public void testEmptyTermsWithOrds() throws IOException {
         IncludeExclude inexcl = new IncludeExclude(null, null, new TreeSet<>(Set.of(new BytesRef("foo"))), null);
-        OrdinalsFilter filter = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, BREAKER);
+        OrdinalsFilter filter = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, BREAKER, DO_NOTHING);
         LongBitSet acceptedOrds = filter.acceptedGlobalOrdinals(DocValues.emptySortedSet());
         assertEquals(0, acceptedOrds.length());
 
         inexcl = new IncludeExclude(null, null, null, new TreeSet<>(Set.of(new BytesRef("foo"))));
-        filter = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, BREAKER);
+        filter = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, BREAKER, DO_NOTHING);
         acceptedOrds = filter.acceptedGlobalOrdinals(DocValues.emptySortedSet());
         assertEquals(0, acceptedOrds.length());
     }
@@ -131,7 +133,7 @@ public class IncludeExcludeTests extends ESTestCase {
             }
 
         };
-        OrdinalsFilter ordFilter = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, BREAKER);
+        OrdinalsFilter ordFilter = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, BREAKER, DO_NOTHING);
         LongBitSet acceptedOrds = ordFilter.acceptedGlobalOrdinals(ords);
         assertEquals(1, acceptedOrds.length());
         assertEquals(acceptedOrds.get(0), accept);
@@ -252,7 +254,7 @@ public class IncludeExcludeTests extends ESTestCase {
         CircuitBreaker small = newLimitedBreaker(ByteSizeValue.ofBytes(bitSetBytes / 2));
         expectThrows(
             CircuitBreakingException.class,
-            () -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, small, bytes -> {})
+            () -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, small, DO_NOTHING)
                 .acceptedGlobalOrdinals(ords)
         );
         assertEquals("the reservation is released on failure", 0L, small.getUsed());
@@ -275,7 +277,7 @@ public class IncludeExcludeTests extends ESTestCase {
                 }
             }
         };
-        LongBitSet accepted = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, recording, bytes -> {})
+        LongBitSet accepted = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, recording, DO_NOTHING)
             .acceptedGlobalOrdinals(ords);
         assertTrue(accepted.get(1));
         assertFalse(accepted.get(2));
@@ -608,7 +610,7 @@ public class IncludeExcludeTests extends ESTestCase {
             assertThat(e.getMessage(), containsString(IndexSettings.MAX_REGEX_LENGTH_SETTING.getKey()));
             e = expectThrows(
                 IllegalArgumentException.class,
-                () -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, BREAKER)
+                () -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, BREAKER, DO_NOTHING)
             );
             assertThat(e.getMessage(), containsString(IndexSettings.MAX_REGEX_LENGTH_SETTING.getKey()));
         }
@@ -767,7 +769,7 @@ public class IncludeExcludeTests extends ESTestCase {
         String regex = "(".repeat(depth) + "a" + ")".repeat(depth);
         IncludeExclude inexcl = new IncludeExclude(regex, null, null, null);
         assertDeepNestingRejected(() -> inexcl.convertToStringFilter(DocValueFormat.RAW, Integer.MAX_VALUE, BREAKER));
-        assertDeepNestingRejected(() -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, Integer.MAX_VALUE, BREAKER));
+        assertDeepNestingRejected(() -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, Integer.MAX_VALUE, BREAKER, DO_NOTHING));
         IncludeExclude excl = new IncludeExclude("a", regex, null, null);
         assertDeepNestingRejected(() -> excl.convertToStringFilter(DocValueFormat.RAW, Integer.MAX_VALUE, BREAKER));
     }

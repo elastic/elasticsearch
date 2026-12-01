@@ -367,7 +367,7 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
                     acceptedGlobalOrdinals = newRetainedBitSet(valueCount);
                     setAutomatonOrdinals(globalOrdinals, acceptedGlobalOrdinals);
                 } else {
-                    // Live together with the value list's set until the AND, then garbage.
+                    // This is temporary charge for the additional bit set, released in a `finally` once we're done with it.
                     long bytes = longBitSetBytes(valueCount);
                     breaker.addEstimateBytesAndMaybeBreak(bytes, ACCEPTED_ORDINALS_LABEL);
                     try {
@@ -764,14 +764,6 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
             }
         }
         return result;
-    }
-
-    /**
-     * As {@link #convertToOrdinalsFilter(DocValueFormat, int, CircuitBreaker, LongConsumer)}, with nothing charged for the accepted
-     * ordinals that the caller keeps.
-     */
-    public OrdinalsFilter convertToOrdinalsFilter(DocValueFormat format, int maxRegexLength, CircuitBreaker breaker) {
-        return convertToOrdinalsFilter(format, maxRegexLength, breaker, bytes -> {});
     }
 
     /**

@@ -1640,7 +1640,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         failures,
                         context.maxBranchCountPerMerge(),
                         context.maxBranchCountPerMergeLimitSource(),
-                        PromqlCommand.containerFunctions(context.minimumVersion())
+                        PromqlCommand.enableTsMetaFunctions(context.minimumVersion())
                     );
                     if (failures.hasFailures()) {
                         throw new VerificationException(failures);

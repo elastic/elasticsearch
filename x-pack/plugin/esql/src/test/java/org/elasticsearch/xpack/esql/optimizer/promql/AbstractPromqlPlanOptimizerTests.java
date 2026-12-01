@@ -58,7 +58,7 @@ public abstract class AbstractPromqlPlanOptimizerTests extends AbstractLogicalPl
 
     /** Whether every node of the test's minimum version knows the label container functions, which some PromQL shapes take. */
     protected boolean containerFunctions() {
-        return PromqlCommand.containerFunctions(minimumVersionAtLeast(TimeSeriesCollapse.TS_COLLAPSE));
+        return PromqlCommand.enableTsMetaFunctions(minimumVersionAtLeast(TimeSeriesCollapse.TS_COLLAPSE));
     }
 
     protected LogicalPlan planPromql(String query) {

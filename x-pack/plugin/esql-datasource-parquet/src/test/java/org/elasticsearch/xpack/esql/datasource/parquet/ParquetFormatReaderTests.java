@@ -9476,7 +9476,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
 
     /** A list of structs is described down to the depth the column walk flattens structs to, and not below it. */
     public void testListBelowTheFlatteningDepthIsNotDescribed() {
-        // The list sits one level below its structs: at depth 64 it is described, at 65 it is not
+        // The list sits one level below its structs: at depth 64 it is described, unreadable because its fields would sit at
+        // depth 65; at depth 65 it is not described
         for (int structs : new int[] {
             ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH - 1,
             ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH }) {
@@ -9499,6 +9500,16 @@ public class ParquetFormatReaderTests extends ESTestCase {
             if (structs < ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH) {
                 assertThat(described.size(), equalTo(1));
                 assertThat(described.getFirst().path(), endsWith(".items"));
+                assertThat(
+                    described.getFirst().unreadable(),
+                    equalTo(
+                        "["
+                            + described.getFirst().path()
+                            + "] holds a field more than ["
+                            + ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH
+                            + "] levels deep in the file's schema, which cannot be read"
+                    )
+                );
             } else {
                 assertThat(described, equalTo(List.of()));
             }
@@ -9568,22 +9579,30 @@ public class ParquetFormatReaderTests extends ESTestCase {
 
     /**
      * A list in Parquet's older two-level layouts, whose repeated group is itself the element, is described with that
-     * group's fields, as the column walk reads it.
+     * group's fields, as the column walk reads it: a one-field group named {@code array} or {@code <list>_tuple}, and a
+     * group of several fields under any name.
      */
     public void testTwoLevelListLayoutsAreDescribed() {
         MessageType schema = MessageTypeParser.parseMessageType("""
             message t {
-              optional group a (LIST) { repeated group array { optional binary x (UTF8); optional int64 y; } }
-              optional group b (LIST) { repeated group b_tuple { optional binary x (UTF8); optional int64 y; } }
+              optional group a (LIST) { repeated group array { optional int64 x; } }
+              optional group b (LIST) { repeated group b_tuple { optional int64 x; } }
+              optional group c (LIST) { repeated group entries { optional binary x (UTF8); optional int64 y; } }
             }
             """);
-        List<ParquetCollections.Leaf> leaves = List.of(
-            new ParquetCollections.Leaf("x", DataType.KEYWORD),
-            new ParquetCollections.Leaf("y", DataType.LONG)
-        );
         assertThat(
             ParquetCollections.describe(schema),
-            equalTo(List.of(new ParquetCollections.Collection("a", leaves, null), new ParquetCollections.Collection("b", leaves, null)))
+            equalTo(
+                List.of(
+                    new ParquetCollections.Collection("a", List.of(new ParquetCollections.Leaf("x", DataType.LONG)), null),
+                    new ParquetCollections.Collection("b", List.of(new ParquetCollections.Leaf("x", DataType.LONG)), null),
+                    new ParquetCollections.Collection(
+                        "c",
+                        List.of(new ParquetCollections.Leaf("x", DataType.KEYWORD), new ParquetCollections.Leaf("y", DataType.LONG)),
+                        null
+                    )
+                )
+            )
         );
     }
 
@@ -9601,28 +9620,42 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertThat(ParquetCollections.describe(schema).stream().map(ParquetCollections.Collection::path).toList(), equalTo(List.of("a.c")));
     }
 
-    /** Structs nested inside an element deeper than the column walk flattens make the list unreadable. */
+    /**
+     * A field inside an element is read down to the column walk's flattening depth, counted from the schema's root: a
+     * top-level list can hold 62 nested structs, whose leaf sits at depth 64, and not 63.
+     */
     public void testStructsNestedTooDeepInsideAnElementAreUnreadable() {
-        Type inner = Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("leaf");
-        for (int i = ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH; i >= 1; i--) {
-            inner = Types.optionalGroup().addField(inner).named("s" + i);
+        for (int structs : new int[] {
+            ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH - 2,
+            ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH - 1 }) {
+            Type inner = Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("leaf");
+            for (int i = structs; i >= 1; i--) {
+                inner = Types.optionalGroup().addField(inner).named("s" + i);
+            }
+            MessageType schema = Types.buildMessage()
+                .addField(
+                    Types.optionalGroup()
+                        .as(LogicalTypeAnnotation.listType())
+                        .addField(Types.repeatedGroup().addField(Types.optionalGroup().addField(inner).named("element")).named("list"))
+                        .named("items")
+                )
+                .named("t");
+            ParquetCollections.Collection items = ParquetCollections.describe(schema).getFirst();
+            if (structs < ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH - 1) {
+                assertThat(items.unreadable(), equalTo(null));
+                assertThat(items.leaves().size(), equalTo(1));
+                assertThat(items.leaves().getFirst().name().split("\\.").length, equalTo(structs + 1));
+            } else {
+                assertThat(
+                    items.unreadable(),
+                    equalTo(
+                        "[items] holds a field more than ["
+                            + ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH
+                            + "] levels deep in the file's schema, which cannot be read"
+                    )
+                );
+            }
         }
-        MessageType schema = Types.buildMessage()
-            .addField(
-                Types.optionalGroup()
-                    .as(LogicalTypeAnnotation.listType())
-                    .addField(Types.repeatedGroup().addField(Types.optionalGroup().addField(inner).named("element")).named("list"))
-                    .named("items")
-            )
-            .named("t");
-        assertThat(
-            ParquetCollections.describe(schema).getFirst().unreadable(),
-            equalTo(
-                "[items] holds structs nested more than ["
-                    + ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH
-                    + "] levels deep inside its elements, which cannot be read"
-            )
-        );
     }
 
     /** Only a list whose element is a structure is described: a list of lists or of maps is not a list of structures. */
@@ -9839,8 +9872,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * The footer's metadata says which columns are lists of structures and what each element holds, so the dataset's schema
-     * carries the nested type from discovery; a file without one records none.
+     * The footer's metadata records which columns are lists of structs and what each element holds, beside the schema,
+     * where the list is still one unsupported column; a file without one records none.
      */
     public void testMetadataDescribesListOfStructs() throws Exception {
         MessageType schema = MessageTypeParser.parseMessageType("""

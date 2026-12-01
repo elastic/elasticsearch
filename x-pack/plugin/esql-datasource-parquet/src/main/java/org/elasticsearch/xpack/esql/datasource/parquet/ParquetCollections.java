@@ -23,7 +23,8 @@ import java.util.function.Consumer;
 /**
  * The lists of structs in a Parquet schema: a {@code LIST} whose element is a group. A {@code LIST} of primitives is a
  * multivalued column and a {@code MAP} is an unsupported one; neither is described. An element may hold plain values and
- * structs of plain values, which read as dotted fields. Anything else inside an element makes the list unreadable.
+ * structs of plain values, which read as dotted fields; a field whose own name holds a dot is left out. A list, a map
+ * or a field with no type inside an element makes the list unreadable.
  */
 final class ParquetCollections {
     private ParquetCollections() {}
@@ -55,7 +56,7 @@ final class ParquetCollections {
     }
 
     /**
-     * As {@link #describe(MessageType)}, telling {@code charge} the name of every field it visits inside an element. A list
+     * As {@link #describe(MessageType)}, telling {@code charge} the dotted path of every field it visits inside an element. A list
      * whose element holds more than {@code maxLeaves} fields is unreadable.
      */
     static List<Collection> describe(MessageType schema, Consumer<String> charge, int maxLeaves) {
@@ -135,17 +136,17 @@ final class ParquetCollections {
     /**
      * Adds the element's fields to {@code out}, or sets {@code unreadable} and stops at the first field that cannot be
      * read. A plain value is one field, typed as the same field is as a column
-     * ({@link ParquetFormatReader#convertParquetTypeToEsql}); a struct's fields are further fields of the same element,
-     * down to the depth the column walk flattens structs to. A list in either layout, a map, and a field with no type
+     * ({@link ParquetFormatReader#convertParquetTypeToEsql}); a struct's fields are further fields of the same element, as
+     * long as their depth in the file's schema is within the column walk's flattening depth. A list in either layout, a map, and a field with no type
      * each make the whole list unreadable. Each field is charged by its dotted path, the name the record keeps.
      */
     private static void leaves(GroupType group, String prefix, String path, int depth, List<Leaf> out, String[] unreadable, Walk walk) {
         if (depth > ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH) {
             unreadable[0] = "["
                 + path
-                + "] holds structs nested more than ["
+                + "] holds a field more than ["
                 + ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH
-                + "] levels deep inside its elements, which cannot be read";
+                + "] levels deep in the file's schema, which cannot be read";
             return;
         }
         for (Type child : group.getFields()) {

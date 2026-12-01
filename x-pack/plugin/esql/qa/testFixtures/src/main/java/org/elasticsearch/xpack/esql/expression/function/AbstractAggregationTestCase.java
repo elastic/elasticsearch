@@ -693,6 +693,7 @@ public abstract class AbstractAggregationTestCase extends AbstractFunctionTestCa
 
             // For null blocks, the element type is NULL, so if the provided matcher matches, the type works too
             assertThat(block.elementType(), is(oneOf(expectedElementType, ElementType.NULL)));
+            assertThat(block.getPositionCount(), equalTo(groupCount));
 
             Object first = toJavaObject(block, 0);
             if (isDeterministic()) {

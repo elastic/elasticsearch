@@ -20,6 +20,7 @@ import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.test.MapMatcher;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
@@ -36,6 +37,7 @@ import org.junit.BeforeClass;
 import org.junit.ClassRule;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -44,6 +46,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.test.ListMatcher.matchesList;
@@ -54,6 +58,7 @@ import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
@@ -67,6 +72,9 @@ public class EsqlSecurityIT extends ESRestTestCase {
     protected static final String INDEX_PARTIAL_MAPPING = "index-partial-mapping";
     private static final String INDEX_FOR_UNMAPPED_FIELDS_LOAD_ALL = "index-dynamic-disabled";
     private static final String LOOKUP_INDEX_FOR_UNMAPPED_FIELDS_LOAD_ALL = "lookup-index-dynamic-disabled";
+    private static final String INDEX_UNMAPPED_CONTAINER = "index-unmapped-container";
+    private static final String INDEX_UNMAPPED_SOURCE = "index-unmapped-source";
+    private static final String INDEX_FLATTENED_KEYS = "index-flattened-keys";
     private static final String INDEX_FULL_MAPPING = "index-full-mapping";
     /** The {@code _unmapped_fields} of the two {@link #INDEX_PARTIAL_MAPPING} documents for a user who may see all of them. */
     private static final Map<String, Object> PARTIAL_MAPPING_SALES = Map.of(
@@ -131,6 +139,8 @@ public class EsqlSecurityIT extends ESRestTestCase {
         .user("fls_user4_1", "x-pack-test-password", "fls_user4_1", false)
         .user("fls_user4_1_alias", "x-pack-test-password", "fls_user4_1_alias", false)
         .user("dls_user", "x-pack-test-password", "dls_user", false)
+        .user("eql_dls_user", "x-pack-test-password", "eql_dls_user", false)
+        .user("eql_fls_user", "x-pack-test-password", "eql_fls_user", false)
         .user("dls_partial_mapping_user", "x-pack-test-password", "dls_partial_mapping", false)
         .user("dls_fls_partial_mapping_user", "x-pack-test-password", "dls_fls_partial_mapping", false)
         .user("dls_unmapped_load_all_user", "x-pack-test-password", "dls_unmapped_load_all", false)
@@ -145,6 +155,8 @@ public class EsqlSecurityIT extends ESRestTestCase {
             false
         )
         .user("fls_unmapped_load_all_lookup_join_user", "x-pack-test-password", "read_unmapped_load_all,fls_user2", false)
+        .user("fls_unmapped_container_user", "x-pack-test-password", "fls_unmapped_container_except_k", false)
+        .user("fls_flattened_key_user", "x-pack-test-password", "fls_flattened_except_key", false)
         .user("lookup_unmapped_load_all_user", "x-pack-test-password", "read_unmapped_load_all,read_lookup_unmapped_load_all", false)
         .user(
             "fls_lookup_unmapped_load_all_user",
@@ -176,6 +188,7 @@ public class EsqlSecurityIT extends ESRestTestCase {
         .user("ds_dataset_create_read_metadata_datasource", "x-pack-test-password", "ds_dataset_create_read_metadata_datasource", false)
         .user("ds_dataset_read_metadata", "x-pack-test-password", "ds_dataset_read_metadata", false)
         .user("ds_dataset_delete", "x-pack-test-password", "ds_dataset_delete", false)
+        .user("ds_dataset_manage", "x-pack-test-password", "ds_dataset_manage", false)
         .user("ds_dataset_query_no_datasource", "x-pack-test-password", "ds_dataset_query_no_datasource", false)
         .user("ds_dataset_query_dls", "x-pack-test-password", "ds_dataset_query_dls", false)
         .user("ds_dataset_query_fls", "x-pack-test-password", "ds_dataset_query_fls", false)
@@ -201,6 +214,12 @@ public class EsqlSecurityIT extends ESRestTestCase {
         builder.field("org", org);
         builder.field("partial", org + value);
         indexDoc.setJsonEntity(Strings.toString(builder.endObject()));
+        client().performRequest(indexDoc);
+    }
+
+    private void indexMinMaxDocument(int id, int n, String org) throws IOException {
+        Request indexDoc = new Request("PUT", "min-max-dls/_doc/" + id);
+        indexDoc.setJsonEntity("{\"n\":" + n + ",\"org\":\"" + org + "\"}");
         client().performRequest(indexDoc);
     }
 
@@ -326,6 +345,15 @@ public class EsqlSecurityIT extends ESRestTestCase {
         indexDocument("index", 1, 10.0, "sales");
         indexDocument("index", 2, 20.0, "engineering");
         refresh("index");
+
+        String minMaxMapping = """
+            "properties":{"n": {"type": "integer"}, "org": {"type": "keyword"}}
+            """;
+        createIndex("min-max-dls", indexSettings(), mappingPrefix() + minMaxMapping);
+        indexMinMaxDocument(1, 5, "marketing");
+        indexMinMaxDocument(2, 100, "sales");
+        indexMinMaxDocument(3, 1, "sales");
+        refresh("min-max-dls");
 
         createIndex("index-user1", indexSettings(), mappingPrefix() + mapping);
         indexDocument("index-user1", 1, 12.0, "engineering");
@@ -601,6 +629,77 @@ public class EsqlSecurityIT extends ESRestTestCase {
         }
     }
 
+    /**
+     * With the fetch phase, a {@code TopN} loads the columns its sort doesn't need through fetch requests. Security
+     * authorizes those on their own, with the index expressions of the query, and they must return what the query returns
+     * without the fetch phase: the documents that document level security lets through, the fields that field level
+     * security grants, and an index that the role reads only through a filtered alias, matched with a wildcard. The
+     * cluster has one node, so every fetch request goes through the local transport.
+     */
+    public void testFetchPhaseReadsWhatTheQueryReads() throws Exception {
+        assumeTrue("the fetch_phase pragma needs a snapshot build", Build.current().isSnapshot());
+
+        // user3 reads the sales documents of index only
+        EsqlResult dls = assertFetchPhaseMatchesEager("user3", "FROM index | SORT value DESC | LIMIT 10");
+        assertThat(dls.values("org"), equalTo(List.of("sales")));
+
+        // fls_user reads value and partial of index, but not org. The values of partial depend on the index mode: synthetic
+        // source loads them from partial.keyword, which the role doesn't grant.
+        EsqlResult fls = assertFetchPhaseMatchesEager("fls_user", "FROM index | SORT value DESC | LIMIT 10");
+        assertThat(fls.columnNames(), not(hasItem("org")));
+        assertThat(fls.columnNames(), hasItem("partial"));
+
+        // alias_user1 reads index-user1 only through first-alias, whose filter keeps its sales documents
+        EsqlResult alias = assertFetchPhaseMatchesEager("alias_user1", "FROM first-*,index-* | SORT value DESC | LIMIT 10");
+        assertThat(alias.values("value"), equalTo(List.of(31.0d)));
+        assertThat(alias.values("org"), equalTo(List.of("sales")));
+    }
+
+    /**
+     * Runs {@code query} as {@code user} with the fetch phase and without it. Checks that both return the same columns and
+     * rows, and that the fetch phase fetched documents.
+     */
+    private EsqlResult assertFetchPhaseMatchesEager(String user, String query) throws IOException {
+        Map<String, Object> eager = entityAsMap(runWithFetchPhase(user, query, false));
+        Map<String, Object> fetched = entityAsMap(runWithFetchPhase(user, query, true));
+        assertThat(fetched.get("columns"), equalTo(eager.get("columns")));
+        assertThat(fetched.get("values"), equalTo(eager.get("values")));
+        assertThat("documents fetched by [" + query + "] as [" + user + "]", fetchedDocuments(fetched), greaterThan(0));
+        return EsqlResult.of(fetched);
+    }
+
+    /**
+     * Runs a profiled query that sets the {@code fetch_phase} pragma, and no other pragma.
+     */
+    private Response runWithFetchPhase(String user, String query, boolean fetchPhase) throws IOException {
+        XContentBuilder json = JsonXContent.contentBuilder().startObject();
+        json.field("query", query);
+        json.field("profile", true);
+        json.startObject("pragma").field("fetch_phase", fetchPhase).endObject();
+        json.endObject();
+        Request request = new Request("POST", "_query");
+        request.setJsonEntity(Strings.toString(json));
+        request.setOptions(runAsUserOptions(user, null));
+        request.addParameter("error_trace", "true");
+        return client().performRequest(request);
+    }
+
+    /**
+     * The documents that the fetch operators of a profiled query fetched.
+     */
+    @SuppressWarnings("unchecked")
+    private static int fetchedDocuments(Map<String, Object> result) {
+        int documents = 0;
+        for (Map<String, Object> driver : (List<Map<String, Object>>) ((Map<String, Object>) result.get("profile")).get("drivers")) {
+            for (Map<String, Object> operator : (List<Map<String, Object>>) driver.get("operators")) {
+                if (((String) operator.get("operator")).startsWith("FetchOperator")) {
+                    documents += ((Number) ((Map<String, Object>) operator.get("status")).get("documents")).intValue();
+                }
+            }
+        }
+        return documents;
+    }
+
     public void testUnauthorizedIndices() throws IOException {
         ResponseException error;
         error = expectThrows(ResponseException.class, () -> runESQLCommand("user1", "from index-user2 | stats sum(value)"));
@@ -617,6 +716,19 @@ public class EsqlSecurityIT extends ESRestTestCase {
 
         error = expectThrows(ResponseException.class, () -> runESQLCommand("metadata1_read2", "from index-user1 | stats sum(value)"));
         assertThat(error.getMessage(), containsString("Unknown index [index-user1]"));
+        assertThat(error.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+    }
+
+    /**
+     * A named subquery that nothing references is analyzed as the user who runs the query, so it does not see an index that
+     * this user cannot read.
+     */
+    public void testUnauthorizedIndexInUnreferencedNamedSubquery() throws IOException {
+        ResponseException error = expectThrows(
+            ResponseException.class,
+            () -> runESQLCommand("user1", "LET unused = (FROM index-user2); ROW a = 1")
+        );
+        assertThat(error.getMessage(), containsString("Unknown index [index-user2]"));
         assertThat(error.getResponse().getStatusLine().getStatusCode(), equalTo(400));
     }
 
@@ -945,6 +1057,95 @@ public class EsqlSecurityIT extends ESRestTestCase {
         assertThat(respMap.get("values"), equalTo(List.of(List.of(10.0))));
     }
 
+    /**
+     * The EQL source command delegates to the EQL search action. That delegated search must run in the caller's security
+     * context — same identity, index authorization and document-level security as any other ES|QL command, never a
+     * privileged origin user. Here {@code eql_dls_user} can read {@code eql-events} but DLS exposes only its process
+     * events: an EQL query for the process events returns them, an EQL query for the (existing) network event comes back
+     * empty rather than leaking it, and {@code user2} — with no privilege on the index — is denied just like FROM.
+     */
+    public void testEqlSourceCommandRunsInCallerSecurityContext() throws IOException {
+        assumeTrue(
+            "requires the EQL source command",
+            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.EQL_COMMAND.capabilityName()))
+        );
+        createIndex("eql-events", Settings.EMPTY, """
+            "properties":{"@timestamp":{"type":"date"},"event":{"properties":{"category":{"type":"keyword"}}},\
+            "message":{"type":"keyword"}}
+            """);
+        for (String doc : List.of("""
+            {"@timestamp":"2024-01-01T00:00:01Z","event":{"category":"process"},"message":"a"}""", """
+            {"@timestamp":"2024-01-01T00:00:02Z","event":{"category":"process"},"message":"b"}""", """
+            {"@timestamp":"2024-01-01T00:00:03Z","event":{"category":"network"},"message":"c"}""")) {
+            Request indexDoc = new Request("POST", "/eql-events/_doc");
+            indexDoc.setJsonEntity(doc);
+            assertOK(client().performRequest(indexDoc));
+        }
+        refresh("eql-events");
+
+        // DLS lets eql_dls_user see only the process events, and the delegated EQL search honors that filter.
+        Response process = runESQLCommand(
+            "eql_dls_user",
+            "EQL eql-events \"process where true\" WITH {\"size\": 100} | KEEP message | SORT message"
+        );
+        assertOK(process);
+        assertThat(entityAsMap(process).get("values"), equalTo(List.of(List.of("a"), List.of("b"))));
+
+        // The network event exists but is hidden by DLS, so querying for it returns nothing rather than leaking the row.
+        Response network = runESQLCommand("eql_dls_user", "EQL eql-events \"network where true\" WITH {\"size\": 100} | KEEP message");
+        assertOK(network);
+        assertThat(entityAsMap(network).get("values"), equalTo(List.of()));
+
+        // user2 has no privilege on eql-events: the EQL command is denied at resolution exactly like FROM.
+        ResponseException denied = expectThrows(
+            ResponseException.class,
+            () -> runESQLCommand("user2", "EQL eql-events \"process where true\"")
+        );
+        assertThat(denied.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+        assertThat(denied.getMessage(), containsString("Unknown index [eql-events]"));
+    }
+
+    /**
+     * Field-level security must apply to the delegated EQL search as well: {@code eql_fls_user} is denied the
+     * {@code message} field, so the {@code _source} the command fetches and converts to rows must not carry it — the
+     * same {@code FieldSubsetReader} filtering a {@code FROM} source gets.
+     */
+    public void testEqlSourceCommandHonorsFieldLevelSecurity() throws IOException {
+        assumeTrue(
+            "requires the EQL source command",
+            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.EQL_COMMAND.capabilityName()))
+        );
+        createIndex("eql-events-fls", Settings.EMPTY, """
+            "properties":{"@timestamp":{"type":"date"},"event":{"properties":{"category":{"type":"keyword"}}},\
+            "message":{"type":"keyword"}}
+            """);
+        for (String doc : List.of("""
+            {"@timestamp":"2024-01-01T00:00:01Z","event":{"category":"process"},"message":"secret-a"}""", """
+            {"@timestamp":"2024-01-01T00:00:02Z","event":{"category":"process"},"message":"secret-b"}""")) {
+            Request indexDoc = new Request("POST", "/eql-events-fls/_doc");
+            indexDoc.setJsonEntity(doc);
+            assertOK(client().performRequest(indexDoc));
+        }
+        refresh("eql-events-fls");
+
+        // The delegated EQL search fetches _source, which security filters, so the hidden message field must be absent
+        // from every converted row while the granted fields remain.
+        Response resp = runESQLCommand(
+            "eql_fls_user",
+            "EQL eql-events-fls \"process where true\" METADATA _source WITH {\"size\": 100} | KEEP _source"
+        );
+        assertOK(resp);
+        @SuppressWarnings("unchecked")
+        List<List<Object>> values = (List<List<Object>>) entityAsMap(resp).get("values");
+        assertThat(values, hasSize(2));
+        for (List<Object> row : values) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> source = (Map<String, Object>) row.get(0);
+            assertThat("FLS-hidden field leaked into the EQL _source: " + source, source, not(hasKey("message")));
+            assertThat("granted field must remain in the EQL _source: " + source, source, hasKey("@timestamp"));
+        }
+    }
+
     public void testFieldLevelSecurityAllow() throws Exception {
         Response resp = runESQLCommand("fls_user", "FROM index* | SORT value | LIMIT 1");
         assertOK(resp);
@@ -1051,6 +1252,120 @@ public class EsqlSecurityIT extends ESRestTestCase {
                 )
                 .entry("values", List.of(Arrays.asList(10.0, null), Arrays.asList(20.0, null)))
         );
+    }
+
+    /**
+     * {@code FILLNULL ... ON *} sweeps up the columns the user can see, not the FLS-denied ones. fls_user is granted
+     * [value, partial] on {@code index} and denied {@code org}, so the fill touches only the visible columns and the denied
+     * field is neither revealed nor filled: it never appears as a column and its values never surface. See #163217.
+     */
+    public void testFieldLevelSecurityFillNullAllFieldsDoesNotRevealDeniedField() throws Exception {
+        assumeTrue("requires FILLNULL capability", hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.FILLNULL.capabilityName())));
+        // "redacted" cannot be applied to the double `value`, which FILLNULL leaves unchanged with a warning; `value` holds no nulls
+        // here anyway. The point is that `*` never reaches the denied `org`.
+        Response resp = runESQLCommand(
+            "fls_user",
+            "FROM index | FILLNULL \"redacted\" ON * | SORT value",
+            fillValueCouldNotBeAppliedTo("value")
+        );
+        assertOK(resp);
+        EsqlResult result = esqlResult(resp);
+        assertThat(result.columnNames(), containsInAnyOrder("value", "partial"));
+        assertThat(result.columnNames(), not(hasItem("org")));
+        // the visible columns hold no nulls, so the fill changes nothing, and no denied value ("sales"/"engineering") appears
+        assertThat(result.values("value"), equalTo(List.of(10.0, 20.0)));
+        // The fill must change only the nulls of `partial`: read it without FILLNULL and fill by hand. A mode that reads the granted
+        // field as null (see partialMayReadAsNull) has nulls there, and a field that holds a value must keep it.
+        EsqlResult unfilled = esqlResult(runESQLCommand("fls_user", "FROM index | SORT value"));
+        List<Object> before = unfilled.values("partial");
+        // Each value is the row's own or, where the mode reads the field as null, null. Never another field's value such as the denied org.
+        List<String> fixture = List.of("sales10.0", "engineering20.0");
+        assertThat(before, hasSize(fixture.size()));
+        for (int i = 0; i < fixture.size(); i++) {
+            Object value = before.get(i);
+            if (partialMayReadAsNull() && value == null) {
+                continue;
+            }
+            assertThat(value, equalTo(fixture.get(i)));
+        }
+        List<Object> expected = new ArrayList<>();
+        for (Object value : before) {
+            expected.add(value == null ? "redacted" : value);
+        }
+        assertThat(result.values("partial"), equalTo(expected));
+    }
+
+    /**
+     * Whether the granted text field {@code partial} may be read as null, in which case {@code FILLNULL "redacted" ON *} fills it. It
+     * holds no nulls otherwise, so the fill changes nothing.
+     */
+    protected boolean partialMayReadAsNull() {
+        return false;
+    }
+
+    /**
+     * Naming an FLS-denied field in {@code FILLNULL} does not bypass FLS. The denied {@code org} is invisible to the analyzer,
+     * so it is an unknown column, exactly as a direct reference to it would be. See #163217.
+     */
+    public void testFieldLevelSecurityFillNullOnDeniedFieldByNameIsUnknownColumn() throws Exception {
+        assumeTrue("requires FILLNULL capability", hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.FILLNULL.capabilityName())));
+        ResponseException e = expectThrows(
+            ResponseException.class,
+            () -> runESQLCommand("fls_user", "FROM index | FILLNULL \"redacted\" ON org")
+        );
+        assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+        assertThat(EntityUtils.toString(e.getResponse().getEntity()), containsString("Unknown column [org]"));
+    }
+
+    /**
+     * With {@code unmapped_fields="nullify"} an FLS-denied field becomes a NULL column that carries no data. Naming it in
+     * {@code FILLNULL} must not turn that column into a channel for the hidden values: the fill value is the user's own literal,
+     * never the denied data, and the real {@code org} values never surface. See #163217.
+     */
+    public void testFieldLevelSecurityFillNullOnNullifiedDeniedFieldLeaksNothing() throws Exception {
+        assumeTrue("requires FILLNULL capability", hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.FILLNULL.capabilityName())));
+        assumeTrue(
+            "Requires unmapped_fields=NULLIFY support",
+            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.OPTIONAL_FIELDS_NULLIFY_TECH_PREVIEW.capabilityName()))
+        );
+        // the denied org is a NULL column, so the fill cannot be applied to it: it is left unchanged (null) with a warning. The FILLNULL
+        // is the first reference to org, so that it is the one that resolves the denied field as a nullified column.
+        Response resp = runESQLCommand(
+            "fls_user",
+            "SET unmapped_fields=\"nullify\"; FROM index | FILLNULL \"redacted\" ON org | SORT value",
+            fillValueCouldNotBeAppliedTo("org")
+        );
+        assertOK(resp);
+        EsqlResult result = esqlResult(resp);
+        assertThat(result.columnNames(), containsInAnyOrder("value", "partial", "org"));
+        assertThat(result.values("value"), equalTo(List.of(10.0, 20.0)));
+        // the nullified column stays null, and is reported as such - the fill neither reveals nor substitutes the denied data
+        assertThat(result.values("org"), equalTo(Arrays.asList(null, null)));
+        assertThat(result.type("org"), equalTo("null"));
+    }
+
+    /**
+     * The {@code ON *} form under {@code unmapped_fields="nullify"}: a denied field kept as a NULL column is swept up by {@code *}
+     * like any other, but it still carries no denied data, so the fill cannot leak the hidden values. See #163217.
+     */
+    public void testFieldLevelSecurityFillNullAllFieldsOverNullifiedDeniedFieldLeaksNothing() throws Exception {
+        assumeTrue("requires FILLNULL capability", hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.FILLNULL.capabilityName())));
+        assumeTrue(
+            "Requires unmapped_fields=NULLIFY support",
+            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.OPTIONAL_FIELDS_NULLIFY_TECH_PREVIEW.capabilityName()))
+        );
+        // `*` sweeps up the nullified org, but the fill still cannot be applied to a NULL column, so it is left unchanged (null)
+        Response resp = runESQLCommand(
+            "fls_user",
+            "SET unmapped_fields=\"nullify\"; FROM index | KEEP value, org | FILLNULL \"redacted\" ON * | SORT value",
+            fillValueCouldNotBeAppliedTo("value", "org")
+        );
+        assertOK(resp);
+        EsqlResult result = esqlResult(resp);
+        assertThat(result.columnNames(), containsInAnyOrder("value", "org"));
+        assertThat(result.values("value"), equalTo(List.of(10.0, 20.0)));
+        assertThat(result.values("org"), equalTo(Arrays.asList(null, null)));
+        assertThat(result.type("org"), equalTo("null"));
     }
 
     /**
@@ -1260,9 +1575,9 @@ public class EsqlSecurityIT extends ESRestTestCase {
 
     /**
      * The {@code LOAD_ALL} counterpart of {@link #testFieldLevelSecurityFieldDeniedWithUnmappedFieldsLoad}: only {@code salary} is
-     * referenced, so every other unmapped {@code _source} key lands in the {@code _unmapped_fields} object. An FLS-denied field must
-     * not be one of them. {@code fls_deny_value_org_user} is denied the mapped {@code value} and the unmapped {@code org}, so neither
-     * may show up, while the admin running the same query sees both.
+     * referenced, so it is a column, and every unmapped {@code _source} key, {@code salary} included, lands in the
+     * {@code _unmapped_fields} object. An FLS-denied field must not be one of them. {@code fls_deny_value_org_user} is denied the mapped
+     * {@code value} and the unmapped {@code org}, so neither may show up, while the admin running the same query sees both.
      */
     public void testFieldLevelSecurityFieldDeniedWithUnmappedFieldsLoadAll() throws Exception {
         assumeUnmappedFieldsLoadAll();
@@ -1281,8 +1596,12 @@ public class EsqlSecurityIT extends ESRestTestCase {
                 .entry(
                     "values",
                     List.of(
-                        List.of(10.0, "100000", Map.of("hire_date", "2024-01-01", "ip_addr", "10.0.0.1", "org", "sales")),
-                        List.of(20.0, "200000", Map.of("hire_date", "2023-06-15", "ip_addr", "10.0.0.2", "org", "engineering"))
+                        List.of(10.0, "100000", Map.of("hire_date", "2024-01-01", "ip_addr", "10.0.0.1", "org", "sales", "salary", 100000)),
+                        List.of(
+                            20.0,
+                            "200000",
+                            Map.of("hire_date", "2023-06-15", "ip_addr", "10.0.0.2", "org", "engineering", "salary", 200000)
+                        )
                     )
                 )
         );
@@ -1296,11 +1615,100 @@ public class EsqlSecurityIT extends ESRestTestCase {
                 .entry(
                     "values",
                     List.of(
-                        List.of("100000", Map.of("hire_date", "2024-01-01", "ip_addr", "10.0.0.1")),
-                        List.of("200000", Map.of("hire_date", "2023-06-15", "ip_addr", "10.0.0.2"))
+                        List.of("100000", Map.of("hire_date", "2024-01-01", "ip_addr", "10.0.0.1", "salary", 100000)),
+                        List.of("200000", Map.of("hire_date", "2023-06-15", "ip_addr", "10.0.0.2", "salary", 200000))
                     )
                 )
         );
+    }
+
+    /**
+     * Naming an FLS-denied field does not make its key reappear. A named field keeps its key in {@code _unmapped_fields}, as any column
+     * does, so the denial is what has to keep it out: {@code fls_deny_value_org_user} gets {@code org} as a column of nulls, and no
+     * {@code org} key, while the admin gets both. A regression would be silent here, since naming the field used to hide its key.
+     */
+    public void testFieldLevelSecurityFieldDeniedAndNamedWithUnmappedFieldsLoadAll() throws Exception {
+        // The query filters on unmapped fields, so there are no rows where they are not stored (columnar logsdb).
+        assumeUnmappedFieldsLoadAllDiscoverable();
+        String query = "SET unmapped_fields=\"LOAD_ALL\"; FROM "
+            + INDEX_PARTIAL_MAPPING
+            + " | WHERE org == \"sales\" OR org == \"engineering\" OR salary IS NOT NULL | EVAL named = org | SORT salary | LIMIT 10"
+            + dropModeSpecificColumns();
+
+        Response adminResp = runESQLCommand("test-admin", query);
+        assertOK(adminResp);
+        assertMap(
+            entityAsMap(adminResp),
+            matchesMap().extraOk()
+                .entry(
+                    "columns",
+                    List.of(
+                        column("value", "double"),
+                        column("org", "keyword"),
+                        column("salary", "keyword"),
+                        column("named", "keyword"),
+                        unmappedFieldsColumn()
+                    )
+                )
+                .entry(
+                    "values",
+                    List.of(
+                        List.of(
+                            10.0,
+                            "sales",
+                            "100000",
+                            "sales",
+                            Map.of("hire_date", "2024-01-01", "ip_addr", "10.0.0.1", "org", "sales", "salary", 100000)
+                        ),
+                        List.of(
+                            20.0,
+                            "engineering",
+                            "200000",
+                            "engineering",
+                            Map.of("hire_date", "2023-06-15", "ip_addr", "10.0.0.2", "org", "engineering", "salary", 200000)
+                        )
+                    )
+                )
+        );
+
+        Response restrictedResp = runESQLCommand("fls_deny_value_org_user", query);
+        assertOK(restrictedResp);
+        assertMap(
+            entityAsMap(restrictedResp),
+            matchesMap().extraOk()
+                .entry(
+                    "columns",
+                    List.of(column("org", "keyword"), column("salary", "keyword"), column("named", "keyword"), unmappedFieldsColumn())
+                )
+                .entry(
+                    "values",
+                    List.of(
+                        Arrays.asList(null, "100000", null, Map.of("hire_date", "2024-01-01", "ip_addr", "10.0.0.1", "salary", 100000)),
+                        Arrays.asList(null, "200000", null, Map.of("hire_date", "2023-06-15", "ip_addr", "10.0.0.2", "salary", 200000))
+                    )
+                )
+        );
+    }
+
+    /**
+     * An ungrouped {@code MIN}/{@code MAX} over an integer field can be answered from segment metadata, which spans every document
+     * of the segment. Document-level security hides documents without deleting them from the segment, so the answer must still
+     * come from the documents the role may see.
+     */
+    public void testDLS_MinMaxIgnoresFilteredDocuments() throws Exception {
+        String query = "FROM min-max-dls | STATS min_n = MIN(n), max_n = MAX(n)";
+        List<MapMatcher> expectedColumns = List.of(column("min_n", "integer"), column("max_n", "integer"));
+
+        Response adminResp = runESQLCommand("test-admin", query);
+        assertOK(adminResp);
+        assertMap(
+            entityAsMap(adminResp),
+            matchesMap().extraOk().entry("columns", expectedColumns).entry("values", List.of(List.of(1, 100)))
+        );
+
+        Response dlsResp = runESQLCommand("dls_user", query);
+        assertOK(dlsResp);
+        assertMap(entityAsMap(dlsResp), matchesMap().extraOk().entry("columns", expectedColumns).entry("values", List.of(List.of(5, 5))));
     }
 
     public void testDLS_DoesNotExposeFilteredDocuments_WithUnmappedFieldsLoadAll() throws Exception {
@@ -1370,7 +1778,13 @@ public class EsqlSecurityIT extends ESRestTestCase {
                 .entry("columns", List.of(column("value", "double"), column("org", "keyword"), unmappedFieldsColumn()))
                 .entry(
                     "values",
-                    List.of(List.of(20.0, "engineering", Map.of("hire_date", "2023-06-15", "ip_addr", "10.0.0.2", "salary", 200000)))
+                    List.of(
+                        List.of(
+                            20.0,
+                            "engineering",
+                            Map.of("hire_date", "2023-06-15", "ip_addr", "10.0.0.2", "org", "engineering", "salary", 200000)
+                        )
+                    )
                 )
         );
 
@@ -1593,7 +2007,8 @@ public class EsqlSecurityIT extends ESRestTestCase {
             adminResult.columnNames(),
             containsInAnyOrder("_index", "value", "org", "salary", "hire_date", "ip_addr", "_unmapped_fields")
         );
-        assertThat(adminResult.unmappedFieldNames(), equalTo(Set.of("profile.public_id", "profile.ssn", "secret_note", "tags")));
+        // org is mapped on the full-mapping index only, so the unmapped index keeps its key.
+        assertThat(adminResult.unmappedFieldNames(), equalTo(Set.of("org", "profile.public_id", "profile.ssn", "secret_note", "tags")));
 
         Response resp = runESQLCommand("fls_unmapped_load_all_per_index_access_user", query);
         assertOK(resp);
@@ -1662,14 +2077,141 @@ public class EsqlSecurityIT extends ESRestTestCase {
             result.values("_unmapped_fields"),
             equalTo(
                 List.of(
-                    Map.of("profile.ssn", "111-11-1111", "tags", List.of("red", "blue")),
-                    Map.of("profile.ssn", "222-22-2222", "secret_note", "quarterly-forecast", "tags", "green"),
-                    Map.of("profile.ssn", "333-33-3333", "tags", "yellow")
+                    Map.of("org", "sales", "profile.public_id", "p1", "profile.ssn", "111-11-1111", "tags", List.of("red", "blue")),
+                    Map.of(
+                        "org",
+                        "engineering",
+                        "profile.public_id",
+                        "p2",
+                        "profile.ssn",
+                        "222-22-2222",
+                        "secret_note",
+                        "quarterly-forecast",
+                        "tags",
+                        "green"
+                    ),
+                    Map.of("org", "marketing", "profile.public_id", "p3", "profile.ssn", "333-33-3333", "tags", "yellow")
                 )
             )
         );
         assertThat(result.values("org"), equalTo(List.of("sales", "engineering", "marketing")));
         assertThat(result.values("value"), equalTo(Arrays.asList(40.0, null, 32.0)));
+    }
+
+    /**
+     * A columnar index with flattened unmapped fields keeps them in its {@code _unmapped} field, which field-level security does
+     * not filter by key. Every unmapped field read or searched there is checked against the role on its own.
+     */
+    public void testFLS_HidesUnmappedFieldKeptInTheUnmappedField() throws Exception {
+        assumeTrue("flattened_unmapped_fields is enabled", FlattenedFieldMapper.UNMAPPED_FIELDS_FEATURE_FLAG.isEnabled());
+        assumeTrue(
+            "unmapped fields are read from the _unmapped field",
+            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.UNMAPPED_FIELDS_RESOLVED_BY_SHARD.capabilityName()))
+        );
+        Settings settings = Settings.builder().put("index.mode", "columnar").put("index.number_of_shards", 1).build();
+        createIndex(
+            INDEX_UNMAPPED_CONTAINER,
+            settings,
+            "\"dynamic\": \"flattened\", \"properties\": { \"other\": { \"type\": \"keyword\" } }"
+        );
+        Request indexDoc = new Request("PUT", INDEX_UNMAPPED_CONTAINER + "/_doc/1?refresh=true");
+        indexDoc.setJsonEntity("""
+            { "k": "a", "visible": "v", "other": "x" }""");
+        client().performRequest(indexDoc);
+
+        String from = "SET unmapped_fields=\"load\"; FROM " + INDEX_UNMAPPED_CONTAINER;
+        assertMap(
+            entityAsMap(runESQLCommand("fls_unmapped_container_user", from + " | KEEP k, visible | LIMIT 10")),
+            matchesMap().extraOk().entry("values", List.of(Arrays.asList(null, "v")))
+        );
+        assertMap(
+            entityAsMap(runESQLCommand("fls_unmapped_container_user", from + " | WHERE k == \"a\" | STATS c = COUNT(*)")),
+            matchesMap().extraOk().entry("values", List.of(List.of(0)))
+        );
+        assertMap(
+            entityAsMap(runESQLCommand("fls_unmapped_container_user", from + " | STATS c = COUNT(k)")),
+            matchesMap().extraOk().entry("values", List.of(List.of(0)))
+        );
+        assertMap(
+            entityAsMap(runESQLCommand("test-admin", from + " | WHERE k == \"a\" | KEEP k, visible | LIMIT 10")),
+            matchesMap().extraOk().entry("values", List.of(List.of("a", "v")))
+        );
+    }
+
+    /**
+     * Field-level security hides a key of a flattened field as it hides a mapped field: it reads as null and no filter on it
+     * matches, while the other keys read as usual.
+     */
+    public void testFLS_HidesAKeyOfAFlattenedField() throws Exception {
+        assumeTrue(
+            "a name under a flattened field is a field",
+            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.FLATTENED_KEYS.capabilityName()))
+        );
+        createIndex(INDEX_FLATTENED_KEYS, Settings.EMPTY, "\"properties\": { \"attrs\": { \"type\": \"flattened\" } }");
+        Request indexDoc = new Request("PUT", INDEX_FLATTENED_KEYS + "/_doc/1?refresh=true");
+        indexDoc.setJsonEntity("""
+            { "attrs": { "bar": "a", "baz": "b" } }""");
+        client().performRequest(indexDoc);
+
+        String from = "FROM " + INDEX_FLATTENED_KEYS;
+        assertMap(
+            entityAsMap(runESQLCommand("test-admin", from + " | KEEP attrs.bar, attrs.baz | LIMIT 10")),
+            matchesMap().extraOk().entry("values", List.of(List.of("a", "b")))
+        );
+        assertMap(
+            entityAsMap(runESQLCommand("fls_flattened_key_user", from + " | KEEP attrs.bar, attrs.baz | LIMIT 10")),
+            matchesMap().extraOk().entry("values", List.of(Arrays.asList(null, "b")))
+        );
+        assertMap(
+            entityAsMap(runESQLCommand("fls_flattened_key_user", from + " | WHERE attrs.bar == \"a\" | STATS c = COUNT(*)")),
+            matchesMap().extraOk().entry("values", List.of(List.of(0)))
+        );
+
+        // Under load, an index that does not map attrs makes the key a field some shards may not map
+        createIndex(INDEX_FLATTENED_KEYS + "-other", Settings.EMPTY, "\"dynamic\": false, \"properties\": {}");
+        String load = "SET unmapped_fields=\"load\"; FROM " + INDEX_FLATTENED_KEYS + "*";
+        assertMap(
+            entityAsMap(runESQLCommand("fls_flattened_key_user", load + " | KEEP attrs.bar, attrs.baz | LIMIT 10")),
+            matchesMap().extraOk().entry("values", List.of(Arrays.asList(null, "b")))
+        );
+        assertMap(
+            entityAsMap(runESQLCommand("fls_flattened_key_user", load + " | WHERE attrs.bar == \"a\" | STATS c = COUNT(*)")),
+            matchesMap().extraOk().entry("values", List.of(List.of(0)))
+        );
+    }
+
+    /**
+     * An index that does not map {@code k} keeps it in {@code _source}, where the shard reads it and runs a pushed filter on it.
+     * Field-level security hides it there as it hides a mapped field: it reads as null and no filter on it matches.
+     */
+    public void testFLS_HidesUnmappedFieldReadFromSource() throws Exception {
+        assumeTrue(
+            "unmapped fields are resolved by each shard",
+            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.UNMAPPED_FIELDS_RESOLVED_BY_SHARD.capabilityName()))
+        );
+        createIndex(INDEX_UNMAPPED_SOURCE, Settings.EMPTY, "\"dynamic\": false, \"properties\": { \"other\": { \"type\": \"keyword\" } }");
+        Request indexDoc = new Request("PUT", INDEX_UNMAPPED_SOURCE + "/_doc/1?refresh=true");
+        indexDoc.setJsonEntity("""
+            { "k": "a", "visible": "v", "other": "x" }""");
+        client().performRequest(indexDoc);
+
+        String from = "SET unmapped_fields=\"load\"; FROM " + INDEX_UNMAPPED_SOURCE;
+        assertMap(
+            entityAsMap(runESQLCommand("fls_unmapped_container_user", from + " | KEEP k, visible | LIMIT 10")),
+            matchesMap().extraOk().entry("values", List.of(Arrays.asList(null, "v")))
+        );
+        assertMap(
+            entityAsMap(runESQLCommand("fls_unmapped_container_user", from + " | WHERE k == \"a\" | STATS c = COUNT(*)")),
+            matchesMap().extraOk().entry("values", List.of(List.of(0)))
+        );
+        assertMap(
+            entityAsMap(runESQLCommand("fls_unmapped_container_user", from + " | STATS c = COUNT(k)")),
+            matchesMap().extraOk().entry("values", List.of(List.of(0)))
+        );
+        assertMap(
+            entityAsMap(runESQLCommand("test-admin", from + " | WHERE k == \"a\" | KEEP k, visible | LIMIT 10")),
+            matchesMap().extraOk().entry("values", List.of(List.of("a", "v")))
+        );
     }
 
     public void testLookupJoin_UnmappedSourceField_NotReturned_WithUnmappedFieldsLoadAll() throws Exception {
@@ -1686,7 +2228,8 @@ public class EsqlSecurityIT extends ESRestTestCase {
             assertOK(resp);
             EsqlResult result = esqlResult(resp);
             assertThat(result.columnNames(), containsInAnyOrder("value", "org", "_unmapped_fields"));
-            assertThat(result.unmappedFieldNames(), equalTo(Set.of("profile.public_id", "profile.ssn", "secret_note", "tags")));
+            // org is the join key, which the query names, and it keeps its key.
+            assertThat(result.unmappedFieldNames(), equalTo(Set.of("org", "profile.public_id", "profile.ssn", "secret_note", "tags")));
         }
     }
 
@@ -2149,12 +2692,13 @@ public class EsqlSecurityIT extends ESRestTestCase {
             @SuppressWarnings("unchecked")
             List<Map<String, String>> columns = (List<Map<String, String>>) respMap.get("columns");
             // Verify we have the expected columns
-            assertThat(columns.size(), equalTo(5));
+            assertThat(columns.size(), equalTo(6));
             assertThat(columns.get(0).get("name"), equalTo("cluster"));
             assertThat(columns.get(1).get("name"), equalTo("node"));
             assertThat(columns.get(2).get("name"), equalTo("role"));
             assertThat(columns.get(3).get("name"), equalTo("type"));
             assertThat(columns.get(4).get("name"), equalTo("plan"));
+            assertThat(columns.get(5).get("name"), equalTo("plan_json"));
 
             @SuppressWarnings("unchecked")
             List<List<Object>> values = (List<List<Object>>) respMap.get("values");
@@ -3190,11 +3734,22 @@ public class EsqlSecurityIT extends ESRestTestCase {
         return EsqlResult.of(entityAsMap(response));
     }
 
-    private record EsqlResult(List<String> columnNames, List<List<Object>> rows) {
+    private record EsqlResult(List<String> columnNames, List<String> columnTypes, List<List<Object>> rows) {
         @SuppressWarnings("unchecked")
         static EsqlResult of(Map<String, Object> respMap) {
             List<Map<String, Object>> columns = (List<Map<String, Object>>) respMap.get("columns");
-            return new EsqlResult(columns.stream().map(c -> (String) c.get("name")).toList(), (List<List<Object>>) respMap.get("values"));
+            return new EsqlResult(
+                columns.stream().map(c -> (String) c.get("name")).toList(),
+                columns.stream().map(c -> (String) c.get("type")).toList(),
+                (List<List<Object>>) respMap.get("values")
+            );
+        }
+
+        /** The type of one column by name. */
+        String type(String name) {
+            int idx = columnNames.indexOf(name);
+            assertThat("missing column [" + name + "] in " + columnNames, idx, greaterThanOrEqualTo(0));
+            return columnTypes.get(idx);
         }
 
         /** Values of one column by name, for the responses whose column order is not itself being asserted. */
@@ -3215,6 +3770,25 @@ public class EsqlSecurityIT extends ESRestTestCase {
             }
             return names;
         }
+    }
+
+    private static final Pattern FILL_UNCHANGED_FIELDS = Pattern.compile("unchanged: \\[(.*?)]");
+
+    /**
+     * Permits exactly one warning, the one {@code FILLNULL} emits when the fill value cannot be applied to target columns, and only
+     * when it names exactly these fields. Any other warning, none at all, or a different list of fields, which would show that
+     * the fill reached a column it should not or skipped one it should reach, still fails the request.
+     */
+    private static WarningsHandler fillValueCouldNotBeAppliedTo(String... fields) {
+        Set<String> expected = Set.of(fields);
+        return warnings -> {
+            if (warnings.size() != 1 || warnings.getFirst().contains("[FILLNULL] the fill value could not be applied") == false) {
+                return true;
+            }
+            Matcher named = FILL_UNCHANGED_FIELDS.matcher(warnings.getFirst());
+            return named.find() == false
+                || Arrays.stream(named.group(1).split(",")).map(String::trim).collect(Collectors.toSet()).equals(expected) == false;
+        };
     }
 
     protected Response runESQLCommand(String user, String command) throws IOException {
@@ -3439,6 +4013,67 @@ public class EsqlSecurityIT extends ESRestTestCase {
         assertOK(client().performRequest(delete));
     }
 
+    public void testCloseDataSourceRequiresManagePrivilege() throws IOException {
+        assumeTrue("data_sources REST API not supported by cluster", dataSourcesApiSupported());
+        ensureSecurityItDatasourcesForTests();
+        Request forbidden = new Request("POST", "/_query/data_source/" + SECURITY_IT_SHARED_DATASOURCE + "/_close");
+        setUser(forbidden, "ds_read_metadata_datasource");
+        ResponseException ex = expectThrows(ResponseException.class, () -> client().performRequest(forbidden));
+        assertThat(ex.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+        assertThat(ex.getMessage(), containsString("cluster:admin/esql/data_source/close"));
+
+        Request forbiddenEnable = new Request("POST", "/_query/data_source/" + SECURITY_IT_SHARED_DATASOURCE + "/_open");
+        setUser(forbiddenEnable, "ds_read_metadata_datasource");
+        ResponseException enableEx = expectThrows(ResponseException.class, () -> client().performRequest(forbiddenEnable));
+        assertThat(enableEx.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+        assertThat(enableEx.getMessage(), containsString("cluster:admin/esql/data_source/open"));
+
+        Request allowed = new Request("POST", "/_query/data_source/" + SECURITY_IT_SHARED_DATASOURCE + "/_close");
+        setUser(allowed, "ds_manage_datasource");
+        assertOK(client().performRequest(allowed));
+        Request reenable = new Request("POST", "/_query/data_source/" + SECURITY_IT_SHARED_DATASOURCE + "/_open");
+        setUser(reenable, "ds_manage_datasource");
+        assertOK(client().performRequest(reenable));
+    }
+
+    public void testCloseDatasetRequiresManageDatasetPrivilege() throws IOException {
+        assumeTrue("data_sources REST API not supported by cluster", dataSourcesApiSupported());
+        ensureSecurityItDatasourcesForTests();
+        final String datasetName = "security_it_ds_toggle_" + randomAlphaOfLength(6).toLowerCase(Locale.ROOT);
+        Request put = new Request("PUT", "/_query/dataset/" + datasetName);
+        XContentBuilder builder = JsonXContent.contentBuilder();
+        builder.startObject();
+        builder.field("data_source", SECURITY_IT_SHARED_DATASOURCE);
+        builder.field("resource", "s3://bucket/path/*.parquet");
+        builder.endObject();
+        put.setJsonEntity(Strings.toString(builder));
+        setUser(put, "test-admin");
+        assertOK(client().performRequest(put));
+        try {
+            Request forbidden = new Request("POST", "/_query/dataset/" + datasetName + "/_close");
+            setUser(forbidden, "ds_dataset_read_metadata");
+            ResponseException ex = expectThrows(ResponseException.class, () -> client().performRequest(forbidden));
+            assertThat(ex.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+
+            Request forbiddenEnable = new Request("POST", "/_query/dataset/" + datasetName + "/_open");
+            setUser(forbiddenEnable, "ds_dataset_read_metadata");
+            ResponseException enableEx = expectThrows(ResponseException.class, () -> client().performRequest(forbiddenEnable));
+            assertThat(enableEx.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+            assertThat(enableEx.getMessage(), containsString("indices:admin/esql/dataset/open"));
+
+            Request allowed = new Request("POST", "/_query/dataset/" + datasetName + "/_close");
+            setUser(allowed, "ds_dataset_manage");
+            assertOK(client().performRequest(allowed));
+            Request reenable = new Request("POST", "/_query/dataset/" + datasetName + "/_open");
+            setUser(reenable, "ds_dataset_manage");
+            assertOK(client().performRequest(reenable));
+        } finally {
+            Request delete = new Request("DELETE", "/_query/dataset/" + datasetName);
+            setUser(delete, "test-admin");
+            client().performRequest(delete);
+        }
+    }
+
     public void testPutDatasetForbiddenWithoutCreateDatasetPrivilege() throws IOException {
         assumeTrue("data_sources REST API not supported by cluster", dataSourcesApiSupported());
         ensureSecurityItDatasourcesForTests();
@@ -3564,6 +4199,138 @@ public class EsqlSecurityIT extends ESRestTestCase {
             setDestructiveRequiresName(null);
             deleteIndexQuietly(indexName);
         }
+    }
+
+    /**
+     * With {@code action.destructive_requires_name=true}, the production default, a wildcard close, open or delete of datasets is
+     * rejected before anything changes, as it is for indices. Security rewrites the request names to the datasets the caller may
+     * manage before the action runs, so this checks that the guard still sees the wildcard the caller sent, for a superuser and for
+     * a user who may only manage the datasets.
+     */
+    public void testWildcardDatasetToggleIsGuardedByDestructiveRequiresNameUnderSecurity() throws IOException {
+        assumeTrue("data_sources REST API not supported by cluster", dataSourcesApiSupported());
+        ensureSecurityItDatasourcesForTests();
+        final String datasetName = "security_it_ds_guard_" + randomAlphaOfLength(6).toLowerCase(Locale.ROOT);
+        Request put = new Request("PUT", "/_query/dataset/" + datasetName);
+        XContentBuilder body = JsonXContent.contentBuilder();
+        body.startObject();
+        body.field("data_source", SECURITY_IT_SHARED_DATASOURCE);
+        body.field("resource", "s3://bucket/guard/*.parquet");
+        body.endObject();
+        put.setJsonEntity(Strings.toString(body));
+        setUser(put, "test-admin");
+        assertOK(client().performRequest(put));
+        try {
+            setDestructiveRequiresName("true");
+            // Control: the same guard rejects a wildcard delete of indices under security, so the setting is in force
+            Request createControl = new Request("PUT", "/security_it_ds_guard_control_" + datasetName.substring(datasetName.length() - 6));
+            setUser(createControl, "test-admin");
+            assertOK(client().performRequest(createControl));
+            Request wildcardIndexDelete = new Request("DELETE", "/security_it_ds_guard_control_*");
+            setUser(wildcardIndexDelete, "test-admin");
+            ResponseException controlEx = expectThrows(ResponseException.class, () -> client().performRequest(wildcardIndexDelete));
+            assertThat(controlEx.getMessage(), containsString("Wildcard expressions or all indices are not allowed"));
+            deleteIndexQuietly("security_it_ds_guard_control_" + datasetName.substring(datasetName.length() - 6));
+            // Record every outcome first, so a failure shows all of the requests that got through, not only the first one
+            java.util.List<String> notRejected = new java.util.ArrayList<>();
+            for (String user : new String[] { "test-admin", "ds_dataset_manage" }) {
+                for (String request : new String[] {
+                    "POST /_query/dataset/security_it_ds_guard_*/_close",
+                    "POST /_query/dataset/security_it_ds_guard_*/_open",
+                    "DELETE /_query/dataset/security_it_ds_guard_*" }) {
+                    String[] parts = request.split(" ");
+                    Request wildcard = new Request(parts[0], parts[1]);
+                    setUser(wildcard, user);
+                    try {
+                        client().performRequest(wildcard);
+                        notRejected.add(user + " " + request + " -> accepted");
+                    } catch (ResponseException ex) {
+                        int status = ex.getResponse().getStatusLine().getStatusCode();
+                        boolean guarded = status == HttpStatus.SC_BAD_REQUEST
+                            && ex.getMessage().contains("Wildcard expressions or all indices are not allowed");
+                        if (guarded == false) {
+                            notRejected.add(user + " " + request + " -> " + status + " " + ex.getMessage().replace('\n', ' '));
+                        }
+                    }
+                    // Put the dataset back, named, whatever the request did to it
+                    Request restore = new Request("PUT", "/_query/dataset/" + datasetName);
+                    XContentBuilder restoreBody = JsonXContent.contentBuilder();
+                    restoreBody.startObject();
+                    restoreBody.field("data_source", SECURITY_IT_SHARED_DATASOURCE);
+                    restoreBody.field("resource", "s3://bucket/guard/*.parquet");
+                    restoreBody.endObject();
+                    restore.setJsonEntity(Strings.toString(restoreBody));
+                    setUser(restore, "test-admin");
+                    assertOK(client().performRequest(restore));
+                    Request reopen = new Request("POST", "/_query/dataset/" + datasetName + "/_open");
+                    setUser(reopen, "test-admin");
+                    assertOK(client().performRequest(reopen));
+                }
+            }
+            assertThat("wildcard requests that the guard did not reject", notRejected, org.hamcrest.Matchers.empty());
+            // Nothing was closed or deleted: the dataset is still there, and open
+            Request get = new Request("GET", "/_query/dataset/" + datasetName);
+            setUser(get, "test-admin");
+            Response response = client().performRequest(get);
+            assertOK(response);
+            assertThat(EntityUtils.toString(response.getEntity()), containsString("\"state\":\"open\""));
+        } finally {
+            setDestructiveRequiresName(null);
+            Request delete = new Request("DELETE", "/_query/dataset/" + datasetName);
+            setUser(delete, "test-admin");
+            client().performRequest(delete);
+        }
+    }
+
+    /**
+     * With the destructive guard off, {@code _all} closes and opens the datasets the caller may manage, as {@code *} does, instead of
+     * being refused as the name of a dataset that does not exist. Security expands {@code _all} before the action runs.
+     */
+    public void testAllTargetClosesAndOpensDatasetsUnderSecurity() throws IOException {
+        assumeTrue("data_sources REST API not supported by cluster", dataSourcesApiSupported());
+        ensureSecurityItDatasourcesForTests();
+        final String datasetName = "security_it_ds_all_" + randomAlphaOfLength(6).toLowerCase(Locale.ROOT);
+        Request put = new Request("PUT", "/_query/dataset/" + datasetName);
+        XContentBuilder body = JsonXContent.contentBuilder();
+        body.startObject();
+        body.field("data_source", SECURITY_IT_SHARED_DATASOURCE);
+        body.field("resource", "s3://bucket/all/*.parquet");
+        body.endObject();
+        put.setJsonEntity(Strings.toString(body));
+        setUser(put, "test-admin");
+        assertOK(client().performRequest(put));
+        try {
+            setDestructiveRequiresName("false");
+            Request close = new Request("POST", "/_query/dataset/_all/_close");
+            setUser(close, "ds_dataset_manage");
+            assertOK(client().performRequest(close));
+            assertThat(stateOf(datasetName), equalTo("closed"));
+
+            Request open = new Request("POST", "/_query/dataset/_all/_open");
+            setUser(open, "ds_dataset_manage");
+            assertOK(client().performRequest(open));
+            assertThat(stateOf(datasetName), equalTo("open"));
+        } finally {
+            Request reopen = new Request("POST", "/_query/dataset/_all/_open");
+            setUser(reopen, "ds_dataset_manage");
+            try {
+                client().performRequest(reopen);
+            } catch (ResponseException ignored) {
+                // the datasets are reopened, or the call itself is what failed above
+            }
+            setDestructiveRequiresName(null);
+            Request delete = new Request("DELETE", "/_query/dataset/" + datasetName);
+            setUser(delete, "test-admin");
+            client().performRequest(delete);
+        }
+    }
+
+    /** The {@code state} of a dataset, as the administrator sees it. */
+    private String stateOf(String datasetName) throws IOException {
+        Request get = new Request("GET", "/_query/dataset/" + datasetName);
+        setUser(get, "test-admin");
+        String json = EntityUtils.toString(client().performRequest(get).getEntity());
+        return json.contains("\"state\":\"closed\"") ? "closed" : json.contains("\"state\":\"open\"") ? "open" : json;
     }
 
     private void setDestructiveRequiresName(String value) throws IOException {

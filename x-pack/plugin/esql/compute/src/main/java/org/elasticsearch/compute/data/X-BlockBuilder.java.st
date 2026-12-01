@@ -42,6 +42,25 @@ $if(BytesRef)$
 
 $else$
     private $type$[] values;
+$if(int||long||double)$
+    private final boolean enablePooling;
+    private long extraPooledBytes;
+
+    $Type$BlockBuilder(int estimatedSize, BlockFactory blockFactory, boolean enablePooling) {
+        super(blockFactory);
+        this.enablePooling = enablePooling;
+        int initialSize = Math.max(estimatedSize, 2);
+        if (enablePooling) {
+            values = blockFactory.acquire$Type$s(initialSize);
+            estimatedBytes = LocalArrayPool.usedBytesFor$Type$s(values.length);
+            extraPooledBytes = LocalArrayPool.usedBytesFor$Type$s(values.length - initialSize);
+        } else {
+            adjustBreaker(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) initialSize * elementSize());
+            values = new $type$[initialSize];
+        }
+    }
+
+$else$
 
     $Type$BlockBuilder(int estimatedSize, BlockFactory blockFactory) {
         super(blockFactory);
@@ -49,6 +68,7 @@ $else$
         adjustBreaker(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) initialSize * elementSize());
         values = new $type$[initialSize];
     }
+$endif$
 $endif$
 
     @Override
@@ -107,6 +127,9 @@ $if(BytesRef)$
         throw new AssertionError("should not reach here");
 $else$
         values = Arrays.copyOf(values, newSize);
+$if(int||long||double)$
+        extraPooledBytes = 0;
+$endif$
 $endif$
     }
 
@@ -243,6 +266,13 @@ $endif$
         return this;
     }
 
+$if(int||long||double)$
+    @Override
+    public long estimatedBytes() {
+        return isReleased() ? 0 : estimatedBytes - extraPooledBytes;
+    }
+
+$endif$
 $if(BytesRef)$
     @Override
     public long estimatedBytes() {
@@ -253,16 +283,12 @@ $if(BytesRef)$
         assert estimatedBytes == 0 || firstValueIndexes != null;
         final $Type$Block theBlock;
         if (hasNonNullValue && positionCount == 1 && valueCount == 1) {
-            theBlock = new ConstantBytesRefVector(BytesRef.deepCopyOf(values.get(0, new BytesRef())), 1, blockFactory).asBlock();
             /*
-             * Update the breaker with the actual bytes used.
-             * We pass false below even though we've used the bytes. That's weird,
-             * but if we break here we will throw away the used memory, letting
-             * it be deallocated. The exception will bubble up and the builder will
-             * still technically be open, meaning the calling code should close it
-             * which will return all used memory to the breaker.
+             * The factory asks the breaker for the copy before allocating it. If the
+             * breaker trips, build closes the builder, which returns its memory.
              */
-            blockFactory.adjustBreaker(theBlock.ramBytesUsed() - estimatedBytes);
+            theBlock = blockFactory.newConstantBytesRefVector(values.get(0, new PagedBytesCursor()), 1).asBlock();
+            blockFactory.adjustBreaker(-estimatedBytes);
             Releasables.closeExpectNoException(values);
         } else {
             if (isDense() && singleValued()) {
@@ -355,6 +381,11 @@ $endif$
                     estimatedBytes
                 );
             }
+    $if(int||long||double)$
+            if (enablePooling) {
+                theBlock.enablePooling();
+            }
+    $endif$
     $endif$
             built();
             return theBlock;

@@ -36,7 +36,6 @@ import org.elasticsearch.action.search.SearchPhaseExecutionException;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.search.SearchScrollRequest;
-import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.TransportAction;
@@ -52,7 +51,11 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
@@ -145,6 +148,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     private MyMockClient client;
     private DummyAbstractBulkByPaginatedSearchRequest testRequest;
     private PlainActionFuture<BulkByPaginatedSearchResponse> listener;
+    private ReindexSettings reindexSettings;
     private String scrollId;
     private ThreadPool threadPool;
     private ThreadPool clientThreadPool;
@@ -166,6 +170,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         testRequest = new DummyAbstractBulkByPaginatedSearchRequest(new SearchRequest());
         testRequest.setEligibleForRelocationOnShutdown(true); // for relocation tests
         listener = new PlainActionFuture<>();
+        reindexSettings = new ReindexSettings();
         scrollId = null;
         taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
         testTask = (BulkByPaginatedSearchTask) taskManager.register("don'tcare", "hereeither", testRequest);
@@ -174,6 +179,18 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
         localNode = DiscoveryNodeUtils.builder("thenode").roles(emptySet()).build();
         taskId = new TaskId(localNode.getId(), testTask.getId());
+    }
+
+    /**
+     * Sets the memory_accounting_threshold for actions created after this call, so that tests can use small documents.
+     */
+    private void useMemoryAccountingThreshold(ByteSizeValue threshold) {
+        reindexSettings = new ReindexSettings(
+            new ClusterSettings(
+                Settings.builder().put(ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.getKey(), threshold).build(),
+                Set.of(ReindexSettings.REINDEX_PIT_KEEP_ALIVE_SETTING, ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING)
+            )
+        );
     }
 
     private void setupClient(ThreadPool threadPool) {
@@ -335,7 +352,10 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
             ExceptionsHelper::reThrowIfNotNull,
             new ParentTaskAssigningClient(client, localNode, testTask),
             testRequest.getSearchRequest(),
-            new SearchContextKeepaliveDeadline(threadPool::absoluteTimeInMillis)
+            new SearchContextKeepaliveDeadline(threadPool::absoluteTimeInMillis),
+            new NoopCircuitBreaker("test"),
+            "test_search_hits",
+            () -> 0L
         );
         paginatedHitSource.setScrollId(scrollId());
         paginatedHitSource.requestNextBatch(TimeValue.timeValueSeconds(0));
@@ -364,7 +384,10 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
             ExceptionsHelper::reThrowIfNotNull,
             new ParentTaskAssigningClient(client, localNode, testTask),
             testRequest.getSearchRequest(),
-            new SearchContextKeepaliveDeadline(threadPool::absoluteTimeInMillis)
+            new SearchContextKeepaliveDeadline(threadPool::absoluteTimeInMillis),
+            new NoopCircuitBreaker("test"),
+            "test_search_hits",
+            () -> 0L
         );
         paginatedHitSource.setSearchAfterValues(new Object[] { "search_after" });
         paginatedHitSource.requestNextBatch(TimeValue.timeValueSeconds(0));
@@ -397,7 +420,10 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
                 validingOnFail,
                 new ParentTaskAssigningClient(client, localNode, testTask),
                 testRequest.getSearchRequest(),
-                new SearchContextKeepaliveDeadline(threadPool::absoluteTimeInMillis)
+                new SearchContextKeepaliveDeadline(threadPool::absoluteTimeInMillis),
+                new NoopCircuitBreaker("test"),
+                "test_search_hits",
+                () -> 0L
             );
             paginatedHitSource.setScrollId(scrollId());
             paginatedHitSource.requestNextBatch(TimeValue.timeValueSeconds(0));
@@ -427,7 +453,10 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
                 validingOnFail,
                 new ParentTaskAssigningClient(client, localNode, testTask),
                 testRequest.getSearchRequest(),
-                new SearchContextKeepaliveDeadline(threadPool::absoluteTimeInMillis)
+                new SearchContextKeepaliveDeadline(threadPool::absoluteTimeInMillis),
+                new NoopCircuitBreaker("test"),
+                "test_search_hits",
+                () -> 0L
             );
             paginatedHitSource.setSearchAfterValues(new Object[] { "search_after" });
             paginatedHitSource.requestNextBatch(TimeValue.timeValueSeconds(0));
@@ -768,6 +797,127 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
+     * Source bytes that a bulk shares with an already reserved page are not reserved again.
+     */
+    public void testBulkDoesNotReserveSourceSharedWithReservedPage() throws Exception {
+        assertBulkReservation(true, false);
+    }
+
+    /**
+     * A bulk reserves its source when it does not share it with a reserved page: either the source is a copy, as a script or a
+     * content type conversion makes, or the page is not reserved.
+     */
+    public void testBulkReservesSourceNotSharedWithReservedPage() throws Exception {
+        if (randomBoolean()) {
+            assertBulkReservation(true, true);
+        } else {
+            assertBulkReservation(false, false);
+        }
+    }
+
+    private void assertBulkReservation(boolean pageReserved, boolean copySource) throws Exception {
+        boolean usePit = configurePitOrScroll();
+        useMemoryAccountingThreshold(ByteSizeValue.ofKb(1));
+        AtomicLong bulkReserved = new AtomicLong();
+        CircuitBreaker breaker = new NoopCircuitBreaker("test") {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                bulkReserved.addAndGet(bytes);
+            }
+        };
+        DummyAsyncBulkByPaginatedSearchAction action = new DummyAsyncBulkByPaginatedSearchAction(
+            testTask,
+            TimeValue.ZERO,
+            breaker,
+            "test_bulk_batch"
+        ) {
+            @Override
+            protected RequestWrapper<?> buildRequest(Hit doc) {
+                BytesReference source = copySource ? new BytesArray(BytesReference.toBytes(doc.getSource())) : doc.getSource();
+                return wrap(new IndexRequest("test").id(doc.getId()).source(source, doc.getXContentType()));
+            }
+        };
+
+        // Each source alone reaches the threshold, so a source that isn't shared is reserved inside the loop, not only at the end
+        int sourceBytes = Math.toIntExact(reindexSettings.getMemoryAccountingThresholdInBytes());
+        List<PaginatedHitSource.BasicHit> hits = List.of(
+            new PaginatedHitSource.BasicHit("idx", "1", -1).setSource(new BytesArray(new byte[sourceBytes]), XContentType.JSON),
+            new PaginatedHitSource.BasicHit("idx", "2", -1).setSource(new BytesArray(new byte[sourceBytes]), XContentType.JSON)
+        );
+        long sharedBytes = pageReserved && copySource == false ? 2L * sourceBytes : 0;
+        // Finishes after this page instead of asking for the next one
+        testRequest.setMaxDocs(hits.size());
+
+        PaginatedHitSource.Response response = createPaginatedResponse(usePit, false, emptyList(), hits.size(), hits, null, null);
+        // The hit sources attach a page's reservation (PaginatedHitSource#reserveHeldPage locally, RemoteReindexingUtils for remote),
+        // but this test hands the page straight to the action, so a reserved page gets a no-op one
+        if (pageReserved) {
+            response.setBodyReleasable(() -> {});
+        }
+        simulatePaginatedResponse(action, System.nanoTime(), 0, response, usePit);
+
+        assertBusy(() -> assertEquals(1, client.bulksAttempts.get()));
+        assertEquals(client.lastBulk.get().estimatedSizeInBytes() - sharedBytes, bulkReserved.get());
+    }
+
+    /**
+     * A local page that does not fit in the REQUEST breaker fails the task when it arrives, before any bulk is built from it, and
+     * its hits are released.
+     */
+    public void testPageThatDoesNotFitFailsTask() throws Exception {
+        boolean usePit = configurePitOrScroll();
+        useMemoryAccountingThreshold(ByteSizeValue.ofKb(1));
+        AtomicReference<String> chargedLabel = new AtomicReference<>();
+        CircuitBreaker breaker = new LimitedBreaker("test", ByteSizeValue.ofKb(1)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                chargedLabel.set(label);
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        DummyAsyncBulkByPaginatedSearchAction action = new DummyAsyncBulkByPaginatedSearchAction(
+            testTask,
+            TimeValue.ZERO,
+            breaker,
+            "test_bulk_batch"
+        );
+        action.start();
+        assertBusy(() -> assertNotNull(client.lastSearch.get()));
+
+        // Two sources that only together reach the memory_accounting_threshold, so the page is reserved
+        int sourceChars = Math.toIntExact(reindexSettings.getMemoryAccountingThresholdInBytes() / 2 + 1);
+        SearchHit[] hitArray = IntStream.range(0, 2).mapToObj(i -> {
+            SearchHit h = new SearchHit(i, "id").sourceRef(new BytesArray("{\"f\":\"" + "x".repeat(sourceChars) + "\"}"));
+            h.sortValues(new Object[] { 0L, "id" }, new DocValueFormat[] { DocValueFormat.RAW, DocValueFormat.RAW });
+            return h;
+        }).toArray(SearchHit[]::new);
+        // Kept apart from the response, which nulls out its hits array when released, to check the hits are released below
+        List<SearchHit> searchHits = List.of(hitArray);
+        SearchHits hits = new SearchHits(hitArray, new TotalHits(hitArray.length, TotalHits.Relation.EQUAL_TO), 0);
+        var response = SearchResponseUtils.response(hits).shards(5, 5, 0);
+        String firstPageScrollId = scrollId();
+        SearchResponse searchResponse = (usePit ? response.pointInTimeId(TEST_PIT_ID) : response.scrollId(firstPageScrollId)).build();
+        hits.decRef(); // transfer ownership to searchResponse
+        try {
+            client.lastSearch.get().listener.onResponse(searchResponse);
+            ExecutionException e = expectThrows(ExecutionException.class, () -> listener.get());
+            assertThat(ExceptionsHelper.unwrap(e, CircuitBreakingException.class), notNullValue());
+        } finally {
+            searchResponse.decRef();
+        }
+        assertThat(chargedLabel.get(), equalTo("test_search_hits"));
+        assertEquals(0, client.bulksAttempts.get());
+        assertEquals(0, breaker.getUsed());
+        for (SearchHit hit : searchHits) {
+            assertFalse(hit.hasReferences());
+        }
+        if (usePit == false) {
+            // The trip happened on the first page, before the hit source had recorded the scroll id
+            assertBusy(() -> assertThat(client.scrollsCleared, contains(firstPageScrollId)));
+        }
+    }
+
+    /**
      * Verifies the per-batch reservation lifecycle: the circuit breaker accumulates bytes equal to
      * {@code BulkRequest.estimatedSizeInBytes()} during {@code buildBulk}, and the reservation is fully
      * released when the bulk listener completes.
@@ -901,6 +1051,40 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         assertThat("consumed hit must not be released by releaseRemainingHits", h0.releases.get(), equalTo(0));
         assertThat("remaining hit h1 must be released exactly once", h1.releases.get(), equalTo(1));
         assertThat("remaining hit h2 must be released exactly once", h2.releases.get(), equalTo(1));
+    }
+
+    /**
+     * With {@code maxDocs}, a batch can consume part of a page. The page's charge stays until its last hit is consumed or released.
+     */
+    public void testPageChargeIsReleasedOnlyOnceAllHitsAreConsumed() {
+        List<CountingHit> hits = List.of(new CountingHit("0"), new CountingHit("1"), new CountingHit("2"));
+        PaginatedHitSource.Response page = createPaginatedResponse(false, false, emptyList(), hits.size(), hits, scrollId(), null);
+        AtomicInteger chargeReleases = new AtomicInteger();
+        page.setBodyReleasable(chargeReleases::incrementAndGet);
+        AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse response =
+            new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(new PaginatedHitSource.AsyncResponse() {
+                @Override
+                public PaginatedHitSource.Response response() {
+                    return page;
+                }
+
+                @Override
+                public void done(TimeValue extraKeepAlive) {}
+            });
+
+        response.consumeHits(1);
+        response.releaseChargeIfConsumed();
+        assertEquals(0, chargeReleases.get());
+
+        if (randomBoolean()) {
+            // The next batch takes the rest of the page; its cleanup releases the charge
+            response.consumeRemainingHits();
+            response.releaseChargeIfConsumed();
+        } else {
+            // The task finishes before the rest of the page is used
+            response.releaseRemainingHits();
+        }
+        assertEquals(1, chargeReleases.get());
     }
 
     /**
@@ -1471,16 +1655,21 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         DummyAsyncBulkByPaginatedSearchAction action = new DummyAsyncBulkByPaginatedSearchAction();
 
+        // the hit decides, so one request can write back plain routing and slices side by side
         IndexRequest routingRequest = new IndexRequest().index("test").id("2");
-        action.copyRouting(AbstractAsyncBulkByPaginatedSearchAction.wrap(routingRequest), "routing-value");
+        action.copyRouting(
+            AbstractAsyncBulkByPaginatedSearchAction.wrap(routingRequest),
+            new PaginatedHitSource.BasicHit("test", "2", 1).setRouting("routing-value")
+        );
         assertThat(routingRequest.routing(), equalTo("routing-value"));
         assertFalse(routingRequest.isRoutingFromSlice());
 
-        testRequest.getSearchRequest().searchSlice("slice-1");
         IndexRequest indexRequest = new IndexRequest().index("test").id("1");
         DeleteRequest deleteRequest = new DeleteRequest("test", "1");
-        action.copyRouting(AbstractAsyncBulkByPaginatedSearchAction.wrap(indexRequest), "slice-1");
-        action.copyRouting(AbstractAsyncBulkByPaginatedSearchAction.wrap(deleteRequest), "slice-1");
+        PaginatedHitSource.BasicHit sliceHit = new PaginatedHitSource.BasicHit("test", "1", 1).setRouting("slice-1")
+            .setRoutingFromSlice(true);
+        action.copyRouting(AbstractAsyncBulkByPaginatedSearchAction.wrap(indexRequest), sliceHit);
+        action.copyRouting(AbstractAsyncBulkByPaginatedSearchAction.wrap(deleteRequest), sliceHit);
 
         assertThat(indexRequest.routing(), equalTo("slice-1"));
         assertTrue(indexRequest.isRoutingFromSlice());
@@ -1743,7 +1932,10 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
             capturedFailure::set,
             new ParentTaskAssigningClient(client, localNode, testTask),
             preparedSearchRequest,
-            new SearchContextKeepaliveDeadline(threadPool::absoluteTimeInMillis)
+            new SearchContextKeepaliveDeadline(threadPool::absoluteTimeInMillis),
+            new NoopCircuitBreaker("test"),
+            "test_search_hits",
+            () -> 0L
         );
         paginatedHitSource.start();
         assertNull("paginatedHitSource start should not fail", capturedFailure.get());
@@ -1861,7 +2053,10 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
                     this::finishHim,
                     new ParentTaskAssigningClient(client, localNode, testTask),
                     searchRequest,
-                    new SearchContextKeepaliveDeadline(threadPool::absoluteTimeInMillis)
+                    new SearchContextKeepaliveDeadline(threadPool::absoluteTimeInMillis),
+                    new NoopCircuitBreaker("test"),
+                    "test_search_hits",
+                    () -> 0L
                 ) {
                     @Override
                     protected void cleanup(Runnable onCompletion) {
@@ -1925,7 +2120,10 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
                     this::finishHim,
                     new ParentTaskAssigningClient(client, localNode, testTask),
                     searchRequest,
-                    new SearchContextKeepaliveDeadline(threadPool::absoluteTimeInMillis)
+                    new SearchContextKeepaliveDeadline(threadPool::absoluteTimeInMillis),
+                    new NoopCircuitBreaker("test"),
+                    "test_search_hits",
+                    () -> 0L
                 ) {
                     @Override
                     protected void cleanup(Runnable onCompletion) {
@@ -2366,7 +2564,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
             BulkByPaginatedSearchTask task,
             TimeValue maxTaskShutdownGracePeriod,
             CircuitBreaker circuitBreaker,
-            String breakerLabel
+            String bulkBreakerLabel
         ) {
             super(
                 task,
@@ -2384,9 +2582,10 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
                 randomFrom(BulkByPaginatedSearchSearchContextMetrics.TaskKind.values()),
                 false,
                 maxTaskShutdownGracePeriod,
-                new ReindexSettings(),
+                AsyncBulkByPaginatedSearchActionTests.this.reindexSettings,
                 circuitBreaker,
-                breakerLabel
+                bulkBreakerLabel,
+                "test_search_hits"
             );
         }
 
@@ -2455,6 +2654,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     private class MyMockClient extends FilterClient {
         private final List<String> scrollsCleared = new ArrayList<>();
         private final AtomicInteger bulksAttempts = new AtomicInteger();
+        private final AtomicReference<BulkRequest> lastBulk = new AtomicReference<>();
         private final AtomicInteger searchAttempts = new AtomicInteger();
         private final AtomicInteger scrollAttempts = new AtomicInteger();
         private final AtomicReference<RefreshRequest> lastRefreshRequest = new AtomicReference<>();
@@ -2527,6 +2727,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
                 return;
             }
             if (request instanceof BulkRequest bulk) {
+                lastBulk.set(bulk);
                 int toReject;
                 if (bulksAttempts.incrementAndGet() > bulksToReject) {
                     toReject = -1;
@@ -2590,11 +2791,11 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
             for (int i = 0; i < wraps; i++) {
                 switch (randomIntBetween(0, 2)) {
                     case 0 -> {
-                        e = new SearchPhaseExecutionException("test", "test failure", e, new ShardSearchFailure[0]);
+                        e = new SearchPhaseExecutionException("test", "test failure", e, List.of());
                         continue;
                     }
                     case 1 -> {
-                        e = new ReduceSearchPhaseException("test", "test failure", e, new ShardSearchFailure[0]);
+                        e = new ReduceSearchPhaseException("test", "test failure", e, List.of());
                         continue;
                     }
                     case 2 -> {

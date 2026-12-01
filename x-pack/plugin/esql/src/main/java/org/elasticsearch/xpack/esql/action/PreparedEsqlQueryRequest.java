@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.parser.EsqlParser;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.SettingsValidationContext;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 
 import java.io.IOException;
 
@@ -42,11 +43,12 @@ public class PreparedEsqlQueryRequest extends EsqlQueryRequest {
         this.analyzeOnly = analyzeOnly;
     }
 
-    private PreparedEsqlQueryRequest(EsqlQueryRequest source, EsqlStatement statement, String queryDescription) {
-        super(source);
+    private PreparedEsqlQueryRequest(EsqlQueryRequest source, EsqlStatement statement, String queryDescription, boolean analyzeOnly) {
+        // A request that stops after analysis has nothing to wait for, so it is synchronous whatever its source is
+        super(source, analyzeOnly == false && source.async());
         this.statement = statement;
         this.queryDescription = PREPARED_QUERY_PREFIX + queryDescription;
-        this.analyzeOnly = false;
+        this.analyzeOnly = analyzeOnly;
     }
 
     /**
@@ -73,10 +75,19 @@ public class PreparedEsqlQueryRequest extends EsqlQueryRequest {
     }
 
     /**
+     * Creates a synchronous request that stops after analysis, like {@link #analyzeOnly(EsqlStatement, String)}, with all other
+     * properties copied from {@code source}. It checks a part of the query of {@code source} that the query itself does not run,
+     * under the same filter, settings and pragmas as that query.
+     */
+    public static PreparedEsqlQueryRequest analyzeOnly(EsqlQueryRequest source, EsqlStatement statement, String queryDescription) {
+        return new PreparedEsqlQueryRequest(source, statement, queryDescription, true);
+    }
+
+    /**
      * Creates a request backed by {@code statement} with all other properties copied from {@code source}.
      */
     public static PreparedEsqlQueryRequest from(EsqlQueryRequest source, EsqlStatement statement, String queryDescription) {
-        return new PreparedEsqlQueryRequest(source, statement, queryDescription);
+        return new PreparedEsqlQueryRequest(source, statement, queryDescription, false);
     }
 
     /**
@@ -128,7 +139,7 @@ public class PreparedEsqlQueryRequest extends EsqlQueryRequest {
         EsqlParser parser,
         SettingsValidationContext settingsValidationCtx,
         InferenceSettings inferenceSettings,
-        int maxCommandCount
+        EsqlFlags flags
     ) {
         QuerySettings.validate(statement, settingsValidationCtx);
         return statement;

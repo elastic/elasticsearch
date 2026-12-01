@@ -400,7 +400,7 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         // at least twice as many vectors as projected dimensions, so that each projection is learned
         int[] docsPerSegment = new int[] { randomIntBetween(2 * nDims, maxSample - 1), randomIntBetween(maxSample, 2 * maxSample) };
         try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashTestFormat()))) {
-            writeSegments(w, dims, docsPerSegment);
+            writeSegments(w, dims, plantedSubspace(dims), docsPerSegment);
             List<AshProjectionMatrix> matrices = projectionMatrices(w);
             assertThat(matrices, hasSize(docsPerSegment.length));
             Set<UUID> ids = new HashSet<>();
@@ -494,7 +494,7 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         // either order, so that the number of vectors decides rather than the order of the segments
         int[] docsPerSegment = random().nextBoolean() ? new int[] { smaller, larger } : new int[] { larger, smaller };
         try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashTestFormat()))) {
-            writeSegments(w, dims, docsPerSegment);
+            writeSegments(w, dims, plantedSubspace(dims), docsPerSegment);
             List<AshProjectionMatrix> inputs = projectionMatrices(w);
             assertThat(inputs, hasSize(2));
             for (AshProjectionMatrix input : inputs) {
@@ -528,9 +528,9 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         int smaller = randomIntBetween(fullSample, 2 * fullSample);
         int larger = smaller + randomIntBetween(1, fullSample);
         try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashTestFormat()))) {
-            // two calls, two distributions
-            writeSegments(w, dims, new int[] { larger });
-            writeSegments(w, dims, new int[] { smaller });
+            // two distributions
+            writeSegments(w, dims, plantedSubspace(dims), new int[] { larger });
+            writeSegments(w, dims, plantedSubspace(dims), new int[] { smaller });
             List<AshProjectionMatrix> inputs = projectionMatrices(w);
             assertThat(inputs, hasSize(2));
             for (AshProjectionMatrix input : inputs) {
@@ -559,7 +559,7 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         int minLearned = 2 * config.projectedDims(dims);
         int[] docsPerSegment = new int[] { randomIntBetween(minLearned, fullSample - 1), randomIntBetween(minLearned, fullSample - 1) };
         try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashTestFormat()))) {
-            writeSegments(w, dims, docsPerSegment);
+            writeSegments(w, dims, plantedSubspace(dims), docsPerSegment);
             List<AshProjectionMatrix> inputs = projectionMatrices(w);
             assertThat(inputs, hasSize(2));
             for (AshProjectionMatrix input : inputs) {
@@ -606,13 +606,13 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         int flushSample = config.flushTrainingFactor() * dims;
         try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(format))) {
             int docs = randomIntBetween(mergeSample + 1, flushSample - 1);
-            writeSegments(w, dims, new int[] { docs });
+            writeSegments(w, dims, plantedSubspace(dims), new int[] { docs });
             List<AshProjectionMatrix> flushed = projectionMatrices(w);
             assertThat(flushed, hasSize(1));
             assertThat("a flush samples with the flush factor", flushed.get(0).trainingSampleSize(), equalTo(docs));
         }
         try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(format))) {
-            writeSegments(w, dims, docsPerSegment);
+            writeSegments(w, dims, plantedSubspace(dims), docsPerSegment);
             List<AshProjectionMatrix> inputs = projectionMatrices(w);
             assertThat(inputs, hasSize(2));
             for (int s = 0; s < inputs.size(); s++) {
@@ -646,7 +646,7 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
             int[] docsPerSegment = mostlyDeletedFirst
                 ? new int[] { mostlyDeletedDocs, liveDocs }
                 : new int[] { liveDocs, mostlyDeletedDocs };
-            int[] firstIds = writeSegments(w, dims, docsPerSegment);
+            int[] firstIds = writeSegments(w, dims, plantedSubspace(dims), docsPerSegment);
             List<AshProjectionMatrix> inputs = projectionMatrices(w);
             assertThat(inputs, hasSize(2));
             for (AshProjectionMatrix input : inputs) {
@@ -681,8 +681,8 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         int nDims = config.projectedDims(dims);
         try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashTestFormat()))) {
             int deletedDocs = randomIntBetween(fullSample, 2 * fullSample);
-            float[] planted = VectorTestUtils.plantedSubspace(random(), dims, 8);
-            for (float[] vector : VectorTestUtils.plantedVectors(random(), dims, 8, deletedDocs, planted)) {
+            float[] planted = plantedSubspace(dims);
+            for (float[] vector : VectorTestUtils.plantedVectors(random(), dims, PLANTED_RANK, deletedDocs, planted)) {
                 Document doc = new Document();
                 doc.add(new StringField("deleted", "true", Field.Store.NO));
                 doc.add(new KnnFloatVectorField("f", vector, VectorSimilarityFunction.EUCLIDEAN));
@@ -691,7 +691,7 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
             w.addDocument(new Document());
             w.commit();
             // fewer than twice as many vectors as projected dimensions, so the seeded projection
-            writeSegments(w, dims, new int[] { randomIntBetween(1, 2 * nDims - 1) });
+            writeSegments(w, dims, planted, new int[] { randomIntBetween(1, 2 * nDims - 1) });
             List<AshProjectionMatrix> inputs = projectionMatrices(w);
             assertThat(inputs, hasSize(2));
             assertThat("learned from a full sample", inputs.get(0).trainingSampleSize(), greaterThanOrEqualTo(fullSample));
@@ -709,8 +709,8 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
 
     /**
      * A merge of segments written with different projected dimensions, as after the configuration changes, ignores the
-     * matrices of the other shape, even of the input with the most vectors: it reuses or warm-starts from a matrix of the
-     * configured shape. Both inputs have a full sample, or neither does, at random, so that either selection is tested.
+     * matrices of the other shape, even of the input with the most vectors: here it reuses the full-sample matrix of the
+     * configured shape, as all the vectors come from one distribution.
      */
     public void testMergeSkipsProjectionOfAnotherShape() throws IOException {
         int dims = 64;
@@ -721,33 +721,32 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         assertThat(oldNDims, not(equalTo(newNDims)));
         assertThat(newNDims, lessThan(dims));
         int fullSample = newConfig.trainingFactor() * dims;
-        boolean fullSamples = random().nextBoolean();
+        int newShapeDocs = randomIntBetween(fullSample, 2 * fullSample);
         // the input of the other shape has more vectors, so that it would be selected if its shape were not checked
-        int newShapeDocs = fullSamples ? randomIntBetween(fullSample, 2 * fullSample) : randomIntBetween(2 * newNDims, fullSample - 2);
-        int oldShapeDocs = fullSamples
-            ? newShapeDocs + randomIntBetween(1, fullSample)
-            : randomIntBetween(newShapeDocs + 1, fullSample - 1);
+        int oldShapeDocs = newShapeDocs + randomIntBetween(1, fullSample);
+        float[] planted = plantedSubspace(dims);
         try (Directory dir = newDirectory()) {
             try (IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashFormat(AshConfigResolver.fixed(oldConfig))))) {
-                writeSegments(w, dims, new int[] { oldShapeDocs });
+                writeSegments(w, dims, planted, new int[] { oldShapeDocs });
             }
             try (IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashFormat(AshConfigResolver.fixed(newConfig))))) {
-                writeSegments(w, dims, new int[] { newShapeDocs });
+                writeSegments(w, dims, planted, new int[] { newShapeDocs });
                 List<AshProjectionMatrix> inputs = projectionMatrices(w);
                 assertThat(inputs, hasSize(2));
                 assertThat(inputs.get(0).nDims(), equalTo(oldNDims));
                 assertThat(inputs.get(1).nDims(), equalTo(newNDims));
                 for (AshProjectionMatrix input : inputs) {
                     assertThat(input.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
-                    assertThat(input.trainingSampleSize() >= fullSample, is(fullSamples));
+                    assertThat("learned from a full sample", input.trainingSampleSize(), greaterThanOrEqualTo(fullSample));
                 }
+                AshProjectionMatrix expected = inputs.get(1);
 
                 w.forceMerge(1);
                 List<AshProjectionMatrix> merged = projectionMatrices(w);
                 assertThat(merged, hasSize(1));
-                assertThat(merged.get(0).nDims(), equalTo(newNDims));
-                assertThat(merged.get(0).kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
-                assertThat(merged.get(0).id(), not(equalTo(inputs.get(0).id())));
+                assertThat(merged.get(0).id(), equalTo(expected.id()));
+                assertThat(merged.get(0).trainingSampleSize(), equalTo(expected.trainingSampleSize()));
+                assertThat(merged.get(0).wT(), equalTo(expected.wT()));
             }
         }
     }
@@ -787,7 +786,7 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
             Directory dir = newDirectory();
             IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashFormat(AshConfigResolver.fixed(config))))
         ) {
-            writeSegments(w, dims, docsPerSegment);
+            writeSegments(w, dims, plantedSubspace(dims), docsPerSegment);
             List<AshProjectionMatrix> inputs = projectionMatrices(w);
             assertThat(inputs, hasSize(2));
             for (AshProjectionMatrix input : inputs) {
@@ -813,20 +812,29 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         return iwc;
     }
 
+    /** The dimensions of the subspaces {@link #plantedSubspace} draws. */
+    private static final int PLANTED_RANK = 8;
+
     /**
-     * Writes a segment per entry of {@code docsPerSegment}, with sequential {@code id}s, and returns the id of each
-     * segment's first document. The vectors of one call are drawn from one distribution, close to a random subspace of a
-     * few dimensions (see {@link VectorTestUtils#plantedVectors}), so that a W learned from one segment's sample fits the
-     * others; on isotropic random vectors no subspace fits much better than another, so a merge would never reuse W.
-     * Another call draws another subspace, as a shift in the indexed data would.
+     * A random subspace of a few dimensions for {@link #writeSegments} to draw vectors close to, see
+     * {@link VectorTestUtils#plantedSubspace}. Vectors drawn close to one subspace come from one distribution, so that a W
+     * learned from one segment's sample fits the others; on isotropic random vectors no subspace fits much better than
+     * another, so a merge would never reuse W. Vectors drawn close to another subspace come from another distribution, as
+     * after a shift in the indexed data.
      */
-    private static int[] writeSegments(IndexWriter w, int dims, int[] docsPerSegment) throws IOException {
-        int rank = 8;
-        float[] planted = VectorTestUtils.plantedSubspace(random(), dims, rank);
+    private static float[] plantedSubspace(int dims) {
+        return VectorTestUtils.plantedSubspace(random(), dims, PLANTED_RANK);
+    }
+
+    /**
+     * Writes a segment per entry of {@code docsPerSegment}, with sequential {@code id}s and vectors close to the subspace
+     * {@code planted} (see {@link #plantedSubspace}), and returns the id of each segment's first document.
+     */
+    private static int[] writeSegments(IndexWriter w, int dims, float[] planted, int[] docsPerSegment) throws IOException {
         int[] firstIds = new int[docsPerSegment.length];
         for (int s = 0; s < docsPerSegment.length; s++) {
             firstIds[s] = w.getDocStats().maxDoc;
-            for (float[] vector : VectorTestUtils.plantedVectors(random(), dims, rank, docsPerSegment[s], planted)) {
+            for (float[] vector : VectorTestUtils.plantedVectors(random(), dims, PLANTED_RANK, docsPerSegment[s], planted)) {
                 Document doc = new Document();
                 doc.add(new StringField("id", Integer.toString(w.getDocStats().maxDoc), Field.Store.NO));
                 doc.add(new KnnFloatVectorField("f", vector, VectorSimilarityFunction.EUCLIDEAN));

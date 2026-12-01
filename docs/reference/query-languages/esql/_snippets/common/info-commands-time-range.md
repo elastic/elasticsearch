@@ -40,8 +40,9 @@ POST /_query
 ```
 % TEST[skip:no index]
 
-The limit doesn't apply to the [{{prom}}-compatible HTTP API](/reference/query-languages/promql/promql-http-api.md),
-whose endpoints set their own time range.
+The limit also applies to the [metadata and discovery endpoints](/reference/query-languages/promql/promql-http-api.md#promql-http-api-metadata)
+of the {{prom}}-compatible HTTP API, which are built on these commands. There, the time range is the one between the
+`start` and `end` parameters.
 
 {applies_to}`serverless: unavailable` To read more than a day at a time, change the limit with the
 `esql.query.metrics_info_max_time_range` dynamic cluster setting. It takes a time value such as `12h` or `7d`, and `-1`

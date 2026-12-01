@@ -24,6 +24,7 @@ import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.core.async.AsyncExecutionId;
 import org.elasticsearch.xpack.esql.Column;
+import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.TimestampBounds;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
 import org.elasticsearch.xpack.esql.parser.EsqlParser;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
@@ -223,13 +224,16 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
     }
 
     /**
-     * Whether {@code esql.query.metrics_info_max_time_range} caps the time range of {@code METRICS_INFO} and {@code TS_INFO}.
-     * The cap takes the requested time range from the request filter only. A caller that sets the time range in the plan it
-     * builds instead turns the cap off, as these commands would otherwise read the most recent time range before now,
-     * whatever time range the plan asks for.
+     * The time range that the plan of this request restricts {@code METRICS_INFO} and {@code TS_INFO} to, for a caller that
+     * builds the plan itself and sets the time range there rather than in the request filter. {@code null} otherwise.
+     * <p>
+     * {@code esql.query.metrics_info_max_time_range} caps these commands to the most recent part of the requested time range,
+     * which it only finds in the request filter. Without this, a plan that sets its own time range would be capped to the most
+     * recent time range before now, and return nothing for a time range in the past.
      */
-    public boolean capsInfoCommandsTimeRange() {
-        return true;
+    @Nullable
+    public TimestampBounds infoCommandsTimeRange() {
+        return null;
     }
 
     public EsqlQueryRequest columnar(boolean columnar) {

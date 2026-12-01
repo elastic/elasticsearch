@@ -12,14 +12,18 @@ import org.apache.http.util.EntityUtils;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
+import org.elasticsearch.client.WarningsHandler;
 
 import java.io.IOException;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.notNullValue;
 
@@ -139,6 +143,29 @@ public class PrometheusSeriesRestIT extends AbstractPrometheusRestIT {
         assertThat(defaultScopeData.getFirst().get("__name__"), equalTo(MIXED_METRICS_PROMETHEUS_METRIC));
         assertThat(prometheusScopeData, hasSize(1));
         assertThat(prometheusScopeData.getFirst().get("__name__"), equalTo(MIXED_METRICS_PROMETHEUS_METRIC));
+    }
+
+    /**
+     * The endpoint reads series with {@code TS_INFO}, which reads at most the most recent day of the requested time range by
+     * default. The time range that counts is the one between {@code start} and {@code end}.
+     */
+    public void testRangeWiderThanADayIsNarrowedToItsMostRecentDay() throws Exception {
+        writeMetric("wide_range_gauge", Map.of("job", "wide_range"));
+
+        Instant end = Instant.now().plusSeconds(60);
+        Request request = prometheusReadRequest(
+            "/_prometheus/api/v1/series",
+            new BasicNameValuePair("match[]", "wide_range_gauge"),
+            new BasicNameValuePair("start", String.valueOf(end.minus(7, ChronoUnit.DAYS).getEpochSecond())),
+            new BasicNameValuePair("end", String.valueOf(end.getEpochSecond()))
+        );
+        request.setOptions(request.getOptions().toBuilder().setWarningsHandler(WarningsHandler.PERMISSIVE));
+        Response response = client().performRequest(request);
+
+        assertThat(response.getWarnings(), hasItem(containsString("METRICS_INFO and TS_INFO are limited to the most recent [1d]")));
+        List<Map<String, Object>> data = seriesData(response);
+        assertThat(data, hasSize(1));
+        assertThat(data.getFirst().get("__name__"), equalTo("wide_range_gauge"));
     }
 
     // Helpers

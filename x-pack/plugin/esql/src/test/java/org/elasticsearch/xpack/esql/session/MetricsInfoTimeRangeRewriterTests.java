@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.analysis.AnalyzerTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.TimestampBounds;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
@@ -47,8 +48,8 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
     public void testDisabled() {
         for (String command : INFO_COMMANDS) {
             LogicalPlan plan = analyze(k8s(), "TS k8s | " + command);
-            assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, TimeValue.MINUS_ONE, WIDE_RANGE, NOW));
-            assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, TimeValue.ZERO, WIDE_RANGE, NOW));
+            assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, TimeValue.MINUS_ONE, WIDE_RANGE, null, NOW));
+            assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, TimeValue.ZERO, WIDE_RANGE, null, NOW));
         }
     }
 
@@ -56,7 +57,7 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
         for (String command : INFO_COMMANDS) {
             LogicalPlan plan = analyze(k8s(), "TS k8s | " + command);
             Instant from = NOW.minus(1, ChronoUnit.HOURS);
-            assertLimitedFrom(from, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, null, NOW));
+            assertLimitedFrom(from, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, null, null, NOW));
             assertWarnings(WARNING);
         }
     }
@@ -66,7 +67,7 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
             LogicalPlan plan = analyze(k8s(), "TS k8s | " + command);
             QueryBuilder requested = range(NOW.minus(5, ChronoUnit.HOURS), NOW.minus(1, ChronoUnit.HOURS));
             // [max(t1, t2 - cap), t2] where t2 is the end of the requested range, not the start of the query
-            assertLimitedFrom(NOW.minus(2, ChronoUnit.HOURS), MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, requested, NOW));
+            assertLimitedFrom(NOW.minus(2, ChronoUnit.HOURS), MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, requested, null, NOW));
             assertWarnings(WARNING);
         }
     }
@@ -75,10 +76,10 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
         for (String command : INFO_COMMANDS) {
             LogicalPlan plan = analyze(k8s(), "TS k8s | " + command);
             QueryBuilder requested = range(NOW.minus(30, ChronoUnit.MINUTES), NOW);
-            assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, requested, NOW));
+            assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, requested, null, NOW));
             // a range as wide as the cap is within it too
             QueryBuilder asWideAsTheCap = range(NOW.minus(1, ChronoUnit.HOURS), NOW);
-            assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, asWideAsTheCap, NOW));
+            assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, asWideAsTheCap, null, NOW));
         }
     }
 
@@ -90,7 +91,7 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
         LogicalPlan plan = analyze(k8s(), "TS k8s | METRICS_INFO");
         QueryBuilder requested = QueryBuilders.rangeQuery("@timestamp").gte("2026-10-29").lte("2026-10-29");
         Instant endOfDay = Instant.parse("2026-10-29T23:59:59.999Z");
-        assertLimitedFrom(endOfDay.minus(1, ChronoUnit.HOURS), MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, requested, NOW));
+        assertLimitedFrom(endOfDay.minus(1, ChronoUnit.HOURS), MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, requested, null, NOW));
         assertWarnings(WARNING);
     }
 
@@ -105,14 +106,37 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
             .timeZone("+01:00");
         // the range ends at 2026-10-29T21:00:00Z
         Instant from = Instant.parse("2026-10-29T20:00:00Z");
-        assertLimitedFrom(from, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, requested, NOW));
+        assertLimitedFrom(from, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, requested, null, NOW));
         assertWarnings(WARNING);
+    }
+
+    /**
+     * A caller that builds the plan and sets the time range there, such as the Prometheus endpoints, sends no request filter.
+     * The range it gives is the requested one, so a range in the past is kept rather than cut to the cap before now.
+     */
+    public void testPlanTimeRangeIsTheRequestedRange() {
+        for (String command : INFO_COMMANDS) {
+            LogicalPlan plan = analyze(k8s(), "TS k8s | " + command);
+            Instant daysAgo = NOW.minus(5, ChronoUnit.DAYS);
+            TimestampBounds withinTheCap = new TimestampBounds(daysAgo.minus(30, ChronoUnit.MINUTES), daysAgo);
+            assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, null, withinTheCap, NOW));
+
+            TimestampBounds widerThanTheCap = new TimestampBounds(daysAgo.minus(4, ChronoUnit.HOURS), daysAgo);
+            assertLimitedFrom(
+                daysAgo.minus(1, ChronoUnit.HOURS),
+                MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, null, widerThanTheCap, NOW)
+            );
+            assertWarnings(WARNING);
+
+            // it is the range of the plan that counts, not the one of a request filter
+            assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, WIDE_RANGE, withinTheCap, NOW));
+        }
     }
 
     public void testOtherCommandsAreNotLimited() {
         LogicalPlan plan = analyze(k8s(), "TS k8s | LIMIT 10");
-        assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, WIDE_RANGE, NOW));
-        assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, null, NOW));
+        assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, WIDE_RANGE, null, NOW));
+        assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, null, null, NOW));
     }
 
     /**
@@ -120,7 +144,7 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
      */
     public void testOnlyTheInfoCommandIsLimited() {
         LogicalPlan plan = analyze(k8s(), "TS k8s | FORK (METRICS_INFO) (LIMIT 1)");
-        LogicalPlan limited = MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, null, NOW);
+        LogicalPlan limited = MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, null, null, NOW);
         assertLimitedFrom(NOW.minus(1, ChronoUnit.HOURS), limited);
         MetricsInfo metricsInfo = limited.collect(MetricsInfo.class).getFirst();
         assertTrue("the bound sits under the info command", metricsInfo.anyMatch(Filter.class::isInstance));
@@ -129,7 +153,7 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
 
     public void testDateNanosTimestamp() {
         LogicalPlan plan = analyze(analyzer().addK8sDateNanos(), "TS datenanos-k8s | METRICS_INFO");
-        LogicalPlan limited = MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, null, NOW);
+        LogicalPlan limited = MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, null, null, NOW);
         Literal bound = lowerBound(limited);
         assertThat(bound.value(), equalTo(ChronoUnit.NANOS.between(Instant.EPOCH, NOW.minus(1, ChronoUnit.HOURS))));
         assertWarnings(WARNING);

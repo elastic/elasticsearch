@@ -96,6 +96,8 @@ At most the 10,000 most recent exemplars are returned (refer to [Differences fro
 
 These entrypoints mirror the {{prom}} [metric metadata](https://prometheus.io/docs/prometheus/latest/querying/api/#querying-metric-metadata), [label-name discovery](https://prometheus.io/docs/prometheus/latest/querying/api/#getting-label-names), [label-value queries](https://prometheus.io/docs/prometheus/latest/querying/api/#querying-label-values), and [series discovery by matchers](https://prometheus.io/docs/prometheus/latest/querying/api/#finding-series-by-label-matchers) APIs so UIs can browse metrics, build [time series selectors](https://prometheus.io/docs/prometheus/latest/querying/basics/#time-series-selectors), and populate template variables.
 
+{applies_to}`stack: ga 9.7` {applies_to}`serverless: ga` The [label names](#promql-http-api-labels) and [series](#promql-http-api-series) endpoints, and the [label values](#promql-http-api-label-values) endpoint for the `__name__` label, read at most one day of data by default. If `start` and `end` are more than a day apart, they read the most recent day of that range, and the response has a `Warning` HTTP header that says so. This is the [time range limit](/reference/query-languages/esql/commands/metrics-info.md#esql-metrics-info-time-range) of the {{esql}} `METRICS_INFO` and `TS_INFO` commands that these endpoints are built on. {applies_to}`serverless: unavailable` The `esql.query.metrics_info_max_time_range` cluster setting changes the limit. A value below 24 hours also shortens the lookback of the [metric metadata](#promql-http-api-metadata-endpoint) endpoint.
+
 ### Label names [promql-http-api-labels]
 
 `GET  /_prometheus/api/v1/labels`\

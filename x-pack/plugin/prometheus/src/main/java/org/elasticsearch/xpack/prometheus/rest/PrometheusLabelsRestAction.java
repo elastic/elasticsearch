@@ -13,7 +13,6 @@ import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.rest.Scope;
 import org.elasticsearch.rest.ServerlessScope;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
-import org.elasticsearch.xpack.esql.action.PreparedEsqlQueryRequest;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.parser.promql.PromqlParserUtils;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
@@ -89,7 +88,7 @@ public class PrometheusLabelsRestAction extends BaseRestHandler {
         int limit = request.paramAsInt(LIMIT_PARAM, DEFAULT_LIMIT);
 
         String index = request.param(INDEX_PARAM, DEFAULT_PROMQL_INDEX_PATTERN);
-        PreparedEsqlQueryRequest esqlRequest = new PromqlQueryRequest(
+        PromqlQueryRequest esqlRequest = new PromqlQueryRequest(
             index,
             () -> new PromqlStatementResult(
                 new EsqlStatement(
@@ -106,7 +105,7 @@ public class PrometheusLabelsRestAction extends BaseRestHandler {
             endParam,
             MATCH_PARAM,
             matchSelectors
-        );
+        ).infoCommandsTimeRange(start, end);
 
         return channel -> client.execute(EsqlQueryAction.INSTANCE, esqlRequest, PrometheusLabelsResponseListener.create(channel, limit));
     }

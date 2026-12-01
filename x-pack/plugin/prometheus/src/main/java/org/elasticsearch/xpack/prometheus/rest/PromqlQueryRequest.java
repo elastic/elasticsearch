@@ -7,7 +7,9 @@
 
 package org.elasticsearch.xpack.prometheus.rest;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.action.PreparedEsqlQueryRequest;
+import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.TimestampBounds;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
 import org.elasticsearch.xpack.esql.parser.EsqlParser;
@@ -20,6 +22,7 @@ import org.elasticsearch.xpack.esql.plan.SettingsValidationContext;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.prometheus.rest.PromqlQueryPlanBuilder.PromqlStatementResult;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -37,6 +40,8 @@ public class PromqlQueryRequest extends PreparedEsqlQueryRequest {
     private final QueryParams params;
     private final Supplier<PromqlStatementResult> builder;
     private volatile PromqlStatementResult result;
+    @Nullable
+    private TimestampBounds infoCommandsTimeRange;
 
     /**
      * @param builder builds the statement and the Prometheus result type of its response when the request is parsed
@@ -130,12 +135,19 @@ public class PromqlQueryRequest extends PreparedEsqlQueryRequest {
     }
 
     /**
-     * The endpoints that read metrics and series with {@code METRICS_INFO} and {@code TS_INFO} set the time range in their
-     * plan, from {@code start} and {@code end}. The cap doesn't read it and would have a time range in the past return nothing.
+     * Sets the time range of an endpoint that reads metrics and series with {@code METRICS_INFO} or {@code TS_INFO}. These
+     * endpoints set the time range in their plan and send no request filter, so this is where the cap on the time range of
+     * these commands finds the range to keep the most recent part of.
      */
+    PromqlQueryRequest infoCommandsTimeRange(Instant start, Instant end) {
+        this.infoCommandsTimeRange = new TimestampBounds(start, end);
+        return this;
+    }
+
     @Override
-    public boolean capsInfoCommandsTimeRange() {
-        return false;
+    @Nullable
+    public TimestampBounds infoCommandsTimeRange() {
+        return infoCommandsTimeRange;
     }
 
     @Override

@@ -45,12 +45,22 @@ final class MetricsInfoTimeRangeRewriter {
     /**
      * Caps the time range filter of {@code METRICS_INFO} and {@code TS_INFO} to {@code maxTimeRange}, and warns if that narrows
      * the time range.
+     *
+     * @param planTimeRange the time range that the plan restricts these commands to, if the caller of the query built the plan
+     *                      and set the time range there. It is the requested time range then, rather than the one of
+     *                      {@code requestFilter}.
      */
-    static LogicalPlan capTimeRange(LogicalPlan plan, TimeValue maxTimeRange, @Nullable QueryBuilder requestFilter, Instant now) {
+    static LogicalPlan capTimeRange(
+        LogicalPlan plan,
+        TimeValue maxTimeRange,
+        @Nullable QueryBuilder requestFilter,
+        @Nullable TimestampBounds planTimeRange,
+        Instant now
+    ) {
         if (maxTimeRange.millis() <= 0 || plan.anyMatch(p -> p instanceof TsInfo || p instanceof MetricsInfo) == false) {
             return plan;
         }
-        return capTimeRange(plan, maxTimeRange, requestedRange(requestFilter, now), now);
+        return capTimeRange(plan, maxTimeRange, planTimeRange != null ? planTimeRange : requestedRange(requestFilter, now), now);
     }
 
     @Nullable

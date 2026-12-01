@@ -31,7 +31,14 @@ public class NestedExpandExecSerializationTests extends AbstractPhysicalPlanSeri
         Source source = randomSource();
         PhysicalPlan child = randomChild(0);
         int size = between(0, 3);
-        return new NestedExpandExec(source, child, randomAlphaOfLength(5), randomExpanded(size), randomPaths(size));
+        return new NestedExpandExec(
+            source,
+            child,
+            randomAlphaOfLength(5),
+            randomExpanded(size),
+            randomPaths(size),
+            randomBoolean() ? null : randomAlphaOfLength(4)
+        );
     }
 
     @Override
@@ -52,7 +59,7 @@ public class NestedExpandExecSerializationTests extends AbstractPhysicalPlanSeri
             case 4 -> paths = randomValueOtherThan(paths, () -> randomPaths(size));
             default -> throw new UnsupportedOperationException();
         }
-        return new NestedExpandExec(instance.source(), child, path, expanded, paths);
+        return new NestedExpandExec(instance.source(), child, path, expanded, paths, instance.key());
     }
 
     @Override
@@ -70,7 +77,14 @@ public class NestedExpandExecSerializationTests extends AbstractPhysicalPlanSeri
 
     public void testRoundTripsAChildTheExpansionConverts() throws IOException {
         NestedExpand logical = analyzedExpand("FROM ne_types | NESTED_EXPAND items | EVAL x = TO_LONG(items.v) | KEEP x | LIMIT 10");
-        NestedExpandExec exec = new NestedExpandExec(logical.source(), randomChild(0), logical.path(), logical.expanded(), logical.paths());
+        NestedExpandExec exec = new NestedExpandExec(
+            logical.source(),
+            randomChild(0),
+            logical.path(),
+            logical.expanded(),
+            logical.paths(),
+            logical.key()
+        );
         Attribute converted = exec.expanded().stream().filter(a -> a.name().contains("converted_to")).findFirst().orElseThrow();
         assertThat(((FieldAttribute) converted).field(), instanceOf(UnionTypeEsField.class));
         SerializationTestUtils.assertSerialization(exec);

@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
+import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
@@ -99,6 +100,21 @@ public class MapProjectionPhysicalPlanTests extends ESTestCase {
             }
         }
         assertThat(byMap, equalTo(Map.of("items", Set.of("items.qty", "items.sku"), "tags", Set.of("tags.name"))));
+    }
+
+    /**
+     * A flattened expansion keeps its structs' key through the rules that rebuild it and through physical mapping: when pruning
+     * leaves only the value, the reader still needs the key's name to tell the value from the key.
+     */
+    public void testExpansionKeepsItsKeyThroughPruningAndMapping() {
+        for (String read : List.of("attrs._value", "attrs._key")) {
+            PhysicalPlan plan = plan("FROM nf | NESTED_EXPAND attrs | KEEP id, " + read);
+            List<NestedExpandExec> expands = new ArrayList<>();
+            plan.forEachDown(NestedExpandExec.class, expands::add);
+            assertThat(read, expands, hasSize(1));
+            assertThat(read, expands.getFirst().paths(), equalTo(List.of(read.substring("attrs.".length()))));
+            assertThat(read, expands.getFirst().key(), equalTo("_key"));
+        }
     }
 
     public void testWhereIsNotPushedAsAParentQuery() {

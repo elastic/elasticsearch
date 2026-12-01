@@ -60,18 +60,7 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
 
     /** The parsed, unbound command. */
     public NestedExpand(Source source, LogicalPlan child, NamedExpression target) {
-        this(source, child, target, null, List.of(), List.of());
-    }
-
-    public NestedExpand(
-        Source source,
-        LogicalPlan child,
-        @Nullable NamedExpression target,
-        @Nullable String path,
-        List<Attribute> expanded,
-        List<String> paths
-    ) {
-        this(source, child, target, path, expanded, paths, null);
+        this(source, child, target, null, List.of(), List.of(), null);
     }
 
     public NestedExpand(

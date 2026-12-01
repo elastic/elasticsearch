@@ -42,10 +42,6 @@ public final class NestedExpandExec extends UnaryExec {
     @Nullable
     private final String key;
 
-    public NestedExpandExec(Source source, PhysicalPlan child, String path, List<Attribute> expanded, List<String> paths) {
-        this(source, child, path, expanded, paths, null);
-    }
-
     public NestedExpandExec(
         Source source,
         PhysicalPlan child,

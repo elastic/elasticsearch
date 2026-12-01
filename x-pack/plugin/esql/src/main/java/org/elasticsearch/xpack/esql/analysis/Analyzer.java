@@ -2035,7 +2035,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 expanded.add(fieldAttribute(expand.source(), parentName, childName, ((NestedScopeField) child.field()).leaf(), false));
                 paths.add(relative);
             }
-            return consumed(new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths), name, context);
+            // the namespace's collections bound here are nested ones, whose structs have no key
+            return consumed(new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths, null), name, context);
         }
 
         /**

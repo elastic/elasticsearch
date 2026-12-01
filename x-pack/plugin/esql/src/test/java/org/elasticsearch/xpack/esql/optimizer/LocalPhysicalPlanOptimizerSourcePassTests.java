@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.TestUtils;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.CarryLoadedColumnsToSource;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
@@ -253,6 +254,123 @@ public class LocalPhysicalPlanOptimizerSourcePassTests extends AbstractLocalPhys
 
         assertTrue(plan.anyMatch(FilterExec.class::isInstance));
         assertThat(source(plan).residualFilter(), nullValue());
+    }
+
+    public void testANegatedLeafLuceneCanRunStaysEntirelyInTheQuery() {
+        for (String where : List.of(
+            "NOT (first_name == \"x\")",
+            "NOT first_name IN (\"a\", \"b\")",
+            "NOT first_name LIKE \"a*\"",
+            "NOT first_name RLIKE \"a.*\"",
+            "NOT starts_with(first_name, \"a\")",
+            "NOT (first_name IS NULL)",
+            "NOT NOT (first_name == \"x\")",
+            "NOT (emp_no > 10 OR salary > 20)",
+            "NOT (first_name == \"x\" OR last_name == \"y\")"
+        )) {
+            PhysicalPlan plan = withPass.plan("from test | where " + where + " | keep emp_no");
+            assertThat(where, source(plan).query(), notNullValue());
+            assertThat(where, source(plan).residualFilter(), nullValue());
+            assertFalse(where, plan.anyMatch(FilterExec.class::isInstance));
+        }
+    }
+
+    public void testANegatedLeafKeepsTheSingleValueGuardSoADocWithoutTheFieldIsNotKept() {
+        PhysicalPlan plan = withPass.plan("from test | where NOT (first_name == \"x\") | keep emp_no");
+
+        String query = source(plan).query().toString();
+        assertThat(query, containsString("esql_single_value"));
+        assertThat(query, containsString("must_not"));
+    }
+
+    public void testANegatedComparisonBetweenTwoFieldsRunsAsTheNegatedExpressionInTheResidual() {
+        PhysicalPlan plan = withPass.plan("from test | where NOT (emp_no > salary) | keep emp_no, salary");
+
+        assertThat(source(plan).query(), nullValue());
+        assertThat(source(plan).residualFilter(), instanceOf(Not.class));
+        assertThat(source(plan).residualFilter().toString(), is("NOT (emp_no > salary)"));
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+    }
+
+    public void testADoubleNegationOverAResidualRunsWithoutTheNegations() {
+        PhysicalPlan plan = withPass.plan("from test | where NOT NOT (emp_no > salary) | keep emp_no, salary");
+
+        assertThat(source(plan).residualFilter().toString(), is("emp_no > salary"));
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+    }
+
+    public void testANegatedFunctionLuceneCannotRunRunsInTheResidual() {
+        PhysicalPlan plan = withPass.plan("from test | where NOT (length(first_name) > salary) | keep emp_no");
+
+        assertThat(source(plan).query(), nullValue());
+        assertThat(source(plan).residualFilter(), notNullValue());
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+    }
+
+    public void testANegatedResidualBesideALeafLuceneCanRunSplitsIntoTheQueryAndTheResidual() {
+        PhysicalPlan plan = withPass.plan("from test | where NOT (emp_no > salary) and first_name == \"x\" | keep emp_no, salary");
+
+        assertThat(source(plan).query().toString(), containsString("first_name"));
+        assertThat(source(plan).residualFilter().toString(), is("NOT (emp_no > salary)"));
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+    }
+
+    public void testANegatedCompositeMixingAResidualWithAnyLeafMovesIntoTheSourceAsAWhole() {
+        for (String where : List.of(
+            "NOT (emp_no > salary OR first_name == \"x\")",
+            "NOT (emp_no > salary AND first_name == \"x\")",
+            "NOT (emp_no > 10 AND salary > emp_no)",
+            "NOT (emp_no > salary OR NOT first_name == \"x\")"
+        )) {
+            PhysicalPlan plan = withPass.plan("from test | where " + where + " | keep emp_no, salary");
+            assertThat(where, source(plan).residualFilter(), notNullValue());
+            assertFalse(where, plan.anyMatch(FilterExec.class::isInstance));
+        }
+    }
+
+    public void testANegatedRecheckTranslationLeavesNothingNativeAndRunsInTheResidual() {
+        PhysicalPlan plan = withPass.plan(
+            "from test | where NOT mv_in_range(double, 1.0, 2.0) | keep integer",
+            singleValueStats(),
+            makeAnalyzer("mapping-all-types.json")
+        );
+
+        assertThat(source(plan).query(), nullValue());
+        assertThat(source(plan).residualFilter().toString(), is("NOT mv_in_range(double, 1.0, 2.0)"));
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+    }
+
+    public void testARecheckTranslationKeepsItsRangeInTheQueryAndRechecksInTheResidual() {
+        PhysicalPlan plan = withPass.plan(
+            "from test | where mv_in_range(double, 1.0, 2.0) | keep integer",
+            singleValueStats(),
+            makeAnalyzer("mapping-all-types.json")
+        );
+
+        assertThat(source(plan).query().toString(), containsString("range"));
+        assertThat(source(plan).residualFilter().toString(), is("mv_in_range(double, 1.0, 2.0)"));
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+    }
+
+    public void testANegatedExactRangeTranslationIsEntirelyNative() {
+        PhysicalPlan plan = withPass.plan(
+            "from test | where NOT mv_in_range(integer, 1, 2) | keep integer",
+            singleValueStats(),
+            makeAnalyzer("mapping-all-types.json")
+        );
+
+        assertThat(source(plan).query().toString(), containsString("must_not"));
+        assertThat(source(plan).residualFilter(), nullValue());
+        assertFalse(plan.anyMatch(FilterExec.class::isInstance));
+    }
+
+    private static SearchStats singleValueStats() {
+        return new EsqlTestUtils.TestSearchStats() {
+            @Override
+            public boolean isSingleValue(FieldAttribute.FieldName field) {
+                return true;
+            }
+        };
     }
 
     private static List<String> shape(PhysicalPlan plan) {

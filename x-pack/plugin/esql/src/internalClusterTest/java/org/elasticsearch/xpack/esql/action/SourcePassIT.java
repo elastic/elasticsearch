@@ -121,6 +121,85 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         sameRows("WHERE a > b OR k == \"x\"");
     }
 
+    public void testANegatedDisjunctionOverAResidualAndAKeywordMatchesTheSeparateFilter() {
+        sameRows("WHERE NOT (a > b OR k == \"x\")");
+    }
+
+    public void testANegatedConjunctionOverAResidualAndAKeywordMatchesTheSeparateFilter() {
+        sameRows("WHERE NOT (a > b AND k == \"x\")");
+    }
+
+    public void testANegatedKeywordEqualityNeverReturnsADocWithoutTheField() {
+        sameRows("WHERE NOT (k == \"x\")");
+        sameRows("WHERE NOT (k == \"x\") AND a > b");
+    }
+
+    public void testANegatedKeywordInListMatchesTheSeparateFilter() {
+        sameRows("WHERE NOT k IN (\"x\", \"y\")");
+        sameRows("WHERE NOT k IN (\"x\", \"y\") AND a > b");
+    }
+
+    public void testANegatedConjunctionOfTwoComparisonsMatchesTheSeparateFilter() {
+        sameRows("WHERE NOT (a > 10 AND b > a)");
+    }
+
+    public void testADoubleNegationMatchesTheSeparateFilter() {
+        sameRows("WHERE NOT NOT (a > b)");
+        sameRows("WHERE NOT NOT (k == \"x\") AND a > b");
+    }
+
+    public void testANegatedFunctionLuceneCanRunMatchesTheSeparateFilter() {
+        sameRows("WHERE NOT STARTS_WITH(k, \"x\")");
+        sameRows("WHERE NOT k LIKE \"x*\" AND a > b");
+    }
+
+    public void testANegatedFunctionLuceneCannotRunMatchesTheSeparateFilter() {
+        sameRows("WHERE NOT (LENGTH(k) > 1)");
+        sameRows("WHERE NOT (LENGTH(k) > 1 OR a > b)");
+    }
+
+    public void testANegatedMultivaluedComparisonMatchesTheSeparateFilter() {
+        sameRows("WHERE NOT (mv > a)");
+        sameRows("WHERE NOT (mv > 10) AND a > b");
+        sameRows("WHERE NOT (mv > 10 OR k == \"x\")");
+    }
+
+    public void testANegatedIsNullMatchesTheSeparateFilter() {
+        sameRows("WHERE NOT (a IS NULL) AND a > b");
+        sameRows("WHERE NOT (k IS NOT NULL OR a > b)");
+    }
+
+    public void testANegatedFilterNeverRaisesAWarningTheSeparateFilterDoesNot() throws Exception {
+        for (String where : List.of(
+            "NOT (a / b > 1 OR ABS(a) > 100)",
+            "NOT (a / b > 1 AND k == \"x\")",
+            "NOT (mv > a) AND 10 / a > 1",
+            "NOT (10 / a > 1 OR k == \"x\")"
+        )) {
+            String query = "FROM " + INDEX + " | WHERE " + where + " | STATS c = COUNT(*)";
+            assertThat(where, rows(query, true), equalTo(rows(query, false)));
+            assertThat(where, warnings(query, true), everyItem(is(in(warnings(query, false)))));
+        }
+    }
+
+    public void testANegatedKeywordEqualityLeavesOutTheDocsWithoutTheFieldWhereLuceneAloneWouldKeepThem() {
+        List<Object> missing = firstColumn(rows("FROM " + INDEX + " | WHERE k IS NULL | KEEP id | SORT id | LIMIT 1000", true));
+        assertThat(missing, is(not(empty())));
+        for (String where : List.of("NOT (k == \"x\")", "NOT (k == \"x\") AND a > b", "NOT (k == \"x\" OR a > b)")) {
+            for (boolean pass : new boolean[] { true, false }) {
+                List<Object> ids = firstColumn(rows("FROM " + INDEX + " | WHERE " + where + " | KEEP id | SORT id | LIMIT 1000", pass));
+                assertThat(where, ids, is(not(empty())));
+                for (Object id : missing) {
+                    assertThat(where, ids, not(hasItem(id)));
+                }
+            }
+        }
+    }
+
+    private static List<Object> firstColumn(List<List<Object>> rows) {
+        return rows.stream().map(row -> row.get(0)).toList();
+    }
+
     public void testAFunctionOverAKeyword() {
         sameRows("WHERE LENGTH(k) > 1 AND a < b");
     }

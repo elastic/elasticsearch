@@ -28,7 +28,9 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.StringJoiner;
+import java.util.TreeSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -47,16 +49,18 @@ import static org.hamcrest.Matchers.nullValue;
  * <p>
  * For each concurrency K it runs a sustained burst: K threads issue the query back-to-back for a fixed window while a sampler
  * records the heap and the request-breaker size of every node, from the moment the workers are released until they have all
- * finished. The breaker is the memory the engine tracks; the gap {@code heap - breaker} is a proxy for everything it does not,
- * including the block-array copies. A node caches its JVM heap stats for about a second, and the interval cannot be lowered, but it
- * reads the breaker live, so a single heap reading and a single breaker reading are not contemporaneous. Each heap reading is
- * therefore paired with the largest breaker size seen while that reading was current, which can only understate the gap. The peak
- * and median of these gaps over the burst are reported. Comparing them for {@code fillnull} against the {@code baseline}
- * (same query without {@code FILLNULL}) isolates FILLNULL's untracked footprint, since the JVM's steady-state heap and the
- * tracked block data are common to both. The gap includes garbage that has not been collected yet, so it is an upper bound.
+ * finished. The breaker is the memory the engine tracks; the gap {@code heap - breaker} is a heuristic for everything it does not,
+ * including the block-array copies, and not a bound on it: it also counts garbage that has not been collected yet. A node caches
+ * its JVM stats for about a second, and the interval cannot be lowered, and reads the breaker live. The cache is refreshed by the
+ * request that finds it expired, so the response that carries a new {@code jvm.timestamp} read the heap and the breaker together.
+ * Only such responses give a heap reading, and its gap is taken from that response; the other polls only add to the peak of the
+ * breaker. The peak and median of these gaps over the burst are reported. Comparing them for {@code fillnull} against the
+ * {@code baseline} (same query without {@code FILLNULL}) isolates FILLNULL's untracked footprint, since the JVM's steady-state
+ * heap and the tracked block data are common to both.
  * <p>
- * A burst fails when a query fails for a reason other than a tripped breaker, when no query completes, or when a node stops
- * reporting, because its numbers would then not measure what they claim to.
+ * A burst fails when a query fails for a reason other than a tripped breaker, when no query completes, when a node of the cluster
+ * does not report in a sample, or when a node gives no heap reading inside the window, because its numbers would then not
+ * measure what they claim to.
  * <p>
  * A sustained burst is used rather than one shot because a single 1000-column query finishes in ~100ms, far quicker than any
  * node-stats sampler can reliably catch its peak; keeping K queries in flight for a few seconds gives a stable peak and models
@@ -90,13 +94,15 @@ public class HeapAttackFillNullParallelIT extends HeapAttackFillNullTestCase {
             .toList();
 
         allowFillNullOnAll(fields);
+        // The nodes of the cluster as it is before the benchmark: a node that is gone later must fail a burst, not shrink the cluster.
+        Set<String> nodeIds = nodeIds();
         for (Shape shape : shapes) {
             initWideIndex(fields, docs, shape);
             try {
                 for (int concurrency : concurrencies) {
                     // baseline first so its peak does not include memory the fillnull run has not yet released
-                    burst(shape, fields, docs, concurrency, durationMillis, "baseline", wideQuery(false, docs, false));
-                    burst(shape, fields, docs, concurrency, durationMillis, "fillnull", wideQuery(true, docs, false));
+                    burst(shape, fields, docs, concurrency, durationMillis, nodeIds, "baseline", wideQuery(false, docs, false));
+                    burst(shape, fields, docs, concurrency, durationMillis, nodeIds, "fillnull", wideQuery(true, docs, false));
                 }
             } finally {
                 deleteIndex(INDEX);
@@ -109,8 +115,16 @@ public class HeapAttackFillNullParallelIT extends HeapAttackFillNullTestCase {
      * logs one {@code FILLNULL_PARALLEL} line with the heap and breaker observed during the window. The window starts when the
      * workers are released, after the threads and the sampler are up.
      */
-    private void burst(Shape shape, int fields, int docs, int concurrency, long durationMillis, String variant, String body)
-        throws Exception {
+    private void burst(
+        Shape shape,
+        int fields,
+        int docs,
+        int concurrency,
+        long durationMillis,
+        Set<String> nodeIds,
+        String variant,
+        String body
+    ) throws Exception {
         CountDownLatch ready = new CountDownLatch(concurrency);
         CountDownLatch start = new CountDownLatch(1);
         AtomicLong completed = new AtomicLong();
@@ -155,11 +169,12 @@ public class HeapAttackFillNullParallelIT extends HeapAttackFillNullTestCase {
         }
 
         Map<String, Object> metrics = new LinkedHashMap<>();
-        try (Sampler sampler = new Sampler()) {
+        try (Sampler sampler = new Sampler(nodeIds)) {
             ready.await();
+            // Recording is only a flag, so nothing waits for the stats request of the sampler between the deadline and the release.
+            sampler.startRecording();
             long wallStart = System.nanoTime();
             deadline.set(wallStart + durationMillis * 1_000_000);
-            sampler.startRecording();
             start.countDown();
             for (Thread thread : threads) {
                 thread.join();
@@ -177,7 +192,9 @@ public class HeapAttackFillNullParallelIT extends HeapAttackFillNullTestCase {
             metrics.put("heap_minus_breaker_median_mb", sampler.medianResidualBytes() / (1024 * 1024));
             metrics.put("gc_ms", sampler.gcMillisAfter - sampler.gcMillisBefore);
             metrics.put("samples", sampler.inWindowSamples);
+            metrics.put("heap_readings", sampler.residuals.size());
             metrics.put("incomplete_samples", sampler.incompleteSamples);
+            metrics.put("nodes_without_heap_reading", sampler.nodesWithoutHeapReading());
             if (sampler.failure != null) {
                 metrics.put("sampler_error", sampler.failure.getClass().getSimpleName());
             }
@@ -202,8 +219,17 @@ public class HeapAttackFillNullParallelIT extends HeapAttackFillNullTestCase {
         }
         assertThat("[" + variant + "] no query completed", completed.get(), greaterThan(0L));
         assertThat("[" + variant + "] no sample was taken while the burst ran", (Long) metrics.get("samples"), greaterThan(0L));
-        assertThat("[" + variant + "] a node stopped reporting while the burst ran", metrics.get("incomplete_samples"), equalTo(0L));
+        assertThat("[" + variant + "] a node did not report in a sample", metrics.get("incomplete_samples"), equalTo(0L));
+        assertThat("[" + variant + "] no heap reading inside the window", metrics.get("nodes_without_heap_reading"), equalTo(Set.of()));
         assertThat("[" + variant + "] the sampler failed", metrics.get("sampler_error"), nullValue());
+    }
+
+    /** The ids of the nodes of the cluster. */
+    @SuppressWarnings("unchecked")
+    private Set<String> nodeIds() throws IOException {
+        Request request = new Request("GET", "/_nodes");
+        request.addParameter("filter_path", "nodes.*.name");
+        return Set.copyOf(((Map<String, Object>) responseAsMap(adminClient().performRequest(request)).get("nodes")).keySet());
     }
 
     /** Whether the failure is the request breaker rejecting the query, which a burst under memory pressure is expected to see. */
@@ -244,16 +270,19 @@ public class HeapAttackFillNullParallelIT extends HeapAttackFillNullTestCase {
     /**
      * Samples request-breaker and heap usage on every node while a burst runs; breakers expose no peak of their own. Only the samples
      * taken between {@link #startRecording} and {@link #stopRecording} count towards the results: the samples that bracket the burst
-     * are idle, and only supply the GC totals. A node caches its JVM heap stats for about a second but reads the breaker live, so each
-     * heap reading is paired with the largest breaker size seen while it was current, and the gap is taken from that pair.
+     * are idle, and only supply the GC totals. A node caches its JVM stats for about a second and reads the breaker live, so a heap
+     * reading is only taken from a response that carries a new {@code jvm.timestamp} for the node: the request that refreshed the
+     * cache read the heap and the breaker together. A poll that reuses the cache, which may be from before the window, adds to the
+     * peak of the breaker only.
      */
     private final class Sampler implements AutoCloseable {
         private static final String STATS = "/_nodes/stats/jvm,breaker";
-        private static final String STATS_FILTER = "_nodes.total,_nodes.failed,"
+        private static final String STATS_FILTER = "_nodes.failed,nodes.*.jvm.timestamp,"
             + "nodes.*.jvm.mem.heap_used_in_bytes,nodes.*.jvm.gc.collectors.*.collection_time_in_millis,"
             + "nodes.*.breakers.request.estimated_size_in_bytes";
 
         private final Thread thread;
+        private final Set<String> expectedNodeIds;
         private volatile boolean stopped;
         private volatile boolean recording;
         private volatile long maxHeapBytes;
@@ -261,16 +290,17 @@ public class HeapAttackFillNullParallelIT extends HeapAttackFillNullTestCase {
         private volatile long inWindowSamples;
         private volatile long incompleteSamples;
         private volatile Exception failure;
-        /** The gap between a heap reading and the largest breaker size seen while it was current, of every reading in the window. */
+        /** The gap between the heap and the breaker of each response in the window that carried a new heap reading. */
         private final List<Long> residuals = Collections.synchronizedList(new ArrayList<>());
-        /** By node: the heap reading that is current, and the largest breaker size seen since it became current. */
-        private final Map<String, long[]> heapRuns = new HashMap<>();
-        /** How many nodes the cluster has, from the first response, which counts every node whether or not it answered. */
-        private long expectedNodes = -1;
+        /** By node: the {@code jvm.timestamp} of the last response, which tells a refreshed reading from a cached one. */
+        private final Map<String, Long> lastTimestamp = new HashMap<>();
+        /** By node: how many heap readings the window has given. */
+        private final Map<String, Integer> heapReadings = new HashMap<>();
         private final long gcMillisBefore;
         private long gcMillisAfter;
 
-        Sampler() throws IOException {
+        Sampler(Set<String> expectedNodeIds) throws IOException {
+            this.expectedNodeIds = expectedNodeIds;
             gcMillisBefore = sample();
             thread = new Thread(() -> {
                 while (stopped == false) {
@@ -287,24 +317,27 @@ public class HeapAttackFillNullParallelIT extends HeapAttackFillNullTestCase {
             thread.start();
         }
 
-        /** From now on the samples count towards the results. */
-        synchronized void startRecording() {
+        /** From now on the samples count towards the results. This does not wait for a sample that is being taken. */
+        void startRecording() {
             recording = true;
         }
 
-        /** The samples no longer count towards the results, and the heap readings that are current are closed. */
-        synchronized void stopRecording() {
+        /** The samples no longer count towards the results. */
+        void stopRecording() {
             recording = false;
-            for (long[] run : heapRuns.values()) {
-                residuals.add(run[0] - run[1]);
-            }
-            heapRuns.clear();
         }
 
         /** Waits for the sampling thread so the final sample does not race it, then takes that sample, which is idle. */
         void stop() throws IOException {
             close();
             gcMillisAfter = sample();
+        }
+
+        /** The nodes of the cluster that gave no heap reading in the window. */
+        synchronized Set<String> nodesWithoutHeapReading() {
+            Set<String> missing = new TreeSet<>(expectedNodeIds);
+            missing.removeAll(heapReadings.keySet());
+            return missing;
         }
 
         long peakResidualBytes() {
@@ -328,34 +361,30 @@ public class HeapAttackFillNullParallelIT extends HeapAttackFillNullTestCase {
             Request request = new Request("GET", STATS);
             request.addParameter("filter_path", STATS_FILTER);
             Map<String, Object> response = responseAsMap(adminClient().performRequest(request));
+            // Read after the response, so that the window is not held open by a slow request.
+            boolean record = recording;
             Map<String, Object> nodes = (Map<String, Object>) response.get("nodes");
-            if (expectedNodes < 0) {
-                expectedNodes = number(extractValue(response, "_nodes", "total"));
+            // Every sample must have every node, also the ones outside the window: the GC totals are the difference of two of them.
+            if (nodes.keySet().equals(expectedNodeIds) == false || number(extractValue(response, "_nodes", "failed")) > 0) {
+                incompleteSamples++;
             }
-            if (recording) {
+            if (record) {
                 inWindowSamples++;
-                // A node that does not report, or that fails to answer the stats request, is the one under the most pressure.
-                if (nodes.size() != expectedNodes || number(extractValue(response, "_nodes", "failed")) > 0) {
-                    incompleteSamples++;
-                }
             }
             long gcMillis = 0;
             for (Map.Entry<String, Object> entry : nodes.entrySet()) {
                 Map<?, ?> stats = (Map<?, ?>) entry.getValue();
                 long heap = number(extractValue(stats, "jvm", "mem", "heap_used_in_bytes"));
                 long breaker = number(extractValue(stats, "breakers", "request", "estimated_size_in_bytes"));
-                if (recording) {
-                    maxHeapBytes = Math.max(maxHeapBytes, heap);
+                long timestamp = number(extractValue(stats, "jvm", "timestamp"));
+                Long previous = lastTimestamp.put(entry.getKey(), timestamp);
+                if (record) {
                     maxBreakerBytes = Math.max(maxBreakerBytes, breaker);
-                    long[] run = heapRuns.get(entry.getKey());
-                    if (run == null) {
-                        heapRuns.put(entry.getKey(), new long[] { heap, breaker });
-                    } else if (run[0] != heap) {
-                        residuals.add(run[0] - run[1]);
-                        run[0] = heap;
-                        run[1] = breaker;
-                    } else {
-                        run[1] = Math.max(run[1], breaker);
+                    // A new timestamp means that this request refreshed the cache, so the heap and the breaker were read together.
+                    if (previous == null || previous != timestamp) {
+                        maxHeapBytes = Math.max(maxHeapBytes, heap);
+                        residuals.add(heap - breaker);
+                        heapReadings.merge(entry.getKey(), 1, Integer::sum);
                     }
                 }
                 if (extractValue(stats, "jvm", "gc", "collectors") instanceof Map<?, ?> collectors) {

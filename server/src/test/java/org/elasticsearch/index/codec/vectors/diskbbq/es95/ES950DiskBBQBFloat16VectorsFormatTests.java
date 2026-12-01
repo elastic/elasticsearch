@@ -21,8 +21,10 @@ import org.elasticsearch.common.logging.LogConfigurator;
 import org.elasticsearch.index.codec.vectors.BaseBFloat16KnnVectorsFormatTestCase;
 import org.elasticsearch.index.codec.vectors.diskbbq.QuantEncoding;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
+import org.elasticsearch.test.junit.runner.ESRandomizedRunner;
 import org.junit.AssumptionViolatedException;
 import org.junit.Before;
+import org.junit.runner.RunWith;
 
 import java.io.IOException;
 
@@ -37,6 +39,7 @@ import static org.elasticsearch.test.ESTestCase.randomFrom;
 import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.equalTo;
 
+@RunWith(ESRandomizedRunner.class)
 public class ES950DiskBBQBFloat16VectorsFormatTests extends BaseBFloat16KnnVectorsFormatTestCase {
 
     static {

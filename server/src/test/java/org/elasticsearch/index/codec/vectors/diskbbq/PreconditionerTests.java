@@ -14,9 +14,12 @@ import org.apache.lucene.store.ByteBuffersIndexInput;
 import org.apache.lucene.store.ByteBuffersIndexOutput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.tests.util.LuceneTestCase;
+import org.elasticsearch.test.junit.runner.ESRandomizedRunner;
+import org.junit.runner.RunWith;
 
 import java.io.IOException;
 
+@RunWith(ESRandomizedRunner.class)
 public class PreconditionerTests extends LuceneTestCase {
     public void testRandomProviderConfigurations() throws IOException {
         int dim = random().nextInt(128, 1024);

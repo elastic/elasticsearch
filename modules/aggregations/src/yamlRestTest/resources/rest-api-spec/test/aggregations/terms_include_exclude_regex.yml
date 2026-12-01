@@ -222,7 +222,7 @@ teardown:
 
   # Under the same limit, the same shape at a size whose prediction fits builds and runs, as does a long bounded repeat.
   # The breaker is not read after these: a response holds the charge for its aggregations until it is released, which
-  # can be after the client has read it.
+  # can be after the client has read it. IncludeExcludeRegexCircuitBreakerIT waits for the breaker to empty instead.
   - do:
       search:
         rest_total_hits_as_int: true

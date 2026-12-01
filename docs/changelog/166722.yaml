@@ -1,5 +1,5 @@
 area: ES|QL
 issues: []
 pr: 166722
-summary: Stream NESTED_EXPAND in bounded pages
+summary: Stream NESTED_EXPAND in bounded pages (snapshot builds only)
 type: enhancement

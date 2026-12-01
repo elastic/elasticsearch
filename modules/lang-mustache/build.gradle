@@ -23,8 +23,7 @@ dependencies {
 restResources {
   restApi {
     include '_common', 'cluster', 'nodes', 'indices', 'index', 'bulk',
-      'put_script', 'render_search_template', 'search_template', 'msearch_template', 'lang_mustache',
-      'capabilities', 'open_point_in_time', 'close_point_in_time'
+      'put_script', 'render_search_template', 'search_template', 'msearch_template', 'lang_mustache'
   }
 }
 

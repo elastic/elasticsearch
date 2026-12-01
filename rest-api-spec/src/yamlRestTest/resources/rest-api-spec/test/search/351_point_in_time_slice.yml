@@ -180,35 +180,3 @@ setup:
       open_point_in_time:
         index: slice_pit_open_index
         keep_alive: 5m
-
-
----
-"Multi search over a point in time honours the slice of its pit object":
-  - do:
-      open_point_in_time:
-        index: slice_pit_index
-        _slice: a,b
-        keep_alive: 5m
-  - set: { id: point_in_time_id }
-
-  - do:
-      msearch:
-        body:
-          - {}
-          - { query: { match_all: {} }, pit: { id: "$point_in_time_id", keep_alive: 1m, _slice: a } }
-          - {}
-          - { query: { match_all: {} }, pit: { id: "$point_in_time_id", keep_alive: 1m, _slice: b } }
-          - {}
-          - { query: { match_all: {} }, pit: { id: "$point_in_time_id", keep_alive: 1m } }
-  - match: { responses.0.hits.total.value: 1 }
-  - match: { responses.0.hits.hits.0._source.value: va }
-  - match: { responses.1.hits.total.value: 1 }
-  - match: { responses.1.hits.hits.0._source.value: vb }
-  # a search without a slice is rejected on its own, the others are answered
-  - match: { responses.2.status: 400 }
-  - match: { responses.2.error.root_cause.0.reason: "/\\[_slice\\].is.required.when.\\[index.slice.enabled\\].is.true.*/" }
-
-  - do:
-      close_point_in_time:
-        body:
-          id: "$point_in_time_id"

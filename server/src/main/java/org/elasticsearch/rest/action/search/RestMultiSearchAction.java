@@ -177,7 +177,6 @@ public class RestMultiSearchAction extends BaseRestHandler {
             RestSearchAction.validateSearchRequest(restRequest, searchRequest);
             if (searchRequest.pointInTimeBuilder() != null) {
                 RestSearchAction.preparePointInTime(searchRequest, restRequest);
-                RestSearchAction.applyPointInTimeSlice(searchRequest);
             }
             multiRequest.add(searchRequest);
         }, extraParamParser, crossProjectEnabled, multiRequest.getProjectRouting());

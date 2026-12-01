@@ -33,7 +33,6 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
-import static org.hamcrest.Matchers.not;
 
 /**
  * A {@code STATS ... BY ??g} key whose parameter stands for "Any" is dropped, as no grouping is what "any group" means, as long
@@ -144,19 +143,20 @@ public class AnyParamGroupingParserTests extends ESTestCase {
         }
     }
 
-    /** The column of a key that was dropped is not there for a later command to use: the error says why. */
-    public void testLaterUseOfADroppedKeyIsReportedWithTheReasonItIsGone() {
+    /**
+     * The column of a key that was dropped is not there for a later command to use, and the parameter of the key is reported as any
+     * other "Any" parameter where it can't be used. Telling this case apart would need to track what each branch of a {@code FORK}
+     * or a subquery dropped, so the error doesn't say that the key is gone.
+     */
+    public void testLaterUseOfADroppedKeyIsReportedAsAnyOtherUse() {
         LogicalPlan plan = TEST_PARSER.parseQuery("FROM t | STATS c = COUNT(*) BY ??g | SORT ??g", params(paramAsConstant("g", ANY)));
         List<AnyParam> markers = new ArrayList<>();
         plan.forEachExpressionDown(AnyParam.class, markers::add);
         assertThat(markers.stream().map(AnyParam::parameterText).toList(), contains("??g"));
-        assertThat(markers.getFirst().unresolvedMessage(), containsString("can't be used as the column of a dropped BY key"));
+        assertThat(markers.getFirst().unresolvedMessage(), containsString("can't be used here"));
     }
 
-    /**
-     * A parameter with the reserved value is never a name, dropped key or not: the positions that read a name reject it with the
-     * error for names, and the reason of the dropped key is only for the positions of an expression.
-     */
+    /** A parameter with the reserved value is never a name, dropped key or not: the positions that read a name reject it. */
     public void testNameOfADroppedKeyIsRejectedAsAName() {
         for (String command : List.of("KEEP ??g", "DROP ??g", "RENAME a AS ??g", "EVAL ??g = 1", "KEEP t.??g")) {
             String query = "FROM t | STATS c = COUNT(*) BY ??g | " + command;
@@ -165,19 +165,7 @@ public class AnyParamGroupingParserTests extends ESTestCase {
                 () -> TEST_PARSER.parseQuery(query, params(paramAsConstant("g", ANY)))
             );
             assertThat(query, e.getMessage(), containsString("as an identifier or pattern"));
-            assertThat(query, e.getMessage(), not(containsString("dropped BY key")));
         }
-    }
-
-    public void testUseOfAKeyThatIsNotDroppedIsReportedWithTheGeneralReason() {
-        LogicalPlan plan = TEST_PARSER.parseQuery(
-            "FROM t | STATS c = COUNT(*) BY ??g | SORT ??h",
-            params(paramAsConstant("g", ANY), paramAsConstant("h", ANY))
-        );
-        List<AnyParam> markers = new ArrayList<>();
-        plan.forEachExpressionDown(AnyParam.class, markers::add);
-        assertThat(markers.stream().map(AnyParam::parameterText).toList(), contains("??h"));
-        assertThat(markers.getFirst().unresolvedMessage(), containsString("can't be used here"));
     }
 
     public void testNamedKeyIsKept() {

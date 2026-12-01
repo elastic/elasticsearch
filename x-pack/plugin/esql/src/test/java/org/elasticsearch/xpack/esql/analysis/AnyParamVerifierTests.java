@@ -98,17 +98,12 @@ public class AnyParamVerifierTests extends ESTestCase {
         );
     }
 
+    /** The column of a dropped key is not there for the next commands, and the parameter is reported like any other misplaced one. */
     public void testColumnOfADroppedKeyIsReported() {
-        QueryParams params = new QueryParams(List.of(paramAsConstant("g", ANY)));
         analyzer().error(
             "FROM test | STATS c = COUNT(*) BY ??g | SORT ??g",
-            containsString(anyMessage("??g", "as the column of a dropped BY key")),
-            params
-        );
-        analyzer().error(
-            "FROM test | STATS c = COUNT(*) BY ??g | WHERE ??g == 1",
-            containsString(anyMessage("??g", "as the column of a dropped BY key")),
-            params
+            containsString(anyMessage("??g", "here")),
+            new QueryParams(List.of(paramAsConstant("g", ANY)))
         );
     }
 

@@ -140,19 +140,18 @@ everySupportedConditionMatchesEverything
 required_capability: param_any_value
 param: n = "__ANY__"
 FROM employees
-| STATS
-    equals = COUNT(*) WHERE first_name == ?n,
-    reversed = COUNT(*) WHERE ?n == first_name,
-    inList = COUNT(*) WHERE first_name IN ("Georgi", ?n),
-    contains = COUNT(*) WHERE MV_CONTAINS(job_positions, ?n),
-    intersects = COUNT(*) WHERE MV_INTERSECTS(job_positions, ?n),
-    isNull = COUNT(*) WHERE ?n IS NULL
+| WHERE first_name == ?n
+    AND ?n == first_name
+    AND first_name IN ("Georgi", ?n)
+    AND MV_CONTAINS(job_positions, ?n)
+    AND MV_INTERSECTS(job_positions, ?n)
+    AND ?n IS NULL
+| STATS c = COUNT(*)
 ;
 
-equals:long | reversed:long | inList:long | contains:long | intersects:long | isNull:long
-100         | 100           | 100         | 100           | 100             | 100
+c:long
+100
 ;
-
 anyIdentifierParametersMatchEverything
 required_capability: param_any_value
 param: f = "__ANY__"
@@ -178,19 +177,6 @@ FROM employees
 emp_no:integer
 10001
 10002
-;
-
-anyConditionInAnEvalAndAGroupingIsTrue
-required_capability: param_any_value
-param: n = "__ANY__"
-FROM employees
-| WHERE emp_no < 10003
-| EVAL matches = first_name == ?n
-| STATS c = COUNT(*) BY matches, all = emp_no > 0 AND first_name == ?n
-;
-
-c:long | matches:boolean | all:boolean
-2      | true            | true
 ;
 
 theOldGuardMatchesEverythingOrTheValue

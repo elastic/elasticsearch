@@ -210,6 +210,21 @@ public class AnyParamParserTests extends ESTestCase {
         assertThat(before.getErrorMessage(), containsString("Error validating setting [unmapped_fields]"));
     }
 
+    /** A parameter nested in the value of a {@code SET}, in a map or in a list, is a plain value too, whatever the other {@code SET}s say. */
+    public void testNestedSetValueIsNotRecognizedWhateverTheOrderOfTheSettings() {
+        for (String value : List.of("{\"rows\": ?x}", "[?x]", "[\"a\", ?x]")) {
+            for (String reserved : List.of(ANY, "custom")) {
+                QueryParams params = params(paramAsConstant("x", reserved));
+                String before = "SET param_any_value = \"" + reserved + "\"; SET unmapped_fields = " + value + "; FROM t";
+                String after = "SET unmapped_fields = " + value + "; SET param_any_value = \"" + reserved + "\"; FROM t";
+                ParsingException first = expectThrows(ParsingException.class, before, () -> TEST_PARSER.createStatement(before, params));
+                ParsingException second = expectThrows(ParsingException.class, after, () -> TEST_PARSER.createStatement(after, params));
+                assertThat(before, first.getErrorMessage(), equalTo(second.getErrorMessage()));
+                assertThat(before, first.getErrorMessage(), not(containsString("stands for \"Any\"")));
+            }
+        }
+    }
+
     /**
      * The reserved value is the one of the whole statement, and a {@code SET} is only written before it. A {@code SET} inside a
      * subquery is not part of the grammar. If it becomes one, decide first whether its {@code param_any_value} applies to
@@ -283,6 +298,18 @@ public class AnyParamParserTests extends ESTestCase {
         assertThat(
             parsingError("FROM t | LOOKUP JOIN l ON a == b AND c == ?x", params(paramAsConstant("x", ANY))),
             containsString(anyError("?x", "in a LOOKUP JOIN condition"))
+        );
+    }
+
+    public void testLeftOuterJoinOnSubqueryConditionIsRejected() {
+        QueryParams params = params(paramAsConstant("x", ANY), paramAsIdentifier("i", ANY));
+        assertThat(
+            parsingError("FROM t | LEFT OUTER JOIN (FROM l) ON ??x", params),
+            containsString(anyError("??x", "in a LEFT OUTER JOIN condition"))
+        );
+        assertThat(
+            parsingError("FROM t | LEFT OUTER JOIN (FROM l) ON a, ?i", params),
+            containsString(anyError("?i", "in a LEFT OUTER JOIN condition"))
         );
     }
 

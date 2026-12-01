@@ -18,11 +18,13 @@ import org.elasticsearch.xpack.esql.expression.AnyParam;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.FromAggregateMetricDouble;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvIntersects;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.BinaryLogic;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
@@ -35,8 +37,10 @@ import java.util.List;
  * <p>
  * The supported conditions are {@code X == M}, {@code X IN (..., M, ...)}, {@code MV_CONTAINS} and {@code MV_INTERSECTS} with
  * {@code M} as an argument, and {@code M IS NULL}, where {@code M} is the marker and {@code X} any expression. The condition
- * is replaced anywhere an expression can be, except under a {@code NOT}: that would turn "matches everything" into "matches
- * nothing", so the marker stays there, with a reason, and the {@code Verifier} reports it.
+ * is only replaced where it is a filter: the condition of a {@code WHERE}, or one of the conditions combined in it with
+ * {@code AND} and {@code OR}. Anywhere else, like the value of an {@code EVAL}, a grouping, the filter of an aggregate or an
+ * argument of a function, what is around the condition can turn "matches everything" into "matches nothing", so the marker
+ * stays and the {@code Verifier} reports it. So does a condition under a {@code NOT} (or a {@code !=}), with a reason that says so.
  * <p>
  * The condition waits until its other operands are resolved, so that their own errors, like an unknown column, are the ones
  * reported. Then it is type checked as if the marker were {@code null}, which every supported condition accepts in place of a
@@ -79,8 +83,34 @@ public class ReplaceAnyParams extends ParameterizedAnalyzerRule<LogicalPlan, Ana
 
     @Override
     protected LogicalPlan rule(LogicalPlan plan, AnalyzerContext context) {
-        return plan.transformExpressionsOnly(Not.class, ReplaceAnyParams::reasonUnderNot)
-            .transformExpressionsOnlyUp(Expression.class, e -> replace(e, context.configuration()));
+        return plan.transformUp(Filter.class, filter -> {
+            Expression condition = inFilter(filter.condition(), false, context.configuration());
+            return condition == filter.condition() ? filter : filter.with(condition);
+        });
+    }
+
+    /**
+     * Replaces the supported conditions that are the filter, or are combined with it by an {@code AND} or an {@code OR}, and
+     * marks the ones under a {@code NOT}. It doesn't look any deeper: a condition that is the operand of anything else, like a
+     * function, a comparison or the value of an {@code EVAL}, may be turned into {@code false} by what is around it, so its
+     * marker stays and is reported.
+     */
+    private Expression inFilter(Expression e, boolean underNot, Configuration configuration) {
+        if (e instanceof Not || e instanceof BinaryLogic) {
+            boolean childUnderNot = underNot || e instanceof Not;
+            List<Expression> children = new ArrayList<>(e.children().size());
+            boolean changed = false;
+            for (Expression child : e.children()) {
+                Expression newChild = inFilter(child, childUnderNot, configuration);
+                changed |= newChild != child;
+                children.add(newChild);
+            }
+            return changed ? e.replaceChildren(children) : e;
+        }
+        if (isSupportedCondition(e) == false) {
+            return e;
+        }
+        return underNot ? reasonUnderNot(e) : replace(e, configuration);
     }
 
     /**
@@ -96,24 +126,19 @@ public class ReplaceAnyParams extends ParameterizedAnalyzerRule<LogicalPlan, Ana
         return shape && e.children().stream().anyMatch(AnyParam.class::isInstance);
     }
 
-    /** Marks the "Any" parameters of the supported conditions under a {@code NOT}, so that they aren't replaced. */
-    private static Expression reasonUnderNot(Not not) {
-        return not.transformDown(e -> {
-            if (isSupportedCondition(e) == false) {
-                return e;
+    /** Marks the "Any" parameters of a supported condition that is under a {@code NOT}, so that they aren't replaced. */
+    private static Expression reasonUnderNot(Expression condition) {
+        boolean changed = false;
+        List<Expression> children = new ArrayList<>(condition.children().size());
+        for (Expression child : condition.children()) {
+            if (child instanceof AnyParam any && any.reason() == null) {
+                children.add(any.withReason(UNDER_NOT));
+                changed = true;
+            } else {
+                children.add(child);
             }
-            boolean changed = false;
-            List<Expression> children = new ArrayList<>(e.children().size());
-            for (Expression child : e.children()) {
-                if (child instanceof AnyParam any && any.reason() == null) {
-                    children.add(any.withReason(UNDER_NOT));
-                    changed = true;
-                } else {
-                    children.add(child);
-                }
-            }
-            return changed ? e.replaceChildren(children) : e;
-        });
+        }
+        return changed ? condition.replaceChildren(children) : condition;
     }
 
     private Expression replace(Expression e, Configuration configuration) {

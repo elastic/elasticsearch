@@ -10,19 +10,33 @@ package org.elasticsearch.xpack.esql.columnar;
 import org.apache.lucene.tests.util.LuceneTestCase.SuppressCodecs;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.support.WriteRequest;
+import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.engine.Engine;
+import org.elasticsearch.index.query.SearchExecutionContext;
+import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.action.AbstractEsqlIntegTestCase;
 import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.elasticsearch.xpack.esql.stats.SearchContextStats;
+import org.elasticsearch.xpack.esql.stats.SearchStats;
 import org.junit.Before;
 
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Random;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
@@ -102,6 +116,8 @@ public class ColumnarLongEsqlIT extends AbstractEsqlIntegTestCase {
             | STATS s = SUM(l), c = COUNT(l), mn = MIN(l), mx = MAX(l), n = COUNT(*) BY k
             | SORT k
             | LIMIT 100""");
+        assertSameResults("| STATS mn = MIN(l), mx = MAX(l)");
+        assertSameResults("| STATS c = COUNT(l)");
         assertSameResults("""
             | KEEP id, l
             | SORT id
@@ -129,6 +145,63 @@ public class ColumnarLongEsqlIT extends AbstractEsqlIntegTestCase {
             | STATS smn = SUM(mn), smx = SUM(mx) BY k
             | SORT k
             | LIMIT 100""");
+    }
+
+    /** The column's skip index gives the field's exact bounds and whether it's single-valued. */
+    public void testSearchStats() throws IOException {
+        assertAcked(
+            prepareCreate(WITH_CODEC).setSettings(
+                Settings.builder()
+                    .put(IndexSettings.MODE.getKey(), randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR).getName())
+                    .put(IndexSettings.BINARY_NUMERIC_DOC_VALUES_ENABLED_SETTING.getKey(), true)
+                    .put("index.number_of_shards", 1)
+                    .put("index.number_of_replicas", 0)
+            ).setMapping("@timestamp", "type=date", "l", "type=long,index=false")
+        );
+        final List<Long> values = new ArrayList<>();
+        for (int segment = between(1, 3); segment > 0; segment--) {
+            final BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+            for (int doc = between(1, 50); doc > 0; doc--) {
+                values.add(randomLongBetween(-100, 100));
+                bulk.add(prepareIndex(WITH_CODEC).setSource("@timestamp", "2024-01-01T00:00:00Z", "l", values.getLast()));
+            }
+            assertNoFailures(bulk.get());
+        }
+        assertSearchStats(values, true);
+
+        // One document with two values, alone in its segment
+        values.addAll(List.of(-200L, 200L));
+        prepareIndex(WITH_CODEC).setSource("@timestamp", "2024-01-01T00:00:00Z", "l", List.of(-200L, 200L))
+            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            .get();
+        assertSearchStats(values, false);
+    }
+
+    private void assertSearchStats(List<Long> values, boolean singleValued) throws IOException {
+        final String node = internalCluster().nodesInclude(WITH_CODEC).iterator().next();
+        final IndexService indexService = internalCluster().getInstance(IndicesService.class, node)
+            .indexServiceSafe(resolveIndex(WITH_CODEC));
+        try (Engine.Searcher searcher = indexService.getShard(0).acquireExternalSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
+            final SearchExecutionContext context = indexService.newSearchExecutionContext(
+                0,
+                0,
+                searcher,
+                () -> 0L,
+                null,
+                Map.of(),
+                null,
+                null
+            );
+            final SearchStats stats = SearchContextStats.fromShards(
+                List.of(new EsPhysicalOperationProviders.DefaultShardContext(0, () -> {}, context, AliasFilter.EMPTY))
+            );
+            final FieldAttribute.FieldName field = new FieldAttribute.FieldName("l");
+            assertEquals(
+                new SearchStats.ExactMinMax(true, Collections.min(values), Collections.max(values), DataType.LONG),
+                stats.exactMinMax(field)
+            );
+            assertEquals(singleValued, stats.isSingleValue(field));
+        }
     }
 
     private static String source(int doc, boolean singleValued) {

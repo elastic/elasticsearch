@@ -10,6 +10,7 @@
 package org.elasticsearch.reindex;
 
 import org.elasticsearch.Version;
+import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ProjectState;
 import org.elasticsearch.cluster.metadata.AliasMetadata;
@@ -27,6 +28,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.reindex.AbstractAsyncBulkByPaginatedSearchActionTestCase;
 import org.elasticsearch.index.reindex.BulkByPaginatedSearchResponse;
 import org.elasticsearch.index.reindex.ReindexRequest;
@@ -94,7 +96,7 @@ public class ReindexIdTests extends AbstractAsyncBulkByPaginatedSearchActionTest
 
     /**
      * A data stream that is marked for lazy rollover is rolled over by the first bulk request, so the documents are written to a
-     * backing index created from the template and the current write index does not matter.
+     * backing index created from the template and the index mode of the current write index does not matter.
      */
     public void testDataStreamAwaitingLazyRolloverUsesTemplateMode() throws Exception {
         assertThat(action(stateWithDataStream(standardSettings(), tsdbSettings(), true)).buildRequest(doc()).getId(), nullValue());
@@ -102,6 +104,36 @@ public class ReindexIdTests extends AbstractAsyncBulkByPaginatedSearchActionTest
             action(stateWithDataStream(tsdbSettings(), standardSettings(), true)).buildRequest(doc()).getId(),
             equalTo(doc().getId())
         );
+    }
+
+    /**
+     * Bulk checks the slice of every document against the current write index before it rolls a data stream over, and rejects the
+     * request without rolling over if that check fails. So unlike the index mode, the slice decision follows the current write index
+     * of a data stream that is marked for lazy rollover, and not the template.
+     */
+    public void testDataStreamAwaitingLazyRolloverUsesWriteIndexSliceSetting() throws Exception {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        final boolean lazyRollover = randomBoolean();
+
+        IndexRequest kept = copySliceMetadata(stateWithDataStream(sliceSettings(true), sliceSettings(false), lazyRollover));
+        assertThat(kept.routing(), equalTo("tenant-a"));
+        assertTrue(kept.isRoutingFromSlice());
+
+        IndexRequest dropped = copySliceMetadata(stateWithDataStream(sliceSettings(false), sliceSettings(true), lazyRollover));
+        assertThat(dropped.routing(), nullValue());
+        assertFalse(dropped.isRoutingFromSlice());
+    }
+
+    /**
+     * The index request for a hit that was read from a slice of a slice-enabled source index, after reindex copied its metadata.
+     */
+    private IndexRequest copySliceMetadata(ProjectState state) {
+        IndexRequest index = new IndexRequest();
+        action(state).copyMetadata(
+            AbstractAsyncBulkByPaginatedSearchAction.wrap(index),
+            doc().setRouting("tenant-a").setRoutingFromSlice(true)
+        );
+        return index;
     }
 
     public void testConversionErrorContainsDocId() {
@@ -260,6 +292,10 @@ public class ReindexIdTests extends AbstractAsyncBulkByPaginatedSearchActionTest
         return Settings.builder()
             .put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES)
             .put(IndexMetadata.INDEX_ROUTING_PATH.getKey(), "foo");
+    }
+
+    private Settings.Builder sliceSettings(boolean enabled) {
+        return Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), enabled);
     }
 
     private PaginatedHitSource.BasicHit doc() {

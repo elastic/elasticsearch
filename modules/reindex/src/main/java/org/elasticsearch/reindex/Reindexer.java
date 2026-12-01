@@ -1046,27 +1046,32 @@ public class Reindexer {
             );
             ProjectMetadata projectMetadata = state.metadata();
             String destination = request.getDestination().index();
-            IndexMetadata destinationMetadata = destinationWriteIndexMetadata(projectMetadata, destination);
-            this.destinationIndexIdMapper = destinationIndexMode(projectMetadata, destination, destinationMetadata)
-                .idTransformerForReindex();
+            IndexAbstraction target = projectMetadata.getIndicesLookup().get(destination);
+            IndexMetadata writeIndexMetadata = writeIndexMetadata(projectMetadata, target);
+            // The first bulk request rolls a data stream that is marked for lazy rollover over before it writes, so the documents land
+            // in a backing index that is created from the current template and not in the write index that exists now. The id has to
+            // suit that new index, so the index mode comes from the template.
+            boolean awaitingLazyRollover = target instanceof DataStream dataStream && dataStream.rolloverOnWrite();
+            this.destinationIndexIdMapper = destinationIndexMode(
+                projectMetadata,
+                destination,
+                awaitingLazyRollover ? null : writeIndexMetadata
+            ).idTransformerForReindex();
+            // The slice decision stays with the current write index even then, because bulk checks the slice of every document against
+            // it before it rolls the data stream over. A request that fails that check is rejected without rolling over, so it would
+            // fail the same way on every retry.
             this.destinationSliceEnabled = SliceIndexing.SLICE_FEATURE_FLAG.isEnabled()
-                && destinationSliceEnabled(projectMetadata, destination, destinationMetadata);
+                && destinationSliceEnabled(projectMetadata, destination, writeIndexMetadata);
         }
 
         /**
-         * The metadata of the index that writes to the destination land in, so that an alias or a data stream is judged by its write
-         * index rather than by its own name. Returns {@code null} when that index does not exist yet and will be created from the
+         * The metadata of the index that writes to the destination currently go to, so that an alias or a data stream is judged by its
+         * write index rather than by its own name. Returns {@code null} when there is no such index yet and it will be created from the
          * templates matching the destination, in which case the caller reads the template settings instead.
          */
         @Nullable
-        private static IndexMetadata destinationWriteIndexMetadata(ProjectMetadata projectMetadata, String destination) {
-            IndexAbstraction target = projectMetadata.getIndicesLookup().get(destination);
+        private static IndexMetadata writeIndexMetadata(ProjectMetadata projectMetadata, @Nullable IndexAbstraction target) {
             if (target == null) {
-                return null;
-            }
-            if (target instanceof DataStream dataStream && dataStream.rolloverOnWrite()) {
-                // The first bulk request rolls the data stream over before it writes, so the documents land in a backing index that
-                // is created from the current template and not in the write index that exists now.
                 return null;
             }
             Index writeIndex = target.getWriteIndex();

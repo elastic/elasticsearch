@@ -203,31 +203,19 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                 return;
             }
 
-            // Moves that are already applied, because the simulation started the shards, let the next pass decide with their effect
-            // in place, so each pass makes the changes of the highest-priority kind that has any and the next one starts again from the
-            // top: moves of shards that cannot remain, then one move of a not-preferred shard, then one rebalancing move. This goes on
-            // until nothing more can be changed or the simulation says to stop. Otherwise there is a single pass, which a simulation
-            // that leaves the shards in flight ends at its first change.
-            while (true) {
-                final boolean moved = balancer.moveShards();
-                shardMoved |= moved;
-                if (moved) {
-                    if (balancer.shouldContinue() == false) {
-                        break;
-                    }
-                    if (balancer.movesHaveBeenApplied()) {
-                        continue;
-                    }
+            // A pass makes the moves of shards that cannot remain, then one move of a not-preferred shard, and only if there were none
+            // of those, one rebalancing move. When the simulation has started the shards, those moves are already applied and the next
+            // pass decides with their effect in place, so it goes on until a pass applies nothing or the simulation says to stop.
+            // Otherwise the moves are in flight, so there is a single pass, which a simulation that leaves them there ends at its first
+            // change. A throttled rebalance only changes the weight model, so it applies nothing and ends the passes.
+            int movesAppliedBefore;
+            do {
+                movesAppliedBefore = balancer.movesApplied();
+                shardMoved |= balancer.moveShards();
+                if (balancer.movesApplied() == movesAppliedBefore && balancer.shouldContinue()) {
+                    shardBalanced |= balancer.balance();
                 }
-                final int movesAppliedBefore = balancer.movesApplied();
-                final boolean balanced = balancer.balance();
-                shardBalanced |= balanced;
-                // A throttled rebalance only changes the weight model, so start another pass only if this one applied a move
-                if (balanced && balancer.movesApplied() > movesAppliedBefore && balancer.shouldContinue()) {
-                    continue;
-                }
-                break;
-            }
+            } while (balancer.movesApplied() > movesAppliedBefore && balancer.shouldContinue());
         } finally {
             if (logger.isDebugEnabled()) {
                 logger.debug(

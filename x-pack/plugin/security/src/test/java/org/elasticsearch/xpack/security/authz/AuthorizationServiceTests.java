@@ -2515,108 +2515,23 @@ public class AuthorizationServiceTests extends ESTestCase {
         verifyNoMoreInteractions(auditTrail);
     }
 
-    public void testRolloverWithBodyAliasWithMorePermissionsThanTheTargetIsDenied() {
-        RolloverRequest request = new RolloverRequest("a", null);
-        request.getCreateIndexRequest().alias(new Alias("view-x"));
-        mockMetadataWithIndex("a");
-        // the role can manage the target and manage and read through the alias, but it can't read the target, so the alias must not
-        // be attached to it (documents written through the rollover target would become readable through the alias)
-        RoleDescriptor role = new RoleDescriptor(
-            "a_manage_view_read",
-            null,
-            new IndicesPrivileges[] {
-                IndicesPrivileges.builder().indices("a").privileges("manage").build(),
-                IndicesPrivileges.builder().indices("view-*").privileges("read", "manage").build() },
-            null
-        );
-        final Authentication authentication = createAuthentication(new User("test user", "a_manage_view_read"));
-        roleMap.put("a_manage_view_read", role);
-        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
-
-        final ElasticsearchSecurityException e = expectThrows(
-            ElasticsearchSecurityException.class,
-            () -> authorize(authentication, RolloverAction.NAME, request)
-        );
-        assertThat(
-            e,
-            throwableWithMessage(
-                containsString("Adding an alias is not allowed when the alias has more permissions than any of the indices")
-            )
-        );
-        verify(auditTrail).accessGranted(
-            eq(requestId),
-            eq(authentication),
-            eq(RolloverAction.NAME),
-            eq(request),
-            authzInfoRoles(new String[] { role.getName() })
-        );
-        verify(auditTrail).accessGranted(
-            eq(requestId),
-            eq(authentication),
-            eq("indices:admin/aliases"),
-            requestWithIndices("a", "view-x"),
-            authzInfoRoles(new String[] { role.getName() })
-        );
-        verify(auditTrail).accessDenied(
-            eq(requestId),
-            eq(authentication),
-            eq(RolloverAction.NAME),
-            eq(request),
-            authzInfoRoles(new String[] { role.getName() })
-        );
-        verifyNoMoreInteractions(auditTrail);
-    }
-
-    public void testResizeWithBodyAliasWithMorePermissionsThanTheTargetIsDenied() {
+    public void testResizeWithWildcardInBodyAliasNameIsAuthorizedAsALiteralName() {
         ResizeRequest request = newResizeRequest("a", "b");
-        request.getTargetIndexRequest().alias(new Alias("view-x"));
+        request.getTargetIndexRequest().alias(new Alias("a2*"));
         mockMetadataWithIndex("a");
-        // the role can manage the source and the target, and manage and read through the alias, but it can't read the source or the
-        // target, so the alias must not be attached to the target (which holds a copy of the source documents)
         RoleDescriptor role = new RoleDescriptor(
-            "ab_manage_view_read",
+            "ab_a2_all",
             null,
-            new IndicesPrivileges[] {
-                IndicesPrivileges.builder().indices("a", "b").privileges("manage").build(),
-                IndicesPrivileges.builder().indices("view-*").privileges("read", "manage").build() },
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a", "b", "a2*").privileges("all").build() },
             null
         );
-        final Authentication authentication = createAuthentication(new User("test user", "ab_manage_view_read"));
-        roleMap.put("ab_manage_view_read", role);
-        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+        final Authentication authentication = createAuthentication(new User("test user", "ab_a2_all"));
+        roleMap.put("ab_a2_all", role);
+        AuditUtil.getOrGenerateRequestId(threadContext);
 
-        final ElasticsearchSecurityException e = expectThrows(
-            ElasticsearchSecurityException.class,
-            () -> authorize(authentication, TransportResizeAction.TYPE.name(), request)
-        );
-        assertThat(
-            e,
-            throwableWithMessage(
-                containsString("Adding an alias is not allowed when the alias has more permissions than any of the indices")
-            )
-        );
-        verify(auditTrail).accessGranted(
-            eq(requestId),
-            eq(authentication),
-            eq(TransportResizeAction.TYPE.name()),
-            eq(request),
-            authzInfoRoles(new String[] { role.getName() })
-        );
-        verify(auditTrail).accessGranted(
-            eq(requestId),
-            eq(authentication),
-            eq("indices:admin/aliases"),
-            requestWithIndices("b", "view-x"),
-            authzInfoRoles(new String[] { role.getName() })
-        );
-        verify(auditTrail).accessDenied(
-            eq(requestId),
-            eq(authentication),
-            eq(TransportResizeAction.TYPE.name()),
-            eq(request),
-            authzInfoRoles(new String[] { role.getName() })
-        );
-        verifyNoMoreInteractions(auditTrail);
+        // A wildcard is not valid in an alias name, which is reported when the index is created. Authorization must treat the
+        // already resolved name as a literal one, and not trip the assertion that a request which expands wildcards has none left.
+        authorize(authentication, TransportResizeAction.TYPE.name(), request);
     }
 
     public void testResizeWithoutAliasSkipsAliasAuthorization() {

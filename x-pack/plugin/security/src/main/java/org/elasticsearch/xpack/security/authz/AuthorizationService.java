@@ -883,11 +883,11 @@ public class AuthorizationService {
      *   <li>an explicitly named rollover index is authorized for {@code indices:admin/create}</li>
      *   <li>when the request adds body aliases, those aliases, the rollover target or resize destination, and any explicit rollover
      *   index are authorized for {@code indices:admin/aliases}</li>
-     *   <li>the caller's permissions on each body alias must be a subset of their permissions on the rollover target or resize
-     *   destination. Resize copies source documents into the destination, and rollover directs future writes to the new index.</li>
      * </ul>
-     * The resize target index name itself is not authorized for {@code indices:admin/create}, because that would also deny resizes
-     * that are allowed today. Requests that add no names are not affected.
+     * Whether the body aliases give access to more than the caller has on the rollover target or resize destination is checked by the
+     * request interceptors that run afterwards, as for the aliases API. The resize target index name itself is not authorized for
+     * {@code indices:admin/create}, because that would also deny resizes that are allowed today. Requests that add no names are not
+     * affected.
      */
     private void authorizeRolloverOrResizeNames(
         final RequestInfo requestInfo,
@@ -901,25 +901,25 @@ public class AuthorizationService {
         final TransportRequest request = requestInfo.getRequest();
         final Set<Alias> requestAliases;
         final String explicitRolloverIndex;
-        // Compare body alias privileges with the rollover alias or the resize destination index.
-        final String aliasPermissionTarget;
+        // the index that the body aliases are attached to: the rollover alias, or the resize destination index
+        final String aliasTarget;
         if (request instanceof RolloverRequest rolloverRequest) {
             requestAliases = rolloverRequest.getCreateIndexRequest().aliases();
             explicitRolloverIndex = rolloverRequest.getNewIndexName() == null
                 ? null
                 : IndexNameExpressionResolver.resolveDateMathExpression(rolloverRequest.getNewIndexName());
-            aliasPermissionTarget = IndexNameExpressionResolver.resolveDateMathExpression(rolloverRequest.getRolloverTarget());
+            aliasTarget = IndexNameExpressionResolver.resolveDateMathExpression(rolloverRequest.getRolloverTarget());
         } else if (request instanceof ResizeRequest resizeRequest) {
             requestAliases = resizeRequest.getTargetIndexRequest().aliases();
             explicitRolloverIndex = null;
-            aliasPermissionTarget = IndexNameExpressionResolver.resolveDateMathExpression(resizeRequest.getTargetIndexRequest().index());
+            aliasTarget = IndexNameExpressionResolver.resolveDateMathExpression(resizeRequest.getTargetIndexRequest().index());
         } else {
             throw new IllegalStateException(
                 "unexpected request type [" + request.getClass() + "] for action [" + requestInfo.getAction() + "]"
             );
         }
         if (requestAliases.isEmpty() && explicitRolloverIndex == null) {
-            runRequestInterceptors(requestInfo, authzInfo, authorizationEngine, listener);
+            runRequestInterceptors(requestInfo, authzInfo, authzEngine, listener);
             return;
         }
 
@@ -941,15 +941,12 @@ public class AuthorizationService {
             );
         }
         if (requestAliases.isEmpty() == false) {
-            final List<String> aliasNames = requestAliases.stream()
-                .map(alias -> IndexNameExpressionResolver.resolveDateMathExpression(alias.name()))
-                .toList();
             final List<String> checkedNames = new ArrayList<>();
-            checkedNames.add(aliasPermissionTarget);
+            checkedNames.add(aliasTarget);
             if (explicitRolloverIndex != null) {
                 checkedNames.add(explicitRolloverIndex);
             }
-            checkedNames.addAll(aliasNames);
+            requestAliases.forEach(alias -> checkedNames.add(IndexNameExpressionResolver.resolveDateMathExpression(alias.name())));
             checks = checks.<Void>andThen(
                 next -> authorizeAdditionalNames(
                     requestInfo,
@@ -962,20 +959,9 @@ public class AuthorizationService {
                     projectMetadata,
                     next
                 )
-            )
-                .andThen(
-                    next -> validateAliasPermissionsAreSubset(
-                        requestInfo,
-                        requestId,
-                        authzInfo,
-                        authzEngine,
-                        aliasPermissionTarget,
-                        aliasNames,
-                        next
-                    )
-                );
+            );
         }
-        checks.<Void>andThen(next -> runRequestInterceptors(requestInfo, authzInfo, authorizationEngine, next)).addListener(listener);
+        checks.<Void>andThen(next -> runRequestInterceptors(requestInfo, authzInfo, authzEngine, next)).addListener(listener);
         start.onResponse(null);
     }
 
@@ -996,7 +982,8 @@ public class AuthorizationService {
     ) {
         final RequestInfo additionalRequestInfo = new RequestInfo(
             requestInfo.getAuthentication(),
-            new SecondaryAuthorizationRequest((IndicesRequest) requestInfo.getRequest(), names.toArray(String[]::new)),
+            // the names have been resolved already, so a wildcard in one of them is a literal name that is not valid for authorization
+            new SecondaryAuthorizationRequest(names.toArray(String[]::new), IndicesOptions.strictNoExpandForbidClosed()),
             action.name(),
             authzContext
         );
@@ -1018,44 +1005,6 @@ public class AuthorizationService {
                     threadContext
                 )
             );
-    }
-
-    /**
-     * Checks, as the aliases API does when adding an alias, that the permissions the caller has on each alias are a subset of their
-     * permissions on {@code index}, so that an alias cannot expose the index's data to more than the caller could access directly.
-     */
-    private void validateAliasPermissionsAreSubset(
-        final RequestInfo requestInfo,
-        final String requestId,
-        final AuthorizationInfo authzInfo,
-        final AuthorizationEngine authzEngine,
-        final String index,
-        final List<String> aliasNames,
-        final ActionListener<Void> listener
-    ) {
-        authzEngine.validateIndexPermissionsAreSubset(
-            requestInfo,
-            authzInfo,
-            Map.of(index, aliasNames),
-            wrapPreservingContext(ActionListener.wrap(authzResult -> {
-                if (authzResult.isGranted()) {
-                    // do not audit success again
-                    listener.onResponse(null);
-                } else {
-                    auditTrailService.get()
-                        .accessDenied(
-                            requestId,
-                            requestInfo.getAuthentication(),
-                            requestInfo.getAction(),
-                            requestInfo.getRequest(),
-                            authzInfo
-                        );
-                    listener.onFailure(
-                        authorizationError("Adding an alias is not allowed when the alias has more permissions than any of the indices")
-                    );
-                }
-            }, listener::onFailure), threadContext)
-        );
     }
 
     /**
@@ -1623,12 +1572,16 @@ public class AuthorizationService {
      */
     private static class SecondaryAuthorizationRequest extends AbstractTransportRequest implements IndicesRequest {
 
-        private final IndicesRequest delegate;
         private final String[] names;
+        private final IndicesOptions indicesOptions;
 
         SecondaryAuthorizationRequest(IndicesRequest delegate, String[] names) {
-            this.delegate = delegate;
+            this(names, delegate.indicesOptions());
+        }
+
+        SecondaryAuthorizationRequest(String[] names, IndicesOptions indicesOptions) {
             this.names = names;
+            this.indicesOptions = indicesOptions;
         }
 
         @Override
@@ -1638,7 +1591,7 @@ public class AuthorizationService {
 
         @Override
         public IndicesOptions indicesOptions() {
-            return delegate.indicesOptions();
+            return indicesOptions;
         }
 
         @Override

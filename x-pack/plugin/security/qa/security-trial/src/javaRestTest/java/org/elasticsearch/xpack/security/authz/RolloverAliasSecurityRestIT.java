@@ -59,6 +59,49 @@ public class RolloverAliasSecurityRestIT extends SecurityOnTrialLicenseRestTestC
         assertOK(performRequestAsUser("my_user", inNamespaceIndex));
     }
 
+    public void testRolloverCannotAttachAliasWithMorePermissionsThanTheTarget() throws IOException {
+        // the role can manage the rollover target but not read it, and read and manage view-* aliases
+        upsertRole("""
+            {"indices":[
+              {"names":["my-*"],"privileges":["manage"]},
+              {"names":["view-*"],"privileges":["read","manage"]}
+            ]}""", "view_role");
+        createUser("view_user", PASSWORD, List.of("view_role"));
+        createWriteAliasIndex("my-index-000001", "my-alias");
+
+        // the alias would give the user read access to the documents that are written through the rollover target, which the same
+        // alias addition through _aliases refuses
+        final Request attachAlias = rolloverRequest("my-alias", null, """
+            {"aliases":{"view-x":{}}}""");
+        final ResponseException e = expectThrows(ResponseException.class, () -> performRequestAsUser("view_user", attachAlias));
+        assertEquals(403, e.getResponse().getStatusLine().getStatusCode());
+        assertThat(e.getMessage(), containsString("Adding an alias is not allowed when the alias has more permissions"));
+    }
+
+    public void testRolloverCannotAttachAliasWhenTheTargetHasDls() throws IOException {
+        // the role has document level security on my-*, but not on the view-* aliases
+        upsertRole("""
+            {"indices":[
+              {"names":["my-*"],"privileges":["manage","read"],"query":"{\\"match_all\\": {}}"},
+              {"names":["view-*"],"privileges":["manage","read"]}
+            ]}""", "dls_role");
+        createUser("dls_user", PASSWORD, List.of("dls_role"));
+        createWriteAliasIndex("my-index-000001", "my-alias");
+
+        // an alias without the restriction would expose the documents written through the rollover target unfiltered
+        final Request attachAlias = rolloverRequest("my-alias", null, """
+            {"aliases":{"view-x":{}}}""");
+        final ResponseException e = expectThrows(ResponseException.class, () -> performRequestAsUser("dls_user", attachAlias));
+        assertEquals(400, e.getResponse().getStatusLine().getStatusCode());
+        assertThat(
+            e.getMessage(),
+            containsString("Alias requests are not allowed for users who have field or document level security enabled")
+        );
+
+        // a rollover without body aliases still works
+        assertOK(performRequestAsUser("dls_user", rolloverRequest("my-alias", null, null)));
+    }
+
     private void createNamespaceScopedUser() throws IOException {
         upsertRole("""
             {"indices":[{"names":["my-*"],"privileges":["manage"]}]}""", "my_role");

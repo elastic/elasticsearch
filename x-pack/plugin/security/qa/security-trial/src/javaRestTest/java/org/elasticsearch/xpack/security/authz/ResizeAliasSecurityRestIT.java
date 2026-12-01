@@ -28,15 +28,11 @@ public class ResizeAliasSecurityRestIT extends SecurityOnTrialLicenseRestTestCas
 
     private static final SecureString PASSWORD = new SecureString("resize-test-password".toCharArray());
 
-    public void testCloneCannotAttachRestrictedOrOutOfNamespaceAlias() throws IOException {
+    public void testCloneCannotAttachOutOfNamespaceAlias() throws IOException {
         upsertRole("""
             {"indices":[{"names":["my-*"],"privileges":["manage","write"]}]}""", "my_role");
         createUser("my_user", PASSWORD, List.of("my_role"));
-        assertOK(adminClient().performRequest(new Request("PUT", "/my-source")));
-        final Request blockWrites = new Request("PUT", "/my-source/_settings");
-        blockWrites.setJsonEntity("""
-            {"index.blocks.write":true}""");
-        assertOK(adminClient().performRequest(blockWrites));
+        createWriteBlockedSourceIndex();
 
         for (String alias : List.of("other-alias", "unrelated-alias")) {
             final Request clone = cloneRequest("my-copy-denied", Strings.format("""
@@ -61,11 +57,7 @@ public class ResizeAliasSecurityRestIT extends SecurityOnTrialLicenseRestTestCas
               {"names":["view-*"],"privileges":["read","manage"]}
             ]}""", "view_role");
         createUser("view_user", PASSWORD, List.of("view_role"));
-        assertOK(adminClient().performRequest(new Request("PUT", "/my-source")));
-        final Request blockWrites = new Request("PUT", "/my-source/_settings");
-        blockWrites.setJsonEntity("""
-            {"index.blocks.write":true}""");
-        assertOK(adminClient().performRequest(blockWrites));
+        createWriteBlockedSourceIndex();
 
         // attaching the alias would let the user read the copied documents, which the same alias addition through _aliases refuses
         final ResponseException e = expectThrows(
@@ -77,6 +69,35 @@ public class ResizeAliasSecurityRestIT extends SecurityOnTrialLicenseRestTestCas
         assertThat(e.getMessage(), containsString("Adding an alias is not allowed when the alias has more permissions"));
         // the denied clone must not have created the index
         expectThrows(ResponseException.class, () -> adminClient().performRequest(new Request("GET", "/my-copy")));
+    }
+
+    public void testCloneCannotAttachRestrictedAliasWithABroadRole() throws IOException {
+        // the role pattern matches every name, but the role does not grant access to restricted (system) indices
+        upsertRole("""
+            {"indices":[{"names":["*"],"privileges":["manage","write"]}]}""", "wide_role");
+        createUser("wide_user", PASSWORD, List.of("wide_role"));
+        createWriteBlockedSourceIndex();
+
+        // an ordinary alias name is allowed, which shows that the pattern matches the alias
+        assertOK(performRequestAsUser("wide_user", cloneRequest("my-copy-visible", """
+            {"aliases":{"visible-alias":{}}}""")));
+
+        // a restricted name is denied although the role pattern matches it
+        final Request clone = cloneRequest("my-copy-restricted", """
+            {"aliases":{".security-99-alias":{}}}""");
+        final ResponseException e = expectThrows(ResponseException.class, () -> performRequestAsUser("wide_user", clone));
+        assertEquals(403, e.getResponse().getStatusLine().getStatusCode());
+        assertThat(e.getMessage(), containsString("action [indices:admin/aliases] is unauthorized"));
+        // the denied clone must not have created the index
+        expectThrows(ResponseException.class, () -> adminClient().performRequest(new Request("GET", "/my-copy-restricted")));
+    }
+
+    private void createWriteBlockedSourceIndex() throws IOException {
+        assertOK(adminClient().performRequest(new Request("PUT", "/my-source")));
+        final Request blockWrites = new Request("PUT", "/my-source/_settings");
+        blockWrites.setJsonEntity("""
+            {"index.blocks.write":true}""");
+        assertOK(adminClient().performRequest(blockWrites));
     }
 
     private static Request cloneRequest(String target, String body) {

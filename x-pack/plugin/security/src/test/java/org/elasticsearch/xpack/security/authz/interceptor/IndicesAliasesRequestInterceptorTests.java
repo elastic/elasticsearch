@@ -8,8 +8,14 @@ package org.elasticsearch.xpack.security.authz.interceptor;
 
 import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.admin.indices.alias.Alias;
 import org.elasticsearch.action.admin.indices.alias.IndicesAliasesRequest;
 import org.elasticsearch.action.admin.indices.alias.TransportIndicesAliasesAction;
+import org.elasticsearch.action.admin.indices.rollover.RolloverAction;
+import org.elasticsearch.action.admin.indices.rollover.RolloverRequest;
+import org.elasticsearch.action.admin.indices.shrink.ResizeRequest;
+import org.elasticsearch.action.admin.indices.shrink.ResizeType;
+import org.elasticsearch.action.admin.indices.shrink.TransportResizeAction;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.bytes.BytesArray;
@@ -18,7 +24,9 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.license.MockLicenseState;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.transport.TransportRequest;
 import org.elasticsearch.xpack.core.XPackSettings;
 import org.elasticsearch.xpack.core.security.SecurityContext;
 import org.elasticsearch.xpack.core.security.authc.Authentication;
@@ -34,18 +42,23 @@ import org.elasticsearch.xpack.core.security.authz.permission.FieldPermissions;
 import org.elasticsearch.xpack.core.security.authz.permission.FieldPermissionsDefinition;
 import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.security.Security;
+import org.elasticsearch.xpack.security.audit.AuditTrail;
 import org.elasticsearch.xpack.security.audit.AuditTrailService;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 import static org.elasticsearch.test.ActionListenerUtils.anyActionListener;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 public class IndicesAliasesRequestInterceptorTests extends ESTestCase {
@@ -62,6 +75,184 @@ public class IndicesAliasesRequestInterceptorTests extends ESTestCase {
             false,
             "Adding an alias is not allowed when the alias has more permissions than any of the indices"
         );
+    }
+
+    public void testRolloverWithBodyAliasesIsRejectedWhenTheTargetHasDlsOrFls() {
+        assertDlsFlsRejection(rolloverRequest("view-x"), RolloverAction.NAME, "my-alias");
+    }
+
+    public void testRolloverWithoutBodyAliasesIsNotChecked() {
+        assertNotChecked(rolloverRequest(null), RolloverAction.NAME, "my-alias");
+    }
+
+    public void testRolloverWithBodyAliasesIsAllowedWhenTheTargetHasNoDlsOrFls() {
+        final AuthorizationEngine engine = mock(AuthorizationEngine.class);
+        intercept(rolloverRequest("view-x"), RolloverAction.NAME, "my-alias", true, false, AuthorizationResult.granted(), engine, null);
+        verifyAliasPermissionsChecked(engine, Map.of("my-alias", List.of("view-x")));
+    }
+
+    public void testRolloverWithBodyAliasesIsAllowedWhenTheDlsFlsFeatureIsDisabled() {
+        final AuthorizationEngine engine = mock(AuthorizationEngine.class);
+        intercept(rolloverRequest("view-x"), RolloverAction.NAME, "my-alias", false, true, AuthorizationResult.granted(), engine, null);
+        verifyAliasPermissionsChecked(engine, Map.of("my-alias", List.of("view-x")));
+    }
+
+    public void testRolloverWithBodyAliasWithMorePermissionsThanTheTargetIsRejectedAndAudited() {
+        assertAliasWithMorePermissionsIsRejectedAndAudited(rolloverRequest("view-x"), RolloverAction.NAME, "my-alias");
+    }
+
+    public void testRolloverAliasPermissionsAreCheckedForTheResolvedDateMathAliasName() {
+        assertDateMathAliasIsResolved(rolloverRequest("<view-{now/d}>"), RolloverAction.NAME, "my-alias");
+    }
+
+    public void testResizeWithoutBodyAliasesIsNotChecked() {
+        assertNotChecked(resizeRequest(null), TransportResizeAction.TYPE.name(), "target");
+    }
+
+    public void testResizeWithBodyAliasesIsAllowedWhenTheirPermissionsAreWithinTheTargets() {
+        final AuthorizationEngine engine = mock(AuthorizationEngine.class);
+        intercept(
+            resizeRequest("view-x"),
+            TransportResizeAction.TYPE.name(),
+            "target",
+            true,
+            false,
+            AuthorizationResult.granted(),
+            engine,
+            null
+        );
+        verifyAliasPermissionsChecked(engine, Map.of("target", List.of("view-x")));
+    }
+
+    public void testResizeWithBodyAliasWithMorePermissionsThanTheTargetIsRejectedAndAudited() {
+        assertAliasWithMorePermissionsIsRejectedAndAudited(resizeRequest("view-x"), TransportResizeAction.TYPE.name(), "target");
+    }
+
+    public void testResizeAliasPermissionsAreCheckedForTheResolvedDateMathAliasName() {
+        assertDateMathAliasIsResolved(resizeRequest("<view-{now/d}>"), TransportResizeAction.TYPE.name(), "target");
+    }
+
+    private void assertDlsFlsRejection(TransportRequest request, String action, String index) {
+        final ElasticsearchSecurityException e = expectThrows(
+            ElasticsearchSecurityException.class,
+            () -> intercept(request, action, index, true, true, AuthorizationResult.granted(), mock(AuthorizationEngine.class), null)
+        );
+        assertEquals(RestStatus.BAD_REQUEST, e.status());
+        assertEquals(
+            "Alias requests are not allowed for users who have field or document level security enabled on one of the indices",
+            e.getMessage()
+        );
+    }
+
+    private void assertNotChecked(TransportRequest request, String action, String index) {
+        final AuthorizationEngine engine = mock(AuthorizationEngine.class);
+        intercept(request, action, index, true, true, AuthorizationResult.granted(), engine, null);
+        verifyNoInteractions(engine);
+    }
+
+    private void assertAliasWithMorePermissionsIsRejectedAndAudited(TransportRequest request, String action, String index) {
+        final AuthorizationEngine engine = mock(AuthorizationEngine.class);
+        final AuditTrail auditTrail = mock(AuditTrail.class);
+        final ElasticsearchSecurityException e = expectThrows(
+            ElasticsearchSecurityException.class,
+            () -> intercept(request, action, index, true, false, AuthorizationResult.deny(), engine, auditTrail)
+        );
+        assertEquals(RestStatus.FORBIDDEN, e.status());
+        assertEquals("Adding an alias is not allowed when the alias has more permissions than any of the indices", e.getMessage());
+        verifyAliasPermissionsChecked(engine, Map.of(index, List.of("view-x")));
+        verify(auditTrail).accessDenied(any(), any(), eq(action), eq(request), eq(EmptyAuthorizationInfo.INSTANCE));
+    }
+
+    private void assertDateMathAliasIsResolved(TransportRequest request, String action, String index) {
+        final AuthorizationEngine engine = mock(AuthorizationEngine.class);
+        intercept(request, action, index, true, false, AuthorizationResult.granted(), engine, null);
+        verify(engine).validateIndexPermissionsAreSubset(
+            any(),
+            eq(EmptyAuthorizationInfo.INSTANCE),
+            argThat(
+                (Map<String, List<String>> indexToAliases) -> indexToAliases.size() == 1
+                    && indexToAliases.get(index).size() == 1
+                    && indexToAliases.get(index).get(0).startsWith("view-")
+            ),
+            anyActionListener()
+        );
+    }
+
+    private static void verifyAliasPermissionsChecked(AuthorizationEngine engine, Map<String, List<String>> indexToAliases) {
+        verify(engine).validateIndexPermissionsAreSubset(
+            any(),
+            eq(EmptyAuthorizationInfo.INSTANCE),
+            eq(indexToAliases),
+            anyActionListener()
+        );
+    }
+
+    private static RolloverRequest rolloverRequest(String bodyAlias) {
+        final RolloverRequest request = new RolloverRequest("my-alias", null);
+        if (bodyAlias != null) {
+            request.getCreateIndexRequest().alias(new Alias(bodyAlias));
+        }
+        return request;
+    }
+
+    private static ResizeRequest resizeRequest(String bodyAlias) {
+        final ResizeRequest request = new ResizeRequest(
+            TEST_REQUEST_TIMEOUT,
+            TEST_REQUEST_TIMEOUT,
+            randomFrom(ResizeType.values()),
+            "source",
+            "target"
+        );
+        if (bodyAlias != null) {
+            request.getTargetIndexRequest().alias(new Alias(bodyAlias));
+        }
+        return request;
+    }
+
+    /**
+     * Intercepts the request for a caller whose first authorization pass resolved the given access control for the given index (the
+     * rollover target or the resize target index), and for whom the alias permissions check has the given result.
+     */
+    @SuppressWarnings("unchecked")
+    private void intercept(
+        TransportRequest request,
+        String action,
+        String index,
+        boolean dlsFlsFeatureEnabled,
+        boolean indexHasDlsOrFls,
+        AuthorizationResult aliasPermissionsResult,
+        AuthorizationEngine engine,
+        AuditTrail auditTrail
+    ) {
+        final ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        final IndicesAccessControl.IndexAccessControl indexAccessControl;
+        if (indexHasDlsOrFls) {
+            final boolean useFls = randomBoolean();
+            indexAccessControl = new IndicesAccessControl.IndexAccessControl(
+                useFls ? new FieldPermissions(new FieldPermissionsDefinition(new String[] { "foo" }, null)) : FieldPermissions.DEFAULT,
+                useFls ? DocumentPermissions.allowAll() : DocumentPermissions.filteredBy(Set.of(new BytesArray("{\"match_all\":{}}")))
+            );
+        } else {
+            indexAccessControl = new IndicesAccessControl.IndexAccessControl(FieldPermissions.DEFAULT, DocumentPermissions.allowAll());
+        }
+        new SecurityContext(Settings.EMPTY, threadContext).putIndicesAccessControl(
+            new IndicesAccessControl(true, Map.of(index, indexAccessControl))
+        );
+        final AuditTrailService auditTrailService = mock(AuditTrailService.class);
+        when(auditTrailService.get()).thenReturn(auditTrail != null ? auditTrail : mock(AuditTrail.class));
+        doAnswer(invocation -> {
+            ((ActionListener<AuthorizationResult>) invocation.getArgument(3)).onResponse(aliasPermissionsResult);
+            return null;
+        }).when(engine).validateIndexPermissionsAreSubset(any(), any(), anyMap(), anyActionListener());
+        final IndicesAliasesRequestInterceptor interceptor = new IndicesAliasesRequestInterceptor(
+            threadContext,
+            auditTrailService,
+            dlsFlsFeatureEnabled
+        );
+        final RequestInfo requestInfo = new RequestInfo(AuthenticationTestHelper.builder().build(), request, action, null);
+        final PlainActionFuture<Void> future = new PlainActionFuture<>();
+        interceptor.intercept(requestInfo, engine, EmptyAuthorizationInfo.INSTANCE).addListener(future);
+        future.actionGet();
     }
 
     @SuppressWarnings("unchecked")

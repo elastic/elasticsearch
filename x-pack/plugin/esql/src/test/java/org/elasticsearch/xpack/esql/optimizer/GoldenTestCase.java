@@ -28,7 +28,7 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
-import org.elasticsearch.test.junit.listeners.ReproduceInfoPrinter;
+import org.elasticsearch.test.junit.listener.ReproduceInfoPrinter;
 import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.LoadMapping;
@@ -801,7 +801,8 @@ public abstract class GoldenTestCase extends ESTestCase {
     ) {
 
         private List<Tuple<Stage, TestResult>> doTests() throws IOException {
-            EsqlStatement statement = TEST_PARSER.createStatement(esqlQuery);
+            // Golden tests are not about the warning for column names starting with _; they may use such names freely.
+            EsqlStatement statement = TEST_PARSER.createStatement(esqlQuery, false);
             // Mirror EsqlSession#execute: resolve LET named subqueries first (synchronous, local), then expand views and rewrite
             // IN subqueries into SemiJoin/AntiJoin/MarkJoin before running pre-analysis and analysis, so inner subquery
             // indices are discovered and verifier checks (e.g. unbounded SORT inside an IN subquery) fire.

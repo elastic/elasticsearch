@@ -185,6 +185,7 @@ public class EsqlSecurityIT extends ESRestTestCase {
         .user("ds_dataset_create_read_metadata_datasource", "x-pack-test-password", "ds_dataset_create_read_metadata_datasource", false)
         .user("ds_dataset_read_metadata", "x-pack-test-password", "ds_dataset_read_metadata", false)
         .user("ds_dataset_delete", "x-pack-test-password", "ds_dataset_delete", false)
+        .user("ds_dataset_manage", "x-pack-test-password", "ds_dataset_manage", false)
         .user("ds_dataset_query_no_datasource", "x-pack-test-password", "ds_dataset_query_no_datasource", false)
         .user("ds_dataset_query_dls", "x-pack-test-password", "ds_dataset_query_dls", false)
         .user("ds_dataset_query_fls", "x-pack-test-password", "ds_dataset_query_fls", false)
@@ -712,6 +713,19 @@ public class EsqlSecurityIT extends ESRestTestCase {
 
         error = expectThrows(ResponseException.class, () -> runESQLCommand("metadata1_read2", "from index-user1 | stats sum(value)"));
         assertThat(error.getMessage(), containsString("Unknown index [index-user1]"));
+        assertThat(error.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+    }
+
+    /**
+     * A named subquery that nothing references is analyzed as the user who runs the query, so it does not see an index that
+     * this user cannot read.
+     */
+    public void testUnauthorizedIndexInUnreferencedNamedSubquery() throws IOException {
+        ResponseException error = expectThrows(
+            ResponseException.class,
+            () -> runESQLCommand("user1", "LET unused = (FROM index-user2); ROW a = 1")
+        );
+        assertThat(error.getMessage(), containsString("Unknown index [index-user2]"));
         assertThat(error.getResponse().getStatusLine().getStatusCode(), equalTo(400));
     }
 
@@ -3852,6 +3866,67 @@ public class EsqlSecurityIT extends ESRestTestCase {
         assertOK(client().performRequest(delete));
     }
 
+    public void testCloseDataSourceRequiresManagePrivilege() throws IOException {
+        assumeTrue("data_sources REST API not supported by cluster", dataSourcesApiSupported());
+        ensureSecurityItDatasourcesForTests();
+        Request forbidden = new Request("POST", "/_query/data_source/" + SECURITY_IT_SHARED_DATASOURCE + "/_close");
+        setUser(forbidden, "ds_read_metadata_datasource");
+        ResponseException ex = expectThrows(ResponseException.class, () -> client().performRequest(forbidden));
+        assertThat(ex.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+        assertThat(ex.getMessage(), containsString("cluster:admin/esql/data_source/close"));
+
+        Request forbiddenEnable = new Request("POST", "/_query/data_source/" + SECURITY_IT_SHARED_DATASOURCE + "/_open");
+        setUser(forbiddenEnable, "ds_read_metadata_datasource");
+        ResponseException enableEx = expectThrows(ResponseException.class, () -> client().performRequest(forbiddenEnable));
+        assertThat(enableEx.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+        assertThat(enableEx.getMessage(), containsString("cluster:admin/esql/data_source/open"));
+
+        Request allowed = new Request("POST", "/_query/data_source/" + SECURITY_IT_SHARED_DATASOURCE + "/_close");
+        setUser(allowed, "ds_manage_datasource");
+        assertOK(client().performRequest(allowed));
+        Request reenable = new Request("POST", "/_query/data_source/" + SECURITY_IT_SHARED_DATASOURCE + "/_open");
+        setUser(reenable, "ds_manage_datasource");
+        assertOK(client().performRequest(reenable));
+    }
+
+    public void testCloseDatasetRequiresManageDatasetPrivilege() throws IOException {
+        assumeTrue("data_sources REST API not supported by cluster", dataSourcesApiSupported());
+        ensureSecurityItDatasourcesForTests();
+        final String datasetName = "security_it_ds_toggle_" + randomAlphaOfLength(6).toLowerCase(Locale.ROOT);
+        Request put = new Request("PUT", "/_query/dataset/" + datasetName);
+        XContentBuilder builder = JsonXContent.contentBuilder();
+        builder.startObject();
+        builder.field("data_source", SECURITY_IT_SHARED_DATASOURCE);
+        builder.field("resource", "s3://bucket/path/*.parquet");
+        builder.endObject();
+        put.setJsonEntity(Strings.toString(builder));
+        setUser(put, "test-admin");
+        assertOK(client().performRequest(put));
+        try {
+            Request forbidden = new Request("POST", "/_query/dataset/" + datasetName + "/_close");
+            setUser(forbidden, "ds_dataset_read_metadata");
+            ResponseException ex = expectThrows(ResponseException.class, () -> client().performRequest(forbidden));
+            assertThat(ex.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+
+            Request forbiddenEnable = new Request("POST", "/_query/dataset/" + datasetName + "/_open");
+            setUser(forbiddenEnable, "ds_dataset_read_metadata");
+            ResponseException enableEx = expectThrows(ResponseException.class, () -> client().performRequest(forbiddenEnable));
+            assertThat(enableEx.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+            assertThat(enableEx.getMessage(), containsString("indices:admin/esql/dataset/open"));
+
+            Request allowed = new Request("POST", "/_query/dataset/" + datasetName + "/_close");
+            setUser(allowed, "ds_dataset_manage");
+            assertOK(client().performRequest(allowed));
+            Request reenable = new Request("POST", "/_query/dataset/" + datasetName + "/_open");
+            setUser(reenable, "ds_dataset_manage");
+            assertOK(client().performRequest(reenable));
+        } finally {
+            Request delete = new Request("DELETE", "/_query/dataset/" + datasetName);
+            setUser(delete, "test-admin");
+            client().performRequest(delete);
+        }
+    }
+
     public void testPutDatasetForbiddenWithoutCreateDatasetPrivilege() throws IOException {
         assumeTrue("data_sources REST API not supported by cluster", dataSourcesApiSupported());
         ensureSecurityItDatasourcesForTests();
@@ -3977,6 +4052,138 @@ public class EsqlSecurityIT extends ESRestTestCase {
             setDestructiveRequiresName(null);
             deleteIndexQuietly(indexName);
         }
+    }
+
+    /**
+     * With {@code action.destructive_requires_name=true}, the production default, a wildcard close, open or delete of datasets is
+     * rejected before anything changes, as it is for indices. Security rewrites the request names to the datasets the caller may
+     * manage before the action runs, so this checks that the guard still sees the wildcard the caller sent, for a superuser and for
+     * a user who may only manage the datasets.
+     */
+    public void testWildcardDatasetToggleIsGuardedByDestructiveRequiresNameUnderSecurity() throws IOException {
+        assumeTrue("data_sources REST API not supported by cluster", dataSourcesApiSupported());
+        ensureSecurityItDatasourcesForTests();
+        final String datasetName = "security_it_ds_guard_" + randomAlphaOfLength(6).toLowerCase(Locale.ROOT);
+        Request put = new Request("PUT", "/_query/dataset/" + datasetName);
+        XContentBuilder body = JsonXContent.contentBuilder();
+        body.startObject();
+        body.field("data_source", SECURITY_IT_SHARED_DATASOURCE);
+        body.field("resource", "s3://bucket/guard/*.parquet");
+        body.endObject();
+        put.setJsonEntity(Strings.toString(body));
+        setUser(put, "test-admin");
+        assertOK(client().performRequest(put));
+        try {
+            setDestructiveRequiresName("true");
+            // Control: the same guard rejects a wildcard delete of indices under security, so the setting is in force
+            Request createControl = new Request("PUT", "/security_it_ds_guard_control_" + datasetName.substring(datasetName.length() - 6));
+            setUser(createControl, "test-admin");
+            assertOK(client().performRequest(createControl));
+            Request wildcardIndexDelete = new Request("DELETE", "/security_it_ds_guard_control_*");
+            setUser(wildcardIndexDelete, "test-admin");
+            ResponseException controlEx = expectThrows(ResponseException.class, () -> client().performRequest(wildcardIndexDelete));
+            assertThat(controlEx.getMessage(), containsString("Wildcard expressions or all indices are not allowed"));
+            deleteIndexQuietly("security_it_ds_guard_control_" + datasetName.substring(datasetName.length() - 6));
+            // Record every outcome first, so a failure shows all of the requests that got through, not only the first one
+            java.util.List<String> notRejected = new java.util.ArrayList<>();
+            for (String user : new String[] { "test-admin", "ds_dataset_manage" }) {
+                for (String request : new String[] {
+                    "POST /_query/dataset/security_it_ds_guard_*/_close",
+                    "POST /_query/dataset/security_it_ds_guard_*/_open",
+                    "DELETE /_query/dataset/security_it_ds_guard_*" }) {
+                    String[] parts = request.split(" ");
+                    Request wildcard = new Request(parts[0], parts[1]);
+                    setUser(wildcard, user);
+                    try {
+                        client().performRequest(wildcard);
+                        notRejected.add(user + " " + request + " -> accepted");
+                    } catch (ResponseException ex) {
+                        int status = ex.getResponse().getStatusLine().getStatusCode();
+                        boolean guarded = status == HttpStatus.SC_BAD_REQUEST
+                            && ex.getMessage().contains("Wildcard expressions or all indices are not allowed");
+                        if (guarded == false) {
+                            notRejected.add(user + " " + request + " -> " + status + " " + ex.getMessage().replace('\n', ' '));
+                        }
+                    }
+                    // Put the dataset back, named, whatever the request did to it
+                    Request restore = new Request("PUT", "/_query/dataset/" + datasetName);
+                    XContentBuilder restoreBody = JsonXContent.contentBuilder();
+                    restoreBody.startObject();
+                    restoreBody.field("data_source", SECURITY_IT_SHARED_DATASOURCE);
+                    restoreBody.field("resource", "s3://bucket/guard/*.parquet");
+                    restoreBody.endObject();
+                    restore.setJsonEntity(Strings.toString(restoreBody));
+                    setUser(restore, "test-admin");
+                    assertOK(client().performRequest(restore));
+                    Request reopen = new Request("POST", "/_query/dataset/" + datasetName + "/_open");
+                    setUser(reopen, "test-admin");
+                    assertOK(client().performRequest(reopen));
+                }
+            }
+            assertThat("wildcard requests that the guard did not reject", notRejected, org.hamcrest.Matchers.empty());
+            // Nothing was closed or deleted: the dataset is still there, and open
+            Request get = new Request("GET", "/_query/dataset/" + datasetName);
+            setUser(get, "test-admin");
+            Response response = client().performRequest(get);
+            assertOK(response);
+            assertThat(EntityUtils.toString(response.getEntity()), containsString("\"state\":\"open\""));
+        } finally {
+            setDestructiveRequiresName(null);
+            Request delete = new Request("DELETE", "/_query/dataset/" + datasetName);
+            setUser(delete, "test-admin");
+            client().performRequest(delete);
+        }
+    }
+
+    /**
+     * With the destructive guard off, {@code _all} closes and opens the datasets the caller may manage, as {@code *} does, instead of
+     * being refused as the name of a dataset that does not exist. Security expands {@code _all} before the action runs.
+     */
+    public void testAllTargetClosesAndOpensDatasetsUnderSecurity() throws IOException {
+        assumeTrue("data_sources REST API not supported by cluster", dataSourcesApiSupported());
+        ensureSecurityItDatasourcesForTests();
+        final String datasetName = "security_it_ds_all_" + randomAlphaOfLength(6).toLowerCase(Locale.ROOT);
+        Request put = new Request("PUT", "/_query/dataset/" + datasetName);
+        XContentBuilder body = JsonXContent.contentBuilder();
+        body.startObject();
+        body.field("data_source", SECURITY_IT_SHARED_DATASOURCE);
+        body.field("resource", "s3://bucket/all/*.parquet");
+        body.endObject();
+        put.setJsonEntity(Strings.toString(body));
+        setUser(put, "test-admin");
+        assertOK(client().performRequest(put));
+        try {
+            setDestructiveRequiresName("false");
+            Request close = new Request("POST", "/_query/dataset/_all/_close");
+            setUser(close, "ds_dataset_manage");
+            assertOK(client().performRequest(close));
+            assertThat(stateOf(datasetName), equalTo("closed"));
+
+            Request open = new Request("POST", "/_query/dataset/_all/_open");
+            setUser(open, "ds_dataset_manage");
+            assertOK(client().performRequest(open));
+            assertThat(stateOf(datasetName), equalTo("open"));
+        } finally {
+            Request reopen = new Request("POST", "/_query/dataset/_all/_open");
+            setUser(reopen, "ds_dataset_manage");
+            try {
+                client().performRequest(reopen);
+            } catch (ResponseException ignored) {
+                // the datasets are reopened, or the call itself is what failed above
+            }
+            setDestructiveRequiresName(null);
+            Request delete = new Request("DELETE", "/_query/dataset/" + datasetName);
+            setUser(delete, "test-admin");
+            client().performRequest(delete);
+        }
+    }
+
+    /** The {@code state} of a dataset, as the administrator sees it. */
+    private String stateOf(String datasetName) throws IOException {
+        Request get = new Request("GET", "/_query/dataset/" + datasetName);
+        setUser(get, "test-admin");
+        String json = EntityUtils.toString(client().performRequest(get).getEntity());
+        return json.contains("\"state\":\"closed\"") ? "closed" : json.contains("\"state\":\"open\"") ? "open" : json;
     }
 
     private void setDestructiveRequiresName(String value) throws IOException {

@@ -17,7 +17,6 @@ import org.elasticsearch.xpack.esql.CsvTestUtils.TestResults;
 import org.elasticsearch.xpack.esql.CsvTestUtils.Type;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
-import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.junit.BeforeClass;
 
 import java.util.ArrayList;
@@ -195,7 +194,7 @@ public class CsvFillNullIT extends CsvIT {
         for (List<Object> row : loaded.values()) {
             for (int i = 0; i < row.size(); i++) {
                 if (row.get(i) instanceof List<?>
-                    && leftAloneByAllFields(loaded.columnNames().get(i), rawTypes.get(i)) == false
+                    && leftAloneByAllFields(loaded.columnNames().get(i)) == false
                     && defaultedType(rawTypes.get(i)) != null) {
                     return true;
                 }
@@ -250,14 +249,12 @@ public class CsvFillNullIT extends CsvIT {
     }
 
     /**
-     * Whether a bare {@code *} leaves the column alone: the metadata columns and the synthetic {@code _unmapped_fields} column
-     * that {@code unmapped_fields="LOAD_ALL"} adds are not user columns. That synthetic column is always of type {@code _source};
-     * a user column that merely shares the name (for example from {@code CHANGE_POINT ... AS _unmapped_fields}, which has type
-     * {@code keyword}) is an ordinary column that {@code *} does fill, so it is distinguished by type rather than name alone.
+     * Whether a bare {@code *} leaves the column alone: by convention every column whose name starts with an underscore, which covers
+     * the metadata columns, the synthetic {@code _unmapped_fields} column and a user column that is named like one. A column that is
+     * named is still filled, but this test only appends a bare {@code *}.
      */
-    private static boolean leftAloneByAllFields(String name, String rawType) {
-        return MetadataAttribute.isSupported(name)
-            || (name.equals(UnmappedFieldsAttribute.ATTRIBUTE_NAME) && Type.asType(rawType) == Type.SOURCE);
+    private static boolean leftAloneByAllFields(String name) {
+        return name.startsWith("_");
     }
 
     private static Object defaultValue(Type type) {
@@ -309,7 +306,7 @@ public class CsvFillNullIT extends CsvIT {
                 // A column of type unsupported, as when the indices disagree on its type, is left unchanged without a warning, see
                 // https://github.com/elastic/elasticsearch/issues/167575.
                 if (defaultedType(rawTypes.get(i)) == null
-                    && leftAloneByAllFields(name, rawTypes.get(i)) == false
+                    && leftAloneByAllFields(name) == false
                     && rawTypes.get(i).equals("unsupported") == false) {
                     unfillable.add(name);
                 }
@@ -352,9 +349,7 @@ public class CsvFillNullIT extends CsvIT {
             for (List<Object> row : expected.values()) {
                 List<Object> filled = new ArrayList<>(row);
                 for (int i = 0; i < filled.size(); i++) {
-                    Type type = leftAloneByAllFields(expected.columnNames().get(i), rawTypes.get(i))
-                        ? null
-                        : defaultedType(rawTypes.get(i));
+                    Type type = leftAloneByAllFields(expected.columnNames().get(i)) ? null : defaultedType(rawTypes.get(i));
                     if (filled.get(i) == null && type != null) {
                         filled.set(i, defaultValue(type));
                     }

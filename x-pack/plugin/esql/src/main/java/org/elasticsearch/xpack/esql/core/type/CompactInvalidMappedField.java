@@ -53,7 +53,7 @@ public final class CompactInvalidMappedField extends TypeConflictedField {
      * {@link #getTypesToIndices()} would lose: those are already truncated, with a {@code "..."} in place of the dropped indices.
      */
     public CompactInvalidMappedField asPotentiallyUnmapped() {
-        return new CompactInvalidMappedField(getName(), typesToIndices, true, TimeSeriesFieldType.UNKNOWN);
+        return new CompactInvalidMappedField(getName(), typesToIndices, true);
     }
 
     private static Set<String> truncate(Set<String> indices) {

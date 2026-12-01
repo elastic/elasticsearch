@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
-import org.apache.logging.log4j.Level;
 import org.apache.lucene.util.BytesRef;
 import org.apache.parquet.column.ParquetProperties;
 import org.apache.parquet.conf.PlainParquetConfiguration;
@@ -43,13 +42,12 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.test.MockLog;
-import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.CountingBreaker;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
@@ -69,6 +67,7 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
@@ -377,12 +376,9 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
      * {@link BlockChunks#concat}. Runs of two distinct values (no constant run) that are dense over
      * the dictionary must join into one {@link OrdinalBytesRefBlock} over the shared dictionary.
      * Two-phase needs storage that {@link StorageObject#supportsNativeAsync() supports native async}
-     * reads; the iterator's debug logs prove it ran, since the sync path filters whole batches instead.
+     * reads; {@link BlockChunks#sharedDictionaryConcats} proves the sparse path ran, since the sync path
+     * filters whole batches instead and never concatenates runs.
      */
-    @TestLogging(
-        value = "org.elasticsearch.xpack.esql.datasource.parquet.OptimizedParquetColumnIterator:DEBUG",
-        reason = "the two-phase debug logs prove the sparse projection path ran"
-    )
     public void testLateMaterializedSparseProjectionKeepsSharedDictionary() throws IOException {
         // Small enough for one row group, so every batch is a full 1000 rows over one dictionary.
         int numRows = 3_000;
@@ -401,35 +397,18 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
 
         ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
         Expression filter = new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
-        SharedDictionaryCounts counts;
-        try (MockLog mockLog = MockLog.capture(OptimizedParquetColumnIterator.class)) {
-            mockLog.addExpectation(
-                new MockLog.SeenEventExpectation(
-                    "two-phase enabled",
-                    OptimizedParquetColumnIterator.class.getName(),
-                    Level.DEBUG,
-                    "Two-phase I/O enabled for *"
-                )
-            );
-            // Phase 2 decoded the projection for at least one row group, rather than all of them
-            // being filtered out or falling back.
-            mockLog.addExpectation(
-                new MockLog.PatternSeenEventExpectation(
-                    "two-phase decoded projection columns",
-                    OptimizedParquetColumnIterator.class.getName(),
-                    Level.DEBUG,
-                    "Two-phase I/O for .*(page-skipping \\[[1-9]\\d*]|full-projection-fetch \\[[1-9]\\d*]).*"
-                )
-            );
-            counts = readCheckingSharedDictionary(
-                data,
-                true,
-                filter,
-                List.of("id", "keep", "name"),
-                (id, name) -> assertEquals(new BytesRef("v_" + (id % dictSize)), name)
-            );
-            mockLog.assertAllExpectationsMatched();
-        }
+        long concatsBefore = BlockChunks.sharedDictionaryConcats();
+        SharedDictionaryCounts counts = readCheckingSharedDictionary(
+            data,
+            true,
+            filter,
+            List.of("id", "keep", "name"),
+            (id, name) -> assertEquals(new BytesRef("v_" + (id % dictSize)), name)
+        );
+        assertTrue(
+            "the sparse projection must join its runs over the shared dictionary through BlockChunks.concat",
+            BlockChunks.sharedDictionaryConcats() > concatsBefore
+        );
         assertEquals(numRows / 5, counts.rows);
         assertTrue("batches of one column chunk must share its dictionary vector", counts.pagesSharingPreviousDictionary > 0);
     }
@@ -473,6 +452,8 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
      * rather than carrying the dictionary.
      */
     public void testFilterCountsOnlyNonNullSurvivorsTowardDensity() {
+        CountingBreaker breaker = new CountingBreaker();
+        BlockFactory counting = countingFactory(breaker);
         // 20 rows over four entries, null except every fifth row.
         BitSet nulls = new BitSet();
         int[] values = new int[20];
@@ -485,7 +466,7 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
         }
         // Twelve survivors, dense by position count over four entries, but only four hold a value.
         int[] positions = { 0, 1, 2, 5, 6, 7, 10, 11, 12, 15, 16, 17 };
-        Block filtered = PageColumnReader.filterBlock(ordinalSource(values, nulls), positions, positions.length, blockFactory);
+        Block filtered = PageColumnReader.filterBlock(ordinalSource(counting, values, nulls), positions, positions.length, counting);
         try {
             BytesRefBlock block = (BytesRefBlock) filtered;
             assertNull("four values over four entries is not dense: copy", block.asOrdinals());
@@ -501,6 +482,7 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
         } finally {
             filtered.close();
         }
+        assertEquals("closing the result must release the source and its dictionary", 0, breaker.used());
     }
 
     /**
@@ -508,6 +490,8 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
      * block, as a source without nulls does.
      */
     public void testFilterOfNullableSourceToOneValueIsConstant() {
+        CountingBreaker breaker = new CountingBreaker();
+        BlockFactory counting = countingFactory(breaker);
         BitSet nulls = new BitSet();
         int[] values = new int[20];
         for (int p = 0; p < values.length; p++) {
@@ -518,7 +502,7 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
             }
         }
         int[] positions = { 0, 2, 4, 6, 8, 10, 12, 14, 16, 18 };
-        Block filtered = PageColumnReader.filterBlock(ordinalSource(values, nulls), positions, positions.length, blockFactory);
+        Block filtered = PageColumnReader.filterBlock(ordinalSource(counting, values, nulls), positions, positions.length, counting);
         try {
             BytesRefVector vector = ((BytesRefBlock) filtered).asVector();
             assertNotNull("survivors without nulls must be a vector", vector);
@@ -528,21 +512,129 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
         } finally {
             filtered.close();
         }
+        assertEquals("closing the result must release the source and its dictionary", 0, breaker.used());
+    }
+
+    /** One null among survivors that otherwise share a value is not constant: the null must survive. */
+    public void testFilterWithOneNullSurvivorIsNotConstant() {
+        CountingBreaker breaker = new CountingBreaker();
+        BlockFactory counting = countingFactory(breaker);
+        int[] values = new int[20];
+        Arrays.fill(values, 1);
+        BitSet nulls = new BitSet();
+        nulls.set(5);
+        // Eleven survivors, ten of them values: dense over four entries, so the ordinals are kept.
+        int[] positions = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+        Block filtered = PageColumnReader.filterBlock(ordinalSource(counting, values, nulls), positions, positions.length, counting);
+        try {
+            BytesRefBlock block = (BytesRefBlock) filtered;
+            assertNull("a null survivor rules out a constant", block.asVector());
+            assertNotNull("ten values over four entries are dense, so the ordinals are kept", block.asOrdinals());
+            assertEquals(positions.length, block.getPositionCount());
+            BytesRef scratch = new BytesRef();
+            for (int i = 0; i < positions.length; i++) {
+                if (positions[i] == 5) {
+                    assertTrue(block.isNull(i));
+                } else {
+                    assertEquals(new BytesRef(TERMS[1]), block.getBytesRef(block.getFirstValueIndex(i), scratch));
+                }
+            }
+        } finally {
+            filtered.close();
+        }
+        assertEquals(0, breaker.used());
+    }
+
+    /** A multivalued survivor is not constant even when every value is the same ordinal. */
+    public void testFilterWithMultivaluedSurvivorIsNotConstant() {
+        CountingBreaker breaker = new CountingBreaker();
+        BlockFactory counting = countingFactory(breaker);
+        // Position 8 holds two values; every other position holds one, all ordinal 1.
+        int[] positionOrdinalCounts = new int[20];
+        Arrays.fill(positionOrdinalCounts, 1);
+        positionOrdinalCounts[8] = 2;
+        int[] positions = { 0, 2, 4, 6, 8, 10, 12, 14, 16, 18 };
+        Block source;
+        try (IntBlock.Builder ordinals = counting.newIntBlockBuilder(21)) {
+            for (int count : positionOrdinalCounts) {
+                if (count > 1) {
+                    ordinals.beginPositionEntry();
+                    for (int v = 0; v < count; v++) {
+                        ordinals.appendInt(1);
+                    }
+                    ordinals.endPositionEntry();
+                } else {
+                    ordinals.appendInt(1);
+                }
+            }
+            source = new OrdinalBytesRefBlock(ordinals.build(), dictionary(counting));
+        }
+        Block filtered = PageColumnReader.filterBlock(source, positions, positions.length, counting);
+        try {
+            BytesRefBlock block = (BytesRefBlock) filtered;
+            assertNull("a multivalued survivor rules out a constant", block.asVector());
+            assertNotNull("eleven values over four entries are dense, so the ordinals are kept", block.asOrdinals());
+            assertEquals(positions.length, block.getPositionCount());
+            assertEquals(2, block.getValueCount(4));
+            assertEquals(1, block.getValueCount(0));
+        } finally {
+            filtered.close();
+        }
+        assertEquals(0, breaker.used());
+    }
+
+    /**
+     * Survivors that are all null, from a source with values elsewhere, stay all null. They hold no
+     * values so the copying filter handles them, never a constant.
+     */
+    public void testFilterOfAllNullSurvivorsIsAllNull() {
+        CountingBreaker breaker = new CountingBreaker();
+        BlockFactory counting = countingFactory(breaker);
+        int[] values = new int[20];
+        BitSet nulls = new BitSet();
+        for (int p = 0; p < values.length; p++) {
+            if (p % 2 == 0) {
+                nulls.set(p);
+            } else {
+                values[p] = p % 4;
+            }
+        }
+        int[] positions = { 0, 2, 4, 6, 8, 10, 12, 14, 16, 18 };
+        Block filtered = PageColumnReader.filterBlock(ordinalSource(counting, values, nulls), positions, positions.length, counting);
+        try {
+            assertEquals(positions.length, filtered.getPositionCount());
+            for (int i = 0; i < positions.length; i++) {
+                assertTrue("position " + i + " must be null", filtered.isNull(i));
+            }
+        } finally {
+            filtered.close();
+        }
+        assertEquals(0, breaker.used());
     }
 
     private static final String[] TERMS = { "a", "b", "c", "d" };
 
-    /** An ordinal block over {@link #TERMS}, with nulls where {@code nulls} is set. */
-    private Block ordinalSource(int[] values, BitSet nulls) {
-        BytesRefVector dictionary;
-        try (BytesRefVector.Builder builder = blockFactory.newBytesRefVectorBuilder(TERMS.length)) {
+    /**
+     * Counts the breaker bytes of blocks and dictionary vectors, which catches a leaked reference.
+     * It does not see big-array byte storage, as {@code NON_RECYCLING_INSTANCE} has no breaker.
+     */
+    private static BlockFactory countingFactory(CountingBreaker breaker) {
+        return BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+    }
+
+    private static BytesRefVector dictionary(BlockFactory factory) {
+        try (BytesRefVector.Builder builder = factory.newBytesRefVectorBuilder(TERMS.length)) {
             for (String term : TERMS) {
                 builder.appendBytesRef(new BytesRef(term));
             }
-            dictionary = builder.build();
+            return builder.build();
         }
-        IntBlock ordinals = blockFactory.newIntArrayBlock(values, values.length, null, nulls, Block.MvOrdering.UNORDERED);
-        return new OrdinalBytesRefBlock(ordinals, dictionary);
+    }
+
+    /** An ordinal block over {@link #TERMS}, with nulls where {@code nulls} is set. */
+    private static Block ordinalSource(BlockFactory factory, int[] values, BitSet nulls) {
+        IntBlock ordinals = factory.newIntArrayBlock(values, values.length, null, nulls, Block.MvOrdering.UNORDERED);
+        return new OrdinalBytesRefBlock(ordinals, dictionary(factory));
     }
 
     private record SharedDictionaryCounts(int rows, int pagesSharingPreviousDictionary) {}
@@ -846,8 +938,15 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
                 Executor executor,
                 ActionListener<DirectReadBuffer> listener
             ) {
-                ByteBuffer bytes = ByteBuffer.wrap(data, (int) position, (int) Math.min(length, data.length - position)).slice();
-                listener.onResponse(new DirectReadBuffer(bytes, () -> {}));
+                DirectReadBuffer buffer;
+                try {
+                    ByteBuffer bytes = ByteBuffer.wrap(data, (int) position, (int) Math.min(length, data.length - position)).slice();
+                    buffer = new DirectReadBuffer(bytes, () -> {});
+                } catch (RuntimeException e) {
+                    listener.onFailure(e);
+                    return;
+                }
+                listener.onResponse(buffer);
             }
 
             @Override

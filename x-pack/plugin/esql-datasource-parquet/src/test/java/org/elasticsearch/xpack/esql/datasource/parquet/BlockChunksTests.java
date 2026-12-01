@@ -279,7 +279,7 @@ public class BlockChunksTests extends ESTestCase {
     /**
      * A merge that would be sparse over a large dictionary is copied, so a small page does not
      * carry the whole chunk dictionary to consumers that do per-entry work. This trips the second
-     * density clause: at least ten positions, but fewer than twice the dictionary size.
+     * density clause: at least ten values, but fewer than twice the dictionary size.
      */
     public void testSparseSharedDictionaryChunksAreCopied() {
         BytesRefVector dictionary = dictionary("a", "b", "c", "d", "e", "f", "g", "h");
@@ -290,7 +290,7 @@ public class BlockChunksTests extends ESTestCase {
         dictionary.decRef();
         Block result = BlockChunks.concat(chunks, blockFactory);
         try {
-            assertNull("12 positions over 8 entries is not dense: copy", ((BytesRefBlock) result).asOrdinals());
+            assertNull("12 values over 8 entries is not dense: copy", ((BytesRefBlock) result).asOrdinals());
             assertValues(result, expected);
         } finally {
             result.close();
@@ -299,7 +299,7 @@ public class BlockChunksTests extends ESTestCase {
     }
 
     /**
-     * Null positions give a dictionary fast path nothing to work on, so they don't count toward
+     * Nulls give a dictionary fast path nothing to work on, so they don't count toward
      * density: 15 positions over 3 entries, but only 5 of them values, is copied.
      */
     public void testNullsDoNotCountTowardDensity() {

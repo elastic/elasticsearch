@@ -17,6 +17,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 
 import java.util.List;
+import java.util.concurrent.atomic.LongAdder;
 
 /**
  * Shared, null-safe concatenation of the per-run/per-bucket {@link Block} chunks produced by the
@@ -46,7 +47,14 @@ import java.util.List;
  */
 final class BlockChunks {
 
+    /** Counts concats that stayed ordinal over a shared dictionary; tests use it to prove the sparse path ran. */
+    private static final LongAdder SHARED_DICTIONARY_CONCATS = new LongAdder();
+
     private BlockChunks() {}
+
+    static long sharedDictionaryConcats() {
+        return SHARED_DICTIONARY_CONCATS.sum();
+    }
 
     /**
      * Concatenates {@code chunks} (all belonging to one column) into a single block whose position
@@ -96,6 +104,7 @@ final class BlockChunks {
             // be sparse over it: copy values below.
             Block merged = concatSharedDictionary(chunks, blockFactory);
             if (merged != null) {
+                SHARED_DICTIONARY_CONCATS.increment();
                 closeChunks(chunks);
                 return merged;
             }

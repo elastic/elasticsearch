@@ -93,7 +93,6 @@ public class RelocationOtherNodeShutdownTimeouts {
         // Use the deadline with the smallest equal share: as a heuristic, it is the one this shard is the most likely to delay.
         final var tightestDeadline = Collections.min(graceDeadlines, comparingDouble(GraceDeadline::waitMs));
         if (tightestDeadline.remainingMs() == 0) {
-            // the warming cap does not free a slot, so the shards of the passed deadline may still be queued for one
             return new SearchRecoveryTimeout(TimeValue.ZERO, TimeoutContext.RELOCATION_SOURCE_NOT_SHUTTING_DOWN_SHUTDOWN_GRACE_ELAPSED);
         }
         // The previous share may come from another deadline. That is fine: the extension is capped by the share of the tightest one.

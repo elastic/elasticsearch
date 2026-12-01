@@ -567,7 +567,10 @@ public class TextFieldMapperTests extends MapperTestCase {
 
     /** The current index version and the newest one that still keeps the null elements of an array. */
     private static List<IndexVersion> columnarNullVersions() {
-        return List.of(IndexVersion.current(), IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS));
+        return List.of(
+            IndexVersion.current(),
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG)
+        );
     }
 
     private DocumentMapper columnarTextMapper(IndexVersion version) throws IOException {

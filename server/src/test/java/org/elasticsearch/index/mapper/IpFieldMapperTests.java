@@ -748,7 +748,7 @@ public class IpFieldMapperTests extends MapperTestCase {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
         for (IndexVersion version : List.of(
             IndexVersion.current(),
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS)
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG)
         )) {
             DocumentMapper mapper = createMapperService(
                 version,

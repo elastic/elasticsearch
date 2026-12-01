@@ -77,7 +77,7 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
  * <ul>
  *   <li>a bare {@code null} is dropped outright: it reaches neither the postings nor the doc values, so the document does not carry
  *       the field at all;</li>
- *   <li>in an index created on or after {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} so is every null inside an array
+ *   <li>in an index created on or after {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} so is every null inside an array
  *       ({@link ColumnarNullPolicy}): {@code [null]} is an absent field and {@code ["a", null, "b"]} is {@code ["a", "b"]};</li>
  *   <li>in an index created before it a null inside an array keeps its slot in the doc values, so synthetic source can put the null
  *       back in its original position, and if the document ends up holding no value the payload reports the field's index options
@@ -145,7 +145,7 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
 
     /** The newest version that still keeps the null elements of an array, with the ColumNAR codec on. */
     protected static IndexVersion legacyCodecVersion() {
-        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS);
+        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG);
     }
 
     /**

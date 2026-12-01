@@ -1053,11 +1053,13 @@ public class DateFieldMapperTests extends MapperTestCase {
     }
 
     /**
-     * In a strictly columnar index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} a null counts only as an element
+     * In a strictly columnar index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} a null counts only as an element
      * of the field's own array.
      */
     public void testLegacyColumnarDateKeepsOnlyNullsInsideTheFieldsArray() throws IOException {
-        DocumentMapper mapper = columnarDateMapper(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS));
+        DocumentMapper mapper = columnarDateMapper(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG)
+        );
         String absent = syntheticSource(mapper, b -> {});
         assertEquals(absent, syntheticSource(mapper, b -> b.nullField("field")));
         assertEquals(absent, syntheticSource(mapper, b -> b.startObject("obj").nullField("field").endObject()));

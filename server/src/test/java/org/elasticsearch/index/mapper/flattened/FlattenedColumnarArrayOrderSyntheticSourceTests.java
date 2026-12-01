@@ -46,7 +46,7 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
 
     /** The newest index version that still keeps the null slots of a flattened field. */
     private static IndexVersion legacyVersion() {
-        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS);
+        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG);
     }
 
     private DocumentMapper columnarMapper(IndexVersion version) throws IOException {

@@ -859,7 +859,7 @@ public class MatchOnlyTextFieldMapperTests extends MapperTestCase {
         String v3 = randomAlphanumericOfLength(4);
         for (IndexVersion version : List.of(
             IndexVersion.current(),
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS)
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG)
         )) {
             DocumentMapper mapper = createMapperService(
                 version,

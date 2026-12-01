@@ -413,10 +413,12 @@ public class FlattenedUnmappedFieldsTests extends MapperServiceTestCase {
         assertEquals("{\"flags\":[\"true\",\"false\",\"true\"],\"nums\":[\"" + n + "\",\"" + n + "\",\"" + (n + 1) + "\"]}", source);
     }
 
-    /** An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} also keeps the nulls, in their place. */
+    /** An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} also keeps the nulls, in their place. */
     public void testLegacySyntheticSourceKeepsAbsorbedNulls() throws IOException {
-        DocumentMapper mapper = columnarService(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS), b -> {})
-            .documentMapper();
+        DocumentMapper mapper = columnarService(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG),
+            b -> {}
+        ).documentMapper();
         long n = randomLongBetween(0, 1000);
 
         String source = syntheticSource(mapper, b -> {

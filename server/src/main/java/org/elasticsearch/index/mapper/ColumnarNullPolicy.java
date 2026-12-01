@@ -25,7 +25,7 @@ import org.elasticsearch.index.IndexVersions;
  *
  * <p>In a strictly columnar index:
  * <ul>
- *   <li>created on or after {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, every remaining null is dropped: {@code [null]} is an
+ *   <li>created on or after {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG}, every remaining null is dropped: {@code [null]} is an
  *   absent field and {@code ["a", null, "b"]} is {@code ["a", "b"]}. No doc value, norm, term or point is written for it.</li>
  *   <li>created before it, a null keeps a slot only where it is an element of the field's own array, which is the position synthetic
  *   source has to put it back into; {@code f: null} and {@code f: []} say the document has nothing for the field. A merge does not
@@ -54,7 +54,7 @@ public final class ColumnarNullPolicy {
     public static boolean dropsNulls(IndexMode mode, IndexVersion indexVersionCreated) {
         return FEATURE_FLAG.isEnabled()
             && mode.isStrictColumnar()
-            && indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS);
+            && indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG);
     }
 
     /**

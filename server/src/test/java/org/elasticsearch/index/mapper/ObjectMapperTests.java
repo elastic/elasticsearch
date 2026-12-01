@@ -1366,12 +1366,17 @@ public class ObjectMapperTests extends MapperServiceTestCase {
     }
 
     public void testLegacyStrictColumnarModesNestedLeafArrayWithNulls() throws Exception {
-        assertNestedLeafArrayRoundTrip(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS), "long", b -> {
-            b.startArray("comments");
-            b.startObject().startArray("v").value(50).nullValue().value(30).endArray().endObject();
-            b.endArray();
-        }, """
-            {"comments":{"v":[50,null,30]}}""");
+        assertNestedLeafArrayRoundTrip(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG),
+            "long",
+            b -> {
+                b.startArray("comments");
+                b.startObject().startArray("v").value(50).nullValue().value(30).endArray().endObject();
+                b.endArray();
+            },
+            """
+                {"comments":{"v":[50,null,30]}}"""
+        );
     }
 
     public void testStrictColumnarModesNestedLeafArrayWithDuplicates() throws Exception {

@@ -1055,7 +1055,7 @@ public class KeywordFieldMapperTests extends MapperTestCase {
     /**
      * In strictly columnar mode, an array with values within {@link IndexWriter#MAX_TERM_LENGTH}
      * must round-trip with array positions preserved. A null is dropped, unless the index was created before
-     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, which keeps its position.
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG}, which keeps its position.
      */
     public void testColumnarArrayOrderWithPositionsPreserved_keyword() throws IOException {
         String shortValue = randomAlphanumericOfLength(4);
@@ -1063,7 +1063,7 @@ public class KeywordFieldMapperTests extends MapperTestCase {
         String longValue = randomAlphanumericOfLength(500);
         for (IndexVersion version : List.of(
             IndexVersion.current(),
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS)
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG)
         )) {
             DocumentMapper mapper = columnarKeywordMapper(version, "field");
             String nullElement = ColumnarNullPolicy.dropsNulls(IndexMode.COLUMNAR, version) ? "" : "null,";
@@ -2086,14 +2086,14 @@ public class KeywordFieldMapperTests extends MapperTestCase {
     }
 
     /**
-     * An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} must round-trip a single-element null array as
+     * An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} must round-trip a single-element null array as
      * {@code [null]}. This test is a complement to {@link #testColumnarKeywordSingleElementArrayIsReshapedToScalar}. The doc values are
      * empty for nulls, meaning we have nothing to reconstruct the source from. This is why offsets are important - they tell us that a
      * null element was present.
      */
     public void testLegacyColumnarSingleElementArrayNullRoundTrip() throws IOException {
         DocumentMapper mapper = columnarKeywordMapper(
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG),
             "field"
         );
 

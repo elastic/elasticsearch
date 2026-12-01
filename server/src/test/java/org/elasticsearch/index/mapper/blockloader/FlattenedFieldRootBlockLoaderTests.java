@@ -157,7 +157,7 @@ public class FlattenedFieldRootBlockLoaderTests extends BinaryDVBlockLoaderTestC
 
     /**
      * Removes the nulls that remain after {@code null_value}, as an index created on or after
-     * {@link org.elasticsearch.index.IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} does: a null leaf has no key, and a null array element
+     * {@link org.elasticsearch.index.IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} does: a null leaf has no key, and a null array element
      * has no slot.
      */
     private static Object dropNulls(Object value) {

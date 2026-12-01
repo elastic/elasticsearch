@@ -100,9 +100,7 @@ $if(runs)$
      * saves one hash probe per row that repeats the previous key, and the aggregators that cannot combine a run still pay
      * to expand it, so it only pays when keys repeat several times in a row. Measured with {@code COUNT}, {@code AVG},
      * {@code MIN}, {@code MAX} and filtered aggregations: at 2 the aggregators that expand runs lose up to 40% on keys whose
-     * runs average 2 to 3 rows, at 4 and above every measured shape stays within noise of the row by row path. The same
-     * sweep on sorted and shuffled long and date keys, including {@code BUCKET} keys, on an Apple M4 and on Graviton2 confirmed
-     * the value for the long hash, whose row by row path prefetches: no shape lost more than noise.
+     * runs average 2 to 3 rows, at 4 and above every measured shape stays within noise of the row by row path.
      */
     private static final int MIN_AVERAGE_RUN_LENGTH = 4;
 

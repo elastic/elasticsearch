@@ -712,18 +712,66 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
      * matrices of the other shape, even of the input with the most vectors: here it reuses the full-sample matrix of the
      * configured shape, as all the vectors come from one distribution.
      */
-    public void testMergeSkipsProjectionOfAnotherShape() throws IOException {
+    public void testMergeReusesProjectionOfConfiguredShape() throws IOException {
         int dims = 64;
         IvfSegmentConfig.AshConfig oldConfig = fixedFractionConfig(0.25f);
         IvfSegmentConfig.AshConfig newConfig = fixedFractionConfig(0.5f);
-        int oldNDims = oldConfig.projectedDims(dims);
-        int newNDims = newConfig.projectedDims(dims);
-        assertThat(oldNDims, not(equalTo(newNDims)));
-        assertThat(newNDims, lessThan(dims));
         int fullSample = newConfig.trainingFactor() * dims;
         int newShapeDocs = randomIntBetween(fullSample, 2 * fullSample);
         // the input of the other shape has more vectors, so that it would be selected if its shape were not checked
         int oldShapeDocs = newShapeDocs + randomIntBetween(1, fullSample);
+        MixedShapeMerge merge = mergeMixedShapes(dims, oldConfig, oldShapeDocs, newConfig, newShapeDocs);
+        for (AshProjectionMatrix input : merge.inputs()) {
+            assertThat("learned from a full sample", input.trainingSampleSize(), greaterThanOrEqualTo(fullSample));
+        }
+        AshProjectionMatrix expected = merge.inputs().get(1);
+        assertThat(merge.merged().id(), equalTo(expected.id()));
+        assertThat(merge.merged().trainingSampleSize(), equalTo(expected.trainingSampleSize()));
+        assertThat(merge.merged().wT(), equalTo(expected.wT()));
+    }
+
+    /**
+     * As {@link #testMergeReusesProjectionOfConfiguredShape}, but without a full sample in either input, so that the merge
+     * selects a matrix to warm-start from: it must not select the larger input's matrix, of the other shape, which it
+     * could not refine, so it would fail. The merged matrix does not tell a warm start from training from scratch, so this
+     * only checks that the merge succeeds and writes a new learned matrix of the configured shape.
+     */
+    public void testMergeWarmStartSkipsProjectionOfAnotherShape() throws IOException {
+        int dims = 64;
+        IvfSegmentConfig.AshConfig oldConfig = fixedFractionConfig(0.25f);
+        IvfSegmentConfig.AshConfig newConfig = fixedFractionConfig(0.5f);
+        int fullSample = newConfig.trainingFactor() * dims;
+        // at least twice as many vectors as projected dimensions, so that each projection is learned
+        int newShapeDocs = randomIntBetween(2 * newConfig.projectedDims(dims), fullSample - 2);
+        // the input of the other shape has more vectors, so that it would be selected if its shape were not checked
+        int oldShapeDocs = randomIntBetween(newShapeDocs + 1, fullSample - 1);
+        MixedShapeMerge merge = mergeMixedShapes(dims, oldConfig, oldShapeDocs, newConfig, newShapeDocs);
+        for (AshProjectionMatrix input : merge.inputs()) {
+            assertThat("learned from less than a full sample", input.trainingSampleSize(), lessThan(fullSample));
+        }
+        assertThat(merge.merged().kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
+        assertThat(merge.merged().id(), not(in(merge.inputs().stream().map(AshProjectionMatrix::id).toList())));
+    }
+
+    /** The projection matrices of the inputs of a merge, in segment order, and of the merged segment. */
+    private record MixedShapeMerge(List<AshProjectionMatrix> inputs, AshProjectionMatrix merged) {}
+
+    /**
+     * Writes a segment of {@code oldShapeDocs} documents with {@code oldConfig}, then one of {@code newShapeDocs}
+     * documents with {@code newConfig}, which project to different dimensions, both with vectors from one distribution
+     * and learned projections, and merges them with {@code newConfig}.
+     */
+    private static MixedShapeMerge mergeMixedShapes(
+        int dims,
+        IvfSegmentConfig.AshConfig oldConfig,
+        int oldShapeDocs,
+        IvfSegmentConfig.AshConfig newConfig,
+        int newShapeDocs
+    ) throws IOException {
+        int oldNDims = oldConfig.projectedDims(dims);
+        int newNDims = newConfig.projectedDims(dims);
+        assertThat(oldNDims, not(equalTo(newNDims)));
+        assertThat(newNDims, lessThan(dims));
         float[] planted = plantedSubspace(dims);
         try (Directory dir = newDirectory()) {
             try (IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashFormat(AshConfigResolver.fixed(oldConfig))))) {
@@ -737,16 +785,13 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
                 assertThat(inputs.get(1).nDims(), equalTo(newNDims));
                 for (AshProjectionMatrix input : inputs) {
                     assertThat(input.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
-                    assertThat("learned from a full sample", input.trainingSampleSize(), greaterThanOrEqualTo(fullSample));
                 }
-                AshProjectionMatrix expected = inputs.get(1);
 
                 w.forceMerge(1);
                 List<AshProjectionMatrix> merged = projectionMatrices(w);
                 assertThat(merged, hasSize(1));
-                assertThat(merged.get(0).id(), equalTo(expected.id()));
-                assertThat(merged.get(0).trainingSampleSize(), equalTo(expected.trainingSampleSize()));
-                assertThat(merged.get(0).wT(), equalTo(expected.wT()));
+                assertThat(merged.get(0).nDims(), equalTo(newNDims));
+                return new MixedShapeMerge(inputs, merged.get(0));
             }
         }
     }

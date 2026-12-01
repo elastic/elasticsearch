@@ -607,10 +607,6 @@ tests:
   - :x-pack:plugin:inference:internalClusterTest
   method: testCreatesEisChatCompletionEndpoint
   issue: https://github.com/elastic/elasticsearch/issues/160826
-- class: org.elasticsearch.xpack.esql.action.LookupJoinTypesIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  issue: https://github.com/elastic/elasticsearch/issues/160421
 - class: org.elasticsearch.xpack.test.rest.XPackRestIT
   tasks:
   - :x-pack:plugin:yamlRestCompatTest
@@ -655,11 +651,6 @@ tests:
   - :test:external-modules:test-esql-heap-attack:javaRestTest
   method: testGiantTextFieldInSubqueryIntermediateResultsWithSort
   issue: https://github.com/elastic/elasticsearch/issues/164383
-- class: org.elasticsearch.xpack.esql.action.TimeSeriesIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testFinalChunkingMatchesUnchunked
-  issue: https://github.com/elastic/elasticsearch/issues/164892
 - class: org.elasticsearch.telemetry.apm.internal.APMAgentSettingsTests
   tasks:
   - :modules:apm:test
@@ -670,11 +661,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testIndexAfterRelocation
   issue: https://github.com/elastic/elasticsearch/issues/165081
-- class: org.elasticsearch.xpack.esql.action.TimeSeriesIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testLoadId
-  issue: https://github.com/elastic/elasticsearch/issues/165112
 - class: org.elasticsearch.lucene.spatial.CartesianCentroidCalculatorTests
   tasks:
   - :server:test

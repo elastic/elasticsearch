@@ -42,6 +42,8 @@ public class ClusterInfoSimulator {
     private final Map<String, DiskUsage> leastAvailableSpaceUsage;
     private final Map<String, DiskUsage> mostAvailableSpaceUsage;
     private final CopyOnFirstWriteMap<String, Long> shardSizes;
+    /** The shard sizes as an immutable map, kept until a new size is recorded so that reading the cluster info does not copy them. */
+    private Map<String, Long> shardSizesSnapshot;
     private final Map<String, NodeHeapMetrics> initialNodeHeapMetrics;
     private final Map<ShardId, ShardAndIndexHeapUsage> estimatedShardHeapUsages;
     private final ShardAndIndexHeapUsage defaultShardHeapUsageForShardsWithoutMetrics;
@@ -129,6 +131,7 @@ public class ClusterInfoSimulator {
                     modifyDiskUsage(shard.currentNodeId(), -size);
                 }
                 shardSizes.put(shardIdentifierFromRouting(shard), project.getIndexSafe(shard.index()).ignoreDiskWatermarks() ? 0 : size);
+                shardSizesSnapshot = null;
             }
         }
 
@@ -296,12 +299,19 @@ public class ClusterInfoSimulator {
         return Math.max(min, Math.min(max, value));
     }
 
+    private Map<String, Long> shardSizesSnapshot() {
+        if (shardSizesSnapshot == null) {
+            shardSizesSnapshot = shardSizes.toImmutableMap();
+        }
+        return shardSizesSnapshot;
+    }
+
     public ClusterInfo getClusterInfo() {
         return allocation.clusterInfo()
             .updateWith(
                 leastAvailableSpaceUsage,
                 mostAvailableSpaceUsage,
-                shardSizes.toImmutableMap(),
+                shardSizesSnapshot(),
                 Map.of(),
                 computeNodeHeapMetrics(),
                 estimatedShardHeapUsages,

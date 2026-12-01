@@ -1,0 +1,72 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+package org.elasticsearch.cluster.routing.allocation;
+
+import org.elasticsearch.cluster.routing.ShardRouting;
+
+/**
+ * How an allocator is told that a shard has been assigned or relocated, and asked whether it should go on making changes. A simulation
+ * can use it to start each shard as soon as the allocator initializes it (a new copy or a relocation target), instead of leaving it in
+ * flight until the allocator returns, so that the allocator can decide further changes against the simulated result of the earlier ones,
+ * and a single {@code allocate()} makes many changes.
+ */
+public interface SimulatedShardStarter {
+
+    /** Never stops the allocator and leaves shards as they are, as when allocating for real. */
+    SimulatedShardStarter NEVER_STOPS = new SimulatedShardStarter() {
+        @Override
+        public ShardRouting shardMoved(ShardRouting initializingShard) {
+            return initializingShard;
+        }
+
+        @Override
+        public boolean shouldContinue() {
+            return true;
+        }
+    };
+
+    /**
+     * Leaves shards in flight, and stops the allocator once it has made a change, because a simulation that does not start shards must see
+     * a change before it decides on another. A new instance is needed for each call of the allocator.
+     */
+    static SimulatedShardStarter stopsAfterFirstChange() {
+        return new SimulatedShardStarter() {
+            private boolean changed = false;
+
+            @Override
+            public ShardRouting shardMoved(ShardRouting initializingShard) {
+                changed = true;
+                return initializingShard;
+            }
+
+            @Override
+            public boolean shouldContinue() {
+                return changed == false;
+            }
+        };
+    }
+
+    /**
+     * Called for each shard the allocator has just initialized, as a new copy or as the target of a relocation. An implementation may start
+     * it and update the simulated {@link org.elasticsearch.cluster.ClusterInfo} on the {@link RoutingAllocation} to reflect it. The
+     * allocator treats a different routing as one that was started, and so as a change that is already applied.
+     *
+     * @param initializingShard the new copy or relocation target, in state INITIALIZING
+     * @return the started shard routing, or {@code initializingShard} itself if it is left in flight
+     */
+    ShardRouting shardMoved(ShardRouting initializingShard);
+
+    /**
+     * Whether the allocator should carry on making changes within this call. It is asked wherever the allocator may stop early, and once it
+     * has said {@code false} the allocator makes no further changes and returns. This bounds the time between the simulation's own
+     * checks, for example that its result is still wanted.
+     */
+    boolean shouldContinue();
+}

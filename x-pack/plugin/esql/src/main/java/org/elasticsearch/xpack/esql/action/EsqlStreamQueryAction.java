@@ -62,6 +62,20 @@ public class EsqlStreamQueryAction extends ActionType<ActionResponse.Empty> {
         ZoneId zoneId,
         TaskId taskId,
         BooleanSupplier isPartial,
-        Supplier<Set<String>> completedWarnings
-    ) {}
+        Supplier<Set<String>> completedWarnings,
+        long firstRow,
+        BooleanSupplier complete
+    ) {
+        public ResultStream(
+            List<ColumnInfoImpl> columns,
+            PageStreamPublisher publisher,
+            boolean[] nullColumns,
+            ZoneId zoneId,
+            TaskId taskId,
+            BooleanSupplier isPartial,
+            Supplier<Set<String>> completedWarnings
+        ) {
+            this(columns, publisher, nullColumns, zoneId, taskId, isPartial, completedWarnings, 0L, () -> true);
+        }
+    }
 }

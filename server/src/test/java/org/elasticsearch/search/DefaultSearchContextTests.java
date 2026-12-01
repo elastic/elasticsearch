@@ -119,8 +119,10 @@ import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -1061,16 +1063,23 @@ public class DefaultSearchContextTests extends MapperServiceTestCase {
     }
 
     /**
-     * Counting the distinct terms copies them, so long terms are added up as many terms are: the two segments hold the same terms,
-     * and the count that reading them would give is half the one returned.
+     * Long terms are added up as many terms are, and a term counts each time it is read. The two segments hold the same terms, which
+     * fit in the bytes worth reading once and not twice: the count that reading them all would give is half the one returned.
      */
     public void testGetFieldCardinalityColumnarAddsUpLongTerms() throws IOException {
         int distinct = 20;
-        int termLength = 2 * DefaultSearchContext.MAX_COLUMNAR_BYTES_TO_UNION / distinct;
+        // a dictionary takes three quarters of the bytes worth reading
+        int termLength = 3 * DefaultSearchContext.MAX_COLUMNAR_BYTES_TO_UNION / (4 * distinct) - 16;
         String[] docs = new String[2000];
+        long dictionaryBytes = 0;
         for (int i = 0; i < docs.length; i++) {
             docs[i] = "term-" + (i % distinct) + "-" + "x".repeat(termLength);
+            if (i < distinct) {
+                dictionaryBytes += docs[i].length();
+            }
         }
+        assertThat(dictionaryBytes, lessThanOrEqualTo((long) DefaultSearchContext.MAX_COLUMNAR_BYTES_TO_UNION));
+        assertThat(2 * dictionaryBytes, greaterThan((long) DefaultSearchContext.MAX_COLUMNAR_BYTES_TO_UNION));
         withColumnarSegments(reader -> {
             assertEquals(2, reader.leaves().size());
             assertEquals(2, fullDictionaries(reader));

@@ -311,7 +311,19 @@ public class PlanFetchTests extends ESTestCase {
         assertThat(names(fetch.fetchedAttributes()), containsInAnyOrder("first_name", "_source"));
     }
 
-    /** With {@code AUTO}, a {@code TopN} that defers no {@code _source} saves too little to pay for the round trip. */
+    /**
+     * With {@code AUTO}, a {@code TopN} that defers {@code _id} gets the fetch phase like one that defers {@code _source}: the
+     * two are stored together, so loading {@code _id} for the rows the coordinator drops costs as much.
+     */
+    public void testAutoFetchesATopNThatDefersTheId() {
+        FetchExec fetch = single(
+            plan("FROM employees METADATA _id | SORT hire_date | LIMIT 10 | KEEP first_name, _id, hire_date", AUTO),
+            FetchExec.class
+        );
+        assertThat(names(fetch.fetchedAttributes()), containsInAnyOrder("first_name", "_id"));
+    }
+
+    /** With {@code AUTO}, a {@code TopN} that defers no {@code _source} or {@code _id} saves too little to pay for the round trip. */
     public void testAutoKeepsATopNWithoutTheSourceEager() {
         assertEager(plan(BASIC, AUTO));
         assertThat("the plan can use the fetch phase", plan(BASIC, ALWAYS).collect(FetchExec.class), hasSize(1));

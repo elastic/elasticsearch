@@ -46,7 +46,7 @@ $$$index-look-ahead-time$$$
 ::::{note}
 In previous releases, `look_ahead_time` had higher default value (30 minutes up to {applies_to}`stack: ga 9.5`, 9 minutes up to {applies_to}`stack: ga 9.6`).
 
-With the new defaults, the `end_time` of the write index is always between 4 and 5 minutes ahead of the cluster clock. To keep accepting documents with timestamps further in the future after upgrading, set `index.look_ahead_time` explicitly in the index template to the value you need.
+With the new defaults, the `end_time` of the write index is typically between 4 and 5 minutes ahead of the cluster clock. This is not a strict bound: if a data stream rolls over shortly after it is created, the `end_time` of the new write index can be further ahead. To keep accepting documents with timestamps further in the future after upgrading, set `index.look_ahead_time` explicitly in the index template to the value you need. The template change applies only to new backing indices, so roll over the data stream for it to take effect on the current write index.
 
 Note that increasing the `look_ahead_time` will also increase the amount of time {{ilm-cap}} waits before being able to proceed with executing the actions that expect the index to not receive any writes anymore. For more information, refer to [Time-bound indices](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md#time-bound-indices).
 ::::

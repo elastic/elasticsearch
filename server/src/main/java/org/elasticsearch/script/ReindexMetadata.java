@@ -70,14 +70,22 @@ public class ReindexMetadata extends Metadata {
     protected final String id;
     protected final Long version;
     protected final String routing;
+    private final boolean requestRoutingFromSlice;
     private boolean routingFromSlice;
 
-    public ReindexMetadata(String index, String id, Long version, String routing, String op, long timestamp) {
+    /**
+     * @param routing the hit's routing, which the script sees as {@code _routing} and {@code _slice}
+     * @param routingFromSlice whether the request is slice-routed; the script cannot see this, so it is the baseline for
+     *                         {@link #routingChangedWithSlice()} rather than something derived from the hit
+     */
+    public ReindexMetadata(String index, String id, Long version, String routing, boolean routingFromSlice, String op, long timestamp) {
         super(metadataMap(index, id, version, routing, op, timestamp), PROPERTIES);
         this.index = index;
         this.id = id;
         this.version = version;
         this.routing = routing;
+        this.requestRoutingFromSlice = routingFromSlice;
+        this.routingFromSlice = routingFromSlice;
     }
 
     /**
@@ -102,7 +110,8 @@ public class ReindexMetadata extends Metadata {
         if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() && (ROUTING.equals(key) || SLICE.equals(key))) {
             final Object previous = super.put(ROUTING, value);
             super.put(SLICE, value);
-            routingFromSlice = SLICE.equals(key);
+            // A null value clears the routing whichever alias it is written through; no routing is never slice routing.
+            routingFromSlice = SLICE.equals(key) && value != null;
             return previous;
         }
         return super.put(key, value);
@@ -179,8 +188,11 @@ public class ReindexMetadata extends Metadata {
         return Objects.equals(routing, getString(ROUTING)) == false;
     }
 
-    public boolean routingChangedWithSlice(boolean previousRoutingFromSlice) {
-        return Objects.equals(routing, getString(ROUTING)) == false || routingFromSlice != previousRoutingFromSlice;
+    /**
+     * Whether the script changed the routing value, compared against the hit, or its slice provenance, compared against the request.
+     */
+    public boolean routingChangedWithSlice() {
+        return routingChanged() || routingFromSlice != requestRoutingFromSlice;
     }
 
     public boolean isRoutingFromSlice() {

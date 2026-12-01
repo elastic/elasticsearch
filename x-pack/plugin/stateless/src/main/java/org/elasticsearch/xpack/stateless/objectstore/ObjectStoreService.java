@@ -42,7 +42,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
-import org.elasticsearch.common.util.concurrent.PrioritizedThrottledTaskRunner;
+import org.elasticsearch.common.util.concurrent.InstrumentedThrottledTaskRunner;
 import org.elasticsearch.common.util.concurrent.ThrottledTaskRunner;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.Assertions;
@@ -103,6 +103,7 @@ import java.util.NavigableMap;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentSkipListMap;
@@ -412,8 +413,11 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     private final Settings settings;
     private final RepositoriesService repositoriesService;
     private final ThreadPool threadPool;
-    private final PrioritizedThrottledTaskRunner<TranslogFileUploadTask> uploadTranslogTaskRunner;
-    private final PrioritizedThrottledTaskRunner<ObjectStoreTask> uploadTaskRunner;
+    private final ThrottledTaskRunner uploadTranslogTaskRunner;
+    private final InstrumentedThrottledTaskRunner<ActionListener<Releasable>> uploadTaskRunner;
+    private final Map<Directory, PrimaryTermAndGeneration> lastRequestedCommitUploads = Assertions.ENABLED
+        ? Collections.synchronizedMap(new WeakHashMap<>())
+        : null;
     private final ConcurrentLinkedQueue<String> translogBlobsToDelete = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<StaleCompoundCommit> commitBlobsToDelete = new ConcurrentLinkedQueue<>();
     private final Map<ShardId, Set<StaleCompoundCommit>> commitBlobsDeletionsInProgress = ConcurrentCollections.newConcurrentMap();
@@ -452,12 +456,12 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         this.repositoriesService = repositoriesService;
         this.threadPool = threadPool;
         this.clusterService = clusterService;
-        this.uploadTranslogTaskRunner = new PrioritizedThrottledTaskRunner<>(
+        this.uploadTranslogTaskRunner = new ThrottledTaskRunner(
             getClass().getSimpleName() + "#upload-translog-file-task-runner",
             threadPool.info(StatelessThreadPools.TRANSLOG_THREAD_POOL).getMax(),
             threadPool.executor(StatelessThreadPools.TRANSLOG_THREAD_POOL)
         );
-        this.uploadTaskRunner = new PrioritizedThrottledTaskRunner<>(
+        this.uploadTaskRunner = new InstrumentedThrottledTaskRunner<>(
             "upload_task_runner",
             threadPool.info(StatelessThreadPools.SHARD_WRITE_THREAD_POOL).getMax(),
             threadPool.executor(StatelessThreadPools.SHARD_WRITE_THREAD_POOL),
@@ -863,7 +867,8 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     }
 
     private boolean isRunning() {
-        return lifecycleState() == Lifecycle.State.STARTED;
+        final Lifecycle.State state = lifecycleState();
+        return state != Lifecycle.State.INITIALIZED && state != Lifecycle.State.CLOSED;
     }
 
     private void ensureRunning() {
@@ -915,11 +920,16 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     ) {
         enqueueTask(
             listener,
-            uploadTranslogTaskRunner,
+            uploadTranslogTaskRunner::enqueueTask,
             l -> new TranslogFileUploadTask(fileName, reference, isAlreadyUploaded, onBeforeUpload, l)
         );
     }
 
+    /**
+     * Uploads a batched compound commit to the object store. Queued uploads are dequeued in FIFO order, but the runner executes several
+     * uploads concurrently so this does not order uploads across shards, nor the completion of uploads. The caller must request the
+     * commits of a shard in generation order and wait for earlier uploads of the shard to complete before the next one can proceed.
+     */
     public void uploadBatchedCompoundCommitFile(
         long primaryTerm,
         Directory directory,
@@ -927,9 +937,10 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         VirtualBatchedCompoundCommit pendingCommit,
         ActionListener<BccUploadObjectStoreTiming> listener
     ) {
+        assert assertRequestedInGenerationOrder(directory, pendingCommit);
         enqueueTask(
             listener,
-            uploadTaskRunner,
+            uploadTaskRunner::enqueueTask,
             l -> new BatchedCommitFileUploadTask(
                 enqueuedAtNanos,
                 pendingCommit,
@@ -937,6 +948,18 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
                 l
             )
         );
+    }
+
+    /**
+     * Tracked per directory, which lives as long as one shard allocation, so that a new allocation of the same shard on this node (e.g. a
+     * retried relocation) is not compared with the commits requested by an abandoned one, and entries do not outlive the shard.
+     */
+    private boolean assertRequestedInGenerationOrder(Directory directory, VirtualBatchedCompoundCommit commit) {
+        final var requested = commit.getPrimaryTermAndGeneration();
+        final var previous = lastRequestedCommitUploads.put(BlobStoreCacheDirectory.unwrapDirectory(directory), requested);
+        assert previous == null || previous.primaryTerm() != requested.primaryTerm() || previous.generation() <= requested.generation()
+            : commit.getShardId() + " upload of commit " + requested + " requested after the upload of " + previous;
+        return true;
     }
 
     public void asyncDeleteTranslogFile(String fileToDelete) {
@@ -967,10 +990,10 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         }
     }
 
-    private <R, T extends AbstractRunnable & Comparable<T>> void enqueueTask(
+    private <R> void enqueueTask(
         ActionListener<R> listener,
-        PrioritizedThrottledTaskRunner<T> runner,
-        Function<ActionListener<R>, T> task
+        Consumer<ActionListener<Releasable>> runner,
+        Function<ActionListener<R>, AbstractRunnable> task
     ) {
         try {
             ensureRunning();
@@ -980,7 +1003,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
             final var releasable = Releasables.releaseOnce(permits::release);
             boolean enqueued = false;
             try {
-                runner.enqueueTask(task.apply(ActionListener.releaseAfter(listener, releasable)));
+                runner.accept(asRunnerTask(task.apply(ActionListener.releaseAfter(listener, releasable))));
                 enqueued = true;
             } finally {
                 if (enqueued == false) {
@@ -990,9 +1013,34 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         } catch (Exception e) {
             // Enqueueing can fail once the service is shutting down while uploads are still in flight: notify the listener so callers
             // release the references they hold (e.g. commit refs) rather than leaking them.
-            assert isRunning() == false : "enqueue task failed while object store service is running: " + e;
             listener.onFailure(e);
         }
+    }
+
+    private static ActionListener<Releasable> asRunnerTask(AbstractRunnable task) {
+        return new ActionListener<>() {
+            @Override
+            public void onResponse(Releasable releasable) {
+                try (releasable) {
+                    task.run();
+                }
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                assert e instanceof EsRejectedExecutionException : e;
+                try {
+                    task.onRejection(e);
+                } finally {
+                    task.onAfter();
+                }
+            }
+
+            @Override
+            public String toString() {
+                return task.toString();
+            }
+        };
     }
 
     /**
@@ -1583,11 +1631,8 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
 
     /**
      * Abstract class for commit and files upload tasks.
-     *
-     * Tasks belonging to the same shard are ordered by commit generation. Tasks belonging to different shards are ordered by the commit
-     * enqueue time.
      */
-    private abstract static class ObjectStoreTask extends AbstractRunnable implements Comparable<ObjectStoreTask> {
+    private abstract static class ObjectStoreTask extends AbstractRunnable {
 
         protected final ShardId shardId;
         protected final long generation;
@@ -1598,29 +1643,12 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
             this.generation = generation;
             this.timeInNanos = timeInNanos;
         }
-
-        @Override
-        public final int compareTo(ObjectStoreTask other) {
-            if (shardId.equals(other.shardId)) {
-                return Long.compare(generation, other.generation);
-            }
-
-            // Nano time requires relative comparisons
-            long diff = timeInNanos - other.timeInNanos;
-            if (diff == 0) {
-                return 0;
-            } else if (diff > 0) {
-                return 1;
-            } else {
-                return -1;
-            }
-        }
     }
 
     /**
      * {@link TranslogFileUploadTask} uploads the compound translog file to the object store
      */
-    private class TranslogFileUploadTask extends AbstractRunnable implements Comparable<TranslogFileUploadTask> {
+    private class TranslogFileUploadTask extends AbstractRunnable {
 
         private final String fileName;
         private final BytesReference reference;
@@ -1676,12 +1704,6 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
             }
 
             listener.onResponse(null);
-        }
-
-        @Override
-        public int compareTo(TranslogFileUploadTask o) {
-            // TODO: Implement
-            return 0;
         }
     }
 

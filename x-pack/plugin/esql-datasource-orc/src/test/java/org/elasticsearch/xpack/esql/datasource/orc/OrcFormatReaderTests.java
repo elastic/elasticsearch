@@ -29,6 +29,7 @@ import org.apache.orc.TypeDescription;
 import org.apache.orc.Writer;
 import org.apache.orc.impl.OrcTail;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.time.DateFormatter;
@@ -98,6 +99,7 @@ import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
@@ -256,6 +258,62 @@ public class OrcFormatReaderTests extends ESTestCase {
             }
         }
         assertEquals(List.of(batchSize, batchSize, totalRows - 2 * batchSize), pageSizes);
+    }
+
+    /**
+     * The row batch ORC allocates for the file's whole schema is charged to the breaker before it is allocated, so an
+     * over-limit batch is rejected on open, and the charge is released on close.
+     */
+    public void testRowBatchChargedToBreakerAndReleasedOnClose() throws Exception {
+        int batchSize = 4096;
+        TypeDescription schema = TypeDescription.createStruct()
+            .addField("id", TypeDescription.createLong())
+            .addField("tag", TypeDescription.createString())
+            .addField("score", TypeDescription.createDouble());
+        byte[] orcData = createSingleStripeOrcFile(schema, 10, (batch, row, slot) -> {
+            ((LongColumnVector) batch.cols[0]).vector[slot] = row;
+            ((BytesColumnVector) batch.cols[1]).setVal(slot, "t".getBytes(StandardCharsets.UTF_8));
+            ((DoubleColumnVector) batch.cols[2]).vector[slot] = row;
+        });
+        // Per row, with a null flag each: struct 8 + long 8 + string 16 + double 8.
+        long expected = batchSize * 44L;
+
+        long[] used = new long[1];
+        long[] peak = new long[1];
+        NoopCircuitBreaker tracking = new NoopCircuitBreaker(CircuitBreaker.REQUEST) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                used[0] += bytes;
+                peak[0] = Math.max(peak[0], used[0]);
+            }
+
+            @Override
+            public void addWithoutBreaking(long bytes) {
+                used[0] += bytes;
+            }
+        };
+        OrcFormatReader reader = new OrcFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(tracking).build());
+        try (CloseableIterator<Page> iterator = reader.read(createStorageObject(orcData), FormatReadContext.of(null, batchSize))) {
+            while (iterator.hasNext()) {
+                iterator.next().releaseBlocks();
+            }
+        }
+        assertThat(peak[0], greaterThanOrEqualTo(expected));
+        assertEquals(0L, used[0]);
+
+        NoopCircuitBreaker limited = new NoopCircuitBreaker(CircuitBreaker.REQUEST) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                throw new CircuitBreakingException("over limit", bytes, expected - 1, CircuitBreaker.Durability.TRANSIENT);
+            }
+        };
+        OrcFormatReader limitedReader = new OrcFormatReader(
+            BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(limited).build()
+        );
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> limitedReader.read(createStorageObject(orcData), FormatReadContext.of(null, batchSize))
+        );
     }
 
     /**

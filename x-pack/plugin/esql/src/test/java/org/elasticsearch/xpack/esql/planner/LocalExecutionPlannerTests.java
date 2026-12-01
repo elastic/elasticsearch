@@ -687,17 +687,48 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
 
     public void testExternalReaderBatchSize() {
         int pageSize = randomIntBetween(2, 100_000);
-        assertThat(LocalExecutionPlanner.externalReaderBatchSize(pageSize, FormatReader.NO_LIMIT, randomBoolean()), equalTo(pageSize));
-        assertThat(LocalExecutionPlanner.externalReaderBatchSize(pageSize, pageSize - 1, false), equalTo(pageSize - 1));
-        assertThat(LocalExecutionPlanner.externalReaderBatchSize(pageSize, pageSize - 1, true), equalTo(pageSize));
+        assertThat(LocalExecutionPlanner.externalReaderBatchSize(pageSize, FormatReader.NO_LIMIT, randomBoolean(), 1), equalTo(pageSize));
+        assertThat(LocalExecutionPlanner.externalReaderBatchSize(pageSize, pageSize - 1, false, 1), equalTo(pageSize - 1));
+        assertThat(LocalExecutionPlanner.externalReaderBatchSize(pageSize, pageSize - 1, true, 1), equalTo(pageSize));
         assertThat(
-            LocalExecutionPlanner.externalReaderBatchSize(pageSize, randomIntBetween(pageSize, Integer.MAX_VALUE), false),
+            LocalExecutionPlanner.externalReaderBatchSize(pageSize, randomIntBetween(pageSize, Integer.MAX_VALUE), false, 1),
             equalTo(pageSize)
         );
     }
 
+    /** Readers that split a pushed LIMIT each decode no more than their share, so none decodes rows another one admits. */
+    public void testExternalReaderBatchSizeIsPerReaderShareOfLimit() {
+        assertThat(LocalExecutionPlanner.externalReaderBatchSize(6_000, 6_000, false, 2), equalTo(3_000));
+        assertThat(LocalExecutionPlanner.externalReaderBatchSize(6_000, 6_001, false, 2), equalTo(3_001));
+        assertThat(LocalExecutionPlanner.externalReaderBatchSize(4_096, 100_000, false, 4), equalTo(4_096));
+        assertThat(LocalExecutionPlanner.externalReaderBatchSize(6_000, 6_000, true, 2), equalTo(6_000));
+        assertThat(LocalExecutionPlanner.externalReaderBatchSize(6_000, 6_000, false, 0), equalTo(6_000));
+        assertThat(LocalExecutionPlanner.externalReaderBatchSize(6_000, 3, false, 10), equalTo(1));
+    }
+
+    /** A fixed-width column whose statistics show many values per row (an array) is as wide as the statistics say. */
+    public void testExternalReaderRowBytesFixedWidthColumnWithManyValues() {
+        SplitStats.Builder builder = new SplitStats.Builder().rowCount(100);
+        builder.addColumn("values", 0, null, null, 400_000);
+        List<Attribute> columns = List.of(new ReferenceAttribute(Source.EMPTY, null, "values", DataType.INTEGER));
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(builder.build()), Map.of(), 0, 0), equalTo(4_000L));
+    }
+
     /**
-     * Column statistics give each variable-width column its own width; fixed-width types use their fixed width even when
+     * Without statistics, a fixed-width column of a sampled text schema may be an array: the sample's average width per
+     * schema column stands in, never less than the type's width and never the whole row.
+     */
+    public void testExternalReaderRowBytesFixedWidthColumnUsesSampleWidthPerColumn() {
+        List<Attribute> columns = List.of(new ReferenceAttribute(Source.EMPTY, null, "values", DataType.INTEGER));
+        // 4,000 bytes per sampled row over 4 schema columns.
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(), Map.of(), 400_000, 100, 4), equalTo(1_000L));
+        // A narrow sample never lowers the type's width, and an unknown schema size keeps it.
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(), Map.of(), 400, 100, 4), equalTo(4L));
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(), Map.of(), 400_000, 100, 0), equalTo(4L));
+    }
+
+    /**
+     * Column statistics give each variable-width column its own width; fixed-width types count at least their fixed width even when
      * statistics record a smaller encoded size (delta or bit-packed numbers).
      */
     public void testExternalReaderRowBytesFromColumnStatistics() {
@@ -811,6 +842,23 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             LocalExecutionPlanner.externalReaderRowBytes(exec.withDeclaredReadSpec(declared).withSplits(List.of(split))),
             equalTo(42L)
         );
+    }
+
+    /** A coalesced split is sized by its widest child, not by the average of its children. */
+    public void testExternalReaderRowBytesUsesLeafSplitsOfCoalescedSplit() {
+        List<Attribute> output = List.of(new ReferenceAttribute(Source.EMPTY, null, "message", DataType.KEYWORD));
+        ExternalSourceExec exec = new ExternalSourceExec(Source.EMPTY, "s3://b/*.parquet", "file", output, Map.of(), Map.of(), null);
+        ExternalSplit narrow = fileSplitWithColumnBytes("s3://b/narrow.parquet", 100, 1_000);
+        ExternalSplit wide = fileSplitWithColumnBytes("s3://b/wide.parquet", 100, 80_000);
+        ExternalSplit coalesced = new CoalescedSplit("file", List.of(narrow, wide));
+
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(exec.withSplits(List.of(coalesced))), equalTo(800L));
+    }
+
+    private static ExternalSplit fileSplitWithColumnBytes(String path, long rows, long columnBytes) {
+        SplitStats.Builder builder = new SplitStats.Builder().rowCount(rows);
+        builder.addColumn("message", 0, null, null, columnBytes);
+        return FileSplit.withSplitStats("file", StoragePath.of(path), 0, rows, ".parquet", Map.of(), Map.of(), null, builder.build());
     }
 
     /**

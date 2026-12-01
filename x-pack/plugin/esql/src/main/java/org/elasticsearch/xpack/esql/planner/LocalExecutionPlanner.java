@@ -155,12 +155,14 @@ import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.AsyncConnectorSourceOperatorFactory;
 import org.elasticsearch.xpack.esql.datasources.AsyncExternalSourceOperatorFactory;
+import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.DatasetConfigResolver;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.DeferredExtractionCapable;
 import org.elasticsearch.xpack.esql.datasources.ExternalFieldExtractOperator;
 import org.elasticsearch.xpack.esql.datasources.ExternalLimitSplits;
 import org.elasticsearch.xpack.esql.datasources.ExternalMetadataColumns;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSliceQueue;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.Federation;
@@ -333,8 +335,8 @@ public class LocalExecutionPlanner {
 
     /**
      * Cap on the {@code page_size} pragma for external sources. Some readers keep per-batch scratch outside the breaker
-     * that grows with the batch size (ORC's row batch, NDJSON record offsets), so an unbounded pragma would make that
-     * untracked memory unbounded too.
+     * that grows with the batch size (NDJSON record offsets), so an unbounded pragma would make that untracked memory
+     * unbounded too. Readers that can estimate their scratch (CSV rows, ORC's row batch) charge it to the breaker.
      */
     static final int MAX_EXTERNAL_SOURCE_PAGE_SIZE_ROWS = 262_144;
 
@@ -2611,7 +2613,7 @@ public class LocalExecutionPlanner {
             // Projection-independent, unlike attributes(): a read-configuration identity must not vary with what the query
             // selects, or a coordinator and a data node would derive different identities for the same read.
             .unifiedSchema(externalSource.unifiedSchema())
-            .batchSize(externalReaderBatchSize(pageSize, pushedLimit, externalSource.pushedFilter() != null))
+            .batchSize(externalReaderBatchSize(pageSize, pushedLimit, externalSource.pushedFilter() != null, instanceCount))
             .maxBufferSize(effectiveBufferSize)
             .rowLimit(pushedLimit)
             .executor(attributedExecutor())
@@ -2997,18 +2999,21 @@ public class LocalExecutionPlanner {
     }
 
     /**
-     * Rows the format reader decodes per batch: the page size, but no more than a pushed LIMIT. Not every reader stops at
-     * the limit inside a batch (CSV decodes whole batches, ORC allocates its row batch up front), so without this a
-     * {@code LIMIT 10} would decode a full page. A LIMIT pushed together with a filter ({@code filtered}) is not applied:
+     * Rows the format reader decodes per batch: the page size, but no more than a pushed LIMIT's share per reader
+     * ({@code instanceCount} readers split it). Not every reader stops at the limit inside a batch (CSV decodes whole
+     * batches, ORC allocates its row batch up front), so without this a {@code LIMIT 10} would decode a full page, and
+     * with {@code LIMIT 6000} and a 6,000-row page two readers would each decode 6,000 rows for 6,000 admitted. A LIMIT
+     * pushed together with a filter ({@code filtered}) is not applied:
      * the reader may have to decode many batches to find N matches, and small batches would only add per-batch cost.
      * The page size itself stays unclamped for driver and buffer sizing, as {@code LuceneSourceOperator} does with its
      * limit.
      */
-    static int externalReaderBatchSize(int pageSize, int pushedLimit, boolean filtered) {
+    static int externalReaderBatchSize(int pageSize, int pushedLimit, boolean filtered, int instanceCount) {
         if (pushedLimit == FormatReader.NO_LIMIT || filtered) {
             return pageSize;
         }
-        return Math.min(pageSize, Math.max(1, pushedLimit));
+        int sharePerReader = Math.toIntExact(Math.ceilDiv((long) Math.max(1, pushedLimit), (long) Math.max(1, instanceCount)));
+        return Math.min(pageSize, sharePerReader);
     }
 
     /**
@@ -3020,12 +3025,7 @@ public class LocalExecutionPlanner {
     @Nullable
     static Long externalReaderRowBytes(ExternalSourceExec exec) {
         List<SplitStats> stats = new ArrayList<>();
-        for (ExternalSplit split : exec.splits()) {
-            SplitStats splitStats = split.splitStats();
-            if (splitStats != null) {
-                stats.add(splitStats);
-            }
-        }
+        collectLeafSplitStats(exec.splits(), stats);
         if (stats.isEmpty()) {
             SplitStats listing = exec.sourceMetadataStats();
             if (listing != null) {
@@ -3047,14 +3047,44 @@ public class LocalExecutionPlanner {
         Map<String, Object> sourceMetadata = exec.sourceMetadata();
         long sampleBytes = declared ? 0 : longValue(sourceMetadata, SourceMetadata.SAMPLE_BYTES_KEY);
         long sampleRows = declared ? 0 : longValue(sourceMetadata, SourceMetadata.SAMPLE_ROWS_KEY);
-        return externalReaderRowBytes(columns, stats, renames, sampleBytes, sampleRows);
+        ExternalSchema schema = exec.unifiedSchema();
+        return externalReaderRowBytes(columns, stats, renames, sampleBytes, sampleRows, schema == null ? 0 : schema.size());
+    }
+
+    static Long externalReaderRowBytes(
+        List<Attribute> columns,
+        List<? extends SplitStats> stats,
+        Map<String, String> renames,
+        long sampleBytes,
+        long sampleRows
+    ) {
+        return externalReaderRowBytes(columns, stats, renames, sampleBytes, sampleRows, 0);
+    }
+
+    /**
+     * Collects statistics per leaf split. A {@link CoalescedSplit} reports its children's statistics merged, which would
+     * average a wide file with narrow ones although the reader decodes each file on its own.
+     */
+    private static void collectLeafSplitStats(List<ExternalSplit> splits, List<SplitStats> into) {
+        for (ExternalSplit split : splits) {
+            if (split instanceof CoalescedSplit coalesced) {
+                collectLeafSplitStats(coalesced.children(), into);
+                continue;
+            }
+            SplitStats splitStats = split.splitStats();
+            if (splitStats != null) {
+                into.add(splitStats);
+            }
+        }
     }
 
     /**
      * Bytes per row for {@code columns}, or {@code null} when unknown.
      * <ol>
-     *   <li>A fixed-width type counts its fixed width. Statistics are not used for these: Parquet records encoded sizes,
-     *       which for delta, bit-packed or RLE numbers can be a fraction of the decoded block.</li>
+     *   <li>A fixed-width type counts at least its fixed width, since a statistic can understate it (Parquet records
+     *       encoded sizes, a fraction of the decoded block for delta, bit-packed or RLE numbers) but a value can also hold
+     *       many values, as an NDJSON array does, which a statistic or, lacking one, the sample's average width per
+     *       schema column reveals.</li>
      *   <li>A variable-width column counts the widest of its per-split widths (uncompressed size over row count), looked
      *       up by its name and, failing that, by the physical name {@code renames} maps it to. For Parquet that is the
      *       encoded column-chunk size, so dictionary-encoded columns count compactly.</li>
@@ -3070,15 +3100,23 @@ public class LocalExecutionPlanner {
         List<? extends SplitStats> stats,
         Map<String, String> renames,
         long sampleBytes,
-        long sampleRows
+        long sampleRows,
+        int schemaColumns
     ) {
         long width = 0;
         for (Attribute column : columns) {
+            long columnBytes = widestColumnBytesPerRow(column.name(), stats, renames);
             if (FIXED_WIDTH_TYPES.contains(column.dataType())) {
-                width += column.dataType().estimatedSize();
+                if (columnBytes >= 0 || sampleBytes <= 0 || sampleRows <= 0) {
+                    width += Math.max(column.dataType().estimatedSize(), columnBytes);
+                    continue;
+                }
+                // No statistics, but a sampled text schema: the column may hold arrays (NDJSON), so its type's width is
+                // only a floor and the sampled row's average width per schema column stands in, not the whole row.
+                long sampledColumnBytes = schemaColumns > 0 ? Math.ceilDiv(Math.ceilDiv(sampleBytes, sampleRows), schemaColumns) : 0L;
+                width += Math.max(column.dataType().estimatedSize(), sampledColumnBytes);
                 continue;
             }
-            long columnBytes = widestColumnBytesPerRow(column.name(), stats, renames);
             if (columnBytes >= 0) {
                 width += columnBytes;
             } else if (sampleBytes > 0 && sampleRows > 0) {

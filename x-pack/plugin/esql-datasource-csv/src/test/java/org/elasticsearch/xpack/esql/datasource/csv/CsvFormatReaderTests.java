@@ -884,8 +884,8 @@ public class CsvFormatReaderTests extends ESTestCase {
         }
         assertEquals(rows, read);
         assertThat(breaker.labels, Matchers.hasItem("csv_batch_rows"));
-        // 100 rows, each with a 400-character unprojected column, are charged at well over 40,000 bytes.
-        assertThat(breaker.largestCharge("csv_batch_rows"), Matchers.greaterThan(40_000L));
+        // 100 rows, each with a 400-character unprojected column, hold well over 40,000 bytes at once.
+        assertThat(breaker.peakUsed.get(), Matchers.greaterThan(40_000L));
         assertEquals(0, breaker.getUsed());
     }
 
@@ -927,6 +927,53 @@ public class CsvFormatReaderTests extends ESTestCase {
         assertEquals(0, breaker.getUsed());
     }
 
+    /**
+     * The batch is charged as its rows are read, so a limit far below the batch's size rejects it after a handful of
+     * rows rather than after the whole batch is on the heap.
+     */
+    public void testBatchRowsAreChargedWhileReading() throws Exception {
+        long limit = 20_000;
+        LabelTrackingBreaker breaker = new LabelTrackingBreaker() {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (getUsed() + bytes > limit) {
+                    throw new CircuitBreakingException("over limit", bytes, limit, CircuitBreaker.Durability.TRANSIENT);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        CsvFormatReader reader = new CsvFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build())
+            .withDirectBlockEnabled(false);
+        FormatReadContext ctx = FormatReadContext.builder().firstSplit(true).lastSplit(true).recordAligned(true).batchSize(10_000).build();
+        try (CloseableIterator<Page> it = reader.read(createStorageObject(paddedCsv(10_000, -1)), ctx)) {
+            expectThrows(CircuitBreakingException.class, () -> {
+                while (it.hasNext()) {
+                    it.next().releaseBlocks();
+                }
+            });
+        }
+        // Each row is charged on its own: the breaker rejected the batch after a few dozen of its 10,000 rows.
+        assertThat(breaker.charges("csv_batch_rows"), Matchers.lessThan(100L));
+        assertEquals(0, breaker.getUsed());
+    }
+
+    /**
+     * The direct path's reused keyword buffers are charged as they grow, and released when the iterator closes.
+     */
+    public void testDirectRetainedKeywordBuffersChargedAndReleasedOnClose() throws Exception {
+        LabelTrackingBreaker breaker = new LabelTrackingBreaker();
+        CsvFormatReader reader = new CsvFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build())
+            .withDirectBlockEnabled(true);
+        FormatReadContext ctx = FormatReadContext.builder().firstSplit(true).lastSplit(true).recordAligned(true).batchSize(100).build();
+        try (CloseableIterator<Page> it = reader.read(createStorageObject(paddedCsv(300, -1)), ctx)) {
+            while (it.hasNext()) {
+                it.next().releaseBlocks();
+            }
+        }
+        assertThat(breaker.labels, Matchers.hasItem("csv_retained_values"));
+        assertEquals(0, breaker.getUsed());
+    }
+
     /** A typed CSV of {@code rows} rows with an id and a 400-character pad column; row {@code badRow} has a non-numeric id. */
     private static String paddedCsv(int rows, int badRow) {
         String pad = "p".repeat(400);
@@ -938,10 +985,11 @@ public class CsvFormatReaderTests extends ESTestCase {
     }
 
     /** Records every label charged and the largest single charge per label, and tracks bytes in use. */
-    private static final class LabelTrackingBreaker extends NoopCircuitBreaker {
+    private static class LabelTrackingBreaker extends NoopCircuitBreaker {
         private final AtomicLong used = new AtomicLong();
         private final Set<String> labels = ConcurrentHashMap.newKeySet();
-        private final Map<String, Long> largest = new ConcurrentHashMap<>();
+        private final AtomicLong peakUsed = new AtomicLong();
+        private final Map<String, Long> chargeCount = new ConcurrentHashMap<>();
 
         LabelTrackingBreaker() {
             super(CircuitBreaker.REQUEST);
@@ -950,8 +998,8 @@ public class CsvFormatReaderTests extends ESTestCase {
         @Override
         public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
             labels.add(label);
-            largest.merge(label, bytes, Math::max);
-            used.addAndGet(bytes);
+            chargeCount.merge(label, 1L, Long::sum);
+            peakUsed.accumulateAndGet(used.addAndGet(bytes), Math::max);
         }
 
         @Override
@@ -964,8 +1012,8 @@ public class CsvFormatReaderTests extends ESTestCase {
             return used.get();
         }
 
-        long largestCharge(String label) {
-            return largest.getOrDefault(label, 0L);
+        long charges(String label) {
+            return chargeCount.getOrDefault(label, 0L);
         }
     }
 

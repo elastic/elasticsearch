@@ -629,13 +629,16 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         RecordReader rows = reader.rows(readOptions);
 
         CloseableIterator<Page> iter;
+        long rowBatchBytes = 0;
         try {
+            rowBatchBytes = chargeRowBatch(blockFactory, schema, batchSize);
             iter = new OrcPageIterator(
                 reader,
                 rows,
                 schema,
                 projectedAttributes,
                 batchSize,
+                rowBatchBytes,
                 blockFactory,
                 StripeSkipTable.build(reader, schema, dynamicThreshold, 0L, Long.MAX_VALUE, declaredDateFormats, declaredTypeColumns),
                 counters,
@@ -649,6 +652,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
                 Long.MAX_VALUE
             );
         } catch (Exception e) {
+            blockFactory.breaker().addWithoutBreaking(-rowBatchBytes);
             IOUtils.closeWhileHandlingException(rows, reader);
             throw e;
         }
@@ -787,13 +791,16 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         }
         RecordReader rows = reader.rows(readOptions);
 
+        long rowBatchBytes = 0;
         try {
+            rowBatchBytes = chargeRowBatch(blockFactory, schema, batchSize);
             return new OrcPageIterator(
                 reader,
                 rows,
                 schema,
                 projectedAttributes,
                 batchSize,
+                rowBatchBytes,
                 blockFactory,
                 StripeSkipTable.build(reader, schema, dynamicThreshold, rangeStart, rangeEnd, declaredDateFormats, declaredTypeColumns),
                 counters,
@@ -807,9 +814,38 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
                 rangeEnd
             );
         } catch (Exception e) {
+            blockFactory.breaker().addWithoutBreaking(-rowBatchBytes);
             IOUtils.closeWhileHandlingException(rows, reader);
             throw e;
         }
+    }
+
+    /**
+     * Charges the ORC row batch to the request breaker before it is allocated. ORC sizes the batch's column vectors for the
+     * file's whole schema, projected or not, so its size is {@code batchSize} times the schema's width, and a large
+     * {@code page_size} on a wide schema would otherwise allocate it untracked. The estimate counts the vector arrays
+     * (values, or offsets and lengths), not the data that ORC grows lazily while decoding. Returns the bytes charged.
+     */
+    private static long chargeRowBatch(BlockFactory blockFactory, TypeDescription schema, int batchSize) {
+        long bytes = Math.multiplyExact((long) batchSize, estimateRowBatchBytesPerRow(schema));
+        blockFactory.breaker().addEstimateBytesAndMaybeBreak(bytes, "orc_row_batch");
+        return bytes;
+    }
+
+    /**
+     * Vector bytes one row occupies across {@code type} and its children: the value slot (8 bytes, 16 for references,
+     * list offsets and lengths, and timestamps, 48 for decimals' per-row objects) plus the null flag.
+     */
+    static long estimateRowBatchBytesPerRow(TypeDescription type) {
+        long bytes = switch (type.getCategory()) {
+            case DECIMAL -> 48L;
+            case STRING, VARCHAR, CHAR, BINARY, TIMESTAMP, TIMESTAMP_INSTANT, Geometry, Geography, LIST, MAP -> 16L;
+            case BOOLEAN, BYTE, SHORT, INT, LONG, FLOAT, DOUBLE, DATE, STRUCT, UNION -> 8L;
+        } + 1L;
+        for (TypeDescription child : type.getChildren() == null ? List.<TypeDescription>of() : type.getChildren()) {
+            bytes += estimateRowBatchBytesPerRow(child);
+        }
+        return bytes;
     }
 
     /** Returns {@code object.length()} if known, or 0 when unavailable. Best-effort sizing for
@@ -1478,6 +1514,8 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
 
         @Nullable
         private final OrcReaderCounters counters;
+        /** Breaker bytes charged for {@link #batch}, released on close. */
+        private long rowBatchBytes;
 
         OrcPageIterator(
             Reader reader,
@@ -1485,6 +1523,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             TypeDescription schema,
             List<Attribute> attributes,
             int batchSize,
+            long rowBatchBytes,
             BlockFactory blockFactory,
             StripeSkipTable stripeSkipTable,
             OrcReaderCounters counters,
@@ -1506,6 +1545,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             this.rows = rows;
             this.attributes = attributes;
             this.blockFactory = blockFactory;
+            this.rowBatchBytes = rowBatchBytes;
             this.batch = schema.createRowBatch(batchSize);
             this.stripeSkipTable = stripeSkipTable;
             this.counters = counters;
@@ -2656,7 +2696,14 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
             try {
                 rows.close();
             } finally {
-                reader.close();
+                try {
+                    reader.close();
+                } finally {
+                    if (rowBatchBytes > 0) {
+                        blockFactory.breaker().addWithoutBreaking(-rowBatchBytes);
+                        rowBatchBytes = 0;
+                    }
+                }
             }
         }
     }

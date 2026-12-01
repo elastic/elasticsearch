@@ -90,7 +90,7 @@ public class RelocationOtherNodeShutdownTimeouts {
             );
         }
 
-        // Use the deadline with the smallest equal share: as a fair heuristic, it is the one this shard is the most likely to delay.
+        // Use the deadline with the smallest equal share: as a heuristic, it is the one this shard is the most likely to delay.
         final var tightestDeadline = Collections.min(graceDeadlines, comparingDouble(GraceDeadline::waitMs));
         if (tightestDeadline.remainingMs() == 0) {
             // the warming cap does not free a slot, so the shards of the passed deadline may still be queued for one

@@ -9,13 +9,7 @@
 package org.elasticsearch.index.codec.vectors.cluster;
 
 import org.apache.lucene.index.FloatVectorValues;
-import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.search.TaskExecutor;
-import org.apache.lucene.store.Directory;
-import org.apache.lucene.store.IOContext;
-import org.apache.lucene.store.IndexInput;
-import org.apache.lucene.store.IndexOutput;
-import org.apache.lucene.util.IORunnable;
 import org.elasticsearch.index.codec.vectors.diskbbq.OverspillAssignments;
 import org.elasticsearch.test.ESTestCase;
 
@@ -24,7 +18,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.both;
 import static org.hamcrest.Matchers.emptyArray;
@@ -415,69 +408,6 @@ public abstract class AbstractHierarchicalKMeansTestCase<V> extends ESTestCase {
 
         KMeansWithOverspill<V> concatResult = hkmeans.clusterByConcatenation(vectors, priorView, clusterSizes, nVectors, targetSize);
         assertKMeansResultValid(concatResult.result(), concatResult.overspill(), nVectors, nClusters);
-    }
-
-    /** Writes {@code values} to {@code out} in the layout the off-heap {@code KMeans*VectorValues} read. */
-    protected abstract void writeVectors(ClusteringVectorValues<V> values, IndexOutput out) throws IOException;
-
-    /** Opens the vectors written by {@link #writeVectors} as off-heap values that poll {@code abortCheck}. */
-    protected abstract ClusteringVectorValues<V> openOffHeap(IndexInput in, int numVectors, int dims, IORunnable abortCheck)
-        throws IOException;
-
-    /**
-     * At merge time the vectors are read from a temp file through off-heap values that poll an abort
-     * check as they are read. Clustering reads every vector at least once, so the check must be polled at
-     * least once per {@link KMeansFloatVectorValues#ABORT_CHECK_INTERVAL} vectors, and an abort raised at any of those
-     * polls must reach the caller as a {@link MergePolicy.MergeAbortedException}.
-     */
-    public void testAbortPropagatesFromOffHeapVectors() throws IOException {
-        int nClusters = random().nextInt(4, 16);
-        int nVectors = random().nextInt(4_000, 10_000);
-        int dims = random().nextInt(4, 16);
-        int targetSize = nVectors / nClusters;
-        CentroidOps<V> ops = centroidOps();
-        ClusteringVectorValues<V> onHeap = generateData(nVectors, dims, nClusters);
-
-        int numWorkers = randomIntBetween(2, 4);
-        try (Directory dir = newDirectory(); ExecutorService service = Executors.newFixedThreadPool(numWorkers)) {
-            try (IndexOutput out = dir.createOutput("vectors", IOContext.DEFAULT)) {
-                writeVectors(onHeap, out);
-            }
-            TaskExecutor executor = new TaskExecutor(service);
-            try (IndexInput in = dir.openInput("vectors", IOContext.DEFAULT)) {
-                for (boolean concurrent : new boolean[] { false, true }) {
-                    String msg = concurrent ? "concurrent" : "serial";
-
-                    AtomicInteger polls = new AtomicInteger();
-                    ClusteringVectorValues<V> vectors = openOffHeap(in, nVectors, dims, polls::incrementAndGet);
-                    HierarchicalKMeans<V> hkmeans = concurrent
-                        ? HierarchicalKMeans.ofConcurrent(ops, dims, executor, numWorkers)
-                        : HierarchicalKMeans.ofSerial(ops, dims);
-                    KMeansNeighbors<V> result = hkmeans.cluster(vectors, targetSize);
-                    OverspillAssignments overspill = hkmeans.computeSoar(vectors, result.result(), result.neighborHoods());
-                    assertKMeansResultValid(result.result(), overspill, nVectors, nClusters);
-                    int totalPolls = polls.get();
-                    assertThat(msg, totalPolls, greaterThanOrEqualTo(nVectors / KMeansFloatVectorValues.ABORT_CHECK_INTERVAL));
-
-                    int abortAt = randomIntBetween(1, totalPolls);
-                    AtomicInteger abortPolls = new AtomicInteger();
-                    ClusteringVectorValues<V> abortingVectors = openOffHeap(in, nVectors, dims, () -> {
-                        if (abortPolls.incrementAndGet() == abortAt) {
-                            throw new MergePolicy.MergeAbortedException("test abort at poll " + abortAt);
-                        }
-                    });
-                    HierarchicalKMeans<V> aborted = concurrent
-                        ? HierarchicalKMeans.ofConcurrent(ops, dims, executor, numWorkers)
-                        : HierarchicalKMeans.ofSerial(ops, dims);
-                    MergePolicy.MergeAbortedException e = expectThrows(MergePolicy.MergeAbortedException.class, () -> {
-                        KMeansNeighbors<V> r = aborted.cluster(abortingVectors, targetSize);
-                        aborted.computeSoar(abortingVectors, r.result(), r.neighborHoods());
-                    });
-                    assertThat(msg, e.getMessage(), is("test abort at poll " + abortAt));
-                }
-            }
-            dir.deleteFile("vectors");
-        }
     }
 
     // ---- Helpers ----

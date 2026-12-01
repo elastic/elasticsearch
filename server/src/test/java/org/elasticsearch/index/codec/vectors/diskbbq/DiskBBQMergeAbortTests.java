@@ -74,6 +74,8 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
     private static final String ID_FIELD = "id";
     private static final String VECTORS_PACKAGE = "org.elasticsearch.index.codec.vectors";
     private static final Set<String> IVF_TEMP_FILE_MARKERS = Set.of("ivfvec_", "ivfdoc_", "civf_", "qvec_");
+    private static final String SECOND_LEVEL_METHOD = "createCentroidSupplier";
+    private static final String SECOND_LEVEL_PHASE = "KMeansFloatVectorValues:" + SECOND_LEVEL_METHOD;
 
     private static final int VECTORS_PER_CLUSTER = 64;
     // small enough that the merged segment has more centroids than this squared, so the centroids are clustered again
@@ -205,13 +207,15 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
     }
 
     /**
-     * Runs the same forced merge twice over identical indices. The first run is not aborted and records which code
-     * polled for an abort. The second run aborts the merge at one of the polls made from the IVF code, picked at random,
-     * checks that the abort landed in the IVF code, in the same phase as in the first run when the merge is single
-     * threaded, and checks the index is left in a clean state.
+     * Runs the same forced merge three times over identical indices. The first run is not aborted and records which
+     * code polled for an abort. The second run aborts the merge at one of the polls made from the IVF code, picked at
+     * random. The third run aborts while the centroids are clustered for the second level, which reads through the same
+     * off-heap values as the first level and would otherwise not be told apart from it. Both aborted runs check that
+     * the abort landed in the IVF code, in the same phase as in the first run when the merge is single threaded, and
+     * that the index is left in a clean state.
      *
      * @param format             builds the vectors format under test; it may use the merge executor of this test and
-     *                           must build an equivalent format on every call so both runs poll in the same order
+     *                           must build an equivalent format on every call so all runs poll in the same order
      * @param postingsWriterClass the class that writes the posting lists from the quantized temp file and is expected to
      *                           poll for an abort once per centroid, or {@code null} when the format has no such pass
      * @param expectCalibration  whether auto calibration runs on merge for this format and is expected to poll
@@ -240,15 +244,20 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
             }
         }
         List<Long> ivfPolls = new ArrayList<>();
+        List<Long> secondLevelPolls = new ArrayList<>();
         for (int i = 0; i < phases.size(); i++) {
             if (phases.get(i) != null) {
                 ivfPolls.add(i + 1L);
             }
+            if (SECOND_LEVEL_PHASE.equals(phases.get(i))) {
+                secondLevelPolls.add(i + 1L);
+            }
         }
         assertThat("the IVF merge code never polled for an abort", ivfPolls, not(empty()));
+        assertThat("the second-level clustering never polled for an abort", secondLevelPolls, not(empty()));
         // the raw-vector dump and the hand-over to the flat vectors delegate poll from the base writer, clustering and
         // quantization poll through the off-heap values they read the vectors from, the postings pass polls per centroid
-        List<String> expectedPhases = new ArrayList<>(List.of("IVFVectorsWriter", "KMeansFloatVectorValues"));
+        List<String> expectedPhases = new ArrayList<>(List.of("IVFVectorsWriter", "KMeansFloatVectorValues", SECOND_LEVEL_PHASE));
         if (postingsWriterClass != null) {
             expectedPhases.add(postingsWriterClass);
         }
@@ -257,8 +266,16 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
         }
         assertThat(phases, hasItems(expectedPhases.toArray(String[]::new)));
 
-        // abort run: the merge is aborted at one of the IVF polls and must leave the index untouched
-        long abortAt = randomFrom(ivfPolls);
+        abortAndVerify(format, vectors, liveDocs, phases, randomFrom(ivfPolls));
+        abortAndVerify(format, vectors, liveDocs, phases, randomFrom(secondLevelPolls));
+    }
+
+    /**
+     * Aborts the merge at the {@code abortAt}th poll, which must be one of the IVF polls recorded in
+     * {@code dryRunPhases}, and checks the merge leaves the index untouched and mergeable.
+     */
+    private void abortAndVerify(Supplier<KnnVectorsFormat> format, float[][] vectors, int liveDocs, List<String> dryRunPhases, long abortAt)
+        throws IOException {
         List<String> abortPhases = new ArrayList<>();
         AbortingMergePolicy aborting = new AbortingMergePolicy(abortAt, abortPhases);
         try (Directory dir = newDirectory()) {
@@ -270,7 +287,7 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
                 String abortedPhase = abortPhases.get((int) abortAt - 1);
                 assertNotNull("the abort did not land in the IVF merge code", abortedPhase);
                 if (mergeExecutorService == null) {
-                    assertEquals(phases.get((int) abortAt - 1), abortedPhase);
+                    assertEquals(dryRunPhases.get((int) abortAt - 1), abortedPhase);
                 }
                 try (DirectoryReader reader = DirectoryReader.open(writer)) {
                     assertEquals("the aborted merge must not have produced a segment", NUM_SEGMENTS, reader.leaves().size());
@@ -355,8 +372,8 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
     /**
      * Wraps every merge so that {@code isAborted()} counts how often it is polled and marks the merge as aborted on the
      * {@code abortAt}th poll, the same way the stateless {@code IndexEngine} marks a merge as aborted from its
-     * {@code isAborted()} override once a relocation starts. The innermost class of this package on the stack of each
-     * poll is recorded in {@code phases} at the index of the poll, or {@code null} for polls made by Lucene itself.
+     * {@code isAborted()} override once a relocation starts. The phase of each poll, see {@link #pollPhase()}, is
+     * recorded in {@code phases} at the index of the poll.
      */
     private static class AbortingMergePolicy extends OneMergeWrappingMergePolicy {
 
@@ -381,7 +398,7 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
                     long poll;
                     synchronized (phases) {
                         poll = polls.incrementAndGet();
-                        phases.add(innermostVectorsFrame());
+                        phases.add(pollPhase());
                     }
                     if (poll == abortAt) {
                         setAborted();
@@ -393,19 +410,27 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
     }
 
     /**
-     * The simple name of the outermost class of the innermost frame from this package on the current stack, skipping
-     * this test and the small helper that only forwards to the abort check, or {@code null} if there is none.
+     * The phase of the current poll: the simple name of the outermost class of the innermost frame from this package
+     * on the stack, skipping this test and the small helper that only forwards to the abort check, or {@code null} for
+     * a poll made by Lucene itself. Polls made while the centroids are clustered for the second level carry the
+     * {@link #SECOND_LEVEL_METHOD} suffix, since they read through the same class as the first-level clustering.
      */
-    private static String innermostVectorsFrame() {
-        return StackWalker.getInstance()
+    private static String pollPhase() {
+        List<StackWalker.StackFrame> frames = StackWalker.getInstance()
             .walk(
-                frames -> frames.filter(frame -> frame.getClassName().startsWith(VECTORS_PACKAGE))
+                stack -> stack.filter(frame -> frame.getClassName().startsWith(VECTORS_PACKAGE))
                     .filter(frame -> frame.getClassName().startsWith(DiskBBQMergeAbortTests.class.getName()) == false)
                     .filter(frame -> frame.getMethodName().equals("checkAbort") == false)
-                    .map(frame -> outerSimpleName(frame.getClassName()))
-                    .findFirst()
-            )
-            .orElse(null);
+                    .toList()
+            );
+        if (frames.isEmpty()) {
+            return null;
+        }
+        String phase = outerSimpleName(frames.get(0).getClassName());
+        if (frames.stream().anyMatch(frame -> frame.getMethodName().equals(SECOND_LEVEL_METHOD))) {
+            return phase + ":" + SECOND_LEVEL_METHOD;
+        }
+        return phase;
     }
 
     private static String outerSimpleName(String className) {

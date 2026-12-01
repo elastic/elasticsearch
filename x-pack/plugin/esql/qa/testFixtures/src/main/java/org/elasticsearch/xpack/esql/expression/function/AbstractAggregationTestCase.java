@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.expression.function;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.aggregation.Aggregator;
 import org.elasticsearch.compute.aggregation.AggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
@@ -73,6 +74,14 @@ import static org.hamcrest.Matchers.startsWith;
  * Base class for aggregation tests.
  */
 public abstract class AbstractAggregationTestCase extends AbstractFunctionTestCase {
+    private static final int MAX_GROUP_COUNT = 1000;
+    /**
+     * Upper bound on the input bytes summed over all groups. It is a small fraction of the 512mb test heap, so even an
+     * aggregation that keeps every value stays far below the breaker, while the largest current inputs, under 1mb of
+     * long strings, still get at least 16 groups.
+     */
+    private static final long GROUPED_INPUT_BYTES_BUDGET = ByteSizeValue.ofMb(16).getBytes();
+
     /**
      * Converts a list of aggregation test cases into a list of parameter suppliers.
      * Also, adds a default set of extra test cases.
@@ -212,29 +221,31 @@ public abstract class AbstractAggregationTestCase extends AbstractFunctionTestCa
     }
 
     private Object aggregateGroupingSingleMode(Expression expression, List<Page> pages) {
-        List<Object> results;
         assumeFalse(
             "Grouping aggregations must receive data to check results",
             pages.isEmpty() || pages.getFirst().getPositionCount() == 0
         );
 
         try (var aggregator = groupingAggregator(expression, initialInputChannels(), AggregatorMode.SINGLE)) {
-            var groupCount = randomIntBetween(1, 1000);
+            var groupCount = randomIntBetween(1, maxGroupCount(pages));
             for (Page inputPage : pages) {
                 if (inputPage.getPositionCount() > 0) {
                     processPageGrouping(aggregator, inputPage, groupCount);
                 }
             }
 
-            results = extractResultsFromAggregator(aggregator, PlannerUtils.toElementType(expression.dataType()), groupCount);
+            return extractGroupResultFromAggregator(aggregator, PlannerUtils.toElementType(expression.dataType()), groupCount);
         }
+    }
 
-        if (isDeterministic()) {
-            assertThat("All groups must have the same result", results.stream().distinct().count(), is(1L));
-        }
-
-        assert results.isEmpty() == false;
-        return results.getFirst();
+    /**
+     * Every input row is added to every group, so in the worst case, an aggregation that keeps all its values, each group
+     * holds a copy of the input. Bounding the group count by input size rather than a flat number keeps up to
+     * {@link #MAX_GROUP_COUNT} groups for small inputs without letting large ones exhaust the test heap.
+     */
+    private static int maxGroupCount(List<Page> pages) {
+        long inputBytes = pages.stream().mapToLong(Page::ramBytesUsedByBlocks).sum();
+        return Math.clamp(GROUPED_INPUT_BYTES_BUDGET / Math.max(1, inputBytes), 1, MAX_GROUP_COUNT);
     }
 
     private Object aggregateWithIntermediates(Expression expression, List<Page> pages) {
@@ -587,9 +598,10 @@ public abstract class AbstractAggregationTestCase extends AbstractFunctionTestCa
     }
 
     /**
-     * Returns a list of results, one for each group from 0 to {@code groupCount}
+     * Returns the result of the first group. Every group received the same input, so for deterministic aggregations
+     * every other group must have the same result; they are compared one at a time rather than all materialized.
      */
-    private List<Object> extractResultsFromAggregator(GroupingAggregator aggregator, ElementType expectedElementType, int groupCount) {
+    private Object extractGroupResultFromAggregator(GroupingAggregator aggregator, ElementType expectedElementType, int groupCount) {
         var blocksArraySize = randomIntBetween(1, 10);
         var resultBlockIndex = randomIntBetween(0, blocksArraySize - 1);
         var blocks = new Block[blocksArraySize];
@@ -606,8 +618,15 @@ public abstract class AbstractAggregationTestCase extends AbstractFunctionTestCa
 
             // For null blocks, the element type is NULL, so if the provided matcher matches, the type works too
             assertThat(block.elementType(), is(oneOf(expectedElementType, ElementType.NULL)));
+            assertThat(block.getPositionCount(), equalTo(groupCount));
 
-            return IntStream.range(0, groupCount).mapToObj(position -> toJavaObject(blocks[resultBlockIndex], position)).toList();
+            Object first = toJavaObject(block, 0);
+            if (isDeterministic()) {
+                for (int group = 1; group < groupCount; group++) {
+                    assertThat("Group " + group + " must have the same result as group 0", toJavaObject(block, group), equalTo(first));
+                }
+            }
+            return first;
         } finally {
             Releasables.close(blocks);
         }

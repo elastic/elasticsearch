@@ -1880,11 +1880,11 @@ public class SchemaReconciliationTests extends ESTestCase {
         SourceMetadata both = nestedMeta(idAnd("items"), list("items", Map.of("qty", DataType.INTEGER, "sku", DataType.KEYWORD)));
         SourceMetadata qtyOnly = nestedMeta(idAnd("items"), list("items", Map.of("qty", DataType.INTEGER)));
         assertEquals(
-            "nested field [items.sku] is [absent] in [f2.parquet], [keyword] in [f1.parquet]" + UNION_HINT,
+            "[f2.parquet]: nested field [items.sku] is [absent], in [f1.parquet] it is [keyword]" + UNION_HINT,
             strictFailure(orderedMap(F1, both, F2, qtyOnly))
         );
         assertEquals(
-            "nested field [items.sku] is [keyword] in [f1.parquet], [absent] in [f2.parquet]" + UNION_HINT,
+            "[f1.parquet]: nested field [items.sku] is [keyword], in [f2.parquet] it is [absent]" + UNION_HINT,
             strictFailure(orderedMap(F2, qtyOnly, F1, both))
         );
     }
@@ -1894,11 +1894,11 @@ public class SchemaReconciliationTests extends ESTestCase {
         SourceMetadata ints = nestedMeta(idAnd("items"), list("items", Map.of("qty", DataType.INTEGER)));
         SourceMetadata longs = nestedMeta(idAnd("items"), list("items", Map.of("qty", DataType.LONG)));
         assertEquals(
-            "nested field [items.qty] is [long] in [f2.parquet], [integer] in [f1.parquet]" + UNION_HINT,
+            "[f2.parquet]: nested field [items.qty] is [long], in [f1.parquet] it is [integer]" + UNION_HINT,
             strictFailure(orderedMap(F1, ints, F2, longs))
         );
         assertEquals(
-            "nested field [items.qty] is [integer] in [f1.parquet], [long] in [f2.parquet]" + UNION_HINT,
+            "[f1.parquet]: nested field [items.qty] is [integer], in [f2.parquet] it is [long]" + UNION_HINT,
             strictFailure(orderedMap(F2, longs, F1, ints))
         );
     }
@@ -1940,7 +1940,10 @@ public class SchemaReconciliationTests extends ESTestCase {
             list("a", Map.of("x", DataType.INTEGER, "y", DataType.INTEGER)),
             list("b", Map.of("x", DataType.INTEGER))
         );
-        assertThat(strictFailure(orderedMap(F1, first, F2, second)), containsString("nested field [a.x] is [integer] in [f2.parquet]"));
+        assertThat(
+            strictFailure(orderedMap(F1, first, F2, second)),
+            containsString("[f2.parquet]: nested field [a.x] is [integer], in [f1.parquet] it is [long]")
+        );
     }
 
     public void testNestedUnionUnitesFields() {
@@ -2120,6 +2123,36 @@ public class SchemaReconciliationTests extends ESTestCase {
         );
     }
 
+    /** A list whose enclosing structure is a value in another file disagrees on structure, under either policy. */
+    public void testNestedRejectsAListWhoseEnclosingStructureIsAValueElsewhere() {
+        bothOrders(
+            nestedMeta(
+                List.of(attr("id", DataType.LONG), attr("a.items", DataType.UNSUPPORTED)),
+                list("a.items", Map.of("x", DataType.LONG))
+            ),
+            meta(List.of(attr("id", DataType.LONG), attr("a", DataType.LONG))),
+            files -> {
+                String expected = "[a.items] is a list of structures in [f1.parquet] but [a] is a value in [f2.parquet]";
+                assertEquals(expected, unionFailure(files));
+                assertEquals(expected, strictFailure(files));
+            }
+        );
+    }
+
+    /** The cap is per list: two lists of two fields each stay under a cap of three. */
+    public void testNestedUnionCapIsPerList() {
+        List<Attribute> schema = List.of(attr("x", DataType.UNSUPPORTED), attr("y", DataType.UNSUPPORTED));
+        Map<StoragePath, SourceMetadata> files = orderedMap(
+            F1,
+            nestedMeta(schema, list("x", Map.of("a", DataType.LONG)), list("y", Map.of("a", DataType.LONG))),
+            F2,
+            nestedMeta(schema, list("x", Map.of("b", DataType.LONG)), list("y", Map.of("b", DataType.LONG)))
+        );
+        NestedColumns united = SchemaReconciliation.reconcileNestedUnionByName(files, w -> {}, 3);
+        assertEquals(2, united.get("x").leaves().size());
+        assertEquals(2, united.get("y").leaves().size());
+    }
+
     /** Each file is held to the cap when it is discovered; their union is held to it here, with the column union's error. */
     public void testNestedUnionRejectsMoreFieldsThanTheCap() {
         Map<StoragePath, SourceMetadata> files = orderedMap(
@@ -2137,30 +2170,45 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertEquals(4, SchemaReconciliation.reconcileNestedUnionByName(files, w -> {}, 4).get("items").leaves().size());
     }
 
+    /**
+     * Files are folded one at a time, and a disagreement on {@code b} found in the file that comes first must still lose to
+     * the one on {@code a}, which sorts first.
+     */
     public void testNestedUnionReportsTheFirstDisagreementWhateverTheFileOrder() {
         List<Attribute> schema = List.of(attr("a", DataType.UNSUPPORTED), attr("b", DataType.UNSUPPORTED));
         StoragePath f3 = StoragePath.of("s3://b/f3.parquet");
+        StoragePath f4 = StoragePath.of("s3://b/f4.parquet");
         Map<StoragePath, SourceMetadata> byFile = Map.of(
             F1,
             nestedMeta(schema, list("a", Map.of("x", DataType.LONG)), list("b", Map.of("x", DataType.LONG))),
             F2,
             nestedMeta(schema, list("a", Map.of("x", DataType.LONG)), unreadableList("b", "too deep")),
             f3,
-            nestedMeta(schema, unreadableList("a", "too wide"), list("b", Map.of("x", DataType.LONG)))
+            nestedMeta(schema, unreadableList("a", "too wide"), list("b", Map.of("x", DataType.LONG))),
+            f4,
+            nestedMeta(List.of(attr("a", DataType.UNSUPPORTED), attr("b", DataType.LONG)), list("a", Map.of("x", DataType.LONG)))
         );
-        List<List<StoragePath>> orders = List.of(
-            List.of(F1, F2, f3),
-            List.of(F1, f3, F2),
-            List.of(F2, F1, f3),
-            List.of(F2, f3, F1),
-            List.of(f3, F1, F2),
-            List.of(f3, F2, F1)
-        );
+        List<List<StoragePath>> orders = new ArrayList<>();
+        permutations(new ArrayList<>(), List.of(F1, F2, f3, f4), orders);
+        assertEquals(24, orders.size());
         for (List<StoragePath> order : orders) {
             Map<StoragePath, SourceMetadata> files = new LinkedHashMap<>();
             order.forEach(f -> files.put(f, byFile.get(f)));
-            assertThat(order.toString(), unionFailure(files), containsString("nested column [a] can be read in ["));
-            assertThat(order.toString(), unionFailure(files), containsString("]: too wide"));
+            String message = unionFailure(files);
+            assertThat(order.toString(), message, containsString("nested column [a] can be read in ["));
+            assertThat(order.toString(), message, containsString("but not in [f3.parquet]: too wide"));
+        }
+    }
+
+    private static void permutations(List<StoragePath> prefix, List<StoragePath> rest, List<List<StoragePath>> out) {
+        if (rest.isEmpty()) {
+            out.add(List.copyOf(prefix));
+            return;
+        }
+        for (StoragePath next : rest) {
+            prefix.add(next);
+            permutations(prefix, rest.stream().filter(f -> f.equals(next) == false).toList(), out);
+            prefix.removeLast();
         }
     }
 

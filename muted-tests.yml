@@ -582,11 +582,6 @@ tests:
 - class: org.elasticsearch.xpack.analytics.topmetrics.TopMetricsColumnarIT
   method: testKeywordMissingMetricOnTopDocumentOnColumnarIndex
   issue: https://github.com/elastic/elasticsearch/issues/162510
-- class: org.elasticsearch.xpack.esql.plugin.DataNodeRequestDatasetRebindIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testShardRequestCarryingAnExternalSourceIsReboundToTheRegisteredDataset
-  issue: https://github.com/elastic/elasticsearch/issues/162689
 - class: org.elasticsearch.xpack.stateless.commits.UploadQueueControllerServiceIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest

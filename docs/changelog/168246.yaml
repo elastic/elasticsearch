@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 168246
+summary: Group fixed-width `any_of` alternatives in intervals
+type: enhancement

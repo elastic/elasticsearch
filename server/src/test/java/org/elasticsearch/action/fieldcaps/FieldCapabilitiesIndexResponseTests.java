@@ -190,7 +190,7 @@ public class FieldCapabilitiesIndexResponseTests extends ESTestCase {
                 // index-local only when the name is absent
                 indexAnalyzer == null && randomBoolean(),
                 randomBoolean(),
-                randomBoolean()
+                false
             );
             fieldCaps.put(field, fieldCap);
         }

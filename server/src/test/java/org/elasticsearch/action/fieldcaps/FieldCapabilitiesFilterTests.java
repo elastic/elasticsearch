@@ -137,6 +137,40 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
         assertThat(response.get("items").type(), is("nested"));
     }
 
+    public void testRequestRuntimeFieldOverAMappedNestedFieldIsNotFlaggedWhenTheMappedFieldIsTheOneReturned() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "properties" : { "items" : { "type" : "nested", "properties" : { "qty" : { "type" : "long" } } } }
+            } }
+            """);
+        Map<String, Object> runtimeMappings = Map.of("items.qty", Map.of("type", "keyword"));
+
+        Map<String, IndexFieldCapabilities> longs = retrieve(mapperService, runtimeMappings, new String[] { "long" });
+        Map<String, IndexFieldCapabilities> keywords = retrieve(mapperService, runtimeMappings, new String[] { "keyword" });
+
+        assertThat(longs.get("items.qty").type(), is("long"));
+        assertThat(longs.get("items.qty").isRuntimeField(), is(false));
+        assertThat(keywords.get("items.qty").type(), is("keyword"));
+        assertThat(keywords.get("items.qty").isRuntimeField(), is(true));
+    }
+
+    private Map<String, IndexFieldCapabilities> retrieve(
+        MapperService mapperService,
+        Map<String, Object> runtimeMappings,
+        String[] types,
+        String... filters
+    ) {
+        return FieldCapabilitiesFetcher.retrieveFieldCaps(
+            createSearchExecutionContext(mapperService, null, Settings.EMPTY, runtimeMappings),
+            s -> true,
+            filters,
+            types,
+            FieldPredicate.ACCEPT_ALL,
+            getMockIndexShard(),
+            true
+        );
+    }
+
     private Map<String, IndexFieldCapabilities> retrieve(MapperService mapperService, String... filters) {
         return FieldCapabilitiesFetcher.retrieveFieldCaps(
             createSearchExecutionContext(mapperService),

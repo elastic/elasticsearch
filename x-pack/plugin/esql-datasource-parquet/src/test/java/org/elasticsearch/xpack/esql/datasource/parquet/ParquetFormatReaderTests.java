@@ -9595,7 +9595,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             }
             """);
         byte[] data = createParquetFile(schema, factory -> List.of(factory.newGroup().append("id", "a")));
-        SourceMetadata metadata = new ParquetFormatReader(blockFactory).withNestedColumns(true).metadata(createStorageObject(data));
+        SourceMetadata metadata = new ParquetFormatReader(blockFactory).metadata(createStorageObject(data));
         Map<String, DataType> columns = new HashMap<>();
         for (Attribute attribute : metadata.schema()) {
             columns.put(attribute.name(), attribute.dataType());
@@ -9638,7 +9638,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             }
             """);
         byte[] data = createParquetFile(schema, factory -> List.of(factory.newGroup().append("id", "a")));
-        SourceMetadata metadata = new ParquetFormatReader(blockFactory).withNestedColumns(true).metadata(createStorageObject(data));
+        SourceMetadata metadata = new ParquetFormatReader(blockFactory).metadata(createStorageObject(data));
         assertThat(
             NestedColumns.read(metadata.sourceMetadata()),
             equalTo(
@@ -9650,8 +9650,80 @@ public class ParquetFormatReaderTests extends ESTestCase {
 
         MessageType flat = MessageTypeParser.parseMessageType("message t { required binary id (UTF8); }");
         byte[] flatData = createParquetFile(flat, factory -> List.of(factory.newGroup().append("id", "a")));
-        SourceMetadata flatMetadata = new ParquetFormatReader(blockFactory).withNestedColumns(true).metadata(createStorageObject(flatData));
+        SourceMetadata flatMetadata = new ParquetFormatReader(blockFactory).metadata(createStorageObject(flatData));
         assertThat(flatMetadata.sourceMetadata().containsKey(NestedColumns.KEY), equalTo(false));
+    }
+
+    /** The cap on an element's fields is the reader's own field cap, so a reader with a lower one reads fewer. */
+    public void testElementCapIsTheReadersFieldCap() throws Exception {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message t {
+              required binary id (UTF8);
+              optional group items (LIST) {
+                repeated group list { optional group element { optional int64 a; optional int64 b; optional int64 c; } }
+              }
+            }
+            """);
+        byte[] data = createParquetFile(schema, factory -> List.of(factory.newGroup().append("id", "a")));
+        SourceMetadata narrow = new ParquetFormatReader(blockFactory).withSchemaMaxFields(2).metadata(createStorageObject(data));
+        assertThat(
+            narrow.nestedColumns().get("items").unreadable(),
+            equalTo("[items] holds more than [2] fields in each element, which cannot be read")
+        );
+        SourceMetadata wide = new ParquetFormatReader(blockFactory).withSchemaMaxFields(3).metadata(createStorageObject(data));
+        assertThat(wide.nestedColumns().get("items").unreadable(), equalTo(null));
+        assertThat(wide.nestedColumns().get("items").leaves(), equalTo(Map.of("a", DataType.LONG, "b", DataType.LONG, "c", DataType.LONG)));
+    }
+
+    /**
+     * The fields inside a list's element are charged to the breaker while they are walked and released on return, and a
+     * breaker that refuses the charge fails the read with nothing left reserved. The file has two columns, too few to fill
+     * one charge batch, so any charge comes from the element walk.
+     */
+    public void testElementWalkIsChargedAndReleased() throws Exception {
+        StringBuilder fields = new StringBuilder();
+        for (int i = 0; i < 1_000; i++) {
+            fields.append("optional int64 element_field_with_a_long_name_").append(i).append("; ");
+        }
+        MessageType schema = MessageTypeParser.parseMessageType(
+            "message t { required binary id (UTF8); optional group items (LIST) { repeated group list { optional group element { "
+                + fields
+                + "} } } }"
+        );
+        byte[] data = createParquetFile(schema, factory -> List.of(factory.newGroup().append("id", "a")));
+        AtomicBoolean charged = new AtomicBoolean();
+        LimitedBreaker roomy = new LimitedBreaker("test", ByteSizeValue.ofMb(64)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                if (ParquetFormatReader.SchemaBudget.LABEL.equals(label)) {
+                    charged.set(true);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        ParquetFormatReader reader = new ParquetFormatReader(new BlockFactory(roomy, blockFactory.bigArrays()))
+            .withDeclaredProvenanceBinding(true);
+        reader.clearFooterCachesForTests();
+        SourceMetadata metadata = reader.metadata(createStorageObject(data));
+        assertEquals(2, metadata.schema().size());
+        assertEquals(1_000, metadata.nestedColumns().get("items").leaves().size());
+        assertTrue("the element walk must be charged", charged.get());
+        assertEquals(0, roomy.getUsed());
+
+        LimitedBreaker refusing = new LimitedBreaker("test", ByteSizeValue.ofMb(64)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                if (ParquetFormatReader.SchemaBudget.LABEL.equals(label)) {
+                    throw new CircuitBreakingException("refused [" + label + "]", CircuitBreaker.Durability.TRANSIENT);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        ParquetFormatReader tight = new ParquetFormatReader(new BlockFactory(refusing, blockFactory.bigArrays()))
+            .withDeclaredProvenanceBinding(true);
+        tight.clearFooterCachesForTests();
+        expectThrows(CircuitBreakingException.class, () -> tight.metadata(createStorageObject(data)));
+        assertEquals(0, refusing.getUsed());
     }
 
     private byte[] createParquetFile(MessageType schema, GroupCreator groupCreator) throws IOException {

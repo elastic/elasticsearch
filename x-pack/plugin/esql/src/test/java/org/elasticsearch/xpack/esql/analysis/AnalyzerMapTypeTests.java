@@ -20,16 +20,20 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.MapEsField;
+import org.elasticsearch.xpack.esql.core.type.MapType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.StructFieldEsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.junit.Before;
 
 import java.util.ArrayList;
@@ -425,6 +429,49 @@ public class AnalyzerMapTypeTests extends AnalyzerTestCase {
         assertThat(names(consuming().statement("FROM nf").output()), equalTo(names(mapAnalyzer().statement("FROM nf").output())));
     }
 
+    // --- Iteration 5: map-ness and "holds a value" are the column's map type ---
+
+    /**
+     * A name that is {@code nested} in one index and {@code keyword} in another is a {@code keyword} column beside a conflicted
+     * collection of the namespace. The column is no map, so a renamed copy of it is no collection to expand, as on the base.
+     */
+    public void testAKeywordColumnNamedLikeAConflictedCollectionIsNoMap() {
+        TestAnalyzer analyzer = analyzer(
+            false,
+            index("a", IndexMode.STANDARD, field("id", "keyword"), field("items", "nested"), field("items.sku", "keyword")),
+            index("b", IndexMode.STANDARD, field("id", "keyword"), field("items", "keyword"))
+        );
+        analyzer.error(
+            "FROM nf | RENAME items AS o | NESTED_EXPAND o",
+            containsString("NESTED_EXPAND requires a mapped nested field, not [o]")
+        );
+    }
+
+    /** Whether a map column holds a value is its map type's fact: a flattened root does, a nested parent does not. */
+    public void testHoldsAValueComesFromTheShape() {
+        LogicalPlan plan = consuming().statement("FROM nf | NESTED_EXPAND items | KEEP attrs");
+        assertThat(names(plan.output()), contains("attrs"));
+        assertThat(column(plan, "attrs").field().mapType().holdsValue(), equalTo(true));
+        assertThat(column(plan, "items").field().mapType().holdsValue(), equalTo(false));
+        consuming().error("FROM nf | NESTED_EXPAND attrs | KEEP items", containsString("is a nested collection [items]"));
+    }
+
+    /**
+     * With {@code unmapped_fields="load"} a nested column that another index does not map is wrapped as potentially unmapped; it is
+     * a map all the same and expands, with the pragma off as on.
+     */
+    public void testAPartlyUnmappedNestedColumnExpands() {
+        for (boolean mapType : List.of(false, true)) {
+            TestAnalyzer analyzer = unmappedTracking(
+                mapType,
+                index("a", IndexMode.STANDARD, field("id", "keyword"), field("items", "nested"), field("items.sku", "keyword")),
+                index("b", IndexMode.STANDARD, field("id", "keyword"))
+            );
+            NestedExpand expand = expand(analyzer.statement("SET unmapped_fields=\"load\"; FROM nf | NESTED_EXPAND items"));
+            assertThat(names(expand.expanded()), contains("items.sku"));
+        }
+    }
+
     // --- helpers ---
 
     private TestAnalyzer typedOpenSet() {
@@ -433,7 +480,13 @@ public class AnalyzerMapTypeTests extends AnalyzerTestCase {
         Map<String, EsField> mapping = new HashMap<>();
         mapping.put("id", new EsField("id", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE));
         // the map column itself: a projection finds the map through it
-        mapping.put("m", new EsField("m", DataType.FLATTENED, Map.of(), false, EsField.TimeSeriesFieldType.NONE));
+        mapping.put(
+            "m",
+            new MapEsField(
+                new EsField("m", DataType.FLATTENED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
+                MapType.ofEntries("m", key, value)
+            )
+        );
         mapping.put(
             NestedScopeField.NAMESPACE,
             NestedScopeField.withCollections(null, List.of(NestedScopeField.openCollection("m", key, value)))
@@ -446,6 +499,39 @@ public class AnalyzerMapTypeTests extends AnalyzerTestCase {
             .configuration(
                 EsqlTestUtils.configuration(new QueryPragmas(Settings.builder().put(QueryPragmas.MAP_TYPE.getKey(), true).build()))
             );
+    }
+
+    /** The column {@code name} of the relation under {@code plan}. */
+    private static FieldAttribute column(LogicalPlan plan, String name) {
+        List<FieldAttribute> found = new ArrayList<>();
+        plan.forEachDown(EsRelation.class, r -> r.output().forEach(a -> {
+            if (a instanceof FieldAttribute f && f.name().equals(name)) {
+                found.add(f);
+            }
+        }));
+        assertThat(found, not(empty()));
+        return found.getFirst();
+    }
+
+    /** The indices {@code indices} under {@code nf}, resolved tracking the indices that do not map a field. */
+    private TestAnalyzer unmappedTracking(boolean mapType, FieldCapabilitiesIndexResponse... indices) {
+        FieldCapabilitiesResponse caps = FieldCapabilitiesResponse.builder().withIndexResponses(List.of(indices)).build();
+        IndexResolution resolution = IndexResolver.mergedMappings(
+            "nf",
+            false,
+            AnalyzerTestUtils.fieldsInfoOnCurrentVersion(caps, mapType),
+            true,
+            IndexResolver.DO_NOT_GROUP
+        );
+        TestAnalyzer analyzer = EsqlTestUtils.analyzer()
+            .addIndex("nf", resolution)
+            .stripErrorPrefix(true)
+            .minimumTransportVersion(minimumVersionAtLeast(NestedExpand.VERSION));
+        return mapType
+            ? analyzer.configuration(
+                EsqlTestUtils.configuration(new QueryPragmas(Settings.builder().put(QueryPragmas.MAP_TYPE.getKey(), true).build()))
+            )
+            : analyzer;
     }
 
     /** The struct fields the plan reads, bound by a projection. */

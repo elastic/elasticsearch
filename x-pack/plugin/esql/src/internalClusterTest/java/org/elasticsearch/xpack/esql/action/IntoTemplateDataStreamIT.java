@@ -11,6 +11,7 @@ import org.elasticsearch.action.admin.indices.template.put.TransportPutComposabl
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.Template;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
@@ -61,8 +62,8 @@ public class IntoTemplateDataStreamIT extends AbstractEsqlIntegTestCase {
         putDataStreamTemplate(DATA_STREAM, Settings.builder(), """
             {"properties":{"@timestamp":{"type":"date"},"k":{"type":"keyword"},"l":{"type":"integer"}}}""");
 
-        try (EsqlQueryResponse response = run("""
-            ROW @timestamp = TO_DATETIME("2026-01-15T12:34:56.789Z"), k = "hello", l = 42 | INTO %s""".formatted(DATA_STREAM))) {
+        try (EsqlQueryResponse response = run(Strings.format("""
+            ROW @timestamp = TO_DATETIME("2026-01-15T12:34:56.789Z"), k = "hello", l = 42 | INTO %s""", DATA_STREAM))) {
             assertThat(getValuesList(response), equalTo(List.of(Arrays.asList(1L, 1L, 0L, null))));
         }
 
@@ -80,8 +81,8 @@ public class IntoTemplateDataStreamIT extends AbstractEsqlIntegTestCase {
               "host":{"type":"keyword","time_series_dimension":true},
               "cpu":{"type":"double","time_series_metric":"gauge"}}}""");
 
-        try (EsqlQueryResponse response = run("""
-            ROW @timestamp = NOW(), host = ["a", "b"], cpu = 0.5 | MV_EXPAND host | INTO %s""".formatted(TIME_SERIES_DATA_STREAM))) {
+        try (EsqlQueryResponse response = run(Strings.format("""
+            ROW @timestamp = NOW(), host = ["a", "b"], cpu = 0.5 | MV_EXPAND host | INTO %s""", TIME_SERIES_DATA_STREAM))) {
             assertThat(getValuesList(response), equalTo(List.of(Arrays.asList(2L, 2L, 0L, null))));
         }
 

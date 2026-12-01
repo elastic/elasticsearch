@@ -914,11 +914,12 @@ public class ClusterInfoSimulatorTests extends ESAllocationTestCase {
             .clusterInfo(clusterInfo)
             .build()
             .mutableCloneForSimulation();
-        final var simulator = new ClusterInfoSimulator(allocation);
 
         final var unassigned = allocation.routingNodes().unassigned().iterator();
         unassigned.next();
         final ShardRouting initializing = unassigned.initialize(nodeB, null, 0L, allocation.changes());
+        // created with the copy already initializing, so the initial heap has to leave it out
+        final var simulator = new ClusterInfoSimulator(allocation);
         assertThat(simulator.getClusterInfo().getNodeHeapMetrics().get(nodeB).nodeHeapEstimates().hostedShardsHeapUsage(), equalTo(0L));
 
         simulator.simulateShardStarted(initializing);

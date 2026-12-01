@@ -340,7 +340,7 @@ public class MapTypeLimitsTests extends AnalyzerTestCase {
         Map<String, EsField> mapping = new HashMap<>();
         mapping.put("id", new EsField("id", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE));
         EsField column = new EsField("m", DataType.FLATTENED, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
-        mapping.put("m", new MapEsField(column, MapType.ofEntries("m", key, value)));
+        mapping.put("m", new MapEsField(column, MapType.ofEntries(key, value), "m", true, List.of()));
         mapping.put(
             NestedScopeField.NAMESPACE,
             NestedScopeField.withCollections(null, List.of(NestedScopeField.openCollection("m", key, value)))

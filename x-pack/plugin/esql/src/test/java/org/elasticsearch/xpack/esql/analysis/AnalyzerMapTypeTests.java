@@ -486,24 +486,39 @@ public class AnalyzerMapTypeTests extends AnalyzerTestCase {
         );
     }
 
-    /** A map under another map projects nothing: one nesting level, as for NESTED_EXPAND. The type says which map encloses it. */
-    public void testAMapUnderAMapDoesNotProject() {
-        TestAnalyzer analyzer = analyzer(
-            true,
-            index(
-                "nf",
-                IndexMode.STANDARD,
-                field("id", "keyword"),
-                field("items", "nested"),
-                field("items.sku", "keyword"),
-                field("items.parts", "nested"),
-                field("items.parts.n", "long")
-            )
-        ).configuration(
+    /**
+     * The type nests: {@code items.parts} is a map field of {@code items}' struct. Under the pragma a name reaches through it
+     * ({@code items.parts.n}: all the {@code n} across all the parts of all the items of the row) and {@code NESTED_EXPAND
+     * items.parts} expands it from the row. Without the pragma the base's one-level refusal stands.
+     */
+    public void testAMapUnderAMap() {
+        FieldCapabilitiesIndexResponse ne = index(
+            "nf",
+            IndexMode.STANDARD,
+            field("id", "keyword"),
+            field("items", "nested"),
+            field("items.sku", "keyword"),
+            field("items.parts", "nested"),
+            field("items.parts.n", "long")
+        );
+        TestAnalyzer analyzer = analyzer(true, ne).configuration(
             EsqlTestUtils.configuration(new QueryPragmas(Settings.builder().put(QueryPragmas.MAP_TYPE.getKey(), true).build()))
         );
-        analyzer.error("FROM nf | KEEP items.parts.n", containsString("Unknown column [items.parts.n]"));
+        LogicalPlan projected = analyzer.statement("FROM nf | KEEP items.parts.n");
+        assertThat(types(projected.output()), contains(DataType.LONG));
+        assertThat(projection(projected, "items.parts.n").inStructs(), equalTo(new EsField.InStructs("items.parts", "n", false)));
         assertThat(projection(analyzer.statement("FROM nf | KEEP items.sku"), "items.sku").path(), equalTo("items"));
+        // the inner map is a field of the outer one's struct
+        assertThat(column(projected, "items").field().mapType().toString(), equalTo("map<parts: map<n: long>, sku: keyword>"));
+        NestedExpand inner = expand(analyzer.statement("FROM nf | NESTED_EXPAND items.parts"));
+        assertThat(inner.path(), equalTo("items.parts"));
+        assertThat(names(inner.expanded()), contains("items.parts.n"));
+        // expanding the outer map gives its leaves; the inner map holds no value, so it is no column of the expanded rows
+        assertThat(names(expand(analyzer.statement("FROM nf | NESTED_EXPAND items")).expanded()), contains("items.sku"));
+        // and after the outer expansion the inner map is consumed with it
+        analyzer.error("FROM nf | NESTED_EXPAND items | KEEP items.parts.n", containsString("Unknown column [items.parts.n]"));
+        // without the pragma: the base
+        analyzer(false, ne).error("FROM nf | NESTED_EXPAND items.parts", containsString("NESTED_EXPAND supports one nesting level"));
     }
 
     /** Under {@code unmapped_fields="load"}, a renamed map still projects its struct field. */
@@ -597,7 +612,10 @@ public class AnalyzerMapTypeTests extends AnalyzerTestCase {
             "m",
             new MapEsField(
                 new EsField("m", DataType.FLATTENED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
-                MapType.ofEntries("m", key, value)
+                MapType.ofEntries(key, value),
+                "m",
+                true,
+                List.of()
             )
         );
         mapping.put(

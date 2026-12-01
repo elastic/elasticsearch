@@ -85,6 +85,7 @@ import org.elasticsearch.xpack.esql.core.type.CompactMultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
+import org.elasticsearch.xpack.esql.core.type.MapEsField;
 import org.elasticsearch.xpack.esql.core.type.MapType;
 import org.elasticsearch.xpack.esql.core.type.MissingEsField;
 import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
@@ -1965,12 +1966,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             // PROTOTYPE (map type): a map column whose collection is still readable here expands by its type. Where the collection is
             // not (an aggregation or an earlier expansion dropped it), the base's checks below report why.
-            MapType type = origin == null ? null : origin.field().mapType();
-            if (type != null && root != null) {
-                if (type.shape().names() == MapType.Names.OPEN && context.minimumVersion().supports(MapType.VERSION) == false) {
+            MapEsField map = origin == null ? null : origin.field().map();
+            if (map != null && root != null) {
+                if (map.type().shape().names() == MapType.Names.OPEN && context.minimumVersion().supports(MapType.VERSION) == false) {
                     throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support map types to read [" + name + "]");
                 }
-                return consumed(expandMap(expand, target, origin, type), name, context);
+                return consumed(expandMap(expand, target, origin, map), name, context);
             }
             if (root == null) {
                 if (childrenOutput.stream().anyMatch(a -> inNestedPath(a.name(), name) || inNestedPath(a.name(), rootName))) {
@@ -2038,30 +2039,32 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
         /**
          * Binds {@code NESTED_EXPAND} of the map column {@code origin} by its map type: the struct's columns are the type's
-         * {@link MapType#recordColumns}, named under the name the command reads, and a map the indices disagree on, or one under
-         * another map, is refused.
+         * {@link MapType#recordColumns}, named under the name the command reads; a map the indices disagree on under it is refused.
+         * A map under a map expands like any other (its structs are the children of the row's document at its path). A field of the
+         * struct that is itself a map holding no value is not a column of the expansion: the expanded rows keep the row's document,
+         * not the struct's, so nothing could read that inner map per struct.
          */
-        private static NestedExpand expandMap(NestedExpand expand, NamedExpression target, FieldAttribute origin, MapType type) {
+        private static NestedExpand expandMap(NestedExpand expand, NamedExpression target, FieldAttribute origin, MapEsField map) {
             String name = target.name();
-            String path = origin.name();
+            String path = map.path();
             if (NestedRowChecks.fromLookupIndex(expand.child(), origin.id())) {
                 throw nestedExpandError(
                     target,
                     "NESTED_EXPAND cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
                 );
             }
-            if (type.enclosing() != null) {
-                throw nestedExpandError(target, "NESTED_EXPAND supports one nesting level");
-            }
             checkNestedExpandReadsIndexRows(expand.child(), target);
-            MapType.Field conflict = type.firstConflict();
+            MapEsField.Conflict conflict = map.firstConflict();
             if (conflict != null) {
                 // one path is read for all indices
                 throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + path + "." + conflict.name() + "]: " + conflict.conflict());
             }
             List<Attribute> expanded = new ArrayList<>();
             List<String> paths = new ArrayList<>();
-            for (MapType.Field field : type.recordColumns()) {
+            for (MapType.Field field : map.type().recordColumns()) {
+                if (field.mapType() != null && field.mapType().holdsValue() == false) {
+                    continue;
+                }
                 String childName = name + "." + field.name();
                 String parentName = childName.substring(0, childName.lastIndexOf('.'));
                 expanded.add(fieldAttribute(expand.source(), parentName, childName, field.field(), false));

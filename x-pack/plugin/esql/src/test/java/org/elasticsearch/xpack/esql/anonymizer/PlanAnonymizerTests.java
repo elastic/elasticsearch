@@ -95,13 +95,18 @@ public class PlanAnonymizerTests extends ESTestCase {
         String sku = "secret_sku";
         String qty = "secret_quantity";
         MapType type = MapType.ofDeclaredFields(
-            map,
             List.of(
-                new MapType.Field(sku, new EsField(sku, DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE), null),
-                new MapType.Field(qty, new EsField(qty, DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE), null)
+                new MapType.Field(sku, new EsField(sku, DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)),
+                new MapType.Field(qty, new EsField(qty, DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
             )
         );
-        EsField column = new MapEsField(new EsField(map, DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE), type);
+        EsField column = new MapEsField(
+            new EsField(map, DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
+            type,
+            map,
+            false,
+            List.of()
+        );
         EsRelation relation = new EsRelation(
             Source.EMPTY,
             INDEX,

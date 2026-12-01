@@ -345,12 +345,19 @@ public class EsField implements Writeable {
     }
 
     /**
-     * PROTOTYPE (map type). The type of the map this column is, its shape, or {@code null} if the column is no map. The one question
-     * the planner asks of a column about map-ness; see {@link MapEsField}.
+     * PROTOTYPE (map type). The field of the map this column is, its shape and its binding to the mapping, or {@code null} if the
+     * column is no map. See {@link MapEsField}.
      */
     @Nullable
-    public MapType mapType() {
+    public MapEsField map() {
         return null;
+    }
+
+    /** PROTOTYPE (map type). The shape of the map this column is ({@link #map()}), or {@code null} if the column is no map. */
+    @Nullable
+    public final MapType mapType() {
+        MapEsField map = map();
+        return map == null ? null : map.type();
     }
 
     /**

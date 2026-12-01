@@ -46,6 +46,7 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 /**
  * PROTOTYPE (map type). The one map type: its two shapes as the column carries them after resolution, the two operations on it, and
@@ -80,20 +81,100 @@ public class MapTypeTests extends ESTestCase {
     }
 
     public void testProject() {
-        StructFieldEsField sku = declared().project("sku");
-        assertThat(sku.getDataType(), equalTo(DataType.KEYWORD));
-        assertThat(sku.inStructs(), equalTo(new EsField.InStructs("items", "sku", false)));
+        MapType.Read sku = declared().project("sku");
+        assertThat(sku, equalTo(new MapType.Read("", "sku", leaf("sku", DataType.KEYWORD), false)));
         assertThat(declared().project("nope"), nullValue());
 
         MapType open = entries(DataType.DOUBLE);
-        StructFieldEsField key = open.project(MapType.KEY);
-        assertThat(key.getDataType(), equalTo(DataType.KEYWORD));
-        assertThat(key.inStructs(), equalTo(new EsField.InStructs("m", MapType.KEY, false)));
-        assertThat(open.project(MapType.VALUE).getDataType(), equalTo(DataType.DOUBLE));
-        StructFieldEsField color = open.project("color");
-        assertThat(color.inStructs(), equalTo(new EsField.InStructs("m", "color", true)));
+        assertThat(open.project(MapType.KEY).leaf().getDataType(), equalTo(DataType.KEYWORD));
+        assertThat(open.project(MapType.KEY).underOpenName(), is(false));
+        assertThat(open.project(MapType.VALUE).leaf().getDataType(), equalTo(DataType.DOUBLE));
+        MapType.Read color = open.project("color");
+        assertThat(color.underOpenName(), is(true));
+        assertThat(color.field(), equalTo("color"));
         // the value under a name is typed as the struct's _value
-        assertThat(color.getDataType(), equalTo(DataType.DOUBLE));
+        assertThat(color.leaf().getDataType(), equalTo(DataType.DOUBLE));
+    }
+
+    /** The binding, not the shape, says where a read's values are: the column's path, and for flattened the keyed field at a name. */
+    public void testTheColumnBindsARead() {
+        MapEsField items = new MapEsField(leaf("items", DataType.NESTED), declared(), "o.items", false, List.of());
+        StructFieldEsField sku = items.structField(declared().project("sku"));
+        assertThat(sku.inStructs(), equalTo(new EsField.InStructs("o.items", "sku", false)));
+        MapEsField attrs = new MapEsField(leaf("attrs", DataType.FLATTENED), entries(DataType.KEYWORD), "attrs", true, List.of());
+        assertThat(attrs.structField(attrs.type().project("color")).inStructs(), equalTo(new EsField.InStructs("attrs", "color", true)));
+        assertThat(attrs.structField(attrs.type().project("_key")).inStructs(), equalTo(new EsField.InStructs("attrs", "_key", false)));
+        // the same open shape whose names are not fields of the document (a Parquet MAP, say): no read by name yet
+        MapEsField parquetMap = new MapEsField(leaf("m", DataType.FLATTENED), entries(DataType.KEYWORD), "m", false, List.of());
+        assertThat(parquetMap.structField(parquetMap.type().project("color")), nullValue());
+        // a name the indices disagree on is read by no projection
+        MapEsField conflicted = new MapEsField(
+            leaf("items", DataType.NESTED),
+            declared(),
+            "items",
+            false,
+            List.of(new MapEsField.Conflict("sku", "its nested path is [items] in [a] but [other] in [b]"))
+        );
+        assertThat(conflicted.structField(declared().project("sku")), nullValue());
+        assertThat(conflicted.structField(declared().project("qty")).inStructs(), equalTo(new EsField.InStructs("items", "qty", false)));
+    }
+
+    /** The type is only the shape: two columns of the same shape at different paths have equal types. */
+    public void testSameShapeSameType() {
+        MapEsField a = new MapEsField(leaf("a", DataType.NESTED), declared(), "a", false, List.of());
+        MapEsField b = new MapEsField(leaf("b", DataType.NESTED), declared(), "x.b", false, List.of());
+        assertThat(a.type(), equalTo(b.type()));
+        assertThat(a, not(equalTo(b)));
+    }
+
+    // --- Parquet shapes, at the type level: what the type can say, without a reader ---
+
+    /** {@code LIST<STRUCT<a: int, b: string>>}: a map with declared fields. */
+    public void testParquetListOfStruct() {
+        MapType type = MapType.ofDeclaredFields(List.of(field("a", DataType.INTEGER), field("b", DataType.KEYWORD)));
+        assertThat(type.toString(), equalTo("map<a: integer, b: keyword>"));
+        assertThat(names(type.recordColumns()), contains("a", "b"));
+        assertThat(type.project("a"), equalTo(new MapType.Read("", "a", leaf("a", DataType.INTEGER), false)));
+        assertThat(type.project("c"), nullValue());
+    }
+
+    /**
+     * {@code LIST<STRUCT<sku: string, qty: long, parts: LIST<STRUCT<n: long>>>>}: a list of structs whose field is itself a list of
+     * structs, as nested {@code items.parts} is. A name reaches through the inner map; the inner map itself holds no value.
+     */
+    public void testParquetListOfStructInsideListOfStruct() {
+        MapType parts = MapType.ofDeclaredFields(List.of(field("n", DataType.LONG)));
+        MapEsField partsColumn = new MapEsField(leaf("parts", DataType.NESTED), parts, "items.parts", false, List.of());
+        MapType items = MapType.ofDeclaredFields(
+            List.of(field("sku", DataType.KEYWORD), field("qty", DataType.LONG), new MapType.Field("parts", partsColumn))
+        );
+        assertThat(items.toString(), equalTo("map<parts: map<n: long>, qty: long, sku: keyword>"));
+        assertThat(names(items.recordColumns()), contains("parts", "qty", "sku"));
+        assertThat(items.recordColumns().get(0).mapType(), equalTo(parts));
+        assertThat(items.project("parts.n"), equalTo(new MapType.Read("parts", "n", leaf("n", DataType.LONG), false)));
+        assertThat(items.project("parts"), nullValue());
+        assertThat(items.project("parts.nope"), nullValue());
+        // bound to a column: the read goes to the inner map's structs
+        MapEsField column = new MapEsField(leaf("items", DataType.NESTED), items, "items", false, List.of());
+        assertThat(column.structField(items.project("parts.n")).inStructs(), equalTo(new EsField.InStructs("items.parts", "n", false)));
+    }
+
+    /** {@code MAP<string, long>}: open names, string keys, so a name reads the value under it, as a {@code long}. */
+    public void testParquetMapOfStringToLong() {
+        MapType type = MapType.ofEntries(leaf(MapType.KEY, DataType.KEYWORD), leaf(MapType.VALUE, DataType.LONG));
+        assertThat(type.toString(), equalTo("map<_key: keyword, _value: long> (open, holds a value)"));
+        assertThat(names(type.recordColumns()), contains(MapType.KEY, MapType.VALUE));
+        assertThat(type.project("color"), equalTo(new MapType.Read("", "color", leaf(MapType.VALUE, DataType.LONG), true)));
+        assertThat(type.project(MapType.KEY).underOpenName(), is(false));
+    }
+
+    /** {@code MAP<int, string>}: a name in a query is a string, so no name reads a value; the struct fields still do. */
+    public void testParquetMapOfIntToString() {
+        MapType type = MapType.ofEntries(leaf(MapType.KEY, DataType.INTEGER), leaf(MapType.VALUE, DataType.KEYWORD));
+        assertThat(type.project("color"), nullValue());
+        assertThat(type.project("1"), nullValue());
+        assertThat(type.project(MapType.KEY).leaf().getDataType(), equalTo(DataType.INTEGER));
+        assertThat(types(type.recordColumns()), contains(DataType.INTEGER, DataType.KEYWORD));
     }
 
     // --- A planning fact: not a column, not on the wire ---
@@ -112,18 +193,18 @@ public class MapTypeTests extends ESTestCase {
     /** Where every node reads it, the plan goes as the coordinator made it: the map type round-trips exactly. */
     public void testGoesOnTheWireWithItsMapType() throws IOException {
         EsField column = new EsField("items", DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
+        MapType parts = MapType.ofDeclaredFields(List.of(field("n", DataType.LONG)));
         MapType type = MapType.ofDeclaredFields(
-            "o.items",
-            "o",
             List.of(
-                new MapType.Field("sku", leaf("sku", DataType.KEYWORD), null),
-                new MapType.Field("v", leaf("v", DataType.UNSUPPORTED), "x")
-            ),
-            List.of(new MapType.Field("sub", leaf("sub", DataType.OBJECT), "its nested path differs"))
+                field("sku", DataType.KEYWORD),
+                field("v", DataType.UNSUPPORTED),
+                new MapType.Field("parts", new MapEsField(leaf("parts", DataType.NESTED), parts, "o.items.parts", false, List.of()))
+            )
         );
+        List<MapEsField.Conflict> conflicts = List.of(new MapEsField.Conflict("sub", "its nested path differs"));
         for (EsField field : List.of(
-            new MapEsField(column, type),
-            new MapEsField(leaf("attrs", DataType.FLATTENED), entries(DataType.DOUBLE))
+            new MapEsField(column, type, "o.items", false, conflicts),
+            new MapEsField(leaf("attrs", DataType.FLATTENED), entries(DataType.DOUBLE), "attrs", true, List.of())
         )) {
             EsField read = copy(field, TransportVersion.current());
             assertThat(read.getClass(), equalTo(MapEsField.class));
@@ -138,7 +219,7 @@ public class MapTypeTests extends ESTestCase {
      */
     public void testGoesOnTheWireAsThePlainFieldToAnOlderNode() throws IOException {
         EsField column = leaf("attrs", DataType.FLATTENED);
-        MapEsField carrier = new MapEsField(column, entries(DataType.KEYWORD));
+        MapEsField carrier = new MapEsField(column, entries(DataType.KEYWORD), "attrs", true, List.of());
         EsField read = copy(carrier, TransportVersionUtils.getPreviousVersion(MapType.VERSION));
         assertThat(read.getClass(), equalTo(EsField.class));
         assertThat(read, equalTo(column));
@@ -148,8 +229,8 @@ public class MapTypeTests extends ESTestCase {
 
     // --- Where resolution attaches the type, and where it must not ---
 
-    /** A map column under another map has its own type, which names the enclosing map. */
-    public void testAMapUnderAMapNamesIt() {
+    /** A map column under another map has its own type, and is a field of the outer map's: the type nests. */
+    public void testAMapUnderAMapNests() {
         Map<String, EsField> mapping = AnalyzerTestUtils.mapTypeResolution(
             "ne",
             caps(
@@ -162,10 +243,11 @@ public class MapTypeTests extends ESTestCase {
                 )
             )
         ).get().mapping();
-        assertThat(mapping.get("items").mapType().toString(), equalTo("map<sku: keyword>"));
+        assertThat(mapping.get("items").mapType().toString(), equalTo("map<parts: map<n: long>, sku: keyword>"));
         EsField parts = mapping.get("items").getProperties().get("parts");
-        assertThat(parts.mapType().toString(), equalTo("map<n: long> (in items)"));
-        assertThat(parts.mapType().enclosing(), equalTo("items"));
+        assertThat(parts.mapType().toString(), equalTo("map<n: long>"));
+        assertThat(parts.map().path(), equalTo("items.parts"));
+        assertThat(mapping.get("items").mapType().recordColumns().getFirst().field(), sameInstance(parts));
     }
 
     /**
@@ -220,17 +302,19 @@ public class MapTypeTests extends ESTestCase {
     // --- helpers ---
 
     private static MapType declared() {
-        return MapType.ofDeclaredFields(
-            "items",
-            List.of(
-                new MapType.Field("sku", leaf("sku", DataType.KEYWORD), null),
-                new MapType.Field("qty", leaf("qty", DataType.LONG), null)
-            )
-        );
+        return MapType.ofDeclaredFields(List.of(field("sku", DataType.KEYWORD), field("qty", DataType.LONG)));
     }
 
     private static MapType entries(DataType value) {
-        return MapType.ofEntries("m", leaf(MapType.KEY, DataType.KEYWORD), leaf(MapType.VALUE, value));
+        return MapType.ofEntries(leaf(MapType.KEY, DataType.KEYWORD), leaf(MapType.VALUE, value));
+    }
+
+    private static MapType.Field field(String name, DataType type) {
+        return new MapType.Field(name, leaf(name, type));
+    }
+
+    private static List<DataType> types(List<MapType.Field> fields) {
+        return fields.stream().map(MapType.Field::type).toList();
     }
 
     private static EsField leaf(String name, DataType type) {

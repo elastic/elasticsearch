@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.MapEsField;
 import org.elasticsearch.xpack.esql.core.type.MapType;
 import org.elasticsearch.xpack.esql.core.type.StructFieldEsField;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -72,12 +73,14 @@ public final class BindMapProjection {
         List<NamedExpression> fields = new ArrayList<>();
         for (String name : names) {
             NestedReference.MapRead read = columns.contains(name) ? null : NestedReference.mapRead(input, name);
-            StructFieldEsField field = read == null ? null : read.type().project(read.field());
-            if (field == null || (field.inStructs().keyed() && keys == false)
-            // one nesting level, as for NESTED_EXPAND
-                || read.type().enclosing() != null
+            MapEsField map = read == null ? null : read.map();
+            MapType.Read projected = map == null ? null : map.type().project(read.field());
+            StructFieldEsField field = projected == null ? null : map.structField(projected);
+            if (field == null
+                || (field.inStructs().keyed() && keys == false)
                 || NestedRowChecks.fromLookupIndex(input, read.origin().id())
-                || NestedRowChecks.aggregateBelow(input) != null) {
+                || NestedRowChecks.aggregateBelow(input) != null
+                || underAnExpandedMap(input, field.inStructs().path())) {
                 continue;
             }
             FieldAttribute attribute = field.inStructs().keyed()
@@ -97,6 +100,14 @@ public final class BindMapProjection {
         List<NamedExpression> projections = new ArrayList<>(input.output());
         projections.addAll(fields);
         return plan.replaceChildren(List.of(new Project(plan.source(), withFields, projections)));
+    }
+
+    /**
+     * Whether a {@code NESTED_EXPAND} in {@code input} expanded a map the map at {@code path} is under. Its rows then keep the row's
+     * document, not the outer struct's, so the inner map's structs read from there would be those of every outer struct of the row.
+     */
+    private static boolean underAnExpandedMap(LogicalPlan input, String path) {
+        return input.anyMatch(p -> p instanceof NestedExpand expand && expand.bound() && path.startsWith(expand.path() + "."));
     }
 
     /**

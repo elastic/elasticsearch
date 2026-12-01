@@ -339,3 +339,33 @@ id:keyword | items.sku:keyword | events.start:integer
 2          | null              | null
 3          | c                 | [30, 31]
 ;
+
+// A map in a map (pragma map_type): a name reaches through the inner map, all its values across the outer map's structs, and the
+// inner map expands from the row.
+
+projectThroughAMapInAMap
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM nested_paths_mapped
+| KEEP id, order.items.parts.pn
+;
+
+id:keyword | order.items.parts.pn:keyword
+m          | [p1, p2]
+;
+
+expandAMapInAMap
+required_capability: map_type_prototype
+pragma: map_type=true
+
+FROM nested_paths_mapped
+| NESTED_EXPAND order.items.parts
+| KEEP id, order.items.parts.pn
+| SORT order.items.parts.pn
+;
+
+id:keyword | order.items.parts.pn:keyword
+m          | p1
+m          | p2
+;

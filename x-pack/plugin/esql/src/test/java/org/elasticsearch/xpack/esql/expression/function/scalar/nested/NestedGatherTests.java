@@ -49,6 +49,7 @@ import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -160,6 +161,56 @@ public class NestedGatherTests extends ESTestCase {
         );
     }
 
+    /**
+     * A map in a map: gathering {@code items.parts} from the row's document gives all the parts of all its items, one multivalue
+     * per row, as the projection {@code items.parts.n} reads it.
+     */
+    public void testAMapInAMap() throws IOException {
+        String mapping = """
+            { "_doc": { "properties": { "items": { "type": "nested", "properties": {
+              "sku": { "type": "keyword" },
+              "parts": { "type": "nested", "properties": { "n": { "type": "long" } } } } } } } }
+            """;
+        List<CheckedConsumer<XContentBuilder, IOException>> docs = List.of(
+            b -> b.startArray("items")
+                .startObject()
+                .field("sku", "a")
+                .startArray("parts")
+                .startObject()
+                .field("n", 1)
+                .endObject()
+                .startObject()
+                .field("n", 2)
+                .endObject()
+                .endArray()
+                .endObject()
+                .startObject()
+                .field("sku", "b")
+                .startArray("parts")
+                .startObject()
+                .field("n", 3)
+                .endObject()
+                .endArray()
+                .endObject()
+                .endArray(),
+            // an item without parts
+            b -> b.startArray("items").startObject().field("sku", "c").endObject().endArray(),
+            // no items
+            b -> b.field("other", "x")
+        );
+        Gathered parts = gather(mapping, docs, "items.parts", List.of("n"), List.of(DataType.LONG));
+        assertThat(parts.get(0, 0), equalTo(List.of(1L, 2L, 3L)));
+        assertThat(parts.get(0, 1), nullValue());
+        assertThat(parts.get(0, 2), nullValue());
+        // the outer map's own field, from the same rows
+        Gathered items = gather(mapping, docs, "items", List.of("sku"), List.of(DataType.KEYWORD));
+        assertThat(strings(items.get(0, 0)), containsInAnyOrder("a", "b"));
+        assertThat(strings(items.get(0, 1)), containsInAnyOrder("c"));
+        // NESTED_EXPAND items.parts from the row: one row per part of every item, and one null row for each row without parts
+        Gathered expanded = expand(mapping, docs, "items.parts", List.of("n"), List.of(DataType.LONG));
+        assertThat(expanded.columns().getFirst(), equalTo(Arrays.asList(1L, 2L, 3L, null, null)));
+    }
+
     /** A shard whose index does not map the map gives each parent no structs: null, with no error and no warning. */
     public void testAShardThatDoesNotMapTheFieldGivesNoStructs() throws IOException {
         String mapping = """
@@ -181,6 +232,28 @@ public class NestedGatherTests extends ESTestCase {
         String path,
         List<String> fields,
         List<DataType> types
+    ) throws IOException {
+        return read(mapping, docs, path, fields, types, false);
+    }
+
+    /** As {@link #gather}, through {@code NESTED_EXPAND}'s operator: one row per struct, a parent without structs one null row. */
+    private Gathered expand(
+        String mapping,
+        List<CheckedConsumer<XContentBuilder, IOException>> docs,
+        String path,
+        List<String> fields,
+        List<DataType> types
+    ) throws IOException {
+        return read(mapping, docs, path, fields, types, true);
+    }
+
+    private Gathered read(
+        String mapping,
+        List<CheckedConsumer<XContentBuilder, IOException>> docs,
+        String path,
+        List<String> fields,
+        List<DataType> types,
+        boolean expand
     ) throws IOException {
         MapperServiceTestCase helper = new MapperServiceTestCase() {};
         BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofGb(1)).withCircuitBreaking();
@@ -226,12 +299,17 @@ public class NestedGatherTests extends ESTestCase {
                 );
                 DriverContext driverContext = new DriverContext(bigArrays, blockFactory, null);
                 List<List<Object>> columns = new ArrayList<>();
-                try (Operator operator = new NestedGatherOperator.Factory(0, children, path, elementTypes).get(driverContext)) {
+                Operator.OperatorFactory factory = expand
+                    ? new NestedExpandOperator.Factory(0, children, path, types)
+                    : new NestedGatherOperator.Factory(0, children, path, elementTypes);
+                try (Operator operator = factory.get(driverContext)) {
                     operator.addInput(page);
                     operator.finish();
                     Page out = operator.getOutput();
                     try {
-                        assertThat(out.getPositionCount(), equalTo(docs.size()));
+                        if (expand == false) {
+                            assertThat(out.getPositionCount(), equalTo(docs.size()));
+                        }
                         for (int f = 0; f < fields.size(); f++) {
                             List<Object> column = new ArrayList<>();
                             for (int p = 0; p < out.getPositionCount(); p++) {

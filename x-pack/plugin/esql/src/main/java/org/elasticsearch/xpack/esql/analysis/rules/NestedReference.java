@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.MapEsField;
 import org.elasticsearch.xpack.esql.core.type.MapType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -222,9 +223,9 @@ public final class NestedReference {
             return origin.name();
         }
 
-        /** The map's type, which says what the rest of the name reads. */
-        public MapType type() {
-            return origin.field().mapType();
+        /** The map column's field: the map's type, which says what the rest of the name reads, and its binding to the mapping. */
+        public MapEsField map() {
+            return origin.field().map();
         }
     }
 
@@ -260,7 +261,7 @@ public final class NestedReference {
             if (column instanceof FieldAttribute field
                 && field.synthetic() == false
                 && field.field().inStructs() != null
-                && field.field().inStructs().path().equals(path)) {
+                && (field.field().inStructs().path().equals(path) || field.field().inStructs().path().startsWith(path + "."))) {
                 ids.add(column.id());
             }
         }));

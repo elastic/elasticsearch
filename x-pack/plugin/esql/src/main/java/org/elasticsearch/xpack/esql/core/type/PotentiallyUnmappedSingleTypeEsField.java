@@ -46,8 +46,8 @@ public final class PotentiallyUnmappedSingleTypeEsField extends TypeConflictedFi
 
     /** PROTOTYPE (map type). A map where it is mapped is that map: the column is one, whatever the other indices hold. */
     @Override
-    public MapType mapType() {
-        return mappedField.mapType();
+    public MapEsField map() {
+        return mappedField.map();
     }
 
     // Visible for testing.

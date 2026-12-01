@@ -593,7 +593,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
         final var mapperService = primary.mapperService();
         final long initialMappingVersion = mapperService.mappingVersion();
         try {
-            if (mapperService.isNoOpUpdate(result.getRequiredMappingUpdate())) {
+            if (result.getRequiredDynamicMappingUpdate().isNoOpUpdate(mapperService.mappingLookup())) {
                 context.resetForNoopMappingUpdateRetry(mapperService.mappingVersion());
                 return true;
             }

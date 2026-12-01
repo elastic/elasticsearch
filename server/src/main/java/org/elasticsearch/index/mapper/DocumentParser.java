@@ -15,7 +15,6 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.common.Explicit;
-import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexSettings;
@@ -118,7 +117,7 @@ public final class DocumentParser {
         }
         assert context.path.pathAsText("").isEmpty() : "found leftover path elements: " + context.path.pathAsText("");
 
-        CompressedXContent dynamicUpdate = createDynamicUpdate(context);
+        DynamicMappingUpdate dynamicUpdate = context.buildDynamicUpdate();
 
         return new ParsedDocument(
             context.version(),
@@ -290,21 +289,6 @@ public final class DocumentParser {
             return (DocumentParsingException) e;
         }
         return new DocumentParsingException(context.parser().getTokenLocation(), "failed to parse: " + e.getMessage(), e);
-    }
-
-    static CompressedXContent createDynamicUpdate(DocumentParserContext context) {
-        if (context.hasDynamicMappersOrRuntimeFields() == false) {
-            return null;
-        }
-        RootObjectMapper.Builder rootBuilder = context.updateRoot();
-        context.forEachDynamicMapper((fullPath, builder) -> rootBuilder.addDynamic(fullPath, null, builder, context));
-
-        for (RuntimeField runtimeField : context.getDynamicRuntimeFields()) {
-            rootBuilder.addRuntimeField(runtimeField);
-        }
-        MappingBuilder mappingBuilder = new MappingBuilder(rootBuilder, Map.of(), null);
-        mappingBuilder.normalize(MapperService.MergeReason.MAPPING_AUTO_UPDATE);
-        return mappingBuilder.toCompressedXContent();
     }
 
     static void parseObjectOrNested(DocumentParserContext context) throws IOException {

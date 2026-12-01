@@ -9,7 +9,7 @@
 
 package org.elasticsearch.index.mapper;
 
-import org.elasticsearch.index.mapper.DocumentParserContext.CachedBuilders;
+import org.elasticsearch.index.mapper.DynamicMappingUpdateBuilder.CachedBuilders;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.List;

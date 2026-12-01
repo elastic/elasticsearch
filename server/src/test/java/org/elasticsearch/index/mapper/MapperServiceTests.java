@@ -48,7 +48,6 @@ import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
-import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
 public class MapperServiceTests extends MapperServiceTestCase {
@@ -72,21 +71,6 @@ public class MapperServiceTests extends MapperServiceTestCase {
         assertThat(source, not(containsString("include_in_all")));
         assertThat(source, containsString("keyword"));
         assertWarnings("[include_in_all] is deprecated, the _all field have been removed in this version");
-    }
-
-    public void testPreflightUpdateDoesNotChangeMapping() throws Throwable {
-        final MapperService mapperService = createMapperService(mapping(b -> {}));
-        String update = """
-            {"_doc":{"properties":{"field0":{"type":"keyword"}}}}
-            """;
-        mapperService.isNoOpUpdate(new CompressedXContent(update));
-        assertThat("field was not created by preflight check", mapperService.fieldType("field0"), nullValue());
-        merge(
-            mapperService,
-            randomFrom(MergeReason.MAPPING_UPDATE, MergeReason.MAPPING_AUTO_UPDATE),
-            mapping(b -> createMappingSpecifyingNumberOfFields(b, 1))
-        );
-        assertThat("field was not created by mapping update", mapperService.fieldType("field0"), notNullValue());
     }
 
     public void testMappingLookup() throws IOException {

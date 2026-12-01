@@ -12,9 +12,9 @@ package org.elasticsearch.benchmark.index.mapper;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.index.mapper.DocumentMapper;
+import org.elasticsearch.index.mapper.DynamicMappingUpdate;
 import org.elasticsearch.index.mapper.LuceneDocument;
 import org.elasticsearch.index.mapper.MapperService;
-import org.elasticsearch.index.mapper.Mapping;
 import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SourceToParse;
 import org.elasticsearch.xcontent.XContentType;
@@ -189,7 +189,7 @@ public class DynamicMapperBenchmark {
             }
             ParsedDocument doc = documentMapper.parse(randomFrom(sources));
             if (noMappings) {
-                doc.addDynamicMappingsUpdate(Mapping.emptyCompressed());
+                doc.addDynamicMappingsUpdate(DynamicMappingUpdate.EMPTY);
             }
             if (doc.dynamicMappingsUpdate() != null) {
                 mapperService.merge("_doc", doc.dynamicMappingsUpdate(), MapperService.MergeReason.MAPPING_AUTO_UPDATE);

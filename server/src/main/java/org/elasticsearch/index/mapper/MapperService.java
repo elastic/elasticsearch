@@ -608,33 +608,6 @@ public class MapperService extends AbstractIndexComponent implements Closeable {
     }
 
     /**
-     * Check to see if a mapping update would cause a change to the existing mappings if it were applied.
-     *
-     * @param update the update to check
-     */
-    public boolean isNoOpUpdate(CompressedXContent update) {
-        DocumentMapper existing = documentMapper();
-        if (existing == null) {
-            return false;
-        }
-        MappingBuilder updateBuilder = mappingParser.parseToBuilder(
-            SINGLE_MAPPING_NAME,
-            MergeReason.MAPPING_AUTO_UPDATE_PREFLIGHT,
-            MappingParser.convertToMap(update)
-        );
-        MergeReason reason = MergeReason.MAPPING_AUTO_UPDATE_PREFLIGHT;
-        MergedMapping merged = mergeBuilders(
-            mappingParser,
-            indexSettings,
-            List.of(updateBuilder),
-            reason,
-            existing,
-            clusterSupportsFeature(clusterSupportsFeature, reason)
-        );
-        return merged.builder().toCompressedXContent().equals(existing.mappingSource());
-    }
-
-    /**
      * Returns the document mapper that applying a dynamic mapping update would give. The mappings are left unchanged.
      *
      * @throws RuntimeException if the update can't be applied

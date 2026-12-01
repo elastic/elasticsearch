@@ -94,7 +94,7 @@ final class BlockChunks {
             // of copying every value's bytes. Null when the chunks are not all ordinal over that one
             // dictionary (plain pages, constant runs, another chunk's dictionary) or the merge would
             // be sparse over it: copy values below.
-            Block merged = concatSharedDictionary(chunks, total, blockFactory);
+            Block merged = concatSharedDictionary(chunks, blockFactory);
             if (merged != null) {
                 closeChunks(chunks);
                 return merged;
@@ -116,18 +116,20 @@ final class BlockChunks {
     /**
      * Concatenates the chunks into one ordinal block by copying only their ordinals, when every
      * chunk is either an {@link OrdinalBytesRefBlock} over the same dictionary instance or an
-     * all-null {@code ConstantNullBlock}, and the merged positions are dense over that dictionary
-     * ({@link OrdinalBytesRefBlock#isDense}). A sparse result is copied instead: consumers with a
-     * dictionary fast path do work proportional to the dictionary, and a sparse block is cheap to
-     * copy. Dictionaries are compared by identity only, as comparing contents costs as much as the
-     * copy this avoids. Returns {@code null}, having allocated nothing, when the chunks do not
-     * qualify. Closes no chunk; on success the result holds its own dictionary reference.
+     * all-null {@code ConstantNullBlock}, and the merged values are dense over that dictionary
+     * ({@link OrdinalBytesRefBlock#isDense}, counting values rather than positions as its instance
+     * form does). A sparse result is copied instead: consumers with a dictionary fast path do work
+     * proportional to the dictionary, and a sparse block is cheap to copy. Dictionaries are
+     * compared by identity only, as comparing contents costs as much as the copy this avoids.
+     * Returns {@code null}, having allocated nothing, when the chunks do not qualify. Closes no
+     * chunk; on success the result holds its own dictionary reference.
      */
     @Nullable
-    private static OrdinalBytesRefBlock concatSharedDictionary(List<Block> chunks, int totalPositions, BlockFactory blockFactory) {
+    private static OrdinalBytesRefBlock concatSharedDictionary(List<Block> chunks, BlockFactory blockFactory) {
         BytesRefVector dictionary = null;
         Block.MvOrdering mvOrdering = null;
         int estimatedValues = 0;
+        long nonNullValues = 0;
         for (Block chunk : chunks) {
             if (chunk instanceof OrdinalBytesRefBlock ordinal) {
                 BytesRefVector chunkDictionary = ordinal.getDictionaryVector();
@@ -139,13 +141,14 @@ final class BlockChunks {
                 } else if (mvOrdering != ordinal.mvOrdering()) {
                     mvOrdering = Block.MvOrdering.UNORDERED;
                 }
+                nonNullValues += ordinal.getOrdinalsBlock().getTotalValueCount();
             } else if (chunk.elementType() != ElementType.NULL) {
                 return null;
             }
             // A null position still takes a slot in the builder, a multivalued one takes one per value.
             estimatedValues += Math.max(chunk.getPositionCount(), chunk.getTotalValueCount());
         }
-        if (dictionary == null || OrdinalBytesRefBlock.isDense(totalPositions, dictionary.getPositionCount()) == false) {
+        if (dictionary == null || OrdinalBytesRefBlock.isDense(nonNullValues, dictionary.getPositionCount()) == false) {
             return null;
         }
         IntBlock mergedOrdinals;

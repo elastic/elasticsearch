@@ -210,8 +210,8 @@ public class BlockChunksTests extends ESTestCase {
 
     /**
      * Random ordinal chunks over one dictionary, with nulls, multivalued positions and whole
-     * all-null runs, merge to the same values in order. A trailing ten-row chunk keeps the merge
-     * dense over the (at most four entry) dictionary.
+     * all-null runs, merge to the same values in order. A trailing ten-row chunk without nulls keeps
+     * the merge dense over the (at most four entry) dictionary.
      */
     public void testSharedDictionaryRandom() {
         int dictSize = between(1, 4);
@@ -231,10 +231,10 @@ public class BlockChunksTests extends ESTestCase {
                     expected.add(null);
                 }
             } else {
-                chunks.add(randomOrdinalChunk(dictionary, terms, positions, expected));
+                chunks.add(randomOrdinalChunk(dictionary, terms, positions, true, expected));
             }
         }
-        chunks.add(randomOrdinalChunk(dictionary, terms, 10, expected));
+        chunks.add(randomOrdinalChunk(dictionary, terms, 10, false, expected));
         dictionary.decRef();
         Block result = BlockChunks.concat(chunks, blockFactory);
         try {
@@ -257,8 +257,10 @@ public class BlockChunksTests extends ESTestCase {
         boolean agree = randomBoolean();
         List<Block> chunks = new ArrayList<>();
         chunks.add(sortedMultivalueChunk(dictionary, Block.MvOrdering.DEDUPLICATED_AND_SORTED_ASCENDING));
-        // Null positions count toward density: 12 positions over 3 entries keeps the merge ordinal.
+        chunks.add(sortedMultivalueChunk(dictionary, Block.MvOrdering.DEDUPLICATED_AND_SORTED_ASCENDING));
         chunks.add(blockFactory.newConstantNullBlock(8));
+        chunks.add(sortedMultivalueChunk(dictionary, Block.MvOrdering.DEDUPLICATED_AND_SORTED_ASCENDING));
+        // Density counts values, not null positions: 12 values over 3 entries keeps the merge ordinal.
         chunks.add(
             sortedMultivalueChunk(dictionary, agree ? Block.MvOrdering.DEDUPLICATED_AND_SORTED_ASCENDING : Block.MvOrdering.UNORDERED)
         );
@@ -289,6 +291,28 @@ public class BlockChunksTests extends ESTestCase {
         Block result = BlockChunks.concat(chunks, blockFactory);
         try {
             assertNull("12 positions over 8 entries is not dense: copy", ((BytesRefBlock) result).asOrdinals());
+            assertValues(result, expected);
+        } finally {
+            result.close();
+        }
+        assertTrue(dictionary.isReleased());
+    }
+
+    /**
+     * Null positions give a dictionary fast path nothing to work on, so they don't count toward
+     * density: 15 positions over 3 entries, but only 5 of them values, is copied.
+     */
+    public void testNullsDoNotCountTowardDensity() {
+        BytesRefVector dictionary = dictionary("a", "b", "c");
+        List<Object[]> expected = new ArrayList<>();
+        List<Block> chunks = new ArrayList<>();
+        chunks.add(ordinalChunk(dictionary, expected, 0, 1, 2));
+        chunks.add(nullChunk(10, expected));
+        chunks.add(ordinalChunk(dictionary, expected, 2, 1));
+        dictionary.decRef();
+        Block result = BlockChunks.concat(chunks, blockFactory);
+        try {
+            assertNull("5 values over 3 entries is not dense: copy", ((BytesRefBlock) result).asOrdinals());
             assertValues(result, expected);
         } finally {
             result.close();
@@ -373,11 +397,17 @@ public class BlockChunksTests extends ESTestCase {
         return new OrdinalBytesRefBlock(ordinalsBlock, dictionary);
     }
 
-    private Block randomOrdinalChunk(BytesRefVector dictionary, String[] terms, int positions, List<List<BytesRef>> expected) {
+    private Block randomOrdinalChunk(
+        BytesRefVector dictionary,
+        String[] terms,
+        int positions,
+        boolean withNulls,
+        List<List<BytesRef>> expected
+    ) {
         IntBlock ordinals;
         try (IntBlock.Builder builder = blockFactory.newIntBlockBuilder(positions)) {
             for (int p = 0; p < positions; p++) {
-                int valueCount = between(0, 3);
+                int valueCount = between(withNulls ? 0 : 1, 3);
                 if (valueCount == 0) {
                     builder.appendNull();
                     expected.add(null);

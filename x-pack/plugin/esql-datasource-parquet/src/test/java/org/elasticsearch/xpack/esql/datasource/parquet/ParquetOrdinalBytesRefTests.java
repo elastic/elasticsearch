@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
+import org.apache.logging.log4j.Level;
 import org.apache.lucene.util.BytesRef;
 import org.apache.parquet.column.ParquetProperties;
 import org.apache.parquet.conf.PlainParquetConfiguration;
@@ -20,6 +21,7 @@ import org.apache.parquet.io.PositionOutputStream;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.Types;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
@@ -32,6 +34,7 @@ import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntArrayBlock;
 import org.elasticsearch.compute.data.IntBigArrayBlock;
+import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
@@ -40,12 +43,16 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
+import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
@@ -59,11 +66,14 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executor;
 import java.util.function.BiConsumer;
 import java.util.function.IntFunction;
 
@@ -353,7 +363,7 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
 
         ReferenceAttribute nameAttr = new ReferenceAttribute(Source.EMPTY, "name", DataType.KEYWORD);
         Expression filter = new NotEquals(Source.EMPTY, nameAttr, new Literal(Source.EMPTY, new BytesRef("v_0"), DataType.KEYWORD), null);
-        SharedDictionaryCounts counts = readCheckingSharedDictionary(data, filter, List.of("id", "name"), (id, name) -> {
+        SharedDictionaryCounts counts = readCheckingSharedDictionary(data, false, filter, List.of("id", "name"), (id, name) -> {
             assertEquals(new BytesRef("v_" + (id % dictSize)), name);
             assertNotEquals(new BytesRef("v_0"), name);
         });
@@ -362,11 +372,17 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
     }
 
     /**
-     * Late materialization decodes a keyword projection column for scattered survivors through
+     * Two-phase I/O decodes a keyword projection column for scattered survivors through
      * {@code readBatchSparse}, one chunk per run of consecutive survivors, joined by
      * {@link BlockChunks#concat}. Runs of two distinct values (no constant run) that are dense over
      * the dictionary must join into one {@link OrdinalBytesRefBlock} over the shared dictionary.
+     * Two-phase needs storage that {@link StorageObject#supportsNativeAsync() supports native async}
+     * reads; the iterator's debug logs prove it ran, since the sync path filters whole batches instead.
      */
+    @TestLogging(
+        value = "org.elasticsearch.xpack.esql.datasource.parquet.OptimizedParquetColumnIterator:DEBUG",
+        reason = "the two-phase debug logs prove the sparse projection path ran"
+    )
     public void testLateMaterializedSparseProjectionKeepsSharedDictionary() throws IOException {
         // Small enough for one row group, so every batch is a full 1000 rows over one dictionary.
         int numRows = 3_000;
@@ -385,12 +401,35 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
 
         ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
         Expression filter = new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
-        SharedDictionaryCounts counts = readCheckingSharedDictionary(
-            data,
-            filter,
-            List.of("id", "keep", "name"),
-            (id, name) -> assertEquals(new BytesRef("v_" + (id % dictSize)), name)
-        );
+        SharedDictionaryCounts counts;
+        try (MockLog mockLog = MockLog.capture(OptimizedParquetColumnIterator.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "two-phase enabled",
+                    OptimizedParquetColumnIterator.class.getName(),
+                    Level.DEBUG,
+                    "Two-phase I/O enabled for *"
+                )
+            );
+            // Phase 2 decoded the projection for at least one row group, rather than all of them
+            // being filtered out or falling back.
+            mockLog.addExpectation(
+                new MockLog.PatternSeenEventExpectation(
+                    "two-phase decoded projection columns",
+                    OptimizedParquetColumnIterator.class.getName(),
+                    Level.DEBUG,
+                    "Two-phase I/O for .*(page-skipping \\[[1-9]\\d*]|full-projection-fetch \\[[1-9]\\d*]).*"
+                )
+            );
+            counts = readCheckingSharedDictionary(
+                data,
+                true,
+                filter,
+                List.of("id", "keep", "name"),
+                (id, name) -> assertEquals(new BytesRef("v_" + (id % dictSize)), name)
+            );
+            mockLog.assertAllExpectationsMatched();
+        }
         assertEquals(numRows / 5, counts.rows);
         assertTrue("batches of one column chunk must share its dictionary vector", counts.pagesSharingPreviousDictionary > 0);
     }
@@ -429,6 +468,83 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
         }
     }
 
+    /**
+     * Density counts the surviving values, not positions: survivors that are mostly null are copied
+     * rather than carrying the dictionary.
+     */
+    public void testFilterCountsOnlyNonNullSurvivorsTowardDensity() {
+        // 20 rows over four entries, null except every fifth row.
+        BitSet nulls = new BitSet();
+        int[] values = new int[20];
+        for (int p = 0; p < values.length; p++) {
+            if (p % 5 == 0) {
+                values[p] = p % 4;
+            } else {
+                nulls.set(p);
+            }
+        }
+        // Twelve survivors, dense by position count over four entries, but only four hold a value.
+        int[] positions = { 0, 1, 2, 5, 6, 7, 10, 11, 12, 15, 16, 17 };
+        Block filtered = PageColumnReader.filterBlock(ordinalSource(values, nulls), positions, positions.length, blockFactory);
+        try {
+            BytesRefBlock block = (BytesRefBlock) filtered;
+            assertNull("four values over four entries is not dense: copy", block.asOrdinals());
+            BytesRef scratch = new BytesRef();
+            for (int i = 0; i < positions.length; i++) {
+                int source = positions[i];
+                if (source % 5 == 0) {
+                    assertEquals(new BytesRef(TERMS[source % 4]), block.getBytesRef(block.getFirstValueIndex(i), scratch));
+                } else {
+                    assertTrue(block.isNull(i));
+                }
+            }
+        } finally {
+            filtered.close();
+        }
+    }
+
+    /**
+     * A source with nulls whose survivors are all non-null and hold one value becomes a constant
+     * block, as a source without nulls does.
+     */
+    public void testFilterOfNullableSourceToOneValueIsConstant() {
+        BitSet nulls = new BitSet();
+        int[] values = new int[20];
+        for (int p = 0; p < values.length; p++) {
+            if (p % 2 == 0) {
+                values[p] = 1;
+            } else {
+                nulls.set(p);
+            }
+        }
+        int[] positions = { 0, 2, 4, 6, 8, 10, 12, 14, 16, 18 };
+        Block filtered = PageColumnReader.filterBlock(ordinalSource(values, nulls), positions, positions.length, blockFactory);
+        try {
+            BytesRefVector vector = ((BytesRefBlock) filtered).asVector();
+            assertNotNull("survivors without nulls must be a vector", vector);
+            assertTrue("one surviving value must be constant", vector.isConstant());
+            assertEquals(positions.length, vector.getPositionCount());
+            assertEquals(new BytesRef(TERMS[1]), vector.getBytesRef(0, new BytesRef()));
+        } finally {
+            filtered.close();
+        }
+    }
+
+    private static final String[] TERMS = { "a", "b", "c", "d" };
+
+    /** An ordinal block over {@link #TERMS}, with nulls where {@code nulls} is set. */
+    private Block ordinalSource(int[] values, BitSet nulls) {
+        BytesRefVector dictionary;
+        try (BytesRefVector.Builder builder = blockFactory.newBytesRefVectorBuilder(TERMS.length)) {
+            for (String term : TERMS) {
+                builder.appendBytesRef(new BytesRef(term));
+            }
+            dictionary = builder.build();
+        }
+        IntBlock ordinals = blockFactory.newIntArrayBlock(values, values.length, null, nulls, Block.MvOrdering.UNORDERED);
+        return new OrdinalBytesRefBlock(ordinals, dictionary);
+    }
+
     private record SharedDictionaryCounts(int rows, int pagesSharingPreviousDictionary) {}
 
     /**
@@ -438,6 +554,7 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
      */
     private SharedDictionaryCounts readCheckingSharedDictionary(
         byte[] data,
+        boolean nativeAsync,
         Expression filter,
         List<String> columns,
         BiConsumer<Long, BytesRef> checkRow
@@ -448,7 +565,7 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
         BytesRefVector previousDictionary = null;
         try (
             CloseableIterator<Page> iter = new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed)
-                .read(storageObject(data), FormatReadContext.of(columns, BATCH_SIZE))
+                .read(storageObject(data, nativeAsync), FormatReadContext.of(columns, BATCH_SIZE))
         ) {
             while (iter.hasNext()) {
                 Page page = iter.next();
@@ -557,7 +674,7 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
     }
 
     private CloseableIterator<Page> openIterator(byte[] data, List<String> columns) throws IOException {
-        StorageObject so = storageObject(data);
+        StorageObject so = storageObject(data, false);
         return new ParquetFormatReader(blockFactory).read(so, FormatReadContext.of(columns, BATCH_SIZE));
     }
 
@@ -710,8 +827,29 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
         return out.toByteArray();
     }
 
-    private static StorageObject storageObject(byte[] data) {
+    /**
+     * @param nativeAsync whether the storage claims native async reads, which turns on two-phase I/O;
+     *                    its async reads complete inline from the in-memory bytes
+     */
+    private static StorageObject storageObject(byte[] data, boolean nativeAsync) {
         return new StorageObject() {
+            @Override
+            public boolean supportsNativeAsync() {
+                return nativeAsync;
+            }
+
+            @Override
+            public void readBytesAsync(
+                long position,
+                long length,
+                DirectBufferFactory factory,
+                Executor executor,
+                ActionListener<DirectReadBuffer> listener
+            ) {
+                ByteBuffer bytes = ByteBuffer.wrap(data, (int) position, (int) Math.min(length, data.length - position)).slice();
+                listener.onResponse(new DirectReadBuffer(bytes, () -> {}));
+            }
+
             @Override
             public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
 

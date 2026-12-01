@@ -36,6 +36,8 @@ import java.util.function.IntFunction;
 public class AggregationBitsetHeapPressureIT extends SearchHeapPressureTestCase {
 
     private static final String INDEX = "aggregation-bitset-heap-pressure";
+    /** Indexed only by {@link #testSignificantNumericTermsBackgroundFiltersUnderOneParent}, so that the other cases run as before. */
+    private static final String NUMERIC_INDEX = "aggregation-bitset-heap-pressure-numeric";
     private static final int DOCS = 500_000;
     private static final int TAGS = 10;
     // One document in SELECTED matches the query.
@@ -82,6 +84,27 @@ public class AggregationBitsetHeapPressureIT extends SearchHeapPressureTestCase 
         assertTripsOnlyWhenLarge(n -> search(INDEX, searchBody(underOneParent(aggs(n, i -> Strings.format("""
             {"significant_terms": {"field": "tag", "size": 1, "min_doc_count": 1,
               "background_filter": {"range": {"n": {"gte": %d}}}}}""", i))))), FEW_AGGS, AGGS, "significant-terms-background");
+    }
+
+    /**
+     * Like {@link #testSignificantTermsBackgroundFiltersUnderOneParent}, on a numeric field. Its term query is not a {@code TermQuery},
+     * so no terms enum, and so no bit set, is kept. Instead each background frequency is counted with a query of its own, the term
+     * AND-ed with the background filter, on a plain {@code IndexSearcher}, once per bucket. {@code n} has no doc values here, so the
+     * filter's range can only run on the points and collects its matches into a set as large as the shard on every count, rather than
+     * checking the doc values of the documents the term leads with. Those sets are not kept from one count to the next, and none of
+     * them is charged, so the request may succeed or trip on what else it charges.
+     */
+    public void testSignificantNumericTermsBackgroundFiltersUnderOneParent() throws IOException {
+        indexDocuments(NUMERIC_INDEX, 1, """
+            {
+              "tag": {"type": "integer"},
+              "sel": {"type": "boolean"},
+              "n": {"type": "long", "doc_values": false}
+            }""", DOCS, i -> Strings.format("""
+            {"tag":%d,"sel":%s,"n":%d}""", i % TAGS, i % SELECTED == 0, i));
+        assertOnlyTripsOrSucceeds(n -> search(NUMERIC_INDEX, searchBody(underOneParent(aggs(n, i -> Strings.format("""
+            {"significant_terms": {"field": "tag", "size": 1, "min_doc_count": 1,
+              "background_filter": {"range": {"n": {"gte": %d}}}}}""", i))))));
     }
 
     /** Each aggregation includes one value of {@code k}, which has a distinct value per document. */

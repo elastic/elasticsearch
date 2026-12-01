@@ -36,7 +36,7 @@ import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
+import org.elasticsearch.xpack.esql.core.type.MapEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.BlockLoaderWarnings;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
@@ -428,9 +428,10 @@ public final class NestedChildren implements Releasable {
                 String field = paths.get(f);
                 try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(n)) {
                     for (int i = 0; i < n; i++) {
-                        if (field.equals(NestedScopeField.KEY)) {
+                        // the entries' struct is flattened's map type: its key, and the one other field, the value under it
+                        if (field.equals(MapEsField.FLATTENED.key())) {
                             builder.appendBytesRef(new BytesRef(keys.get(i)));
-                        } else if (field.equals(NestedScopeField.VALUE_FIELD)) {
+                        } else if (field.equals(MapEsField.valueOf(MapEsField.FLATTENED).name())) {
                             List<String> present = values.get(i).stream().filter(Objects::nonNull).toList();
                             if (present.isEmpty()) {
                                 builder.appendNull();

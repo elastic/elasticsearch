@@ -1273,9 +1273,10 @@ public class IndexResolver {
                     continue;
                 }
                 // flattened is the case K = V = keyword; nothing past this point assumes a type
-                EsField key = new EsField(MapType.KEY, KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
-                EsField value = new EsField(MapType.VALUE, KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
-                out.add(new OpenMap(NestedScopeField.openCollection(fullName, key, value), MapType.ofEntries(key, value)));
+                MapType type = MapEsField.FLATTENED;
+                EsField key = type.field(type.key()).field();
+                EsField value = MapEsField.valueOf(type).field();
+                out.add(new OpenMap(NestedScopeField.openCollection(fullName, key, value), type));
             } else if (field.getProperties().isEmpty() == false) {
                 collectOpenCollections(field.getProperties(), fullName + ".", fieldsInfo, out);
             }
@@ -1320,7 +1321,8 @@ public class IndexResolver {
                     }
                 }
             }
-            MapType type = MapType.ofDeclaredFields(fields);
+            // a nested field's struct has no key, and the column no value of its own
+            MapType type = new MapType(fields, null, false);
             attachMapType(rootFields, path, c -> new MapEsField(c, type, path, false, conflicts));
         }
     }

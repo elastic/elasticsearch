@@ -1968,7 +1968,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // not (an aggregation or an earlier expansion dropped it), the base's checks below report why.
             MapEsField map = origin == null ? null : origin.field().map();
             if (map != null && root != null) {
-                if (map.type().shape().names() == MapType.Names.OPEN && context.minimumVersion().supports(MapType.VERSION) == false) {
+                if (map.type().key() != null && context.minimumVersion().supports(MapType.VERSION) == false) {
                     throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support map types to read [" + name + "]");
                 }
                 return consumed(expandMap(expand, target, origin, map), name, context);
@@ -2039,7 +2039,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
         /**
          * Binds {@code NESTED_EXPAND} of the map column {@code origin} by its map type: the struct's columns are the type's
-         * {@link MapType#recordColumns}, named under the name the command reads; a map the indices disagree on under it is refused.
+         * {@link MapType#fields}, named under the name the command reads; a map the indices disagree on under it is refused.
          * A map under a map expands like any other (its structs are the children of the row's document at its path). A field of the
          * struct that is itself a map holding no value is not a column of the expansion: the expanded rows keep the row's document,
          * not the struct's, so nothing could read that inner map per struct.
@@ -2061,7 +2061,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             List<Attribute> expanded = new ArrayList<>();
             List<String> paths = new ArrayList<>();
-            for (MapType.Field field : map.type().recordColumns()) {
+            for (MapType.Field field : map.type().fields()) {
                 if (field.mapType() != null && field.mapType().holdsValue() == false) {
                     continue;
                 }

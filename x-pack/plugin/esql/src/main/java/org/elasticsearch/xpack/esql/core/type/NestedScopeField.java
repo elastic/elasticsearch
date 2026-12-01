@@ -83,10 +83,10 @@ public final class NestedScopeField extends EsField {
         this.leaf = leaf;
     }
 
-    /** {@link MapType#KEY}, which owns it. */
-    public static final String KEY = MapType.KEY;
-    /** {@link MapType#VALUE}, which owns it. */
-    public static final String VALUE_FIELD = MapType.VALUE;
+    /** The key field of a {@code flattened} field's entries, from {@link MapEsField#FLATTENED}, which owns it. */
+    public static final String KEY = MapEsField.FLATTENED.key();
+    /** The other field of a {@code flattened} field's entries, from {@link MapEsField#FLATTENED}, which owns it. */
+    public static final String VALUE_FIELD = MapEsField.valueOf(MapEsField.FLATTENED).name();
 
     /**
      * The struct schema of a collection whose names come from the data: one struct per entry, with a {@code _key} of

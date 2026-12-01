@@ -532,7 +532,7 @@ public class AnalyzerMapTypeTests extends AnalyzerTestCase {
     public void testExpandProducesTheShapesRecordColumns() {
         for (String map : List.of("items", "attrs")) {
             LogicalPlan plan = consuming().statement("FROM nf | NESTED_EXPAND " + map);
-            List<String> expected = column(plan, map).field().mapType().recordColumns().stream().map(f -> map + "." + f.name()).toList();
+            List<String> expected = column(plan, map).field().mapType().fields().stream().map(f -> map + "." + f.name()).toList();
             assertThat(names(expand(plan).expanded()), equalTo(expected));
         }
     }
@@ -612,7 +612,11 @@ public class AnalyzerMapTypeTests extends AnalyzerTestCase {
             "m",
             new MapEsField(
                 new EsField("m", DataType.FLATTENED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
-                MapType.ofEntries(key, value),
+                new MapType(
+                    List.of(new MapType.Field(NestedScopeField.KEY, key), new MapType.Field(NestedScopeField.VALUE_FIELD, value)),
+                    NestedScopeField.KEY,
+                    true
+                ),
                 "m",
                 true,
                 List.of()

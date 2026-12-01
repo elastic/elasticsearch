@@ -94,17 +94,37 @@ public class PlanAnonymizerTests extends ESTestCase {
         String map = "customer_orders";
         String sku = "secret_sku";
         String qty = "secret_quantity";
-        MapType type = MapType.ofDeclaredFields(
+        MapType type = new MapType(
             List.of(
                 new MapType.Field(sku, new EsField(sku, DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)),
                 new MapType.Field(qty, new EsField(qty, DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
-            )
+            ),
+            null,
+            false
         );
         EsField column = new MapEsField(
             new EsField(map, DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
             type,
             map,
             false,
+            List.of()
+        );
+        String keyed = "secret_labels";
+        String keyName = "secret_label_name";
+        String valueName = "secret_label_value";
+        MapType keyedType = new MapType(
+            List.of(
+                new MapType.Field(keyName, new EsField(keyName, DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)),
+                new MapType.Field(valueName, new EsField(valueName, DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
+            ),
+            keyName,
+            true
+        );
+        EsField keyedColumn = new MapEsField(
+            new EsField(keyed, DataType.FLATTENED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
+            keyedType,
+            keyed,
+            true,
             List.of()
         );
         EsRelation relation = new EsRelation(
@@ -114,13 +134,18 @@ public class PlanAnonymizerTests extends ESTestCase {
             Map.of(),
             Map.of(),
             Map.of(INDEX, new IndexProperties(IndexMode.STANDARD, 0)),
-            List.<Attribute>of(new FieldAttribute(Source.EMPTY, null, null, map, column))
+            List.<Attribute>of(
+                new FieldAttribute(Source.EMPTY, null, null, map, column),
+                new FieldAttribute(Source.EMPTY, null, null, keyed, keyedColumn)
+            )
         );
         var out = PlanAnonymizer.forSubmission(randomUUID()).anonymize(null, null, relation, null, null);
+        // a keyed map prints its key, redacted like the field it names
+        assertThat(out.optimized(), containsString("(key "));
         // the shape is there, fields in name order (secret_quantity, secret_sku), names redacted
         assertThat(out.optimized(), containsString(": long, "));
         assertThat(out.optimized(), containsString(": keyword>"));
-        for (String secret : List.of(map, sku, qty)) {
+        for (String secret : List.of(map, sku, qty, keyed, keyName, valueName)) {
             assertFalse("'" + secret + "' leaked into logical plan:\n" + out.optimized(), out.optimized().contains(secret));
         }
     }

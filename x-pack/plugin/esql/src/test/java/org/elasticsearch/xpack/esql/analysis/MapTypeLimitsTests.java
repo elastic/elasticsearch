@@ -182,7 +182,7 @@ public class MapTypeLimitsTests extends AnalyzerTestCase {
             assertThat(types(analyzer.statement("FROM typed | KEEP m.color").output()), contains(value));
             assertThat(
                 column(analyzer.statement("FROM typed | KEEP id"), "m").field().mapType().toString(),
-                equalTo("map<_key: keyword, _value: " + value.typeName() + "> (open, holds a value)")
+                equalTo("map<_key: keyword, _value: " + value.typeName() + "> (key _key, holds a value)")
             );
         }
     }
@@ -198,7 +198,7 @@ public class MapTypeLimitsTests extends AnalyzerTestCase {
         );
         assertThat(
             column(analyzer.statement("FROM typed | KEEP id"), "m").field().mapType().toString(),
-            equalTo("map<_key: long, _value: keyword> (open, holds a value)")
+            equalTo("map<_key: long, _value: keyword> (key _key, holds a value)")
         );
     }
 
@@ -210,8 +210,8 @@ public class MapTypeLimitsTests extends AnalyzerTestCase {
      */
     public void testAKeyNamedLikeAStructField() {
         LogicalPlan plan = ne2().statement("FROM nf | KEEP attrs._key, attrs._value");
-        assertThat(projection(plan, "attrs._key").inStructs(), equalTo(new EsField.InStructs("attrs", MapType.KEY, false)));
-        assertThat(projection(plan, "attrs._value").inStructs(), equalTo(new EsField.InStructs("attrs", MapType.VALUE, false)));
+        assertThat(projection(plan, "attrs._key").inStructs(), equalTo(new EsField.InStructs("attrs", "_key", false)));
+        assertThat(projection(plan, "attrs._value").inStructs(), equalTo(new EsField.InStructs("attrs", "_value", false)));
         LogicalPlan byKey = ne2().statement("FROM nf | NESTED_EXPAND attrs | WHERE attrs._key == \"_key\" | KEEP attrs._value");
         assertThat(names(byKey.output()), contains("attrs._value"));
     }
@@ -283,9 +283,9 @@ public class MapTypeLimitsTests extends AnalyzerTestCase {
         String plan = ne2().statement("FROM nf | KEEP id, items.sku, tags.name").toString(Node.NodeStringFormat.FULL);
         assertThat(plan, containsString("items{f(map<id: long, qty: long, sku: keyword>)}"));
         assertThat(plan, containsString("tags{f(map<id: long, name: keyword>)}"));
-        assertThat(plan, containsString("attrs{f(map<_key: keyword, _value: keyword> (open, holds a value))}"));
+        assertThat(plan, containsString("attrs{f(map<_key: keyword, _value: keyword> (key _key, holds a value))}"));
         String typed = typed(DataType.LONG, DataType.DOUBLE).statement("FROM typed | KEEP id").toString(Node.NodeStringFormat.FULL);
-        assertThat(typed, containsString("m{f(map<_key: long, _value: double> (open, holds a value))}"));
+        assertThat(typed, containsString("m{f(map<_key: long, _value: double> (key _key, holds a value))}"));
     }
 
     // --- helpers ---
@@ -335,12 +335,21 @@ public class MapTypeLimitsTests extends AnalyzerTestCase {
 
     /** An index {@code typed} with an open map {@code m} of the given key and value types, as no index resolves one today. */
     private TestAnalyzer typed(DataType keyType, DataType valueType) {
-        EsField key = new EsField(MapType.KEY, keyType, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
-        EsField value = new EsField(MapType.VALUE, valueType, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+        EsField key = new EsField("_key", keyType, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+        EsField value = new EsField("_value", valueType, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
         Map<String, EsField> mapping = new HashMap<>();
         mapping.put("id", new EsField("id", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE));
         EsField column = new EsField("m", DataType.FLATTENED, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
-        mapping.put("m", new MapEsField(column, MapType.ofEntries(key, value), "m", true, List.of()));
+        mapping.put(
+            "m",
+            new MapEsField(
+                column,
+                new MapType(List.of(new MapType.Field("_key", key), new MapType.Field("_value", value)), "_key", true),
+                "m",
+                true,
+                List.of()
+            )
+        );
         mapping.put(
             NestedScopeField.NAMESPACE,
             NestedScopeField.withCollections(null, List.of(NestedScopeField.openCollection("m", key, value)))

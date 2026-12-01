@@ -33,7 +33,7 @@ import java.util.Set;
  * PROTOTYPE (map type, pragma {@code map_type}). Binds a name under a {@code map} column, {@code items.sku} or {@code attrs._key}, to a
  * field of the relation: a {@link FieldAttribute} whose {@link StructFieldEsField} says which map and which struct field it reads.
  * Field extraction loads it like any other field, on the data node, after a {@code LIMIT} or {@code TopN}, once per map for all its
- * fields. The same rule for every kind: it asks the column's map type what the name reads ({@link MapType#project}), never which
+ * fields. The same rule for every kind: it asks the projection rule what the name reads from the column's map type ({@link MapProjection}), never which
  * kind the map is.
  * <ul>
  *   <li>The map is found through the column's id ({@link NestedReference#mapRead}), so {@code RENAME items AS o | KEEP o.sku} reads
@@ -74,8 +74,8 @@ public final class BindMapProjection {
         for (String name : names) {
             NestedReference.MapRead read = columns.contains(name) ? null : NestedReference.mapRead(input, name);
             MapEsField map = read == null ? null : read.map();
-            MapType.Read projected = map == null ? null : map.type().project(read.field());
-            StructFieldEsField field = projected == null ? null : map.structField(projected);
+            MapProjection.Read projected = map == null ? null : MapProjection.of(map.type(), read.field());
+            StructFieldEsField field = projected == null ? null : MapProjection.bind(map, projected);
             if (field == null
                 || (field.inStructs().keyed() && keys == false)
                 || NestedRowChecks.fromLookupIndex(input, read.origin().id())

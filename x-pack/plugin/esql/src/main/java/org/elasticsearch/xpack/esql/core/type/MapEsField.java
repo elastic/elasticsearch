@@ -36,6 +36,26 @@ public final class MapEsField extends EsField {
     /** A name under the map, relative to it, and how the indices disagree on its nested path. */
     public record Conflict(String name, String conflict) {}
 
+    /**
+     * The map type of a {@code flattened} field: entries of a {@code _key} and a {@code _value}, keyed by {@code _key}, and the
+     * column holds a value of its own. Those are only flattened's names, kept so that queries read {@code attrs._key} as they do
+     * today; the data node's entries reader takes the key from this type ({@link MapType#key()}) and reads the other field as the
+     * value, as it has no column's map type to ask.
+     */
+    public static final MapType FLATTENED = new MapType(
+        List.of(
+            new MapType.Field("_key", new EsField("_key", DataType.KEYWORD, Map.of(), true, TimeSeriesFieldType.NONE)),
+            new MapType.Field("_value", new EsField("_value", DataType.KEYWORD, Map.of(), true, TimeSeriesFieldType.NONE))
+        ),
+        "_key",
+        true
+    );
+
+    /** The field of a keyed struct of {@code type} that is not its key: what a struct's key identifies. */
+    public static MapType.Field valueOf(MapType type) {
+        return type.fields().stream().filter(f -> f.name().equals(type.key()) == false).findFirst().orElseThrow();
+    }
+
     private final MapType mapType;
     private final String path;
     private final boolean keyedNames;
@@ -130,29 +150,6 @@ public final class MapEsField extends EsField {
     /** Whether the indices disagree on the nested path of the struct field {@code field} of this map. */
     public boolean conflicted(String field) {
         return conflicts.stream().anyMatch(c -> c.name().equals(field));
-    }
-
-    /**
-     * The struct field a {@link MapType.Read} of this map is, under the name {@code name}: its values across the structs of the map
-     * it is in, or, for the value under an open name of a map whose names are keyed fields, the field of the row's document at that
-     * name. {@code null} for a read the column's binding cannot give: one under a conflicted name, or the value under an open name of
-     * a map whose names are not fields.
-     */
-    @Nullable
-    public StructFieldEsField structField(MapType.Read read) {
-        String first = read.through().isEmpty() ? read.field() : read.through().split("\\.")[0];
-        if (conflicted(first) || conflicted(read.through().isEmpty() ? read.field() : read.through() + "." + read.field())) {
-            return null;
-        }
-        if (read.underOpenName() && keyedNames == false) {
-            return null;
-        }
-        String in = read.through().isEmpty() ? path : path + "." + read.through();
-        return new StructFieldEsField(
-            read.field(),
-            read.leaf().getDataType(),
-            new EsField.InStructs(in, read.field(), read.underOpenName())
-        );
     }
 
     /** The shape, beside the column in a plan's text: {@code items{f(map<qty: long, sku: keyword>)}#3}. */

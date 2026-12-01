@@ -47,8 +47,6 @@ import org.elasticsearch.common.cache.CacheBuilder;
 import org.elasticsearch.common.cache.RemovalListener;
 import org.elasticsearch.common.cache.RemovalNotification.RemovalReason;
 import org.elasticsearch.common.hash.MessageDigests;
-import org.elasticsearch.common.logging.DeprecationCategory;
-import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.Property;
@@ -83,7 +81,6 @@ import org.elasticsearch.xcontent.ObjectParser;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
-import org.elasticsearch.xcontent.XContentLocation;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
@@ -117,6 +114,7 @@ import org.elasticsearch.xpack.core.security.authz.store.RoleReference;
 import org.elasticsearch.xpack.core.security.support.Exceptions;
 import org.elasticsearch.xpack.core.security.support.MetadataUtils;
 import org.elasticsearch.xpack.core.security.user.User;
+import org.elasticsearch.xpack.security.authz.store.ApiKeyRoleDeprecationHandler;
 import org.elasticsearch.xpack.security.metric.SecurityCacheMetrics;
 import org.elasticsearch.xpack.security.support.CacheInvalidatorRegistry;
 import org.elasticsearch.xpack.security.support.FeatureNotEnabledException;
@@ -175,7 +173,6 @@ public class ApiKeyService implements Closeable {
     public static final String CLONED_FROM_RESERVED_METADATA_KEY = "_cloned_from";
 
     private static final Logger logger = LogManager.getLogger(ApiKeyService.class);
-    private static final DeprecationLogger deprecationLogger = DeprecationLogger.getLogger(ApiKeyService.class);
 
     public static final Setting<String> STORED_HASH_ALGO_SETTING = XPackSettings.defaultStoredSecureTokenHashAlgorithmSetting(
         "xpack.security.authc.api_key.hashing.algorithm",
@@ -1379,6 +1376,16 @@ public class ApiKeyService implements Closeable {
         final Map<String, Object> roleDescriptorsMap,
         RoleReference.ApiKeyRoleType roleType
     ) {
+        return parseRoleDescriptors(apiKeyId, roleDescriptorsMap, roleType, ApiKeyRoleDeprecationHandler.logging(apiKeyId));
+    }
+
+    /** Parses descriptors from a legacy API key while allowing the caller to control when deprecations are emitted. */
+    public List<RoleDescriptor> parseRoleDescriptors(
+        String apiKeyId,
+        Map<String, Object> roleDescriptorsMap,
+        RoleReference.ApiKeyRoleType roleType,
+        DeprecationHandler deprecationHandler
+    ) {
         if (roleDescriptorsMap == null) {
             return null;
         }
@@ -1390,9 +1397,7 @@ public class ApiKeyService implements Closeable {
                 builder.map(rdMap);
                 try (
                     XContentParser parser = XContentHelper.createParserNotCompressed(
-                        XContentParserConfiguration.EMPTY.withDeprecationHandler(
-                            new ApiKeyLoggingDeprecationHandler(deprecationLogger, apiKeyId)
-                        ),
+                        XContentParserConfiguration.EMPTY.withDeprecationHandler(deprecationHandler),
                         BytesReference.bytes(builder),
                         XContentType.JSON
                     )
@@ -1416,10 +1421,34 @@ public class ApiKeyService implements Closeable {
         return parseRoleDescriptorsBytes(apiKeyId, bytesReference, roleType == RoleReference.ApiKeyRoleType.LIMITED_BY);
     }
 
+    /** Parses stored API key descriptors while allowing the caller to control when deprecations are emitted. */
+    public List<RoleDescriptor> parseRoleDescriptorsBytes(
+        String apiKeyId,
+        BytesReference bytesReference,
+        RoleReference.ApiKeyRoleType roleType,
+        DeprecationHandler deprecationHandler
+    ) {
+        return parseRoleDescriptorsBytes(apiKeyId, bytesReference, roleType == RoleReference.ApiKeyRoleType.LIMITED_BY, deprecationHandler);
+    }
+
     private static List<RoleDescriptor> parseRoleDescriptorsBytes(
         final String apiKeyId,
         BytesReference bytesReference,
         final boolean replaceLegacySuperuserRoleDescriptor
+    ) {
+        return parseRoleDescriptorsBytes(
+            apiKeyId,
+            bytesReference,
+            replaceLegacySuperuserRoleDescriptor,
+            ApiKeyRoleDeprecationHandler.logging(apiKeyId)
+        );
+    }
+
+    private static List<RoleDescriptor> parseRoleDescriptorsBytes(
+        String apiKeyId,
+        BytesReference bytesReference,
+        boolean replaceLegacySuperuserRoleDescriptor,
+        DeprecationHandler deprecationHandler
     ) {
         if (bytesReference == null) {
             return Collections.emptyList();
@@ -1428,7 +1457,7 @@ public class ApiKeyService implements Closeable {
         List<RoleDescriptor> roleDescriptors = new ArrayList<>();
         try (
             XContentParser parser = XContentHelper.createParser(
-                XContentParserConfiguration.EMPTY.withDeprecationHandler(new ApiKeyLoggingDeprecationHandler(deprecationLogger, apiKeyId)),
+                XContentParserConfiguration.EMPTY.withDeprecationHandler(deprecationHandler),
                 bytesReference,
                 XContentType.JSON
             )
@@ -1959,58 +1988,6 @@ public class ApiKeyService implements Closeable {
                 logger.warn("metrics close() method should not throw Exception", e);
             }
         });
-    }
-
-    private static class ApiKeyLoggingDeprecationHandler implements DeprecationHandler {
-
-        private final DeprecationLogger deprecationLogger;
-        private final String apiKeyId;
-
-        private ApiKeyLoggingDeprecationHandler(DeprecationLogger logger, String apiKeyId) {
-            this.deprecationLogger = logger;
-            this.apiKeyId = apiKeyId;
-        }
-
-        @Override
-        public void logRenamedField(String parserName, Supplier<XContentLocation> location, String oldName, String currentName) {
-            String prefix = parserName == null ? "" : "[" + parserName + "][" + location.get() + "] ";
-            deprecationLogger.warn(
-                DeprecationCategory.API,
-                "api_key_field",
-                "{}Deprecated field [{}] used in api key [{}], expected [{}] instead",
-                prefix,
-                oldName,
-                apiKeyId,
-                currentName
-            );
-        }
-
-        @Override
-        public void logReplacedField(String parserName, Supplier<XContentLocation> location, String oldName, String replacedName) {
-            String prefix = parserName == null ? "" : "[" + parserName + "][" + location.get() + "] ";
-            deprecationLogger.warn(
-                DeprecationCategory.API,
-                "api_key_field",
-                "{}Deprecated field [{}] used in api key [{}], replaced by [{}]",
-                prefix,
-                oldName,
-                apiKeyId,
-                replacedName
-            );
-        }
-
-        @Override
-        public void logRemovedField(String parserName, Supplier<XContentLocation> location, String removedName) {
-            String prefix = parserName == null ? "" : "[" + parserName + "][" + location.get() + "] ";
-            deprecationLogger.warn(
-                DeprecationCategory.API,
-                "api_key_field",
-                "{}Deprecated field [{}] used in api key [{}], which is unused and will be removed entirely",
-                prefix,
-                removedName,
-                apiKeyId
-            );
-        }
     }
 
     /**

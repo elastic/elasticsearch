@@ -21,8 +21,6 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.cache.Cache;
 import org.elasticsearch.common.cache.CacheBuilder;
-import org.elasticsearch.common.logging.DeprecationCategory;
-import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.settings.Settings;
@@ -59,7 +57,6 @@ import org.elasticsearch.xpack.core.security.authz.store.RoleKey;
 import org.elasticsearch.xpack.core.security.authz.store.RoleReference;
 import org.elasticsearch.xpack.core.security.authz.store.RoleReferenceIntersection;
 import org.elasticsearch.xpack.core.security.authz.store.RolesRetrievalResult;
-import org.elasticsearch.xpack.core.security.authz.store.RolesRetrievalResult.RoleDeprecation;
 import org.elasticsearch.xpack.core.security.user.AnonymousUser;
 import org.elasticsearch.xpack.core.security.user.InternalUser;
 import org.elasticsearch.xpack.core.security.user.InternalUsers;
@@ -83,7 +80,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -111,7 +107,6 @@ public class CompositeRolesStore {
         Property.NodeScope
     );
     private static final Logger logger = LogManager.getLogger(CompositeRolesStore.class);
-    private static final DeprecationLogger deprecationLogger = DeprecationLogger.getLogger(CompositeRolesStore.class);
     /**
      * See {@link #shouldForkRoleBuilding(Set)}
      */
@@ -255,20 +250,11 @@ public class CompositeRolesStore {
         final ActionListener<Role> workflowListener = roleActionListener.delegateFailureAndWrap(
             (l, role) -> l.onResponse(role.forWorkflow(workflow))
         );
-        if (roleReferenceIntersection.getRoleReferences().size() == 1) {
-            roleReferenceIntersection.buildRole(
-                (roleReference, listener) -> buildRoleFromRoleReference(roleReference, projectId, listener),
-                workflowListener
-            );
-        } else {
-            // Resolution headers are recorded by the submitting thread before each reference can notify the group.
-            // Replay them when the whole intersection completes, regardless of which reference finishes last.
-            final List<Map<String, List<String>>> resolutionHeaders = new ArrayList<>();
-            roleReferenceIntersection.buildRole(
-                (roleReference, listener) -> buildRoleFromRoleReference(roleReference, projectId, resolutionHeaders::add, listener),
-                ActionListener.runBefore(workflowListener, () -> resolutionHeaders.forEach(this::addResolutionResponseHeaders))
-            );
-        }
+        final var deprecations = new RoleResolutionDeprecations.Collector();
+        roleReferenceIntersection.buildRole(
+            (roleReference, listener) -> buildRoleFromRoleReference(roleReference, projectId, deprecations, listener),
+            ActionListener.runBefore(workflowListener, deprecations::emit)
+        );
     }
 
     // Accessible by tests
@@ -296,14 +282,10 @@ public class CompositeRolesStore {
         return role;
     }
 
-    public void buildRoleFromRoleReference(RoleReference roleReference, ProjectId projectId, ActionListener<Role> roleActionListener) {
-        buildRoleFromRoleReference(roleReference, projectId, this::addResolutionResponseHeaders, roleActionListener);
-    }
-
     private void buildRoleFromRoleReference(
         RoleReference roleReference,
         ProjectId projectId,
-        Consumer<Map<String, List<String>>> resolutionHeadersConsumer,
+        RoleResolutionDeprecations deprecations,
         ActionListener<Role> roleActionListener
     ) {
         final RoleKey roleKey = roleReference.id();
@@ -328,16 +310,19 @@ public class CompositeRolesStore {
             roleActionListener.onFailure(e);
             return;
         }
-        // Callers restore their own context without merging response headers from the completing thread.
-        if (sharedLookup != newLookup) {
-            // Joiners do not log role deprecations, like cache hits.
-            sharedLookup.addListener(new ContextPreservingActionListener<>(threadContext.newRestorableContext(false), roleActionListener));
+        if (sharedLookup.isDone()) {
+            // A completed lookup delivers its result on this thread in the current request context.
+            sharedLookup.addListener(roleActionListener);
             return;
         }
-        final AtomicReference<List<RoleDeprecation>> roleDeprecations = new AtomicReference<>(List.of());
+        // Callers restore their own context without merging response headers from the completing thread.
+        sharedLookup.addListener(new ContextPreservingActionListener<>(threadContext.newRestorableContext(false), roleActionListener));
+        if (sharedLookup != newLookup) {
+            // Only the caller that resolves descriptors records deprecations.
+            return;
+        }
 
         // Detach the shared lookup from caller authentication while preserving project and tracing headers.
-        final Map<String, List<String>> resolutionResponseHeaders;
         try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
             final ActionListener<Role> lookupResultListener = sharedLookup.delegateResponse((subscribers, e) -> {
                 // Evict before notifying subscribers so a retry starts a fresh lookup instead of joining the failed one.
@@ -362,7 +347,6 @@ public class CompositeRolesStore {
                 }
             });
             ActionListener.run(lookupResultListener.<RolesRetrievalResult>delegateFailureAndWrap((resultListener, rolesRetrievalResult) -> {
-                roleDeprecations.set(rolesRetrievalResult.getRoleDeprecations());
                 if (rolesRetrievalResult == RolesRetrievalResult.EMPTY) {
                     invalidateRoleCache(cacheKey, sharedLookup);
                     resultListener.onResponse(Role.EMPTY);
@@ -387,25 +371,8 @@ public class CompositeRolesStore {
                 } else {
                     buildRole.run();
                 }
-            }), retrievalListener -> roleReference.resolve(roleReferenceResolver, retrievalListener));
-            // Relies on API key parsing, which emits deprecation warnings, being synchronous; later async headers are not captured.
-            resolutionResponseHeaders = threadContext.getResponseHeaders();
+            }), retrievalListener -> roleReference.resolve(roleReferenceResolver.withDeprecations(deprecations), retrievalListener));
         }
-        // The shared lookup retains its result if it completes inline. Register the initiating request once its context is restored
-        // and the resolution headers are available, so its continuation sees the warnings on either completion path.
-        if (resolutionResponseHeaders.isEmpty() == false) {
-            resolutionHeadersConsumer.accept(resolutionResponseHeaders);
-        }
-        sharedLookup.addListener(
-            new ContextPreservingActionListener<>(
-                threadContext.newRestorableContext(false),
-                ActionListener.runBefore(roleActionListener, () -> logRoleDeprecations(roleDeprecations.get()))
-            )
-        );
-    }
-
-    private void addResolutionResponseHeaders(Map<String, List<String>> headers) {
-        headers.forEach((name, values) -> values.forEach(value -> threadContext.addResponseHeader(name, value)));
     }
 
     private void invalidateRoleCache(ProjectScoped<RoleKey> cacheKey, SubscribableListener<Role> sharedLookup) {
@@ -452,18 +419,6 @@ public class CompositeRolesStore {
             return Arrays.asList(namedRoles.getRoleNames()).contains(ReservedRolesStore.SUPERUSER_ROLE_DESCRIPTOR.getName());
         } else {
             return false;
-        }
-    }
-
-    private static void logRoleDeprecations(List<RoleDeprecation> roleDeprecations) {
-        for (RoleDeprecation deprecation : roleDeprecations) {
-            deprecationLogger.critical(
-                DeprecationCategory.SECURITY,
-                "deprecated_role-" + deprecation.name(),
-                "The role [{}] is deprecated and will be removed in a future version of Elasticsearch. {}",
-                deprecation.name(),
-                deprecation.reason()
-            );
         }
     }
 
@@ -524,7 +479,6 @@ public class CompositeRolesStore {
             assert roleReferences.size() == 1; // we only handle the singleton case today, but that may change with derived API keys
 
             ActionListener.run(listener.<RolesRetrievalResult>map(rolesRetrievalResult -> {
-                logRoleDeprecations(rolesRetrievalResult.getRoleDeprecations());
                 if (rolesRetrievalResult.isSuccess() == false) {
                     throw new ElasticsearchException("role retrieval had one or more failures");
                 }
@@ -954,20 +908,16 @@ public class CompositeRolesStore {
     }
 
     /**
-     * Clears the matching entries from the role cache and the negative-lookup cache and then bumps the relevant invalidation
-     * counter, holding {@link #cacheInvalidationLock} (the exclusive/write side of the shared cache lock) for the entire
-     * operation and bumping the counter <em>last</em>.
+     * Clears matching role and negative-lookup entries and then advances the invalidation counter under
+     * {@link #cacheInvalidationLock}. A removed pending role lookup can still complete for its existing subscribers.
+     * Later requests use a fresh lookup because completion only updates the removed listener.
      * <p>
-     * Register pending listeners and guard negative-cache writes under {@link #cacheUpdateLock} to serialize with invalidation.
-     * <p>
-     * Without this, a resolution could observe a half-applied invalidation - for example the role cache cleared but the negative
-     * cache not yet cleared - read a stale negative-cache entry, and re-cache an empty role that survives indefinitely, because
-     * the subsequent negative-cache clear never re-clears the role cache.
+     * {@link #cacheUpdateLock} serializes role lookup registration and guarded negative-cache writes with both cache clears.
+     * A lookup that started before invalidation checks the counter before writing missing-role entries.
      *
      * @param clearRoleCache          clears the relevant entries from the role cache
      * @param clearNegativeCache      clears the relevant entries from the negative-lookup cache
-     * @param bumpInvalidationCounter updates the relevant invalidation counter; must run last so that observing the new counter
-     *                                value implies observing both cache clears
+     * @param bumpInvalidationCounter advances the counter used to guard negative-cache writes
      */
     private void invalidateCachesThenBumpCounter(Runnable clearRoleCache, Runnable clearNegativeCache, Runnable bumpInvalidationCounter) {
         try (ReleasableLock ignored = cacheInvalidationLock.acquire()) {

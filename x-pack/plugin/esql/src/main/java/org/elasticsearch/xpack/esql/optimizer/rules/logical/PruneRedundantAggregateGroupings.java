@@ -21,9 +21,15 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Sub
 import org.elasticsearch.xpack.esql.parser.ExpressionBuilder;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Limit;
+import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.Sample;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.join.StubRelation;
 import org.elasticsearch.xpack.esql.rule.Rule;
 
@@ -58,6 +64,7 @@ public final class PruneRedundantAggregateGroupings extends OptimizerRules.Optim
             return aggregate;
         }
 
+        AttributeMap<Expression> constantAliases = constantAliases(aggregate.child());
         AttributeMap<Expression> evalAliases = evalAliases(aggregate.child());
         AttributeSet retainedGroupingAttributes = retainedGroupingAttributes(aggregate.groupings(), evalAliases);
         // A grouping key may be re-exposed under a different name in the aggregate output, e.g. a renamed column
@@ -71,6 +78,7 @@ public final class PruneRedundantAggregateGroupings extends OptimizerRules.Optim
         for (Expression grouping : aggregate.groupings()) {
             Expression replacement = replacementFor(
                 grouping,
+                constantAliases,
                 evalAliases,
                 retainedGroupingAttributes,
                 aggregate.child(),
@@ -122,10 +130,48 @@ public final class PruneRedundantAggregateGroupings extends OptimizerRules.Optim
             || aggregate.child().anyMatch(StubRelation.class::isInstance);
     }
 
-    private static AttributeMap<Expression> evalAliases(LogicalPlan plan) {
+    /**
+     * The definitions of all {@code EVAL} fields below {@code plan}. A constant is single-valued wherever it is defined, so unlike a
+     * derived key it can be found below any node, such as an earlier {@code STATS} or an {@code MV_EXPAND}.
+     */
+    private static AttributeMap<Expression> constantAliases(LogicalPlan plan) {
         AttributeMap.Builder<Expression> aliases = AttributeMap.builder();
         plan.forEachDown(Eval.class, eval -> eval.fields().forEach(alias -> aliases.put(alias.toAttribute(), alias.child())));
         return aliases.build();
+    }
+
+    /**
+     * The definitions of the {@code EVAL} fields that the aggregate reads, found by walking down from {@code plan} through nodes that
+     * keep their input columns unchanged. The walk stops at any other node, such as an earlier {@code STATS} or an {@code MV_EXPAND}.
+     * <p>
+     * The proof that a key is single-valued holds at the input of the aggregate. A definition below such a node ran on rows where a
+     * column it reads could still hold a list, even if it is single-valued above the node. Using that definition to recompute the
+     * key above the aggregate would give a number where the query returned {@code null}.
+     */
+    private static AttributeMap<Expression> evalAliases(LogicalPlan plan) {
+        AttributeMap.Builder<Expression> aliases = AttributeMap.builder();
+        while (true) {
+            if (plan instanceof Eval eval) {
+                eval.fields().forEach(alias -> aliases.put(alias.toAttribute(), alias.child()));
+            } else if (keepsInputColumns(plan) == false) {
+                return aliases.build();
+            }
+            plan = plan.children().get(0);
+        }
+    }
+
+    /**
+     * Whether {@code plan} passes the columns of its only child on unchanged, so that a column is single-valued above it exactly when
+     * it is single-valued below it. These are the nodes {@link ValueCardinality} also looks through without a change of answer.
+     */
+    private static boolean keepsInputColumns(LogicalPlan plan) {
+        return plan instanceof Project
+            || plan instanceof Filter
+            || plan instanceof Limit
+            || plan instanceof LimitBy
+            || plan instanceof Sample
+            || plan instanceof OrderBy
+            || plan instanceof TopN;
     }
 
     private static AttributeSet retainedGroupingAttributes(List<Expression> groupings, AttributeMap<Expression> evalAliases) {
@@ -200,6 +246,7 @@ public final class PruneRedundantAggregateGroupings extends OptimizerRules.Optim
 
     private static Expression replacementFor(
         Expression grouping,
+        AttributeMap<Expression> constantAliases,
         AttributeMap<Expression> evalAliases,
         AttributeSet retainedGroupingAttributes,
         LogicalPlan input,
@@ -215,12 +262,14 @@ public final class PruneRedundantAggregateGroupings extends OptimizerRules.Optim
             return null;
         }
 
+        Expression constant = constantAliases.get(groupingAttribute);
+        if (constant != null && isScalarFoldable(constant)) {
+            return constant;
+        }
+
         Expression definition = evalAliases.get(groupingAttribute);
         if (definition == null) {
             return null;
-        }
-        if (isScalarFoldable(definition)) {
-            return definition;
         }
 
         // Bound the expansion by the nodes it visits: a query may chain thousands of aliases, and a longer chain than the parser

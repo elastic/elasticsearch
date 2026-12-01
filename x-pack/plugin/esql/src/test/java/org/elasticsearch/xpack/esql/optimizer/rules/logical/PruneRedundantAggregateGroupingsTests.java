@@ -568,6 +568,33 @@ public class PruneRedundantAggregateGroupingsTests extends AbstractLogicalPlanOp
     }
 
     /**
+     * A constant is single-valued wherever it is defined, so it is pruned even when its {@code EVAL} is below a node that changes the
+     * columns, such as {@code MV_EXPAND} or an earlier {@code STATS}.
+     */
+    public void testPrunesConstantDefinedBelowNodesThatChangeColumns() {
+        var belowMvExpand = plan("""
+            FROM test
+            | EVAL c = 1
+            | MV_EXPAND languages
+            | STATS cnt = COUNT(*) BY c, languages
+            """);
+        assertThat(
+            Expressions.names(rewrittenAggregate(as(rewrittenProject(belowMvExpand).child(), Eval.class)).groupings()),
+            contains("languages")
+        );
+
+        var belowStats = plan("""
+            FROM test
+            | EVAL c = 1
+            | STATS cnt = COUNT(*) BY c, languages
+            | STATS cnt2 = COUNT(*) BY c, languages
+            """);
+        List<Aggregate> aggregates = belowStats.collect(Aggregate.class);
+        assertThat(aggregates, hasSize(2));
+        assertThat(Expressions.names(aggregates.get(0).groupings()), contains("languages"));
+    }
+
+    /**
      * The first {@code STATS} keeps {@code s}, since {@code languages} and {@code emp_no} are not proven single-valued below it, so on a
      * row where one holds a list {@code s} is {@code null} while the grouping unrolls the list. The second {@code STATS} reads the
      * grouping outputs, which are single-valued, but the {@code EVAL} that defines {@code s} ran before the first {@code STATS}, where

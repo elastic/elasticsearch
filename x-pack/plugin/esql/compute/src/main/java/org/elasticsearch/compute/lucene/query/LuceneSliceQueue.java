@@ -258,23 +258,26 @@ public final class LuceneSliceQueue {
     }
 
     /**
-     * How many slices the shards can produce at most, without building their queries: exact for {@link DataPartitioning#SHARD}
-     * and {@link DataPartitioning#SEGMENT}, the task concurrency per shard otherwise (what the DOC partitioner aims for), one
-     * for an {@link DataPartitioning#AUTO} shard below the doc threshold (always {@link PartitioningStrategy#SHARD}). A shard
-     * runs {@code queriesPerShard} queries (query and tags), each partitioned on its own; the first shard's count stands for
-     * all. The drivers loop over the slices, so fewer drivers than slices is fine should a shard exceed this.
+     * How many slices the shards can produce at most, without building their queries: exact for {@link DataPartitioning#SHARD},
+     * one for an {@link DataPartitioning#AUTO} shard below the doc threshold (always {@link PartitioningStrategy#SHARD}), and
+     * otherwise the task concurrency capped by how many slices of {@code minDocsPerSlice} documents the shard can fill, which
+     * is what bounds both the SEGMENT and the DOC partitioner. Without that cap a shard that ends up with a few slices would
+     * still get a driver per task, most of them starting only to find the queue empty. A shard runs {@code queriesPerShard}
+     * queries (query and tags), each partitioned on its own; the first shard's count stands for all. The drivers loop over
+     * the slices, so fewer drivers than slices is fine should a shard exceed this.
      */
     private static int estimateSlices(ShardPreparation preparation, int queriesPerShard) {
         long estimate = 0;
         for (ShardContext ctx : preparation.shards()) {
             int leaves = ctx.searcher().getLeafContexts().size();
+            int maxDoc = ctx.searcher().getIndexReader().maxDoc();
+            int concurrency = Math.max(1, preparation.taskConcurrency());
+            int fillable = Math.min(concurrency, Math.max(1, Math.ceilDiv(maxDoc, Math.max(1, preparation.minDocsPerSlice()))));
             estimate += queriesPerShard * switch (preparation.dataPartitioning()) {
                 case SHARD -> 1;
-                case SEGMENT -> Math.min(leaves, Math.max(1, preparation.taskConcurrency()));
-                case DOC -> Math.max(1, preparation.taskConcurrency());
-                case AUTO -> ctx.searcher().getIndexReader().maxDoc() < preparation.docThresholdForAutoStrategy()
-                    ? 1
-                    : Math.max(1, preparation.taskConcurrency());
+                case SEGMENT -> Math.min(leaves, fillable);
+                case DOC -> fillable;
+                case AUTO -> maxDoc < preparation.docThresholdForAutoStrategy() ? 1 : fillable;
             };
         }
         return (int) Math.min(Integer.MAX_VALUE, estimate);
@@ -317,11 +320,13 @@ public final class LuceneSliceQueue {
         if (slice != null || preparation == null) {
             return slice;
         }
-        // Nothing published: prepare the next shard, keeping its first slice for this driver and publishing the rest.
-        int shard;
-        while ((shard = nextShard.getAndIncrement()) < preparation.shards().size()) {
-            startPreparing();
-            try {
+        // Nothing published: prepare the next shard, keeping its first slice for this driver and publishing the rest. The
+        // preparation is announced before the shard is claimed: a driver that finds every shard claimed must also find the
+        // preparation in flight, or it would finish while the slices it could take are still being built.
+        startPreparing();
+        try {
+            int shard;
+            while ((shard = nextShard.getAndIncrement()) < preparation.shards().size()) {
                 ShardContext shardContext = preparation.shards().get(shard);
                 List<LuceneSlice> prepared;
                 try {
@@ -336,9 +341,9 @@ public final class LuceneSliceQueue {
                 }
                 publish(prepared.subList(1, prepared.size()));
                 return prepared.get(0);
-            } finally {
-                donePreparing();
             }
+        } finally {
+            donePreparing();
         }
         // Every shard is taken. Another driver may still be preparing one: {@link #awaitPreparation} tells the caller to
         // wait for it rather than finish, and its slices are found here once published.

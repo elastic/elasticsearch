@@ -256,7 +256,7 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
 
     private Expression visitParameter(EsqlBaseParser.ParameterContext ctx, QueryParam param) {
         Source source = source(ctx);
-        if (isSetValue(ctx) == false && context.params().isAny(param, anyParamValue)) {
+        if (context.params().isAny(param, anyParamValue) && isSetValue(ctx) == false) {
             if (isExpressionPosition(ctx) == false) {
                 boolean name = ctx.getParent() instanceof EsqlBaseParser.IdentifierPatternContext
                     || ctx.getParent() instanceof EsqlBaseParser.IdentifierOrParameterContext;

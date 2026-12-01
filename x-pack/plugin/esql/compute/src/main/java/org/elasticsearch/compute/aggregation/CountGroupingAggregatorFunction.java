@@ -548,6 +548,10 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
         );
     }
 
+    static long bytesUsedByByteArray(int arrayLength) {
+        return RamUsageEstimator.alignObjectSize((long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + arrayLength);
+    }
+
     static long bytesUsedByIntArray(int arrayLength) {
         return RamUsageEstimator.alignObjectSize((long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) Integer.BYTES * arrayLength);
     }
@@ -561,103 +565,152 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
         return true;
     }
 
-    static final class CountPartitionedState implements PartitionedState {
-        static final long BASE_RAM_USAGE = RamUsageEstimator.shallowSizeOf(CountPartitionedState.class);
+    abstract static class CountPartitionedState implements PartitionedState {
+        static final String LABEL = "CountGroupingAggregatorFunction#partition";
+
+        private final long baseBytes;
+
+        CountPartitionedState(CircuitBreaker breaker, long bytesPerPartition) {
+            this.baseBytes = RamUsageEstimator.shallowSizeOfInstance(getClass()) + bytesUsedByPagesArray(NUM_PARTITIONS);
+            breaker.addEstimateBytesAndMaybeBreak(baseBytes + NUM_PARTITIONS * bytesPerPartition, "CountPartitionedState");
+        }
 
         @Override
-        public boolean hasAllValues(int partition) {
+        public final boolean hasAllValues(int partition) {
             // count is never null
             return true;
         }
 
-        final long baseBytes;
-        final int[][] ints;
-        final long[][] longs;
-
-        CountPartitionedState(CircuitBreaker breaker, boolean useInts, int partitionSize) {
-            this.baseBytes = BASE_RAM_USAGE + RamUsageEstimator.alignObjectSize(
-                (long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) RamUsageEstimator.NUM_BYTES_OBJECT_REF * NUM_PARTITIONS
-            );
-            long requiredBytes = this.baseBytes + NUM_PARTITIONS * (useInts
-                ? bytesUsedByIntArray(partitionSize)
-                : bytesUsedByLongArray(partitionSize));
-            breaker.addEstimateBytesAndMaybeBreak(requiredBytes, "CountPartitionedState");
-            if (useInts) {
-                this.ints = new int[NUM_PARTITIONS][partitionSize];
-                this.longs = null;
-            } else {
-                this.ints = null;
-                this.longs = new long[NUM_PARTITIONS][partitionSize];
-            }
+        @Override
+        public final void releasePartition(CircuitBreaker breaker, int partition) {
+            breaker.addWithoutBreaking(-clearPartition(partition));
         }
 
         @Override
-        public void releasePartition(CircuitBreaker breaker, int partition) {
-            long usedBytes = 0L;
-            if (ints != null && ints[partition] != null) {
-                usedBytes = bytesUsedByIntArray(ints[partition].length);
-                ints[partition] = null;
-            }
-            if (longs != null && longs[partition] != null) {
-                usedBytes = bytesUsedByLongArray(longs[partition].length);
-                longs[partition] = null;
+        public final void releaseAll(CircuitBreaker breaker) {
+            long usedBytes = baseBytes;
+            for (int p = 0; p < NUM_PARTITIONS; p++) {
+                usedBytes += clearPartition(p);
             }
             breaker.addWithoutBreaking(-usedBytes);
         }
 
-        @Override
-        public void releaseAll(CircuitBreaker breaker) {
-            long usedBytes = this.baseBytes;
-            if (ints != null) {
-                for (int p = 0; p < NUM_PARTITIONS; p++) {
-                    if (ints[p] != null) {
-                        usedBytes += bytesUsedByIntArray(ints[p].length);
-                        ints[p] = null;
-                    }
-                }
-            }
-            if (longs != null) {
-                for (int p = 0; p < NUM_PARTITIONS; p++) {
-                    if (longs[p] != null) {
-                        usedBytes += bytesUsedByLongArray(longs[p].length);
-                        longs[p] = null;
-                    }
-                }
-            }
-            breaker.addWithoutBreaking(-usedBytes);
-        }
+        abstract long clearPartition(int partition);
+
+        abstract void split(
+            CountGroupingAggregatorFunction source,
+            CircuitBreaker breaker,
+            int firstId,
+            short[] shiftedIds,
+            int[] batchPartitionCounts,
+            int[] partitionOffsets
+        );
+
+        abstract void combine(CountGroupingAggregatorFunction dst, int partition, boolean appendOnly, int[] dstIds, int length);
     }
 
-    final class CountPartitionSplitter implements PartitionSplitter {
-        private static final String LABEL = "CountGroupingAggregatorFunction#partition";
-        private final CircuitBreaker breaker;
-        private CountPartitionedState state;
+    static final class ByteCounts extends CountPartitionedState {
+        private final byte[][] counts;
 
-        CountPartitionSplitter(CircuitBreaker breaker) {
-            this.breaker = breaker;
-            final int perPartition = ArrayUtil.oversize(Math.max(1, Math.ceilDiv(capacity, NUM_PARTITIONS)), Integer.BYTES);
-            state = new CountPartitionedState(breaker, intPages != null, perPartition);
+        ByteCounts(CircuitBreaker breaker, int partitionSize) {
+            super(breaker, bytesUsedByByteArray(partitionSize));
+            this.counts = new byte[NUM_PARTITIONS][partitionSize];
         }
 
         @Override
-        public void split(int firstId, short[] shiftedIds, int batchSize, int[] batchPartitionCounts, int[] partitionOffsets) {
-            ensureCapacity(firstId + batchSize);
-            if (state.ints != null) {
-                splitInts(firstId, shiftedIds, batchPartitionCounts, partitionOffsets);
-            } else {
-                splitLongs(firstId, shiftedIds, batchPartitionCounts, partitionOffsets);
+        long clearPartition(int partition) {
+            final byte[] sub = counts[partition];
+            if (sub == null) {
+                return 0;
             }
+            counts[partition] = null;
+            return bytesUsedByByteArray(sub.length);
         }
 
-        private void splitInts(int firstId, short[] shiftedIds, int[] batchPartitionCounts, int[] partitionOffsets) {
-            final int[][] pages = intPages;
+        @Override
+        void split(
+            CountGroupingAggregatorFunction source,
+            CircuitBreaker breaker,
+            int firstId,
+            short[] shiftedIds,
+            int[] batchPartitionCounts,
+            int[] partitionOffsets
+        ) {
+            final int[][] pages = source.intPages;
             for (int p = 0; p < NUM_PARTITIONS; p++) {
                 final int c = batchPartitionCounts[p];
                 if (c == 0) {
                     continue;
                 }
                 final int dst = partitionOffsets[p];
-                final int[] sub = state.ints[p].length < dst + c ? growIntPartition(p, dst + c) : state.ints[p];
+                final byte[] sub = counts[p].length < dst + c ? grow(breaker, p, dst + c) : counts[p];
+                final int base = p * PARTITION_WRITE_BATCH;
+                for (int i = 0; i < c; i++) {
+                    final int id = firstId + shiftedIds[base + i];
+                    final int count = pages[id >>> INT_PAGE_SHIFT][id & INT_PAGE_MASK];
+                    assert count >>> Byte.SIZE == 0 : "count [" + count + "] doesn't fit in an unsigned byte";
+                    sub[dst + i] = (byte) count;
+                }
+            }
+        }
+
+        private byte[] grow(CircuitBreaker breaker, int p, int minLength) {
+            final byte[] old = counts[p];
+            final int newLength = ArrayUtil.oversize(minLength, Byte.BYTES);
+            breaker.addEstimateBytesAndMaybeBreak(bytesUsedByByteArray(newLength), LABEL);
+            counts[p] = Arrays.copyOf(old, newLength);
+            breaker.addWithoutBreaking(-bytesUsedByByteArray(old.length));
+            return counts[p];
+        }
+
+        @Override
+        void combine(CountGroupingAggregatorFunction dst, int partition, boolean appendOnly, int[] dstIds, int length) {
+            final byte[] src = counts[partition];
+            if (appendOnly && dst.intPages != null) {
+                dst.appendBytes(src, dstIds[0], length);
+                return;
+            }
+            for (int i = 0; i < length; i++) {
+                dst.accumulateCount(dstIds[i], Byte.toUnsignedInt(src[i]));
+            }
+        }
+    }
+
+    static final class IntCounts extends CountPartitionedState {
+        private final int[][] counts;
+
+        IntCounts(CircuitBreaker breaker, int partitionSize) {
+            super(breaker, bytesUsedByIntArray(partitionSize));
+            this.counts = new int[NUM_PARTITIONS][partitionSize];
+        }
+
+        @Override
+        long clearPartition(int partition) {
+            final int[] sub = counts[partition];
+            if (sub == null) {
+                return 0;
+            }
+            counts[partition] = null;
+            return bytesUsedByIntArray(sub.length);
+        }
+
+        @Override
+        void split(
+            CountGroupingAggregatorFunction source,
+            CircuitBreaker breaker,
+            int firstId,
+            short[] shiftedIds,
+            int[] batchPartitionCounts,
+            int[] partitionOffsets
+        ) {
+            final int[][] pages = source.intPages;
+            for (int p = 0; p < NUM_PARTITIONS; p++) {
+                final int c = batchPartitionCounts[p];
+                if (c == 0) {
+                    continue;
+                }
+                final int dst = partitionOffsets[p];
+                final int[] sub = counts[p].length < dst + c ? grow(breaker, p, dst + c) : counts[p];
                 final int base = p * PARTITION_WRITE_BATCH;
                 for (int i = 0; i < c; i++) {
                     final int id = firstId + shiftedIds[base + i];
@@ -666,24 +719,63 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
             }
         }
 
-        private int[] growIntPartition(int p, int minLength) {
-            final int[] old = state.ints[p];
+        private int[] grow(CircuitBreaker breaker, int p, int minLength) {
+            final int[] old = counts[p];
             final int newLength = ArrayUtil.oversize(minLength, Integer.BYTES);
             breaker.addEstimateBytesAndMaybeBreak(bytesUsedByIntArray(newLength), LABEL);
-            state.ints[p] = Arrays.copyOf(old, newLength);
+            counts[p] = Arrays.copyOf(old, newLength);
             breaker.addWithoutBreaking(-bytesUsedByIntArray(old.length));
-            return state.ints[p];
+            return counts[p];
         }
 
-        private void splitLongs(int firstId, short[] shiftedIds, int[] batchPartitionCounts, int[] partitionOffsets) {
-            final long[][] pages = longPages;
+        @Override
+        void combine(CountGroupingAggregatorFunction dst, int partition, boolean appendOnly, int[] dstIds, int length) {
+            final int[] src = counts[partition];
+            if (appendOnly && dst.intPages != null) {
+                dst.appendInts(src, dstIds[0], length);
+                return;
+            }
+            for (int i = 0; i < length; i++) {
+                dst.accumulateCount(dstIds[i], src[i]);
+            }
+        }
+    }
+
+    static final class LongCounts extends CountPartitionedState {
+        private final long[][] counts;
+
+        LongCounts(CircuitBreaker breaker, int partitionSize) {
+            super(breaker, bytesUsedByLongArray(partitionSize));
+            this.counts = new long[NUM_PARTITIONS][partitionSize];
+        }
+
+        @Override
+        long clearPartition(int partition) {
+            final long[] sub = counts[partition];
+            if (sub == null) {
+                return 0;
+            }
+            counts[partition] = null;
+            return bytesUsedByLongArray(sub.length);
+        }
+
+        @Override
+        void split(
+            CountGroupingAggregatorFunction source,
+            CircuitBreaker breaker,
+            int firstId,
+            short[] shiftedIds,
+            int[] batchPartitionCounts,
+            int[] partitionOffsets
+        ) {
+            final long[][] pages = source.longPages;
             for (int p = 0; p < NUM_PARTITIONS; p++) {
                 final int c = batchPartitionCounts[p];
                 if (c == 0) {
                     continue;
                 }
                 final int dst = partitionOffsets[p];
-                final long[] sub = state.longs[p].length < dst + c ? growLongPartition(p, dst + c) : state.longs[p];
+                final long[] sub = counts[p].length < dst + c ? grow(breaker, p, dst + c) : counts[p];
                 final int base = p * PARTITION_WRITE_BATCH;
                 for (int i = 0; i < c; i++) {
                     final int id = firstId + shiftedIds[base + i];
@@ -692,13 +784,56 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
             }
         }
 
-        private long[] growLongPartition(int p, int minLength) {
-            final long[] old = state.longs[p];
+        private long[] grow(CircuitBreaker breaker, int p, int minLength) {
+            final long[] old = counts[p];
             final int newLength = ArrayUtil.oversize(minLength, Long.BYTES);
             breaker.addEstimateBytesAndMaybeBreak(bytesUsedByLongArray(newLength), LABEL);
-            state.longs[p] = Arrays.copyOf(old, newLength);
+            counts[p] = Arrays.copyOf(old, newLength);
             breaker.addWithoutBreaking(-bytesUsedByLongArray(old.length));
-            return state.longs[p];
+            return counts[p];
+        }
+
+        @Override
+        void combine(CountGroupingAggregatorFunction dst, int partition, boolean appendOnly, int[] dstIds, int length) {
+            final long[] src = counts[partition];
+            for (int i = 0; i < length; i++) {
+                dst.accumulateCount(dstIds[i], src[i]);
+            }
+        }
+    }
+
+    private boolean countsFitInBytes() {
+        final int[][] pages = intPages;
+        final int numPages = Math.ceilDiv(capacity, INTS_PER_PAGE);
+        int bits = 0;
+        for (int p = 0; p < numPages; p++) {
+            for (int count : pages[p]) {
+                bits |= count;
+            }
+        }
+        return bits >>> Byte.SIZE == 0;
+    }
+
+    final class CountPartitionSplitter implements PartitionSplitter {
+        private final CircuitBreaker breaker;
+        private CountPartitionedState state;
+
+        CountPartitionSplitter(CircuitBreaker breaker) {
+            this.breaker = breaker;
+            final int perPartition = ArrayUtil.oversize(Math.max(1, Math.ceilDiv(capacity, NUM_PARTITIONS)), Integer.BYTES);
+            if (intPages == null) {
+                state = new LongCounts(breaker, perPartition);
+            } else if (countsFitInBytes()) {
+                state = new ByteCounts(breaker, perPartition);
+            } else {
+                state = new IntCounts(breaker, perPartition);
+            }
+        }
+
+        @Override
+        public void split(int firstId, short[] shiftedIds, int batchSize, int[] batchPartitionCounts, int[] partitionOffsets) {
+            ensureCapacity(firstId + batchSize);
+            state.split(CountGroupingAggregatorFunction.this, breaker, firstId, shiftedIds, batchPartitionCounts, partitionOffsets);
         }
 
         @Override
@@ -727,21 +862,21 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
         if (length == 0) {
             return;
         }
-        final CountPartitionedState state = (CountPartitionedState) source;
-        if (state.ints != null) {
-            final int[] src = state.ints[partition];
-            if (appendOnly && intPages != null) {
-                appendInts(src, dstIds[0], length);
-                return;
+        ((CountPartitionedState) source).combine(this, partition, appendOnly, dstIds, length);
+    }
+
+    private void appendBytes(byte[] src, int firstId, int length) {
+        final int end = firstId + length;
+        ensureCapacity(end);
+        for (int id = firstId, i = 0; id < end;) {
+            final int indexInPage = id & INT_PAGE_MASK;
+            final int n = Math.min(INTS_PER_PAGE - indexInPage, end - id);
+            final int[] page = intPages[id >>> INT_PAGE_SHIFT];
+            for (int j = 0; j < n; j++) {
+                page[indexInPage + j] = Byte.toUnsignedInt(src[i + j]);
             }
-            for (int i = 0; i < length; i++) {
-                accumulateCount(dstIds[i], src[i]);
-            }
-        } else {
-            final long[] src = state.longs[partition];
-            for (int i = 0; i < length; i++) {
-                accumulateCount(dstIds[i], src[i]);
-            }
+            id += n;
+            i += n;
         }
     }
 

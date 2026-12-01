@@ -472,6 +472,44 @@ public class AnalyzerMapTypeTests extends AnalyzerTestCase {
         }
     }
 
+    /**
+     * REVIEW-4 H-A: a keyed read bound under a renamed map is an alias of the key's field, and stays a projection of the map under
+     * every later name, so expanding the map through a second rename consumes it.
+     */
+    public void testDoubleRenameStillConsumesAKeyedRead() {
+        keyed().error(
+            "FROM nf | RENAME attrs AS a | WHERE a.color == \"x\" | RENAME a AS b | NESTED_EXPAND b | KEEP a.color",
+            containsString("Unknown column [a.color]")
+        );
+    }
+
+    /** A map under another map projects nothing: one nesting level, as for NESTED_EXPAND. The type says which map encloses it. */
+    public void testAMapUnderAMapDoesNotProject() {
+        TestAnalyzer analyzer = analyzer(
+            true,
+            index(
+                "nf",
+                IndexMode.STANDARD,
+                field("id", "keyword"),
+                field("items", "nested"),
+                field("items.sku", "keyword"),
+                field("items.parts", "nested"),
+                field("items.parts.n", "long")
+            )
+        ).configuration(
+            EsqlTestUtils.configuration(new QueryPragmas(Settings.builder().put(QueryPragmas.MAP_TYPE.getKey(), true).build()))
+        );
+        analyzer.error("FROM nf | KEEP items.parts.n", containsString("Unknown column [items.parts.n]"));
+        assertThat(projection(analyzer.statement("FROM nf | KEEP items.sku"), "items.sku").path(), equalTo("items"));
+    }
+
+    /** Under {@code unmapped_fields="load"}, a renamed map still projects its struct field. */
+    public void testUnmappedLoadRenamedMapProjects() {
+        LogicalPlan plan = consuming().statement("SET unmapped_fields=\"load\"; FROM nf | RENAME items AS o | KEEP o.sku");
+        assertThat(names(plan.output()), contains("o.sku"));
+        assertThat(projection(plan, "o.sku").path(), equalTo("items"));
+    }
+
     // --- helpers ---
 
     private TestAnalyzer typedOpenSet() {

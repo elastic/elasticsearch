@@ -20,8 +20,11 @@ import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.MapType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
+import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.local.ResolvingProject;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -245,16 +248,61 @@ public final class NestedReference {
     }
 
     /**
-     * Whether {@code column} projects the {@code map} at {@code path}, whatever its name: a struct field or a keyed read of an open
-     * map, as the field says ({@link EsField#inStructs}). Another copy of the map, or a column whose name merely starts with the
-     * path, is not one.
+     * The ids of the columns of {@code plan} that project the {@code map} at {@code path}, whatever their names: a struct field or a
+     * keyed read of an open map, as the field says ({@link EsField#inStructs}), and every alias of one, a {@code RENAME} of it
+     * included. Another copy of the map, or a column whose name merely starts with the path, is not one.
      * PROTOTYPE (map type): what {@code NESTED_EXPAND} consumes beyond the names under the map's current name.
      */
-    public static boolean structFieldOf(Attribute column, String path) {
-        return column instanceof FieldAttribute field
-            && field.synthetic() == false
-            && field.field().inStructs() != null
-            && field.field().inStructs().path().equals(path);
+    public static Set<NameId> projectionsOf(LogicalPlan plan, String path) {
+        Set<NameId> ids = new HashSet<>();
+        plan.forEachDown(p -> p.output().forEach(column -> {
+            if (column instanceof FieldAttribute field
+                && field.synthetic() == false
+                && field.field().inStructs() != null
+                && field.field().inStructs().path().equals(path)) {
+                ids.add(column.id());
+            }
+        }));
+        plan.forEachUp(p -> p.forEachExpression(Alias.class, alias -> {
+            if (alias.child() instanceof Attribute source && ids.contains(source.id())) {
+                ids.add(alias.id());
+            }
+        }));
+        return ids;
+    }
+
+    /**
+     * {@code input} with {@code field}, a projection of the map {@code origin}, added where the map's column flows: to the relation
+     * that has {@code origin}, and to each {@link Project} on the way up that keeps a column of that map. A projection of a map
+     * travels with the map column, found by id. A {@link ResolvingProject} is left as it is, and so is any plan that does not carry
+     * the field on: the caller checks the result's output for it.
+     */
+    public static LogicalPlan withField(LogicalPlan input, FieldAttribute origin, FieldAttribute field) {
+        Set<NameId> mapColumns = new HashSet<>();
+        origins(input).forEach((id, o) -> {
+            if (o.id().equals(origin.id())) {
+                mapColumns.add(id);
+            }
+        });
+        return input.transformUp(p -> {
+            if (p.outputSet().contains(field)) {
+                return p;
+            }
+            if (p instanceof EsRelation relation && relation.outputSet().contains(origin)) {
+                List<Attribute> attributes = new ArrayList<>(relation.output());
+                attributes.add(field);
+                return relation.withAttributes(attributes);
+            }
+            if (p instanceof Project project
+                && project instanceof ResolvingProject == false
+                && project.child().outputSet().contains(field)
+                && project.projections().stream().anyMatch(projection -> mapColumns.contains(projection.id()))) {
+                List<NamedExpression> projections = new ArrayList<>(project.projections());
+                projections.add(field);
+                return project.withProjections(projections);
+            }
+            return p;
+        });
     }
 
     /** The collection a column of {@code input} called {@code name} stands for, or {@code null}. */

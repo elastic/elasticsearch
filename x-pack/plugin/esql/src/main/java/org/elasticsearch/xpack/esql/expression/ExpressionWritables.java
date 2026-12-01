@@ -116,6 +116,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.Wild
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLikeList;
 import org.elasticsearch.xpack.esql.expression.function.scalar.util.Delay;
 import org.elasticsearch.xpack.esql.expression.function.vector.VectorWritables;
+import org.elasticsearch.xpack.esql.expression.predicate.TsidPrefixInRange;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
@@ -144,6 +145,7 @@ public class ExpressionWritables {
 
         entries.addAll(allExpressions());
         entries.add(UnmappedFieldsPattern.ENTRY);
+        entries.add(TsidPrefixInRange.ENTRY);
         entries.addAll(aggregates());
         entries.addAll(scalars());
         entries.addAll(spatials());

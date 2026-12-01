@@ -78,4 +78,12 @@ public class LuceneFilesExtensionsTests extends ESTestCase {
         assertTrue(LuceneFilesExtensions.CNN.isMetadata());
         assertTrue(LuceneFilesExtensions.CNN.shouldMmap());
     }
+
+    /** Skip files are prewarmed like metadata, and memory-mapped since queries read them too. */
+    public void testSkipFilesAreMetadataAndMemoryMapped() {
+        for (final LuceneFilesExtensions extension : List.of(LuceneFilesExtensions.DVS, LuceneFilesExtensions.CNS)) {
+            assertTrue(extension.name(), extension.isMetadata());
+            assertTrue(extension.name(), extension.shouldMmap());
+        }
+    }
 }

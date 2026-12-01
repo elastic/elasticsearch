@@ -14,10 +14,12 @@ import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.index.IndexService;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.shard.IndexEventListener;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.cluster.IndexRemovalReason;
+import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
@@ -31,8 +33,8 @@ import java.util.concurrent.Executor;
 
 /// [IndexEventListener] that manages shard lifecycle on stateless index nodes.
 ///
-/// Registers each shard with the [org.elasticsearch.xpack.stateless.commits.StatelessCommitService] and
-/// [org.elasticsearch.xpack.stateless.engine.translog.TranslogReplicator] on creation and cleans up those
+/// Registers each shard with the [org.elasticsearch.xpack.stateless.commits.StatelessCommitService] on creation and with
+/// [org.elasticsearch.xpack.stateless.engine.translog.TranslogReplicator] when its recovery starts, and cleans up those
 /// registrations on close or deletion. Also, coordinates snapshot commit release and hollow shard tracking.
 class StatelessIndexNodeLifecycleListener implements IndexEventListener {
 
@@ -75,32 +77,6 @@ class StatelessIndexNodeLifecycleListener implements IndexEventListener {
                 return null;
             })
         );
-        localTranslogReplicator.register(
-            indexShard.shardId(),
-            indexShard.getOperationPrimaryTerm(),
-            seqNos -> indexShard.withEngineOrNull(engine -> {
-                if (engine instanceof IndexEngine indexEngine) {
-                    indexEngine.objectStorePersistedSeqNoConsumer().accept(seqNos);
-                    // The local checkpoint is updated as part of the post-replication actions of ReplicationOperation. However, if
-                    // a bulk request has a refresh included, the post-replication actions happen after the refresh. And the refresh
-                    // may need to wait for the checkpoint to progress in order to send out a new VBCC commit notification. To
-                    // break this stalemate, we update the checkpoint as early as here, when the translog has persisted a seqno.
-                    // We exclude the initializing state since the replication tracker may not yet be in primary mode and the local
-                    // checkpoint is updated as part of recovery. We ignore errors since this is best effort.
-                    try {
-                        if (indexShard.routingEntry().state() != ShardRoutingState.INITIALIZING) {
-                            indexShard.updateLocalCheckpointForShard(
-                                indexShard.routingEntry().allocationId().getId(),
-                                indexEngine.getPersistedLocalCheckpoint()
-                            );
-                        }
-                    } catch (Exception e) {
-                        logger.debug(() -> "Failed to update local checkpoint", e);
-                    }
-                }
-                return null;
-            })
-        );
         // We are pruning the archive for a given generation, only once we know all search shards are
         // aware of that generation.
         // TODO: In the context of real-time GET, this might be an overkill and in case of misbehaving
@@ -134,6 +110,43 @@ class StatelessIndexNodeLifecycleListener implements IndexEventListener {
         });
     }
 
+    /// Registers the shard with the [TranslogReplicator] when its recovery starts. From registration on, every translog
+    /// file the node uploads contains an entry for the shard.
+    // TODO: When the shard is recreated on the same node, these entries can hide the translog files of the previous
+    // copy, see: elastic/elasticsearch-serverless#8464.
+    @Override
+    public void beforeIndexShardRecovery(IndexShard indexShard, IndexSettings indexSettings, ActionListener<Void> listener) {
+        ActionListener.run(listener, l -> {
+            localTranslogReplicator.register(
+                indexShard.shardId(),
+                indexShard.getOperationPrimaryTerm(),
+                seqNos -> indexShard.withEngineOrNull(engine -> {
+                    if (engine instanceof IndexEngine indexEngine) {
+                        indexEngine.objectStorePersistedSeqNoConsumer().accept(seqNos);
+                        // The local checkpoint is updated as part of the post-replication actions of ReplicationOperation. However, if
+                        // a bulk request has a refresh included, the post-replication actions happen after the refresh. And the refresh
+                        // may need to wait for the checkpoint to progress in order to send out a new VBCC commit notification. To
+                        // break this stalemate, we update the checkpoint as early as here, when the translog has persisted a seqno.
+                        // We exclude the initializing state since the replication tracker may not yet be in primary mode and the local
+                        // checkpoint is updated as part of recovery. We ignore errors since this is best effort.
+                        try {
+                            if (indexShard.routingEntry().state() != ShardRoutingState.INITIALIZING) {
+                                indexShard.updateLocalCheckpointForShard(
+                                    indexShard.routingEntry().allocationId().getId(),
+                                    indexEngine.getPersistedLocalCheckpoint()
+                                );
+                            }
+                        } catch (Exception e) {
+                            logger.debug(() -> "Failed to update local checkpoint", e);
+                        }
+                    }
+                    return null;
+                })
+            );
+            l.onResponse(null);
+        });
+    }
+
     private static boolean isInitializingNoSearchShards(IndexShard shard) {
         final ShardRouting shardRouting = shard.routingEntry();
         return shardRouting.initializing() && shardRouting.recoverySource().getType() != RecoverySource.Type.PEER;
@@ -151,6 +164,12 @@ class StatelessIndexNodeLifecycleListener implements IndexEventListener {
     @Override
     public void afterIndexShardClosed(ShardId shardId, IndexShard indexShard, Settings indexSettings) {
         if (indexShard != null) {
+            // The shard registers with the translog replicator when its recovery starts, so it is only unregistered if its recovery
+            // was still queued (CREATED) or did not complete IndexShard#preRecovery (INIT)
+            assert localTranslogReplicator.isRegistered(shardId)
+                || indexShard.recoveryState().getStage() == RecoveryState.Stage.CREATED
+                || indexShard.recoveryState().getStage() == RecoveryState.Stage.INIT
+                : shardId + " not registered with translog replicator in recovery stage " + indexShard.recoveryState().getStage();
             statelessCommitService.unregisterCommitNotificationSuccessListener(shardId);
             statelessCommitService.closeShard(shardId);
             // release snapshot commits after shardCommitState is closed

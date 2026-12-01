@@ -28,6 +28,9 @@ import org.elasticsearch.cluster.routing.allocation.decider.Decision;
 import org.elasticsearch.cluster.routing.allocation.decider.EnableAllocationDecider;
 import org.elasticsearch.cluster.routing.allocation.decider.ShardsLimitAllocationDecider;
 import org.elasticsearch.cluster.routing.allocation.decider.ThrottlingAllocationDecider;
+import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.blobstore.OperationPurpose;
+import org.elasticsearch.common.io.stream.InputStreamStreamInput;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -50,17 +53,21 @@ import org.elasticsearch.xpack.shutdown.PutShutdownNodeAction;
 import org.elasticsearch.xpack.shutdown.ShutdownPlugin;
 import org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase;
 import org.elasticsearch.xpack.stateless.allocation.StatelessThrottlingConcurrentRecoveriesAllocationDecider;
+import org.elasticsearch.xpack.stateless.engine.translog.CompoundTranslogHeader;
 import org.elasticsearch.xpack.stateless.reshard.ReshardIndexRequest;
 import org.elasticsearch.xpack.stateless.reshard.SplitSourceService;
 import org.elasticsearch.xpack.stateless.reshard.TransportReshardAction;
 import org.elasticsearch.xpack.stateless.reshard.TransportReshardSplitAction;
 import org.junit.After;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -70,11 +77,14 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata.Type.SIGTERM;
+import static org.elasticsearch.xpack.stateless.commits.HollowShardsService.STATELESS_HOLLOW_INDEX_SHARDS_ENABLED;
 import static org.elasticsearch.xpack.stateless.recovery.TransportStatelessPrimaryRelocationHandoffAction.PRIMARY_CONTEXT_HANDOFF_ACTION_NAME;
+import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasKey;
+import static org.hamcrest.Matchers.not;
 
 /// Integration tests for the data node recovery throttling limits on stateless indexing and search nodes.
 ///
@@ -695,6 +705,106 @@ public class StatelessDataNodeRecoveryThrottlingIT extends AbstractStatelessPlug
         final var state = internalCluster().clusterService().state();
         assertThat(state.getRoutingNodes().node(getNodeId(sourceNode)).size(), equalTo(0));
         internalCluster().stopNode(sourceNode);
+    }
+
+    /// See elastic/elasticsearch-serverless#8464
+    /// A shard registers with the translog replicator after its recovery starts (post `ThrottlingRecoveryService` queuing).
+    /// Otherwise, the translog files the node uploads for other shards in the meantime would contain an empty entry for the
+    /// shard, leading to potential data loss during translog recovery. Moving the registration post queuing reduces the
+    /// window but does not cover uploads between the start of the recovery and its post-replay commit.
+    public void testTranslogNotRegisteredUntilRecoveryStarts() throws Exception {
+        startMasterOnlyNode();
+        final var indexNode = startIndexNode(
+            Settings.builder()
+                .put(incomingDataNodeThrottlingSettings(1, 100, false))
+                .put(disableIndexingDiskAndMemoryControllersNodeSettings())
+                .put(STATELESS_HOLLOW_INDEX_SHARDS_ENABLED.getKey(), false)
+                .build()
+        );
+        ensureStableCluster(2);
+        final var nodeEphemeralId = getNodeEphemeralId(indexNode);
+
+        final var blockedIndexName = randomIndexName();
+        final var queuedIndexName = randomIndexName();
+        final var otherIndexName = randomIndexName();
+        final var indexSettings = indexSettings(1, 0).put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), TimeValue.MINUS_ONE)
+            .build();
+        createIndex(blockedIndexName, indexSettings);
+        createIndex(queuedIndexName, indexSettings);
+        createIndex(otherIndexName, indexSettings);
+        ensureGreen(blockedIndexName, queuedIndexName, otherIndexName);
+
+        // Not flushed: these operations are only durable in the translog files of the index node
+        final int docs = between(1, 10);
+        indexDocs(queuedIndexName, docs);
+
+        // Hold the recovery of one shard so that it keeps the only recovery slot of the index node
+        final var releaseBlockedRecovery = new SubscribableListener<Void>();
+        internalCluster().getInstance(MockIndexEventListener.TestEventListener.class, indexNode).setNewDelegate(new IndexEventListener() {
+            @Override
+            public void beforeIndexShardRecovery(IndexShard indexShard, IndexSettings indexSettings, ActionListener<Void> listener) {
+                if (indexShard.shardId().getIndexName().equals(blockedIndexName)) {
+                    releaseBlockedRecovery.addListener(listener);
+                } else {
+                    listener.onResponse(null);
+                }
+            }
+        });
+        try {
+            // The single index node gets both shards back, with the same node ephemeral id
+            findIndexShard(resolveIndex(blockedIndexName), 0).failShard("failure", new Exception("boom"));
+            awaitRecoveryCountStats(Map.of(indexNode, stats -> stats.currentFromStore() == 1));
+            findIndexShard(resolveIndex(queuedIndexName), 0).failShard("failure", new Exception("boom"));
+            awaitRecoveryCountStats(Map.of(indexNode, stats -> stats.currentFromStore() == 1 && stats.currentFromStoreQueued() == 1));
+
+            // The latest translog file holds operations of the previous copy of the queued shard
+            final var queuedShardId = new ShardId(resolveIndex(queuedIndexName), 0);
+            final var headersBeforeQueuedUploads = readTranslogHeaders(indexNode, nodeEphemeralId);
+            final var lastHeaderBeforeQueuedUploads = headersBeforeQueuedUploads.lastEntry().getValue();
+            assertThat(lastHeaderBeforeQueuedUploads.metadata(), hasKey(queuedShardId));
+            assertThat(lastHeaderBeforeQueuedUploads.metadata().get(queuedShardId).operations().totalOps(), greaterThan(0L));
+
+            // Upload translog files while the recovery of the recreated shard is queued
+            indexDocs(otherIndexName, between(1, 10));
+
+            // These translog files have no entry for the queued shard, so they do not hide the files of its previous copy
+            final var otherShardId = new ShardId(resolveIndex(otherIndexName), 0);
+            final var queuedUploadHeaders = readTranslogHeaders(indexNode, nodeEphemeralId).tailMap(
+                headersBeforeQueuedUploads.lastKey(),
+                false
+            );
+            assertThat(queuedUploadHeaders, not(anEmptyMap()));
+            for (final var header : queuedUploadHeaders.values()) {
+                assertThat(header.metadata(), hasKey(otherShardId));
+                assertThat(header.metadata(), not(hasKey(queuedShardId)));
+            }
+        } finally {
+            releaseBlockedRecovery.onResponse(null);
+        }
+
+        ensureGreen(blockedIndexName, queuedIndexName);
+        // The recreated shard recovered from the translog files of the same node ephemeral id
+        assertThat(getNodeEphemeralId(indexNode), equalTo(nodeEphemeralId));
+        final var seqNoStats = findIndexShard(resolveIndex(queuedIndexName), 0).seqNoStats();
+        assertThat(seqNoStats.getMaxSeqNo(), equalTo((long) docs - 1));
+        assertThat(seqNoStats.getLocalCheckpoint(), equalTo((long) docs - 1));
+    }
+
+    private static String getNodeEphemeralId(String nodeName) {
+        return internalCluster().getInstance(ClusterService.class, nodeName).localNode().getEphemeralId();
+    }
+
+    /// Returns the header of each translog file uploaded by the node with the given ephemeral id, by translog file generation.
+    private static NavigableMap<Long, CompoundTranslogHeader> readTranslogHeaders(String nodeName, String nodeEphemeralId)
+        throws IOException {
+        final var blobContainer = getObjectStoreService(nodeName).getTranslogBlobContainer(nodeEphemeralId);
+        final NavigableMap<Long, CompoundTranslogHeader> headers = new TreeMap<>();
+        for (final var blobName : blobContainer.listBlobs(OperationPurpose.TRANSLOG).keySet()) {
+            try (var streamInput = new InputStreamStreamInput(blobContainer.readBlob(OperationPurpose.TRANSLOG, blobName))) {
+                headers.put(Long.parseLong(blobName), CompoundTranslogHeader.readFromStore(blobName, streamInput));
+            }
+        }
+        return headers;
     }
 
     /// Registers a [org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata.Type#SIGTERM] shutdown for the given

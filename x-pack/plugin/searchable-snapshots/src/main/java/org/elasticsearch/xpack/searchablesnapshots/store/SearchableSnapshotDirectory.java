@@ -313,11 +313,7 @@ public class SearchableSnapshotDirectory extends BaseDirectory {
 
     @Override
     public IndexOutput createOutput(String name, IOContext context) {
-        if (name.startsWith(Store.CORRUPTED_MARKER_NAME_PREFIX)) {
-            // Store#markStoreCorrupted ignores this exception
-            throw new ImmutableDirectoryException(name);
-        }
-        throw unsupportedException("createOutput(" + name + ", " + context + ')');
+        throw new ImmutableDirectoryException(name);
     }
 
     @Override

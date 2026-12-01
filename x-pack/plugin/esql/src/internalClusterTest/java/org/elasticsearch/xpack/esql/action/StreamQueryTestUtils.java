@@ -69,7 +69,8 @@ public final class StreamQueryTestUtils {
             ProjectId.DEFAULT,
             bulks,
             breaker,
-            options
+            options,
+            EsqlQueryRequest.DEFAULT_KEEP_ALIVE
         );
         queryClient.execute(
             EsqlStreamQueryAction.INSTANCE,

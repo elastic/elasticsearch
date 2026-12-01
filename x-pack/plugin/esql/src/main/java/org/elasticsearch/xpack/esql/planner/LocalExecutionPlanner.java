@@ -2546,9 +2546,15 @@ public class LocalExecutionPlanner {
         if (splitCount > 1) {
             instanceCount = limitDriverCount(pushedLimit, pageSize, splitCount, context.queryPragmas().taskConcurrency(context.settings()));
         }
-        // The drivers a LIMIT without a filter starts. With a pushed filter the LIMIT cannot bound the scan, so every
-        // driver starts, and the reader ramp opens this many splits first so a large LIMIT does not start below that.
-        int filteredLimitRampStart = instanceCount;
+        // The drivers a LIMIT without a filter starts, covering-split cap included. With a pushed filter the LIMIT cannot
+        // bound the scan, so every driver starts, and the reader ramp opens this many splits first so a large LIMIT does
+        // not start below that, nor above what the same LIMIT without the filter would start.
+        int filteredLimitRampStart = capInstanceCountByCoveringSplits(
+            instanceCount,
+            pushedLimit,
+            externalSource.splits(),
+            externalSource.config()
+        );
         if (filterPushed && splitCount > 1) {
             instanceCount = fullScanDriverCount(splitCount, context.queryPragmas().taskConcurrency(context.settings()));
         }

@@ -2536,7 +2536,7 @@ public class ComputeService {
      * Supplier for per-thread store directory bytes used by Lucene operators and planner-time accounting.
      */
     static LongSupplier directoryBytesReadSupplier(IndicesService indicesService) {
-        return indicesService::currentStoreBytesRead;
+        return indicesService.storeBytesReadSupplier();
     }
 
     /**

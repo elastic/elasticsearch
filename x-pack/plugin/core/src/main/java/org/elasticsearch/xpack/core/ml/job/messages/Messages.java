@@ -273,7 +273,10 @@ public final class Messages {
             + "use aggregations, or scale up the node. "
             + "Details: {0}";
     public static final String JOB_AUDIT_DATAFEED_LOOKBACK_COMPLETED = "Datafeed lookback completed";
-    public static final String JOB_AUDIT_DATAFEED_LOOKBACK_NO_DATA = "Datafeed lookback retrieved no data";
+    public static final String JOB_AUDIT_DATAFEED_LOOKBACK_NO_DATA = "Datafeed lookback retrieved no data."
+        + " The time range may contain no documents that match the datafeed query."
+        + " A datafeed with aggregations can also return no data when the time range does not span a full aggregation interval."
+        + " Check the datafeed query and indices. Or open the job and start the datafeed again with a wider time range.";
     public static final String JOB_AUDIT_DATAFEED_NO_DATA = "Datafeed has been retrieving no data for a while";
     public static final String JOB_AUDIT_DATAFEED_STOPPED_CONSECUTIVE_EXTRACTION_FAILURES =
         "Datafeed auto-stopped after {0} consecutive real-time extraction failures. Last error: {1}. "

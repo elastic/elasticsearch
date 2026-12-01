@@ -344,11 +344,14 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private int rowGroupOrdinal = -1;
     private int pageBatchIndexInRowGroup = 0;
     /**
-     * Compacted leftover survivors from a maxPage split of the previous filled page, still in
-     * this row group. Consumed as the start of the next fill. Never spans row groups.
+     * Late-mat fill keeps at most this many {@code batchSize} windows' worth of source rows of one
+     * page at full source width, so predicate columns are gathered once rather than compacted per
+     * window and copied again. With 4 a page is fully gathered once whenever at least 1/8 of the
+     * source rows survive; below that the extra windows are compacted on arrival. Only predicate
+     * columns are held this way, so the held memory is about 4 unfiltered pages of predicate
+     * columns.
      */
-    @Nullable
-    private Block[] pageFillLeftover;
+    static final int MAX_UNCOMPACTED_FILL_WINDOWS = 4;
     /**
      * Late-mat output page probed by {@link #hasNext()} so a true {@code hasNext()} always has a
      * {@link #next()} that succeeds. Source rows remaining in the group are not the same as
@@ -1977,7 +1980,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 rowsRemainingInGroup = 0;
             }
         }
-        return pendingFilledPage != null || pageFillLeftover != null || rowsRemainingInGroup > 0;
+        return pendingFilledPage != null || rowsRemainingInGroup > 0;
     }
 
     /**
@@ -2042,7 +2045,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private boolean advanceRowGroup() throws IOException {
         consumeGrantedIo();
         closePendingFilledPage();
-        closePageFillLeftover();
         closeTwoPhaseState();
         if (rowGroup != null) {
             rowsBeforeCurrentGroup += currentGroupRowsForBudget;
@@ -4016,20 +4018,19 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     /**
      * Coalesces stored two-phase batches until the output page reaches {@code minPage}
      * ({@code batchSize/2}), LIMIT, or the row group ends. Phase-1 decode windows stay
-     * {@code batchSize}; only emit granularity changes. Empty stored batches are drained
-     * between takes. Pages never span row groups.
+     * {@code batchSize}; only emit granularity changes. A batch is never split: the page may
+     * overshoot to just under {@code 1.5 * batchSize}. Empty stored batches are drained between
+     * takes. Pages never span row groups.
      */
     private Page emitFilledTwoPhasePage() {
         TwoPhaseRowGroup state = twoPhase;
-        List<Block>[] acc = newChunkLists(attributes.size());
+        List<FilledPageGather.Window> acc = new ArrayList<>();
         int accRows = 0;
         try {
-            accRows = takeLeftoverInto(acc);
-            int maxPage = batchSize;
-            int minPage = Math.max(1, batchSize / 2);
+            int minPage = minFilledPageRows();
             while (true) {
                 boolean rgDone = state.hasMoreBatches() == false;
-                if (accRows > 0 && (accRows >= maxPage || accRows >= minPage || rgDone || budgetHit(accRows))) {
+                if (accRows > 0 && (accRows >= minPage || rgDone || budgetHit(accRows))) {
                     return finishFilledPage(acc, accRows);
                 }
                 if (rgDone) {
@@ -4048,23 +4049,19 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 int firstRowOfBatchInRG = (int) (reader.getRowGroups().get(rowGroupOrdinal).getRowCount() - rowsRemainingInGroup);
                 int survivorCount = state.currentSurvivorCount();
                 int sourceRows = state.currentSourceRows();
+                // LIMIT caps the decode itself, so the batch never has to be split afterwards.
                 int keep = Math.min(survivorCount, budgetRoom);
                 boolean pastLimit = rowBudget != FormatReader.NO_LIMIT && keep == budgetRoom;
-                Block[] window = materializeTwoPhaseStoredBatch(firstRowOfBatchInRG, keep);
+                acc.add(FilledPageGather.Window.compacted(materializeTwoPhaseStoredBatch(firstRowOfBatchInRG, keep), keep));
+                accRows += keep;
                 pageBatchIndexInRowGroup++;
                 rowsRemainingInGroup -= sourceRows;
                 if (pastLimit) {
                     rowsRemainingInGroup = 0;
                 }
-                int maxRoom = maxPage - accRows;
-                accRows += appendWindowToAcc(acc, window, maxRoom, keep);
-                if (pageFillLeftover != null || accRows >= maxPage || accRows >= minPage || budgetHit(accRows)) {
-                    return finishFilledPage(acc, accRows);
-                }
             }
         } catch (RuntimeException e) {
-            closeAcc(acc);
-            closePageFillLeftover();
+            Releasables.closeExpectNoException(acc);
             throw e;
         }
     }
@@ -4330,21 +4327,27 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     /**
-     * Late-mat fill: decode {@code batchSize} source rows, skip 0-survivor windows, concat
-     * compacted columns until {@code minPage = batchSize/2}, LIMIT, or the row group ends.
-     * Does not clamp the source window to {@code rowBudget}. Returns {@code null} when the
-     * remaining windows of this row group are all filtered and the accumulator is empty.
+     * Late-mat fill: decode {@code batchSize} source rows, skip 0-survivor windows, and gather
+     * whole windows until {@code minPage = batchSize/2}, LIMIT, or the row group ends. A window is
+     * never split: one is added only while the page is below {@code minPage}, so a page stays under
+     * {@code 1.5 * batchSize}. LIMIT caps each window's decode instead. Returns {@code null} when
+     * the remaining windows of this row group are all filtered and the accumulator is empty.
+     *
+     * <p>To copy each survivor once, a window keeps its predicate columns at full source width and
+     * {@link #finishFilledPage} gathers them (see {@link FilledPageGather}). That holds memory per
+     * source row rather than per survivor, so only the first {@link #MAX_UNCOMPACTED_FILL_WINDOWS}
+     * windows' worth of source rows of a page are held this way; later windows of a very selective
+     * filter are compacted on arrival and their few survivors copied once more at gather.
      */
     private Page emitFilledLateMatPage() {
-        List<Block>[] acc = newChunkLists(attributes.size());
+        List<FilledPageGather.Window> acc = new ArrayList<>();
         int accRows = 0;
+        long heldUncompactedRows = 0;
         try {
-            accRows = takeLeftoverInto(acc);
-            int maxPage = batchSize;
-            int minPage = Math.max(1, batchSize / 2);
+            int minPage = minFilledPageRows();
             while (true) {
                 boolean rgDone = rowsRemainingInGroup <= 0;
-                if (accRows > 0 && (accRows >= maxPage || accRows >= minPage || rgDone || budgetHit(accRows))) {
+                if (accRows > 0 && (accRows >= minPage || rgDone || budgetHit(accRows))) {
                     return finishFilledPage(acc, accRows);
                 }
                 if (rgDone) {
@@ -4356,79 +4359,62 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
                 int rowsToRead = (int) Math.min(batchSize, rowsRemainingInGroup);
                 int firstRowOfBatchInRG = (int) (reader.getRowGroups().get(rowGroupOrdinal).getRowCount() - rowsRemainingInGroup);
-                Block[] window = nextWithLateMaterialization(rowsToRead, firstRowOfBatchInRG, budgetRoom);
+                boolean holdUncompacted = heldUncompactedRows + rowsToRead <= (long) MAX_UNCOMPACTED_FILL_WINDOWS * batchSize;
+                FilledPageGather.Window window = nextWithLateMaterialization(rowsToRead, firstRowOfBatchInRG, budgetRoom, holdUncompacted);
                 try {
                     listCorruptionHandler.completeBatch(rowsToRead, 0);
+                    pageBatchIndexInRowGroup++;
+                    rowsRemainingInGroup -= rowsToRead;
+                    if (rowsRemainingInGroup == 0 && validateListExhaustion) {
+                        validateListColumnsExhausted();
+                    }
                 } catch (RuntimeException e) {
-                    Releasables.closeExpectNoException(window);
+                    window.close();
                     throw e;
                 }
-                pageBatchIndexInRowGroup++;
-                rowsRemainingInGroup -= rowsToRead;
-                if (rowsRemainingInGroup == 0 && validateListExhaustion) {
-                    try {
-                        validateListColumnsExhausted();
-                    } catch (RuntimeException e) {
-                        Releasables.closeExpectNoException(window);
-                        throw e;
-                    }
-                }
-                int newRows = window[0].getPositionCount();
-                if (newRows == 0) {
-                    Releasables.closeExpectNoException(window);
+                if (window.rows() == 0) {
+                    window.close();
                     continue;
                 }
-                int keep = Math.min(newRows, budgetRoom);
-                // Cap makes newRows <= budgetRoom, so ">" is unreachable. LIMIT is done when
-                // this window filled the remaining budget — including equality.
-                boolean pastLimit = rowBudget != FormatReader.NO_LIMIT && keep == budgetRoom;
-                if (pastLimit) {
+                // The decode is capped to budgetRoom, so LIMIT is done when this window filled it.
+                if (rowBudget != FormatReader.NO_LIMIT && window.rows() == budgetRoom) {
                     rowsRemainingInGroup = 0;
                 }
-                int maxRoom = maxPage - accRows;
-                accRows += appendWindowToAcc(acc, window, maxRoom, keep);
-                if (pageFillLeftover != null || accRows >= maxPage || accRows >= minPage || budgetHit(accRows)) {
-                    return finishFilledPage(acc, accRows);
+                if (window.holdsUncompacted()) {
+                    heldUncompactedRows += rowsToRead;
                 }
+                acc.add(window);
+                accRows += window.rows();
             }
         } catch (RuntimeException e) {
-            closeAcc(acc);
-            closePageFillLeftover();
+            Releasables.closeExpectNoException(acc);
             throw e;
         }
+    }
+
+    /** A filled page is emitted once it holds at least this many rows (or at LIMIT / row-group end). */
+    private int minFilledPageRows() {
+        return Math.max(1, batchSize / 2);
     }
 
     private boolean budgetHit(int accRows) {
         return rowBudget != FormatReader.NO_LIMIT && accRows >= rowBudget;
     }
 
-    private int takeLeftoverInto(List<Block>[] acc) {
-        if (pageFillLeftover == null) {
-            return 0;
-        }
-        int rows = pageFillLeftover[0].getPositionCount();
-        for (int col = 0; col < acc.length; col++) {
-            acc[col].add(pageFillLeftover[col]);
-        }
-        pageFillLeftover = null;
-        return rows;
-    }
-
-    private Page finishFilledPage(List<Block>[] acc, int accRows) {
+    /**
+     * Builds the page from the accumulated windows, one gather per column, and charges it to the
+     * row budget. On a throw the blocks built so far are released and the windows keep the rest
+     * for the caller to close.
+     */
+    private Page finishFilledPage(List<FilledPageGather.Window> acc, int accRows) {
         if (accRows == 0) {
-            closeAcc(acc);
+            Releasables.closeExpectNoException(acc);
             return null;
         }
-        Block[] blocks = new Block[acc.length];
+        Block[] blocks = new Block[attributes.size()];
         try {
-            for (int col = 0; col < acc.length; col++) {
-                List<Block> chunks = acc[col];
-                if (chunks.size() == 1) {
-                    blocks[col] = chunks.get(0);
-                } else {
-                    blocks[col] = BlockChunks.concat(chunks, blockFactory);
-                }
-                chunks.clear();
+            for (int col = 0; col < blocks.length; col++) {
+                blocks[col] = FilledPageGather.gatherColumn(acc, col, accRows, blockFactory);
             }
             if (rowBudget != FormatReader.NO_LIMIT) {
                 rowBudget -= accRows;
@@ -4446,75 +4432,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         }
     }
 
-    /**
-     * Appends up to {@code keep} in-LIMIT survivors from {@code window} onto {@code acc}.
-     * {@code maxRoom} is the maxPage remainder. Rows in {@code (maxRoom, keep]} become
-     * {@link #pageFillLeftover}; rows past {@code keep} are closed. Returns rows added to
-     * {@code acc} this call.
-     */
-    private int appendWindowToAcc(List<Block>[] acc, Block[] window, int maxRoom, int keep) {
-        int newRows = window[0].getPositionCount();
-        int take = Math.min(keep, Math.max(maxRoom, 0));
-        if (take == newRows) {
-            for (int col = 0; col < window.length; col++) {
-                acc[col].add(window[col]);
-            }
-            return take;
-        }
-        Block[] leftover = keep > take ? new Block[window.length] : null;
-        try {
-            for (int col = 0; col < window.length; col++) {
-                Block src = window[col];
-                if (take > 0) {
-                    acc[col].add(src.slice(0, take));
-                }
-                if (leftover != null) {
-                    leftover[col] = src.slice(take, keep);
-                }
-                src.close();
-                window[col] = null;
-            }
-        } catch (RuntimeException e) {
-            if (leftover != null) {
-                Releasables.closeExpectNoException(leftover);
-            }
-            Releasables.closeExpectNoException(window);
-            throw e;
-        }
-        if (leftover != null) {
-            pageFillLeftover = leftover;
-        }
-        return take;
-    }
-
-    @SuppressWarnings({ "unchecked", "rawtypes" })
-    private static List<Block>[] newChunkLists(int cols) {
-        List<Block>[] acc = new List[cols];
-        for (int i = 0; i < cols; i++) {
-            acc[i] = new ArrayList<>();
-        }
-        return acc;
-    }
-
-    private static void closeAcc(List<Block>[] acc) {
-        if (acc == null) {
-            return;
-        }
-        for (List<Block> chunks : acc) {
-            if (chunks != null && chunks.isEmpty() == false) {
-                Releasables.closeExpectNoException(chunks.toArray(Block[]::new));
-                chunks.clear();
-            }
-        }
-    }
-
-    private void closePageFillLeftover() {
-        if (pageFillLeftover != null) {
-            Releasables.closeExpectNoException(pageFillLeftover);
-            pageFillLeftover = null;
-        }
-    }
-
     private void closePendingFilledPage() {
         if (pendingFilledPage != null) {
             pendingFilledPage.releaseBlocks();
@@ -4526,9 +4443,21 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * Decode one {@code batchSize} source window, filter, then materialize projection only for
      * the prefix of survivors that still fit {@code maxEmit} (remaining LIMIT). fail_fast
      * declared-type coercion must not see later matching rows that LIMIT would drop.
+     *
+     * <p>With {@code holdUncompacted}, predicate columns (always decoded at full source width to
+     * evaluate the filter) are not compacted here: the window keeps them with the survivor
+     * positions and {@link FilledPageGather} copies the survivors once, at page build. Projection
+     * columns without a page reader (LIST) are still compacted on arrival: they can be arbitrarily
+     * wide per row, which the row-based hold cap does not bound.
      */
-    private Block[] nextWithLateMaterialization(int rowsToRead, int firstRowOfBatchInRG, int maxEmit) {
+    private FilledPageGather.Window nextWithLateMaterialization(
+        int rowsToRead,
+        int firstRowOfBatchInRG,
+        int maxEmit,
+        boolean holdUncompacted
+    ) {
         Block[] blocks = new Block[attributes.size()];
+        boolean[] uncompacted = null;
         try {
             // Phase 1: decode predicate columns
             Map<String, Block> predicateBlockMap = new HashMap<>();
@@ -4576,10 +4505,18 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
                 survivorCount = emitCount;
             }
+            boolean gatherLater = holdUncompacted && positions != null && survivorCount > 0;
+            if (gatherLater) {
+                uncompacted = new boolean[blocks.length];
+            }
             if (positions != null) {
                 for (int col = 0; col < columnInfos.length; col++) {
                     if (isPredicateColumn[col] && blocks[col] != null) {
-                        blocks[col] = PageColumnReader.filterBlock(blocks[col], positions, survivorCount, blockFactory);
+                        if (gatherLater) {
+                            uncompacted[col] = true;
+                        } else {
+                            blocks[col] = PageColumnReader.filterBlock(blocks[col], positions, survivorCount, blockFactory);
+                        }
                     }
                 }
             }
@@ -4628,7 +4565,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
             }
 
-            return blocks;
+            return gatherLater
+                ? FilledPageGather.Window.withUncompacted(blocks, survivorCount, positions, uncompacted)
+                : FilledPageGather.Window.compacted(blocks, survivorCount);
         } catch (CircuitBreakingException e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;
@@ -4885,7 +4824,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         Exception rowGroupCloseException = null;
         try {
             closePendingFilledPage();
-            closePageFillLeftover();
             closeTwoPhaseState();
             closePageColumnReaders();
             if (rowGroup != null) {

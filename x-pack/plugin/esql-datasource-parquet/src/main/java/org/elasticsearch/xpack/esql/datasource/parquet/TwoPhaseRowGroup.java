@@ -24,8 +24,8 @@ import java.util.List;
  * <p>Storing the predicate blocks per batch keeps memory usage bounded by survivor count
  * (typically tiny for a selective filter) and avoids re-decoding predicate columns once the
  * filter is known. Stored batches still use the Phase-1 {@code batchSize} decode quantum;
- * emit coalesces consecutive non-empty batches until {@code minPage = batchSize/2}, LIMIT,
- * or the row group ends, so one stored batch is no longer one output page.
+ * emit coalesces whole consecutive non-empty batches until {@code minPage = batchSize/2},
+ * LIMIT, or the row group ends, so one stored batch is no longer one output page.
  */
 final class TwoPhaseRowGroup {
 

@@ -68,6 +68,7 @@ import java.util.Set;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class OptimizedParquetReaderTests extends ESTestCase {
@@ -946,8 +947,10 @@ public class OptimizedParquetReaderTests extends ESTestCase {
 
     /**
      * Spread ~1% filter ({@code keep == 1} every 100th row) over 100k rows, {@code batchSize=1000}.
-     * Each decode keeps 10 rows ({@code < minPage=500}), so fill concatenates 50 windows into a
-     * 500-row page. Non-tail pages must be {@code >= minPage}; no 0-row filter pages.
+     * Each decode keeps 10 rows ({@code < minPage=500}), so fill gathers 50 windows into a
+     * 500-row page: the first {@link OptimizedParquetColumnIterator#MAX_UNCOMPACTED_FILL_WINDOWS}
+     * windows held at full width, the rest compacted on arrival. Non-tail pages must be
+     * {@code >= minPage}; no 0-row filter pages; no page reaches {@code 1.5 * batchSize}.
      */
     public void testLateMaterializationSpreadSelectivityFillsMinPage() throws Exception {
         int totalRows = 100_000;
@@ -971,7 +974,7 @@ public class OptimizedParquetReaderTests extends ESTestCase {
             if (last == false) {
                 assertThat("non-tail page must reach minPage", n, greaterThanOrEqualTo(minPage));
             }
-            assertThat("page must not exceed maxPage", n, lessThanOrEqualTo(batchSize));
+            assertThat("whole windows only: page stays under 1.5x batchSize", n, lessThan(batchSize + batchSize / 2));
             total += n;
         }
         assertThat("survivor count", total, equalTo(expectedSurvivors));
@@ -1103,56 +1106,67 @@ public class OptimizedParquetReaderTests extends ESTestCase {
     }
 
     /**
-     * 400 then 700 survivors across two {@code batchSize=1000} windows: first window is below
-     * minPage so fill continues; second overflows maxPage and must leftover-split.
+     * 400 then 700 survivors across two {@code batchSize=1000} windows: the first window is below
+     * minPage so fill continues; the second is added whole, so the page overshoots batchSize to
+     * 1100 rows rather than splitting the window.
      */
-    public void testLateMaterializationMaxPageLeftoverSplit() throws Exception {
+    public void testLateMaterializationDoesNotSplitWindows() throws Exception {
         int batchSize = 1000;
-        MessageType schema = Types.buildMessage()
-            .required(PrimitiveType.PrimitiveTypeName.INT64)
-            .named("id")
-            .required(PrimitiveType.PrimitiveTypeName.INT64)
-            .named("keep")
-            .named("leftover_split");
-        byte[] parquetData = createParquetFile(schema, factory -> {
-            List<Group> groups = new ArrayList<>(2000);
-            for (int i = 0; i < 2000; i++) {
-                boolean keep = i < 400 || (i >= 1000 && i < 1700);
-                groups.add(factory.newGroup().append("id", (long) i).append("keep", keep ? 1L : 0L));
-            }
-            return groups;
-        });
-        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
-        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
-            List.of(new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null))
-        );
-        ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed);
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(keepEqualsOne());
         List<Page> pages = collectPagesStrict(
-            reader.read(createStorageObject(parquetData), FormatReadContext.builder().batchSize(batchSize).build())
+            reader.read(createStorageObject(clusteredKeepFile()), FormatReadContext.builder().batchSize(batchSize).build())
         );
         try {
-            int total = pages.stream().mapToInt(Page::getPositionCount).sum();
-            assertThat("400 + 700 survivors", total, equalTo(1100));
-            assertThat("maxPage split yields more than one page", pages.size(), equalTo(2));
-            assertThat(pages.get(0).getPositionCount(), equalTo(batchSize));
-            assertThat(pages.get(1).getPositionCount(), equalTo(100));
+            assertThat("whole windows: one page", pages.size(), equalTo(1));
+            Page page = pages.get(0);
+            assertThat("400 + 700 survivors", page.getPositionCount(), equalTo(1100));
+            assertThat(page.getPositionCount(), lessThan(batchSize + batchSize / 2));
+            LongBlock ids = page.getBlock(0);
+            for (int i = 0; i < page.getPositionCount(); i++) {
+                long expected = i < 400 ? i : 1000 + (i - 400);
+                assertThat("row " + i, ids.getLong(i), equalTo(expected));
+            }
         } finally {
             pages.forEach(Page::releaseBlocks);
         }
     }
 
     /**
-     * Same clustered windows as {@link #testLateMaterializationMaxPageLeftoverSplit} with LIMIT 500:
-     * leftover must not carry rows past the budget.
+     * Same clustered windows as {@link #testLateMaterializationDoesNotSplitWindows} with LIMIT 500:
+     * the second window's decode is capped to the remaining 100 rows, so LIMIT is exact without a split.
      */
-    public void testLateMaterializationLeftoverDoesNotCarryPastLimit() throws Exception {
+    public void testLateMaterializationLimitExactAcrossWindows() throws Exception {
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(keepEqualsOne());
+        List<Page> pages = collectPagesStrict(
+            reader.read(createStorageObject(clusteredKeepFile()), FormatReadContext.builder().batchSize(1000).rowLimit(500).build())
+        );
+        try {
+            int total = pages.stream().mapToInt(Page::getPositionCount).sum();
+            assertThat(total, equalTo(500));
+            assertThat(pages.size(), equalTo(1));
+            LongBlock ids = pages.get(0).getBlock(0);
+            assertThat("last row is the 100th survivor of the second window", ids.getLong(499), equalTo(1099L));
+        } finally {
+            pages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    private static ParquetPushedExpressions keepEqualsOne() {
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        return new ParquetPushedExpressions(
+            List.of(new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null))
+        );
+    }
+
+    /** 2000 rows; {@code keep == 1} for rows [0, 400) and [1000, 1700). */
+    private byte[] clusteredKeepFile() throws IOException {
         MessageType schema = Types.buildMessage()
             .required(PrimitiveType.PrimitiveTypeName.INT64)
             .named("id")
             .required(PrimitiveType.PrimitiveTypeName.INT64)
             .named("keep")
-            .named("leftover_limit");
-        byte[] parquetData = createParquetFile(schema, factory -> {
+            .named("clustered_keep");
+        return createParquetFile(schema, factory -> {
             List<Group> groups = new ArrayList<>(2000);
             for (int i = 0; i < 2000; i++) {
                 boolean keep = i < 400 || (i >= 1000 && i < 1700);
@@ -1160,21 +1174,6 @@ public class OptimizedParquetReaderTests extends ESTestCase {
             }
             return groups;
         });
-        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
-        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
-            List.of(new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null))
-        );
-        ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed);
-        List<Page> pages = collectPagesStrict(
-            reader.read(createStorageObject(parquetData), FormatReadContext.builder().batchSize(1000).rowLimit(500).build())
-        );
-        try {
-            int total = pages.stream().mapToInt(Page::getPositionCount).sum();
-            assertThat(total, equalTo(500));
-            assertThat(pages.size(), equalTo(1));
-        } finally {
-            pages.forEach(Page::releaseBlocks);
-        }
     }
 
     /**

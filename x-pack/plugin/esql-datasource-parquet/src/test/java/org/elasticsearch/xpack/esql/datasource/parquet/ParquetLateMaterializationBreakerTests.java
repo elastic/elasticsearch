@@ -218,6 +218,16 @@ public class ParquetLateMaterializationBreakerTests extends ESTestCase {
     }
 
     /**
+     * A spread filter (one row in 20) makes every page a gather of several windows: the first
+     * {@link OptimizedParquetColumnIterator#MAX_UNCOMPACTED_FILL_WINDOWS} with the predicate column
+     * held at full source width, the rest compacted on arrival. A refused charge anywhere in that
+     * fill, including inside the gather, must release every held window exactly once.
+     */
+    public void testBreakerTripDuringFilledPageGatherLeavesNoOutstandingReservation() throws IOException {
+        assertNoBreakerLeaks(spreadMatchFileWithListColumn());
+    }
+
+    /**
      * Walks the failure point across every breaker charge the given data set makes and asserts the
      * breaker returns to zero after each run, regardless of whether it threw.
      *
@@ -357,6 +367,40 @@ public class ParquetLateMaterializationBreakerTests extends ESTestCase {
                 Group tags = group.addGroup("tags");
                 tags.addGroup("list").add("element", (long) i);
                 tags.addGroup("list").add("element", (long) i * 2);
+                groups.add(group);
+            }
+            return groups;
+        });
+    }
+
+    /**
+     * {@code 2 * ROWS} rows, one {@code url} match in 20, plus a {@code tags} LIST column (no page
+     * reader: decoded at full width, compacted per window) and a {@code counter} column (sparse
+     * page-reader decode). Eight windows of about 51 survivors fill one page at the row-group end.
+     */
+    private byte[] spreadMatchFileWithListColumn() throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("url")
+            .optionalGroup()
+            .as(LogicalTypeAnnotation.listType())
+            .repeatedGroup()
+            .optional(INT64)
+            .named("element")
+            .named("list")
+            .named("tags")
+            .required(INT64)
+            .named("counter")
+            .named("late_mat_spread_breaker_test");
+        int rows = 2 * ROWS;
+        return writeParquet(schema, factory -> {
+            List<Group> groups = new ArrayList<>(rows);
+            for (int i = 0; i < rows; i++) {
+                String url = i % 20 == 0 ? "https://www.google.com/search?q=" + i : "https://example.org/page?id=" + i;
+                Group group = factory.newGroup().append("url", url);
+                group.addGroup("tags").addGroup("list").add("element", (long) i);
+                group.append("counter", (long) i);
                 groups.add(group);
             }
             return groups;

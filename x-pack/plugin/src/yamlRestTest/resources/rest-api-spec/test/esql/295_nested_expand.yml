@@ -236,6 +236,55 @@ setup:
   - match: { values.7: ["3", "g", 7] }
 
 ---
+"A LIMIT after NESTED_EXPAND gives that many rows when pages are smaller than the objects":
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "nested_expand", "_id": "3" } }
+          - { "id": "3", "items": [ { "sku": "c", "qty": 3 }, { "sku": "d", "qty": 4 }, { "sku": "e", "qty": 5 }, { "sku": "f", "qty": 6 }, { "sku": "g", "qty": 7 } ] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM nested_expand | NESTED_EXPAND items | KEEP id, items.sku | LIMIT 3'
+          pragma:
+            page_size: 2
+          accept_pragma_risks: true
+  - length: { values: 3 }
+
+---
+"Objects of parents in different segments each come once when pages are smaller than the objects":
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "nested_expand", "_id": "3" } }
+          - { "id": "3", "items": [ { "sku": "c", "qty": 3 }, { "sku": "d", "qty": 4 }, { "sku": "e", "qty": 5 } ] }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "nested_expand", "_id": "4" } }
+          - { "id": "4", "items": [ { "sku": "f", "qty": 6 }, { "sku": "g", "qty": 7 }, { "sku": "h", "qty": 8 } ] }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_expand | NESTED_EXPAND items | KEEP id, items.sku | SORT id, items.sku'
+          pragma:
+            page_size: 2
+          accept_pragma_risks: true
+  - length: { values: 9 }
+  - match: { values.0: ["1", "a"] }
+  - match: { values.1: ["1", "b"] }
+  - match: { values.2: ["2", null] }
+  - match: { values.3: ["3", "c"] }
+  - match: { values.5: ["3", "e"] }
+  - match: { values.6: ["4", "f"] }
+  - match: { values.8: ["4", "h"] }
+
+---
 "A query without NESTED_EXPAND does not expose nested fields":
   - do:
       catch: /Unknown column \[items.sku\]/

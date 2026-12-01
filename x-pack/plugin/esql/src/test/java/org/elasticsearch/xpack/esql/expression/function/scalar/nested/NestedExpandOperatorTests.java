@@ -33,8 +33,10 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
@@ -300,6 +302,49 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
             }
         }
         page.releaseBlocks();
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testFirstPageOnlyEnumeratesThatPageOfChildren() {
+        var context = driverContext();
+        AtomicInteger checks = new AtomicInteger();
+        context.initializeEarlyTerminationChecker(checks::incrementAndGet);
+        Operator operator = factory(2).get(context);
+        operator.addInput(parents(context.blockFactory(), 0, 200));
+
+        Page first = operator.getOutput();
+        int checksForFirstPage = checks.get();
+        first.releaseBlocks();
+        while (operator.canProduceMoreDataWithoutExtraInput()) {
+            operator.getOutput().releaseBlocks();
+        }
+        int checksForAllPages = checks.get();
+        operator.close();
+
+        assertThat(checksForAllPages, greaterThan(50));
+        assertThat(checksForFirstPage * 20, lessThan(checksForAllPages));
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testFactoryRejectsNonPositivePageSize() {
+        for (int size : new int[] { 0, -1 }) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> factory(size));
+            assertThat(e.getMessage(), equalTo("pageSize must be positive but was [" + size + "]"));
+        }
+    }
+
+    public void testExpandRejectsNonPositiveRowLimit() {
+        var context = driverContext();
+        Page page = parentsAt(context.blockFactory(), 3);
+        try (NestedChildren children = factory(1).children().get(context)) {
+            DocVector docs = ((DocBlock) page.getBlock(0)).asVector();
+            for (int rows : new int[] { 0, -1 }) {
+                IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> children.expand(docs, rows));
+                assertThat(e.getMessage(), equalTo("maxRows must be positive but was [" + rows + "]"));
+            }
+        } finally {
+            page.releaseBlocks();
+        }
         assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 

@@ -4001,9 +4001,23 @@ attrs.host:keyword
 a
 ;
 
-// Removed for now: flattenedKeyOfViewColumnRenamedInQuery, [FROM view_flattened_renamed | RENAME attrs AS a | KEEP id, attrs.host].
-// With an index, FROM still answers [attrs.host] after the rename. A view answers at its boundary only under nullify and load, so
-// in the default mode this is an unknown column. Open: whether a view should answer a name as an index does in every mode.
+// A view answers a name as an index does: after the rename it still answers [attrs.host], with the key of the map it outputs
+flattenedKeyOfViewColumnRenamedInQuery
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: views_with_no_branching
+required_capability: views_crud_as_index_actions
+
+FROM view_flattened_renamed
+| RENAME attrs AS a
+| KEEP id, attrs.host
+| SORT id
+;
+
+id:keyword | attrs.host:keyword
+f1         | a
+f2         | c
+;
 
 // SET unmapped_fields stops at a view, so above it the name can only be a key of the view's column
 flattenedKeyOfViewColumnUnderLoad
@@ -4237,4 +4251,24 @@ FROM flattened_paths_mapped, view_flattened_paths_mapped
 
 c:long
 2
+;
+
+// The index answers [attributes.host] with what the shard has, the view with the key of the map it outputs. The rename of the map
+// does not change that.
+childOfAViewAndAnIndexAfterARename
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: views_with_branching
+required_capability: views_crud_as_index_actions
+
+FROM flattened_paths_keyword, view_flattened_paths_mapped
+| RENAME attributes AS a
+| KEEP id, attributes.host
+| SORT id
+;
+
+id:keyword | attributes.host:keyword
+f1         | a
+f2         | c
+k1         | k
 ;

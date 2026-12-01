@@ -1812,32 +1812,97 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          */
         @Override
         public LogicalPlan apply(LogicalPlan plan, AnalyzerContext context) {
-            if (context.viewSettings().isEmpty()) {
+            boolean mapChildren = context.configuration() != null && context.configuration().flattenedKeys(context.minimumVersion());
+            if (context.viewSettings().isEmpty() && (mapChildren && plan.anyMatch(ResolveRefs::hasViewBranch)) == false) {
                 return super.apply(plan, context);
             }
-            return applyInViewScope(plan, context);
+            return applyInViewScope(plan, context, mapChildren ? unresolvedNamesOutsideViews(plan) : Set.of());
         }
 
-        private LogicalPlan applyInViewScope(LogicalPlan plan, AnalyzerContext context) {
+        private static boolean hasViewBranch(LogicalPlan plan) {
+            if (plan instanceof BranchPlan branchPlan) {
+                for (int i = 0; i < plan.children().size(); i++) {
+                    if (branchPlan.isViewBranch(i)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        /**
+         * @param scopeNames the dotted names that the scope {@code plan} is in refers to: the caller's query outside every view body,
+         *                   or the body of one view outside the views it reads. They are what a view read in that scope is asked
+         *                   for, see {@link #withChildrenOfViewColumns}. Empty when the children of map-like columns are off.
+         */
+        private LogicalPlan applyInViewScope(LogicalPlan plan, AnalyzerContext context, Set<String> scopeNames) {
             List<LogicalPlan> children = plan.children();
             List<LogicalPlan> newChildren = new ArrayList<>(children.size());
             boolean changed = false;
             for (int i = 0; i < children.size(); i++) {
                 AnalyzerContext childContext = context;
+                Set<String> childNames = scopeNames;
                 if (plan instanceof BranchPlan branchPlan && branchPlan.isViewBranch(i)) {
                     childContext = context.withUnmappedResolution(
                         resolutionForView(context, branchPlan.branchIdentity(i).settingsViewName())
                     );
+                    childNames = scopeNames.isEmpty() ? scopeNames : unresolvedNamesOutsideViews(children.get(i));
                 }
-                LogicalPlan newChild = applyInViewScope(children.get(i), childContext);
+                LogicalPlan newChild = applyInViewScope(children.get(i), childContext, childNames);
                 changed |= newChild != children.get(i);
                 newChildren.add(newChild);
             }
             LogicalPlan current = changed ? plan.replaceChildren(newChildren) : plan;
+            if (current instanceof BranchPlan branchPlan && scopeNames.isEmpty() == false) {
+                current = withChildrenOfViewColumns(branchPlan, scopeNames);
+            }
             if (current.analyzed() || current.resolved()) {
                 return current;
             }
             return rule(current, context);
+        }
+
+        /** The dotted names that {@code scope} refers to outside view bodies. */
+        private static Set<String> unresolvedNamesOutsideViews(LogicalPlan scope) {
+            Set<String> names = new LinkedHashSet<>();
+            ViewUtils.forEachOutsideViews(scope, node -> node.forEachExpression(UnresolvedAttribute.class, ua -> {
+                if (ua instanceof UnresolvedPattern == false && ua.qualifier() == null && ua.name().indexOf('.') > 0) {
+                    names.add(ua.name());
+                }
+            }));
+            return names;
+        }
+
+        /**
+         * A view answers a name as an index does, with what it has: the column of that name if its output has one, and otherwise the
+         * child of the most specific map-like column of its output, see {@link MapLike}. An index gets a field for such a name; a view
+         * gets {@code EVAL attrs.host = <read of host from attrs>} atop its branch, as one more column of its output. That happens
+         * when the view branch is resolved and before the commands that read it are, so those commands see the child as they see any
+         * column of the view, whatever they do to the map: {@code FROM view | RENAME attrs AS a | KEEP attrs.host} works as it does
+         * for an index.
+         */
+        private static LogicalPlan withChildrenOfViewColumns(BranchPlan branch, Set<String> scopeNames) {
+            List<LogicalPlan> children = branch.children();
+            List<LogicalPlan> newChildren = new ArrayList<>(children.size());
+            boolean changed = false;
+            for (int i = 0; i < children.size(); i++) {
+                LogicalPlan child = children.get(i);
+                if (branch.isViewBranch(i) && child.resolved()) {
+                    List<Alias> answered = new ArrayList<>();
+                    for (String name : scopeNames) {
+                        Expression read = ResolveMapValueReads.valueRead(new UnresolvedAttribute(child.source(), name), child.output());
+                        if (read != null) {
+                            answered.add(new Alias(child.source(), name, read));
+                        }
+                    }
+                    if (answered.isEmpty() == false) {
+                        child = new Eval(child.source(), child, answered);
+                        changed = true;
+                    }
+                }
+                newChildren.add(child);
+            }
+            return changed ? branch.replaceChildren(newChildren) : branch;
         }
 
         private static UnmappedResolution resolutionForView(AnalyzerContext context, String viewName) {

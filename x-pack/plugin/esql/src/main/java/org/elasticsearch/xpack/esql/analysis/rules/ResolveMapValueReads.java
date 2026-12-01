@@ -124,7 +124,7 @@ public final class ResolveMapValueReads extends ParameterizedRule<LogicalPlan, L
      * when a column has that name, when no map-like column is a prefix, or when that column's type has no such child.
      */
     @Nullable
-    static Expression valueRead(UnresolvedAttribute name, List<Attribute> scope) {
+    public static Expression valueRead(UnresolvedAttribute name, List<Attribute> scope) {
         String full = name.name();
         if (full.indexOf('.') < 0 || name.qualifier() != null) {
             return null;

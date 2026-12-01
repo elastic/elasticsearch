@@ -101,6 +101,9 @@ import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtract
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.DatasetClosedException;
 import org.elasticsearch.xpack.esql.datasources.DatasetResolver;
@@ -120,6 +123,7 @@ import org.elasticsearch.xpack.esql.dsltranslate.QueryDslFieldNameExtractor;
 import org.elasticsearch.xpack.esql.dsltranslate.RequestFilterRewriter;
 import org.elasticsearch.xpack.esql.dsltranslate.ViewRequestFilterRewriter;
 import org.elasticsearch.xpack.esql.enrich.EnrichPolicyResolver;
+import org.elasticsearch.xpack.esql.enrich.ResolvedEnrichPolicy;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.BucketColumnMetadata;
@@ -501,6 +505,54 @@ public class EsqlSession {
         this.ipLocationService = services.ipLocationService();
     }
 
+    /**
+     * Whether the view branches have to survive view resolution: a view answers a name under a map-like column of its output at its
+     * boundary, as an index answers a name under a flattened field, and only the view's own branch has that boundary. Whether they
+     * are kept through analysis is decided once the resolutions are known, see {@link #resolvesAFlattenedField}.
+     */
+    private boolean mapChildrenMayNeedViewBranches() {
+        return EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG.isEnabled() && indexResolver.flattenedDataTypeEnabled();
+    }
+
+    /**
+     * Whether any resolved index, lookup index or enrich policy has a {@code flattened} field, or a field that is {@code flattened} in
+     * some index and another type in another. Without one there is no child to answer, and the view branches collapse as before.
+     */
+    private static boolean resolvesAFlattenedField(PreAnalysisResult r) {
+        for (IndexResolution resolution : r.indexResolution().values()) {
+            if (resolution.isValid() && hasFlattenedField(resolution.get().mapping())) {
+                return true;
+            }
+        }
+        for (IndexResolution resolution : r.lookupIndices().values()) {
+            if (resolution.isValid() && hasFlattenedField(resolution.get().mapping())) {
+                return true;
+            }
+        }
+        for (IndexResolution resolution : r.linkedResolution().values()) {
+            if (resolution.isValid() && hasFlattenedField(resolution.get().mapping())) {
+                return true;
+            }
+        }
+        for (ResolvedEnrichPolicy policy : r.enrichResolution().resolvedPolicies()) {
+            if (hasFlattenedField(policy.mapping())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean hasFlattenedField(Map<String, EsField> fields) {
+        for (EsField field : fields.values()) {
+            if (field.getDataType() == DataType.FLATTENED
+                || field instanceof TypeConflictedField conflicted && conflicted.types().contains(DataType.FLATTENED)
+                || hasFlattenedField(field.getProperties())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public String sessionId() {
         return sessionId;
     }
@@ -617,6 +669,9 @@ public class EsqlSession {
             QuerySettings.WILDCARDS_MATCH_DATASETS.get(resolved)
         )) {
             boundaryPreservation = ViewBoundaryPreservation.KEEP_VIEW_IDENTITY;
+        }
+        if (boundaryPreservation == ViewBoundaryPreservation.NONE && mapChildrenMayNeedViewBranches()) {
+            boundaryPreservation = ViewBoundaryPreservation.KEEP_VIEW_BRANCHES;
         }
         viewResolver.replaceViews(
             parsedPlan,
@@ -3772,7 +3827,9 @@ public class EsqlSession {
             r,
             timestampBounds,
             resolveIpLocations(parsed),
-            preserveViewBoundaries,
+            // With a flattened field in the query's resolutions the view branches stay through analysis, so that a view can answer a
+            // name under a map-like column of its output at its boundary. ViewCompaction collapses them afterwards as before.
+            preserveViewBoundaries || (configuration.flattenedKeys() && resolvesAFlattenedField(r)),
             viewSettings,
             flags
         );

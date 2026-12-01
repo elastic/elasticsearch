@@ -63,6 +63,7 @@ import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ViewShadowRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ViewSubquery;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
+import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings.WildcardsStop;
 
@@ -911,7 +912,7 @@ public class ViewResolver {
                         // demand nested view identity: when this view's SETs re-enable a boundary-scoped setting for
                         // its body, the nested views inside it are boundaries for that setting, exactly as views are
                         // for the caller's query.
-                        bodySettings.requiresViewIdentity() ? ViewBoundaryPreservation.KEEP_VIEW_IDENTITY : ViewBoundaryPreservation.NONE,
+                        bodySettings.requiresViewIdentity() ? ViewBoundaryPreservation.KEEP_VIEW_IDENTITY : nestedViewPreservation(),
                         planSize,
                         l2.delegateFailureAndWrap((l3, fullyResolved) -> {
                             PlanJsonLog.debug(PlanJsonLog.Stage.RESOLVED, view.name(), fullyResolved);
@@ -1333,6 +1334,18 @@ public class ViewResolver {
     protected record OriginViewsResolution(boolean resolveLocalViews, @Nullable String originProjectAlias) {}
 
     record ViewPlan(String name, LogicalPlan plan) {}
+
+    /**
+     * The preservation level for a view nested in the definition of another view, when that definition has no setting of its own that
+     * needs one. With the children of map-like columns enabled, the branches of nested views are kept: a view answers a name under a
+     * map-like column of its output at its boundary, and only its own branch has that boundary. Whether the branches survive analysis
+     * is decided there, as for the views of the query, so without a flattened field they collapse as before.
+     */
+    private static ViewBoundaryPreservation nestedViewPreservation() {
+        return EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG.isEnabled()
+            ? ViewBoundaryPreservation.KEEP_VIEW_BRANCHES
+            : ViewBoundaryPreservation.NONE;
+    }
 
     /**
      * The preservation level for one resolved relation: the caller's level, raised to

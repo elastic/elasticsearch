@@ -219,6 +219,12 @@ public abstract class GoldenTestCase extends ESTestCase {
         logger.info("repaired: {}", message);
     }
 
+    /** Exports what the {@link TestBuilder#expectRewriteRule} declarations of the class captured, see {@link ImplicitSignatures}. */
+    @AfterClass
+    public static void exportImplicitSignatures() throws IOException {
+        ImplicitSignatures.export();
+    }
+
     protected void runGoldenTest(String esqlQuery, EnumSet<Stage> stages, String... nestedPath) {
         builder(esqlQuery).stages(stages).nestedPath(nestedPath).run();
     }
@@ -264,6 +270,7 @@ public abstract class GoldenTestCase extends ESTestCase {
         private TransportVersion since;
         private String sinceName;
         private final List<Label> labels = new ArrayList<>();
+        private final List<String> rewriteRules = new ArrayList<>();
         private Function<LogicalOptimizerContext, LogicalPlanOptimizer> optimizerFactory;
         private AliasFilter aliasFilter;
         private ProjectMetadata datasetMetadata;
@@ -375,6 +382,17 @@ public abstract class GoldenTestCase extends ESTestCase {
             return this;
         }
 
+        /**
+         * Declares that the analyzer rule whose class is named {@code rule} rewrites this query in a way the declared function
+         * signatures do not predict, for example by reading a field whose original types conflict as one type. The test fails
+         * if the rule leaves the plan unchanged. The calls the rule makes valid are exported for Kibana, see
+         * {@link ImplicitSignatures}.
+         */
+        public TestBuilder expectRewriteRule(String rule) {
+            rewriteRules.add(rule);
+            return this;
+        }
+
         /** A retired transport version name means the code path it gated is gone — the declaration must go with it. */
         private static TransportVersion resolve(String transportVersionName) {
             try {
@@ -478,9 +496,35 @@ public abstract class GoldenTestCase extends ESTestCase {
                 if (failures.isEmpty() == false) {
                     fail(Strings.format("Output for test '%s' does not match: %s", testName, failures));
                 }
+                captureRewrites(testName, ranges.getLast());
             } catch (IOException e) {
                 throw new RuntimeException(e);
             }
+        }
+
+        /**
+         * Analyzes the query at the current version again, watching the rules declared with {@link #expectRewriteRule}, and
+         * hands what they rewrote to {@link ImplicitSignatures}. Kibana reads the current version, so the historical mode skips it.
+         */
+        private void captureRewrites(String testName, VersionRange newest) throws IOException {
+            if (rewriteRules.isEmpty() || MODE_HISTORICAL.equals(goldenMode)) {
+                return;
+            }
+            Set<String> applied = new HashSet<>();
+            List<ImplicitSignatures.Signature> signatures = new ArrayList<>();
+            TestAnalyzer.RuleObserver observer = (rule, before, after) -> {
+                String name = rule.getClass().getSimpleName();
+                if (rewriteRules.contains(name)) {
+                    applied.add(name);
+                    signatures.addAll(ImplicitSignatures.capture(before, after));
+                }
+            };
+            test(testName, newest.dir(), TransportVersion.current(), false, observer).doTests();
+            List<String> unapplied = rewriteRules.stream().filter(rule -> applied.contains(rule) == false).toList();
+            if (unapplied.isEmpty() == false) {
+                fail(Strings.format("test [%s]: expectRewriteRule %s left the plan unchanged", testName, unapplied));
+            }
+            ImplicitSignatures.add(signatures);
         }
 
         private boolean undeclared() {
@@ -630,6 +674,16 @@ public abstract class GoldenTestCase extends ESTestCase {
         }
 
         private Test test(String testName, String rangeDir, TransportVersion version, boolean writeReference) {
+            return test(testName, rangeDir, version, writeReference, null);
+        }
+
+        private Test test(
+            String testName,
+            String rangeDir,
+            TransportVersion version,
+            boolean writeReference,
+            TestAnalyzer.RuleObserver ruleObserver
+        ) {
             return new Test(
                 baseFile,
                 testName,
@@ -647,7 +701,8 @@ public abstract class GoldenTestCase extends ESTestCase {
                 requestFilter,
                 views,
                 singleConcreteIndex,
-                flags
+                flags,
+                ruleObserver
             );
         }
 
@@ -797,7 +852,8 @@ public abstract class GoldenTestCase extends ESTestCase {
         QueryBuilder requestFilter,
         Map<String, String> views,
         boolean singleConcreteIndex,
-        EsqlFlags flags
+        EsqlFlags flags,
+        TestAnalyzer.RuleObserver ruleObserver
     ) {
 
         private List<Tuple<Stage, TestResult>> doTests() throws IOException {
@@ -863,6 +919,9 @@ public abstract class GoldenTestCase extends ESTestCase {
                 .unmappedResolution(unmappedResolution)
                 .wildcardsMatchDatasets(statement.setting(WILDCARDS_MATCH_DATASETS))
                 .viewSettings(viewSettings);
+            if (ruleObserver != null) {
+                testAnalyzer.observeRules(ruleObserver);
+            }
             boolean trackUnmappedFieldIndices = unmappedResolution.loadsUnmappedFields();
             loadIndexResolution(testDatasets(parsedPlan), trackUnmappedFieldIndices).forEach(
                 (pattern, resolution) -> testAnalyzer.addIndex(

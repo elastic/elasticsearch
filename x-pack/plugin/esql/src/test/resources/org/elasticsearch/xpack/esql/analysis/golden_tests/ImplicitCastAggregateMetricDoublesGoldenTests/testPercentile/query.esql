@@ -1,0 +1,1 @@
+FROM k8s,k8s-downsampled | STATS r = percentile(network.eth0.tx, 50)

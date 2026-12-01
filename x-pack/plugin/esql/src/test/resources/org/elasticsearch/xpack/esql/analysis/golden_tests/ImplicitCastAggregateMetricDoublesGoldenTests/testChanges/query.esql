@@ -1,0 +1,1 @@
+TS k8s,k8s-downsampled | STATS r = changes(network.eth0.tx)

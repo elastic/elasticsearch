@@ -1,0 +1,1 @@
+TS k8s,k8s-downsampled | STATS r = idelta(network.eth0.tx)

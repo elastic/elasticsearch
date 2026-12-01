@@ -1,0 +1,1 @@
+TS k8s,k8s-downsampled | STATS r = present_over_time(network.eth0.tx)

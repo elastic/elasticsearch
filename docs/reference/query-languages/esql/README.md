@@ -446,6 +446,14 @@ When a field is mapped as `aggregate_metric_double` in some indices and as a num
 ./gradlew :x-pack:plugin:esql:test --tests org.elasticsearch.xpack.esql.analysis.ImplicitUnionCastKibanaDefinitionTests
 ```
 
+### Implicit signatures
+
+Some analyzer rules make a call valid that no signature declared on the function accepts; for example `AVG(metric)` runs on a field mapped as `aggregate_metric_double` in some indices and as a numeric in the others. Golden tests that declare such a rule with `expectRewriteRule` capture the calls it rewrites and publish them for Kibana in [`kibana/generated/x-pack-esql/definition/implicit/`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/kibana/generated/x-pack-esql/definition/implicit/): one file per function or operator, with signatures shaped like those of `definition/functions` and a `when` condition over the keys described in `implicit/contexts.json`. A function only has implicit signatures in the places a golden test covers. To regenerate, run:
+
+```
+./gradlew :x-pack:plugin:esql:test --tests org.elasticsearch.xpack.esql.analysis.ImplicitCastAggregateMetricDoublesGoldenTests
+```
+
 ### Profile response schema
 
 The generated draft-7 schema for the ES|QL profile response is published for Kibana in

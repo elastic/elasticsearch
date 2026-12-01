@@ -17,6 +17,7 @@ import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.regex.Regex;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.VerificationException;
@@ -40,6 +41,7 @@ import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.view.ViewBoundaryPreservation;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
+import org.elasticsearch.xpack.esql.view.ViewQuerySettings.WildcardsStop;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -259,17 +261,49 @@ public final class DatasetRewriter {
         Map<String, ViewQuerySettings> viewSettings,
         BiConsumer<UnresolvedRelation, Boolean> action
     ) {
+        forEachRelation(plan, wildcardsMatchDatasets, null, null, viewSettings, (relation, wildcards, stop) -> {
+            action.accept(relation, wildcards);
+        });
+    }
+
+    /** Receives a relation from {@link #forEachRelation}. */
+    @FunctionalInterface
+    interface ScopedRelationVisitor {
+        /**
+         * @param wildcardsMatchDatasets the relation's effective {@code wildcards_match_datasets}
+         * @param stop where the enclosing scope's {@code true} stopped for this relation, or {@code null} if it was not stopped
+         */
+        void accept(UnresolvedRelation relation, boolean wildcardsMatchDatasets, @Nullable WildcardsStop stop);
+    }
+
+    /**
+     * Like {@link #forEachRelation(LogicalPlan, boolean, Map, BiConsumer)}, also telling the visitor where, if anywhere, the
+     * enclosing scope's {@code wildcards_match_datasets=true} stopped before reaching the relation. {@code settingView} is the
+     * view whose definition {@code SET} {@code wildcardsMatchDatasets}, or {@code null} for the caller's query.
+     */
+    static void forEachRelation(
+        LogicalPlan plan,
+        boolean wildcardsMatchDatasets,
+        @Nullable String settingView,
+        @Nullable WildcardsStop stop,
+        Map<String, ViewQuerySettings> viewSettings,
+        ScopedRelationVisitor visitor
+    ) {
         if (plan instanceof UnresolvedRelation relation) {
-            action.accept(relation, wildcardsMatchDatasets);
+            visitor.accept(relation, wildcardsMatchDatasets, stop);
         }
         List<LogicalPlan> children = plan.children();
         for (int i = 0; i < children.size(); i++) {
             boolean effective = wildcardsMatchDatasets;
+            String childSettingView = settingView;
+            WildcardsStop childStop = stop;
             if (plan instanceof BranchPlan branchPlan && branchPlan.isViewBranch(i)) {
-                effective = ViewQuerySettings.forView(branchPlan.branchIdentity(i).settingsViewName(), viewSettings)
-                    .wildcardsMatchDatasets();
+                String viewName = branchPlan.branchIdentity(i).settingsViewName();
+                effective = ViewQuerySettings.forView(viewName, viewSettings).wildcardsMatchDatasets();
+                childSettingView = effective ? viewName : null;
+                childStop = wildcardsMatchDatasets && effective == false ? new WildcardsStop(settingView, viewName) : null;
             }
-            forEachRelation(children.get(i), effective, viewSettings, action);
+            forEachRelation(children.get(i), effective, childSettingView, childStop, viewSettings, visitor);
         }
     }
 
@@ -380,7 +414,26 @@ public final class DatasetRewriter {
             throw new VerificationException("Unknown index [" + resolution.explicitUnauthorized().iterator().next() + "]");
         }
 
-        List<String> datasetNames = new ArrayList<>(resolution.resolvedExternalDatasets());
+        // A dataset whose data source is closed is refused when the FROM names it, and silently skipped when only a wildcard
+        // reaches it, as a closed index is. The refusal is not a cluster block, so it is not the error a closed index gives.
+        Set<String> namedInRelation = exactNames(patternsOf(relation));
+        List<String> datasetNames = new ArrayList<>();
+        for (String name : resolution.resolvedExternalDatasets()) {
+            if (datasets.get(name) == null) {
+                // Resolved from the cluster state at resolution time, but created after this query took its snapshot. A wildcard
+                // skips it, as if it had been created a moment later. A name the query gave cannot be dropped silently: the
+                // other targets would answer alone, so it fails as an unknown index, like a lone FROM <name> does.
+                if (namedInRelation.contains(name)) {
+                    throw new VerificationException("Unknown index [" + name + "]");
+                }
+                continue;
+            }
+            if (isClosed(name, datasets, dataSources) == false) {
+                datasetNames.add(name);
+            } else if (namedInRelation.contains(name)) {
+                throw new DatasetClosedException(name);
+            }
+        }
 
         if (datasetNames.isEmpty()) {
             // Nothing resolved here: the relation flows through to index resolution unchanged. Note this
@@ -521,7 +574,7 @@ public final class DatasetRewriter {
     }
 
     /** The exact (non-wildcard, non-exclusion) names in {@code patterns}, with date math evaluated. */
-    private static Set<String> exactNames(List<String> patterns) {
+    static Set<String> exactNames(List<String> patterns) {
         Set<String> exact = new LinkedHashSet<>();
         for (String pattern : patterns) {
             if (isWildcardOrExclusion(pattern)) {
@@ -583,6 +636,19 @@ public final class DatasetRewriter {
             }
         }
         return hasPositiveWildcard ? preserved : List.of();
+    }
+
+    /**
+     * Whether an admin closed the data source of {@code name}. A dataset whose data source is not registered is not closed:
+     * {@link #buildDatasetBranch} reports that state.
+     */
+    static boolean isClosed(String name, DatasetMetadata datasets, DataSourceMetadata dataSources) {
+        Dataset dataset = datasets.get(name);
+        if (dataset == null) {
+            return false;
+        }
+        DataSource parent = dataSources.get(dataset.dataSource().getName());
+        return parent != null && parent.enabled() == false;
     }
 
     private static LogicalPlan buildDatasetBranch(

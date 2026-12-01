@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -15,6 +16,7 @@ import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.NotSerializableExceptionWrapper;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.datasources.QueryFailureTelemetry.Failure;
@@ -64,6 +66,23 @@ public class QueryFailureTelemetryTests extends ESTestCase {
         EXPECTED_BY_CONDITION.put(Condition.LISTING_FAILED, "discovery");
         EXPECTED_BY_CONDITION.put(Condition.CLOCK_SKEW, "storage_auth");
         EXPECTED_BY_CONDITION.put(Condition.CLIENT_BUG, "other");
+        EXPECTED_BY_CONDITION.put(Condition.WORKER_NOT_READY, "other");
+    }
+
+    /**
+     * A worker that could not apply the cluster state in time is the node's own lag, not a storage failure: {@code other}, with
+     * the retryable status. Raised without a path, and the condition still crosses the wire.
+     */
+    public void testWorkerNotReadyIsOtherAndRetryable() throws IOException {
+        ExternalUnavailableException notReady = new ExternalUnavailableException(Condition.WORKER_NOT_READY, "waited [10s]", "");
+        assertThat(notReady.objectName(), equalTo(""));
+        assertThat(notReady.getMessage(), equalTo("Node not ready to serve external data (waited [10s])"));
+        Failure expected = new Failure("other", "503");
+        assertThat(QueryFailureTelemetry.classify(notReady), equalTo(expected));
+        Exception received = roundTrip(notReady);
+        assertThat(QueryFailureTelemetry.classify(received), equalTo(expected));
+        assertThat(ExternalException.hasCondition(received, Condition.WORKER_NOT_READY), equalTo(true));
+        assertThat(QueryFailureTelemetry.storeStatus(notReady), nullValue());
     }
 
     public void testEveryConditionHasAnExpectedErrorType() {
@@ -206,6 +225,19 @@ public class QueryFailureTelemetryTests extends ESTestCase {
      * The compute layer reports its preferred failure (a client error over a server error) and attaches the others as
      * suppressed. The query is labelled after the failure the client gets, never after a merely suppressed one.
      */
+    /**
+     * The decorator's refusal (429) with the store fault suppressed must stay {@code resource_limit}.
+     * Walking suppressed exceptions would label the query {@code storage_unavailable} while the
+     * response stays 429.
+     */
+    public void testDecoratorRefusalStaysResourceLimit() {
+        ExternalUnavailableException store = new ExternalUnavailableException(Condition.STORE_UNAVAILABLE, PATH, "HTTP 503", "", false, 0L);
+        EsRejectedExecutionException refused = new EsRejectedExecutionException("retry start rejected", true);
+        ExternalFailures.attachRecorded(refused, store);
+        assertThat(QueryFailureTelemetry.classify(refused), equalTo(new Failure("resource_limit", "429")));
+        assertThat(QueryFailureTelemetry.classify(ExternalFailures.classify(refused)), equalTo(new Failure("resource_limit", "429")));
+    }
+
     public void testSuppressedFailuresDoNotDecideTheClassification() {
         ExternalUnavailableException unavailable = new ExternalUnavailableException(
             Condition.STORE_UNAVAILABLE,
@@ -295,6 +327,39 @@ public class QueryFailureTelemetryTests extends ESTestCase {
             QueryFailureTelemetry.classify(new RuntimeException("wrapped", new TimeoutException("timed out"))),
             equalTo(new Failure("other", "500"))
         );
+    }
+
+    /** A closed dataset is neither a user's query mistake nor {@code other}, which raises alerts: it has its own category. */
+    public void testClosedDatasetIsItsOwnCategory() {
+        assertThat(QueryFailureTelemetry.classify(new DatasetClosedException("logs")), equalTo(new Failure("closed", "400")));
+        assertThat(
+            QueryFailureTelemetry.classify(new RuntimeException("wrapped", new DatasetClosedException("logs"))),
+            equalTo(new Failure("closed", "400"))
+        );
+    }
+
+    /**
+     * A data node that refuses a closed dataset throws a status exception with a 400, not {@link DatasetClosedException}: the
+     * handler of a node that is behind reads a 400 status exception as "wait for a newer state". Its class does not survive the
+     * trip back to the coordinator, so the category must be recognized from what does.
+     */
+    public void testClosedDatasetRefusedByADataNodeIsClosedAlsoAfterTheTripToTheCoordinator() throws IOException {
+        ElasticsearchException refusal = DatasetClosedException.refusedByDataNode("logs");
+        assertThat(refusal.status().getStatus(), equalTo(400));
+        assertThat(QueryFailureTelemetry.classify(refusal), equalTo(new Failure("closed", "400")));
+
+        Exception received = roundTrip(refusal);
+        assertThat(received.getMessage(), equalTo("external dataset [logs] is closed"));
+        assertThat(QueryFailureTelemetry.classify(received), equalTo(new Failure("closed", "400")));
+        assertThat(QueryFailureTelemetry.classify(new RuntimeException("wrapped", received)), equalTo(new Failure("closed", "400")));
+    }
+
+    /** A 400 from a data node that is not a closed-dataset refusal stays {@code other}. */
+    public void testOtherDataNodeRefusalsAreNotClosed() throws IOException {
+        Exception received = roundTrip(
+            new ElasticsearchStatusException("external dataset [logs] is not registered", RestStatus.BAD_REQUEST)
+        );
+        assertThat(QueryFailureTelemetry.classify(received), equalTo(new Failure("other", "400")));
     }
 
     public void testAnalysisFailuresAreVerification() {

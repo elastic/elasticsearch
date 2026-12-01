@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import { join, dirname } from "path";
 
-import { analyzeReports, classifyFailure, stripSeedSuffix, StripSystemStreams } from "./junit-reports-analyzer.ts";
+import { analyzeReports, classifyFailure, nameWithFailureSeed, stripSeedSuffix, StripSystemStreams } from "./junit-reports-analyzer.ts";
 
 describe("stripSeedSuffix", () => {
   test("strips a trailing randomized-runner seed suffix", () => {
@@ -16,6 +16,23 @@ describe("stripSeedSuffix", () => {
   });
 });
 
+describe("nameWithFailureSeed", () => {
+  const trace = "java.lang.AssertionError: boom\n\tat __randomizedtesting.SeedInfo.seed([8544FD1F1DFC3257:2FA692AE0E1C5071]:0)\n\tat org.junit.Assert.fail(Assert.java:89)";
+
+  test("adds the seed of the failing iteration, which testcase names of the JUnit Platform do not carry", () => {
+    expect(nameWithFailureSeed("testBoom", trace)).toBe("testBoom {seed=[8544FD1F1DFC3257:2FA692AE0E1C5071]}");
+  });
+
+  test("puts the seed inside the parameters of a parameterized test", () => {
+    expect(nameWithFailureSeed("testBoom {p=a}", trace)).toBe("testBoom {p=a seed=[8544FD1F1DFC3257:2FA692AE0E1C5071]}");
+  });
+
+  test("leaves names that have a seed, and failures without one, unchanged", () => {
+    expect(nameWithFailureSeed("testBoom {seed=[AAAA:1111]}", trace)).toBe("testBoom {seed=[AAAA:1111]}");
+    expect(nameWithFailureSeed("testBoom", "java.lang.AssertionError: boom")).toBe("testBoom");
+  });
+});
+
 describe("classifyFailure", () => {
   test("classifies AssertionError messages as 'assertion'", () => {
     expect(classifyFailure({ type: "java.lang.AssertionError", message: "expected:<1> but was:<2>" })).toBe("assertion");
@@ -24,6 +41,16 @@ describe("classifyFailure", () => {
   test("classifies suite-timeout markers as 'suite-timeout'", () => {
     expect(classifyFailure({ type: "java.lang.Exception", message: "Test abandoned because suite timeout was reached." })).toBe("suite-timeout");
     expect(classifyFailure({ type: "java.lang.Exception", message: "Suite timeout exceeded (>= 3600000 msec)." })).toBe("suite-timeout");
+  });
+
+  test("classifies Lucene temp-dir exhaustion as 'temp-dir-exhausted'", () => {
+    expect(
+      classifyFailure({
+        type: "java.lang.RuntimeException",
+        message:
+          "Failed to get a temporary name too many times, check your temp directory and consider manually cleaning it: /tmp/x",
+      })
+    ).toBe("temp-dir-exhausted");
   });
 
   test("classifies other Exception entries as 'error'", () => {
@@ -89,6 +116,29 @@ describe("analyzeReports", () => {
     expect(flaky.exampleFailures).toEqual([
       { name: "testFlaky {seed=[AAAA:2222]}", message: "boom" },
     ]);
+  });
+
+  test("records the seed of a failing iteration from its stack trace when the testcase names carry none", async () => {
+    // Tests run on the JUnit Platform report every iteration under the same seedless name.
+    const root = await mkTmpReports([
+      {
+        path: "server/build/test-results/test/TEST-org.example.PlatformSeedTests.xml",
+        body: `<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="org.example.PlatformSeedTests" tests="2" failures="1" errors="0">
+  <testcase classname="org.example.PlatformSeedTests" name="testFlaky"/>
+  <testcase classname="org.example.PlatformSeedTests" name="testFlaky">
+    <failure type="java.lang.AssertionError" message="boom">java.lang.AssertionError: boom
+\tat __randomizedtesting.SeedInfo.seed([AAAA:2222]:0)
+</failure>
+  </testcase>
+</testsuite>`,
+      },
+    ]);
+    const report = await analyzeReports([root]);
+    expect(report.perTest).toHaveLength(1);
+    expect(report.perTest[0].passes).toBe(1);
+    expect(report.perTest[0].failures).toBe(1);
+    expect(report.perTest[0].exampleFailures).toEqual([{ name: "testFlaky {seed=[AAAA:2222]}", message: "boom" }]);
   });
 
   test("processes every <testsuite> inside a <testsuites> wrapper", async () => {
@@ -341,6 +391,35 @@ ${cases}
     expect(report.totals.realFailures).toBe(0);
     expect(report.totals.suiteTimeoutMarkers).toBe(2);
     expect(report.totals.successfulCases).toBe(1);
+  });
+
+  test("treats temp-dir exhaustion as informational, not a real failure", async () => {
+    const message =
+      "Failed to get a temporary name too many times, check your temp directory and consider manually cleaning it: " +
+      "/tmp/org.example.BarTests_A6B473A9B17A00AA-001";
+    const root = await mkTmpReports([
+      {
+        path: "server/build/test-results/test/TEST-org.example.BarTests.xml",
+        body: `<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="org.example.BarTests" tests="3" failures="2" errors="0">
+  <testcase classname="org.example.BarTests" name="testBaz {seed=[A6B473A9B17A00AA:1]}"/>
+  <testcase classname="org.example.BarTests" name="testBaz {seed=[A6B473A9B17A00AA:2]}">
+    <failure type="java.lang.RuntimeException" message="${message}"/>
+  </testcase>
+  <testcase classname="org.example.BarTests" name="testBaz {seed=[A6B473A9B17A00AA:3]}">
+    <failure type="java.lang.RuntimeException" message="${message}"/>
+  </testcase>
+</testsuite>`,
+      },
+    ]);
+    const report = await analyzeReports([root]);
+    expect(report.totals.realFailures).toBe(0);
+    expect(report.totals.tempDirExhaustedMarkers).toBe(2);
+    expect(report.totals.successfulCases).toBe(1);
+    expect(report.totals.iterations).toBe(3);
+    expect(report.batches[0].tempDirExhaustedMarkers).toBe(2);
+    expect(report.perTest[0].failures).toBe(0);
+    expect(report.tempDirExhaustedClasses).toEqual(["org.example.BarTests"]);
   });
 });
 

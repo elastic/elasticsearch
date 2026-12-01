@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceSetting;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.function.UnaryOperator;
 
 public class DataSourceEncryptedDataHandlerTests extends ESTestCase {
 
@@ -34,6 +35,16 @@ public class DataSourceEncryptedDataHandlerTests extends ESTestCase {
             return encryptedData.payload();
         }
     };
+
+    /** Key-rotation rewrapper equivalent to what the coordinator builds for an active-key rotation. */
+    private static UnaryOperator<EncryptedData> keyRotationRewrapper() {
+        return existing -> {
+            if (existing.keyId().equals(ACTIVE_KEY)) {
+                return existing;
+            }
+            return SERVICE.encrypt(SERVICE.decrypt(existing));
+        };
+    }
 
     private final DataSourceEncryptedDataHandler handler = new DataSourceEncryptedDataHandler();
 
@@ -57,10 +68,14 @@ public class DataSourceEncryptedDataHandlerTests extends ESTestCase {
         assertTrue(handler.hasData(new DataSourceMetadata(Map.of("gcs", noSecret, "s3", withSecret))));
     }
 
+    public void testNotIncludedInSnapshots() {
+        assertFalse(handler.includedInSnapshots());
+    }
+
     public void testNullAndEmptyAreReturnedAsIs() {
-        assertNull(handler.reEncrypt(null, SERVICE, ACTIVE_KEY));
+        assertNull(handler.reEncrypt(null, keyRotationRewrapper()));
         DataSourceMetadata empty = DataSourceMetadata.EMPTY;
-        assertSame(empty, handler.reEncrypt(empty, SERVICE, ACTIVE_KEY));
+        assertSame(empty, handler.reEncrypt(empty, keyRotationRewrapper()));
     }
 
     public void testOnDestructiveResetNullAndEmptyReturnedAsIs() {
@@ -140,7 +155,7 @@ public class DataSourceEncryptedDataHandlerTests extends ESTestCase {
         );
         DataSourceMetadata before = new DataSourceMetadata(Map.of("s3", ds));
 
-        DataSourceMetadata after = handler.reEncrypt(before, SERVICE, ACTIVE_KEY);
+        DataSourceMetadata after = handler.reEncrypt(before, keyRotationRewrapper());
 
         assertNotSame(before, after);
         DataSourceSetting reKeyed = after.get("s3").settings().get("access_key");
@@ -152,6 +167,35 @@ public class DataSourceEncryptedDataHandlerTests extends ESTestCase {
         assertEquals("us-east-1", after.get("s3").settings().get("region").nonSecretValue());
     }
 
+    public void testOnDestructiveResetKeepsAClosedDataSourceClosed() {
+        DataSource closed = new DataSource(
+            "s3",
+            "s3",
+            null,
+            Map.of("access_key", new DataSourceSetting(new EncryptedData(ACTIVE_KEY, "AKIA".getBytes(StandardCharsets.UTF_8)), true)),
+            false
+        );
+
+        DataSourceMetadata after = handler.onDestructiveReset(new DataSourceMetadata(Map.of("s3", closed)));
+
+        assertFalse("wiping the secrets must not reopen the data source", after.get("s3").enabled());
+    }
+
+    public void testReEncryptKeepsAClosedDataSourceClosed() {
+        DataSource closed = new DataSource(
+            "s3",
+            "s3",
+            null,
+            Map.of("access_key", new DataSourceSetting(new EncryptedData(STALE_KEY, "AKIA".getBytes(StandardCharsets.UTF_8)), true)),
+            false
+        );
+
+        DataSourceMetadata after = handler.reEncrypt(new DataSourceMetadata(Map.of("s3", closed)), keyRotationRewrapper());
+
+        assertEquals(ACTIVE_KEY, ((EncryptedData) after.get("s3").settings().get("access_key").rawValue()).keyId());
+        assertFalse("re-keying the secrets must not reopen the data source", after.get("s3").enabled());
+    }
+
     public void testSecretAlreadyOnActiveKeyIsUntouched() {
         DataSource ds = new DataSource(
             "s3",
@@ -161,7 +205,7 @@ public class DataSourceEncryptedDataHandlerTests extends ESTestCase {
         );
         DataSourceMetadata before = new DataSourceMetadata(Map.of("s3", ds));
 
-        DataSourceMetadata after = handler.reEncrypt(before, SERVICE, ACTIVE_KEY);
+        DataSourceMetadata after = handler.reEncrypt(before, keyRotationRewrapper());
 
         assertSame("no secret needed re-encryption, so the custom is returned by reference", before, after);
     }
@@ -181,7 +225,7 @@ public class DataSourceEncryptedDataHandlerTests extends ESTestCase {
         );
         DataSourceMetadata before = new DataSourceMetadata(Map.of("stale", stale, "fresh", fresh));
 
-        DataSourceMetadata after = handler.reEncrypt(before, SERVICE, ACTIVE_KEY);
+        DataSourceMetadata after = handler.reEncrypt(before, keyRotationRewrapper());
 
         assertNotSame(before, after);
         assertEquals(ACTIVE_KEY, ((EncryptedData) after.get("stale").settings().get("access_key").rawValue()).keyId());

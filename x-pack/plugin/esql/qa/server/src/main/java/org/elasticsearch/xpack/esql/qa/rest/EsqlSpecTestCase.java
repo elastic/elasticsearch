@@ -13,9 +13,11 @@ import org.apache.http.HttpEntity;
 import org.apache.lucene.tests.util.TimeUnits;
 import org.elasticsearch.Version;
 import org.elasticsearch.client.Request;
+import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.client.RestClient;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.index.mapper.MappedFieldType;
@@ -44,12 +46,14 @@ import org.junit.Before;
 import org.junit.Rule;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URL;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -57,7 +61,7 @@ import static org.elasticsearch.test.MapMatcher.assertMap;
 import static org.elasticsearch.test.MapMatcher.matchesMap;
 import static org.elasticsearch.xpack.esql.CsvAssert.assertDataWithValueConverter;
 import static org.elasticsearch.xpack.esql.CsvAssert.assertMetadata;
-import static org.elasticsearch.xpack.esql.CsvTestUtils.ExpectedResults;
+import static org.elasticsearch.xpack.esql.CsvTestUtils.TestResults;
 import static org.elasticsearch.xpack.esql.CsvTestUtils.assumeFalseLogging;
 import static org.elasticsearch.xpack.esql.CsvTestUtils.assumeTrueLogging;
 import static org.elasticsearch.xpack.esql.CsvTestUtils.csvFileTemplateResolver;
@@ -72,7 +76,10 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.classpathResource;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.classpathResources;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.COMPLETION;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.DENSE_VECTOR_COMMAND;
+import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.DENSE_VECTOR_COMMAND_V2;
+import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.DENSE_VECTOR_COMMAND_V3;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.EMBEDDING_FUNCTION;
+import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.JOIN_ON_SUBQUERY;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.KNN_FUNCTION_V5;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.ML_ANOMALIES;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.RERANK;
@@ -82,6 +89,9 @@ import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.TEXT_EMBE
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.VIEWS_CRUD_AS_INDEX_ACTIONS;
 import static org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase.assertNotPartial;
 import static org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase.hasCapabilities;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.startsWith;
 
 // Each class covers one csv-spec file and should complete well within 20 minutes;
 // monolithic subclasses that run all spec files must add their own longer annotation.
@@ -92,6 +102,7 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
     public ProfileLogger profileLogger = new ProfileLogger();
 
     private static final Logger LOGGER = LogManager.getLogger(EsqlSpecTestCase.class);
+    private static final Map<RestClient, Boolean> COORDINATORS_WITH_THE_FETCH_PHASE = new ConcurrentHashMap<>();
     private final String fileName;
     private final String groupName;
     private final String testName;
@@ -195,6 +206,7 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
     private static final Protected INGEST = new Protected("test data ingestion");
     private static final Protected VIEWS = new Protected("view loading");
     protected static boolean testClustersOk = true;
+    protected static boolean checkEmptyBreaker = true;
 
     @Before
     public void setup() throws IOException {
@@ -294,6 +306,7 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
             || "approximation".equals(groupName)
             || "unmapped-load".equals(groupName)
             || "unmapped-load-all".equals(groupName)
+            || "fillnull".equals(groupName)
             || "metadata-views-and-subqueries".equals(groupName)
             || "named_subquery".equals(groupName);
     }
@@ -390,7 +403,9 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
             KNN_FUNCTION_V5.capabilityName(),
             TEXT_EMBEDDING_FUNCTION.capabilityName(),
             EMBEDDING_FUNCTION.capabilityName(),
-            DENSE_VECTOR_COMMAND.capabilityName()
+            DENSE_VECTOR_COMMAND.capabilityName(),
+            DENSE_VECTOR_COMMAND_V2.capabilityName(),
+            DENSE_VECTOR_COMMAND_V3.capabilityName()
         ).anyMatch(testCase.requiredCapabilities::contains);
     }
 
@@ -419,6 +434,8 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
             && testCase.expectedWarnings().isEmpty() // avoid shifting warnings positions in source query
             && testCase.expectedWarningsRegex().isEmpty() // regexp might also contain line/position
             && query.startsWith("SET") == false // avoid conflicts with provided settings
+            // a JOIN on a subquery only supports unmapped_fields="default"
+            && testCase.requiredCapabilities.contains(JOIN_ON_SUBQUERY.capabilityName()) == false
                 ? "SET unmapped_fields=" + randomFrom("\"nullify\"; ", "\"default\"; ") + query
                 : query;
     }
@@ -472,6 +489,9 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
         query = maybeRandomizeQuery(query);
 
         RequestObjectBuilder builder = new RequestObjectBuilder(randomFrom(XContentType.values()));
+        if (testCase.paramsJson() != null) {
+            builder.params(testCase.paramsJson());
+        }
         if (Strings.isNullOrEmpty(testCase.requestTimeRangeGte) == false) {
             String gte = testCase.requestTimeRangeGte;
             String lte = testCase.requestTimeRangeLte;
@@ -488,8 +508,17 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
         boolean checkTook = supportsTook() && rarely();
         Map<?, ?> prevTooks = checkTook ? tooks() : null;
 
-        addPragmas(builder);
+        Settings pragmas = addPragmas(builder);
+        // an older node can't read the plans of the fetch phase, so the coordinator plans eagerly, which the profile shows
+        boolean fetchPhaseFallsBack = QueryPragmas.FETCH_PHASE.get(pragmas)
+            && hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.FETCH_PHASE.capabilityName())) == false;
+        if (fetchPhaseFallsBack) {
+            builder.profile(true);
+        }
 
+        if (mayDropWarnings()) {
+            testCase.makeWarningsOptional();
+        }
         Map<String, Object> answer = RestEsqlTestCase.runEsql(
             builder.query(query),
             testCase.assertWarnings(deduplicateExactWarnings()),
@@ -498,6 +527,9 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
         );
 
         assertNotPartial(answer);
+        if (fetchPhaseFallsBack) {
+            assertNothingFetched(answer);
+        }
 
         var expectedColumnsWithValues = loadCsvSpecValues(testCase.expectedResults);
 
@@ -532,7 +564,10 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
         }
     }
 
-    private void addPragmas(RequestObjectBuilder builder) throws IOException {
+    /**
+     * Adds the pragmas of the test to {@code builder}, and returns them.
+     */
+    private Settings addPragmas(RequestObjectBuilder builder) throws IOException {
         MappedFieldType.FieldExtractPreference preference = fieldExtractPreference();
         Settings.Builder pragmaBuilder = Settings.builder();
         if (preference != null) {
@@ -546,6 +581,48 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
             builder.pragmas(pragma);
             builder.pragmasOk();
         }
+        return pragma;
+    }
+
+    /**
+     * No driver of the profile fetched, and no fetch operator ran.
+     */
+    private static void assertNothingFetched(Map<String, Object> answer) {
+        Map<?, ?> profile = (Map<?, ?>) answer.get("profile");
+        assertNotNull("the profile of a query that falls back to the eager plan", profile);
+        for (Object driver : (List<?>) profile.get("drivers")) {
+            Map<?, ?> driverProfile = (Map<?, ?>) driver;
+            assertThat("a fetch driver ran", driverProfile.get("description"), not(equalTo("fetch")));
+            for (Object operator : (List<?>) driverProfile.get("operators")) {
+                assertThat(String.valueOf(((Map<?, ?>) operator).get("operator")), not(startsWith("FetchOperator")));
+            }
+        }
+    }
+
+    /**
+     * Whether the nodes this test sends its queries to have the fetch phase. The capability of a cluster is the one of its
+     * oldest node, but a coordinator that has the fetch phase takes the pragma in a mixed cluster too, and plans eagerly
+     * while an older node is present. An older node that doesn't know {@code local_only} answers 4xx, and has no fetch
+     * phase either.
+     */
+    private boolean coordinatorHasTheFetchPhase() {
+        return COORDINATORS_WITH_THE_FETCH_PHASE.computeIfAbsent(client(), coordinator -> {
+            Request request = new Request("GET", "_capabilities");
+            request.addParameter("method", "POST");
+            request.addParameter("path", "/_query");
+            request.addParameter("capabilities", EsqlCapabilities.Cap.FETCH_PHASE.capabilityName());
+            request.addParameter("local_only", "true");
+            try {
+                return Boolean.TRUE.equals(entityAsMap(coordinator.performRequest(request)).get("supported"));
+            } catch (ResponseException e) {
+                if (e.getResponse().getStatusLine().getStatusCode() / 100 == 4) {
+                    return false;
+                }
+                throw new UncheckedIOException(e);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        });
     }
 
     /**
@@ -563,6 +640,17 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
         }
         if (randomBoolean() && hasCapabilities(client(), List.of(EsqlCapabilities.Cap.PARTITIONING_AGGREGATIONS.capabilityName()))) {
             pragma.put(PlannerSettings.AGG_PARTITIONING_COUNT_THRESHOLD.getKey(), between(50_000, 100_000));
+        }
+        if (randomBoolean() && hasCapabilities(client(), List.of(EsqlCapabilities.Cap.TIME_SERIES_SINGLE_PASS.capabilityName()))) {
+            pragma.put(QueryPragmas.TIME_SERIES_SINGLE_PASS.getKey(), randomBoolean());
+        }
+        // by default the fetch phase runs only where it pays off, the pragma runs it for every plan that can use it
+        if (randomBoolean() && coordinatorHasTheFetchPhase()) {
+            pragma.put(QueryPragmas.FETCH_PHASE.getKey(), true);
+        }
+        if (randomInt(100) < 20 && hasCapabilities(client(), List.of(EsqlCapabilities.Cap.SPLIT_TIME_SERIES_QUERIES.capabilityName()))) {
+            pragma.put(QueryPragmas.TIME_SERIES_MAX_SPLITS.getKey(), between(2, 10))
+                .put(QueryPragmas.TIME_SERIES_SPLIT_TARGET_MEMORY.getKey(), ByteSizeValue.ofBytes(randomLongBetween(2048, 1024 * 1024)));
         }
     }
 
@@ -597,6 +685,36 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
     }
 
     /**
+     * Can a node that runs part of this suite's queries drop compute warnings from the response?
+     * Suites that put nodes of another version into the query path return
+     * {@link #versionMayDropWarnings} for those versions. When {@code true}, {@code warning:}
+     * lines become optional, but every warning that does arrive must still match one of them.
+     */
+    protected boolean mayDropWarnings() {
+        return false;
+    }
+
+    /**
+     * Released versions before the driver warning sink register compute warnings in the
+     * {@code ThreadContext} of the thread that runs the operator. A driver that resumes on another
+     * thread loses them, so the response can come back without its {@code Warning} headers.
+     * 8.19.23, 9.4.8 and 9.5.5 onwards carry the warnings on the driver instead; no 9.0 to 9.3
+     * release does.
+     */
+    public static boolean versionMayDropWarnings(Version version) {
+        if (version.before(Version.V_9_0_0)) {
+            return version.before(Version.V_8_19_23);
+        }
+        if (version.before(Version.V_9_4_0)) {
+            return true;
+        }
+        if (version.before(Version.V_9_5_0)) {
+            return version.before(Version.V_9_4_8);
+        }
+        return version.before(Version.V_9_5_5);
+    }
+
+    /**
      * Should the test ignore the order of individual values.
      */
     protected boolean ignoreValueOrder() {
@@ -604,7 +722,7 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
     }
 
     protected void assertResults(
-        ExpectedResults expected,
+        TestResults expected,
         List<Map<String, String>> actualColumns,
         List<List<Object>> actualValues,
         Logger logger
@@ -647,8 +765,13 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
 
     @After
     public void assertRequestBreakerEmptyAfterTests() throws Exception {
-        if (testClustersOk) {
-            assertRequestBreakerEmpty();
+        if (testClustersOk && checkEmptyBreaker) {
+            try {
+                assertRequestBreakerEmpty();
+            } catch (AssertionError e) {
+                checkEmptyBreaker = false;
+                throw e;
+            }
         }
     }
 

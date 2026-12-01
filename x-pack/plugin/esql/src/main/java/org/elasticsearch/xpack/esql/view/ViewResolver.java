@@ -9,19 +9,24 @@ package org.elasticsearch.xpack.esql.view;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ResolvedIndexExpression;
+import org.elasticsearch.action.support.IndexComponentSelector;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.action.support.ThreadedActionListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
+import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.cluster.metadata.ViewMetadata;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Strings;
+import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.logging.LogManager;
@@ -34,26 +39,32 @@ import org.elasticsearch.xpack.esql.action.EsqlResolveViewAction;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.analysis.InSubqueryResolver;
 import org.elasticsearch.xpack.esql.analysis.PlanSize;
+import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.Federation;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.LinkedIndexPattern;
+import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
+import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
-import org.elasticsearch.xpack.esql.plan.logical.NamedSubquery;
 import org.elasticsearch.xpack.esql.plan.logical.Subquery;
+import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedMetadata;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ViewShadowRelation;
-import org.elasticsearch.xpack.esql.plan.logical.join.AbstractSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.ViewSubquery;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.elasticsearch.xpack.esql.view.ViewQuerySettings.WildcardsStop;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -67,6 +78,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.Executor;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -87,7 +99,7 @@ import static org.elasticsearch.rest.RestUtils.REST_MASTER_TIMEOUT_DEFAULT;
  *       plans</li>
  *   <li>{@link MergePlan}: Recursively processes each child branch. This includes {@code Fork}
  *       and user-written {@code UnionAll}; {@link BranchPlan} is handled separately below</li>
- *   <li>{@link AbstractSubqueryJoin}: Recursively processes the left and right sides</li>
+ *   <li>{@link IndependentSubqueryJoin} (IN subqueries and JOIN on a subquery): Recursively processes the left and right sides</li>
  *   <li>{@link Filter}: Calls {@link InSubqueryResolver} to expand any {@code InSubquery} into a {@code SemiJoin}/{@code AntiJoin}/
  *       {@code MarkJoin}, then recurses into the newly created subquery plans to resolve view references nested there</li>
  *   <li>{@link Eval}: Calls {@link InSubqueryResolver} to expand any {@code InSubquery} in field definitions into a {@code MarkJoin},
@@ -179,6 +191,17 @@ public class ViewResolver {
         return projectResolver.getProjectMetadata(clusterService.state());
     }
 
+    /**
+     * The view-scoped settings of a view body, resolved over the cluster defaults so that an operator's default applies
+     * inside views as it does in queries.
+     */
+    private ViewQuerySettings viewQuerySettings(EsqlStatement statement) {
+        if (clusterService == null) {
+            return ViewQuerySettings.from(statement, Settings.EMPTY, Settings.EMPTY);
+        }
+        return ViewQuerySettings.from(statement, clusterService.state().metadata().settings(), clusterService.getSettings());
+    }
+
     // TODO: Remove this function entirely if we no longer need to do micro-benchmarks on views enabled/disabled
     protected boolean viewsFeatureEnabled() {
         return true;
@@ -217,6 +240,7 @@ public class ViewResolver {
             parser,
             boundaryPreservation,
             DEFAULT_MAX_PLAN_NODES_COUNT,
+            PlanSize.CLUSTER_SETTING_SOURCE,
             listener
         );
     }
@@ -241,7 +265,7 @@ public class ViewResolver {
      *                             filter rewriter finds view output boundaries), and
      *                             {@link ViewBoundaryPreservation#KEEP_VIEW_IDENTITY} additionally keeps pass-through
      *                             views from merging with caller-owned patterns ({@link #resolve} wraps a bare-{@link
-     *                             UnresolvedRelation} body in a {@link NamedSubquery}). See the
+     *                             UnresolvedRelation} body in a {@link ViewSubquery}). See the
      *                             {@link ViewBoundaryPreservation} javadoc for why each feature needs its level and
      *                             no more.
      * @param listener callback that receives the {@link ViewResolutionResult}
@@ -254,6 +278,7 @@ public class ViewResolver {
         BiFunction<String, String, EsqlStatement> parser,
         ViewBoundaryPreservation boundaryPreservation,
         int maxPlanNodesCount,
+        String maxPlanNodesSource,
         ActionListener<ViewResolutionResult> listener
     ) {
         Map<String, String> viewQueries = new HashMap<>();
@@ -266,14 +291,17 @@ public class ViewResolver {
         // provided by the ActionListener plumbing, the same way the viewQueries map threaded through these callbacks is.
         Holder<Boolean> hasInSubquery = new Holder<>(false);
         // Running total of plan nodes: starts with the unexpanded query and grows with every view body expanded into it.
-        PlanSize planSize = new PlanSize(PlanSize.countNodes(plan), maxPlanNodesCount);
+        PlanSize planSize = new PlanSize(plan, maxPlanNodesCount, maxPlanNodesSource);
+        // Views a body's wildcards would have matched had an enclosing scope's wildcards_match_views reached it, keyed by where it
+        // stopped.
+        Map<WildcardsStop, StoppedMatches> stoppedWildcardMatches = new LinkedHashMap<>();
         boolean noViews = viewsFeatureEnabled() == false || getMetadata().views().isEmpty();
         if (noViews && InSubqueryResolver.hasInSubquery(plan) == false) {
             listener.onResponse(new ViewResolutionResult(plan, viewQueries, Map.of(), false, IndexViewOrigins.EMPTY));
             return;
         }
         // Note: this returns the uncompacted nested plan. Compaction (UnionAll/BranchPlan
-        // rewriting, sibling UnresolvedRelation merging, NamedSubquery unwrapping) now lives in
+        // rewriting, sibling UnresolvedRelation merging, ViewSubquery unwrapping) now lives in
         // {@link org.elasticsearch.xpack.esql.view.ViewCompaction} and is applied by EsqlSession
         // between view resolution and pre-analysis, so PreAnalyzer extracts the same index
         // patterns that the analyzer's ResolveTable will later look up. Keeping the resolver's
@@ -281,7 +309,7 @@ public class ViewResolver {
         replaceViews(
             plan,
             projectRouting,
-            wildcardsMatchViews,
+            new ViewsScope(wildcardsMatchViews, null, null, stoppedWildcardMatches),
             wildcardsMatchDatasets && federationAvailable,
             parser,
             new LinkedHashSet<>(),
@@ -292,18 +320,66 @@ public class ViewResolver {
             0,
             boundaryPreservation,
             planSize,
-            listener.delegateFailureAndWrap(
-                (l, rewritten) -> l.onResponse(
-                    new ViewResolutionResult(rewritten, viewQueries, viewSettings, hasInSubquery.get(), indexViewOrigins.build())
-                )
-            )
+            listener.delegateFailureAndWrap((l, rewritten) -> {
+                stoppedWildcardMatches.forEach((stop, matches) -> {
+                    // A view the body is reached through on one path would be circular there, so it is not reported as missed.
+                    matches.missed().removeAll(matches.circular());
+                    if (matches.missed().isEmpty() == false) {
+                        HeaderWarning.addWarning(
+                            "{}",
+                            ViewQuerySettings.wildcardsStoppedAtViewWarning(
+                                QuerySettings.WILDCARDS_MATCH_VIEWS.name(),
+                                stop,
+                                "view",
+                                List.copyOf(matches.missed()),
+                                List.copyOf(matches.circular())
+                            )
+                        );
+                    }
+                });
+                l.onResponse(new ViewResolutionResult(rewritten, viewQueries, viewSettings, hasInSubquery.get(), indexViewOrigins.build()));
+            })
         );
+    }
+
+    /**
+     * The {@code wildcards_match_views} of the scope being resolved: the caller's query or one view body. {@code settingView} is the
+     * view whose definition {@code SET} the scope's {@code true}, or {@code null} for the caller's query. {@code stop} says where the
+     * enclosing scope's {@code true} stopped, at this body's view; the views the body's wildcards would then have matched are added
+     * to {@code stoppedMatches} under it, so the user can be told.
+     */
+    private record ViewsScope(
+        boolean wildcardsMatchViews,
+        @Nullable String settingView,
+        @Nullable WildcardsStop stop,
+        Map<WildcardsStop, StoppedMatches> stoppedMatches
+    ) {
+        ViewsScope forBody(String viewName, boolean bodyWildcardsMatchViews) {
+            boolean stopped = wildcardsMatchViews && bodyWildcardsMatchViews == false;
+            return new ViewsScope(
+                bodyWildcardsMatchViews,
+                bodyWildcardsMatchViews ? viewName : null,
+                stopped ? new WildcardsStop(settingView, viewName) : null,
+                stoppedMatches
+            );
+        }
+    }
+
+    /**
+     * The views a stopped body's wildcards would have matched, not named exactly. {@code circular} are those that enclose the body,
+     * the body's own view included: those are not missed rows, but the view definition must exclude them to follow the advice. A
+     * view that encloses the body on one of the paths reaching it is only reported as circular.
+     */
+    private record StoppedMatches(Set<String> missed, Set<String> circular) {
+        StoppedMatches() {
+            this(new TreeSet<>(), new TreeSet<>());
+        }
     }
 
     private void replaceViews(
         LogicalPlan plan,
         String projectRouting,
-        boolean wildcardsMatchViews,
+        ViewsScope viewsScope,
         boolean resolveDatasets,
         BiFunction<String, String, EsqlStatement> parser,
         LinkedHashSet<String> seenViews,
@@ -340,7 +416,7 @@ public class ViewResolver {
                 case MergePlan mergePlan -> replaceViewsMergePlan(
                     mergePlan,
                     projectRouting,
-                    wildcardsMatchViews,
+                    viewsScope,
                     resolveDatasets,
                     parser,
                     seenInner,
@@ -369,7 +445,7 @@ public class ViewResolver {
                         replaceViews(
                             resolved,
                             projectRouting,
-                            wildcardsMatchViews,
+                            viewsScope,
                             resolveDatasets,
                             parser,
                             seenInner,
@@ -399,7 +475,7 @@ public class ViewResolver {
                         replaceViews(
                             resolved,
                             projectRouting,
-                            wildcardsMatchViews,
+                            viewsScope,
                             resolveDatasets,
                             parser,
                             seenInner,
@@ -429,7 +505,7 @@ public class ViewResolver {
                         replaceViews(
                             resolved,
                             projectRouting,
-                            wildcardsMatchViews,
+                            viewsScope,
                             resolveDatasets,
                             parser,
                             seenInner,
@@ -447,10 +523,10 @@ public class ViewResolver {
                         );
                     }
                 }
-                case AbstractSubqueryJoin subqueryJoin -> replaceViewsSubqueryJoin(
+                case BinaryPlan subqueryJoin when subqueryJoin instanceof IndependentSubqueryJoin -> replaceViewsSubqueryJoin(
                     subqueryJoin,
                     projectRouting,
-                    wildcardsMatchViews,
+                    viewsScope,
                     resolveDatasets,
                     parser,
                     seenInner,
@@ -469,7 +545,7 @@ public class ViewResolver {
                 case UnresolvedRelation ur -> replaceViewsUnresolvedRelation(
                     ur,
                     projectRouting,
-                    wildcardsMatchViews,
+                    viewsScope,
                     resolveDatasets,
                     parser,
                     seenInner,
@@ -489,15 +565,46 @@ public class ViewResolver {
                         l.onResponse(result);
                     })
                 );
+                case UnresolvedEqlRelation eql -> rejectViewsInEqlTarget(eql, projectRouting, planListener);
                 default -> planListener.onResponse(p);
             }
         }, executor, listener);
     }
 
+    private void rejectViewsInEqlTarget(UnresolvedEqlRelation eql, String projectRouting, ActionListener<LogicalPlan> listener) {
+        boolean cpsEnabled = crossProjectModeDecider.crossProjectEnabled();
+        String[] patterns = Arrays.stream(eql.indexPattern().indexPattern().split(","))
+            .filter(p -> isLocalWildcard(p) == false && (cpsEnabled || RemoteClusterAware.splitIndexName(p).clusterAlias() == null))
+            .toArray(String[]::new);
+        Set<String> named = exactNames(Arrays.stream(patterns).filter(p -> patternIsExclusion(p) == false).toArray(String[]::new));
+        if (named.isEmpty()) {
+            listener.onResponse(eql);
+            return;
+        }
+        var req = new EsqlResolveViewAction.Request(REST_MASTER_TIMEOUT_DEFAULT, cpsEnabled, false);
+        req.setProjectRouting(projectRouting);
+        req.indices(patterns);
+        doEsqlResolveViewsRequest(req, listener.delegateFailureAndWrap((l, response) -> {
+            String views = Arrays.stream(response.views())
+                .map(View::name)
+                .filter(named::contains)
+                .distinct()
+                .collect(Collectors.joining(", "));
+            if (views.isEmpty() == false) {
+                throw new VerificationException(
+                    List.of(
+                        Failure.fail(eql, "Views are not supported in EQL command, found view(s) [{}]; use FROM {} instead", views, views)
+                    )
+                );
+            }
+            l.onResponse(eql);
+        }));
+    }
+
     private void replaceViewsMergePlan(
         MergePlan mergePlan,
         String projectRouting,
-        boolean wildcardsMatchViews,
+        ViewsScope viewsScope,
         boolean resolveDatasets,
         BiFunction<String, String, EsqlStatement> parser,
         LinkedHashSet<String> seenViews,
@@ -519,7 +626,7 @@ public class ViewResolver {
                 (l, updatedSubplans) -> replaceViews(
                     subplan,
                     projectRouting,
-                    wildcardsMatchViews,
+                    viewsScope,
                     resolveDatasets,
                     parser,
                     seenViews,
@@ -554,9 +661,9 @@ public class ViewResolver {
     }
 
     private void replaceViewsSubqueryJoin(
-        AbstractSubqueryJoin subqueryJoin,
+        BinaryPlan subqueryJoin,
         String projectRouting,
-        boolean wildcardsMatchViews,
+        ViewsScope viewsScope,
         boolean resolveDatasets,
         BiFunction<String, String, EsqlStatement> parser,
         LinkedHashSet<String> seenViews,
@@ -575,7 +682,7 @@ public class ViewResolver {
             l -> replaceViews(
                 origLeft,
                 projectRouting,
-                wildcardsMatchViews,
+                viewsScope,
                 resolveDatasets,
                 parser,
                 seenViews,
@@ -587,7 +694,7 @@ public class ViewResolver {
                 boundaryPreservation,
                 planSize,
                 l.delegateFailureAndWrap((sl, newLeft) -> {
-                    if (newLeft instanceof Subquery sq && sq.child() instanceof NamedSubquery named) {
+                    if (newLeft instanceof Subquery sq && sq.child() instanceof ViewSubquery named) {
                         newLeft = named;
                     }
                     sl.onResponse(newLeft);
@@ -598,7 +705,7 @@ public class ViewResolver {
             (l, newLeft) -> replaceViews(
                 origRight,
                 projectRouting,
-                wildcardsMatchViews,
+                viewsScope,
                 resolveDatasets,
                 parser,
                 seenViews,
@@ -610,7 +717,7 @@ public class ViewResolver {
                 boundaryPreservation,
                 planSize,
                 l.delegateFailureAndWrap((sl, newRight) -> {
-                    if (newRight instanceof Subquery sq && sq.child() instanceof NamedSubquery named) {
+                    if (newRight instanceof Subquery sq && sq.child() instanceof ViewSubquery named) {
                         newRight = named;
                     }
                     if (newLeft.equals(origLeft) == false || newRight.equals(origRight) == false) {
@@ -626,7 +733,7 @@ public class ViewResolver {
     private void replaceViewsUnresolvedRelation(
         UnresolvedRelation unresolvedRelation,
         String projectRouting,
-        boolean wildcardsMatchViews,
+        ViewsScope viewsScope,
         boolean resolveDatasets,
         BiFunction<String, String, EsqlStatement> parser,
         LinkedHashSet<String> seenViews,
@@ -638,7 +745,7 @@ public class ViewResolver {
         int depth,
         ViewBoundaryPreservation boundaryPreservation,
         PlanSize planSize,
-        ActionListener<LogicalPlan> listener
+        ActionListener<LogicalPlan> relationListener
     ) {
         indexViewOrigins.record(unresolvedRelation.indexPattern().indexPattern(), seenViews);
         // Avoid re-resolving wildcards preserved for non-view matches in subsequent transformDown visits.
@@ -650,7 +757,7 @@ public class ViewResolver {
             // request is a no-op AND avoids the security layer's empty-indices → "_all"
             // normalization, which would otherwise re-expand to the full cluster lookup and
             // leak "_all" as a literal pattern into downstream merge/concat code.
-            listener.onResponse(unresolvedRelation);
+            relationListener.onResponse(unresolvedRelation);
             return;
         }
         for (String pattern : patterns) {
@@ -658,12 +765,18 @@ public class ViewResolver {
                 seenWildcards.add(pattern);
             }
         }
+        // TS never expands wildcard-matched views, so the view's setting changes nothing there.
+        ActionListener<LogicalPlan> listener = viewsScope.stop() != null
+            && unresolvedRelation.indexMode() != IndexMode.TIME_SERIES
+            && wildcardCouldMatchUnnamedView(patterns)
+                ? reportStoppedWildcardMatches(patterns, projectRouting, resolveDatasets, seenViews, viewsScope, relationListener)
+                : relationListener;
 
         // When wildcards_match_views is off, only patterns with a concrete index expression (no wildcard in the local part)
         // reach the resolver. A cluster-alias wildcard like `*:my-data` is still concrete from the view-matching
         // perspective — the `*` is a project selector, not an index pattern wildcard — so we split off the cluster
         // alias before checking for wildcard characters.
-        String[] viewPatterns = wildcardsMatchViews
+        String[] viewPatterns = viewsScope.wildcardsMatchViews()
             ? patterns
             : Arrays.stream(patterns)
                 .filter(p -> Regex.isSimpleMatchPattern(RemoteClusterAware.splitIndexName(p).indexExpression()) == false)
@@ -773,17 +886,17 @@ public class ViewResolver {
                         MetadataAttribute.requestsRelationColumn(unresolvedRelation.metadataFields())
                             || boundaryPreservation.keepsPassThroughIdentity()
                     );
-                    planSize.add(PlanSize.countNodes(body));
+                    planSize.add(body);
                     // The view's own SET statements govern its body — the caller's never do. The SET's scope ends at
                     // the view boundary: a caller's setting must not change which sources a stored view definition
                     // resolves to (a wildcard inside the body could otherwise expand to views or datasets its author
                     // never referenced, and a materialized view would have baked its source list in). A definition
-                    // without SETs resolves its body at the registry defaults: wildcards match nothing but indices.
+                    // without SETs resolves its body at the cluster defaults, like a query without SETs.
                     ViewQuerySettings bodySettings = viewSettings.getOrDefault(view.name(), ViewQuerySettings.DEFAULTS);
                     replaceViews(
                         body,
                         projectRouting,
-                        bodySettings.wildcardsMatchViews(),
+                        viewsScope.forBody(view.name(), bodySettings.wildcardsMatchViews()),
                         bodySettings.wildcardsMatchDatasets() && federationAvailable,
                         parser,
                         branchSeenViews,
@@ -801,6 +914,7 @@ public class ViewResolver {
                         bodySettings.requiresViewIdentity() ? ViewBoundaryPreservation.KEEP_VIEW_IDENTITY : ViewBoundaryPreservation.NONE,
                         planSize,
                         l2.delegateFailureAndWrap((l3, fullyResolved) -> {
+                            PlanJsonLog.debug(PlanJsonLog.Stage.RESOLVED, view.name(), fullyResolved);
                             ViewPlan viewPlan = new ViewPlan(view.name(), fullyResolved);
                             resolvedViews.put(view.name(), viewPlan);
                             l3.onResponse(null);
@@ -814,7 +928,7 @@ public class ViewResolver {
                     response,
                     resolvedViews,
                     patterns,
-                    wildcardsMatchViews
+                    viewsScope.wildcardsMatchViews()
                 );
                 if (cpsEnabled) {
                     // Append the per-resolved-view ViewShadowRelations as additional siblings at
@@ -845,6 +959,100 @@ public class ViewResolver {
                 return buildPlanFromBranches(unresolvedRelation, subqueries, depth, effectivePreservation);
             }).addListener(listener);
         }));
+    }
+
+    /** A positive pattern whose local index expression is a wildcard, and so matches views only under wildcards_match_views. */
+    private static boolean isLocalWildcard(String pattern) {
+        return patternIsExclusion(pattern) == false
+            && Regex.isSimpleMatchPattern(RemoteClusterAware.splitIndexName(pattern).indexExpression());
+    }
+
+    /**
+     * Whether a local wildcard in {@code patterns} matches a view they do not name exactly. The lookup in
+     * {@link #reportStoppedWildcardMatches} only returns this project's views, so when none could match it is skipped.
+     */
+    private boolean wildcardCouldMatchUnnamedView(String[] patterns) {
+        Set<String> named = exactNames(patterns);
+        Set<String> viewNames = getMetadata().views().keySet();
+        for (String pattern : patterns) {
+            if (isLocalWildcard(pattern) == false) {
+                continue;
+            }
+            String expression = viewExpression(RemoteClusterAware.splitIndexName(pattern).indexExpression());
+            if (expression == null) {
+                continue;
+            }
+            for (String view : viewNames) {
+                if (named.contains(view) == false && Regex.simpleMatch(expression, view)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** The views {@code patterns} name exactly, as view resolution reads them; see {@link #viewExpression}. */
+    private static Set<String> exactNames(String[] patterns) {
+        Set<String> named = new HashSet<>(patterns.length);
+        for (String pattern : patterns) {
+            String expression = viewExpression(pattern);
+            if (expression != null) {
+                named.add(expression);
+            }
+        }
+        return named;
+    }
+
+    /**
+     * {@code pattern} as view resolution matches it against view names: a {@code ::data} selector reads the view itself, so it is
+     * removed, and date math is evaluated, so a view named through date math counts as named. {@code null} for a {@code ::failures}
+     * selector, which reads no view.
+     */
+    @Nullable
+    private static String viewExpression(String pattern) {
+        Tuple<String, String> split = IndexNameExpressionResolver.splitSelectorExpression(pattern);
+        if (split.v2() != null && IndexComponentSelector.DATA.getKey().equals(split.v2()) == false) {
+            return null;
+        }
+        return IndexNameExpressionResolver.resolveDateMathExpression(split.v1());
+    }
+
+    /**
+     * Once {@code listener}'s relation is resolved, asks which views {@code patterns} would match were wildcards allowed to
+     * match views, and records those not named exactly under {@code scope}'s stop. The request goes through the same
+     * authorization as resolution, so only views the user may see are reported. Views enclosing this body are recorded apart:
+     * matching one would be a circular reference rather than a wider result. A failed lookup only loses the warning.
+     */
+    private ActionListener<LogicalPlan> reportStoppedWildcardMatches(
+        String[] patterns,
+        String projectRouting,
+        boolean resolveDatasets,
+        Set<String> enclosingViews,
+        ViewsScope scope,
+        ActionListener<LogicalPlan> listener
+    ) {
+        return listener.delegateFailureAndWrap((l, resolved) -> {
+            var req = new EsqlResolveViewAction.Request(
+                REST_MASTER_TIMEOUT_DEFAULT,
+                crossProjectModeDecider.crossProjectEnabled(),
+                resolveDatasets
+            );
+            req.setProjectRouting(projectRouting);
+            req.indices(patterns);
+            Set<String> named = exactNames(patterns);
+            doEsqlResolveViewsRequest(req, ActionListener.wrap(response -> {
+                for (View view : response.views()) {
+                    if (named.contains(view.name()) == false) {
+                        StoppedMatches matches = scope.stoppedMatches().computeIfAbsent(scope.stop(), k -> new StoppedMatches());
+                        (enclosingViews.contains(view.name()) ? matches.circular() : matches.missed()).add(view.name());
+                    }
+                }
+                l.onResponse(resolved);
+            }, e -> {
+                log.debug(() -> Strings.format("could not look up views matched by wildcards in view [%s]", scope.stop().viewName()), e);
+                l.onResponse(resolved);
+            }));
+        });
     }
 
     /**
@@ -1170,7 +1378,7 @@ public class ViewResolver {
         LinkedHashMap<String, BranchIdentity> identities = new LinkedHashMap<>();
         for (ViewPlan vp : subqueries) {
             String key = makeUniqueKey(plans, vp.name);
-            if (vp.plan instanceof NamedSubquery ns) {
+            if (vp.plan instanceof ViewSubquery ns) {
                 assertNamesMatch("Unexpected subquery name mismatch", ns.name(), vp.name);
                 plans.put(key, ns);
                 // Identity carries the real view name; the key may be uniquified (e.g. "meow~2") and is just a label.
@@ -1182,12 +1390,12 @@ public class ViewResolver {
                 identities.put(key, BranchIdentity.INDEX);
             } else if (vp.plan instanceof ViewShadowRelation) {
                 // Leave ViewShadowRelation bare — ViewCompaction's strip recognises it by
-                // type and removes it directly. Wrapping in NamedSubquery would hide it from the
+                // type and removes it directly. Wrapping in ViewSubquery would hide it from the
                 // strip and keep its name out of the dropped-entries' keyspace.
                 plans.put(key, vp.plan);
                 identities.put(key, BranchIdentity.INDEX);
             } else {
-                plans.put(key, new NamedSubquery(ur.source(), vp.plan, key));
+                plans.put(key, new ViewSubquery(ur.source(), vp.plan, key));
                 identities.put(key, BranchIdentity.view(vp.name));
             }
         }
@@ -1242,7 +1450,7 @@ public class ViewResolver {
 
     /**
      * Merges bare UnresolvedRelation entries that don't share index patterns into a single entry.
-     * Those that cannot be merged are wrapped in NamedSubquery nodes to preserve data duplication
+     * Those that cannot be merged are wrapped in ViewSubquery nodes to preserve data duplication
      * semantics. The full broader-scope compaction lives in {@link ViewCompaction}; this is the
      * per-level merge that keeps the resolved tree small enough to pass {@link MergePlan} limit
      * at logical verification.
@@ -1272,8 +1480,8 @@ public class ViewResolver {
                 merged = result;
                 plans.remove(key);
             } else {
-                // Cannot merge — wrap in NamedSubquery to preserve independence
-                plans.put(key, new NamedSubquery(ur.source(), ur, key));
+                // Cannot merge — wrap in ViewSubquery to preserve independence
+                plans.put(key, new ViewSubquery(ur.source(), ur, key));
             }
         }
         plans.put(firstKey, merged);
@@ -1339,7 +1547,7 @@ public class ViewResolver {
         // Parse the view query with the view name, which causes all Source objects
         // to be tagged with the view name during parsing
         EsqlStatement statement = parser.apply(view.query(), view.name());
-        ViewQuerySettings settings = ViewQuerySettings.from(statement);
+        ViewQuerySettings settings = viewQuerySettings(statement);
         viewSettings.put(view.name(), settings);
         // A view whose own SETs must stop at ITS boundary (a body-scoped unmapped_fields or dataset-wildcard
         // setting) keeps its identity like a caller-side setting would make it: the analyzer and the dataset
@@ -1352,13 +1560,13 @@ public class ViewResolver {
             // together and avoid branched plans. But exclusion patterns must stay scoped to the
             // view body — a bare UnresolvedRelation with an exclusion that gets merged with sibling
             // or outer UnresolvedRelations would have its exclusion's scope widened across the
-            // merged pattern list (see #146XXX), so those are wrapped in a NamedSubquery via the
+            // merged pattern list (see #146XXX), so those are wrapped in a ViewSubquery via the
             // else branch to prevent merging.
             return parsed;
         } else {
             // More complex subqueries (or simple UnresolvedRelations containing exclusions) are
             // maintained with the view name for branch identification.
-            return new NamedSubquery(parsed.source(), parsed, view.name());
+            return new ViewSubquery(parsed.source(), parsed, view.name());
         }
     }
 

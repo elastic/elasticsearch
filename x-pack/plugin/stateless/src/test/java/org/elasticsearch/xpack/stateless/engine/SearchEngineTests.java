@@ -13,10 +13,14 @@ import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.index.IndexFormatTooNewException;
 import org.apache.lucene.index.IndexFormatTooOldException;
+import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.store.AlreadyClosedException;
+import org.apache.lucene.util.Accountable;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
+import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
@@ -28,11 +32,12 @@ import org.elasticsearch.index.engine.Engine.Searcher;
 import org.elasticsearch.index.engine.Engine.SearcherSupplier;
 import org.elasticsearch.index.shard.ShardFieldStats;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.index.store.ShardCodecStateDirectory;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.xpack.stateless.action.NewCommitNotificationRequestTests;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSettings;
 import org.elasticsearch.xpack.stateless.cache.reader.AtomicMutableObjectStoreUploadTracker;
-import org.elasticsearch.xpack.stateless.commits.BlobFile;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommitTestUtils;
@@ -65,6 +70,8 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
@@ -103,7 +110,7 @@ public class SearchEngineTests extends AbstractEngineTestCase {
             notifyCommits(indexEngine, searchEngine);
             searchTaskQueue.runAllRunnableTasks();
 
-            try (Searcher searcher = searchEngine.acquireSearcher("test")) {
+            try (Searcher searcher = searchEngine.acquireSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
                 DirectoryReader reader = searcher.getDirectoryReader();
                 boolean sawCachingDir = false;
                 for (org.apache.lucene.index.LeafReaderContext leaf : reader.leaves()) {
@@ -125,6 +132,66 @@ public class SearchEngineTests extends AbstractEngineTestCase {
             "[indices.merge.scheduler.use_thread_pool] setting was deprecated in Elasticsearch and will be removed in a future release. "
                 + "See the breaking changes documentation for the next major version."
         );
+    }
+
+    /**
+     * The index and search engines of a shard each have their own {@link Store}, the search engine's built on a
+     * {@link SearchDirectory}, and their segments reach that Store's {@link ShardCodecStateDirectory} through
+     * {@code SegmentInfo.dir}.
+     */
+    public void testSegmentsReachShardCodecStateOfTheirOwnStore() throws IOException {
+        final var indexConfig = indexConfig();
+        final var searchTaskQueue = new DeterministicTaskQueue();
+
+        try (
+            var indexEngine = newIndexEngine(indexConfig);
+            var searchEngine = newSearchEngineFromIndexEngine(indexEngine, searchTaskQueue)
+        ) {
+            int flushes = between(1, 5);
+            for (int i = 0; i < flushes; i++) {
+                indexEngine.index(randomDoc(String.valueOf(i)));
+                indexEngine.flush();
+            }
+            indexEngine.refresh("test");
+            notifyCommits(indexEngine, searchEngine);
+            searchTaskQueue.runAllRunnableTasks();
+
+            Store indexStore = indexEngine.config().getStore();
+            Store searchStore = searchEngine.config().getStore();
+            assertThat(SearchDirectory.unwrapDirectory(searchStore.directory()), notNullValue());
+            State indexState = ShardCodecStateDirectory.getOrCreate(indexStore.directory(), State.class, State::new);
+            State searchState = ShardCodecStateDirectory.getOrCreate(searchStore.directory(), State.class, State::new);
+            assertThat(searchState, not(sameInstance(indexState)));
+
+            assertSegmentsReachState(indexEngine, indexState);
+            assertSegmentsReachState(searchEngine, searchState);
+        }
+        assertWarnings(
+            "[indices.merge.scheduler.use_thread_pool] setting was deprecated in Elasticsearch and will be removed in a future release. "
+                + "See the breaking changes documentation for the next major version."
+        );
+    }
+
+    private static void assertSegmentsReachState(Engine engine, State expected) {
+        try (Searcher searcher = engine.acquireSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
+            List<LeafReaderContext> leaves = searcher.getDirectoryReader().leaves();
+            assertThat(leaves, not(empty()));
+            for (LeafReaderContext leaf : leaves) {
+                SegmentReader segmentReader = Lucene.tryUnwrapSegmentReader(leaf.reader());
+                assertThat(segmentReader, notNullValue());
+                State state = ShardCodecStateDirectory.getOrCreate(segmentReader.getSegmentInfo().info.dir, State.class, () -> {
+                    throw new AssertionError("state must already exist");
+                });
+                assertThat(state, sameInstance(expected));
+            }
+        }
+    }
+
+    private static final class State implements Accountable {
+        @Override
+        public long ramBytesUsed() {
+            return 0;
+        }
     }
 
     public void testShardFieldStatsComputedFromCurrentReader() throws IOException {
@@ -213,19 +280,19 @@ public class SearchEngineTests extends AbstractEngineTestCase {
                 .build()
         );
         final var searchTaskQueue = new DeterministicTaskQueue();
-        Set<BlobFile> blobFilesReadCurrentCommit = ConcurrentCollections.newConcurrentSet();
-        Set<BlobFile> blobFilesReadPreviousCommits = ConcurrentCollections.newConcurrentSet();
+        Set<BccBlob> bccBlobsReadCurrentCommit = ConcurrentCollections.newConcurrentSet();
+        Set<BccBlob> bccBlobReadPreviousCommits = ConcurrentCollections.newConcurrentSet();
         try (
             var indexEngine = newIndexEngine(indexConfig);
             var searchEngine = newSearchEngineFromIndexEngine(indexEngine, searchTaskQueue, (searchDirectory, statelessCompoundCommit) -> {
                 for (var commitBlobLocation : statelessCompoundCommit.commitFiles().values()) {
-                    blobFilesReadCurrentCommit.add(commitBlobLocation.blobFile());
+                    bccBlobsReadCurrentCommit.add(commitBlobLocation.bccBlob());
                 }
             }, ((cacheBlobReaderService, blobFile) -> {
-                if (blobFilesReadCurrentCommit.isEmpty()) {
+                if (bccBlobsReadCurrentCommit.isEmpty()) {
                     assertFalse(
                         "Unexpected read for blobs from previous commits before updating commit",
-                        blobFilesReadPreviousCommits.contains(blobFile)
+                        bccBlobReadPreviousCommits.contains(blobFile)
                     );
                 }
             }))
@@ -244,8 +311,8 @@ public class SearchEngineTests extends AbstractEngineTestCase {
                 }
                 if (searchTaskQueue.hasRunnableTasks() && randomBoolean()) {
                     // a new commit update is going to be processed
-                    blobFilesReadPreviousCommits.addAll(blobFilesReadCurrentCommit);
-                    blobFilesReadCurrentCommit.clear();
+                    bccBlobReadPreviousCommits.addAll(bccBlobsReadCurrentCommit);
+                    bccBlobsReadCurrentCommit.clear();
                     searchTaskQueue.runRandomTask();
                 }
             }
@@ -373,7 +440,7 @@ public class SearchEngineTests extends AbstractEngineTestCase {
 
             {
                 // new searcher is recorded
-                var searcher = searchEngine.acquireSearcher("test");
+                var searcher = searchEngine.acquireSearcher("test", SplitShardCountSummary.IRRELEVANT);
                 assertThat(searchEngine.getAcquiredPrimaryTermAndGenerations(), contains(gen));
                 searcher.close();
             }
@@ -381,7 +448,7 @@ public class SearchEngineTests extends AbstractEngineTestCase {
             {
                 // record is removed when all searchers are closed
                 var searchers = IntStream.range(0, randomIntBetween(2, 50))
-                    .mapToObj(i -> searchEngine.acquireSearcher("searcher#" + i))
+                    .mapToObj(i -> searchEngine.acquireSearcher("searcher#" + i, SplitShardCountSummary.IRRELEVANT))
                     .collect(Collectors.toCollection(ArrayList::new));
                 searchers.forEach(searcher -> assertThat(searchEngine.getAcquiredPrimaryTermAndGenerations(), contains(gen)));
 
@@ -424,7 +491,7 @@ public class SearchEngineTests extends AbstractEngineTestCase {
 
                     if (randomBoolean()) {
                         var key = new PrimaryTermAndGeneration(primaryTerm.get(), indexEngine.getCurrentGeneration());
-                        searchers.put(key, searchEngine.acquireSearcher("searcher#" + i));
+                        searchers.put(key, searchEngine.acquireSearcher("searcher#" + i, SplitShardCountSummary.IRRELEVANT));
                     }
                 }
 
@@ -626,7 +693,10 @@ public class SearchEngineTests extends AbstractEngineTestCase {
                 assertThat(checkIndex.checkIndex().clean, is(true));
 
                 if (randomBoolean()) {
-                    searchers.put(segmentsNFileName(generation), searchEngine.acquireSearcher("searcher#" + i));
+                    searchers.put(
+                        segmentsNFileName(generation),
+                        searchEngine.acquireSearcher("searcher#" + i, SplitShardCountSummary.IRRELEVANT)
+                    );
                 }
                 if (randomBoolean() && searchers.isEmpty() == false) {
                     var file = randomFrom(searchers.keySet());
@@ -798,11 +868,16 @@ public class SearchEngineTests extends AbstractEngineTestCase {
             searchTaskQueue.runAllRunnableTasks();
             searchTaskQueue.advanceTime();
 
-            try (var ignored = searchEngine.acquireSearcher("test")) {
+            try (var ignored = searchEngine.acquireSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
                 assertThat(searchEngine.getLastSearcherAcquiredTime(), is(0L));
             }
 
-            try (var ignored = searchEngine.acquireSearcher(randomFrom(Engine.CAN_MATCH_SEARCH_SOURCE, Engine.SEARCH_SOURCE))) {
+            try (
+                var ignored = searchEngine.acquireSearcher(
+                    randomFrom(Engine.CAN_MATCH_SEARCH_SOURCE, Engine.SEARCH_SOURCE),
+                    SplitShardCountSummary.IRRELEVANT
+                )
+            ) {
                 assertThat(searchEngine.getLastSearcherAcquiredTime(), is(searchTaskQueue.getCurrentTimeMillis()));
             }
         }

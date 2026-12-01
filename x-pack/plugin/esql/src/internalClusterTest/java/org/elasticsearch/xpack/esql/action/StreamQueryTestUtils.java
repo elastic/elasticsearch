@@ -10,10 +10,22 @@ package org.elasticsearch.xpack.esql.action;
 import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
+import org.elasticsearch.action.bulk.EscfBulkService;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.rest.AbstractRestChannel;
+import org.elasticsearch.rest.ChunkedRestResponseBodyPart;
+import org.elasticsearch.rest.RestResponse;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.rest.FakeRestRequest;
+import org.elasticsearch.transport.BytesRefRecycler;
 
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -21,11 +33,70 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Shared helpers for integration tests that exercise streaming ES|QL execution
- * ({@code POST /_query?streaming=true}).
+ * ({@code POST /_query/stream}).
  */
 public final class StreamQueryTestUtils {
 
     private StreamQueryTestUtils() {}
+
+    /**
+     * Runs a stream query the way the REST handler of the stream POST does: the result goes through an
+     * {@link EsqlStreamResponseListener}, which writes the NDJSON response and stores the stream if the options say so.
+     *
+     * @param queryClient the client that runs the query, which carries the headers of the user who starts it
+     * @param storeClient the client the stream is stored with, as the node's client is in the REST handler
+     * @return the lines of the response
+     */
+    static List<String> executeStreamRequestOverRest(
+        Client queryClient,
+        Client storeClient,
+        EscfBulkService bulks,
+        CircuitBreaker breaker,
+        EsqlQueryRequest queryRequest,
+        StreamOptions options
+    ) throws IOException {
+        PlainActionFuture<RestResponse> responseFuture = new PlainActionFuture<>();
+        var channel = new AbstractRestChannel(new FakeRestRequest(), true) {
+            @Override
+            public void sendResponse(RestResponse response) {
+                responseFuture.onResponse(response);
+            }
+        };
+        var listener = new EsqlStreamResponseListener(
+            channel,
+            queryClient.threadPool().getThreadContext(),
+            storeClient,
+            ProjectId.DEFAULT,
+            bulks,
+            breaker,
+            options
+        );
+        queryClient.execute(
+            EsqlStreamQueryAction.INSTANCE,
+            new EsqlStreamQueryRequest(queryRequest, listener.resultStreamListener(), false, listener::setPreHeaderFailureFooter),
+            listener
+        );
+        try (RestResponse response = ESTestCase.safeGet(responseFuture)) {
+            return drain(response);
+        }
+    }
+
+    /** The lines of a chunked NDJSON response. */
+    private static List<String> drain(RestResponse response) throws IOException {
+        List<String> lines = new ArrayList<>();
+        ChunkedRestResponseBodyPart part = response.chunkedContent();
+        while (true) {
+            while (part.isPartComplete() == false) {
+                lines.addAll(part.encodeChunk(1024, BytesRefRecycler.NON_RECYCLING_INSTANCE).utf8ToString().lines().toList());
+            }
+            if (part.isLastPart()) {
+                return lines;
+            }
+            PlainActionFuture<ChunkedRestResponseBodyPart> next = new PlainActionFuture<>();
+            part.getNextPart(next);
+            part = ESTestCase.safeGet(next);
+        }
+    }
 
     public static EsqlStreamQueryAction.ResultStream executeStreamRequest(
         Client client,
@@ -41,14 +112,13 @@ public final class StreamQueryTestUtils {
         CountingStreamSubscriber subscriber,
         boolean dropNullColumns
     ) throws Exception {
-        int batchSize = ESTestCase.randomIntBetween(1, 10);
         AtomicReference<EsqlStreamQueryAction.ResultStream> startRef = new AtomicReference<>();
         ActionFuture<ActionResponse.Empty> future = client.execute(
             EsqlStreamQueryAction.INSTANCE,
             new EsqlStreamQueryRequest(source, ActionListener.wrap(resultStream -> {
                 startRef.set(resultStream);
                 resultStream.publisher().subscribe(subscriber);
-            }, subscriber.failure::set), dropNullColumns, batchSize)
+            }, subscriber.failure::set), dropNullColumns)
         );
         future.actionGet(ESTestCase.TEST_REQUEST_TIMEOUT);
         EsqlStreamQueryAction.ResultStream resultStream = startRef.get();

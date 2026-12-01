@@ -322,7 +322,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     /** Translates explicit vector matching as a join; other binary operators compose over a shared frame. */
     @Override
     public IntermediateResult translate(TranslationContext context) {
-        boolean containerFunctions = context.containerFunctions();
+        boolean containerFunctions = context.enableTsMetaFunctions();
         if (match().filter() == VectorMatch.Filter.NONE && match().grouping() == Joining.NONE) {
             boolean scalarOperand = left().resolved() && getType(left()) == SCALAR || right().resolved() && getType(right()) == SCALAR;
             boolean nestedMatch = anyMatchVectorBinaryOperator(left()) || anyMatchVectorBinaryOperator(right());
@@ -342,7 +342,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     /** Translates the operator as a join: on the operands' label containers when an operand's labels stay packed. */
     public IntermediateResult translateMatched(TranslationContext context) {
-        if (context.containerFunctions() && (hasPackedLabels(left().output()) || hasPackedLabels(right().output()))) {
+        if (context.enableTsMetaFunctions() && (hasPackedLabels(left().output()) || hasPackedLabels(right().output()))) {
             return translateContainerJoin(context);
         }
         return translateJoin(context);
@@ -623,7 +623,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         LogicalPlan plan;
         Expression filter;
         if (left.kind().afterInitialAggregation && right.kind().afterInitialAggregation) {
-            if (outer.containerFunctions()
+            if (outer.enableTsMetaFunctions()
                 && sharesGrouping(left, right) == false
                 && PromqlPlan.returnsScalar(left()) == false
                 && PromqlPlan.returnsScalar(right()) == false) {

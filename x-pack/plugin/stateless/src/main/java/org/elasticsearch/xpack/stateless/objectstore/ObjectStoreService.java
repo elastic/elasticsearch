@@ -974,11 +974,20 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         Map<String, Object> blobAttributes,
         ActionListener<UploadTiming> listener
     ) {
-        assert blobContainer.path().parts().isEmpty() == false
-            && blobContainer.path().parts().getLast().equals(String.valueOf(blob.blob().primaryTerm()))
-            : "container " + blobContainer.path() + " is not the one of " + blob.blob();
+        assert assertContainerOfBlob(blobContainer, blob);
         final long enqueuedAtNanos = threadPool.relativeTimeInNanos();
         enqueueTask(listener, uploadTaskRunner::enqueueTask, l -> new UploadTask(enqueuedAtNanos, blobContainer, blob, blobAttributes, l));
+    }
+
+    private static boolean assertContainerOfBlob(BlobContainer blobContainer, UploadableBlob blob) {
+        final var parts = blobContainer.path().parts();
+        final var shardId = blob.shardId();
+        assert parts.size() >= 3
+            && parts.get(parts.size() - 3).equals(shardId.getIndex().getUUID())
+            && parts.get(parts.size() - 2).equals(String.valueOf(shardId.id()))
+            && parts.get(parts.size() - 1).equals(String.valueOf(blob.blob().primaryTerm()))
+            : "container " + blobContainer.path() + " is not the one of " + blob.blob() + " of " + shardId;
+        return true;
     }
 
     public void asyncDeleteTranslogFile(String fileToDelete) {

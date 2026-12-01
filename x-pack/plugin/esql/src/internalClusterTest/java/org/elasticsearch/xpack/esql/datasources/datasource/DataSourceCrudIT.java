@@ -1057,6 +1057,8 @@ public class DataSourceCrudIT extends ESIntegTestCase {
             assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest(dsName, Map.of("region", "us-east-1"))));
             assertAcked(client().execute(PutDatasetAction.INSTANCE, putDatasetRequest(datasetName, dsName, "test://x/", Map.of())));
 
+            final String sets = "datasources.config.datasets.changes.by_op.";
+            final long rejectedBefore = configCounter(sets + "rejected");
             for (String wildcard : new String[] { "*", "close_guard_*", "_all" }) {
                 for (boolean close : new boolean[] { true, false }) {
                     ExecutionException guarded = expectThrows(
@@ -1069,6 +1071,8 @@ public class DataSourceCrudIT extends ESIntegTestCase {
                     assertThat(guarded.getCause().getMessage(), containsString("Wildcard expressions or all indices are not allowed"));
                 }
             }
+            // Each refusal is counted as a rejected change: three wildcards, for close and for open
+            assertThat(configCounter(sets + "rejected"), equalTo(rejectedBefore + 6));
             // Nothing was closed, and the named requests work
             assertThat(
                 client().execute(GetDatasetAction.INSTANCE, getDatasetRequest(datasetName)).get().getDatasets().iterator().next().enabled(),

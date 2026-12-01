@@ -66,7 +66,14 @@ public class TransportOpenDatasetAction extends AcknowledgedTransportMasterNodeP
      */
     @Override
     protected void doExecute(Task task, OpenDatasetAction.Request request, ActionListener<AcknowledgedResponse> listener) {
-        destructiveOperations.failDestructive(request.requestedNames());
+        try {
+            destructiveOperations.failDestructive(request.requestedNames());
+        } catch (IllegalArgumentException e) {
+            // A refused change is counted as rejected, like a missing name. The service records the others, and is not reached here.
+            datasetService.recordRejected(null, e);
+            listener.onFailure(e);
+            return;
+        }
         super.doExecute(task, request, listener);
     }
 

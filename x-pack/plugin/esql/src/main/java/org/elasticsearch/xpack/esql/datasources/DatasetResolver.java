@@ -148,11 +148,11 @@ public class DatasetResolver {
         // A wildcard skips closed datasets, so a query that only reaches closed datasets through a wildcard reads no external data:
         // it needs neither the license nor a lookup, and counts as no use of federation. A closed dataset named exactly still goes
         // on, to be refused as closed. The split is made on the snapshot of this query, like the rewrite that follows.
-        // The split is made only for a query that can already reach a dataset: most queries read none, and must not pay a pass over
-        // the whole registry for it.
+        // The open datasets are worked out only for a wildcard that can already reach a dataset: most queries read none, and an exact
+        // name is checked on its own, so none of them pays a pass over the whole registry.
         DatasetMetadata datasetMetadata = DatasetMetadata.get(projectMetadata);
         DataSourceMetadata dataSourceMetadata = DataSourceMetadata.get(projectMetadata);
-        OpenAndClosedNames openAndClosed = new OpenAndClosedNames(datasetNames, datasetMetadata, dataSourceMetadata);
+        OpenDatasetNames openDatasets = new OpenDatasetNames(datasetNames, datasetMetadata, dataSourceMetadata);
 
         // Collect the relations worth a round-trip: skip remote-prefixed (datasets are local-only, CCS sees the original
         // FROM) and skip any relation whose patterns could not match a registered dataset name (ordinary FROM <index>).
@@ -167,16 +167,19 @@ public class DatasetResolver {
             if (DatasetRewriter.hasRemotePattern(patterns)) {
                 return;
             }
-            if (DatasetRewriter.anyPatternCouldMatchDataset(patterns, datasetNames, relationWildcards)
-                && (DatasetRewriter.anyPatternCouldMatchDataset(patterns, openAndClosed.open(), relationWildcards)
-                    || namesAClosedDataset(patterns, openAndClosed.closed()))) {
+            // A dataset named exactly goes on, open or closed: an open one is read, a closed one is refused. Only a wildcard needs to
+            // know which datasets are open, so the split is made for that and nothing else.
+            if (namesARegisteredDataset(patterns, datasetNames)
+                || (relationWildcards
+                    && DatasetRewriter.anyPatternCouldMatchDataset(patterns, datasetNames, true)
+                    && DatasetRewriter.anyPatternCouldMatchDataset(patterns, openDatasets.open(), true))) {
                 relations.add(new ScopedRelation(r, relationWildcards));
             }
             // TS never reads datasets, so the view's setting changes nothing there.
             if (stop != null && r.indexMode() != IndexMode.TIME_SERIES) {
                 List<String> probePatterns = probePatterns(patterns, stop, indexViewOrigins);
                 if (wildcardCouldMatchUnnamedDataset(probePatterns, datasetNames)
-                    && wildcardCouldMatchUnnamedDataset(probePatterns, openAndClosed.open())) {
+                    && wildcardCouldMatchUnnamedDataset(probePatterns, openDatasets.open())) {
                     stoppedRelations.add(new StoppedRelation(probePatterns, stop));
                 }
             }
@@ -269,53 +272,37 @@ public class DatasetResolver {
         }).addListener(listener);
     }
 
-    /** The registered datasets split into open and closed ones, on first use. */
-    private static final class OpenAndClosedNames {
+    /** The names of the registered datasets that are open, on first use. Only a wildcard needs them. */
+    private static final class OpenDatasetNames {
         private final Set<String> names;
         private final DatasetMetadata datasets;
         private final DataSourceMetadata dataSources;
         private Set<String> open;
-        private Set<String> closed;
 
-        OpenAndClosedNames(Set<String> names, DatasetMetadata datasets, DataSourceMetadata dataSources) {
+        OpenDatasetNames(Set<String> names, DatasetMetadata datasets, DataSourceMetadata dataSources) {
             this.names = names;
             this.datasets = datasets;
             this.dataSources = dataSources;
         }
 
         Set<String> open() {
-            split();
-            return open;
-        }
-
-        Set<String> closed() {
-            split();
-            return closed;
-        }
-
-        private void split() {
-            if (open != null) {
-                return;
-            }
-            open = new HashSet<>();
-            closed = new HashSet<>();
-            for (String name : names) {
-                if (DatasetRewriter.isClosed(name, datasets, dataSources)) {
-                    closed.add(name);
-                } else {
-                    open.add(name);
+            if (open == null) {
+                Set<String> found = new HashSet<>();
+                for (String name : names) {
+                    if (DatasetRewriter.isClosed(name, datasets, dataSources) == false) {
+                        found.add(name);
+                    }
                 }
+                open = found;
             }
+            return open;
         }
     }
 
-    /** Whether the query names, exactly, one of the closed datasets: it must still reach the rewrite, which refuses it. */
-    private static boolean namesAClosedDataset(List<String> patterns, Set<String> closedDatasetNames) {
-        if (closedDatasetNames.isEmpty()) {
-            return false;
-        }
+    /** Whether the query names, exactly, a registered dataset. A closed one must still reach the rewrite, which refuses it. */
+    private static boolean namesARegisteredDataset(List<String> patterns, Set<String> datasetNames) {
         for (String name : DatasetRewriter.exactNames(patterns)) {
-            if (closedDatasetNames.contains(name)) {
+            if (datasetNames.contains(name)) {
                 return true;
             }
         }

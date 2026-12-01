@@ -241,7 +241,7 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
         // An INNER join has the same columns as a LEFT one; it only drops the rows that match nothing.
         if (LEFT.equals(joinType) || INNER.equals(joinType)) {
             if (config.joinOnConditions() == null) {
-                // right side becomes nullable and overrides left except for join keys, which we preserve from the left
+                // right side overrides left except for join keys, which we preserve from the left; for a LEFT join it becomes nullable
                 AttributeSet rightKeys = AttributeSet.of(config.rightFields());
                 List<? extends NamedExpression> rightOutputWithoutMatchFields = rightOutput.stream()
                     .filter(ne -> rightKeys.contains(ne.toAttribute()) == false)

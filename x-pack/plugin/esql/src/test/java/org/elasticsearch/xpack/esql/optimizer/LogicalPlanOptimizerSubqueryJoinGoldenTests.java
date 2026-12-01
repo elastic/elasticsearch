@@ -36,12 +36,6 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
         | LEFT OUTER JOIN (FROM languages) ON language_code
         """;
 
-    private static final String INNER_JOIN_LANGUAGES = """
-        FROM employees
-        | EVAL language_code = languages
-        | INNER JOIN (FROM languages) ON language_code
-        """;
-
     @ParametersFactory(argumentFormatting = "%1$s")
     public static Iterable<Object[]> parameters() {
         return goldenModes();
@@ -378,7 +372,12 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
     // -- INNER JOIN --
 
     public void testInnerJoinIsReplacedWithInnerHashJoin() {
-        runGoldenTest(INNER_JOIN_LANGUAGES + "| KEEP emp_no, language_name", STAGES);
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | KEEP emp_no, language_name
+            """, STAGES);
     }
 
     /**
@@ -386,14 +385,24 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * {@code LEFT OUTER JOIN}.
      */
     public void testFilterOnLeftColumnIsPushedBelowInnerJoin() {
-        runGoldenTest(INNER_JOIN_LANGUAGES + "| WHERE emp_no > 10", STAGES);
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | WHERE emp_no > 10
+            """, STAGES);
     }
 
     /**
      * Pushed below the join, a full-text function on a left column reaches the data nodes.
      */
     public void testFullTextFunctionOnLeftColumnIsPushedBelowInnerJoin() {
-        runGoldenTest(INNER_JOIN_LANGUAGES + "| WHERE MATCH(first_name, \"Anna\")", STAGES);
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | WHERE MATCH(first_name, "Anna")
+            """, STAGES);
     }
 
     /**
@@ -401,6 +410,40 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * rows without a match, so the first rows of the left side may not be enough.
      */
     public void testLimitIsNotPushedBelowInnerJoin() {
-        runGoldenTest(INNER_JOIN_LANGUAGES + "| LIMIT 10", STAGES);
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | LIMIT 10
+            """, STAGES);
+    }
+
+    /**
+     * Since the {@code LIMIT} is not copied below the join, a {@code SORT} before the join would stay unbounded. It is moved above the
+     * join, as for {@code INLINE STATS}, and becomes a {@code TopN} with the {@code LIMIT}.
+     */
+    public void testSortBeforeInnerJoinIsMovedAboveIt() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages
+            | SORT emp_no
+            | INNER JOIN (FROM languages) ON language_code
+            | LIMIT 10
+            """, STAGES);
+    }
+
+    /**
+     * The subquery's {@code language_name} replaces the left one that the {@code SORT} reads, so the sort moves above the join on a
+     * copy of the left column, which is dropped after it.
+     */
+    public void testSortOnColumnShadowedBySubqueryIsMovedAboveInnerJoin() {
+        runGoldenTest("""
+            FROM employees
+            | EVAL language_code = languages, language_name = first_name
+            | SORT language_name
+            | INNER JOIN (FROM languages) ON language_code
+            | KEEP emp_no, language_name
+            | LIMIT 10
+            """, STAGES);
     }
 }

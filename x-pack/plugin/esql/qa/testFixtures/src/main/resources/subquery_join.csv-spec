@@ -827,6 +827,46 @@ emp_no:integer | first_name:keyword | language_name:keyword
 10001          | Georgi             | French
 ;
 
+innerJoinSubqueryAfterSort
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+// The LIMIT applies to the rows the join returns, so the left rows without a match don't count toward it.
+
+FROM employees
+| WHERE emp_no <= 10015
+| EVAL language_code = languages
+| SORT emp_no DESC
+| INNER JOIN (FROM languages_lookup) ON language_code
+| KEEP emp_no, language_code, language_name
+| LIMIT 3
+;
+
+emp_no:integer | language_code:integer | language_name:keyword
+10013          | 1                     | English
+10010          | 4                     | German
+10009          | 1                     | English
+;
+
+innerJoinSubqueryAfterSortOnShadowedColumn
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+// The SORT reads the left language_name, which the subquery's language_name replaces.
+
+FROM employees
+| WHERE emp_no <= 10010
+| EVAL language_code = languages, language_name = first_name
+| SORT language_name
+| INNER JOIN (FROM languages_lookup) ON language_code
+| KEEP emp_no, language_name
+| LIMIT 3
+;
+
+emp_no:integer | language_name:keyword
+10006          | Spanish
+10010          | German
+10001          | French
+;
+
 innerJoinSubqueryInsideLeftOuterJoinSubquery
 required_capability: join_on_subquery
 required_capability: inner_join_on_subquery

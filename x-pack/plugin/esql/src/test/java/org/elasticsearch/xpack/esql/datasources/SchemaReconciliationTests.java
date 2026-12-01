@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.WidenedColumn;
@@ -32,8 +33,10 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.not;
@@ -1632,11 +1635,22 @@ public class SchemaReconciliationTests extends ESTestCase {
         private final List<Attribute> schema;
         private final String sourceType;
         private final List<WidenedColumn> widenedColumns;
+        private final Map<String, Object> sourceMetadata;
 
         SimpleMetadata(List<Attribute> schema, String sourceType, List<WidenedColumn> widenedColumns) {
+            this(schema, sourceType, widenedColumns, Map.of());
+        }
+
+        SimpleMetadata(List<Attribute> schema, String sourceType, List<WidenedColumn> widenedColumns, Map<String, Object> sourceMetadata) {
             this.schema = schema;
             this.sourceType = sourceType;
             this.widenedColumns = widenedColumns;
+            this.sourceMetadata = sourceMetadata;
+        }
+
+        @Override
+        public Map<String, Object> sourceMetadata() {
+            return sourceMetadata;
         }
 
         @Override
@@ -1780,5 +1794,394 @@ public class SchemaReconciliationTests extends ESTestCase {
             )
         );
         assertThat(e.getMessage(), containsString("per-file read schemas"));
+    }
+
+    // === nested columns ===
+
+    private static final StoragePath F1 = StoragePath.of("s3://b/f1.parquet");
+    private static final StoragePath F2 = StoragePath.of("s3://b/f2.parquet");
+
+    private static NestedColumns.NestedColumn list(String path, Map<String, DataType> fields) {
+        return new NestedColumns.NestedColumn(path, fields, null);
+    }
+
+    private static NestedColumns.NestedColumn unreadableList(String path, String reason) {
+        return new NestedColumns.NestedColumn(path, Map.of(), reason);
+    }
+
+    /** A Parquet file's metadata as discovery leaves it: each list of structures one unsupported column, and described. */
+    private static SourceMetadata nestedMeta(List<Attribute> schema, NestedColumns.NestedColumn... nested) {
+        return new SimpleMetadata(schema, "parquet", List.of(), NestedColumns.of(List.of(nested)).writeTo(null));
+    }
+
+    private static List<Attribute> idAnd(String listPath) {
+        return List.of(attr("id", DataType.LONG), attr(listPath, DataType.UNSUPPORTED));
+    }
+
+    /** Runs {@code check} over the two files in listing order, then with the order swapped. */
+    private static void bothOrders(SourceMetadata first, SourceMetadata second, Consumer<Map<StoragePath, SourceMetadata>> check) {
+        check.accept(orderedMap(F1, first, F2, second));
+        check.accept(orderedMap(F2, second, F1, first));
+    }
+
+    private static NestedColumns strict(Map<StoragePath, SourceMetadata> files) {
+        return SchemaReconciliation.reconcileNestedStrict(files.keySet().iterator().next(), files);
+    }
+
+    private static NestedColumns union(Map<StoragePath, SourceMetadata> files, List<String> sink) {
+        return SchemaReconciliation.reconcileNestedUnionByName(files, sink::add, 1000);
+    }
+
+    private static String strictFailure(Map<StoragePath, SourceMetadata> files) {
+        return expectThrows(IllegalArgumentException.class, () -> strict(files)).getMessage();
+    }
+
+    private static String unionFailure(Map<StoragePath, SourceMetadata> files) {
+        return expectThrows(IllegalArgumentException.class, () -> union(files, new ArrayList<>())).getMessage();
+    }
+
+    private static final String UNION_HINT = "; set [schema_resolution] to [union_by_name] to merge schemas";
+
+    public void testNestedStrictAcceptsEqualDescriptions() {
+        NestedColumns.NestedColumn items = list("items", Map.of("qty", DataType.INTEGER, "sku", DataType.KEYWORD));
+        bothOrders(
+            nestedMeta(idAnd("items"), items),
+            nestedMeta(idAnd("items"), items),
+            files -> assertEquals(NestedColumns.of(List.of(items)), strict(files))
+        );
+    }
+
+    public void testNestedStrictAcceptsNoDescriptions() {
+        bothOrders(
+            meta(List.of(attr("id", DataType.LONG))),
+            meta(List.of(attr("id", DataType.LONG))),
+            files -> assertEquals(NestedColumns.NONE, strict(files))
+        );
+    }
+
+    /** Readability is what has to agree, not the words a reader used for why it cannot read a column. */
+    public void testNestedStrictAcceptsTwoUnreadableReasons() {
+        SourceMetadata first = nestedMeta(idAnd("items"), unreadableList("items", "one reason"));
+        SourceMetadata second = nestedMeta(idAnd("items"), unreadableList("items", "another reason"));
+        assertEquals(first.nestedColumns(), strict(orderedMap(F1, first, F2, second)));
+        assertEquals(second.nestedColumns(), strict(orderedMap(F2, second, F1, first)));
+    }
+
+    /** The other file reads the column as something this build does not describe, which union_by_name refuses too. */
+    public void testNestedStrictRejectsAListOnlyOneFileDescribes() {
+        bothOrders(nestedMeta(idAnd("answers"), list("answers", Map.of("ttl", DataType.LONG))), meta(idAnd("answers")), files -> {
+            String message = strictFailure(files);
+            assertEquals("[answers] is a list of structures in [f1.parquet] but not described as one in [f2.parquet]", message);
+            assertThat(message, not(containsString("union_by_name")));
+        });
+    }
+
+    public void testNestedStrictRejectsAFieldOnlyOneFileHas() {
+        SourceMetadata both = nestedMeta(idAnd("items"), list("items", Map.of("qty", DataType.INTEGER, "sku", DataType.KEYWORD)));
+        SourceMetadata qtyOnly = nestedMeta(idAnd("items"), list("items", Map.of("qty", DataType.INTEGER)));
+        assertEquals(
+            "nested field [items.sku] is [absent] in [f2.parquet], [keyword] in [f1.parquet]" + UNION_HINT,
+            strictFailure(orderedMap(F1, both, F2, qtyOnly))
+        );
+        assertEquals(
+            "nested field [items.sku] is [keyword] in [f1.parquet], [absent] in [f2.parquet]" + UNION_HINT,
+            strictFailure(orderedMap(F2, qtyOnly, F1, both))
+        );
+    }
+
+    /** {@code integer} and {@code long} widen under union_by_name; strict holds them to the same type, as it does columns. */
+    public void testNestedStrictRejectsAFieldTypeDifference() {
+        SourceMetadata ints = nestedMeta(idAnd("items"), list("items", Map.of("qty", DataType.INTEGER)));
+        SourceMetadata longs = nestedMeta(idAnd("items"), list("items", Map.of("qty", DataType.LONG)));
+        assertEquals(
+            "nested field [items.qty] is [long] in [f2.parquet], [integer] in [f1.parquet]" + UNION_HINT,
+            strictFailure(orderedMap(F1, ints, F2, longs))
+        );
+        assertEquals(
+            "nested field [items.qty] is [integer] in [f1.parquet], [long] in [f2.parquet]" + UNION_HINT,
+            strictFailure(orderedMap(F2, longs, F1, ints))
+        );
+    }
+
+    /** union_by_name fails the same pair, so the message does not point at it. */
+    public void testNestedStrictRejectsReadableAgainstUnreadable() {
+        bothOrders(
+            nestedMeta(idAnd("items"), list("items", Map.of("qty", DataType.INTEGER))),
+            nestedMeta(idAnd("items"), unreadableList("items", "too deep")),
+            files -> {
+                String message = strictFailure(files);
+                assertEquals("nested column [items] can be read in [f1.parquet] but not in [f2.parquet]: too deep", message);
+                assertThat(message, not(containsString("union_by_name")));
+            }
+        );
+    }
+
+    public void testNestedStrictRejectsAValueAgainstAStructure() {
+        bothOrders(
+            nestedMeta(idAnd("items"), list("items", Map.of("a", DataType.LONG))),
+            nestedMeta(idAnd("items"), list("items", Map.of("a.b", DataType.LONG))),
+            files -> {
+                String message = strictFailure(files);
+                assertEquals("nested field [items.a] is a value in [f1.parquet] and a structure in [f2.parquet]", message);
+                assertThat(message, not(containsString("union_by_name")));
+            }
+        );
+    }
+
+    public void testNestedStrictReportsTheFirstDifferenceInNameOrder() {
+        List<Attribute> schema = List.of(attr("a", DataType.UNSUPPORTED), attr("b", DataType.UNSUPPORTED));
+        SourceMetadata first = nestedMeta(
+            schema,
+            list("a", Map.of("x", DataType.LONG, "y", DataType.LONG)),
+            list("b", Map.of("x", DataType.LONG))
+        );
+        SourceMetadata second = nestedMeta(
+            schema,
+            list("a", Map.of("x", DataType.INTEGER, "y", DataType.INTEGER)),
+            list("b", Map.of("x", DataType.INTEGER))
+        );
+        assertThat(strictFailure(orderedMap(F1, first, F2, second)), containsString("nested field [a.x] is [integer] in [f2.parquet]"));
+    }
+
+    public void testNestedUnionUnitesFields() {
+        List<String> sink = new ArrayList<>();
+        NestedColumns united = union(
+            orderedMap(
+                F1,
+                nestedMeta(idAnd("items"), list("items", Map.of("qty", DataType.INTEGER))),
+                F2,
+                nestedMeta(idAnd("items"), list("items", Map.of("qty", DataType.INTEGER, "sku", DataType.KEYWORD)))
+            ),
+            sink
+        );
+        assertEquals(NestedColumns.of(List.of(list("items", Map.of("qty", DataType.INTEGER, "sku", DataType.KEYWORD)))), united);
+        assertThat(sink, empty());
+    }
+
+    public void testNestedUnionWidensWithoutAWarning() {
+        bothOrders(
+            nestedMeta(idAnd("items"), list("items", Map.of("n", DataType.INTEGER, "at", DataType.DATETIME))),
+            nestedMeta(idAnd("items"), list("items", Map.of("n", DataType.LONG, "at", DataType.DATE_NANOS))),
+            files -> {
+                List<String> sink = new ArrayList<>();
+                assertEquals(
+                    NestedColumns.of(List.of(list("items", Map.of("n", DataType.LONG, "at", DataType.DATE_NANOS)))),
+                    union(files, sink)
+                );
+                assertThat(sink, empty());
+            }
+        );
+    }
+
+    public void testNestedUnionWarnsOnLongAndDoubleAsAColumnDoes() {
+        SourceMetadata longs = nestedMeta(idAnd("items"), list("items", Map.of("price", DataType.LONG)));
+        SourceMetadata doubles = nestedMeta(idAnd("items"), list("items", Map.of("price", DataType.DOUBLE)));
+        String summary = "Nested fields mixing [long] and [double] across files are read as [double], losing precision above 2^53; "
+            + "set [schema_resolution] to [strict] to fail instead";
+        List<String> sink = new ArrayList<>();
+        assertEquals(
+            NestedColumns.of(List.of(list("items", Map.of("price", DataType.DOUBLE)))),
+            union(orderedMap(F1, longs, F2, doubles), sink)
+        );
+        assertEquals(List.of(summary, "nested field [items.price]: f1.parquet (long), f2.parquet (double); types [long, double]"), sink);
+        sink.clear();
+        union(orderedMap(F2, doubles, F1, longs), sink);
+        assertEquals(List.of(summary, "nested field [items.price]: f2.parquet (double), f1.parquet (long); types [double, long]"), sink);
+    }
+
+    /** Only structure is refused; a plain field's types widen as a column's do, keyword fallback included. */
+    public void testNestedUnionWidensFieldsWithNoCommonTypeToKeywordAsAColumnDoes() {
+        SourceMetadata longs = nestedMeta(idAnd("items"), list("items", Map.of("code", DataType.LONG)));
+        SourceMetadata keywords = nestedMeta(idAnd("items"), list("items", Map.of("code", DataType.KEYWORD)));
+        String summary = "Nested fields whose type differs between files are read as [keyword]; "
+            + "set [schema_resolution] to [strict] to fail instead";
+        List<String> sink = new ArrayList<>();
+        assertEquals(
+            NestedColumns.of(List.of(list("items", Map.of("code", DataType.KEYWORD)))),
+            union(orderedMap(F1, longs, F2, keywords), sink)
+        );
+        assertEquals(List.of(summary, "nested field [items.code]: f1.parquet (long), f2.parquet (keyword); types [long, keyword]"), sink);
+        sink.clear();
+        union(orderedMap(F2, keywords, F1, longs), sink);
+        assertEquals(List.of(summary, "nested field [items.code]: f2.parquet (keyword), f1.parquet (long); types [keyword, long]"), sink);
+    }
+
+    /**
+     * Each kind of change is listed under its own summary, a column's in the words main uses and a field's in its own, so a
+     * field read as a string is never listed as one that lost precision.
+     */
+    public void testNestedFieldWarningsHaveTheirOwnSummaries() {
+        List<Attribute> first = List.of(attr("a", DataType.LONG), attr("b", DataType.LONG), attr("items", DataType.UNSUPPORTED));
+        List<Attribute> second = List.of(attr("a", DataType.KEYWORD), attr("b", DataType.DOUBLE), attr("items", DataType.UNSUPPORTED));
+        Map<StoragePath, SourceMetadata> files = orderedMap(
+            F1,
+            nestedMeta(first, list("items", Map.of("x", DataType.LONG, "y", DataType.LONG))),
+            F2,
+            nestedMeta(second, list("items", Map.of("x", DataType.KEYWORD, "y", DataType.DOUBLE)))
+        );
+        List<String> sink = new ArrayList<>();
+        SchemaReconciliation.reconcileUnionByName(files, sink::add);
+        union(files, sink);
+        assertEquals(
+            List.of(
+                "Columns whose type differs between files are read as [keyword]; set [schema_resolution] to [strict] to fail instead",
+                "column [a]: f1.parquet (long), f2.parquet (keyword); types [long, keyword]",
+                "Columns mixing [long] and [double] across files are read as [double], losing precision above 2^53; "
+                    + "set [schema_resolution] to [strict] to fail instead",
+                "column [b]: f1.parquet (long), f2.parquet (double); types [long, double]",
+                "Nested fields whose type differs between files are read as [keyword]; set [schema_resolution] to [strict] to fail instead",
+                "nested field [items.x]: f1.parquet (long), f2.parquet (keyword); types [long, keyword]",
+                "Nested fields mixing [long] and [double] across files are read as [double], losing precision above 2^53; "
+                    + "set [schema_resolution] to [strict] to fail instead",
+                "nested field [items.y]: f1.parquet (long), f2.parquet (double); types [long, double]"
+            ),
+            sink
+        );
+    }
+
+    /** A file without the column has no row of it to disagree about. */
+    public void testNestedUnionKeepsAListAbsentFromAFile() {
+        NestedColumns.NestedColumn items = list("items", Map.of("qty", DataType.INTEGER));
+        bothOrders(
+            nestedMeta(idAnd("items"), items),
+            meta(List.of(attr("id", DataType.LONG))),
+            files -> assertEquals(NestedColumns.of(List.of(items)), union(files, new ArrayList<>()))
+        );
+    }
+
+    public void testNestedUnionKeepsAListUnreadableEverywhere() {
+        assertEquals(
+            NestedColumns.of(List.of(unreadableList("items", "first reason"))),
+            union(
+                orderedMap(
+                    F1,
+                    nestedMeta(idAnd("items"), unreadableList("items", "first reason")),
+                    F2,
+                    nestedMeta(idAnd("items"), unreadableList("items", "second reason"))
+                ),
+                new ArrayList<>()
+            )
+        );
+    }
+
+    public void testNestedUnionRejectsAnotherKindOfColumn() {
+        SourceMetadata described = nestedMeta(idAnd("items"), list("items", Map.of("qty", DataType.INTEGER)));
+        SourceMetadata plain = meta(List.of(attr("id", DataType.LONG), attr("items", DataType.LONG)));
+        assertEquals(
+            "[items] is a list of structures in [f1.parquet] but not described as one in [f2.parquet]",
+            unionFailure(orderedMap(F1, described, F2, plain))
+        );
+        assertEquals(
+            "[items] is a list of structures in [f1.parquet] but not described as one in [f2.parquet]",
+            unionFailure(orderedMap(F2, plain, F1, described))
+        );
+    }
+
+    public void testNestedUnionRejectsAStructReadAsColumns() {
+        bothOrders(
+            nestedMeta(idAnd("items"), list("items", Map.of("qty", DataType.INTEGER))),
+            meta(List.of(attr("id", DataType.LONG), attr("items.qty", DataType.INTEGER), attr("items.sku", DataType.KEYWORD))),
+            files -> assertEquals(
+                "[items] is a list of structures in [f1.parquet] but not described as one in [f2.parquet]",
+                unionFailure(files)
+            )
+        );
+    }
+
+    /** An unsupported column with no description: a list this build does not describe, which is not the same column. */
+    public void testNestedUnionRejectsAnUndescribedList() {
+        bothOrders(
+            nestedMeta(idAnd("items"), list("items", Map.of("qty", DataType.INTEGER))),
+            meta(idAnd("items")),
+            files -> assertEquals(
+                "[items] is a list of structures in [f1.parquet] but not described as one in [f2.parquet]",
+                unionFailure(files)
+            )
+        );
+    }
+
+    public void testNestedUnionRejectsReadableAgainstUnreadable() {
+        bothOrders(
+            nestedMeta(idAnd("items"), list("items", Map.of("qty", DataType.INTEGER))),
+            nestedMeta(idAnd("items"), unreadableList("items", "too deep")),
+            files -> assertEquals(
+                "nested column [items] can be read in [f1.parquet] but not in [f2.parquet]: too deep",
+                unionFailure(files)
+            )
+        );
+    }
+
+    /** Uniting by name alone would publish both {@code a} and {@code a.b}: a value and a structure under one name. */
+    public void testNestedUnionRejectsAValueAgainstAStructure() {
+        bothOrders(
+            nestedMeta(idAnd("items"), list("items", Map.of("a", DataType.LONG))),
+            nestedMeta(idAnd("items"), list("items", Map.of("a.b", DataType.LONG, "c", DataType.LONG))),
+            files -> assertEquals("nested field [items.a] is a value in [f1.parquet] and a structure in [f2.parquet]", unionFailure(files))
+        );
+    }
+
+    /** Each file is held to the cap when it is discovered; their union is held to it here, with the column union's error. */
+    public void testNestedUnionRejectsMoreFieldsThanTheCap() {
+        Map<StoragePath, SourceMetadata> files = orderedMap(
+            F1,
+            nestedMeta(idAnd("items"), list("items", Map.of("a", DataType.LONG, "b", DataType.LONG))),
+            F2,
+            nestedMeta(idAnd("items"), list("items", Map.of("c", DataType.LONG, "d", DataType.LONG)))
+        );
+        ExternalClientException e = expectThrows(
+            ExternalClientException.class,
+            () -> SchemaReconciliation.reconcileNestedUnionByName(files, w -> {}, 3)
+        );
+        assertThat(e.getMessage(), containsString("the union of the files' fields in nested column [items] has more than [3] fields"));
+        assertEquals(RestStatus.BAD_REQUEST, e.status());
+        assertEquals(4, SchemaReconciliation.reconcileNestedUnionByName(files, w -> {}, 4).get("items").leaves().size());
+    }
+
+    public void testNestedUnionReportsTheFirstDisagreementWhateverTheFileOrder() {
+        List<Attribute> schema = List.of(attr("a", DataType.UNSUPPORTED), attr("b", DataType.UNSUPPORTED));
+        StoragePath f3 = StoragePath.of("s3://b/f3.parquet");
+        Map<StoragePath, SourceMetadata> byFile = Map.of(
+            F1,
+            nestedMeta(schema, list("a", Map.of("x", DataType.LONG)), list("b", Map.of("x", DataType.LONG))),
+            F2,
+            nestedMeta(schema, list("a", Map.of("x", DataType.LONG)), unreadableList("b", "too deep")),
+            f3,
+            nestedMeta(schema, unreadableList("a", "too wide"), list("b", Map.of("x", DataType.LONG)))
+        );
+        List<List<StoragePath>> orders = List.of(
+            List.of(F1, F2, f3),
+            List.of(F1, f3, F2),
+            List.of(F2, F1, f3),
+            List.of(F2, f3, F1),
+            List.of(f3, F1, F2),
+            List.of(f3, F2, F1)
+        );
+        for (List<StoragePath> order : orders) {
+            Map<StoragePath, SourceMetadata> files = new LinkedHashMap<>();
+            order.forEach(f -> files.put(f, byFile.get(f)));
+            assertThat(order.toString(), unionFailure(files), containsString("nested column [a] can be read in ["));
+            assertThat(order.toString(), unionFailure(files), containsString("]: too wide"));
+        }
+    }
+
+    /** The column reconciliation is untouched by the files' descriptions: the nested ones are reconciled apart. */
+    public void testColumnReconciliationIgnoresNestedDescriptions() {
+        SourceMetadata described = nestedMeta(idAnd("items"), list("items", Map.of("qty", DataType.INTEGER)));
+        SourceMetadata other = nestedMeta(idAnd("items"), list("items", Map.of("qty", DataType.KEYWORD)));
+        Map<StoragePath, SourceMetadata> withRecords = orderedMap(F1, described, F2, other);
+        Map<StoragePath, SourceMetadata> without = orderedMap(F1, meta(idAnd("items")), F2, meta(idAnd("items")));
+
+        SchemaReconciliation.Result strictWith = SchemaReconciliation.reconcileStrict(F1, withRecords);
+        SchemaReconciliation.Result strictWithout = SchemaReconciliation.reconcileStrict(F1, without);
+        assertEqualsIgnoringIds(strictWithout.unifiedSchema().attributes(), strictWith.unifiedSchema().attributes());
+        assertEquals(strictWithout.perFileInfo().get(F2).mapping(), strictWith.perFileInfo().get(F2).mapping());
+
+        List<String> sinkWith = new ArrayList<>();
+        List<String> sinkWithout = new ArrayList<>();
+        SchemaReconciliation.Result unionWith = SchemaReconciliation.reconcileUnionByName(withRecords, sinkWith::add);
+        SchemaReconciliation.Result unionWithout = SchemaReconciliation.reconcileUnionByName(without, sinkWithout::add);
+        assertEqualsIgnoringIds(unionWithout.unifiedSchema().attributes(), unionWith.unifiedSchema().attributes());
+        assertEquals(unionWithout.perFileInfo().get(F2).mapping(), unionWith.perFileInfo().get(F2).mapping());
+        assertEquals(sinkWithout, sinkWith);
     }
 }

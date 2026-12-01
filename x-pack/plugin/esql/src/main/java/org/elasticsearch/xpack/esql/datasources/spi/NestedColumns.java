@@ -13,6 +13,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.function.Predicate;
 
 /**
  * The columns of a source that are nested: a list of structures, whose elements are a child relation of the source's rows,
@@ -62,6 +63,17 @@ public record NestedColumns(Map<String, NestedColumn> columns) {
     @Nullable
     public NestedColumn get(String path) {
         return columns.get(path);
+    }
+
+    /** These columns without the ones whose path {@code path} rejects; this record itself when it keeps them all. */
+    public NestedColumns retaining(Predicate<String> path) {
+        Map<String, NestedColumn> kept = new HashMap<>();
+        for (Map.Entry<String, NestedColumn> column : columns.entrySet()) {
+            if (path.test(column.getKey())) {
+                kept.put(column.getKey(), column.getValue());
+            }
+        }
+        return kept.size() == columns.size() ? this : new NestedColumns(kept);
     }
 
     /**

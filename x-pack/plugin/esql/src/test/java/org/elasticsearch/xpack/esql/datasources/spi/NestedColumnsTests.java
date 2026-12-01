@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -113,5 +114,16 @@ public class NestedColumnsTests extends ESTestCase {
     /** The key sits outside the statistics prefix, which multi-file merges strip from the anchor file's metadata. */
     public void testKeyIsNotAStatisticsKey() {
         assertFalse(NestedColumns.KEY.startsWith(SourceStatisticsSerializer.STATS_KEY_PREFIX));
+    }
+
+    public void testRetainingDropsOnlyTheRejectedPaths() {
+        NestedColumns kept = COLUMNS.retaining(path -> path.equals("hops") == false);
+        assertThat(kept.columns().keySet(), equalTo(Set.of("answers", "spans")));
+        assertThat(kept.get("answers"), equalTo(COLUMNS.get("answers")));
+        assertThat(COLUMNS.retaining(path -> false), equalTo(NestedColumns.NONE));
+    }
+
+    public void testRetainingEverythingReturnsTheSameRecord() {
+        assertSame(COLUMNS, COLUMNS.retaining(path -> true));
     }
 }

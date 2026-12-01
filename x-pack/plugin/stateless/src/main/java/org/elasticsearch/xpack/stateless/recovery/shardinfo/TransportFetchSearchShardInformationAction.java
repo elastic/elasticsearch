@@ -77,7 +77,15 @@ public class TransportFetchSearchShardInformationAction extends HandledTransport
     static final Response SHARD_HAS_MOVED_RESPONSE = new Response(-2);
 
     /// Before this version a positive value in a [Response] was a timestamp of the sending node's relative clock, which no other node
-    /// can use. Nodes on either side of this version can only share the non-positive values, i.e. not the time of the last search.
+    /// can use. Nodes on either side of this version therefore cannot share the time of the last search:
+    ///
+    /// - A positive value is written as 0 ("never searched") to older nodes, because they would read it as a timestamp of their own
+    ///   relative clock. So an older node does not learn about previous searches of a shard copy that is moving to it, and does not
+    ///   prefetch until it serves its first search.
+    /// - A positive value read from an older node only tells that the shard copy has been searched at some point. It is read as a
+    ///   search that has just happened, see `Response#readFrom`, so that shard copies moving off an older node during a rolling
+    ///   upgrade keep prefetching instead of silently stopping. The downside is that such a shard copy prefetches for up to
+    ///   `stateless.search.prefetch_commits.search_idle_time` (3 days by default) even if the older node was last searched long ago.
     static final TransportVersion SEARCH_SHARD_INFORMATION_ABSOLUTE_TIME = TransportVersion.fromName(
         "search_shard_information_absolute_time"
     );
@@ -163,7 +171,7 @@ public class TransportFetchSearchShardInformationAction extends HandledTransport
             TransportRequestOptions.timeout(TimeValue.THIRTY_SECONDS),
             new ActionListenerResponseHandler<>(
                 listener,
-                TransportFetchSearchShardInformationAction.Response::new,
+                in -> Response.readFrom(in, nowSupplier),
                 TransportResponseHandler.TRANSPORT_WORKER
             )
         );
@@ -282,13 +290,24 @@ public class TransportFetchSearchShardInformationAction extends HandledTransport
             this.lastSearcherAcquiredTime = lastSearcherAcquiredTime;
         }
 
-        public Response(StreamInput in) throws IOException {
+        /**
+         * Reads a response sent by another node.
+         * <p>
+         * There is deliberately no {@code Response(StreamInput)} constructor, so that every read goes through here and a positive value
+         * of a node that predates {@link TransportFetchSearchShardInformationAction#SEARCH_SHARD_INFORMATION_ABSOLUTE_TIME} cannot be
+         * mistaken for an epoch timestamp. Such a value is a timestamp of the sending node's relative clock, which is meaningless on
+         * this node. Still, a positive value means that the shard copy has been searched at some point, so it is read as a search that
+         * has just happened, as opposed to discarding it, which would turn prefetching off for the shard copy until it serves its first
+         * search. Zero and the negative markers carry the same meaning on all versions and are passed on as they are.
+         *
+         * @param absoluteNowSupplier the current time in milliseconds since the epoch, only used for values of older nodes
+         */
+        static Response readFrom(StreamInput in, LongSupplier absoluteNowSupplier) throws IOException {
             long value = in.readZLong();
             if (value > 0 && in.getTransportVersion().supports(SEARCH_SHARD_INFORMATION_ABSOLUTE_TIME) == false) {
-                // older nodes send a timestamp of their relative clock, which is meaningless on this node
-                value = 0;
+                value = absoluteNowSupplier.getAsLong();
             }
-            lastSearcherAcquiredTime = value;
+            return new Response(value);
         }
 
         public long getLastSearcherAcquiredTime() {

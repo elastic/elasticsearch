@@ -92,9 +92,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  * deployment. One call to {@link DesiredBalanceComputer#compute} runs until the desired balance has converged, so the score is the cost of
  * computing the whole drain, which is what a rollout of the cluster waits for.
  * <p>
- * The {@code layout} parameter describes the cluster. The default is a cluster of about 11,000 shards, and the extra layouts are about
- * 41,000 shards (the size of a large project), and the same cluster with every shard already moved, where the computation has nothing
- * to do.
+ * The {@code layout} parameter describes the cluster. The default is a cluster of about 5,700 shards, which drains in under a minute
+ * before the computation is optimised, so that the benchmark does not dominate the time of a run of all the nightly benchmarks. The extra
+ * layouts are about 11,000 shards (the previous default), about 41,000 shards (the size of a large project), and the same cluster with
+ * every shard already moved, where the computation has nothing to do.
  */
 @Fork(1)
 @Warmup(iterations = 2, time = 10)
@@ -115,10 +116,15 @@ public class DesiredBalanceDrainBenchmark {
         {
             // big indices| primaries per big index| small indices| primaries per small index| old index nodes| new index nodes|
             // old search nodes| new search nodes| percent already moved
-            "      20|  60|  1500|  3|  4|  4|  20|  20|  0" }
+            "      10|  60|   750|  3|  4|  4|  20|  20|  0" }
     )
-    @ExtraParam({ "      80| 100|  6457|  2|  7|  8|  45|  45|  0", "      80| 100|  6457|  2|  7|  8|  45|  45|  100" })
-    public String layout = "20|60|1500|3|4|4|20|20|0";
+    @ExtraParam(
+        {
+            "      20|  60|  1500|  3|  4|  4|  20|  20|  0",
+            "      80| 100|  6457|  2|  7|  8|  45|  45|  0",
+            "      80| 100|  6457|  2|  7|  8|  45|  45|  100" }
+    )
+    public String layout = "10|60|750|3|4|4|20|20|0";
 
     /**
      * The most iterations of the computation, enough for the drain to converge. Setup fails if the drain does not converge within it,

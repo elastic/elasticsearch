@@ -142,7 +142,7 @@ public class ILMDownsampleDisruptionIT extends DownsamplingIntegTestCase {
             }
         };
         setDownsampleIlmPolicy(config);
-        awaitParked(shards);
+        awaitParked(parked);
 
         final String master = internalCluster().getMasterName();
         if (randomBoolean()) {

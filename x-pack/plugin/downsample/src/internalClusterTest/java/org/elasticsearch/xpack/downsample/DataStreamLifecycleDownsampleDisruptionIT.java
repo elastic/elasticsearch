@@ -12,6 +12,7 @@ import org.elasticsearch.action.admin.indices.refresh.RefreshAction;
 import org.elasticsearch.action.admin.indices.rollover.RolloverAction;
 import org.elasticsearch.action.admin.indices.rollover.RolloverRequest;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
+import org.elasticsearch.action.datastreams.lifecycle.PutDataStreamLifecycleAction;
 import org.elasticsearch.action.downsample.DownsampleAction;
 import org.elasticsearch.action.downsample.DownsampleConfig;
 import org.elasticsearch.cluster.metadata.DataStreamLifecycle;
@@ -77,7 +78,7 @@ public class DataStreamLifecycleDownsampleDisruptionIT extends DownsamplingInteg
         startCluster(1);
         final int shards = between(1, 3);
         final DownsampleConfig config = new DownsampleConfig(new DateHistogramInterval("5m"), randomSamplingMethod());
-        final String sourceIndex = setupAndLoadDataStream(shards, between(0, 1), config, null);
+        final String sourceIndex = setupAndLoadDataStream(shards, between(0, 1), config);
         final String targetIndex = "downsample-5m-" + sourceIndex;
 
         DownsampleDisruptionPlugin.parkAll(DownsampleDisruptionPlugin.downsamplingShardTask(sourceIndex));
@@ -106,7 +107,7 @@ public class DataStreamLifecycleDownsampleDisruptionIT extends DownsamplingInteg
         startCluster(3);
         final int shards = between(1, 3);
         final DownsampleConfig config = new DownsampleConfig(new DateHistogramInterval("5m"), randomSamplingMethod());
-        final String sourceIndex = setupAndLoadDataStream(shards, between(0, 1), config, null);
+        final String sourceIndex = setupAndLoadDataStream(shards, between(0, 1), config);
         final String targetIndex = "downsample-5m-" + sourceIndex;
         final String referenceIndex = "reference-index";
 
@@ -148,19 +149,42 @@ public class DataStreamLifecycleDownsampleDisruptionIT extends DownsamplingInteg
         startCluster(1);
         final int shards = between(1, 3);
         final DownsampleConfig.SamplingMethod samplingMethod = randomSamplingMethod();
+        final DownsampleConfig firstRound = new DownsampleConfig(new DateHistogramInterval("5m"), samplingMethod);
         final DownsampleConfig config = new DownsampleConfig(new DateHistogramInterval("10m"), samplingMethod);
-        final String sourceIndex = setupAndLoadDataStream(
-            shards,
-            between(0, 1),
-            new DownsampleConfig(new DateHistogramInterval("5m"), samplingMethod),
-            new DataStreamLifecycle.DownsamplingRound(TimeValue.timeValueSeconds(10), config.getFixedInterval())
-        );
+        final String sourceIndex = setupAndLoadDataStream(shards, between(0, 1), firstRound);
         final String firstRoundIndex = "downsample-5m-" + sourceIndex;
         final String secondRoundIndex = "downsample-10m-" + sourceIndex;
 
         // The second round downsamples the first round's index, so this parks only the second round
         DownsampleDisruptionPlugin.parkAll(DownsampleDisruptionPlugin.downsamplingShardTask(firstRoundIndex));
         rollover();
+        logger.info("-> waiting for the first round to replace [{}] with [{}]", sourceIndex, firstRoundIndex);
+        assertBusy(() -> {
+            assertThat(getDataStreamBackingIndexNames(DATA_STREAM).get(0), equalTo(firstRoundIndex));
+            assertFalse(indexExists(sourceIndex));
+        }, 2, TimeUnit.MINUTES);
+
+        logger.info("-> adding the second round to the lifecycle");
+        final DataStreamLifecycle twoRounds = DataStreamLifecycle.dataLifecycleBuilder()
+            .downsamplingMethod(samplingMethod)
+            .downsamplingRounds(
+                List.of(
+                    new DataStreamLifecycle.DownsamplingRound(TimeValue.timeValueMillis(0), firstRound.getFixedInterval()),
+                    new DataStreamLifecycle.DownsamplingRound(TimeValue.timeValueSeconds(10), config.getFixedInterval())
+                )
+            )
+            .build();
+        assertAcked(
+            client().execute(
+                PutDataStreamLifecycleAction.INSTANCE,
+                new PutDataStreamLifecycleAction.Request(
+                    TEST_REQUEST_TIMEOUT,
+                    TEST_REQUEST_TIMEOUT,
+                    new String[] { DATA_STREAM },
+                    twoRounds
+                )
+            )
+        );
         awaitParked(shards);
         String referenceIndex = "reference-index";
         DownsampleDisruptionPlugin.stopParking();
@@ -175,7 +199,6 @@ public class DataStreamLifecycleDownsampleDisruptionIT extends DownsamplingInteg
 
         DownsampleDisruptionPlugin.release();
         assertDataStreamDownsampled(firstRoundIndex, secondRoundIndex, referenceIndex);
-        assertFalse(indexExists(sourceIndex));
     }
 
     private void startCluster(int masterNodes) {
@@ -186,22 +209,15 @@ public class DataStreamLifecycleDownsampleDisruptionIT extends DownsamplingInteg
     }
 
     /**
-     * Creates the data stream with a lifecycle that downsamples with {@code config} right after rollover, followed by
-     * {@code secondRound} if it is not null, and ingests the documents into its first backing index.
+     * Creates the data stream with a lifecycle that downsamples with {@code config} right after rollover and ingests the
+     * documents into its first backing index.
      *
      * @return the name of the first backing index, the one the data stream lifecycle downsamples after {@link #rollover()}
      */
-    private String setupAndLoadDataStream(
-        int shards,
-        int replicas,
-        DownsampleConfig config,
-        DataStreamLifecycle.DownsamplingRound secondRound
-    ) throws Exception {
-        final List<DataStreamLifecycle.DownsamplingRound> rounds = new ArrayList<>();
-        rounds.add(new DataStreamLifecycle.DownsamplingRound(TimeValue.timeValueMillis(0), config.getFixedInterval()));
-        if (secondRound != null) {
-            rounds.add(secondRound);
-        }
+    private String setupAndLoadDataStream(int shards, int replicas, DownsampleConfig config) throws Exception {
+        final List<DataStreamLifecycle.DownsamplingRound> rounds = List.of(
+            new DataStreamLifecycle.DownsamplingRound(TimeValue.timeValueMillis(0), config.getFixedInterval())
+        );
         final DataStreamLifecycle.Template lifecycle = DataStreamLifecycle.dataLifecycleBuilder()
             .downsamplingMethod(config.getSamplingMethod())
             .downsamplingRounds(rounds)

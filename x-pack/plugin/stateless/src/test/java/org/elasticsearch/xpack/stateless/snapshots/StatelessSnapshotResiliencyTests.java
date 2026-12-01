@@ -1020,22 +1020,6 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                                 throw new AssertionError("Engine is " + engineOrNull);
                             }
                         });
-                        translogReplicator.register(indexShard.shardId(), indexShard.getOperationPrimaryTerm(), seqNo -> {
-                            var engine = indexShard.getEngineOrNull();
-                            if (engine instanceof IndexEngine indexEngine) {
-                                indexEngine.objectStorePersistedSeqNoConsumer().accept(seqNo);
-                                try {
-                                    if (indexShard.routingEntry().state() != ShardRoutingState.INITIALIZING) {
-                                        indexShard.updateLocalCheckpointForShard(
-                                            indexShard.routingEntry().allocationId().getId(),
-                                            indexEngine.getPersistedLocalCheckpoint()
-                                        );
-                                    }
-                                } catch (Exception e) {
-                                    logger.debug(() -> "Failed to update local checkpoint", e);
-                                }
-                            }
-                        });
                         statelessCommitService.registerCommitNotificationSuccessListener(indexShard.shardId(), (gen) -> {
                             indexShard.withEngineOrNull(engine -> {
                                 if (engine instanceof IndexEngine e) {
@@ -1043,6 +1027,34 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                                 }
                                 return null;
                             });
+                        });
+                    }
+
+                    @Override
+                    public void beforeIndexShardRecovery(
+                        IndexShard indexShard,
+                        IndexSettings indexSettings,
+                        ActionListener<Void> listener
+                    ) {
+                        // Mirrors StatelessIndexNodeLifecycleListener, which registers with the translog replicator when recovery starts
+                        ActionListener.run(listener, l -> {
+                            translogReplicator.register(indexShard.shardId(), indexShard.getOperationPrimaryTerm(), seqNo -> {
+                                var engine = indexShard.getEngineOrNull();
+                                if (engine instanceof IndexEngine indexEngine) {
+                                    indexEngine.objectStorePersistedSeqNoConsumer().accept(seqNo);
+                                    try {
+                                        if (indexShard.routingEntry().state() != ShardRoutingState.INITIALIZING) {
+                                            indexShard.updateLocalCheckpointForShard(
+                                                indexShard.routingEntry().allocationId().getId(),
+                                                indexEngine.getPersistedLocalCheckpoint()
+                                            );
+                                        }
+                                    } catch (Exception e) {
+                                        logger.debug(() -> "Failed to update local checkpoint", e);
+                                    }
+                                }
+                            });
+                            l.onResponse(null);
                         });
                     }
 

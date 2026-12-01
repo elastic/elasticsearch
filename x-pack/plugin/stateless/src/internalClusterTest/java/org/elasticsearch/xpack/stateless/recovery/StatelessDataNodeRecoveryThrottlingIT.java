@@ -77,6 +77,7 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata.Type.SIGTERM;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.stateless.commits.HollowShardsService.STATELESS_HOLLOW_INDEX_SHARDS_ENABLED;
 import static org.elasticsearch.xpack.stateless.recovery.TransportStatelessPrimaryRelocationHandoffAction.PRIMARY_CONTEXT_HANDOFF_ACTION_NAME;
 import static org.hamcrest.Matchers.anEmptyMap;
@@ -718,6 +719,7 @@ public class StatelessDataNodeRecoveryThrottlingIT extends AbstractStatelessPlug
             Settings.builder()
                 .put(incomingDataNodeThrottlingSettings(1, 100, false))
                 .put(disableIndexingDiskAndMemoryControllersNodeSettings())
+                // Hollow shards recover without replaying the translog. Keep them disabled.
                 .put(STATELESS_HOLLOW_INDEX_SHARDS_ENABLED.getKey(), false)
                 .build()
         );
@@ -788,6 +790,63 @@ public class StatelessDataNodeRecoveryThrottlingIT extends AbstractStatelessPlug
         final var seqNoStats = findIndexShard(resolveIndex(queuedIndexName), 0).seqNoStats();
         assertThat(seqNoStats.getMaxSeqNo(), equalTo((long) docs - 1));
         assertThat(seqNoStats.getLocalCheckpoint(), equalTo((long) docs - 1));
+    }
+
+    public void testShardClosedWhileRecoveryQueuedNeverRegistersWithTranslogReplicator() throws Exception {
+        startMasterOnlyNode();
+        final var indexNode = startIndexNode(
+            Settings.builder()
+                .put(incomingDataNodeThrottlingSettings(1, 100, false))
+                .put(disableIndexingDiskAndMemoryControllersNodeSettings())
+                .build()
+        );
+        ensureStableCluster(2);
+
+        final var blockedIndexName = randomIndexName();
+        final var queuedIndexName = randomIndexName();
+        final var indexSettings = indexSettings(1, 0).build();
+        createIndex(blockedIndexName, indexSettings);
+        createIndex(queuedIndexName, indexSettings);
+        ensureGreen(blockedIndexName, queuedIndexName);
+        indexDocs(queuedIndexName, between(1, 10));
+
+        final var translogReplicator = getTranslogReplicator(indexNode);
+        final var queuedShardId = new ShardId(resolveIndex(queuedIndexName), 0);
+        assertTrue(translogReplicator.isRegistered(queuedShardId));
+
+        // Hold the recovery of one shard so that it keeps the only recovery slot of the index node
+        final var releaseBlockedRecovery = new SubscribableListener<Void>();
+        internalCluster().getInstance(MockIndexEventListener.TestEventListener.class, indexNode).setNewDelegate(new IndexEventListener() {
+            @Override
+            public void beforeIndexShardRecovery(IndexShard indexShard, IndexSettings indexSettings, ActionListener<Void> listener) {
+                if (indexShard.shardId().getIndexName().equals(blockedIndexName)) {
+                    releaseBlockedRecovery.addListener(listener);
+                } else {
+                    listener.onResponse(null);
+                }
+            }
+        });
+        try {
+            findIndexShard(resolveIndex(blockedIndexName), 0).failShard("failure", new Exception("boom"));
+            awaitRecoveryCountStats(Map.of(indexNode, stats -> stats.currentFromStore() == 1));
+            findIndexShard(resolveIndex(queuedIndexName), 0).failShard("failure", new Exception("boom"));
+            awaitRecoveryCountStats(Map.of(indexNode, stats -> stats.currentFromStore() == 1 && stats.currentFromStoreQueued() == 1));
+
+            // The previous copy unregistered when its store closed, and the recreated copy does not register while queued
+            assertFalse(translogReplicator.isRegistered(queuedShardId));
+
+            // Close the queued shard before its recovery starts
+            assertAcked(indicesAdmin().prepareDelete(queuedIndexName));
+            // The index node removes the index while applying the cluster state that deletes it
+            awaitClusterState(indexNode, state -> state.projectState().metadata().hasIndex(queuedShardId.getIndex()) == false);
+            assertFalse(translogReplicator.isRegistered(queuedShardId));
+        } finally {
+            releaseBlockedRecovery.onResponse(null);
+        }
+
+        ensureGreen(blockedIndexName);
+        assertTrue(translogReplicator.isRegistered(new ShardId(resolveIndex(blockedIndexName), 0)));
+        assertFalse(translogReplicator.isRegistered(queuedShardId));
     }
 
     private static String getNodeEphemeralId(String nodeName) {

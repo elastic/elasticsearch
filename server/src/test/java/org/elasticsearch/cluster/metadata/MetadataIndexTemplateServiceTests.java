@@ -28,7 +28,9 @@ import org.elasticsearch.env.Environment;
 import org.elasticsearch.health.node.selection.HealthNodeTaskExecutor;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexSettingProviders;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.mapper.MapperParsingException;
 import org.elasticsearch.indices.EmptySystemIndices;
 import org.elasticsearch.indices.IndexTemplateMissingException;
@@ -1527,6 +1529,157 @@ public class MetadataIndexTemplateServiceTests extends ESSingleNodeTestCase {
          * than the non-data-stream index template. So we expect no validation errors.
          */
         metadataIndexTemplateService.validateIndexTemplateV2(project, dataStreamTemplateName, mediumPriorityDataStreamTemplate);
+    }
+
+    /**
+     * A data stream template for the slice tests below.
+     *
+     * @param sliceEnabled value of {@code index.slice.enabled}, or {@code null} to leave the setting out of the template
+     */
+    private static ComposableIndexTemplate sliceDataStreamTemplate(List<String> patterns, long priority, Boolean sliceEnabled) {
+        final Settings.Builder settings = Settings.builder();
+        if (sliceEnabled != null) {
+            settings.put(IndexSettings.SLICE_ENABLED.getKey(), sliceEnabled);
+        }
+        return ComposableIndexTemplate.builder()
+            .indexPatterns(patterns)
+            .priority(priority)
+            .template(Template.builder().settings(settings))
+            .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate(false, true))
+            .build();
+    }
+
+    /**
+     * Adds a data stream with a single backing index to the builder.
+     *
+     * @param writeIndexSliceEnabled value of {@code index.slice.enabled} on the backing index, or {@code null} to add the data stream
+     *                               without the metadata of its backing index
+     */
+    private static ProjectMetadata.Builder putSliceDataStream(
+        ProjectMetadata.Builder builder,
+        String name,
+        Boolean writeIndexSliceEnabled
+    ) {
+        final String backingIndexName = ".ds-" + name + "-000001";
+        final String backingIndexUuid = name + "-uuid";
+        builder.put(
+            DataStream.builder(name, List.of(new Index(backingIndexName, backingIndexUuid)))
+                .setGeneration(1)
+                .setAllowCustomRouting(true)
+                .build()
+        );
+        if (writeIndexSliceEnabled != null) {
+            builder.put(
+                IndexMetadata.builder(backingIndexName)
+                    .settings(
+                        indexSettings(IndexVersion.current(), 1, 0).put(IndexMetadata.SETTING_INDEX_UUID, backingIndexUuid)
+                            .put(IndexMetadata.SETTING_INDEX_HIDDEN, true)
+                            .put(IndexSettings.SLICE_ENABLED.getKey(), writeIndexSliceEnabled)
+                    )
+            );
+        }
+        return builder;
+    }
+
+    /**
+     * A data stream whose write index disagrees with its template (possible after a snapshot restore) can be brought back in line: the
+     * template change that makes the template agree with the write index is accepted, and so is an edit that leaves the setting alone.
+     */
+    public void testSliceTemplateChangeAcceptedWhenItMatchesTheWriteIndex() throws Exception {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        final MetadataIndexTemplateService service = getMetadataIndexTemplateService();
+        final ProjectMetadata project = putSliceDataStream(
+            ProjectMetadata.builder(randomProjectIdOrDefault())
+                .indexTemplates(Map.of("slice-template", sliceDataStreamTemplate(List.of("slice-*"), 100L, false))),
+            "slice-ds",
+            true
+        ).build();
+
+        final ComposableIndexTemplate unrelatedEdit = sliceDataStreamTemplate(List.of("slice-*"), 150L, false);
+        ProjectMetadata updated = service.addIndexTemplateV2(project, false, "slice-template", unrelatedEdit);
+        assertThat(updated.templatesV2().get("slice-template").priorityOrZero(), equalTo(150L));
+
+        updated = service.addIndexTemplateV2(project, false, "slice-template", sliceDataStreamTemplate(List.of("slice-*"), 100L, true));
+        assertThat(IndexSettings.SLICE_ENABLED.get(MetadataIndexTemplateService.resolveSettings(updated, "slice-template")), equalTo(true));
+    }
+
+    /**
+     * Without any template that sets {@code index.slice.enabled} the check does nothing, also for a slice-enabled data stream.
+     */
+    public void testTemplateChangeAcceptedWhenNoTemplateSetsSliceEnabled() throws Exception {
+        final MetadataIndexTemplateService service = getMetadataIndexTemplateService();
+        final ProjectMetadata project = putSliceDataStream(
+            ProjectMetadata.builder(randomProjectIdOrDefault())
+                .indexTemplates(Map.of("slice-template", sliceDataStreamTemplate(List.of("slice-*"), 100L, null))),
+            "slice-ds",
+            true
+        ).build();
+
+        final ProjectMetadata updated = service.addIndexTemplateV2(
+            project,
+            false,
+            "slice-template",
+            sliceDataStreamTemplate(List.of("slice-*"), 150L, null)
+        );
+        assertThat(updated.templatesV2().get("slice-template").priorityOrZero(), equalTo(150L));
+    }
+
+    /**
+     * A data stream whose write index is missing from the metadata has nothing to compare against and is skipped.
+     */
+    public void testSliceTemplateChangeSkipsDataStreamWithoutWriteIndexMetadata() throws Exception {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        final MetadataIndexTemplateService service = getMetadataIndexTemplateService();
+        final ProjectMetadata project = putSliceDataStream(
+            ProjectMetadata.builder(randomProjectIdOrDefault())
+                .indexTemplates(Map.of("slice-template", sliceDataStreamTemplate(List.of("slice-*"), 100L, true))),
+            "slice-ds",
+            null
+        ).build();
+
+        final ProjectMetadata updated = service.addIndexTemplateV2(
+            project,
+            false,
+            "slice-template",
+            sliceDataStreamTemplate(List.of("slice-*"), 100L, false)
+        );
+        assertThat(
+            IndexSettings.SLICE_ENABLED.get(MetadataIndexTemplateService.resolveSettings(updated, "slice-template")),
+            equalTo(false)
+        );
+    }
+
+    /**
+     * One template change can move data streams in both directions; the error reports each direction with its data streams.
+     */
+    public void testSliceTemplateChangeReportsBothDirections() throws Exception {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        final MetadataIndexTemplateService service = getMetadataIndexTemplateService();
+        final ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault())
+            .indexTemplates(
+                Map.of(
+                    "fallback",
+                    sliceDataStreamTemplate(List.of("sliced-*", "plain-*"), 100L, false),
+                    "winner",
+                    sliceDataStreamTemplate(List.of("sliced-*"), 200L, true)
+                )
+            );
+        putSliceDataStream(builder, "sliced-ds", true);
+        putSliceDataStream(builder, "plain-ds", false);
+        final ProjectMetadata project = builder.build();
+
+        // moving the winner to the other pattern hands sliced-ds to the fallback and takes plain-ds over
+        final IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> service.addIndexTemplateV2(project, false, "winner", sliceDataStreamTemplate(List.of("plain-*"), 200L, true))
+        );
+        assertThat(
+            e.getMessage(),
+            containsString(
+                "composable template [winner] would change [index.slice.enabled] "
+                    + "to [false] for data streams [sliced-ds] and to [true] for data streams [plain-ds]"
+            )
+        );
     }
 
     private ProjectMetadata addComponentTemplate(

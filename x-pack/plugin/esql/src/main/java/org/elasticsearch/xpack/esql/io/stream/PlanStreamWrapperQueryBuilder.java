@@ -72,11 +72,7 @@ public class PlanStreamWrapperQueryBuilder implements QueryBuilder {
 
     @Override
     public Query toQuery(SearchExecutionContext context, MaxClauseCountQueryVisitor visitor) throws IOException {
-        Query query = next.toQuery(context, visitor);
-        if (query != null) {
-            query.visit(visitor);
-        }
-        return query;
+        return next.toQuery(context, visitor);
     }
 
     @Override

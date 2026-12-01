@@ -49,6 +49,26 @@ public class FillNullTests extends ESTestCase {
         return new LocalRelation(Source.EMPTY, output, EmptyLocalSupplier.EMPTY);
     }
 
+    /** A union of one branch, as the child that makes the attributes of {@code output} the ones a union produces. */
+    private static UnionAll unionWith(List<Attribute> output) {
+        return new UnionAll(Source.EMPTY, List.of(childWith(output)), output);
+    }
+
+    /** A union of the given branches, whose output is the reference attributes {@code output} that a union turns its columns into. */
+    private static UnionAll unionOf(List<Attribute> output, LogicalPlan... branches) {
+        return new UnionAll(Source.EMPTY, List.of(branches), output);
+    }
+
+    /** A branch with a column that holds nothing but nulls, as the alignment of a union makes it, or as {@code EVAL x = null} does. */
+    private static Eval withNullColumn(LogicalPlan branch, String name) {
+        return new Eval(Source.EMPTY, branch, List.of(new Alias(Source.EMPTY, name, new Literal(Source.EMPTY, null, DataType.KEYWORD))));
+    }
+
+    /** A branch with a column that the query computes from another one, so it is not known to be null. */
+    private static Eval withComputedColumn(LogicalPlan branch, String name, Attribute from) {
+        return new Eval(Source.EMPTY, branch, List.of(new Alias(Source.EMPTY, name, from)));
+    }
+
     private static FillNull allFields(List<Attribute> childOutput) {
         return new FillNull(Source.EMPTY, childWith(childOutput), null, List.of());
     }
@@ -121,6 +141,99 @@ public class FillNullTests extends ESTestCase {
 
         assertEquals("only the numeric and string columns should be filled", Set.of("i", "s"), filledNames(materialized));
         assertTrue("the fill alias wraps a COALESCE", aliasFor(materialized, "i").child() instanceof Coalesce);
+    }
+
+    /**
+     * A {@code *} leaves alone every column whose name starts with an underscore, by that name alone: a metadata column that a union or
+     * a {@code FORK} turned into a reference attribute cannot be told from one that the query made, and the name is what is left.
+     * Neither form of {@code *} reports such a column as left unchanged, since it was never in scope.
+     */
+    public void testAllColumnsLeaveAColumnWithAnUnderscoreNameAlone() {
+        for (String name : List.of("_index", "_id", "_score", "_foo", "_")) {
+            Attribute underscore = new ReferenceAttribute(Source.EMPTY, name, DataType.KEYWORD);
+            Attribute k = getFieldAttribute("k", DataType.KEYWORD);
+            List<Attribute> output = List.of(underscore, k);
+
+            FillNull defaults = materialize(allFields(output), output, TEST_CFG);
+            assertEquals(Set.of("k"), filledNames(defaults));
+            assertEquals("a column left alone is not reported either", Set.of(), unfillableNames(defaults));
+
+            FillNull value = new FillNull(Source.EMPTY, childWith(output), keyword("x"), List.of()).withConfiguration(TEST_CFG);
+            assertEquals(Set.of("k"), filledNames(value));
+        }
+    }
+
+    /**
+     * Where the column comes from does not matter, also through merges: whether a branch holds it as metadata, as nulls or computes it,
+     * and however deep the unions are nested, a {@code *} leaves it alone.
+     */
+    public void testAllColumnsLeaveAColumnWithAnUnderscoreNameAloneWhateverTheBranchesHold() {
+        for (String name : List.of("_index", "_score", "_foo")) {
+            Attribute metadata = new MetadataAttribute(Source.EMPTY, name, DataType.KEYWORD, false);
+            Attribute k = getFieldAttribute("k", DataType.KEYWORD);
+            Attribute merged = new ReferenceAttribute(Source.EMPTY, name, DataType.KEYWORD);
+            List<Attribute> output = List.of(merged, k);
+            LogicalPlan live = childWith(List.of(metadata, k));
+            LogicalPlan nulls = withNullColumn(childWith(List.of(k)), name);
+            LogicalPlan computed = withComputedColumn(childWith(List.of(k)), name, k);
+
+            for (UnionAll union : List.of(
+                unionOf(output, live),
+                unionOf(output, nulls),
+                unionOf(output, computed),
+                unionOf(output, live, nulls),
+                unionOf(output, computed, nulls),
+                unionOf(output, computed, live)
+            )) {
+                FillNull fill = allFields(output).replaceChild(union).withConfiguration(TEST_CFG);
+                assertEquals(Set.of("k"), filledNames(fill));
+            }
+
+            LogicalPlan nested = computed;
+            Attribute outer = merged;
+            for (int depth = 0; depth < 40; depth++) {
+                outer = new ReferenceAttribute(Source.EMPTY, name, DataType.KEYWORD);
+                nested = unionOf(List.of(outer, k), nested, nulls);
+            }
+            FillNull deep = allFields(List.of(outer, k)).replaceChild(nested).withConfiguration(TEST_CFG);
+            assertEquals(Set.of("k"), filledNames(deep));
+        }
+    }
+
+    public void testNamedReferenceWithAMetadataNameIsFilled() {
+        Attribute metadata = new ReferenceAttribute(Source.EMPTY, "_index", DataType.KEYWORD);
+        Attribute other = getFieldAttribute("k", DataType.KEYWORD);
+        List<Attribute> output = List.of(metadata, other);
+        for (List<NamedExpression> targets : List.of(List.<NamedExpression>of(metadata), List.<NamedExpression>of(other, metadata))) {
+            FillNull fillNull = new FillNull(Source.EMPTY, unionWith(output), keyword("x"), targets).withConfiguration(TEST_CFG);
+            assertTrue("naming _index fills it", filledNames(fillNull).contains("_index"));
+        }
+    }
+
+    /** A column with an underscore name that is named is filled, alone or next to a {@code *}, as a metadata one is. */
+    public void testNamedColumnWithAnUnderscoreNameIsFilled() {
+        Attribute underscore = new ReferenceAttribute(Source.EMPTY, "_foo", DataType.KEYWORD);
+        Attribute k = getFieldAttribute("k", DataType.KEYWORD);
+        List<Attribute> output = List.of(underscore, k);
+        FillNull named = new FillNull(Source.EMPTY, childWith(output), keyword("x"), List.<NamedExpression>of(underscore))
+            .withConfiguration(TEST_CFG);
+        assertEquals(Set.of("_foo"), filledNames(named));
+    }
+
+    /**
+     * Columns that a wildcard pattern matched, which the targets are by the time {@link FillNull} sees them, are in scope, as naming
+     * them is, whatever their name starts with. That the pattern expands to them is covered by
+     * {@code fillNullPatternMatchingSeveralUnderscoreColumnsFillsThem} in {@code fillnull.csv-spec}.
+     */
+    public void testPatternMatchingColumnsWithAnUnderscoreNameFillsThem() {
+        Attribute foo = new ReferenceAttribute(Source.EMPTY, "_foo", DataType.KEYWORD);
+        Attribute fox = new ReferenceAttribute(Source.EMPTY, "_fox", DataType.KEYWORD);
+        Attribute k = getFieldAttribute("k", DataType.KEYWORD);
+        List<Attribute> output = List.of(foo, fox, k);
+        FillNull pattern = new FillNull(Source.EMPTY, childWith(output), keyword("x"), startingWith("_fo", output)).withConfiguration(
+            TEST_CFG
+        );
+        assertEquals(Set.of("_foo", "_fox"), filledNames(pattern));
     }
 
     /**

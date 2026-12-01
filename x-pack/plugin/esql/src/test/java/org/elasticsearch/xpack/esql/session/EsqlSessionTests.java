@@ -41,6 +41,7 @@ import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.DatasetClosedException;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
@@ -88,7 +89,7 @@ import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
-import org.elasticsearch.xpack.esql.plan.logical.join.AbstractSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
 
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -1735,6 +1736,59 @@ public class EsqlSessionTests extends ESTestCase {
         return composed;
     }
 
+    /** A refusal for a closed dataset flags the query as an external-source one, so its failure is metered, and still fails it. */
+    public void testClosedDatasetRefusalFlagsTheQueryAsExternalSource() {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        ActionListener<String> listener = EsqlSession.markExternalSourceOnClosedRefusal(
+            ActionListener.wrap(r -> fail("no response expected"), failure::set),
+            executionInfo
+        );
+
+        Exception refusal = new DatasetClosedException("logs");
+        listener.onFailure(refusal);
+
+        assertTrue(executionInfo.externalSource());
+        assertThat(failure.get(), sameInstance(refusal));
+    }
+
+    public void testOtherFailuresAreNotFlaggedAsExternalSource() {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        ActionListener<String> listener = EsqlSession.markExternalSourceOnClosedRefusal(
+            ActionListener.wrap(r -> fail("no response expected"), failure::set),
+            executionInfo
+        );
+
+        Exception other = new IllegalStateException("boom");
+        listener.onFailure(other);
+
+        assertFalse(executionInfo.externalSource());
+        assertThat(failure.get(), sameInstance(other));
+    }
+
+    /** A response handler that throws must not complete the listener a second time, with a failure. */
+    public void testAThrowingResponseHandlerDoesNotCompleteTheListenerTwice() {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        AtomicInteger failures = new AtomicInteger();
+        ActionListener<String> throwing = new ActionListener<>() {
+            @Override
+            public void onResponse(String response) {
+                throw new IllegalStateException("response handler failed");
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                failures.incrementAndGet();
+            }
+        };
+
+        ActionListener<String> listener = EsqlSession.markExternalSourceOnClosedRefusal(throwing, executionInfo);
+
+        expectThrows(IllegalStateException.class, () -> listener.onResponse("ok"));
+        assertThat(failures.get(), equalTo(0));
+    }
+
     // -- maxIndexedValues: how long a terms query the indices an IN subquery reads accept --
 
     public void testMaxIndexedValuesIsTheSmallestMaxTermsCountOfTheLocalIndices() {
@@ -1791,7 +1845,7 @@ public class EsqlSessionTests extends ESTestCase {
      * planner cannot see which fields those are, so the limit is capped at the default. A lower known limit still applies.
      */
     public void testMaxIndexedValuesIsCappedAtTheDefaultWhenExpensiveQueriesAreNotAllowed() {
-        int defaultLimit = AbstractSubqueryJoin.DEFAULT_FILTER_PATH_MAX_VALUES;
+        int defaultLimit = AbstractInSubqueryJoin.DEFAULT_FILTER_PATH_MAX_VALUES;
         ProjectMetadata metadata = projectWithMaxTermsCount(Map.of("wide", 5_000, "narrow", 50));
         EsRelation wide = relationOver(Map.of("", List.of("wide")));
         EsRelation narrow = relationOver(Map.of("", List.of("narrow")));

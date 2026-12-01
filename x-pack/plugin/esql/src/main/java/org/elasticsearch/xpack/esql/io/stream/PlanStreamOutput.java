@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.io.stream;
 
-import com.carrotsearch.hppc.ObjectIntHashMap;
 import com.carrotsearch.hppc.ObjectIntIdentityHashMap;
 
 import org.elasticsearch.TransportVersion;
@@ -29,6 +28,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Map;
 
@@ -61,7 +61,7 @@ public final class PlanStreamOutput extends StreamOutput {
      * in addition, multiple Attributes can share the same parent field.
      * This cache allows to send each attribute only once; from the second occurrence, only an id will be sent
      * <p>
-     *     This and the other id caches map to primitive ints because plans for wide mappings cache hundreds of
+     *     This and the {@link EsField} cache map to primitive ints because plans for wide mappings cache hundreds of
      *     thousands of entries, and boxed ids and per-entry map nodes would cost about as much heap as the
      *     serialized plan itself.
      * </p>
@@ -73,7 +73,12 @@ public final class PlanStreamOutput extends StreamOutput {
      */
     protected final ObjectIntIdentityHashMap<EsField> cachedEsFields = new ObjectIntIdentityHashMap<>();
 
-    protected final ObjectIntHashMap<String> stringCache = new ObjectIntHashMap<>();
+    /**
+     * Cache for strings. Unlike the identity caches above this one hashes its keys, and many of those keys are field names
+     * chosen by users. It stays a {@link HashMap} because that degrades gracefully when many keys share a hash code, where an
+     * open addressing map would probe linearly through all of them on every write.
+     */
+    protected final Map<String, Integer> stringCache = new HashMap<>();
 
     /**
      * Returned by the id caches for entries that have not been cached. Real ids are never negative.
@@ -124,10 +129,13 @@ public final class PlanStreamOutput extends StreamOutput {
 
     @Override
     public void close() throws IOException {
-        delegate.close();
-        stringCache.release();
-        cachedEsFields.release();
-        cachedAttributes.release();
+        try {
+            delegate.close();
+        } finally {
+            stringCache.clear();
+            cachedEsFields.release();
+            cachedAttributes.release();
+        }
     }
 
     @Override
@@ -250,12 +258,12 @@ public final class PlanStreamOutput extends StreamOutput {
      * Values serialized with this method have to be deserialized with {@link PlanStreamInput#readCachedString()}
      */
     public void writeCachedString(String string) throws IOException {
-        int cacheId = stringCache.getOrDefault(string, NOT_CACHED);
-        if (cacheId != NOT_CACHED) {
-            writeZLong(cacheId);
+        Integer cached = stringCache.get(string);
+        if (cached != null) {
+            writeZLong(cached);
             return;
         }
-        cacheId = stringCache.size();
+        int cacheId = stringCache.size();
         if (cacheId >= maxSerializedAttributes) {
             throw new InvalidArgumentException("Limit of the number of serialized strings exceeded [{}]", maxSerializedAttributes);
         }

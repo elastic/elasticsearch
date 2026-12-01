@@ -230,6 +230,11 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
     /**
      * Writes the name of this attribute. If it is {@code parentName + "." + leafName} then only the leaf name is sent, see
      * {@link #ESQL_FIELD_ATTRIBUTE_NAME_WITHOUT_PARENT}. Attributes without a parent are written exactly as before.
+     * <p>
+     *     A field that has subfields, like a {@code text} field with a {@code keyword} subfield, still sends its whole name.
+     *     That name is the parent name of the attributes for its subfields, so sending it through the string cache means it
+     *     is written once and both sides keep a single copy of it.
+     * </p>
      */
     private void writeName(PlanStreamOutput out) throws IOException {
         String name = name();
@@ -238,7 +243,10 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
             return;
         }
         int leafStart = parentName.length() + 1;
-        boolean underParent = name.length() > leafStart && name.charAt(leafStart - 1) == '.' && name.startsWith(parentName);
+        boolean underParent = field.getProperties().isEmpty()
+            && name.length() > leafStart
+            && name.charAt(leafStart - 1) == '.'
+            && name.startsWith(parentName);
         out.writeBoolean(underParent);
         if (underParent == false) {
             out.writeCachedString(name);

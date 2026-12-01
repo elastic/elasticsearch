@@ -10,22 +10,30 @@ package org.elasticsearch.xpack.esql.expression.function;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.test.TransportVersionUtils;
+import org.elasticsearch.xpack.esql.SerializationTestUtils;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.TimeSeriesMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.expression.AbstractNamedExpressionSerializationTests;
+import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.core.type.DataType.isRepresentableInExpression;
 import static org.elasticsearch.xpack.esql.type.EsFieldTestUtils.randomSerializableEsField;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class FieldAttributeTests extends AbstractNamedExpressionSerializationTests<FieldAttribute> {
     public static FieldAttribute createFieldAttribute(int maxDepth, boolean onlyRepresentable) {
@@ -128,6 +136,75 @@ public class FieldAttributeTests extends AbstractNamedExpressionSerializationTes
         long flag = 1;
         long fieldNameAndLength = "leaf".length() + 1;
         assertThat(saved, equalTo(parentPathAndDot - flag + fieldNameAndLength));
+    }
+
+    /**
+     * {@code _timeseries} is recognized by the full name of the attribute, so the reader has to look at the name after it has
+     * put the parent back. With a parent, a name of exactly {@code _timeseries} is not under that parent and must stay a
+     * {@link TimeSeriesMetadataAttribute}, while {@code parent._timeseries} is sent as a leaf of {@code _timeseries} and must
+     * come back as a plain {@link FieldAttribute}.
+     */
+    public void testTimeSeriesNameWithParentRoundTrips() throws IOException {
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(FieldAttribute.ESQL_FIELD_ATTRIBUTE_NAME_WITHOUT_PARENT);
+        Set<String> excludedFields = Set.of("host", "pod");
+        TimeSeriesMetadataAttribute timeSeries = new TimeSeriesMetadataAttribute(
+            Source.EMPTY,
+            "x",
+            null,
+            MetadataAttribute.TIMESERIES,
+            FieldAttribute.timeSeriesField(),
+            Nullability.TRUE,
+            new NameId(),
+            false,
+            excludedFields
+        );
+        FieldAttribute underParent = new FieldAttribute(
+            Source.EMPTY,
+            "x",
+            null,
+            "x." + MetadataAttribute.TIMESERIES,
+            FieldAttribute.timeSeriesField()
+        );
+        for (TransportVersion version : List.of(TransportVersion.current(), before)) {
+            FieldAttribute timeSeriesCopy = copyInstance(timeSeries, version);
+            assertThat(timeSeriesCopy, instanceOf(TimeSeriesMetadataAttribute.class));
+            assertThat(((TimeSeriesMetadataAttribute) timeSeriesCopy).excludedFields(), equalTo(excludedFields));
+            assertThat(timeSeriesCopy, equalTo(timeSeries));
+
+            FieldAttribute underParentCopy = copyInstance(underParent, version);
+            assertThat(underParentCopy.getClass(), equalTo(FieldAttribute.class));
+            assertThat(underParentCopy.name(), equalTo("x." + MetadataAttribute.TIMESERIES));
+            assertThat(underParentCopy, equalTo(underParent));
+        }
+    }
+
+    /**
+     * A field with subfields sends its whole name, because that name is the parent name of its subfields. Both go through the
+     * string cache, so the reader ends up with one copy of the string instead of one per attribute.
+     */
+    public void testFieldWithSubfieldsSharesNameWithItsSubfields() throws IOException {
+        EsField keyword = new EsField("keyword", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+        EsField title = new EsField("title", DataType.TEXT, Map.of("keyword", keyword), false, EsField.TimeSeriesFieldType.NONE);
+        FieldAttribute titleAttribute = new FieldAttribute(Source.EMPTY, "obj", null, "obj.title", title);
+        FieldAttribute keywordAttribute = new FieldAttribute(Source.EMPTY, "obj.title", null, "obj.title.keyword", keyword);
+        try (BytesStreamOutput out = new BytesStreamOutput(); PlanStreamOutput planOut = new PlanStreamOutput(out, configuration())) {
+            planOut.writeNamedWriteable(titleAttribute);
+            planOut.writeNamedWriteable(keywordAttribute);
+            try (
+                PlanStreamInput in = new PlanStreamInput(
+                    out.bytes().streamInput(),
+                    getNamedWriteableRegistry(),
+                    configuration(),
+                    new SerializationTestUtils.TestNameIdMapper()
+                )
+            ) {
+                FieldAttribute titleCopy = (FieldAttribute) in.readNamedWriteable(Attribute.class);
+                FieldAttribute keywordCopy = (FieldAttribute) in.readNamedWriteable(Attribute.class);
+                assertThat(titleCopy, equalTo(titleAttribute));
+                assertThat(keywordCopy, equalTo(keywordAttribute));
+                assertThat(keywordCopy.parentName(), sameInstance(titleCopy.name()));
+            }
+        }
     }
 
     private static FieldAttribute keywordAttribute(String parentName, String name, String fieldName) {

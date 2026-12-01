@@ -164,6 +164,7 @@ import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * Tests for {@link ExternalSourceResolver} multi-file schema resolution behavior.
@@ -1171,6 +1172,29 @@ public class ExternalSourceResolverTests extends ESTestCase {
         expectThrows(Exception.class, () -> resolveResourceWithConfig(FOLDER, schemas, listingsByPrefix, Map.of()));
         expectThrows(Exception.class, () -> resolveResourceWithConfig(FOLDER, schemas, listingsByPrefix, Map.of("format", "iceberg")));
         assertEquals("with no file format the folder is never listed", 0, listings.get());
+    }
+
+    /**
+     * The suffixes a folder keeps follow what the reader can open: every extension bare, and with a compression extension
+     * only for a reader that reads a whole-file compressed object. A footer-based format cannot, so its compressed
+     * variant is skipped instead of failing the query.
+     */
+    public void testFolderFormatSuffixesFollowWholeFileCompressionSupport() {
+        Set<String> codecs = Set.of(".gz", ".zst");
+        FormatReader sequential = mock(FormatReader.class);
+        when(sequential.fileExtensions()).thenReturn(List.of(".NDJSON", "jsonl"));
+        when(sequential.supportsWholeFileCompression()).thenReturn(true);
+        FormatReader footerBased = mock(FormatReader.class);
+        when(footerBased.fileExtensions()).thenReturn(List.of(".parquet"));
+        when(footerBased.supportsWholeFileCompression()).thenReturn(false);
+
+        assertEquals(
+            "extensions lower-cased and dot-prefixed, each bare and with every codec, sorted",
+            List.of(".jsonl", ".jsonl.gz", ".jsonl.zst", ".ndjson", ".ndjson.gz", ".ndjson.zst"),
+            ExternalSourceResolver.folderFormatSuffixes(sequential, codecs)
+        );
+        assertEquals(List.of(".parquet"), ExternalSourceResolver.folderFormatSuffixes(footerBased, codecs));
+        assertEquals(List.of(".jsonl", ".ndjson"), ExternalSourceResolver.folderFormatSuffixes(sequential, Set.of()));
     }
 
     /** The resolver refuses what registration refuses, for a source that skipped registration. */

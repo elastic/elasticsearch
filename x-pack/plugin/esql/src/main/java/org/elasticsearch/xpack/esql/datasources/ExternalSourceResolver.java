@@ -1359,26 +1359,41 @@ public class ExternalSourceResolver {
     }
 
     /**
-     * For a resource made only of folders, stamps the name suffixes the declared format implies (its reader's
-     * extensions, bare and followed by each compression extension) so the listing skips the rest. Returned unchanged
-     * for anything else; a list mixing folders with other resources is refused at registration.
+     * For a resource made only of folders, stamps the name suffixes the declared format implies so the listing skips
+     * the rest. Returned unchanged for anything else; a list mixing folders with other resources is refused at
+     * registration.
      */
     private Map<String, Object> withFolderFormatSuffixes(String path, Map<String, Object> config, FormatReader reader) {
         if (GlobExpander.isFoldersOnly(path) == false) {
             return config;
         }
+        Map<String, Object> stamped = config == null || config.isEmpty() ? new HashMap<>() : new HashMap<>(config);
+        stamped.put(
+            ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY,
+            folderFormatSuffixes(reader, dataSourceModule.codecRegistry().extensions())
+        );
+        return stamped;
+    }
+
+    /**
+     * The lower-case name suffixes a folder keeps for {@code reader}: each of its extensions bare, and followed by
+     * each compression extension only when the reader can read a whole-file compressed object. A Parquet or ORC
+     * reader cannot, so {@code x.parquet.gz} is skipped with the other non-data objects rather than admitted and
+     * then failing the whole query.
+     */
+    static List<String> folderFormatSuffixes(FormatReader reader, Set<String> codecExtensions) {
         Set<String> suffixes = new TreeSet<>();
         for (String extension : reader.fileExtensions()) {
             String bare = extension.toLowerCase(Locale.ROOT);
             bare = bare.startsWith(".") ? bare : "." + bare;
             suffixes.add(bare);
-            for (String codecExtension : dataSourceModule.codecRegistry().extensions()) {
-                suffixes.add(bare + codecExtension);
+            if (reader.supportsWholeFileCompression()) {
+                for (String codecExtension : codecExtensions) {
+                    suffixes.add(bare + codecExtension);
+                }
             }
         }
-        Map<String, Object> stamped = config == null || config.isEmpty() ? new HashMap<>() : new HashMap<>(config);
-        stamped.put(ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY, List.copyOf(suffixes));
-        return stamped;
+        return List.copyOf(suffixes);
     }
 
     private void resolveSourceInner(

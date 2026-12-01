@@ -852,15 +852,18 @@ public class FileDataSourceValidator implements DataSourceValidator {
             return effective;
         }
         // A folder names no object, so nothing in the resource implies a format: say so rather than report the
-        // generic inference failure.
+        // generic inference failure. Like that failure, it is a consequence of a broken resource when an earlier check
+        // already refused it (an S3 location with no bucket also ends in a slash), so it is not reported on top.
         if (GlobExpander.isFoldersOnly(resource)) {
-            errors.addValidationError(
-                "["
-                    + FormatNameResolver.CONFIG_FORMAT
-                    + "] is required when [resource] names a folder (ends in '/') but was ["
-                    + resource
-                    + "]"
-            );
+            if (errors.validationErrors().isEmpty()) {
+                errors.addValidationError(
+                    "["
+                        + FormatNameResolver.CONFIG_FORMAT
+                        + "] is required when [resource] names a folder (ends in '/') but was ["
+                        + resource
+                        + "]"
+                );
+            }
             return null;
         }
         try {

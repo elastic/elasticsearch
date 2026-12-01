@@ -36,7 +36,11 @@ public class ExclusionConfigTests extends ESTestCase {
         assertNull(filter.excludedBy("sub/b.CSV.GZ"));
         assertTrue(filter.hasFormatFilter());
         assertEquals("a name no suffix matches", ExclusionConfig.NameFilter.FOLDER_SKIP, filter.excludedBy("a.csv.sha256"));
-        assertEquals("an exclusion reports the same marker", ExclusionConfig.NameFilter.FOLDER_SKIP, filter.excludedBy("sub/_SUCCESS"));
+        assertEquals(
+            "an exclusion reports the same marker, for a name that has the suffix and is dropped by the exclusion alone",
+            ExclusionConfig.NameFilter.FOLDER_SKIP,
+            filter.excludedBy("sub/_part.csv")
+        );
         assertFalse(ExclusionConfig.DEFAULT.compile().hasFormatFilter());
         assertEquals("without a format filter the entry is named", "**/_*", ExclusionConfig.DEFAULT.compile().excludedBy("_SUCCESS"));
     }

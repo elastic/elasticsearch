@@ -49,9 +49,10 @@ Resource patterns follow these matching rules:
 - **A resource with no metacharacters names exactly one object**, which is read directly without any listing, unless it
   ends in `/`. A resource that ends in `/` and has no metacharacters names a folder. It means every file beneath
   the folder, recursively, as if you had written the resource followed by `**`. For example,
-  `s3://b/logs/` lists the same files as `s3://b/logs/**`. A folder resource needs the dataset `format` setting.
-  Only objects whose names imply that format are read, matched without regard to case, compressed variants included (`.ndjson`, `.jsonl` and `.json`
-  with `.gz`, `.zst` and the other codec suffixes). Other objects, such as a checksum file next to the data, are
+  `s3://b/logs/` is `s3://b/logs/**` plus a filter on the object names, described next. A folder resource needs the dataset
+  `format` setting.
+  Only objects whose names imply that format are read, matched without regard to case. Compressed variants (`.ndjson.gz`, `.jsonl.zst` and so on) are read for
+  formats that support whole-file compression, such as NDJSON and CSV, but not for Parquet or ORC. Other objects, such as a checksum file next to the data, are
   skipped. The default `file_exclusions` still apply. A folder with no matching file fails with the no-files error.
   A trailing `/` means a folder only when the dataset declares a `format` that {{esql}} reads as files. Without one,
   the resource is used as written. A comma list cannot mix a folder with other resources, such as an object or a

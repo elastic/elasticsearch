@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.session;
 
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
@@ -63,11 +64,13 @@ import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
 import org.elasticsearch.search.crossproject.TargetProjects;
+import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.ConnectTransportException;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.transport.RemoteClusterService;
+import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
@@ -105,6 +108,7 @@ import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.util.Holder;
+import org.elasticsearch.xpack.esql.datasources.DatasetClosedException;
 import org.elasticsearch.xpack.esql.datasources.DatasetResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
@@ -131,10 +135,13 @@ import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.inference.InferenceResolution;
 import org.elasticsearch.xpack.esql.inference.InferenceService;
+import org.elasticsearch.xpack.esql.into.IntoDestinationAuthorizer;
 import org.elasticsearch.xpack.esql.into.IntoPageWriter;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.optimizer.LogicalPlanPostOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanPreOptimizer;
+import org.elasticsearch.xpack.esql.optimizer.LogicalPostOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPreOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalPlanOptimizer;
@@ -173,7 +180,6 @@ import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.StubRelation;
-import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
@@ -219,7 +225,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 import static java.util.stream.Collectors.toSet;
@@ -310,6 +315,7 @@ public class EsqlSession {
 
     private final EsqlParser parser;
     private final PreAnalyzer preAnalyzer;
+    private final IntoDestinationAuthorizer intoDestinationAuthorizer;
     private final Verifier verifier;
     private final Metrics metrics;
     private final EsqlFunctionRegistry functionRegistry;
@@ -323,6 +329,7 @@ public class EsqlSession {
     private final IndexNameExpressionResolver indexNameExpressionResolver;
     private final InferenceService inferenceService;
     private final RemoteClusterService remoteClusterService;
+    private final TransportService transportService;
     private final BlockFactory blockFactory;
     private final ThreadPool threadPool;
     private final Client client;
@@ -488,6 +495,7 @@ public class EsqlSession {
         this.inferenceService = services.inferenceService();
         this.preMapper = new PreMapper(services);
         this.remoteClusterService = services.transportService().getRemoteClusterService();
+        this.transportService = services.transportService();
         this.blockFactory = services.blockFactoryProvider().blockFactory();
         this.threadPool = services.transportService().getThreadPool();
         this.client = services.client();
@@ -499,6 +507,7 @@ public class EsqlSession {
         this.clusterName = services.clusterService().getClusterName().value();
         this.localNodeName = services.clusterService().getNodeName();
         this.clusterUuid = resolveClusterUuid(services.clusterService());
+        this.intoDestinationAuthorizer = IntoDestinationAuthorizer.create(services.client(), threadPool.executor(ThreadPool.Names.SEARCH));
         this.projectMetadata = projectMetadata;
         this.ipLocationService = services.ipLocationService();
     }
@@ -514,7 +523,7 @@ public class EsqlSession {
         EsqlQueryRequest request,
         EsqlExecutionInfo executionInfo,
         PlanRunner planRunner,
-        BooleanSupplier cancellation,
+        CancellableTask queryTask,
         ActionListener<Versioned<Result>> listener
     ) {
         executionInfo.queryProfile().planning().start();
@@ -523,14 +532,14 @@ public class EsqlSession {
         if (externalSourceResolver != null) {
             externalSourceResolver.planningCpu(planningCpu);
         }
-        planningCpu.meteredCpu(() -> doExecute(request, executionInfo, planRunner, cancellation, listener));
+        planningCpu.meteredCpu(() -> doExecute(request, executionInfo, planRunner, queryTask, listener));
     }
 
     private void doExecute(
         EsqlQueryRequest request,
         EsqlExecutionInfo executionInfo,
         PlanRunner planRunner,
-        BooleanSupplier cancellation,
+        CancellableTask queryTask,
         ActionListener<Versioned<Result>> listener
     ) {
         assert planningCpu.isMeteringCurrentThread() : "planning started on a thread without an open planning CPU measurement";
@@ -681,9 +690,9 @@ public class EsqlSession {
                 analyzeUnreferencedSubqueries(
                     request,
                     List.copyOf(unreferencedSubqueries.values()),
-                    cancellation,
+                    queryTask,
                     l,
-                    () -> analyseAndExecute(request, executionInfo, planRunner, statement, resolved, viewResolution, l)
+                    () -> analyseAndExecute(request, executionInfo, planRunner, queryTask, statement, resolved, viewResolution, l)
                 );
             }))
         );
@@ -713,7 +722,7 @@ public class EsqlSession {
     private void analyzeUnreferencedSubqueries(
         EsqlQueryRequest request,
         List<UnreferencedSubquery> unreferenced,
-        BooleanSupplier cancellation,
+        CancellableTask queryTask,
         ActionListener<Versioned<Result>> listener,
         Runnable next
     ) {
@@ -735,20 +744,20 @@ public class EsqlSession {
                     })))
             )
         );
-        analyzeUnreferencedSubqueries(request, unreferenced.iterator(), cancellation, analyzed);
+        analyzeUnreferencedSubqueries(request, unreferenced.iterator(), queryTask, analyzed);
     }
 
     private void analyzeUnreferencedSubqueries(
         EsqlQueryRequest request,
         Iterator<UnreferencedSubquery> remaining,
-        BooleanSupplier cancellation,
+        CancellableTask queryTask,
         ActionListener<Void> listener
     ) {
         if (remaining.hasNext() == false) {
             listener.onResponse(null);
             return;
         }
-        if (cancellation.getAsBoolean()) {
+        if (queryTask.isCancelled()) {
             listener.onFailure(new TaskCancelledException("cancelled"));
             return;
         }
@@ -768,7 +777,7 @@ public class EsqlSession {
         client.execute(
             EsqlQueryAction.INSTANCE,
             analysis,
-            listener.delegateFailureAndWrap((l, response) -> analyzeUnreferencedSubqueries(request, remaining, cancellation, l))
+            listener.delegateFailureAndWrap((l, response) -> analyzeUnreferencedSubqueries(request, remaining, queryTask, l))
         );
     }
 
@@ -787,6 +796,7 @@ public class EsqlSession {
         EsqlQueryRequest request,
         EsqlExecutionInfo executionInfo,
         PlanRunner planRunner,
+        CancellableTask queryTask,
         EsqlStatement statement,
         ResolvedSettings resolved,
         ViewResolver.ViewResolutionResult viewResolution,
@@ -962,12 +972,6 @@ public class EsqlSession {
                     // Capture the analyzed plan for failure-path logging: schema-resolved,
                     // PROMQL→TS conversion done, but surrogate rewrites haven't fired yet.
                     planSnapshot = planSnapshot.withAnalyzed(plan);
-                    try {
-                        SubqueryJoin.rejectUntilSupported(plan);
-                    } catch (Exception e) {
-                        listener.onFailure(e);
-                        return;
-                    }
                     // Flag external-source usage on the execution info so the coordinator emits external-source-scoped
                     // operational metrics and query metering for any query whose analyzed plan references one, even if
                     // nothing ends up being scanned.
@@ -993,6 +997,20 @@ public class EsqlSession {
                                 planningCpu.meteredCpu(l)
                             );
                         })
+                        .<LogicalPlan>andThen(
+                            (l, p) -> LogicalPlanPostOptimizer.INSTANCE.postOptimize(
+                                p,
+                                new LogicalPostOptimizerContext(
+                                    finalConfiguration,
+                                    request.filter(),
+                                    flags,
+                                    minimumVersion,
+                                    transportService,
+                                    queryTask
+                                ),
+                                planningCpu.meteredCpu(l)
+                            )
+                        )
                         .<Result>andThen((l, p) -> {
                             columnMetadata.set(
                                 createColumnMetadata(
@@ -2205,21 +2223,51 @@ public class EsqlSession {
             indexViewOrigins,
             configuration.pragmas(),
             flags,
-            planningCpu.meteredCpu(logicalPlanListener.delegateFailureAndWrap((delegate, rewritten) -> {
-                datasetResolutionProfile.stop();
-                analyzedPlanAfterDatasetResolution(
-                    scopeIndexPatternsInViews(rewritten, unmappedResolution, viewSettings),
-                    unmappedResolution,
-                    viewSettings,
-                    configuration,
-                    executionInfo,
-                    requestFilter,
-                    timestampBounds,
-                    indexViewOrigins,
-                    delegate
-                );
-            }))
+            planningCpu.meteredCpu(
+                markExternalSourceOnClosedRefusal(logicalPlanListener, executionInfo).delegateFailureAndWrap((delegate, rewritten) -> {
+                    datasetResolutionProfile.stop();
+                    // Once per query: index resolution may be retried without the filter, but the destination does not change.
+                    // Nothing reads the destination before this, since the checks that do read cluster state, which security does not
+                    // filter, and a ROW source needs no index privilege that would stop the caller first.
+                    authorizeIntoDestinations(
+                        intoDestinationAuthorizer,
+                        scopeIndexPatternsInViews(rewritten, unmappedResolution, viewSettings),
+                        projectMetadata,
+                        configuration.explainOnly() == false,
+                        planningCpu.meteredCpu(
+                            delegate.delegateFailureAndWrap(
+                                (authorizedListener, authorized) -> analyzedPlanAfterDatasetResolution(
+                                    authorized,
+                                    unmappedResolution,
+                                    viewSettings,
+                                    configuration,
+                                    executionInfo,
+                                    requestFilter,
+                                    timestampBounds,
+                                    indexViewOrigins,
+                                    authorizedListener
+                                )
+                            )
+                        )
+                    );
+                })
+            )
         );
+    }
+
+    /**
+     * A query refused because the dataset it names is closed fails in dataset resolution, before the analyzed plan could flag it as
+     * an external-source query. Flag it here, or its failure would be recorded nowhere, not even under the {@code closed} category.
+     */
+    static <T> ActionListener<T> markExternalSourceOnClosedRefusal(ActionListener<T> listener, EsqlExecutionInfo executionInfo) {
+        // delegateResponse only intercepts failures. ActionListener.wrap would also catch an exception thrown by the response
+        // handler, which here is the whole analysis pipeline, and complete the listener a second time with it.
+        return listener.delegateResponse((l, e) -> {
+            if (DatasetClosedException.isClosedRefusal(e)) {
+                executionInfo.markExternalSource();
+            }
+            l.onFailure(e);
+        });
     }
 
     private void analyzedPlanAfterDatasetResolution(
@@ -3782,7 +3830,7 @@ public class EsqlSession {
         PreAnalysisResult result,
         ActionListener<Versioned<LogicalPlan>> listener
     ) {
-        executionInfo.clusterInfo.clear();
+        executionInfo.clearClusters();
         resolveIndicesAndAnalyze(
             parsed,
             unmappedResolution,
@@ -3865,8 +3913,8 @@ public class EsqlSession {
         }
         plan.setAnalyzed();
         if (plan instanceof Into into) {
-            // The writer writes to the resolved name, so the checks look at it too
-            String target = IndexNameExpressionResolver.resolveDateMathExpression(into.destination());
+            // authorizeIntoDestinations has resolved the destination, and authorized the caller to write to it, before this runs.
+            String target = into.destination();
             rejectDestinationThatIsRead(into, target);
             if (configuration.explainOnly() == false) {
                 boolean batchIndexingSupported = ShardBatchIndexer.isBatchIndexingSupported(batchIndexingEnabled, clusterService);
@@ -3874,14 +3922,68 @@ public class EsqlSession {
             }
         }
         // TODO: when the plan contains an INTO node, validate the destination's mapping in projectMetadata
-        // (including column/field type mismatches against the INTO child's output) after authorizing write privileges
-        // during pre-analysis.
+        // (including column/field type mismatches against the INTO child's output).
         if (QuerySettings.COLUMN_METADATA.get(configuration.resolvedSettings())) {
             List<IndexResolution> semanticSources = new ArrayList<>(indexResolutions);
             semanticSources.addAll(r.lookupIndices().values());
             columnDescriptions.putAll(ColumnDescription.collect(plan, semanticSources, configuration.newFoldContext()));
         }
         return plan;
+    }
+
+    /**
+     * Completes with {@code parsed}, its {@code INTO} destinations resolved to the concrete names they write to, once the caller is
+     * allowed to write to each of them. Fails with the denial a bulk would give otherwise. Nothing about a destination is reported
+     * before this, so a caller who may not write cannot tell whether it exists.
+     * <p>
+     * A destination that does not exist is an error, since {@code INTO} does not create indices. Only a caller who was authorized is
+     * told so. An {@code EXPLAIN} never writes, so it does not need the destination to exist, and is only authorized.
+     * <p>
+     * Date math is resolved here, once, and the resolved name replaces the typed one in the plan. The authorization, the planning
+     * checks and the writer, on whichever node it runs, then all see one name, instead of each resolving the expression again and
+     * possibly to another name across a day boundary. A resolved name resolves to itself.
+     */
+    // visible for testing
+    static void authorizeIntoDestinations(
+        IntoDestinationAuthorizer authorizer,
+        LogicalPlan parsed,
+        ProjectMetadata project,
+        boolean requireExisting,
+        ActionListener<LogicalPlan> listener
+    ) {
+        if (parsed.noneMatch(Into.class::isInstance)) {
+            listener.onResponse(parsed);
+            return;
+        }
+        // The parser and the verifier allow at most one INTO, as the last command
+        LogicalPlan resolved = parsed.transformDown(
+            Into.class,
+            into -> into.withDestination(IndexNameExpressionResolver.resolveDateMathExpression(into.destination()))
+        );
+        String target = resolved.collect(Into.class).getFirst().destination();
+        boolean exists = isWritableDestination(project.getIndicesLookup().get(target));
+        authorizer.authorize(target, listener.map(ignored -> {
+            // TODO: the design allows a destination that a composable template matches, which the first bulk creates. Let it through
+            // here once that is supported, and have the authorizer ask for the privileges that create it.
+            if (requireExisting && exists == false) {
+                throw new ElasticsearchStatusException("INTO destination [{}] does not exist", RestStatus.NOT_FOUND, target);
+            }
+            return resolved;
+        }));
+    }
+
+    /**
+     * Whether the name is something that a bulk can write to. The indices lookup also holds views and datasets, which it cannot, and
+     * which a caller who may write to such a name is not entitled to know exist, so they count as missing, as an absent name does.
+     */
+    private static boolean isWritableDestination(@Nullable IndexAbstraction abstraction) {
+        if (abstraction == null) {
+            return false;
+        }
+        return switch (abstraction.getType()) {
+            case CONCRETE_INDEX, ALIAS, DATA_STREAM -> true;
+            case VIEW, DATASET -> false;
+        };
     }
 
     /**

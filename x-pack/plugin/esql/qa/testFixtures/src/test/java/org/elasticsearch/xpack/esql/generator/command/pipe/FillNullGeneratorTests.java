@@ -9,7 +9,9 @@ package org.elasticsearch.xpack.esql.generator.command.pipe;
 
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.generator.Column;
+import org.elasticsearch.xpack.esql.generator.EsqlQueryGenerator;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator.CommandDescription;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator.ValidationResult;
 
@@ -33,6 +35,8 @@ import static org.hamcrest.Matchers.startsWith;
 public class FillNullGeneratorTests extends ESTestCase {
 
     private static final List<Column> SCHEMA = List.of(column("a", "integer"), column("b", "keyword"));
+
+    private static final String UNMAPPED_FIELDS = "_unmapped_fields";
 
     public void testValueTargetedFillLeavingANullFailsValidation() {
         CommandDescription command = valueTargeted("a");
@@ -136,6 +140,57 @@ public class FillNullGeneratorTests extends ESTestCase {
         assertThat(allFields, greaterThan(0));
         assertThat(valueTargeted, greaterThan(0));
         assertThat(defaultTargeted, greaterThan(0));
+    }
+
+    /**
+     * The {@code _unmapped_fields} column that {@code LOAD_ALL} produces cannot be touched by a command, so a {@code FILLNULL}
+     * that targets it - by name, or through a bare pattern that only covers it - fails the query (elastic/elasticsearch#162182).
+     * {@link FillNullGenerator} must therefore never target it. This drives the generator with an eligible column that shares
+     * {@code _unmapped_fields}' prefix (so a careless prefix expansion would catch it) and asserts that, across many runs, it is
+     * filled neither by name nor by a covering pattern, while ordinary columns are still filled both ways and {@code ON *} is
+     * still generated. Without the generator's exclusion filter this test fails.
+     */
+    public void testTargetedFillNeverTouchesTheUnmappedFieldsColumn() {
+        assumeTrue("FILLNULL is snapshot-only", EsqlCapabilities.Cap.FILLNULL.isEnabled());
+        List<Column> previousOutput = List.of(
+            column("emp_no", "integer"),
+            column("_unmapped_count", "keyword"),   // eligible, shares the "_unmapped" prefix with _unmapped_fields
+            column(UNMAPPED_FIELDS, DataType.SOURCE.outputType())
+        );
+        int onStar = 0;
+        int namedEligible = 0;
+        int patternEmitted = 0;
+        for (int iter = 0; iter < 2000; iter++) {
+            CommandDescription command = FillNullGenerator.INSTANCE.generate(List.of(), previousOutput, null, null, null);
+            if (command == EMPTY_DESCRIPTION) {
+                continue;
+            }
+            for (String target : targets(command)) {
+                if (target.equals("*")) {
+                    onStar++;
+                } else if (target.endsWith("*")) {
+                    patternEmitted++;
+                    String prefix = EsqlQueryGenerator.unquote(target.substring(0, target.length() - 1));
+                    assertFalse(
+                        "pattern [" + target + "] covers " + UNMAPPED_FIELDS + ": " + command.commandString(),
+                        UNMAPPED_FIELDS.startsWith(prefix)
+                    );
+                } else {
+                    assertNotEquals(command.commandString(), UNMAPPED_FIELDS, EsqlQueryGenerator.unquote(target));
+                    namedEligible++;
+                }
+            }
+        }
+        assertThat("no ON * generated", onStar, greaterThan(0));
+        assertThat("no eligible column filled by name", namedEligible, greaterThan(0));
+        assertThat("no prefix pattern generated", patternEmitted, greaterThan(0));
+    }
+
+    /** The comma-separated targets after {@code ON} in a {@code | fillnull <value> ON <targets>} command. */
+    private static List<String> targets(CommandDescription command) {
+        int on = command.commandString().lastIndexOf(" ON ");
+        assertThat(command.commandString(), on, greaterThan(0));
+        return List.of(command.commandString().substring(on + " ON ".length()).trim().split(", "));
     }
 
     private static CommandDescription valueTargeted(String field) {

@@ -416,7 +416,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     private final ThreadPool threadPool;
     private final ThrottledTaskRunner uploadTranslogTaskRunner;
     private final InstrumentedThrottledTaskRunner<ActionListener<Releasable>> uploadTaskRunner;
-    private final Map<Directory, PrimaryTermAndGeneration> lastRequestedCommitUploads = Assertions.ENABLED
+    private final Map<Directory, PrimaryTermAndGeneration> lastEnqueuedCommitUploads = Assertions.ENABLED
         ? Collections.synchronizedMap(new WeakHashMap<>())
         : null;
     private final ConcurrentLinkedQueue<String> translogBlobsToDelete = new ConcurrentLinkedQueue<>();
@@ -928,7 +928,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
 
     /**
      * Uploads a batched compound commit to the object store. Queued uploads are dequeued in FIFO order, but the runner executes several
-     * uploads concurrently so this does not order uploads across shards, nor the completion of uploads. The caller must request the
+     * uploads concurrently so this does not order uploads across shards, nor the completion of uploads. The caller must enqueue the
      * commits of a shard in generation order and wait for earlier uploads of the shard to complete before the next one can proceed.
      *
      * @param blobContainer the container of the shard for the primary term of the commit
@@ -938,7 +938,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         VirtualBatchedCompoundCommit pendingCommit,
         ActionListener<UploadTiming> listener
     ) {
-        assert assertRequestedInGenerationOrder(pendingCommit);
+        assert assertEnqueuedInGenerationOrder(pendingCommit);
         uploadBlob(
             blobContainer,
             pendingCommit,
@@ -949,14 +949,14 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
 
     /**
      * Tracked per directory, which lives as long as one shard allocation, so that a new allocation of the same shard on this node (e.g. a
-     * retried relocation) is not compared with the commits requested by an abandoned one, and entries do not outlive the shard.
+     * retried relocation) is not compared with the commits enqueued by an abandoned one, and entries do not outlive the shard.
      */
-    private boolean assertRequestedInGenerationOrder(VirtualBatchedCompoundCommit commit) {
-        final var requested = commit.getPrimaryTermAndGeneration();
+    private boolean assertEnqueuedInGenerationOrder(VirtualBatchedCompoundCommit commit) {
+        final var enqueued = commit.getPrimaryTermAndGeneration();
         final var directory = commit.getPendingCompoundCommits().getFirst().getCommitReference().getDirectory();
-        final var previous = lastRequestedCommitUploads.put(BlobStoreCacheDirectory.unwrapDirectory(directory), requested);
-        assert previous == null || previous.primaryTerm() != requested.primaryTerm() || previous.generation() <= requested.generation()
-            : commit.getShardId() + " upload of commit " + requested + " requested after the upload of " + previous;
+        final var previous = lastEnqueuedCommitUploads.put(BlobStoreCacheDirectory.unwrapDirectory(directory), enqueued);
+        assert previous == null || previous.primaryTerm() != enqueued.primaryTerm() || previous.generation() <= enqueued.generation()
+            : commit.getShardId() + " upload of commit " + enqueued + " enqueued after the upload of " + previous;
         return true;
     }
 

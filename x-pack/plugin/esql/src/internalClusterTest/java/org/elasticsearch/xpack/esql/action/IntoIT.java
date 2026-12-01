@@ -117,7 +117,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     public void createDestination() {
         assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
         assumeTrue("INTO writes through batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
-        assertAcked(indicesAdmin().prepareCreate(DESTINATION).setSettings(batchIndexingSettings()).setMapping(MAPPING));
+        assertAcked(indicesAdmin().prepareCreate(DESTINATION).setMapping(MAPPING));
     }
 
     public void testTypes() {
@@ -151,7 +151,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         String resolvedDest = IndexNameExpressionResolver.resolveDateMathExpression(dateMathDest);
         assertAcked(
             indicesAdmin().prepareCreate(resolvedDest)
-                .setSettings(batchIndexingSettings())
+
                 .setMapping("{\"properties\":{\"k\":{\"type\":\"keyword\"}}}")
         );
         assertIntoTarget("ROW k = \"x\"", dateMathDest, 1);
@@ -163,7 +163,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         String resolvedDest = IndexNameExpressionResolver.resolveDateMathExpression(dateMathDest);
         assertAcked(
             indicesAdmin().prepareCreate(resolvedDest)
-                .setSettings(batchIndexingSettings())
+
                 .setMapping("{\"properties\":{\"k\":{\"type\":\"keyword\"}}}")
         );
 
@@ -302,7 +302,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     public void testDescribeOutputIsWritten() {
         createSource();
         String describeDestination = "dest-describe";
-        assertAcked(indicesAdmin().prepareCreate(describeDestination).setSettings(batchIndexingSettings()).setMapping("""
+        assertAcked(indicesAdmin().prepareCreate(describeDestination).setMapping("""
             {
               "dynamic": "strict",
               "properties": {
@@ -641,7 +641,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     public void testRefreshSkipsAClosedNonWriteMemberOfTheDestinationAlias() {
         String older = "dest-into-older";
         String alias = "dest-into-alias";
-        assertAcked(indicesAdmin().prepareCreate(older).setSettings(batchIndexingSettings()).setMapping(MAPPING));
+        assertAcked(indicesAdmin().prepareCreate(older).setMapping(MAPPING));
         assertAcked(
             indicesAdmin().prepareAliases(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
                 .addAliasAction(IndicesAliasesRequest.AliasActions.add().index(older).alias(alias).writeIndex(false))
@@ -738,7 +738,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
         assertAcked(
             indicesAdmin().prepareCreate(pipelineDest)
-                .setSettings(batchIndexingSettings().put("index.default_pipeline", pipeline))
+                .setSettings(Settings.builder().put(IndexSettings.DEFAULT_PIPELINE.getKey(), pipeline))
                 .setMapping("""
                     {
                       "dynamic": "strict",
@@ -768,10 +768,6 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
             );
         }, warnings::onFailure));
         return warnings.actionGet(30, TimeUnit.SECONDS);
-    }
-
-    private static Settings.Builder batchIndexingSettings() {
-        return Settings.builder().put(IndexSettings.BATCH_INDEXING.getKey(), true);
     }
 
     private void assertInto(String producer, long rows) {

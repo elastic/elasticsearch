@@ -35,6 +35,8 @@ import static org.elasticsearch.xpack.esql.datasources.glob.GlobExpander.doExpan
  */
 public class ClosedRangeTruncationTests extends ESTestCase {
 
+    private static final PartitionFilterHint YEAR_2025 = new PartitionFilterHint("year", Operator.EQUALS, List.of(2025));
+
     /**
      * Closed-range (value-filter) rejects do not consume {@code maxFiles}. Ten out-of-range years with
      * bound 3 drain the whole listing and keep one schema anchor instead of a truncated empty set. A bare
@@ -63,9 +65,10 @@ public class ClosedRangeTruncationTests extends ESTestCase {
     }
 
     /**
-     * A value prune that is not proven puts the dropped files back only up to the bound. {@code region} is an
-     * integer over the one kept file and a keyword over all three, so {@code year == 2025} is not trusted; the
-     * bounded listing must not answer to a discovery cap of two for the files past its bound.
+     * A value prune that is not proven puts the dropped files back in listing order and only up to the bound, so
+     * the listing is the front an unpruned one returns. {@code region} is an integer over the one kept file and a
+     * keyword over all three, so {@code year == 2025} is not trusted; the bounded listing must not answer to a
+     * discovery cap of two for the files past its bound.
      */
     public void testUntrustedPruneOnBoundedListingPutsBackOnlyUpToTheBound() throws IOException {
         for (String glob : List.of("s3://bucket/data/year=*/region=*/*.parquet", "s3://bucket/data/*/*/*.parquet")) {
@@ -78,20 +81,50 @@ public class ClosedRangeTruncationTests extends ESTestCase {
         assertPutBackStopsAtTheBound("s3://bucket/data/*/*/*.parquet", "year=2024/region=us/a", "year=2024/region=us/b", "year=2024/us/c");
     }
 
+    /**
+     * A dropped file the {@code _file.size} hint rejects takes no slot of the put-back and does not truncate it:
+     * only {@code b} (kept) and {@code c} (dropped) are of size 100, so a bound of two holds the whole listing.
+     */
+    public void testUntrustedPutBackSkipsFilesTheFileHintsDrop() throws IOException {
+        String glob = "s3://bucket/data/*/*/*.parquet";
+        List<StorageEntry> entries = List.of(
+            entry("s3://bucket/data/year=2024/region=us/a.parquet", 1),
+            entry("s3://bucket/data/year=2025/region=01/b.parquet"),
+            entry("s3://bucket/data/year=2026/region=us/c.parquet"),
+            entry("s3://bucket/data/year=2027/region=us/d.parquet", 1)
+        );
+        PartitionFilterHint size = new PartitionFilterHint("_file.size", Operator.GREATER_THAN_OR_EQUAL, List.of(100L));
+        List<PartitionFilterHint> hints = List.of(YEAR_2025, size);
+
+        FileList whole = expand(glob, entries, hints, 2, 2);
+        assertFiles(glob, entries.subList(1, 3), whole);
+        assertFalse(whole.isTruncated());
+
+        FileList bounded = expand(glob, entries, hints, 2, 1);
+        assertFiles(glob, entries.subList(1, 2), bounded);
+        assertTrue(bounded.isTruncated());
+    }
+
     private static void assertPutBackStopsAtTheBound(String glob, String... files) throws IOException {
         List<StorageEntry> entries = new ArrayList<>();
         for (String file : files) {
             entries.add(entry("s3://bucket/data/" + file + ".parquet"));
         }
-        List<PartitionFilterHint> hints = List.of(new PartitionFilterHint("year", Operator.EQUALS, List.of(2025)));
         for (int bound = 1; bound < files.length; bound++) {
-            FileList result = expand(glob, entries, hints, 2, bound);
-            assertEquals(glob, bound, result.fileCount());
+            FileList result = expand(glob, entries, List.of(YEAR_2025), 2, bound);
+            assertFiles(glob, entries.subList(0, bound), result);
             assertTrue(glob, result.isTruncated());
         }
-        FileList all = expand(glob, entries, hints, files.length, files.length);
-        assertEquals(glob, files.length, all.fileCount());
+        FileList all = expand(glob, entries, List.of(YEAR_2025), files.length, files.length);
+        assertFiles(glob, entries, all);
         assertFalse("the bound left nothing out", all.isTruncated());
+    }
+
+    private static void assertFiles(String message, List<StorageEntry> expected, FileList result) {
+        assertEquals(message, expected.size(), result.fileCount());
+        for (int i = 0; i < expected.size(); i++) {
+            assertEquals(message, expected.get(i).path().toString(), result.path(i).toString());
+        }
     }
 
     private static FileList expandClosedRange(String glob) throws IOException {
@@ -107,7 +140,11 @@ public class ClosedRangeTruncationTests extends ESTestCase {
     }
 
     private static StorageEntry entry(String path) {
-        return new StorageEntry(StoragePath.of(path), 100, Instant.EPOCH);
+        return entry(path, 100);
+    }
+
+    private static StorageEntry entry(String path, long length) {
+        return new StorageEntry(StoragePath.of(path), length, Instant.EPOCH);
     }
 
     private static FileList expand(

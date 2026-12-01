@@ -49,6 +49,7 @@ import java.nio.file.NoSuchFileException;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -1863,6 +1864,8 @@ public final class GlobExpander {
 
         List<StorageEntry> matched = new ArrayList<>();
         List<StorageEntry> valueExcluded = new ArrayList<>();
+        // Where each value-excluded file sat among the retained ones, so an unproven prune can be undone in listing order.
+        BitSet valueExcludedAt = new BitSet();
         // The folder post-filter runs in finishListing, over everything the drain kept, because it types a folder
         // level across the files it is given. Until then `matched` can hold files it will drop, and those must
         // neither fill the bound nor trip the discovery cap. So the drain counts only the files that pass it
@@ -1937,6 +1940,7 @@ public final class GlobExpander {
                         reserved = reserveRetained(memory, matched.size() + valueExcluded.size(), reserved, false);
                         throwIfCancelled(cancelled);
                         if (valueFilter.excludes(entry)) {
+                            valueExcludedAt.set(matched.size() + valueExcluded.size());
                             valueExcluded.add(entry);
                             continue;
                         }
@@ -1972,6 +1976,7 @@ public final class GlobExpander {
             glob,
             matched,
             valueExcluded,
+            valueExcludedAt,
             fileHintAnchor,
             fileHints,
             excludedCount,
@@ -1996,6 +2001,7 @@ public final class GlobExpander {
      * the folder post-filters, the heap reservation and the partition detection. Shared by the flat drain and the
      * fan-out so the two cannot disagree about what a listing is; they differ only in how the entries were gathered.
      *
+     * @param valueExcludedAt which positions the {@code valueExcluded} files held, in listing order, among those and {@code matched}
      * @param reserved how many of the retained entries the drain has already reserved heap for
      * @param maxFiles the file-set bound the drain ran under; {@code matched} may still hold files the folder
      *                 post-filter drops, which the drain counted against neither the bound nor {@code maxDiscoveredFiles}
@@ -2007,6 +2013,7 @@ public final class GlobExpander {
         String glob,
         List<StorageEntry> matched,
         List<StorageEntry> valueExcluded,
+        BitSet valueExcludedAt,
         @Nullable StorageEntry fileHintAnchor,
         FileMetadataFilter fileHints,
         int excludedCount,
@@ -2049,16 +2056,6 @@ public final class GlobExpander {
                     prunedColumns
                 );
                 restoredUntrusted = true;
-                walk = walk == null ? null : walk.withoutPrunedClaim();
-                for (StorageEntry excluded : valueExcluded) {
-                    if (matched.size() >= maxFiles) {
-                        // The bound is on what the listing returns: a put-back past it would answer to
-                        // max_discovered_files for files a bounded listing was not asked for.
-                        truncated = true;
-                        break;
-                    }
-                    fileHintAnchor = addOrStashAnchor(excluded, fileHints, matched, fileHintAnchor, maxDiscoveredFiles, walk);
-                }
             }
         } else if (matched.isEmpty()
             && fileHintAnchor == null
@@ -2096,17 +2093,27 @@ public final class GlobExpander {
                         prunedColumns
                     );
                     restoredUntrusted = true;
-                    walk = walk == null ? null : walk.withoutPrunedClaim();
-                    for (StorageEntry excluded : valueExcluded) {
-                        if (matched.size() >= maxFiles) {
-                            // Same bound as the put-back above.
-                            truncated = true;
-                            break;
-                        }
-                        fileHintAnchor = addOrStashAnchor(excluded, fileHints, matched, fileHintAnchor, maxDiscoveredFiles, walk);
-                    }
                 }
             }
+        if (restoredUntrusted) {
+            walk = walk == null ? null : walk.withoutPrunedClaim();
+            // A rejected prune lists what no prune would have: the dropped files go back where the store listed them,
+            // and a bound keeps the front of that. Past it a put-back would answer to max_discovered_files for files
+            // a bounded listing was not asked for. Only a file the listing would return marks it truncated.
+            assert valueExcludedAt.cardinality() == valueExcluded.size();
+            List<StorageEntry> restored = new ArrayList<>(Math.min(maxFiles, matched.size() + valueExcluded.size()));
+            Iterator<StorageEntry> kept = matched.iterator(), dropped = valueExcluded.iterator();
+            for (int i = 0; kept.hasNext() || dropped.hasNext(); i++) {
+                StorageEntry entry = valueExcludedAt.get(i) ? dropped.next() : kept.next();
+                if (restored.size() < maxFiles) {
+                    fileHintAnchor = addOrStashAnchor(entry, fileHints, restored, fileHintAnchor, maxDiscoveredFiles, walk);
+                } else if (fileHints.matches(entry)) {
+                    truncated = true;
+                    break;
+                }
+            }
+            matched = restored;
+        }
 
         // Same truncated guard as the partition-value branch above. A listing that stopped short has not
         // seen the rest of the pattern; a match may sit past it. A bounded drain counts only the files it
@@ -3160,6 +3167,7 @@ public final class GlobExpander {
                         glob,
                         merged.matched(),
                         new ArrayList<>(),
+                        new BitSet(),
                         merged.fileHintAnchor(),
                         fileHints,
                         merged.excludedCount(),

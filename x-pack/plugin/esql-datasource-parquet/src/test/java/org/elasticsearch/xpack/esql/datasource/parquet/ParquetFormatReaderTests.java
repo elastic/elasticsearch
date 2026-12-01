@@ -9388,7 +9388,9 @@ public class ParquetFormatReaderTests extends ESTestCase {
             message.addField(
                 Types.optionalGroup()
                     .as(LogicalTypeAnnotation.listType())
-                    .addField(Types.repeatedGroup().addField(Types.optionalGroup().addField(payloads.get(list)).named("element")).named("list"))
+                    .addField(
+                        Types.repeatedGroup().addField(Types.optionalGroup().addField(payloads.get(list)).named("element")).named("list")
+                    )
                     .named(list)
             );
         }
@@ -9431,7 +9433,9 @@ public class ParquetFormatReaderTests extends ESTestCase {
      */
     public void testElementFieldsAreTypedAsTheirColumns() {
         List<Type> all = everyColumnType("");
-        List<Type> fields = all.stream().filter(field -> ParquetFormatReader.convertParquetTypeToEsql(field) != DataType.UNSUPPORTED).toList();
+        List<Type> fields = all.stream()
+            .filter(field -> ParquetFormatReader.convertParquetTypeToEsql(field) != DataType.UNSUPPORTED)
+            .toList();
         assertThat(
             all.stream().filter(field -> fields.contains(field) == false).map(Type::getName).collect(Collectors.toSet()),
             equalTo(Set.of("bson", "interval"))
@@ -9472,12 +9476,18 @@ public class ParquetFormatReaderTests extends ESTestCase {
 
     /** A list of structs is described down to the depth the column walk flattens structs to, and not below it. */
     public void testListBelowTheFlatteningDepthIsNotDescribed() {
-        for (int structs : new int[] { ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH - 1, ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH + 1 }) {
+        for (int structs : new int[] {
+            ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH - 1,
+            ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH + 1 }) {
             Type inner = Types.optionalGroup()
                 .as(LogicalTypeAnnotation.listType())
                 .addField(
                     Types.repeatedGroup()
-                        .addField(Types.optionalGroup().addField(Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("a")).named("element"))
+                        .addField(
+                            Types.optionalGroup()
+                                .addField(Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("a"))
+                                .named("element")
+                        )
                         .named("list")
                 )
                 .named("items");

@@ -158,7 +158,11 @@ final class ParquetCollections {
             }
             DataType type = child.isPrimitive() ? ParquetFormatReader.convertParquetTypeToEsql(child) : DataType.UNSUPPORTED;
             if (type == DataType.UNSUPPORTED) {
-                unreadable[0] = "[" + path + "] holds a field of an unsupported type at " + at + " inside its elements, which cannot be read";
+                unreadable[0] = "["
+                    + path
+                    + "] holds a field of an unsupported type at "
+                    + at
+                    + " inside its elements, which cannot be read";
                 return;
             }
             out.add(new Leaf(name, type));

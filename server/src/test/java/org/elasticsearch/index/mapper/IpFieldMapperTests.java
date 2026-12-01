@@ -767,7 +767,7 @@ public class IpFieldMapperTests extends MapperTestCase {
                 b.value("192.168.1.10");
                 b.endArray();
             });
-            String nullElement = version.equals(IndexVersion.current()) ? "" : "null,";
+            String nullElement = ColumnarNullPolicy.dropsNulls(IndexMode.COLUMNAR, version) ? "" : "null,";
             assertThat(
                 result,
                 containsString("\"field\":[\"192.168.1.10\",\"10.0.0.1\"," + nullElement + "\"172.16.5.4\",\"192.168.1.10\"]")

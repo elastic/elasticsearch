@@ -1356,6 +1356,7 @@ public class ObjectMapperTests extends MapperServiceTestCase {
     }
 
     public void testStrictColumnarModesNestedLeafArrayWithNulls() throws Exception {
+        assumeTrue("behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
         assertNestedLeafArrayRoundTrip("long", b -> {
             b.startArray("comments");
             b.startObject().startArray("v").value(50).nullValue().value(30).endArray().endObject();

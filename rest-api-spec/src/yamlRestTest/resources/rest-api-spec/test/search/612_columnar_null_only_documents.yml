@@ -151,7 +151,11 @@ exists in the default index mode matches only documents with a non-null value:
 ---
 exists hits, size 0 total and count agree on a keyword field after a merge:
   - requires:
-      cluster_features: [ "mapper.columnar.null_elements_dropped" ]
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: PUT
+          path: /{index}
+          capabilities: [ columnar_drops_null_elements ]
       reason: "a document that holds only nulls has no value and no term, so the exists total agrees with the hits"
 
   - do:
@@ -227,7 +231,11 @@ exists hits, size 0 total and count agree on a keyword field after a merge:
 ---
 exists matches only documents with a non-null value on a keyword field after a merge:
   - requires:
-      cluster_features: [ "mapper.columnar.null_elements_dropped" ]
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: PUT
+          path: /{index}
+          capabilities: [ columnar_drops_null_elements ]
       reason: "a null element is dropped, so a document that holds only nulls has no value"
 
   - do:
@@ -269,7 +277,11 @@ exists matches only documents with a non-null value on a keyword field after a m
 ---
 exists and the missing aggregation count each document once on an indexed keyword field:
   - requires:
-      cluster_features: [ "mapper.columnar.null_elements_dropped" ]
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: PUT
+          path: /{index}
+          capabilities: [ columnar_drops_null_elements ]
       reason: "a null element is dropped, so exists and the missing aggregation agree"
 
   - do:

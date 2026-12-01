@@ -36,6 +36,7 @@ import org.elasticsearch.search.lookup.SourceProvider;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
+import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -70,6 +71,12 @@ import java.util.stream.Collectors;
  * value that remains, so that each of the two fails for its own reason.
  */
 public abstract class AbstractColumnarNullContractTestCase extends MapperServiceTestCase {
+
+    /** The contract is the one of an index that drops its nulls, which is behind a feature flag. */
+    @Before
+    public void assumeNullsAreDropped() {
+        assumeTrue("behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
+    }
 
     protected static final String FIELD = "field";
     private static final long TIMESTAMP = 1735689600000L;

@@ -38,6 +38,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.FieldStorageVerifier;
 import org.elasticsearch.index.mapper.KeywordFieldMapper;
@@ -869,7 +870,7 @@ public class MatchOnlyTextFieldMapperTests extends MapperTestCase {
             // Duplicate v2 and an interleaved null: sorted-deduped doc-values order would reorder/collapse them; the in-order binary doc
             // values must restore arrival order and the duplicate. The null is dropped, unless the index was created before the new
             // version, which keeps its position.
-            String nullElement = version.equals(IndexVersion.current()) ? "" : "null,";
+            String nullElement = ColumnarNullPolicy.dropsNulls(IndexMode.COLUMNAR, version) ? "" : "null,";
             assertThat(
                 syntheticSource(mapper, b -> b.array("field", v2, v1, null, v3, v2)),
                 containsString("\"field\":[\"" + v2 + "\",\"" + v1 + "\"," + nullElement + "\"" + v3 + "\",\"" + v2 + "\"]")

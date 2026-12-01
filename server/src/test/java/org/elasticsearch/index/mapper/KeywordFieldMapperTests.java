@@ -1066,7 +1066,7 @@ public class KeywordFieldMapperTests extends MapperTestCase {
             IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS)
         )) {
             DocumentMapper mapper = columnarKeywordMapper(version, "field");
-            String nullElement = version.equals(IndexVersion.current()) ? "" : "null,";
+            String nullElement = ColumnarNullPolicy.dropsNulls(IndexMode.COLUMNAR, version) ? "" : "null,";
             assertThat(
                 syntheticSource(mapper, b -> b.array("field", longValue, null, shortValue)),
                 containsString("\"field\":[\"" + longValue + "\"," + nullElement + "\"" + shortValue + "\"]")
@@ -2074,6 +2074,7 @@ public class KeywordFieldMapperTests extends MapperTestCase {
      * A single-element null array is dropped, so the field is absent.
      */
     public void testColumnarSingleElementArrayNullIsAbsent() throws IOException {
+        assumeTrue("behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
         DocumentMapper mapper = columnarKeywordMapper("field");
 
         String result = syntheticSource(mapper, b -> {

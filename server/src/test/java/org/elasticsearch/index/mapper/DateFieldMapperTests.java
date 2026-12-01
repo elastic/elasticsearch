@@ -1039,6 +1039,7 @@ public class DateFieldMapperTests extends MapperTestCase {
      * array order in the offsets sidecar like the mappers that {@link OffsetDocValuesLoaderTestCase} covers, but has no subclass of it.
      */
     public void testColumnarDateDropsNulls() throws IOException {
+        assumeTrue("behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
         DocumentMapper mapper = columnarDateMapper(IndexVersion.current());
         String absent = syntheticSource(mapper, b -> {});
         assertEquals(absent, syntheticSource(mapper, b -> b.nullField("field")));

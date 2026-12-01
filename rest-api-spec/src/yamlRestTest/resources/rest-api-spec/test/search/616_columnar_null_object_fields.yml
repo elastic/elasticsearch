@@ -47,7 +47,11 @@ setup:
 ---
 exists matches only objects with a non-null keyword value:
   - requires:
-      cluster_features: [ "mapper.columnar.null_elements_dropped" ]
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: PUT
+          path: /{index}
+          capabilities: [ columnar_drops_null_elements ]
       reason: "a null element is dropped, so exists matches only objects with a value"
 
   - do:

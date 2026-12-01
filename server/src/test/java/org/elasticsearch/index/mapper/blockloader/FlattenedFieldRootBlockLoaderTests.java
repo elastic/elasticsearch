@@ -13,9 +13,11 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.datageneration.Mapping;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.BinaryDVBlockLoaderTestCase;
 import org.elasticsearch.index.mapper.BlockLoaderTestCase;
 import org.elasticsearch.index.mapper.BlockLoaderTestRunner;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 
@@ -26,6 +28,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.stream.Collectors;
@@ -109,6 +112,9 @@ public class FlattenedFieldRootBlockLoaderTests extends BinaryDVBlockLoaderTestC
         if (nullValue != null) {
             value = applyFlattenedNullValue(value, nullValue);
         }
+        if (ColumnarNullPolicy.dropsNulls(params.indexMode(), IndexVersion.current())) {
+            value = dropNulls(value);
+        }
         ValuesMode mode = ValuesMode.from(fieldMapping, params);
         var ignoreAboveRaw = fieldMapping.get("ignore_above");
         int ignoreAbove = (ignoreAboveRaw instanceof Number n && params.indexMode().isStrictColumnar() == false)
@@ -147,6 +153,29 @@ public class FlattenedFieldRootBlockLoaderTests extends BinaryDVBlockLoaderTestC
             // Inline ordering requires columnar index mode AND binary doc values.
             return params.indexMode().isStrictColumnar() && params.binaryDocValues() ? AS_IS_INLINE : AS_IS_OFFSETS;
         }
+    }
+
+    /**
+     * Removes the nulls that remain after {@code null_value}, as an index created on or after
+     * {@link org.elasticsearch.index.IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} does: a null leaf has no key, and a null array element
+     * has no slot.
+     */
+    private static Object dropNulls(Object value) {
+        return switch (value) {
+            case null -> null;
+            case Map<?, ?> map -> {
+                LinkedHashMap<String, Object> kept = new LinkedHashMap<>();
+                for (Map.Entry<?, ?> entry : map.entrySet()) {
+                    Object entryValue = dropNulls(entry.getValue());
+                    if (entryValue != null) {
+                        kept.put((String) entry.getKey(), entryValue);
+                    }
+                }
+                yield kept;
+            }
+            case List<?> list -> list.stream().map(FlattenedFieldRootBlockLoaderTests::dropNulls).filter(Objects::nonNull).toList();
+            default -> value;
+        };
     }
 
     /**

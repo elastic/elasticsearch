@@ -2313,6 +2313,7 @@ public class FlattenedFieldMapperTests extends MapperTestCase {
      * the sub-field being absent for none.
      */
     public void testMappedSubFieldDropsNullsInStrictColumnar() throws IOException {
+        assumeTrue("behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
         String type = randomFrom("keyword", "long", "ip", "boolean", "date");
         DocumentMapper mapper = createMappedSubFieldMapperService(IndexMode.LOGSDB_COLUMNAR, type).documentMapper();
         List<Object> array = randomArrayWithNull(twoDistinctSubFieldValues(type));

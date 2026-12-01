@@ -138,7 +138,6 @@ public class MapperFeatures implements FeatureSpecification {
     public static final NodeFeature DOC_VALUES_ON_FAILURE = new NodeFeature("mapper.doc_values.on_failure");
     public static final NodeFeature DOC_VALUES_TOP_LEVEL_ATTRIBUTES = new NodeFeature("mapper.doc_values.top_level_attributes");
     public static final NodeFeature COLUMNAR_BARE_NULL_IS_ABSENCE = new NodeFeature("mapper.columnar.bare_null_is_absence");
-    public static final NodeFeature COLUMNAR_NULL_ELEMENTS_DROPPED = new NodeFeature("mapper.columnar.null_elements_dropped");
     public static final NodeFeature FLATTENED_COLUMNAR_ROOT_VALUES = new NodeFeature("mapper.flattened.columnar_root_values");
     public static final NodeFeature DENSE_VECTOR_DYNAMIC_TEMPLATE_NESTED_OBJECT_FIX = new NodeFeature(
         "mapper.dense_vector.dynamic_template_nested_object_fix"
@@ -337,7 +336,6 @@ public class MapperFeatures implements FeatureSpecification {
             DOC_VALUES_ON_FAILURE,
             DOC_VALUES_TOP_LEVEL_ATTRIBUTES,
             COLUMNAR_BARE_NULL_IS_ABSENCE,
-            COLUMNAR_NULL_ELEMENTS_DROPPED,
             FLATTENED_COLUMNAR_ROOT_VALUES,
             DISK_BBQ_STABLE_FORMAT_SELECTION,
             PUT_MAPPING_NO_TYPES_CHECK,

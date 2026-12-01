@@ -53,7 +53,11 @@ setup:
 ---
 IS NOT NULL keeps only documents with a non-null keyword value when it is pushed down:
   - requires:
-      cluster_features: [ "mapper.columnar.null_elements_dropped" ]
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: PUT
+          path: /{index}
+          capabilities: [ columnar_drops_null_elements ]
       reason: "a null element is dropped, so the pushed down exists matches only documents with a value"
 
   - do:
@@ -93,7 +97,11 @@ IS NOT NULL keeps only documents with a non-null long value when it is evaluated
 ---
 IS NOT NULL returns the same rows pushed down and evaluated on a keyword field:
   - requires:
-      cluster_features: [ "mapper.columnar.null_elements_dropped" ]
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: PUT
+          path: /{index}
+          capabilities: [ columnar_drops_null_elements ]
       reason: "a null element is dropped, so the pushed down and the evaluated IS NOT NULL agree"
 
   - do:

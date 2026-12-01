@@ -549,6 +549,7 @@ public abstract class OffsetDocValuesLoaderTestCase extends MapperServiceTestCas
      * field's own array is the field being absent.
      */
     public void testStrictColumnarDropsNulls() throws Exception {
+        assumeTrue("behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
         assertStrictColumnarNulls(IndexVersion.current(), true);
     }
 

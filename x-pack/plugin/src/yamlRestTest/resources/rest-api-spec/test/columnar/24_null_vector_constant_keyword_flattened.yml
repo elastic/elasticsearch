@@ -170,7 +170,11 @@ setup:
 ---
 exists matches only documents with a non-null value on a flattened field in every strict columnar mode:
   - requires:
-      cluster_features: [ "mapper.columnar.null_elements_dropped" ]
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: PUT
+          path: /{index}
+          capabilities: [ columnar_drops_null_elements ]
       reason: "null keys and elements of a flattened field are dropped, so exists matches only documents with a value"
 
   - do:
@@ -277,7 +281,11 @@ exists on a flattened key matches only documents with a non-null value for that 
 ---
 synthetic source drops the null elements of a flattened field in every strict columnar mode:
   - requires:
-      cluster_features: [ "mapper.columnar.null_elements_dropped" ]
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: PUT
+          path: /{index}
+          capabilities: [ columnar_drops_null_elements ]
       reason: "null keys and elements of a flattened field are dropped from the source"
 
   - do:

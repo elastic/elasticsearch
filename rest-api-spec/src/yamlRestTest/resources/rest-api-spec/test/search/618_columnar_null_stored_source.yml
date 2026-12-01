@@ -138,7 +138,11 @@ columnar_stored returns the same source as synthetic for a keyword, a long, a da
 ---
 columnar_stored drops the null elements of a keyword, a long, a date, a boolean, a scaled_float and a geo_point:
   - requires:
-      cluster_features: [ "mapper.columnar.null_elements_dropped" ]
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: PUT
+          path: /{index}
+          capabilities: [ columnar_drops_null_elements ]
       reason: "columnar_stored builds its source at index time and drops null array elements"
 
   - do:

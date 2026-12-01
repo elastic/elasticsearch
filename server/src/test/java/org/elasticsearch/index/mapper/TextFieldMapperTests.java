@@ -589,7 +589,7 @@ public class TextFieldMapperTests extends MapperTestCase {
             // values must restore arrival order and the duplicate. The null is dropped, unless the index was created before the new
             // version,
             // which keeps its position.
-            String nullElement = version.equals(IndexVersion.current()) ? "" : "null,";
+            String nullElement = ColumnarNullPolicy.dropsNulls(IndexMode.COLUMNAR, version) ? "" : "null,";
             assertThat(
                 syntheticSource(mapper, b -> b.array("field", v2, v1, null, v3, v2)),
                 containsString("\"field\":[\"" + v2 + "\",\"" + v1 + "\"," + nullElement + "\"" + v3 + "\",\"" + v2 + "\"]")
@@ -607,7 +607,7 @@ public class TextFieldMapperTests extends MapperTestCase {
         String longValue = randomAlphanumericOfLength(40000); // exceeds IndexWriter.MAX_TERM_LENGTH (32766)
         for (IndexVersion version : columnarNullVersions()) {
             DocumentMapper mapper = columnarTextMapper(version);
-            String nullElement = version.equals(IndexVersion.current()) ? "" : "null,";
+            String nullElement = ColumnarNullPolicy.dropsNulls(IndexMode.COLUMNAR, version) ? "" : "null,";
             assertThat(
                 syntheticSource(mapper, b -> b.array("field", longValue, null, shortValue)),
                 containsString("\"field\":[\"" + longValue + "\"," + nullElement + "\"" + shortValue + "\"]")

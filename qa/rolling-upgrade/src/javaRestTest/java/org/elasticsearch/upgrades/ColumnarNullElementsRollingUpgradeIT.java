@@ -80,6 +80,10 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
         forceMerge(OLD_INDEX);
         assertKeepsNullElements(OLD_INDEX, "1", "2", "3", "4");
 
+        // Dropping nulls is behind a feature flag, which a release build leaves off.
+        if (clusterHasCapability("PUT", "/{index}", List.of(), List.of("columnar_drops_null_elements")).orElse(false) == false) {
+            return;
+        }
         createIndexWithNullElements(NEW_INDEX);
         ensureGreen(NEW_INDEX);
         assertDropsNullElements(NEW_INDEX, "1", "2");

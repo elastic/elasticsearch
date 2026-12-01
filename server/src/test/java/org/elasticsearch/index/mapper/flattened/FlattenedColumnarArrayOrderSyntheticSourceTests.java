@@ -15,6 +15,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
@@ -37,6 +38,10 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
 
     private DocumentMapper columnarMapper() throws IOException {
         return columnarMapper(IndexVersion.current());
+    }
+
+    private static void assumeNullsAreDropped() {
+        assumeTrue("behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
     }
 
     /** The newest index version that still keeps the null slots of a flattened field. */
@@ -103,6 +108,7 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
     }
 
     public void testInterleavedNullsDroppedWithinKey() throws IOException {
+        assumeNullsAreDropped();
         var mapper = columnarMapper();
         assertEquals(
             """
@@ -121,6 +127,7 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
     }
 
     public void testAllNullArrayIsAbsent() throws IOException {
+        assumeNullsAreDropped();
         var mapper = columnarMapper();
         assertEquals(
             "{}",
@@ -138,6 +145,7 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
     }
 
     public void testLoneNullIsAbsent() throws IOException {
+        assumeNullsAreDropped();
         var mapper = columnarMapper();
         assertEquals("{}", syntheticSource(mapper, b -> b.startObject("field").startArray("key").nullValue().endArray().endObject()));
         assertEquals("{}", syntheticSource(mapper, b -> b.startObject("field").nullField("key").endObject()));
@@ -189,6 +197,7 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
     }
 
     public void testMultipleKeysWithArraysAndNulls() throws IOException {
+        assumeNullsAreDropped();
         var mapper = columnarMapper();
         assertEquals(
             """

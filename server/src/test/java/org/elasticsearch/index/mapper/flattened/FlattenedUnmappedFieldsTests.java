@@ -18,6 +18,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.mapper.IgnoredSourceFieldMapper;
@@ -397,6 +398,7 @@ public class FlattenedUnmappedFieldsTests extends MapperServiceTestCase {
 
     /** Arrays keep document order and duplicates but not nulls; the sink stores keywords, so numbers and booleans come back as strings. */
     public void testSyntheticSourceKeepsAbsorbedArraysAndStringifiesValues() throws IOException {
+        assumeTrue("behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
         DocumentMapper mapper = columnarService(b -> {}).documentMapper();
         long n = randomLongBetween(0, 1000);
 

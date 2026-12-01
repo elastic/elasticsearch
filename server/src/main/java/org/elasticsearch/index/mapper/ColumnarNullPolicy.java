@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.mapper;
 
+import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
@@ -34,6 +35,12 @@ import org.elasticsearch.index.IndexVersions;
  */
 public final class ColumnarNullPolicy {
 
+    /**
+     * Gates dropping the nulls of a strictly columnar index. While it is off every index keeps recording null slots, whatever version
+     * it was created at, and no index created by a build with the flag on depends on the behaviour.
+     */
+    public static final FeatureFlag FEATURE_FLAG = new FeatureFlag("columnar_drops_null_elements");
+
     private ColumnarNullPolicy() {}
 
     /**
@@ -45,7 +52,9 @@ public final class ColumnarNullPolicy {
 
     /** Like {@link #dropsNulls(IndexSettings)}, for a mapper that kept the mode and version rather than the settings. */
     public static boolean dropsNulls(IndexMode mode, IndexVersion indexVersionCreated) {
-        return mode.isStrictColumnar() && indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS);
+        return FEATURE_FLAG.isEnabled()
+            && mode.isStrictColumnar()
+            && indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS);
     }
 
     /**

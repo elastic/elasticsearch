@@ -66,6 +66,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
 import java.util.stream.LongStream;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -613,7 +614,9 @@ public class NestedChildLoadersTests extends ComputeTestCase {
 
     /**
      * As above, but reads with {@link NestedChildren#read} and skips the first parent's remaining children once
-     * {@code firstParentIsDone} holds for the rows read. A {@code null} {@code firstParentIsDone} reads with {@link NestedChildren#expand}.
+     * {@code firstParentIsDone} holds for the rows read. A {@code null} {@code firstParentIsDone} reads with
+     * {@link NestedChildren#expand}, which also gives a row of nulls for a parent without children, and checks that
+     * {@link NestedChildren#read}, which NESTED_ANY uses and which takes a different reader path, gives the other rows.
      */
     private List<List<Object>> readChildren(
         Settings settings,
@@ -633,46 +636,66 @@ public class NestedChildLoadersTests extends ComputeTestCase {
             PlannerSettings.DEFAULTS,
             EsqlTestUtils.TEST_CFG
         );
+        if (firstParentIsDone != null) {
+            return readRows(factory, firstParentIsDone);
+        }
+        List<List<Object>> expanded = expandRows(factory);
+        List<List<Object>> read = readRows(factory, rows -> false);
+        Set<Object> parentsWithChildren = read.stream().map(row -> row.get(0)).collect(Collectors.toSet());
+        assertThat(expanded.stream().filter(row -> parentsWithChildren.contains(row.get(0))).toList(), equalTo(read));
+        return expanded;
+    }
+
+    private List<List<Object>> expandRows(NestedChildren.Factory factory) {
+        BlockFactory blockFactory = blockFactory();
+        DriverContext driverContext = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
+        List<List<Object>> rows = new ArrayList<>();
+        try (
+            NestedChildren children = factory.get(driverContext);
+            DocBlock parents = parents(blockFactory, parentDocs);
+            NestedChildren.Expansion expansion = children.expand(parents.asVector(), between(1, 4))
+        ) {
+            while (expansion.hasNext()) {
+                NestedChildren.Rows page = expansion.next();
+                try {
+                    for (int r = 0; r < page.count(); r++) {
+                        List<Object> row = new ArrayList<>();
+                        row.add(page.positions()[page.offset() + r]);
+                        for (Block field : page.fields()) {
+                            row.add(normalize(BlockUtils.toJavaObject(field, r)));
+                        }
+                        rows.add(row);
+                    }
+                } finally {
+                    Releasables.closeExpectNoException(page.fields());
+                }
+            }
+        }
+        assertThat(blockFactory.breaker().getUsed(), equalTo(0L));
+        return rows;
+    }
+
+    private List<List<Object>> readRows(NestedChildren.Factory factory, Predicate<List<List<Object>>> firstParentIsDone) {
         BlockFactory blockFactory = blockFactory();
         DriverContext driverContext = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
         List<List<Object>> rows = new ArrayList<>();
         try (NestedChildren children = factory.get(driverContext); DocBlock parents = parents(blockFactory, parentDocs)) {
-            if (firstParentIsDone == null) {
-                try (NestedChildren.Expansion expansion = children.expand(parents.asVector(), between(1, 4))) {
-                    while (expansion.hasNext()) {
-                        NestedChildren.Rows page = expansion.next();
-                        try {
-                            for (int r = 0; r < page.count(); r++) {
-                                List<Object> row = new ArrayList<>();
-                                row.add(page.positions()[page.offset() + r]);
-                                for (Block field : page.fields()) {
-                                    row.add(normalize(BlockUtils.toJavaObject(field, r)));
-                                }
-                                rows.add(row);
-                            }
-                        } finally {
-                            Releasables.closeExpectNoException(page.fields());
+            children.read(
+                parents.asVector(),
+                position -> true,
+                position -> position != 0 || firstParentIsDone.test(rows) == false,
+                page -> {
+                    IntVector parentPositions = page.<IntBlock>getBlock(0).asVector();
+                    for (int p = 0; p < page.getPositionCount(); p++) {
+                        List<Object> row = new ArrayList<>();
+                        row.add(parentPositions.getInt(p));
+                        for (int b = 1; b < page.getBlockCount(); b++) {
+                            row.add(normalize(BlockUtils.toJavaObject(page.<Block>getBlock(b), p)));
                         }
+                        rows.add(row);
                     }
                 }
-            } else {
-                children.read(
-                    parents.asVector(),
-                    position -> true,
-                    position -> position != 0 || firstParentIsDone.test(rows) == false,
-                    page -> {
-                        IntVector parentPositions = page.<IntBlock>getBlock(0).asVector();
-                        for (int p = 0; p < page.getPositionCount(); p++) {
-                            List<Object> row = new ArrayList<>();
-                            row.add(parentPositions.getInt(p));
-                            for (int b = 1; b < page.getBlockCount(); b++) {
-                                row.add(normalize(BlockUtils.toJavaObject(page.<Block>getBlock(b), p)));
-                            }
-                            rows.add(row);
-                        }
-                    }
-                );
-            }
+            );
         }
         assertThat(blockFactory.breaker().getUsed(), equalTo(0L));
         return rows;

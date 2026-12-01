@@ -296,22 +296,6 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
         assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 
-    /** Adds a row of the parent position and the child's fields for each row of {@code rows}, and releases its fields. */
-    private static void addRows(NestedChildren.Rows rows, List<List<Object>> sink) {
-        LongBlock prices = (LongBlock) rows.fields()[0];
-        BytesRefBlock notes = (BytesRefBlock) rows.fields()[1];
-        for (int i = 0; i < rows.count(); i++) {
-            sink.add(
-                Arrays.asList(
-                    rows.positions()[rows.offset() + i],
-                    prices.isNull(i) ? null : prices.getLong(prices.getFirstValueIndex(i)),
-                    notes.isNull(i) ? null : notes.getBytesRef(notes.getFirstValueIndex(i), new BytesRef()).utf8ToString()
-                )
-            );
-        }
-        releaseFields(rows);
-    }
-
     private static void releaseFields(NestedChildren.Rows rows) {
         for (Block field : rows.fields()) {
             field.close();
@@ -490,9 +474,9 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
 
     /**
      * The reader gives one child per page, so after the first rows it still holds the rest of the children the closed
-     * expansion asked for. The next expansion must still read every child.
+     * expansion asked for, and no expansion may start on it.
      */
-    public void testExpansionOpenedAfterOneClosedWhileReaderHeldChildrenGivesEveryRow() {
+    public void testExpansionOpenedAfterOneClosedWhileReaderHeldChildrenIsRefused() {
         assumeTrue("the reader only splits children of one segment of one shard", parentsPerSegment() >= 100 && shardCount() == 1);
         PlannerSettings oneChildPerReadPage = PlannerSettings.DEFAULTS.valuesLoadingJumboSize(ByteSizeValue.ofBytes(1));
         var context = driverContext();
@@ -505,13 +489,8 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
                 releaseFields(rows);
                 assertThat(first.hasNext(), is(true));
             }
-            List<List<Object>> actual = new ArrayList<>();
-            try (NestedChildren.Expansion second = children.expand(docs, 64)) {
-                while (second.hasNext()) {
-                    addRows(second.next(), actual);
-                }
-            }
-            assertThat(actual, equalTo(expectedRows(range(0, 100))));
+            IllegalStateException e = expectThrows(IllegalStateException.class, () -> children.expand(docs, 64));
+            assertThat(e.getMessage(), equalTo("the previous expansion was closed before the reader gave all its children"));
         }
         page.releaseBlocks();
         assertThat(context.breaker().getUsed(), equalTo(0L));

@@ -7,7 +7,6 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.apache.lucene.index.IndexReader;
-import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.join.BitSetProducer;
 import org.apache.lucene.util.BitSet;
 import org.elasticsearch.common.Strings;
@@ -73,10 +72,10 @@ public final class NestedChildren implements Releasable {
     public record Factory(IndexedByShardId<Shard> shards, @Nullable ValuesSourceReaderOperator.Factory reader) {
         public NestedChildren get(DriverContext context) {
             if (reader == null) {
-                return new NestedChildren(context, shards, null, null, new ElementType[0]);
+                return new NestedChildren(context, shards, null, new ElementType[0]);
             }
             ElementType[] types = reader.fields().stream().map(ValuesSourceReaderOperator.FieldInfo::type).toArray(ElementType[]::new);
-            return new NestedChildren(context, shards, reader, (ValuesSourceReaderOperator) reader.get(context), types);
+            return new NestedChildren(context, shards, (ValuesSourceReaderOperator) reader.get(context), types);
         }
     }
 
@@ -224,9 +223,7 @@ public final class NestedChildren implements Releasable {
     private final DriverContext context;
     private final IndexedByShardId<Shard> shards;
     @Nullable
-    private final ValuesSourceReaderOperator.Factory readerFactory;
-    @Nullable
-    private ValuesSourceReaderOperator reader;
+    private final ValuesSourceReaderOperator reader;
     /** The reader still holds children of an expansion that was closed before it read them. */
     private boolean readerBusy;
     private final ElementType[] types;
@@ -241,13 +238,11 @@ public final class NestedChildren implements Releasable {
     private NestedChildren(
         DriverContext context,
         IndexedByShardId<Shard> shards,
-        @Nullable ValuesSourceReaderOperator.Factory readerFactory,
         @Nullable ValuesSourceReaderOperator reader,
         ElementType[] types
     ) {
         this.context = context;
         this.shards = shards;
-        this.readerFactory = readerFactory;
         this.reader = reader;
         this.types = types;
         this.fieldsProjection = IntStream.range(1, 1 + types.length).toArray();
@@ -288,13 +283,11 @@ public final class NestedChildren implements Releasable {
                 if (shard.children() == null || parent == 0) {
                     continue;
                 }
-                LeafReaderContext leaf = shard.reader().leaves().get(segment);
-                BitSet children = shard.children().getBitSet(leaf);
+                BitSet children = childBits(shard, segment);
                 if (children == null) {
                     continue;
                 }
-                int first = shard.parents().getBitSet(leaf).prevSetBit(parent - 1) + 1;
-                int child = children.nextSetBit(first);
+                int child = firstChild(shard, segment, children, parent);
                 while (child < parent && keepReading.test(p)) {
                     shardIds[count] = shardId;
                     segments[count] = segment;
@@ -336,15 +329,7 @@ public final class NestedChildren implements Releasable {
             segmentVector = blockFactory.newIntArrayVector(Arrays.copyOf(segments, count), count);
             docVector = blockFactory.newIntArrayVector(Arrays.copyOf(docs, count), count);
             positionVector = blockFactory.newIntArrayVector(Arrays.copyOf(positions, count), count);
-            // The parent page holds the shards while its children are read. A parent repeated by a join or an expansion
-            // repeats its children.
-            children = new DocVector(
-                AlwaysReferencedIndexedByShardId.INSTANCE,
-                shardVector,
-                segmentVector,
-                docVector,
-                DocVector.config().mayContainDuplicates(mayContainDuplicates)
-            );
+            children = childDocs(shardVector, segmentVector, docVector, mayContainDuplicates);
             shardVector = segmentVector = docVector = null;
             Page input = new Page(children.asBlock(), positionVector.asBlock());
             children = null;
@@ -372,6 +357,32 @@ public final class NestedChildren implements Releasable {
         } finally {
             Releasables.closeExpectNoException(shardVector, segmentVector, docVector, positionVector, children);
         }
+    }
+
+    /** The bitset of the child documents in {@code segment} of {@code shard}, or {@code null} when it has none. */
+    @Nullable
+    private static BitSet childBits(Shard shard, int segment) throws IOException {
+        return shard.children().getBitSet(shard.reader().leaves().get(segment));
+    }
+
+    /** The first child document of the parent {@code parentDoc}, or a doc id at or after it when the parent has none. */
+    private static int firstChild(Shard shard, int segment, BitSet children, int parentDoc) throws IOException {
+        int first = shard.parents().getBitSet(shard.reader().leaves().get(segment)).prevSetBit(parentDoc - 1) + 1;
+        return children.nextSetBit(first);
+    }
+
+    /**
+     * The parent page holds the shards while its children are read. A parent repeated by a join or an expansion repeats
+     * its children.
+     */
+    private static DocVector childDocs(IntVector shards, IntVector segments, IntVector docs, boolean mayContainDuplicates) {
+        return new DocVector(
+            AlwaysReferencedIndexedByShardId.INSTANCE,
+            shards,
+            segments,
+            docs,
+            DocVector.config().mayContainDuplicates(mayContainDuplicates)
+        );
     }
 
     private static void accept(Page page, Consumer<Page> consumer) {
@@ -404,9 +415,7 @@ public final class NestedChildren implements Releasable {
             throw new IllegalStateException("the previous expansion is still open");
         }
         if (readerBusy) {
-            Releasables.closeExpectNoException(reader);
-            reader = (ValuesSourceReaderOperator) readerFactory.get(context);
-            readerBusy = false;
+            throw new IllegalStateException("the previous expansion was closed before the reader gave all its children");
         }
         if (buffers == null) {
             buffers = new Buffers();
@@ -675,13 +684,11 @@ public final class NestedChildren implements Releasable {
             if (shard.children() == null || parentDoc == 0) {
                 return;
             }
-            LeafReaderContext leaf = shard.reader().leaves().get(segment);
-            BitSet bits = shard.children().getBitSet(leaf);
+            BitSet bits = childBits(shard, segment);
             if (bits == null) {
                 return;
             }
-            int first = shard.parents().getBitSet(leaf).prevSetBit(parentDoc - 1) + 1;
-            int child = bits.nextSetBit(first);
+            int child = firstChild(shard, segment, bits, parentDoc);
             if (child < parentDoc) {
                 siblings = bits;
                 nextChild = child;
@@ -698,15 +705,7 @@ public final class NestedChildren implements Releasable {
                 shardVector = sameOrArray(childShards);
                 segmentVector = sameOrArray(childSegments);
                 docVector = blockFactory.newIntArrayVector(Arrays.copyOf(docs, children), children);
-                // The parent page holds the shards while its children are read. A parent repeated by a join or an expansion
-                // repeats its children.
-                childDocs = new DocVector(
-                    AlwaysReferencedIndexedByShardId.INSTANCE,
-                    shardVector,
-                    segmentVector,
-                    docVector,
-                    DocVector.config().mayContainDuplicates(parents.mayContainDuplicates())
-                );
+                childDocs = childDocs(shardVector, segmentVector, docVector, parents.mayContainDuplicates());
                 shardVector = segmentVector = docVector = null;
                 Page input = new Page(childDocs.asBlock());
                 childDocs = null;

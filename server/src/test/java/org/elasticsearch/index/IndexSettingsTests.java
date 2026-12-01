@@ -1823,12 +1823,11 @@ public class IndexSettingsTests extends ESTestCase {
             .build();
         assertFalse(IndexSettings.BATCH_INDEXING.get(routingPath));
         assertFalse(IndexSettings.isBatchIndexingEnabled(routingPath));
-        assertFalse(IndexSettingsModule.newIndexSettings("index", routingPath).isBatchIndexingEnabled());
 
         assumeTrue("setting can only be enabled with the batch_indexing feature flag", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
         Settings explicitOptIn = Settings.builder().put(routingPath).put(IndexSettings.BATCH_INDEXING.getKey(), true).build();
         assertTrue(IndexSettings.BATCH_INDEXING.get(explicitOptIn));
-        assertTrue(IndexSettingsModule.newIndexSettings("index", explicitOptIn).isBatchIndexingEnabled());
+        assertTrue(IndexSettings.isBatchIndexingEnabled(explicitOptIn));
     }
 
     public void testBatchIndexingFallsBackToDeprecatedTimeSeriesSetting() {
@@ -1900,12 +1899,26 @@ public class IndexSettingsTests extends ESTestCase {
 
     public void testIsBatchIndexingEnabledRequiresFeatureFlag() {
         assumeTrue("setting is only registered with the batch_indexing feature flag", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
-        IndexSettings enabled = IndexSettingsModule.newIndexSettings(
-            "index",
-            Settings.builder().put(IndexSettings.BATCH_INDEXING.getKey(), true).build()
-        );
-        assertTrue(enabled.isBatchIndexingEnabled());
-        assertFalse(IndexSettingsModule.newIndexSettings("index", Settings.EMPTY).isBatchIndexingEnabled());
+        assertTrue(IndexSettings.isBatchIndexingEnabled(Settings.builder().put(IndexSettings.BATCH_INDEXING.getKey(), true).build()));
+        assertFalse(IndexSettings.isBatchIndexingEnabled(Settings.EMPTY));
+    }
+
+    /**
+     * Whether an index supports batch indexing doesn't depend on {@code index.batch_indexing}, which only controls the conversion
+     * of XContent items in {@code _bulk}, so pre-built batches take the batch path on indices that don't opt in.
+     */
+    public void testIsBatchIndexingSupportedIgnoresIndexSetting() {
+        boolean flag = BatchIndexingEnabled.FEATURE_FLAG.isEnabled();
+        Settings.Builder builder = Settings.builder();
+        if (randomBoolean()) {
+            builder.put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES).put(IndexMetadata.INDEX_ROUTING_PATH.getKey(), "dim");
+        }
+        if (flag && randomBoolean()) {
+            builder.put(IndexSettings.BATCH_INDEXING.getKey(), randomBoolean());
+        }
+        Settings settings = builder.build();
+        assertThat(IndexSettings.isBatchIndexingSupported(settings), equalTo(flag));
+        assertThat(IndexSettingsModule.newIndexSettings("index", settings).isBatchIndexingSupported(), equalTo(flag));
     }
 
     public void testBatchIndexingDefaultsToFalseForStoredSource() {
@@ -1916,7 +1929,8 @@ public class IndexSettingsTests extends ESTestCase {
             .build();
         assertFalse(IndexSettings.BATCH_INDEXING.get(tsdbStored));
         assertFalse(IndexSettings.isBatchIndexingEnabled(tsdbStored));
-        assertFalse(IndexSettingsModule.newIndexSettings("index", tsdbStored).isBatchIndexingEnabled());
+        assertFalse(IndexSettings.isBatchIndexingSupported(tsdbStored));
+        assertFalse(IndexSettingsModule.newIndexSettings("index", tsdbStored).isBatchIndexingSupported());
     }
 
     public void testDeprecatedBatchIndexingIgnoredForStoredSource() {
@@ -1943,7 +1957,6 @@ public class IndexSettingsTests extends ESTestCase {
             e.getMessage(),
             equalTo("[index.batch_indexing] can't be enabled for [index.mode=time_series] indices with [index.mapping.source.mode=stored]")
         );
-        expectThrows(IllegalArgumentException.class, () -> IndexSettingsModule.newIndexSettings("index", stored));
     }
 
     public void testExplicitBatchIndexingHonoredForStoredSourceOutsideTimeSeries() {
@@ -1954,6 +1967,7 @@ public class IndexSettingsTests extends ESTestCase {
             .put(IndexSettings.BATCH_INDEXING.getKey(), true)
             .build();
         assertTrue(IndexSettings.isBatchIndexingEnabled(stored));
-        assertTrue(IndexSettingsModule.newIndexSettings("index", stored).isBatchIndexingEnabled());
+        assertTrue(IndexSettings.isBatchIndexingSupported(stored));
+        assertTrue(IndexSettingsModule.newIndexSettings("index", stored).isBatchIndexingSupported());
     }
 }

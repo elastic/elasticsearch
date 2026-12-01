@@ -33,6 +33,7 @@ import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
+import java.time.DateTimeException;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
@@ -505,7 +506,11 @@ public final class QueryStringQueryBuilder extends LeafQueryBuilder<QueryStringQ
      */
     public QueryStringQueryBuilder timeZone(String timeZone) {
         if (timeZone != null) {
-            this.timeZone = ZoneId.of(timeZone);
+            try {
+                this.timeZone = ZoneId.of(timeZone);
+            } catch (DateTimeException e) {
+                throw new IllegalArgumentException(e);
+            }
         } else {
             this.timeZone = null;
         }

@@ -552,14 +552,23 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
 
         DiscoveryNode masterNode = state.nodes().getMasterNode();
 
-        for (final var entry : pendingAllocationStates.entrySet()) {
-            final ShardAllocationId key = entry.getKey();
-            final ShardRouting currentRouting = localRoutingNode.getByShardId(key.shardId());
-            switch (entry.getValue()) {
-                case PendingAllocationState.InFlight ticket -> evictIfAttemptStale(key, ticket, currentRouting, state);
-                case PendingAllocationState.AwaitingRecoveryRetry ticket -> evictIfAttemptStale(key, ticket, currentRouting, state);
-                case PendingAllocationState.AttemptConcluded ticket -> evictIfAttemptStale(key, ticket, currentRouting, state);
-                case PendingAllocationState.FailureReported ticket -> evictOrResendFailure(key, ticket, currentRouting, state, masterNode);
+        synchronized (pendingAllocationStates) {
+            // Synchronized so the read-then-evict below is atomic with onRecoveryDone/onRecoveryFailure(ABORT)
+            for (final var entry : pendingAllocationStates.entrySet()) {
+                final ShardAllocationId key = entry.getKey();
+                final ShardRouting currentRouting = localRoutingNode.getByShardId(key.shardId());
+                switch (entry.getValue()) {
+                    case PendingAllocationState.InFlight ticket -> evictIfAttemptStale(key, ticket, currentRouting, state);
+                    case PendingAllocationState.AwaitingRecoveryRetry ticket -> evictIfAttemptStale(key, ticket, currentRouting, state);
+                    case PendingAllocationState.AttemptConcluded ticket -> evictIfAttemptStale(key, ticket, currentRouting, state);
+                    case PendingAllocationState.FailureReported ticket -> evictOrResendFailure(
+                        key,
+                        ticket,
+                        currentRouting,
+                        state,
+                        masterNode
+                    );
+                }
             }
         }
     }
@@ -571,6 +580,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         ClusterState state
     ) {
         assert Thread.holdsLock(this);
+        assert Thread.holdsLock(pendingAllocationStates);
         // Normally master only moves an allocation to STARTED after we send shardStarted for that exact
         // allocation id, which we never do while this ticket is held. But a shardStarted send can outlive
         // the attempt that issued it: ShardStateAction retries it across a master failover, and if
@@ -611,6 +621,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         DiscoveryNode masterNode
     ) {
         assert Thread.holdsLock(this);
+        assert Thread.holdsLock(pendingAllocationStates);
         if (currentRouting == null || currentRouting.allocationId().getId().equals(key.allocationId()) == false) {
             logger.debug("{} evicting stale {} ticket: allocation no longer current", key, ticket);
             pendingAllocationStates.remove(key, ticket);
@@ -1644,15 +1655,21 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             ShardLongFieldRange timestampMillisFieldRange,
             ShardLongFieldRange eventIngestedMillisFieldRange
         ) {
+            // Synchronized on pendingAllocationStates itself for atomicity with updatePendingAllocationTracker.
+            // Don't synchronize on IndicesClusterStateService since cluster state apply can take a while and we don't
+            // want to block recovery from finishing.
+            // determined was no longer current.
             final var key = ShardAllocationId.fromRouting(shardRouting);
-            // Relies on InFlight#equals using reference-identity rather than value-equality. Replaced with
-            // AttemptConcluded, not removed outright, so the retry count is still visible to
-            // getLocalRecoveryRetryCount until this node's cluster state catches up with the shard being started.
-            pendingAllocationStates.replace(
-                key,
-                inFlightTicket,
-                new PendingAllocationState.AttemptConcluded(inFlightTicket.localRecoveryRetries(), primaryTerm)
-            );
+            synchronized (pendingAllocationStates) {
+                // Relies on InFlight#equals using reference-identity rather than value-equality. Replaced with
+                // AttemptConcluded, not removed outright, so the retry count is still visible to
+                // getLocalRecoveryRetryCount until this node's cluster state catches up with the shard being started.
+                pendingAllocationStates.replace(
+                    key,
+                    inFlightTicket,
+                    new PendingAllocationState.AttemptConcluded(inFlightTicket.localRecoveryRetries(), primaryTerm)
+                );
+            }
             shardStateAction.shardStarted(
                 shardRouting,
                 primaryTerm,
@@ -1672,12 +1689,20 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 // Replaced with AttemptConcluded rather than removed, so the retry count stays visible to
                 // getLocalRecoveryRetryCount until this node's cluster state reflects whatever happens to this
                 // allocation next.
+                //
+                // Synchronized on pendingAllocationStates for the same reason as the equivalent replace in
+                // onRecoveryDone: without it, this could race updatePendingAllocationTracker's sweep and leave a
+                // stale AttemptConcluded behind.
                 final var key = ShardAllocationId.fromRouting(shardRouting);
-                if (pendingAllocationStates.replace(
-                    key,
-                    inFlightTicket,
-                    new PendingAllocationState.AttemptConcluded(inFlightTicket.localRecoveryRetries(), primaryTerm)
-                )) {
+                final boolean replaced;
+                synchronized (pendingAllocationStates) {
+                    replaced = pendingAllocationStates.replace(
+                        key,
+                        inFlightTicket,
+                        new PendingAllocationState.AttemptConcluded(inFlightTicket.localRecoveryRetries(), primaryTerm)
+                    );
+                }
+                if (replaced) {
                     logger.trace("{} recovery aborted; ticket now AttemptConcluded", key);
                 } else {
                     logger.trace("{} recovery aborted; ticket no longer the current attempt", key);

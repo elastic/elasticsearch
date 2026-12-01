@@ -1508,6 +1508,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             );
         }
         var expressions = visitList(this, condition.booleanExpression(), Expression.class);
+        rejectAnyParams(expressions, "in a LEFT OUTER JOIN condition");
         for (Expression expression : expressions) {
             if (expression instanceof UnresolvedAttribute == false) {
                 throw new ParsingException(
@@ -1524,20 +1525,27 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
 
     private record JoinInfo(List<Attribute> joinFields, List<Expression> joinExpressions) {}
 
+    /**
+     * A join condition is not a filter that can drop a part, as the join keys are what the join is about: a parameter that stands
+     * for "Any" in it is reported with that reason, and not with the error of the condition not being what a join supports.
+     */
+    private void rejectAnyParams(List<Expression> conditions, String where) {
+        for (Expression condition : conditions) {
+            List<Expression> anyParams = condition.collect(AnyParam.class::isInstance);
+            if (anyParams.isEmpty() == false) {
+                AnyParam any = (AnyParam) anyParams.getFirst();
+                throw anyParamError(anyParamValue(), any.source(), any.parameterText(), where);
+            }
+        }
+    }
+
     @Override
     public JoinInfo visitJoinCondition(EsqlBaseParser.JoinConditionContext ctx) {
         var expressions = visitList(this, ctx.booleanExpression(), Expression.class);
         if (expressions.isEmpty()) {
             throw new ParsingException(source(ctx), "JOIN ON clause cannot be empty");
         }
-        for (Expression expression : expressions) {
-            // A join condition is not a filter that can drop a part, as the join keys are what the lookup is about
-            List<Expression> anyParams = expression.collect(AnyParam.class::isInstance);
-            if (anyParams.isEmpty() == false) {
-                AnyParam any = (AnyParam) anyParams.getFirst();
-                throw anyParamError(anyParamValue(), any.source(), any.parameterText(), "in a LOOKUP JOIN condition");
-            }
-        }
+        rejectAnyParams(expressions, "in a LOOKUP JOIN condition");
 
         // Inspect the first expression to determine the type of join (field-based or expression-based)
         // We treat literals as field-based as it is more likely the user was trying to write a field name

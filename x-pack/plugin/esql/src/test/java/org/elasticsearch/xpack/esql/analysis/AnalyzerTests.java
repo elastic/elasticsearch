@@ -6477,14 +6477,10 @@ public class AnalyzerTests extends AnalyzerTestCase {
         var plan = defaultMapping().query("from test | stats y = count(x) by x = emp_no, x = languages");
         Aggregate aggregate = plan.collect(Aggregate.class).getFirst();
         NameId last = as(aggregate.groupings().get(1), Alias.class).id();
+        // Only the references inside y: STATS adds an output reference for each grouping, which would satisfy a check over all of them.
+        Alias y = as(aggregate.aggregates().stream().filter(a -> a.name().equals("y")).findFirst().orElseThrow(), Alias.class);
         List<NameId> referenced = new ArrayList<>();
-        for (NamedExpression expression : aggregate.aggregates()) {
-            expression.forEachDown(ReferenceAttribute.class, reference -> {
-                if (reference.name().equals("x")) {
-                    referenced.add(reference.id());
-                }
-            });
-        }
+        y.child().forEachDown(ReferenceAttribute.class, reference -> referenced.add(reference.id()));
         assertThat(referenced.isEmpty(), is(false));
         assertThat(referenced, everyItem(equalTo(last)));
     }

@@ -676,3 +676,8 @@ tests:
   - :x-pack:plugin:inference:internalClusterTest
   method: testDisableCCM_RemovesAuthorizationTask
   issue: https://github.com/elastic/elasticsearch/issues/155579
+- class: org.elasticsearch.xpack.esql.type.MultiTypeEsFieldMemoryTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testCompactMultiTypeEsFieldIsAtLeastTenTimesSmallerThanLegacy
+  issue: https://github.com/elastic/elasticsearch/issues/168217

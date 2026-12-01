@@ -85,6 +85,15 @@ public final class QueryPragmas implements Writeable {
 
     public static final Setting<Boolean> SINGLE_NODE_OPTIMIZATIONS = Setting.boolSetting("single_node_optimizations", true);
 
+    /**
+     * Opens the exchange on a data node with a request of its own before the data node request is sent, which is what a
+     * coordinator does for a data node that cannot create the sink from the data node request. For tests of that protocol.
+     */
+    public static final Setting<Boolean> OPEN_EXCHANGE_BEFORE_DATA_REQUEST = Setting.boolSetting(
+        "open_exchange_before_data_request",
+        false
+    );
+
     public static final Setting<ByteSizeValue> FOLD_LIMIT = Setting.memorySizeSetting("fold_limit", "5%");
 
     public static final Setting<MappedFieldType.FieldExtractPreference> FIELD_EXTRACT_PREFERENCE = Setting.enumSetting(
@@ -296,6 +305,7 @@ public final class QueryPragmas implements Writeable {
         PlannerSettings.TIME_SERIES_TARGET_CHUNK_ROWS,
         PlannerSettings.AGG_PARTITIONING_COUNT_THRESHOLD,
         SINGLE_NODE_OPTIMIZATIONS,
+        OPEN_EXCHANGE_BEFORE_DATA_REQUEST,
         TIME_SERIES_SINGLE_PASS,
         TIME_SERIES_REDUCE_PER_INDEX,
         FETCH_PHASE
@@ -438,6 +448,13 @@ public final class QueryPragmas implements Writeable {
      */
     public boolean singleNodeOptimizations() {
         return SINGLE_NODE_OPTIMIZATIONS.get(settings);
+    }
+
+    /**
+     * Whether the exchange of a data node is opened with a request of its own, see {@link #OPEN_EXCHANGE_BEFORE_DATA_REQUEST}.
+     */
+    public boolean openExchangeBeforeDataRequest() {
+        return OPEN_EXCHANGE_BEFORE_DATA_REQUEST.get(settings);
     }
 
     /**

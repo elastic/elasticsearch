@@ -34,6 +34,7 @@ import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.core.async.GetAsyncResultRequest;
 import org.elasticsearch.xpack.esql.core.async.AsyncTaskManagementService;
 import org.elasticsearch.xpack.esql.plugin.ComputeService;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.After;
 
 import java.util.ArrayList;
@@ -177,7 +178,7 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
                 }
             );
 
-        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(QUERY).allowPartialResults(randomBoolean());
+        EsqlQueryRequest request = openFirst(EsqlQueryRequest.syncEsqlQueryRequest(QUERY)).allowPartialResults(randomBoolean());
         scriptPermits.drainPermits();
         scriptPermits.release(numberOfDocs());
         final ActionFuture<EsqlQueryResponse> query = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
@@ -280,7 +281,7 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
         scriptPermits.release(numberOfDocs());
         final ActionFuture<EsqlQueryResponse> query = client(queryCoordinator).execute(
             EsqlQueryAction.INSTANCE,
-            EsqlQueryRequest.syncEsqlQueryRequest(QUERY).allowPartialResults(allowPartialResults)
+            openFirst(EsqlQueryRequest.syncEsqlQueryRequest(QUERY)).allowPartialResults(allowPartialResults)
         );
         boolean cutOffDone = false;
         try {
@@ -363,7 +364,7 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
         scriptPermits.release(numberOfDocs());
         final ActionFuture<EsqlQueryResponse> query = client(queryCoordinator).execute(
             EsqlQueryAction.INSTANCE,
-            EsqlQueryRequest.syncEsqlQueryRequest(QUERY).allowPartialResults(true)
+            openFirst(EsqlQueryRequest.syncEsqlQueryRequest(QUERY)).allowPartialResults(true)
         );
         boolean cutOffDone = false;
         try {
@@ -468,6 +469,15 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
                 && index.allShards()
                     .allMatch(shard -> shard.primaryShard().started() && movedToId.equals(shard.primaryShard().currentNodeId()));
         });
+    }
+
+    /**
+     * Makes the coordinator open the exchange on a data node before it sends the data node request, the protocol that these
+     * tests hold and count the requests of. By default the data node request creates the sink, and no open is sent.
+     */
+    private static EsqlQueryRequest openFirst(EsqlQueryRequest request) {
+        request.pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.OPEN_EXCHANGE_BEFORE_DATA_REQUEST.getKey(), true).build()));
+        return request;
     }
 
     private static AtomicInteger countOpens(String nodeName) {

@@ -292,7 +292,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 // single-node optimizations are turned off by pragma.
                 final boolean inProcessExchange = queryPragmas.singleNodeOptimizations()
                     && transportService.getLocalNode().getId().equals(connection.getNode().getId());
-                final boolean sinkCreatedByCompute = inProcessExchange == false && sinkCreatedByCompute(connection);
+                final boolean sinkCreatedByCompute = inProcessExchange == false
+                    && queryPragmas.openExchangeBeforeDataRequest() == false
+                    && sinkCreatedByCompute(connection);
                 openExchange(
                     inProcessExchange,
                     sinkCreatedByCompute,

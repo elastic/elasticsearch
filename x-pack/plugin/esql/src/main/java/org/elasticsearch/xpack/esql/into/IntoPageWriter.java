@@ -73,18 +73,18 @@ public final class IntoPageWriter {
 
     private static final int MAX_FAILURE_DETAIL_LENGTH = 1024;
     /**
-     * Tells the user who hits a collision that the option exists, as they would not otherwise find out. It is qualified because the
-     * analyzer rejects both policies on a data stream, which also has collisions.
+     * Tells the user who hits a collision that the option exists, as they would not otherwise find out. Only for a standalone index:
+     * the analyzer rejects both policies on a data stream, which also has collisions.
      */
     private static final String COLLISIONS_HINT = "; to handle documents that already exist, use \""
         + IntoOptions.Option.COLLISIONS.optionName()
         + "\": \""
         + IntoOptions.Collisions.KEEP.optionValue()
-        + "\", or \""
+        + "\" or \""
         + IntoOptions.Option.COLLISIONS.optionName()
         + "\": \""
         + IntoOptions.Collisions.REPLACE.optionValue()
-        + "\" (neither is supported on a data stream)";
+        + "\"";
     /** What is shown of the values of a multi-valued {@code _id}, which can be many and large, and is only there to point at the row. */
     private static final int MAX_ID_PREVIEW_BYTES = 256;
     private static final int MAX_ID_PREVIEW_VALUES = 10;
@@ -104,6 +104,7 @@ public final class IntoPageWriter {
         private final List<String> columns;
         private final List<DataType> types;
         private final IntoOptions options;
+        private final boolean writesToDataStream;
         @Nullable
         private final EscfBulkWriter writer;
         /** Position of the {@code _id} column in {@link #columns}, or {@code -1} when the destination assigns every id. */
@@ -129,7 +130,8 @@ public final class IntoPageWriter {
             String destination,
             List<Attribute> output,
             Indexing indexing,
-            IntoOptions options
+            IntoOptions options,
+            boolean writesToDataStream
         ) {
             return new Factory(
                 bulks,
@@ -139,7 +141,8 @@ public final class IntoPageWriter {
                 Expressions.names(output),
                 output.stream().map(Attribute::dataType).toList(),
                 indexing,
-                options
+                options,
+                writesToDataStream
             );
         }
 
@@ -151,12 +154,14 @@ public final class IntoPageWriter {
             List<String> columns,
             List<DataType> types,
             Indexing indexing,
-            IntoOptions options
+            IntoOptions options,
+            boolean writesToDataStream
         ) {
             this.destination = destination;
             this.columns = columns;
             this.types = types;
             this.options = options;
+            this.writesToDataStream = writesToDataStream;
             this.idColumnPosition = columns.indexOf(IdFieldMapper.NAME);
             this.collisions = options.collisions();
             this.opType = collisions.opType();
@@ -199,14 +204,16 @@ public final class IntoPageWriter {
                         continue;
                     }
                     Exception cause = refused.getCause();
-                    boolean collidedUnderAbort = refused.getStatus() == RestStatus.CONFLICT && collisions == IntoOptions.Collisions.ABORT;
+                    boolean hint = refused.getStatus() == RestStatus.CONFLICT
+                        && collisions == IntoOptions.Collisions.ABORT
+                        && writesToDataStream == false;
                     ElasticsearchStatusException failed = new ElasticsearchStatusException(
                         "INTO [{}] failed: {}{}",
                         refused.getStatus(),
                         cause,
                         destination,
                         cause.getMessage(),
-                        collidedUnderAbort ? COLLISIONS_HINT : ""
+                        hint ? COLLISIONS_HINT : ""
                     );
                     failure.compareAndSet(null, failed);
                     return failed;

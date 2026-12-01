@@ -62,6 +62,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.singleValue;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
@@ -683,8 +684,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
                 "INTO ["
                     + DESTINATION
                     + "] failed: [a]: version conflict, document already exists (current version [1]); "
-                    + "to handle documents that already exist, use \"collisions\": \"keep\", "
-                    + "or \"collisions\": \"replace\" (neither is supported on a data stream)"
+                    + "to handle documents that already exist, use \"collisions\": \"keep\" or \"collisions\": \"replace\""
             ),
             () -> run(COLLIDING_ROWS + " | INTO " + DESTINATION + " WITH {\"collisions\": \"abort\"}").close()
         );
@@ -783,7 +783,8 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         }
         ElasticsearchStatusException e = expectThrows(
             ElasticsearchStatusException.class,
-            containsString("version conflict, document already exists"),
+            // The message ends where the conflict does: the hint to use another policy would only point to what a data stream rejects
+            endsWith("version conflict, document already exists (current version [1])"),
             () -> run(query).close()
         );
         assertThat(e.status(), equalTo(RestStatus.CONFLICT));

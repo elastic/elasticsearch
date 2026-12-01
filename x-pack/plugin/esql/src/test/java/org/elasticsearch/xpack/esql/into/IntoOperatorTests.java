@@ -59,7 +59,8 @@ public class IntoOperatorTests extends ComputeTestCase {
         IntoTestUtils.DEST,
         COLUMNS,
         INDEX,
-        IntoOptions.DEFAULT
+        IntoOptions.DEFAULT,
+        false
     );
 
     @After
@@ -101,7 +102,16 @@ public class IntoOperatorTests extends ComputeTestCase {
 
     public void testKeepGoingEmitsFailureColumns() {
         IntoOptions opts = IntoOptions.builder().keepGoing(true).build();
-        var ipwFactory = IntoPageWriter.Factory.createFactory(bulks(), client, factory.breaker(), IntoTestUtils.DEST, COLUMNS, INDEX, opts);
+        var ipwFactory = IntoPageWriter.Factory.createFactory(
+            bulks(),
+            client,
+            factory.breaker(),
+            IntoTestUtils.DEST,
+            COLUMNS,
+            INDEX,
+            opts,
+            false
+        );
         Operator op = new IntoOperator.Factory(ipwFactory, Function.identity()).get(driverContext);
         op.addInput(page("ok", "bad"));
         op.finish();
@@ -153,7 +163,8 @@ public class IntoOperatorTests extends ComputeTestCase {
             IntoTestUtils.DEST,
             COLUMNS,
             DISCARD,
-            IntoOptions.DEFAULT
+            IntoOptions.DEFAULT,
+            false
         );
         Operator op = new IntoOperator.Factory(discardSink, Function.identity()).get(driverContext);
         op.addInput(page("discarded"));

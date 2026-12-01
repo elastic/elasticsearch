@@ -9,10 +9,6 @@ package org.elasticsearch.xpack.esql.analysis;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
-import org.elasticsearch.cluster.metadata.IndexAbstraction;
-import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
-import org.elasticsearch.cluster.metadata.MetadataIndexTemplateService;
-import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.logging.LoggerMessageFormat;
 import org.elasticsearch.common.lucene.BytesRefs;
@@ -166,6 +162,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.inference.ResolvedInference;
+import org.elasticsearch.xpack.esql.into.IntoDestinations;
 import org.elasticsearch.xpack.esql.into.IntoOptions.Collisions;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ApplyWindowFilter;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteSurrogateExpressions;
@@ -588,21 +585,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (collisions == Collisions.ABORT || context.projectMetadata() == null) {
                 return into;
             }
-            if (writesToDataStream(context.projectMetadata(), into.destination())) {
+            if (IntoDestinations.writesToDataStream(context.projectMetadata(), into.destination())) {
                 throw new VerificationException(List.of(Failure.fail(into, MSG, collisions.optionValue(), into.destination())));
             }
             return into;
-        }
-
-        /** A data stream, an alias of one, one of its backing indices, or a missing name a data stream template matches. */
-        private static boolean writesToDataStream(ProjectMetadata project, String destinationExpression) {
-            String destination = IndexNameExpressionResolver.resolveDateMathExpression(destinationExpression);
-            IndexAbstraction abstraction = project.getIndicesLookup().get(destination);
-            if (abstraction == null) {
-                String template = MetadataIndexTemplateService.findV2Template(project, destination, false);
-                return template != null && project.templatesV2().get(template).getDataStreamTemplate() != null;
-            }
-            return abstraction.isDataStreamRelated() || abstraction.getParentDataStream() != null;
         }
     }
 

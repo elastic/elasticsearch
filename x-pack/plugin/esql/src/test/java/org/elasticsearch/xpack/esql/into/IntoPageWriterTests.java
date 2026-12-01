@@ -712,11 +712,19 @@ public class IntoPageWriterTests extends ComputeTestCase {
             ElasticsearchStatusException failure = asInstanceOf(ElasticsearchStatusException.class, sink.failure());
             assertThat(collisions.toString(), failure.status(), equalTo(RestStatus.CONFLICT));
             // Only abort has the option to point to: under replace a conflict is not a collision
-            Matcher<String> hint = containsString(
-                "use \"collisions\": \"keep\", or \"collisions\": \"replace\" (neither is supported on a data stream)"
-            );
+            Matcher<String> hint = containsString("use \"collisions\": \"keep\" or \"collisions\": \"replace\"");
             assertThat(collisions.toString(), failure.getMessage(), collisions == Collisions.ABORT ? hint : not(hint));
         }
+    }
+
+    /** Neither policy that the hint points to works on a data stream, so it is not given there. */
+    public void testNoHintForAConflictOnADataStream() {
+        IntoPageWriter idWriter = writerWithIds(IntoOptions.builder().collisions(Collisions.ABORT).build(), true);
+        idWriter.consume(idPage(new String[] { "a" }, "h1"));
+        client.answer(CONFLICT);
+        ElasticsearchStatusException failure = asInstanceOf(ElasticsearchStatusException.class, sink.failure());
+        assertThat(failure.status(), equalTo(RestStatus.CONFLICT));
+        assertThat(failure.getMessage(), not(containsString("collisions")));
     }
 
     /** An empty or over-long {@code _id} would fail the whole bulk, so the run fails before anything is sent. */
@@ -852,11 +860,15 @@ public class IntoPageWriterTests extends ComputeTestCase {
     }
 
     private IntoPageWriter writerWithIds(IntoOptions options) {
+        return writerWithIds(options, false);
+    }
+
+    private IntoPageWriter writerWithIds(IntoOptions options, boolean writesToDataStream) {
         List<Attribute> columns = List.of(
             new ReferenceAttribute(Source.EMPTY, IdFieldMapper.NAME, DataType.KEYWORD),
             new ReferenceAttribute(Source.EMPTY, "host", DataType.KEYWORD)
         );
-        sink = IntoPageWriter.Factory.createFactory(bulks(), client, factory.breaker(), DEST, columns, INDEX, options);
+        sink = IntoPageWriter.Factory.createFactory(bulks(), client, factory.breaker(), DEST, columns, INDEX, options, writesToDataStream);
         return sink.create(driverContext);
     }
 
@@ -892,7 +904,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
     }
 
     private IntoPageWriter.Factory newSink(CircuitBreaker breaker, List<Attribute> columns, IntoOptions options) {
-        return IntoPageWriter.Factory.createFactory(bulks(), client, breaker, DEST, columns, INDEX, options);
+        return IntoPageWriter.Factory.createFactory(bulks(), client, breaker, DEST, columns, INDEX, options, false);
     }
 
     /** Replaces the default {@link #sink} and {@link #writer} with ones that run under {@code keep_going}. */

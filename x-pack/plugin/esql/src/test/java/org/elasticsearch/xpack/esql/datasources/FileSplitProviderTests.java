@@ -7178,7 +7178,11 @@ public class FileSplitProviderTests extends ESTestCase {
         assertUnknownColumnStats(((FileSplit) splits.get(0)).statistics(), "x", 2L);
     }
 
-    public void testExplicitSingleFileReadDoesNotTreatMissingInferredTypesAsUnknown() {
+    /**
+     * A single-file read whose own types were recorded publishes that file's extrema: the read schema is the file's
+     * schema, so the statistics describe the read.
+     */
+    public void testASingleFileReadWithRecordedTypesKeepsItsStatistics() {
         Map<String, Object> rawStats = harvestStats("x", -10L, 20L);
         RangeAwareFormatReader mockReader = createMockRangeReader(List.of(new SplitRange(100, 500, rawStats)));
         FileSplitProvider splitter = splitterFor(mockReader);
@@ -7186,7 +7190,7 @@ public class FileSplitProviderTests extends ESTestCase {
         SplitDiscoveryContext ctx = singleFileStatsContext(
             "s3://b/part-b.parquet",
             "s3://b/part-b.parquet",
-            new SchemaReconciliation.FileSchemaInfo(unified, null, null),
+            new SchemaReconciliation.FileSchemaInfo(unified, null, null, Map.of("x", DataType.INTEGER)),
             unified,
             Map.of("schema_resolution", "first_file_wins")
         );
@@ -7196,6 +7200,64 @@ public class FileSplitProviderTests extends ESTestCase {
         assertEquals(-10L, stats.get(SourceStatisticsSerializer.columnMinKey("x")));
         assertEquals(20L, stats.get(SourceStatisticsSerializer.columnMaxKey("x")));
         assertEquals(2L, stats.get(SourceStatisticsSerializer.columnValueCountKey("x")));
+    }
+
+    /**
+     * A record without the file's own types belongs to a file nobody opened, so its read schema was assigned rather
+     * than read and nothing shows the footer statistics describe it. Every column is withheld, whether or not the
+     * dataset declared its schema; the row count survives.
+     */
+    public void testAFileWhoseTypesWereNeverRecordedWithholdsItsColumnStatistics() {
+        ExternalSchema unified = new ExternalSchema(List.of(new ReferenceAttribute(SRC, "x", DataType.INTEGER)));
+        for (DeclaredReadSpec spec : List.of(DeclaredReadSpec.NONE, DeclaredReadSpec.of(Map.of(), Map.of(), Set.of("x")))) {
+            Map<String, Object> rawStats = harvestStats("x", -10L, 20L);
+            RangeAwareFormatReader mockReader = createMockRangeReader(List.of(new SplitRange(100, 500, rawStats)));
+            FileSplitProvider splitter = splitterFor(mockReader);
+            SplitDiscoveryContext ctx = singleFileStatsContext(
+                "s3://b/part-b.parquet",
+                "s3://b/part-b.parquet",
+                new SchemaReconciliation.FileSchemaInfo(unified, null, null),
+                unified,
+                Map.of("schema_resolution", "first_file_wins"),
+                spec
+            );
+            Map<String, Object> stats = ((FileSplit) splitter.discoverSplits(ctx).splits().get(0)).statistics();
+            assertNull(spec + ": min withheld", stats.get(SourceStatisticsSerializer.columnMinKey("x")));
+            assertNull(spec + ": max withheld", stats.get(SourceStatisticsSerializer.columnMaxKey("x")));
+            assertNull(spec + ": count withheld", stats.get(SourceStatisticsSerializer.columnValueCountKey("x")));
+        }
+    }
+
+    /**
+     * The same file and the same query publish the same split statistics whether the read type of {@code x} came from
+     * a mapping or from inference. The file stores {@code x} as {@code integer} and the read is at {@code long}: a
+     * widening the read type represents, so the extrema are kept and converted, and a range filter can prune on
+     * them either way.
+     */
+    public void testAWideningReadKeepsTheSameStatisticsWhetherOrNotTheTypeWasDeclared() {
+        ExternalSchema readAsLong = new ExternalSchema(List.of(new ReferenceAttribute(SRC, "x", DataType.LONG)));
+        Map<String, Object> inferred = null;
+        for (DeclaredReadSpec spec : List.of(DeclaredReadSpec.NONE, DeclaredReadSpec.of(Map.of(), Map.of(), Set.of("x")))) {
+            Map<String, Object> rawStats = harvestStats("x", -10, 20);
+            RangeAwareFormatReader mockReader = createMockRangeReader(List.of(new SplitRange(100, 500, rawStats)));
+            FileSplitProvider splitter = splitterFor(mockReader);
+            SplitDiscoveryContext ctx = singleFileStatsContext(
+                "s3://b/part-b.parquet",
+                "s3://b/part-b.parquet",
+                new SchemaReconciliation.FileSchemaInfo(readAsLong, null, null, Map.of("x", DataType.INTEGER)),
+                readAsLong,
+                Map.of("schema_resolution", "union_by_name"),
+                spec
+            );
+            Map<String, Object> stats = ((FileSplit) splitter.discoverSplits(ctx).splits().get(0)).statistics();
+            assertEquals(spec + ": min kept", -10L, ((Number) stats.get(SourceStatisticsSerializer.columnMinKey("x"))).longValue());
+            assertEquals(spec + ": max kept", 20L, ((Number) stats.get(SourceStatisticsSerializer.columnMaxKey("x"))).longValue());
+            if (inferred == null) {
+                inferred = stats;
+            } else {
+                assertEquals("declared and inferred reads publish the same statistics", inferred, stats);
+            }
+        }
     }
 
     /**
@@ -7424,6 +7486,17 @@ public class FileSplitProviderTests extends ESTestCase {
         ExternalSchema unified,
         Map<String, Object> config
     ) {
+        return singleFileStatsContext(path, glob, info, unified, config, DeclaredReadSpec.NONE);
+    }
+
+    private static SplitDiscoveryContext singleFileStatsContext(
+        String path,
+        String glob,
+        SchemaReconciliation.FileSchemaInfo info,
+        ExternalSchema unified,
+        Map<String, Object> config,
+        DeclaredReadSpec declaredReadSpec
+    ) {
         StorageEntry entry = new StorageEntry(StoragePath.of(path), 2000, Instant.EPOCH);
         return new SplitDiscoveryContext(
             null,
@@ -7436,7 +7509,7 @@ public class FileSplitProviderTests extends ESTestCase {
             unified,
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
             () -> false,
-            DeclaredReadSpec.NONE
+            declaredReadSpec
         );
     }
 

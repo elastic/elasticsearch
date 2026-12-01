@@ -102,8 +102,8 @@ public class DeclaredReadSpecTests extends AbstractWireSerializingTestCase<Decla
                 provenance + ": a parse format poisons a statistic whoever authored the schema",
                 DeclaredReadSpec.of(Map.of(), Map.of("ts", "epoch_millis"), Set.of(), provenance).declaresNoStatsAffectingInstructions()
             );
-            assertFalse(
-                provenance + ": a declared type can differ from the file's own whoever authored the schema",
+            assertTrue(
+                provenance + ": a declared type is handled from the pair of types, as an inferred one is",
                 DeclaredReadSpec.of(Map.of(), Map.of(), Set.of("age"), provenance).declaresNoStatsAffectingInstructions()
             );
         }

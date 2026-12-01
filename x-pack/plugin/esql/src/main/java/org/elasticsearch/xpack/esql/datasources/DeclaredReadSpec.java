@@ -124,16 +124,12 @@ public record DeclaredReadSpec(
     }
 
     /**
-     * True when the mapping declared nothing that changes how a file's statistics map onto the read schema — no
-     * rename to rekey, no parse-format to poison, no declared type to differ from the file's own.
-     * <p>
-     * Deliberately blind to {@link #provenance}, unlike {@link #isEmpty()}. The binding mode is an instruction to
-     * the text readers and has to survive the wire, which is why {@code isEmpty()} consults it; it says nothing
-     * about whether a footer statistic still describes the read, so the split-side statistics decision must not
-     * turn on it.
+     * True when the mapping declared nothing that changes how a file's statistics map onto the read schema: no
+     * rename to rekey and no parse format to withhold. A declared type is not such an instruction: a column read at
+     * a type other than the file's is handled from the pair of types, as it is for a schema nobody declared.
      */
     public boolean declaresNoStatsAffectingInstructions() {
-        return renames.isEmpty() && dateFormats.isEmpty() && declaredTypeColumns.isEmpty();
+        return renames.isEmpty() && dateFormats.isEmpty();
     }
 
     @Override

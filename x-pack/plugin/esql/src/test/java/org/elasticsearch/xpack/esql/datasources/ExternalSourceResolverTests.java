@@ -388,6 +388,42 @@ public class ExternalSourceResolverTests extends ESTestCase {
         assertNull(meta.get(SourceStatisticsSerializer.columnMinUnservableKey("@timestamp")));
     }
 
+    /**
+     * A mapping that retypes a column keeps the dataset statistics when the file's type widens into the declared one
+     * without loss, as a file read at another file's wider type does: the pair of types decides, not the fact that a
+     * type was declared. An integer file column mapped as {@code long} keeps its extrema and counts.
+     */
+    public void testAMappingThatWidensAColumnKeepsItsStatistics() throws Exception {
+        Map<String, Object> meta = resolveDeclaredEpochStats(
+            DataType.INTEGER,
+            new DatasetFieldMapping("long", "start"),
+            -10L,
+            20L,
+            Map.of()
+        );
+        assertEquals(-10L, ((Number) meta.get(SourceStatisticsSerializer.columnMinKey("@timestamp"))).longValue());
+        assertEquals(20L, ((Number) meta.get(SourceStatisticsSerializer.columnMaxKey("@timestamp"))).longValue());
+        assertEquals(12L, meta.get(SourceStatisticsSerializer.columnValueCountKey("@timestamp")));
+        assertNull(meta.get(SourceStatisticsSerializer.columnMinUnservableKey("@timestamp")));
+    }
+
+    /**
+     * The other direction: a long file column mapped as {@code integer} narrows, so the scan converts each value and
+     * may fail some, and the statistics no longer describe the read. Extrema and counts are withheld.
+     */
+    public void testAMappingThatNarrowsAColumnWithholdsItsStatistics() throws Exception {
+        Map<String, Object> meta = resolveDeclaredEpochStats(
+            DataType.LONG,
+            new DatasetFieldMapping("integer", "start"),
+            -10L,
+            20L,
+            Map.of()
+        );
+        assertNull(meta.get(SourceStatisticsSerializer.columnMinKey("@timestamp")));
+        assertNull(meta.get(SourceStatisticsSerializer.columnMaxKey("@timestamp")));
+        assertNull(meta.get(SourceStatisticsSerializer.columnValueCountKey("@timestamp")));
+    }
+
     /** Calendar formats stay poisoned: no served min/max, counts dropped. */
     public void testDeclaredYyyyMMddOverlayStillPoisonsStatsMap() throws Exception {
         Map<String, Object> meta = resolveDeclaredEpochStats(

@@ -4024,6 +4024,18 @@ public class ExternalSourceResolver {
     }
 
     /**
+     * Whether statistics harvested at {@code fileType} still describe a read at {@code readType}: the read type
+     * represents every file value unchanged (a widening), and no unsigned encoding changes on the way. The same test
+     * {@link #alignHarvestWithAnchorTypes} applies to a file read at another file's type, so a column keeps or loses
+     * its statistics by the pair of types alone, whether or not anyone declared the read type.
+     */
+    static boolean statisticsSurviveWidening(DataType fileType, DataType readType) {
+        return unrepresentableUnderAnchor(readType, fileType) == false
+            && signedHarvestUnderUnsignedPlanner(readType, fileType) == false
+            && unsignedExtremaUnderNonUnsignedPlanner(readType, fileType) == false;
+    }
+
+    /**
      * Whether a footer or text read of {@code fileType} under planner type {@code anchorType} discards
      * the column. A column absent from the anchor is ignored, not discarded. {@code commonType} returning
      * null (DATETIME vs DATE_NANOS) is unrepresentable.
@@ -5990,16 +6002,18 @@ public class ExternalSourceResolver {
             );
         }
         // S1 boundary: the warm-aggregate _stats.* map on sourceMetadata is keyed PHYSICAL and holds INFERRED-type values;
-        // the declared overlay renames/retypes the plan afterwards. Rekey renames (a pure `path` move changes no value, so
-        // the rekeyed stats stay exactly correct — warm serving survives the rename) and poison extrema + drop counts for
-        // retyped / declared-date-format columns (the read-time coercion nulls failing cells and re-represents values, so
-        // no pre-coercion stat matches a scan). Exact epoch_second/epoch_millis on INTEGER/LONG are the exception: extrema
-        // are rescaled into the declared unit before overlay and those names are removed from poison. row_count/file_count/
-        // size_bytes stay: COUNT(*) stays warm.
+        // the mapping renames/retypes the plan afterwards. Rekey renames (a pure `path` move changes no value, so the
+        // rekeyed stats stay exactly correct — warm serving survives the rename). A retyped column is decided from the
+        // pair of types, by the rule a file read at another file's type follows (alignHarvestWithAnchorTypes): a
+        // widening the read type represents keeps its statistics, converted into the read type, and any other pair
+        // poisons extrema and drops counts, because the scan converts or nulls each value. A date format poisons too,
+        // except exact epoch_second/epoch_millis on INTEGER/LONG, whose extrema are rescaled into the declared unit.
+        // row_count/file_count/size_bytes stay: COUNT(*) stays warm.
         Map<String, DataType> inferredTypes = attributesToTypeMap(inferred.schema());   // physical names, inferred types
         Map<String, DataType> overlaidTypes = attributesToTypeMap(unified.output());    // logical names, declared types
         Map<String, String> physicalToLogical = new HashMap<>();
         Set<String> poisonColumns = new HashSet<>();
+        Map<String, DataType> widenedFromTypes = new HashMap<>(); // logical name -> inferred type, for kept retypes
         if (declaredMapping.mappings() != null) {
             // Renames are re-derived here (rather than via DeclaredSchemaResolver.renameMap) because the same loop also
             // needs each property's declared type/format for the poison decision; keep the physical-name rule in sync
@@ -6015,8 +6029,14 @@ public class ExternalSourceResolver {
                 // inferredType == null: declared column was absent from the inferred schema (a sparse field the sample
                 // missed, or a column the source does not carry). No inferred stat exists, so poison to prevent stale
                 // pushdowns from a missing-column entry.
-                if (me.getValue().format() != null || inferredType == null || inferredType != declaredType) {
+                if (me.getValue().format() != null || inferredType == null) {
                     poisonColumns.add(logical);
+                } else if (inferredType != declaredType) {
+                    if (statisticsSurviveWidening(inferredType, declaredType)) {
+                        widenedFromTypes.put(logical, inferredType);
+                    } else {
+                        poisonColumns.add(logical);
+                    }
                 }
             }
         }
@@ -6179,9 +6199,15 @@ public class ExternalSourceResolver {
             poisonColumns.removeAll(rescale.unpoisoned());
             statsForOverlay = rescale.stats();
         }
-        Map<String, Object> overlaidSourceMetadata = Map.copyOf(
-            SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(statsForOverlay, physicalToLogical, poisonColumns)
+        Map<String, Object> rekeyedStats = SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(
+            statsForOverlay,
+            physicalToLogical,
+            poisonColumns
         );
+        if (rekeyedStats != null && widenedFromTypes.isEmpty() == false) {
+            rekeyedStats = SourceStatisticsSerializer.normalizeStatsToReconciled(rekeyedStats, widenedFromTypes, overlaidTypes);
+        }
+        Map<String, Object> overlaidSourceMetadata = rekeyedStats == null ? Map.of() : Map.copyOf(rekeyedStats);
         ExternalSourceMetadata overlaidMetadata = new ExternalSourceMetadata() {
             @Override
             public List<Attribute> schema() {

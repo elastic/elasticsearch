@@ -23,7 +23,10 @@ breaking:
     Queries over external datasets whose files disagree with the query's column types, or whose
     files drift from the first file under `first_file_wins` schema resolution, may now fail where
     they returned nulls and a warning. Setting the dataset's `error_mode` to `null_field` keeps the
-    previous null-filling behavior. A CSV, TSV, or NDJSON file with more columns than
+    previous null-filling behavior. A Parquet column the query reads as `date` from a file that
+    stores it as a plain 64-bit integer is now read as epoch milliseconds, where it was null unless
+    the dataset declared the column, so a
+    file storing epoch seconds there reads as dates in January 1970. A CSV, TSV, or NDJSON file with more columns than
     `esql.external.schema_max_fields` allows, reached under `first_file_wins` behind a narrower
     first file, is now read rather than refused. In the other direction, a dataset that declares
     its columns over a CSV or TSV file whose header has more columns than

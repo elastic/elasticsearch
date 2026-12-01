@@ -2521,10 +2521,9 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     /**
-     * Bytes per row used to size {@code ceil(rowLimit * rowBytes / stride)}. A mapping that renames, reformats or
-     * retypes a column keeps {@link ExternalLimitSplits#DEFAULT_ROW_BYTES}, because the sample was measured over the
-     * file's own columns and no longer describes the row the query reads; otherwise the sample width is used when
-     * present. Keyed on what the mapping instructs, not on whether a declaration exists.
+     * Bytes per row used to size {@code ceil(rowLimit * rowBytes / stride)}. A mapping that renames or reformats a
+     * column keeps {@link ExternalLimitSplits#DEFAULT_ROW_BYTES}, because the sample was measured over the file's own
+     * columns and no longer describes the row the query reads; otherwise the sample width is used when present.
      */
     static long rowBytes(SplitDiscoveryContext context) {
         if (context.declaredReadSpec() != null && context.declaredReadSpec().declaresNoStatsAffectingInstructions() == false) {
@@ -3039,19 +3038,6 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     /**
-     * File types for footer-stat normalization when no declaration overlaid the read schema. Prefers the
-     * pre-pin inferred map so a text UNION_BY_NAME pin on {@code readSchema} does not make
-     * {@code file == reconciled} and skip conversion; falls back to {@code readSchema} when nothing
-     * retyped this file.
-     */
-    private static Map<String, DataType> undeclaredStatsFileTypes(
-        List<Attribute> readSchema,
-        @Nullable Map<String, DataType> inferredFileTypes
-    ) {
-        return inferredFileTypes != null ? inferredFileTypes : attributesToTypeMap(readSchema);
-    }
-
-    /**
      * Computes the splits for a single file. Uses the hoisted provider when provided (non-null),
      * otherwise falls back to the registry for per-call provider resolution.
      * This method is safe to call concurrently from multiple threads.
@@ -3089,9 +3075,6 @@ public class FileSplitProvider implements SplitProvider {
                 return;
             }
             FormatReader configuredReader = resolveConfiguredReader(task.filePath(), task.config());
-            if (configuredReader != null && task.declaredReadSpec().provenance() == SchemaProvenance.DECLARED) {
-                configuredReader = configuredReader.withDeclaredProvenanceBinding(true);
-            }
             if (requiresSequentialWholeFileRead(configuredReader, task.minTransportVersion())) {
                 listener.onResponse(
                     new PlanResult.Splits(
@@ -3162,13 +3145,9 @@ public class FileSplitProvider implements SplitProvider {
         List<ExternalSplit> fileSplits = new ArrayList<>();
 
         // Resolve the config-aware reader once and reuse it for both the sequential-whole-file gate and the
-        // newline-aligned macro-split attempt below, which would otherwise each resolve it independently. The
-        // declared-name binding bit rides the typed DeclaredReadSpec (NOT the config map), so it is applied here too,
-        // keeping the split-side reader configured exactly as the read-side one is.
+        // newline-aligned macro-split attempt below, which would otherwise each resolve it independently. How a text
+        // file's columns bind to the schema is decided only when the file is read, so nothing here depends on it.
         FormatReader configuredReader = resolveConfiguredReader(task.filePath(), task.config());
-        if (configuredReader != null && task.declaredReadSpec().provenance() == SchemaProvenance.DECLARED) {
-            configuredReader = configuredReader.withDeclaredProvenanceBinding(true);
-        }
 
         // Quoted or escaped CSV/TSV cannot be probed at arbitrary offsets (an in-quote newline, or a
         // backslash-escaped raw newline, would be misread as a record terminator), so no start-anywhere
@@ -3926,95 +3905,67 @@ public class FileSplitProvider implements SplitProvider {
             );
             return SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
         }
-        // Type authority for the raw footer values. Prefer inferredFileTypes when set (pre-pin / pre-overlay):
-        // a text UNION_BY_NAME pin stores the reconciled type on readSchema, which would make
-        // file == reconciled and skip the LONG->DOUBLE convert. Fall back to readSchema when nothing
-        // retyped this file. A declaration overlays readSchema, so the branch below rekeys and poisons
-        // before normalizing with the inferred types.
+        // One rule for every read, however its schema was produced. The type authority for the raw footer values
+        // is the file's own types where they were recorded: a text UNION_BY_NAME pin stores the reconciled type on
+        // readSchema, which would make file == reconciled and skip the LONG->DOUBLE convert. Path renames are
+        // rekeyed (a pure move changes no value). A column read through a date format is withheld, because the
+        // scan parses each value and a pre-parse statistic does not describe the read, unless it is an exact
+        // epoch_second / epoch_millis format over INTEGER/LONG, which is rescaled instead. Every type difference is
+        // left to normalizeStatsToReconciled and alignHarvestWithAnchorTypes below, which decide from the pair of
+        // types alone.
+        Map<String, DataType> readTypes = attributesToTypeMap(readSchema);
+        Map<String, String> physicalToLogical = PhysicalNames.inverse(declaredReadSpec.renames());
+        Set<String> poison = new HashSet<>(declaredReadSpec.dateFormats().keySet());
+        Set<String> unpoisoned = Set.of();
         Map<String, DataType> statsFileTypes;
-        if (declaredReadSpec.declaresNoStatsAffectingInstructions()) {
-            statsFileTypes = undeclaredStatsFileTypes(readSchema, inferredFileTypes);
-        } else {
-            // S1 boundary, split edition. Rekey the `path` renames (a pure move changes no value, so rekeyed
-            // stats stay exact) and poison declared-retyped / date-format columns (the scan's per-value
-            // coercion makes pre-coercion stats untrustworthy), BEFORE unit-normalizing. Exact epoch_second /
-            // epoch_millis on INTEGER/LONG are rescaled into the declared unit and unpoisoned.
-            Map<String, String> physicalToLogical = PhysicalNames.inverse(declaredReadSpec.renames());
-            Set<String> poison = new HashSet<>(declaredReadSpec.dateFormats().keySet());
-            Set<String> unpoisoned = Set.of();
-            if (inferredFileTypes != null) {
-                Map<String, DataType> overlaidTypes = attributesToTypeMap(readSchema); // logical, declared types
-                // Every read column, not just the declared ones: what makes a footer stat untrustworthy is
-                // that the file's type differs from the type the scan reads it as, which is visible here
-                // without asking who supplied the latter.
-                for (Map.Entry<String, DataType> overlaid : overlaidTypes.entrySet()) {
-                    String logical = overlaid.getKey();
-                    String physical = declaredReadSpec.renames().getOrDefault(logical, logical);
-                    DataType inferredType = inferredFileTypes.get(physical);
-                    // Absent from THIS file (lenient union-by-name overlay skipped it): no footer stat exists
-                    // for it here either, so nothing to poison.
-                    if (inferredType != null && inferredType != overlaid.getValue()) {
-                        poison.add(logical);
-                    }
-                }
-                SourceStatisticsSerializer.EpochRescale rescale = SourceStatisticsSerializer.rescaleDeclaredEpochColumns(
-                    stats,
-                    physicalToLogical,
-                    SourceStatisticsSerializer.epochScales(declaredReadSpec.dateFormats(), overlaidTypes),
-                    inferredFileTypes
-                );
-                stats = rescale.stats();
-                unpoisoned = rescale.unpoisoned();
-                poison.removeAll(unpoisoned);
-                stats = SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(stats, physicalToLogical, poison);
-                // Inferred file types, rekeyed to logical so they align with the rekeyed stats + reconciledTypes.
-                statsFileTypes = new HashMap<>(inferredFileTypes.size());
-                for (Map.Entry<String, DataType> e : inferredFileTypes.entrySet()) {
-                    statsFileTypes.put(physicalToLogical.getOrDefault(e.getKey(), e.getKey()), e.getValue());
-                }
-                // Pin unpoisoned names to the declared type so DATETIME+DATE_NANOS union conversion sees
-                // DATETIME (millis→nanos ×1e6), not LONG (identity fallthrough, millis served as nanos).
-                for (String logical : unpoisoned) {
-                    DataType declaredType = overlaidTypes.get(logical);
-                    if (declaredType != null) {
-                        statsFileTypes.put(logical, declaredType);
-                    }
-                }
-            } else {
-                // Nobody recorded this file's own types, so no footer statistic can be shown to describe the read,
-                // and no epoch column can be proven INTEGER/LONG to rescale. Every column the file backs stays
-                // poisoned, which is the answer unknownNativeTypes gives too. row_count survives.
-                for (Attribute attr : readSchema) {
-                    poison.add(attr.name());
-                }
-                stats = SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(stats, physicalToLogical, poison);
-                statsFileTypes = attributesToTypeMap(readSchema);
-            }
-            stats = SourceStatisticsSerializer.normalizeStatsToReconciled(stats, statsFileTypes, reconciledTypes);
-            stats = ExternalSourceResolver.alignHarvestWithAnchorTypes(
+        if (inferredFileTypes != null) {
+            SourceStatisticsSerializer.EpochRescale rescale = SourceStatisticsSerializer.rescaleDeclaredEpochColumns(
                 stats,
-                statsFileTypes,
-                attributesToTypeMap(readSchema),
-                implicitNulls
+                physicalToLogical,
+                SourceStatisticsSerializer.epochScales(declaredReadSpec.dateFormats(), readTypes),
+                inferredFileTypes
             );
-            Map<String, Object> beforeFold = stats;
-            stats = SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
-            // Dataset-level poison must not wipe per-split epoch bounds this file independently verified.
-            return SourceStatisticsSerializer.restoreVerifiedExtrema(stats, beforeFold, unpoisoned);
+            stats = rescale.stats();
+            unpoisoned = rescale.unpoisoned();
+            poison.removeAll(unpoisoned);
+            stats = SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(stats, physicalToLogical, poison);
+            // The file's own types, rekeyed to logical so they align with the rekeyed stats and reconciledTypes.
+            statsFileTypes = new HashMap<>(inferredFileTypes.size());
+            for (Map.Entry<String, DataType> e : inferredFileTypes.entrySet()) {
+                statsFileTypes.put(physicalToLogical.getOrDefault(e.getKey(), e.getKey()), e.getValue());
+            }
+            // Pin rescaled names to the read type so DATETIME+DATE_NANOS union conversion sees DATETIME
+            // (millis->nanos x1e6), not LONG (identity fallthrough, millis served as nanos).
+            for (String logical : unpoisoned) {
+                DataType readType = readTypes.get(logical);
+                if (readType != null) {
+                    statsFileTypes.put(logical, readType);
+                }
+            }
+        } else {
+            // Nobody recorded this file's own types, so no footer statistic can be shown to describe the read, and
+            // no epoch column can be proven INTEGER/LONG to rescale. Every column the file backs is withheld, which
+            // is the answer unknownNativeTypes gives too. row_count survives.
+            for (Attribute attr : readSchema) {
+                poison.add(attr.name());
+            }
+            stats = SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(stats, physicalToLogical, poison);
+            statsFileTypes = readTypes;
         }
-        // Footer stats are in each file's LOCAL unit/representation (footer or inferred types, not a
-        // pinned or unified type); normalize to the reconciled query type so the split-filter classifier
-        // and the filtered merge compare/serve in ONE unit across mixed DATETIME(millis)/DATE_NANOS(nanos)
-        // files and LONG/INTEGER files reconciled to DOUBLE, not unit-blind. A non-normalizable
-        // representation safe-misses via the marker.
+        // Footer stats are in each file's LOCAL unit/representation; normalize to the reconciled query type so the
+        // split-filter classifier and the filtered merge compare/serve in ONE unit across mixed DATETIME(millis) /
+        // DATE_NANOS(nanos) files and LONG/INTEGER files reconciled to DOUBLE. A non-normalizable representation
+        // safe-misses via the marker.
         stats = SourceStatisticsSerializer.normalizeStatsToReconciled(stats, statsFileTypes, reconciledTypes);
-        // FIRST_FILE_WINS pins every file to the anchor, so readSchema is the planner type the
-        // footer reader null-fills against. UNION_BY_NAME keeps the per-file footer type on
-        // readSchema and converts afterwards; comparing against reconciledTypes would treat a
-        // representable DATETIME→DATE_NANOS widen as unrepresentable and rewrite the harvest
-        // to value_count=0.
-        stats = ExternalSourceResolver.alignHarvestWithAnchorTypes(stats, statsFileTypes, attributesToTypeMap(readSchema), implicitNulls);
-        return SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
+        // FIRST_FILE_WINS pins every file to the anchor, so readSchema is the planner type the footer reader
+        // null-fills against. UNION_BY_NAME keeps the per-file footer type on readSchema and converts afterwards;
+        // comparing against reconciledTypes would treat a representable DATETIME->DATE_NANOS widen as
+        // unrepresentable and rewrite the harvest to value_count=0.
+        stats = ExternalSourceResolver.alignHarvestWithAnchorTypes(stats, statsFileTypes, readTypes, implicitNulls);
+        Map<String, Object> beforeFold = stats;
+        stats = SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
+        // Dataset-level poison must not wipe per-split epoch bounds this file independently verified.
+        return SourceStatisticsSerializer.restoreVerifiedExtrema(stats, beforeFold, unpoisoned);
     }
 
     /**

@@ -280,8 +280,9 @@ The same limit applies to the number of columns a dataset declares with `mapping
 
 {applies_to}`stack: preview 9.7+` Under `first_file_wins`, only the first file is checked against the limit. Later files are read with the first file's schema even if they have more columns or fields than the limit.
 
-A file wider than 100,000 columns or fields, the highest value the limit accepts, can still fail the query whatever the limit is set to:
+With a declared schema, a Parquet file with more than 100,000 columns, the highest value the limit accepts, can still fail the query whatever the limit is set to, because the planner reads the file's footer to check the declared types.
+
+{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` CSV, TSV, and NDJSON files wider than 100,000 columns or fields can also fail the query whatever the limit is set to:
 
 - **CSV and TSV:** A file whose header names more than 100,000 columns, or a gzip- or zstd-compressed file whose sample is wider than that.
 - **NDJSON:** A file compressed with gzip or zstd that has more than 100,000 fields.
-- **Parquet:** With a declared schema, a file with more than 100,000 columns, because the planner reads the file's footer to check the declared types.

@@ -13,6 +13,7 @@ import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
@@ -29,9 +30,11 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
+import org.elasticsearch.http.HttpChannel;
 import org.elasticsearch.rest.AbstractRestChannel;
 import org.elasticsearch.rest.ChunkedRestResponseBodyPart;
 import org.elasticsearch.rest.RestChannel;
+import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.rest.RestResponse;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -68,6 +71,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.xpack.esql.telemetry.StreamMetrics.MAX_BYTES_SET;
@@ -1125,6 +1129,39 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         }
     }
 
+    /**
+     * {@link FakeRestRequest.FakeHttpChannel} always reports itself open. The listener reads {@link HttpChannel#isOpen()} to tell
+     * whether the client went away before an outcome was picked, so these tests need a channel that is closed after {@link #close()},
+     * as a real one is.
+     */
+    private static class ClosableHttpChannel extends FakeRestRequest.FakeHttpChannel {
+        private volatile boolean open = true;
+
+        ClosableHttpChannel() {
+            super(null);
+        }
+
+        @Override
+        public boolean isOpen() {
+            return open;
+        }
+
+        @Override
+        public void close() {
+            open = false;
+            super.close();
+        }
+    }
+
+    /** The same request as {@code new FakeRestRequest()}, on a channel that reports closed once it is closed. */
+    private static RestRequest requestWithClosableChannel() {
+        return RestRequest.requestWithoutParameters(
+            XContentParserConfiguration.EMPTY,
+            new FakeRestRequest.FakeHttpRequest(RestRequest.Method.GET, "", BytesArray.EMPTY, new HashMap<>()),
+            new ClosableHttpChannel()
+        );
+    }
+
     private record Subscribed(
         PageStreamPublisher publisher,
         PageStreamPublisher.Producer producer,
@@ -1199,9 +1236,36 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         Supplier<Set<String>> completedWarnings,
         ThreadContext threadContext
     ) {
+        return subscribe(columns, nullColumns, zoneId, options, isPartial, completedWarnings, threadContext, System::nanoTime);
+    }
+
+    /** Subscribes a listener that reads the given clock, so a test controls the durations the listener reports. */
+    private Subscribed subscribe(LongSupplier nanoTime) {
+        return subscribe(
+            simpleColumns(),
+            null,
+            ZoneOffset.UTC,
+            StreamOptions.NONE,
+            () -> false,
+            Set::of,
+            new ThreadContext(Settings.EMPTY),
+            nanoTime
+        );
+    }
+
+    private Subscribed subscribe(
+        List<ColumnInfoImpl> columns,
+        boolean[] nullColumns,
+        ZoneId zoneId,
+        StreamOptions options,
+        BooleanSupplier isPartial,
+        Supplier<Set<String>> completedWarnings,
+        ThreadContext threadContext,
+        LongSupplier nanoTime
+    ) {
         PageStreamPublisher publisher = new PageStreamPublisher();
         PageStreamPublisher.Producer producer = publisher.registerProducer();
-        FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
+        FakeRestChannel channel = new FakeRestChannel(requestWithClosableChannel(), true);
         EsqlStreamResponseListener listener = new EsqlStreamResponseListener(
             channel,
             threadContext,
@@ -1210,7 +1274,8 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             null,
             null,
             options,
-            streamMetrics
+            streamMetrics,
+            nanoTime
         );
         listener.resultStreamListener()
             .onResponse(
@@ -1476,10 +1541,34 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         assertThat(bytes.getLong(), greaterThanOrEqualTo(0L));
     }
 
+    /**
+     * The time to first row ends when the first row is encoded. The clock moves by a different amount before the columns line, the
+     * first row, the remaining rows and the footer plus release, so a measurement taken at any of the other events gives a different
+     * value than the one asserted.
+     */
     public void testMetricsForACompletedResponse() throws IOException {
-        Subscribed s = subscribe(simpleColumns(), null);
-        Drained drained = drainStream(s, List.of(buildLargePage(3, 1)), 5L, List.of());
-        assertThat(drained.rows().size(), equalTo(3));
+        AtomicLong clock = new AtomicLong();
+        Subscribed s = subscribe(clock::get);
+        s.producer().addPage(buildLargePage(3, 1));
+        ChunkedRestResponseBodyPart columnsPart = s.response().chunkedContent();
+
+        clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(1)); // the columns line is encoded at 1 ms
+        encodeBodyPart(columnsPart);
+        ChunkedRestResponseBodyPart pagePart = nextPart(columnsPart, () -> {});
+
+        clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(10)); // the first row is encoded at 11 ms
+        pagePart.encodeChunk(1, BytesRefRecycler.NON_RECYCLING_INSTANCE); // a size hint of 1 stops after one row
+        assertFalse("the chunk must have left rows for the next chunk", pagePart.isPartComplete());
+
+        clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(100)); // the remaining rows are encoded at 111 ms
+        encodeBodyPart(pagePart);
+        ChunkedRestResponseBodyPart footerPart = nextPart(pagePart, () -> {
+            s.producer().finish();
+            s.publisher().completeWithFooter(5L, List.of(), false);
+        });
+
+        clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(1000)); // the footer is encoded and the response released at 1111 ms
+        encodeBodyPart(footerPart);
         assertThat(
             "nothing is recorded until the response is released",
             measurements(InstrumentType.LONG_COUNTER, StreamMetrics.REQUESTS_TOTAL),
@@ -1491,7 +1580,8 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         assertResponseRecorded(StreamMetrics.Termination.COMPLETED, false, false, 3);
         Measurement firstRow = onlyMeasurement(InstrumentType.LONG_HISTOGRAM, StreamMetrics.TIME_TO_FIRST_ROW_HISTOGRAM);
         assertThat(firstRow.attributes(), equalTo(Map.of(STORE, "none")));
-        assertThat(firstRow.getLong(), greaterThanOrEqualTo(0L));
+        assertThat(firstRow.getLong(), equalTo(11L));
+        assertThat(onlyMeasurement(InstrumentType.LONG_HISTOGRAM, StreamMetrics.RESPONSE_DURATION_HISTOGRAM).getLong(), equalTo(1111L));
         assertThat(onlyMeasurement(InstrumentType.LONG_HISTOGRAM, StreamMetrics.BYTES_SENT_HISTOGRAM).getLong(), greaterThan(0L));
     }
 
@@ -1527,6 +1617,49 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
             onlyMeasurement(InstrumentType.LONG_HISTOGRAM, StreamMetrics.BYTES_SENT_HISTOGRAM).getLong(),
             greaterThanOrEqualTo(maxBytes)
         );
+    }
+
+    /**
+     * The cancellation a closed connection requests is asynchronous, so a page can reach the listener after the connection closed
+     * and before the query is cancelled. The client went away before the limit was picked, so this is not a limit outcome.
+     */
+    public void testMetricsForADisconnectBeforeAMaxRowsLimitOfZero() throws IOException {
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 0, StreamOptions.NO_LIMIT));
+        s.channel().request().getHttpChannel().close();
+        s.producer().addPage(buildLargePage(2, 1));
+        ChunkedRestResponseBodyPart columnsPart = s.response().chunkedContent();
+        encodeBodyPart(columnsPart);
+        assertTrue(nextPart(columnsPart, () -> {}).isLastPart());
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.CLIENT_CLOSED, true, false, 0);
+    }
+
+    /** A connection that closes after the limit was picked does not change the outcome. */
+    public void testMetricsForADisconnectAfterAMaxRowsLimitOfZero() throws IOException {
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 0, StreamOptions.NO_LIMIT));
+        s.producer().addPage(buildLargePage(2, 1));
+        s.channel().request().getHttpChannel().close();
+        ChunkedRestResponseBodyPart columnsPart = s.response().chunkedContent();
+        encodeBodyPart(columnsPart);
+        assertTrue(nextPart(columnsPart, () -> {}).isLastPart());
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.LIMIT_ROWS, true, false, 0);
+    }
+
+    /** A result that completes after the connection closed, and before the query is cancelled, was not completed for its client. */
+    public void testMetricsForADisconnectBeforeTheResultCompletes() throws IOException {
+        Subscribed s = subscribe(simpleColumns(), null);
+        s.channel().request().getHttpChannel().close();
+        s.producer().finish();
+        s.publisher().completeWithFooter(0L, List.of(), false);
+        ChunkedRestResponseBodyPart columnsPart = s.response().chunkedContent();
+        encodeBodyPart(columnsPart);
+        assertTrue(nextPart(columnsPart, () -> {}).isLastPart());
+        s.response().close();
+
+        assertResponseRecorded(StreamMetrics.Termination.CLIENT_CLOSED, false, false, 0);
     }
 
     public void testMetricsForAMaxRowsLimitOfZero() throws IOException {

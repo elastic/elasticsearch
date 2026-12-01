@@ -28,6 +28,7 @@ import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.http.HttpChannel;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.ChunkedRestResponseBodyPart;
@@ -52,7 +53,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -116,6 +116,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private static final Logger logger = LogManager.getLogger(EsqlStreamResponseListener.class);
 
     private final RestChannel channel;
+    private final HttpChannel httpChannel;
     private final ThreadContext threadContext;
     private final Client client;
     private final ProjectId projectId;
@@ -132,22 +133,27 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
      * and not what the query did afterwards: a response that ends at a limit cancels the query, which fails with a cancellation
      * that must not overwrite the limit. Still {@code null} when the response is released before any of those paths ran.
      * The exceptions are a failure while encoding a chunk, see {@link #onEncodingFailure()}, and a failed send of the first part,
-     * see {@link #onDeferredSendFailure}: in both the response fails after an outcome may already have been set.
+     * see {@link #onDeferredSendFailure} (a {@code sendResponse} that throws while sending the first part): in both the response
+     * fails after an outcome may already have been set.
+     * An outcome picked after the connection has closed is recorded as {@code CLIENT_CLOSED}, see {@link #decideTermination}.
      */
     private final AtomicReference<StreamMetrics.Termination> termination = new AtomicReference<>();
     private final AtomicBoolean metricsRecorded = new AtomicBoolean(false);
 
-    private static final int SEND_IDLE = 0;
-    private static final int SEND_IN_PROGRESS = 1;
-    private static final int SEND_RELEASED_IN_PROGRESS = 2;
+    private enum SendState {
+        IDLE,
+        IN_PROGRESS,
+        RELEASED_IN_PROGRESS
+    }
+
     /**
      * Whether a deferred send ({@link #sendDeferred}) is in progress, and whether the response was released during it. When a send
-     * fails, {@code DefaultRestChannel} closes the response inside {@code sendResponse}, which runs {@link #release()} before
+     * throws, {@code DefaultRestChannel} closes the response before rethrowing, which runs {@link #release()} before
      * {@link #onDeferredSendFailure} can set the failure outcome. So while a send is in progress {@link #release()} does not record
      * the metrics, it only notes the release, and {@link #sendDeferred} records them once the send has ended and the outcome is final.
      * Only recording the sample is deferred: its duration is still taken at the release, see {@link #releasedMillis}.
      */
-    private final AtomicInteger deferredSendState = new AtomicInteger(SEND_IDLE);
+    private final AtomicReference<SendState> deferredSendState = new AtomicReference<>(SendState.IDLE);
     /**
      * Milliseconds after {@link #startNanos} at which the response was first released, or {@code -1} before then. It is taken
      * when the response is released, even when recording the metrics is deferred (see {@link #deferredSendState}), so the
@@ -218,6 +224,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         this.nanoTime = nanoTime;
         this.startNanos = nanoTime.getAsLong();
         this.channel = channel;
+        this.httpChannel = channel.request().getHttpChannel();
         this.threadContext = threadContext;
         this.client = client;
         this.projectId = projectId;
@@ -232,6 +239,16 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         return ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null
             ? StreamMetrics.Termination.CLIENT_CLOSED
             : StreamMetrics.Termination.FAILED;
+    }
+
+    /**
+     * Sets how the response ended, unless an outcome was already set. If the connection is already closed, the client went away
+     * before this outcome was picked, so the response is recorded as {@code CLIENT_CLOSED}. The query's cancellation, which the
+     * close requests, arrives asynchronously and may come after a page or the end of the result has already picked an outcome.
+     * A close after this call does not change the outcome.
+     */
+    private void decideTermination(StreamMetrics.Termination outcome) {
+        termination.compareAndSet(null, httpChannel.isOpen() ? outcome : StreamMetrics.Termination.CLIENT_CLOSED);
     }
 
     /**
@@ -308,8 +325,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         }
         // Read once, so the metric and the last line agree even if the store fails while this runs.
         Exception failure = storeFailure;
-        termination.compareAndSet(
-            null,
+        decideTermination(
             failure != null ? StreamMetrics.Termination.FAILED
                 : options.rowLimitReached(rowsWritten.get()) ? StreamMetrics.Termination.LIMIT_ROWS
                 : StreamMetrics.Termination.LIMIT_BYTES
@@ -469,7 +485,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
 
     private void release() {
         releasedMillis.compareAndSet(-1, (nanoTime.getAsLong() - startNanos) / 1_000_000L);
-        if (deferredSendState.compareAndSet(SEND_IN_PROGRESS, SEND_RELEASED_IN_PROGRESS) == false) {
+        if (deferredSendState.compareAndSet(SendState.IN_PROGRESS, SendState.RELEASED_IN_PROGRESS) == false) {
             recordMetrics();
         }
         Flow.Subscription subscription = subscriber.subscription;
@@ -500,7 +516,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 logger.debug("failure response already sent; discarding duplicate onFailure", e);
                 return;
             }
-            termination.compareAndSet(null, terminationOf(e));
+            decideTermination(terminationOf(e));
             PageStreamPublisher.StreamFooter footer = preHeaderFailureFooter != null ? preHeaderFailureFooter : fallbackFailureFooter(e);
             RestStatus status = RestStatus.fromCode(footer.status());
             RestResponse response = RestResponse.chunked(status, new NdjsonFooterBodyPart(footer, false), this::release);
@@ -526,12 +542,12 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 if (error instanceof ElasticsearchException ese) {
                     response.copyHeaders(ese);
                 }
-                deferredSendState.set(SEND_IN_PROGRESS);
+                deferredSendState.set(SendState.IN_PROGRESS);
                 channel.sendResponse(response);
             } catch (Exception e) {
                 onDeferredSendFailure(status, e);
             } finally {
-                if (deferredSendState.getAndSet(SEND_IDLE) == SEND_RELEASED_IN_PROGRESS) {
+                if (deferredSendState.getAndSet(SendState.IDLE) == SendState.RELEASED_IN_PROGRESS) {
                     recordMetrics();
                 }
             }
@@ -539,15 +555,19 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     }
 
     /**
-     * Handles a failed send of the first part. This overwrites the outcome with {@code set}, where most paths only set it if none
+     * Handles a {@code sendResponse} that throws while sending the first part. A write failure that the HTTP layer reports later,
+     * through the response's completion listener, does not come here: it only runs {@link #release()}, so the outcome decided
+     * before the send stands. This overwrites the outcome with {@code set}, where most paths only set it if none
      * was set: {@code onComplete}, {@code finishAtLimit} and {@code onError} decide the outcome before they send, but when the
      * send fails what they decided never reached the client, so the response must not be recorded as completed or as ended
      * at a limit. This takes effect because the metrics are not recorded while the send is in progress, see
      * {@link #deferredSendState}.
      *
      * <p>The error response sent at the end is best effort. On the real REST path the channel has already marked the response as
-     * sent, so it rejects this second send and the rejection is only logged: the client gets no error body. See
-     * {@link StreamMetrics.Termination#FAILED}.</p>
+     * sent, so it rejects this second send and the client gets no error body. In production the rejection is an
+     * {@code IllegalStateException}, which is only logged here. With assertions enabled, as in tests, {@code RestController}
+     * throws an {@code AssertionError} instead, which escapes this method, so this method does not return normally there.
+     * The cleanup above has already run by then. See {@link StreamMetrics.Termination#FAILED}.</p>
      */
     private void onDeferredSendFailure(RestStatus status, Exception e) {
         logger.warn("failed to send streaming response", e);
@@ -669,7 +689,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 }
             }
             if (terminalEmitted.compareAndSet(false, true)) {
-                termination.compareAndSet(null, terminationOf(e));
+                decideTermination(terminationOf(e));
                 PageStreamPublisher.StreamFooter footer = publisher.footer();
                 if (footer == null) {
                     footer = fallbackFailureFooter(e);
@@ -697,7 +717,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             if (terminalEmitted.compareAndSet(false, true)) {
                 PageStreamPublisher.StreamFooter footer = publisher.footer();
                 Exception failure = storeFailure;
-                termination.compareAndSet(null, failure == null ? StreamMetrics.Termination.COMPLETED : StreamMetrics.Termination.FAILED);
+                decideTermination(failure == null ? StreamMetrics.Termination.COMPLETED : StreamMetrics.Termination.FAILED);
                 ChunkedRestResponseBodyPart footerPart = failure == null
                     ? new NdjsonFooterBodyPart(footer, true)
                     : new NdjsonFooterBodyPart(footerWithError(footer, failure), false);

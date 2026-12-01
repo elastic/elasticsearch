@@ -95,10 +95,14 @@ public class StreamMetrics {
         /**
          * The query or the response failed. Usually the error reaches the client, in the last line. But there are two cases where
          * it does not. When encoding a chunk fails on the server, the connection is closed with no valid last line, so the client
-         * gets a truncated body and no error. When sending the first part of the response fails, no error response follows: the
-         * REST layer has already marked the response as sent and refuses a second one for the same request, so the client gets no
-         * body, or a closed connection. Both cases overwrite an outcome already decided, such as {@code COMPLETED}. A sample with
-         * this value therefore does not mean the client got an error.
+         * gets a truncated body and no error. When {@code sendResponse} throws while sending the first part of the response, no
+         * error response follows: the REST layer has already marked the response as sent and refuses a second one for the same
+         * request, so the client gets no body, or a closed connection. Both cases overwrite an outcome already decided, such as
+         * {@code COMPLETED}. A sample with this value therefore does not mean the client got an error.
+         *
+         * <p>A write that fails after {@code sendResponse} has returned, and that the HTTP layer reports when the write completes,
+         * does not land here: it only releases the response, which keeps the outcome already decided. For example, an empty result
+         * whose connection closes before any bytes are written is still counted as {@code COMPLETED}.</p>
          */
         FAILED,
         /** The response ended at {@code max_rows}, with rows left over. */
@@ -109,7 +113,9 @@ public class StreamMetrics {
          * The client went away, or the query was cancelled, before the outcome of the response was decided: the response was released
          * with no outcome, or the query failed with a cancellation. That is a disconnect in nearly every case, but a cancel through
          * the task management API ends up here too. An outcome that was already decided when the client went away, for example a
-         * footer that was never read, keeps its own value.
+         * footer that was never read, keeps its own value. It also covers a connection that was already closed when a page, the
+         * end of the result or a failure would have picked another outcome, because the cancellation the close requests is
+         * asynchronous.
          */
         CLIENT_CLOSED;
 

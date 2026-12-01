@@ -204,7 +204,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         });
         assertResponse(searchSlice("slice-ds", "b"), response -> assertThat(values(response), equalTo(Set.of("vb"))));
         assertResponse(searchSlice("slice-ds", "a,b"), response -> assertThat(values(response), equalTo(Set.of("va", "vb"))));
-        assertResponse(searchSlice("slice-ds", SliceIndexing.SLICE_ALL), response -> assertHitCount(response, 2));
+        assertResponse(prepareSearch("slice-ds"), response -> assertHitCount(response, 2));
         assertResponse(searchSlice("slice-ds", "unused"), response -> assertHitCount(response, 0));
     }
 
@@ -278,7 +278,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         assertResponse(searchSlice("slice-ds", "a"), r -> assertThat(values(r), equalTo(Set.of("gen1-a", "gen2-a"))));
         assertResponse(searchSlice("slice-ds", "b"), r -> assertThat(values(r), equalTo(Set.of("gen1-b"))));
         assertResponse(searchSlice("slice-ds", "c"), r -> assertThat(values(r), equalTo(Set.of("gen2-c"))));
-        assertResponse(searchSlice("slice-ds", SliceIndexing.SLICE_ALL), r -> assertHitCount(r, 4));
+        assertResponse(prepareSearch("slice-ds"), r -> assertHitCount(r, 4));
     }
 
     /**
@@ -435,7 +435,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
 
     /**
      * A slice search over a slice data stream and a plain index skips the plain index, which holds no slice documents; an
-     * {@code _all} search still sees both.
+     * search without a slice still sees both.
      */
     public void testSliceSearchSkipsPlainIndexAlongsideDataStream() throws Exception {
         putTemplate("slice-ds*", true, true);
@@ -449,7 +449,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
             assertNoFailures(r);
             assertThat(values(r), equalTo(Set.of("ds-a")));
         });
-        assertResponse(searchSliceOn(SliceIndexing.SLICE_ALL, "slice-ds", "plain-idx"), r -> {
+        assertResponse(prepareSearch("slice-ds", "plain-idx"), r -> {
             assertNoFailures(r);
             assertThat(values(r), equalTo(Set.of("ds-a", "plain")));
         });

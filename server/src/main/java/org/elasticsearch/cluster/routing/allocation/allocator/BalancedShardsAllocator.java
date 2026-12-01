@@ -219,9 +219,11 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                         continue;
                     }
                 }
+                final int movesAppliedBefore = balancer.movesApplied();
                 final boolean balanced = balancer.balance();
                 shardBalanced |= balanced;
-                if (balanced && balancer.movesHaveBeenApplied() && balancer.shouldContinue()) {
+                // A throttled rebalance only changes the weight model, so start another pass only if this one applied a move
+                if (balanced && balancer.movesApplied() > movesAppliedBefore && balancer.shouldContinue()) {
                     continue;
                 }
                 break;
@@ -809,8 +811,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
 
                             assert allocation.isSimulating() == false
                                 || movesHaveBeenApplied()
-                                || stopped == false
-                                || routingNodes.getRelocatingShardCount() == 1
+                                || routingNodes.getRelocatingShardCount() <= 1
                                 : "unexpected relocation shard count ["
                                     + routingNodes.getRelocatingShardCount()
                                     + "] when balancing index ["
@@ -913,6 +914,11 @@ public class BalancedShardsAllocator implements ShardsAllocator {
          */
         boolean movesHaveBeenApplied() {
             return inlineMoves > 0;
+        }
+
+        /** The number of moves the simulation has started in this call. */
+        int movesApplied() {
+            return inlineMoves;
         }
 
         /**

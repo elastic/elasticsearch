@@ -45,7 +45,7 @@ public final class NodeSearchLoadCalculator {
         Map<String, NodeSearchCapacity> nodeSearchCapacities,
         Metadata metadata
     ) {
-        this.searchCopyDemands = Map.copyOf(searchCopyDemands);
+        this.searchCopyDemands = new HashMap<>(searchCopyDemands);
         this.nodeSearchCapacities = Map.copyOf(nodeSearchCapacities);
         this.metadata = metadata;
         this.shardDemands = shardDemands(this.searchCopyDemands);
@@ -105,6 +105,17 @@ public final class NodeSearchLoadCalculator {
             nodeLoads.put(routingNode.nodeId(), nodeLoad(routingNode.nodeId(), cpuCharge, threadCharge));
         }
         return new NodeSearchLoads(nodeLoads, shardDemands);
+    }
+
+    /**
+     * Moves the measurement recorded for {@code shardId} from {@code sourceNodeId} to {@code targetNodeId}.
+     * The shard's summed demand is unchanged.
+     */
+    void transferSearchCopyDemand(ShardId shardId, String sourceNodeId, String targetNodeId) {
+        final SearchCopyDemand demand = searchCopyDemands.remove(new ClusterInfo.NodeAndShard(sourceNodeId, shardId));
+        if (demand != null) {
+            searchCopyDemands.put(new ClusterInfo.NodeAndShard(targetNodeId, shardId), demand);
+        }
     }
 
     private NodeLoad nodeLoad(String nodeId, double cpuCharge, double threadCharge) {

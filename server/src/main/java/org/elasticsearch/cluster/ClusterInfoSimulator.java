@@ -140,6 +140,10 @@ public class ClusterInfoSimulator {
 
         shardMoveNodeCacheCommitmentSimulator.simulateShardStarted(shard);
         shardMovementWriteLoadSimulator.simulateShardStarted(shard);
+        // A search copy that finishes moving keeps the demand measured on the source.
+        if (shard.relocatingNodeId() != null && shard.role() == ShardRouting.Role.SEARCH_ONLY) {
+            nodeSearchLoadCalculator.transferSearchCopyDemand(shard.shardId(), shard.relocatingNodeId(), shard.currentNodeId());
+        }
     }
 
     /**

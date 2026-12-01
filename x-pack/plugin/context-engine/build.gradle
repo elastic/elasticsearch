@@ -25,6 +25,8 @@ dependencies {
   clusterModules project(':modules:data-streams')
   // Required to support semantic_text fields in defined templates
   clusterModules project(xpackModule('inference'))
+  // Recall ranks session memories with the RRF retriever
+  clusterModules project(xpackModule('rank-rrf'))
   clusterPlugins project(':x-pack:plugin:inference:qa:test-service-plugin')
 }
 

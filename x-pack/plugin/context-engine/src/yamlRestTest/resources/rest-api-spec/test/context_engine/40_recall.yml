@@ -58,6 +58,7 @@ teardown:
   - gte: { took: 0 }
   - length: { results: 1 }
   - match: { results.0.id: $memory_id }
+  - match: { results.0.session_id: "session-1" }
   - match: { results.0.source: "session_memory" }
   - is_true: results.0.date
   - match: { results.0.content: "checkout latency alert fired. Root cause is a connection pool limit." }
@@ -82,7 +83,7 @@ teardown:
   - length: { results: 0 }
 
 ---
-"Recall searches session memory and session events of one user in one space":
+"Recall searches the session memory of one user in one space":
   - do:
       context_engine.remember:
         refresh: true
@@ -93,12 +94,115 @@ teardown:
           content: "The billing export job runs at midnight."
 
   - do:
-      context_engine.save_event:
+      context_engine.remember:
         refresh: true
         body:
           space: "default"
           user_id: "recall-user-2"
           session_id: "session-2"
+          content: "The billing export job writes to the finance bucket."
+
+  - set: { id: second_memory_id }
+
+  - do:
+      context_engine.recall:
+        body:
+          space: "default"
+          user_id: "recall-user-2"
+          query: "billing export job"
+          include: [ "session_memory" ]
+
+  - length: { results: 2 }
+  - is_false: results.0.attributes
+
+  - do:
+      context_engine.recall:
+        body:
+          space: "default"
+          user_id: "recall-user-2"
+          query: "billing export job"
+          include: [ "session_memory" ]
+          session_ids: [ "session-2", "session-2" ]
+
+  - length: { results: 1 }
+  - match: { results.0.id: $second_memory_id }
+  - match: { results.0.session_id: "session-2" }
+
+  - do:
+      context_engine.recall:
+        body:
+          space: "default"
+          user_id: "recall-user-3"
+          query: "billing export job"
+          include: [ "session_memory" ]
+
+  - length: { results: 0 }
+
+  - do:
+      context_engine.recall:
+        body:
+          space: "marketing"
+          user_id: "recall-user-2"
+          query: "billing export job"
+          include: [ "session_memory" ]
+
+  - length: { results: 0 }
+
+---
+"Recall leaves out a memory whose latest revision moved to another session":
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          space: "default"
+          user_id: "recall-user-6"
+          session_id: "session-1"
+          content: "The deploy freeze starts on Friday."
+
+  - set: { id: memory_id }
+
+  - do:
+      context_engine.remember:
+        refresh: true
+        body:
+          id: $memory_id
+          space: "default"
+          user_id: "recall-user-6"
+          session_id: "session-2"
+          content: "The deploy freeze starts on Thursday."
+
+  - do:
+      context_engine.recall:
+        body:
+          space: "default"
+          user_id: "recall-user-6"
+          query: "deploy freeze"
+          include: [ "session_memory" ]
+          session_ids: [ "session-1" ]
+
+  - length: { results: 0 }
+
+  - do:
+      context_engine.recall:
+        body:
+          space: "default"
+          user_id: "recall-user-6"
+          query: "deploy freeze"
+          include: [ "session_memory" ]
+          session_ids: [ "session-2" ]
+
+  - length: { results: 1 }
+  - match: { results.0.content: "The deploy freeze starts on Thursday." }
+
+---
+"Recall returns nothing for session events and AI index entries":
+  - do:
+      context_engine.save_event:
+        refresh: true
+        body:
+          space: "default"
+          user_id: "recall-user-4"
+          session_id: "session-1"
           events:
             - id: "evt-001"
               type: "user"
@@ -110,53 +214,9 @@ teardown:
       context_engine.recall:
         body:
           space: "default"
-          user_id: "recall-user-2"
-          query: "billing export job"
-          include: [ "session_memory", "session_events" ]
-
-  - length: { results: 2 }
-
-  - do:
-      context_engine.recall:
-        body:
-          space: "default"
-          user_id: "recall-user-2"
-          query: "billing export job"
-          include: [ "session_memory", "session_events" ]
-          session_ids: [ "session-2" ]
-
-  - length: { results: 1 }
-  - match: { results.0.source: "session_events" }
-
-  - do:
-      context_engine.recall:
-        body:
-          space: "default"
-          user_id: "recall-user-3"
-          query: "billing export job"
-          include: [ "session_memory", "session_events" ]
-
-  - length: { results: 0 }
-
-  - do:
-      context_engine.recall:
-        body:
-          space: "marketing"
-          user_id: "recall-user-2"
-          query: "billing export job"
-          include: [ "session_memory", "session_events" ]
-
-  - length: { results: 0 }
-
----
-"Recall returns nothing for AI index entries":
-  - do:
-      context_engine.recall:
-        body:
-          space: "default"
           user_id: "recall-user-4"
-          query: "anything"
-          include: [ "ai_index:*" ]
+          query: "billing export job"
+          include: [ "session_events", "ai_index:*" ]
 
   - gte: { took: 0 }
   - length: { results: 0 }

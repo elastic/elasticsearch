@@ -28,6 +28,7 @@ public class ContextEngineRestIT extends ESClientYamlSuiteTestCase {
         .module("x-pack-context-engine")
         .module("data-streams")
         .module("x-pack-inference")
+        .module("rank-rrf")
         .plugin("inference-service-test")
         .setting("xpack.context_engine.memory.inference_id", "context-engine-test-inference")
         .setting("xpack.security.enabled", "true")

@@ -42,8 +42,9 @@ public class RecallActionResponseTests extends AbstractWireSerializingTestCase<R
     private static RecallAction.Result randomResult() {
         return new RecallAction.Result(
             randomAlphaOfLengthBetween(1, 10),
-            randomFrom(RecallAction.SESSION_MEMORY, RecallAction.SESSION_EVENTS),
-            randomBoolean() ? "2026-11-16T10:02:11.000Z" : null,
+            randomAlphaOfLengthBetween(1, 10),
+            RecallAction.SESSION_MEMORY,
+            "2026-11-16T10:02:11.000Z",
             randomAlphaOfLengthBetween(1, 50),
             randomBoolean() ? Map.of(randomAlphaOfLengthBetween(1, 10), randomAlphaOfLengthBetween(1, 10)) : null
         );
@@ -53,12 +54,20 @@ public class RecallActionResponseTests extends AbstractWireSerializingTestCase<R
         RecallAction.Response response = new RecallAction.Response(
             42,
             List.of(
-                new RecallAction.Result("m-1", "session_memory", "2026-11-16T10:02:11.000Z", "content", Map.of("incident", "INC-4211")),
-                new RecallAction.Result("m-2", "session_memory", null, "other", null)
+                new RecallAction.Result(
+                    "m-1",
+                    "s-1",
+                    "session_memory",
+                    "2026-11-16T10:02:11.000Z",
+                    "content",
+                    Map.of("incident", "INC-4211")
+                ),
+                new RecallAction.Result("m-2", "s-2", "session_memory", "2026-11-16T10:03:00.000Z", "other", null)
             )
         );
         assertThat(Strings.toString(response), equalTo("""
-            {"took":42,"results":[{"id":"m-1","source":"session_memory","date":"2026-11-16T10:02:11.000Z","content":"content",\
-            "attributes":{"incident":"INC-4211"}},{"id":"m-2","source":"session_memory","content":"other"}]}"""));
+            {"took":42,"results":[{"id":"m-1","session_id":"s-1","source":"session_memory","date":"2026-11-16T10:02:11.000Z",\
+            "content":"content","attributes":{"incident":"INC-4211"}},{"id":"m-2","session_id":"s-2","source":"session_memory",\
+            "date":"2026-11-16T10:03:00.000Z","content":"other"}]}"""));
     }
 }

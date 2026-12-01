@@ -76,21 +76,6 @@ teardown:
   - match: { results.3: { id: "evt-004", result: "created" } }
   - match: { results.4: { id: "evt-005", result: "created" } }
 
-  - do:
-      context_engine.recall:
-        body:
-          space: "default"
-          user_id: "events-user-1"
-          query: "checkout latency"
-          include: [ "session_events" ]
-
-  - length: { results: 1 }
-  - match: { results.0.id: "evt-001" }
-  - match: { results.0.source: "session_events" }
-  - match: { results.0.date: "2026-11-16T09:58:00.000Z" }
-  - match: { results.0.content: "Why is checkout latency up since this morning?" }
-  - match: { results.0.attributes: { session_id: "session-1", turn_id: "turn-1", type: "user" } }
-
 ---
 "Save event rejects the whole request when an event is invalid":
   - do:
@@ -116,16 +101,6 @@ teardown:
   - match: { error.type: "action_request_validation_exception" }
   - match:
       error.reason: "Validation Failed: 1: [events][1][event_at] must be an ISO 8601 date;2: [events][1][tool_call_id] must not be blank;3: [events][1][status] must be one of [successful, failed] or null;"
-
-  - do:
-      context_engine.recall:
-        body:
-          space: "default"
-          user_id: "events-user-2"
-          query: "valid event"
-          include: [ "session_events" ]
-
-  - length: { results: 0 }
 
 ---
 "Save event rejects a request without events":

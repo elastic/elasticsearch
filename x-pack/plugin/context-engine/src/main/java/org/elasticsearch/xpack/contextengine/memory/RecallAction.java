@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 import static org.elasticsearch.action.ValidateActions.addValidationError;
 import static org.elasticsearch.xcontent.ConstructingObjectParser.constructorArg;
@@ -33,13 +34,14 @@ import static org.elasticsearch.xpack.contextengine.memory.SessionMemoryFields.A
 import static org.elasticsearch.xpack.contextengine.memory.SessionMemoryFields.CONTENT;
 import static org.elasticsearch.xpack.contextengine.memory.SessionMemoryFields.ID;
 import static org.elasticsearch.xpack.contextengine.memory.SessionMemoryFields.RESULTS;
+import static org.elasticsearch.xpack.contextengine.memory.SessionMemoryFields.SESSION_ID;
 import static org.elasticsearch.xpack.contextengine.memory.SessionMemoryFields.SESSION_IDS;
 import static org.elasticsearch.xpack.contextengine.memory.SessionMemoryFields.SPACE;
 import static org.elasticsearch.xpack.contextengine.memory.SessionMemoryFields.USER_ID;
 import static org.elasticsearch.xpack.contextengine.memory.SessionMemoryFields.isBlank;
 
 /**
- * Searches the stores named in the request for context relevant to a query, most relevant first.
+ * Searches session memory for context relevant to a query, most relevant first.
  */
 public class RecallAction {
 
@@ -50,6 +52,7 @@ public class RecallAction {
     public static final String SESSION_EVENTS = "session_events";
     public static final String AI_INDEX_PREFIX = "ai_index:";
 
+    public static final int MAX_SESSION_IDS = 100;
     public static final int MIN_TOKEN_BUDGET = 1000;
     public static final int MAX_TOKEN_BUDGET = 25000;
 
@@ -137,6 +140,11 @@ public class RecallAction {
             }
             if (sessionIds.stream().anyMatch(SessionMemoryFields::isBlank)) {
                 validationException = addValidationError("[session_ids] must not contain a blank id", validationException);
+            } else if (Set.copyOf(sessionIds).size() > MAX_SESSION_IDS) {
+                validationException = addValidationError(
+                    "[session_ids] must not name more than " + MAX_SESSION_IDS + " sessions",
+                    validationException
+                );
             }
             if (tokenBudget != null && (tokenBudget < MIN_TOKEN_BUDGET || tokenBudget > MAX_TOKEN_BUDGET)) {
                 validationException = addValidationError(
@@ -212,37 +220,41 @@ public class RecallAction {
     }
 
     /**
-     * One recalled item. {@code source} names the store it came from.
+     * One recalled session memory. {@code source} names the store it came from.
      */
-    public record Result(String id, String source, @Nullable String date, String content, @Nullable Map<String, Object> attributes)
+    public record Result(String id, String sessionId, String source, String date, String content, @Nullable Map<String, String> attributes)
         implements
             Writeable,
             ToXContentObject {
 
         public Result(StreamInput in) throws IOException {
-            this(in.readString(), in.readString(), in.readOptionalString(), in.readString(), in.readBoolean() ? in.readGenericMap() : null);
+            this(
+                in.readString(),
+                in.readString(),
+                in.readString(),
+                in.readString(),
+                in.readString(),
+                in.readOptional(i -> i.readMap(StreamInput::readString))
+            );
         }
 
         @Override
         public void writeTo(StreamOutput out) throws IOException {
             out.writeString(id);
+            out.writeString(sessionId);
             out.writeString(source);
-            out.writeOptionalString(date);
+            out.writeString(date);
             out.writeString(content);
-            out.writeBoolean(attributes != null);
-            if (attributes != null) {
-                out.writeGenericMap(attributes);
-            }
+            out.writeOptional((o, map) -> o.writeMap(map, StreamOutput::writeString), attributes);
         }
 
         @Override
         public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
             builder.startObject();
             builder.field(ID.getPreferredName(), id);
+            builder.field(SESSION_ID.getPreferredName(), sessionId);
             builder.field(SOURCE.getPreferredName(), source);
-            if (date != null) {
-                builder.field(DATE.getPreferredName(), date);
-            }
+            builder.field(DATE.getPreferredName(), date);
             builder.field(CONTENT.getPreferredName(), content);
             if (attributes != null) {
                 builder.field(ATTRIBUTES.getPreferredName(), attributes);

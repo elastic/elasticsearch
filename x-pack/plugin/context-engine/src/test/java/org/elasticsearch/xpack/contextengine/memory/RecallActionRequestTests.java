@@ -15,6 +15,7 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -103,6 +104,17 @@ public class RecallActionRequestTests extends AbstractWireSerializingTestCase<Re
                     + "4: [include] must name at least one recall store;5: [session_ids] must not contain a blank id;"
                     + "6: [token_budget] must be between 1000 and 25000;"
             )
+        );
+    }
+
+    public void testValidateLimitsUniqueSessionIds() {
+        List<String> sessionIds = new ArrayList<>(IntStream.rangeClosed(1, RecallAction.MAX_SESSION_IDS).mapToObj(i -> "s-" + i).toList());
+        sessionIds.add("s-1");
+        assertThat(new RecallAction.Request("default", "u_1", "q", List.of("session_memory"), sessionIds, null).validate(), nullValue());
+        sessionIds.add("one-too-many");
+        assertThat(
+            new RecallAction.Request("default", "u_1", "q", List.of("session_memory"), sessionIds, null).validate().getMessage(),
+            containsString("[session_ids] must not name more than 100 sessions")
         );
     }
 

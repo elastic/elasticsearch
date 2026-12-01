@@ -15,6 +15,7 @@ import org.apache.lucene.tests.util.automaton.AutomatonTestUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.LongBitSet;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -37,9 +38,11 @@ import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.containsString;
@@ -182,6 +185,136 @@ public class IncludeExcludeTests extends ESTestCase {
         testCaseTermAccept(new IncludeExclude(null, barRgx, barSet, null), false);
         testCaseTermAccept(new IncludeExclude(barRgx, null, null, barSet), false);
         testCaseTermAccept(new IncludeExclude(barRgx, barRgx, null, null), false);
+    }
+
+    /**
+     * Every shape keeps one bit set of one bit per value of the field, so each is charged exactly that, once. The second set that a
+     * value list and a pattern need together is held on the breaker only while they are built.
+     */
+    public void testAcceptedOrdinalsChargeTheBitSetTheyKeep() throws IOException {
+        int valueCount = between(2, 100_000);
+        SortedSetDocValues ords = termDictionary(valueCount);
+        long bitSetBytes = new LongBitSet(valueCount).ramBytesUsed();
+        // The first and last values of the field, and one past it.
+        SortedSet<BytesRef> values = new TreeSet<>(Set.of(term(0), term(valueCount - 1), term(valueCount)));
+        for (IncludeExclude inexcl : List.of(
+            new IncludeExclude(null, null, values, null),
+            new IncludeExclude(null, null, null, values),
+            new IncludeExclude(null, null, values, values),
+            new IncludeExclude("t-00000.*", null, null, null),
+            new IncludeExclude(null, "t-00000.*", null, null),
+            new IncludeExclude("t-00000.*", null, null, values),
+            new IncludeExclude(null, "t-00000.*", values, null),
+            new IncludeExclude(0, between(1, 10))
+        )) {
+            CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(100));
+            AtomicLong charged = new AtomicLong();
+            LongBitSet accepted = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, breaker, charged::addAndGet)
+                .acceptedGlobalOrdinals(ords);
+            assertEquals(Strings.toString(inexcl, false, false), bitSetBytes, charged.get());
+            assertEquals(accepted.ramBytesUsed(), charged.get());
+            assertEquals("nothing is left on the breaker after the build", 0L, breaker.getUsed());
+        }
+    }
+
+    /** The charge is made before the bit set is allocated, so a full breaker refuses it. */
+    public void testAcceptedOrdinalsChargeTripsTheBreaker() {
+        int valueCount = 1_000_000;
+        SortedSetDocValues ords = termDictionary(valueCount);
+        IncludeExclude inexcl = randomFrom(
+            new IncludeExclude(null, null, new TreeSet<>(Set.of(term(1))), null),
+            new IncludeExclude("t-0000001", null, null, null),
+            new IncludeExclude(0, 2)
+        );
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofKb(64));
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> inexcl.convertToOrdinalsFilter(
+                DocValueFormat.RAW,
+                DEFAULT_MAX_REGEX_LENGTH,
+                BREAKER,
+                bytes -> breaker.addEstimateBytesAndMaybeBreak(bytes, IncludeExclude.ACCEPTED_ORDINALS_LABEL)
+            ).acceptedGlobalOrdinals(ords)
+        );
+        assertEquals(0L, breaker.getUsed());
+    }
+
+    /**
+     * A value list and an exclude pattern build a second set to AND with the first. It is reserved on the breaker while it is live, so
+     * a breaker with room for one set but not two trips, and the reservation is released either way.
+     */
+    public void testSecondBitSetOfValueListAndPatternIsReserved() throws IOException {
+        int valueCount = 1_000_000;
+        SortedSetDocValues ords = termDictionary(valueCount);
+        long bitSetBytes = new LongBitSet(valueCount).ramBytesUsed();
+        IncludeExclude inexcl = new IncludeExclude(null, "t-0000002", new TreeSet<>(Set.of(term(1), term(2))), null);
+
+        CircuitBreaker small = newLimitedBreaker(ByteSizeValue.ofBytes(bitSetBytes / 2));
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, small, bytes -> {})
+                .acceptedGlobalOrdinals(ords)
+        );
+        assertEquals("the reservation is released on failure", 0L, small.getUsed());
+
+        AtomicLong reserved = new AtomicLong();
+        AtomicLong held = new AtomicLong();
+        CircuitBreaker recording = new NoopCircuitBreaker("test") {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (label.equals(IncludeExclude.ACCEPTED_ORDINALS_LABEL)) {
+                    reserved.addAndGet(bytes);
+                    held.addAndGet(bytes);
+                }
+            }
+
+            @Override
+            public void addWithoutBreaking(long bytes, String label) {
+                if (label.equals(IncludeExclude.ACCEPTED_ORDINALS_LABEL)) {
+                    held.addAndGet(bytes);
+                }
+            }
+        };
+        LongBitSet accepted = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, recording, bytes -> {})
+            .acceptedGlobalOrdinals(ords);
+        assertTrue(accepted.get(1));
+        assertFalse(accepted.get(2));
+        assertEquals("the second set is reserved under the label", bitSetBytes, reserved.get());
+        assertEquals("and released after the build", 0L, held.get());
+    }
+
+    private static BytesRef term(int ord) {
+        return new BytesRef(String.format(Locale.ROOT, "t-%07d", ord));
+    }
+
+    /** The term dictionary of a field whose ordinal {@code i} is {@link #term(int) term(i)}, without any documents. */
+    private static SortedSetDocValues termDictionary(int valueCount) {
+        return new AbstractSortedSetDocValues() {
+            @Override
+            public boolean advanceExact(int target) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public long nextOrd() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public int docValueCount() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public BytesRef lookupOrd(long ord) {
+                return term(Math.toIntExact(ord));
+            }
+
+            @Override
+            public long getValueCount() {
+                return valueCount;
+            }
+        };
     }
 
     public void testPartitionedEquals() throws IOException {

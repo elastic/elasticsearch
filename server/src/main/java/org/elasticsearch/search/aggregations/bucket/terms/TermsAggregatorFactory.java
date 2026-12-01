@@ -16,7 +16,6 @@ import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.SortedSetDocValues;
 import org.apache.lucene.search.IndexSearcher;
 import org.elasticsearch.ElasticsearchStatusException;
-import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.aggregations.Aggregator;
@@ -449,13 +448,7 @@ public class TermsAggregatorFactory extends ValuesSourceAggregatorFactory {
                 SortedSetDocValues values = globalOrdsValues(context, ordinalsValuesSource);
                 // Built once: the filter-by-filter attempt below can decline and fall through to the standard aggregator,
                 // and compiling the include/exclude regex twice per shard doubles the cost this class bounds.
-                LongPredicate acceptedOrds = gloabalOrdsFilter(
-                    includeExclude,
-                    valuesSourceConfig.format(),
-                    values,
-                    context.getIndexSettings().getMaxRegexLength(),
-                    context.breaker()
-                );
+                LongPredicate acceptedOrds = gloabalOrdsFilter(includeExclude, valuesSourceConfig.format(), values, context);
                 long maxOrd = values.getValueCount();
                 if (maxOrd > 0
                     && maxOrd <= MAX_ORDS_TO_TRY_FILTERS
@@ -628,17 +621,20 @@ public class TermsAggregatorFactory extends ValuesSourceAggregatorFactory {
         return valuesSource.globalOrdinalsValues(reader.leaves().get(0));
     }
 
+    /**
+     * The global ordinals that {@code includeExclude} accepts. They are charged to {@code context} for the rest of the request, so build
+     * them once per aggregator.
+     */
     public static LongPredicate gloabalOrdsFilter(
         IncludeExclude includeExclude,
         DocValueFormat format,
         SortedSetDocValues values,
-        int maxRegexLength,
-        CircuitBreaker breaker
+        AggregationContext context
     ) throws IOException {
 
         if (includeExclude == null) {
             return GlobalOrdinalsStringTermsAggregator.ALWAYS_TRUE;
         }
-        return includeExclude.convertToOrdinalsFilter(format, maxRegexLength, breaker).acceptedGlobalOrdinals(values)::get;
+        return includeExclude.convertToOrdinalsFilter(format, context).acceptedGlobalOrdinals(values)::get;
     }
 }

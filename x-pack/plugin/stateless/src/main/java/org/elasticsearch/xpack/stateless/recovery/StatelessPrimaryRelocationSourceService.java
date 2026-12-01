@@ -474,7 +474,6 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
 
         final boolean hasRecentIdLookup = engine.hasRecentIdLookup(idLookupRecencyThreshold);
         final FlushOutcome flushOutcome = finalFlushOrHollow(indexShard, engine);
-        logShardStats("flush after acquiring primary context completed", indexShard, flushOutcome.engine());
 
         final var localCheckpoints = new HashMap<>(primaryContext.getCheckpointStates());
         final var sourceCheckpoints = localCheckpoints.get(indexShard.routingEntry().allocationId().getId());
@@ -575,9 +574,8 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         }), recoveryExecutor, threadContext);
     }
 
-    /// The outcome of [#finalFlushOrHollow]: the (possibly new, if the shard was hollowed) engine, whether it ended up
-    /// hollow, and the generation to mark as relocating from.
-    private record FlushOutcome(Engine engine, boolean relocatedAsHollow, long lastFlushedGeneration) {}
+    /// The outcome of [#finalFlushOrHollow]: whether the shard ended up hollow, and the generation to mark as relocating from.
+    private record FlushOutcome(boolean relocatedAsHollow, long lastFlushedGeneration) {}
 
     /// Performs the final flush right after acquiring the primary context, hollowing the shard if it's eligible.
     private FlushOutcome finalFlushOrHollow(IndexShard indexShard, Engine engine) throws Exception {
@@ -623,11 +621,12 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         } else if (engine instanceof HollowIndexEngine) {
             hollowShardsService.ensureHollowShard(shardId, true, "hollow shard " + shardId + " should have an ingestion blocker");
         }
+        logShardStats("flush after acquiring primary context completed", indexShard, engine);
         final boolean relocatedAsHollow = engine instanceof HollowIndexEngine;
         long lastFlushedGeneration = engine instanceof HollowIndexEngine hollowEngine
             ? hollowEngine.getHollowCommitMetadata().generation()
             : engine.getLastCommittedSegmentInfos().getGeneration();
-        return new FlushOutcome(engine, relocatedAsHollow, lastFlushedGeneration);
+        return new FlushOutcome(relocatedAsHollow, lastFlushedGeneration);
     }
 
     /// Logs a structured, slow-relocation-threshold-gated summary of a completed handoff. Pure diagnostics: never affects

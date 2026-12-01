@@ -90,6 +90,7 @@ import static org.elasticsearch.cluster.metadata.IndexMetadata.INDEX_UUID_NA_VAL
 import static org.elasticsearch.cluster.metadata.MetadataCreateIndexService.INDEX_LIMIT_EXCEEDED_EXCEPTION_VERSION;
 import static org.elasticsearch.common.xcontent.XContentParserUtils.ensureExpectedToken;
 import static org.elasticsearch.common.xcontent.XContentParserUtils.ensureFieldName;
+import static org.elasticsearch.index.SliceIndexing.SEARCH_SLICE_REQUIRED_EXCEPTION_VERSION;
 import static org.elasticsearch.index.SliceIndexing.SLICE_MISSING_EXCEPTION_VERSION;
 import static org.elasticsearch.index.engine.OCCNotSupportedException.OCC_NOT_SUPPORTED_EXCEPTION_VERSION;
 import static org.elasticsearch.index.reindex.TaskRelocatedException.TASK_RELOCATED_EXCEPTION_VERSION;
@@ -2225,6 +2226,12 @@ public class ElasticsearchException extends RuntimeException implements ToXConte
             org.elasticsearch.snapshots.ShardRestoringException::new,
             198,
             SHARD_RESTORING_EXCEPTION_VERSION
+        ),
+        SEARCH_SLICE_REQUIRED_EXCEPTION(
+            org.elasticsearch.action.search.SearchSliceRequiredException.class,
+            org.elasticsearch.action.search.SearchSliceRequiredException::new,
+            199,
+            SEARCH_SLICE_REQUIRED_EXCEPTION_VERSION
         );
 
         final Class<? extends ElasticsearchException> exceptionClass;

@@ -12,6 +12,7 @@ import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
+import org.elasticsearch.action.search.SearchSliceRequiredException;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.common.Strings;
@@ -870,6 +871,12 @@ public class EsqlCCSUtilsTests extends ESTestCase {
         assertFalse(EsqlCCSUtils.canAllowPartial(new ElasticsearchSecurityException("nope")));
         assertFalse(EsqlCCSUtils.canAllowPartial(new TaskCancelledException("by user request")));
         assertFalse(EsqlCCSUtils.canAllowPartial(new RemoteTransportException("remote", new TaskCancelledException("by user request"))));
+        assertFalse(EsqlCCSUtils.canAllowPartial(new SearchSliceRequiredException("search request")));
+        assertFalse(
+            EsqlCCSUtils.canAllowPartial(new RemoteTransportException("remote", new SearchSliceRequiredException("search request")))
+        );
+        // other invalid requests keep their partial results
+        assertTrue(EsqlCCSUtils.canAllowPartial(new IllegalArgumentException("boom")));
     }
 
     public void testConcreteIndexRequested() {

@@ -11,6 +11,7 @@ import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
+import org.elasticsearch.action.search.SearchSliceRequiredException;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.support.IndexComponentSelector;
 import org.elasticsearch.action.support.IndicesOptions;
@@ -22,7 +23,6 @@ import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.indices.IndicesExpressionGrouper;
 import org.elasticsearch.license.XPackLicenseState;
-import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.transport.ConnectTransportException;
 import org.elasticsearch.transport.NoSuchRemoteClusterException;
@@ -567,12 +567,12 @@ public class EsqlCCSUtils {
         Throwable unwrapped = ExceptionsHelper.unwrapCause(e);
         if (unwrapped instanceof IndexNotFoundException
             || unwrapped instanceof ElasticsearchSecurityException
-            || unwrapped instanceof TaskCancelledException) {
+            || unwrapped instanceof TaskCancelledException
+            // a query reading a slice-enabled index without selecting its slices is wrong as a whole: it has no partial result
+            || unwrapped instanceof SearchSliceRequiredException) {
             return false;
         }
-        // An invalid request, such as one reading a slice-enabled index without selecting its slices, has no partial result: it is
-        // rejected as a whole, as it would be without partial results.
-        return ExceptionsHelper.status(e) != RestStatus.BAD_REQUEST;
+        return true;
     }
 
     public static String inClusterName(String clusterAlias) {

@@ -14,6 +14,7 @@ import org.elasticsearch.action.search.ClosePointInTimeRequest;
 import org.elasticsearch.action.search.OpenPointInTimeRequest;
 import org.elasticsearch.action.search.OpenPointInTimeResponse;
 import org.elasticsearch.action.search.SearchContextId;
+import org.elasticsearch.action.search.SearchSliceRequiredException;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
@@ -113,8 +114,8 @@ public class SliceIndexingPitIT extends ESIntegTestCase {
             client().execute(TransportClosePointInTimeAction.TYPE, new ClosePointInTimeRequest(sliceAPitId)).actionGet();
         }
 
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
+        SearchSliceRequiredException e = expectThrows(
+            SearchSliceRequiredException.class,
             () -> client().execute(
                 TransportOpenPointInTimeAction.TYPE,
                 new OpenPointInTimeRequest(index).keepAlive(TimeValue.timeValueMinutes(5))

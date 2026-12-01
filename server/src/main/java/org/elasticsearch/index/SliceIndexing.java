@@ -11,6 +11,7 @@ package org.elasticsearch.index;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.search.SearchSliceRequiredException;
 import org.elasticsearch.cluster.routing.Murmur3HashFunction;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.util.ByteUtils;
@@ -33,6 +34,9 @@ public final class SliceIndexing {
     public static final String FIELD_NAME = "_slice";
     public static final FeatureFlag SLICE_FEATURE_FLAG = new FeatureFlag("slice_indexing");
     public static final TransportVersion SLICE_MISSING_EXCEPTION_VERSION = TransportVersion.fromName("slice_missing_exception");
+    public static final TransportVersion SEARCH_SLICE_REQUIRED_EXCEPTION_VERSION = TransportVersion.fromName(
+        "search_slice_required_exception"
+    );
     public static final TransportVersion REINDEX_DEST_ROUTING_PROVENANCE_VERSION = TransportVersion.fromName(
         "reindex_dest_routing_provenance"
     );
@@ -346,13 +350,7 @@ public final class SliceIndexing {
         if (anySliceEnabled) {
             // The targets are not named: an expression can expand to many indices, and callers that validate before the search is
             // authorized must not show the name of an index the user cannot read.
-            throw new IllegalArgumentException(
-                "["
-                    + FIELD_NAME
-                    + "] is required when [index.slice.enabled] is true for "
-                    + requestDescription
-                    + ": at least one targeted index is slice-enabled"
-            );
+            throw new SearchSliceRequiredException(requestDescription);
         }
         return routing;
     }

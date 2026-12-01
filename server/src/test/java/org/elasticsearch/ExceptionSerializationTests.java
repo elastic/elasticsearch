@@ -22,6 +22,7 @@ import org.elasticsearch.action.bulk.IndexDocFailureStoreStatus;
 import org.elasticsearch.action.fieldcaps.RemoteResourceNotSupportedException;
 import org.elasticsearch.action.search.SearchContextMissingNodesException;
 import org.elasticsearch.action.search.SearchPhaseExecutionException;
+import org.elasticsearch.action.search.SearchSliceRequiredException;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.support.replication.ReplicationOperation;
 import org.elasticsearch.action.support.replication.StaleRequestException;
@@ -519,6 +520,18 @@ public class ExceptionSerializationTests extends ESTestCase {
         assertEquals("slice is required for [idx]/[id]", ex.getMessage());
     }
 
+    public void testSearchSliceRequiredException() throws IOException {
+        SearchSliceRequiredException ex = serialize(
+            new SearchSliceRequiredException("search request"),
+            SliceIndexing.SEARCH_SLICE_REQUIRED_EXCEPTION_VERSION
+        );
+        assertEquals(
+            "[_slice] is required when [index.slice.enabled] is true for search request: at least one targeted index is slice-enabled",
+            ex.getMessage()
+        );
+        assertEquals(RestStatus.BAD_REQUEST, ex.status());
+    }
+
     public void testRepositoryException() throws IOException {
         RepositoryException ex = serialize(new RepositoryException("repo", "msg"));
         assertEquals("repo", ex.repository());
@@ -937,6 +950,7 @@ public class ExceptionSerializationTests extends ESTestCase {
         ids.put(196, org.elasticsearch.action.fieldcaps.RemoteResourceNotSupportedException.class);
         ids.put(197, org.elasticsearch.indices.recovery.RecoveryCancelledException.class);
         ids.put(198, org.elasticsearch.snapshots.ShardRestoringException.class);
+        ids.put(199, org.elasticsearch.action.search.SearchSliceRequiredException.class);
 
         Map<Class<? extends ElasticsearchException>, Integer> reverse = new HashMap<>();
         for (Map.Entry<Integer, Class<? extends ElasticsearchException>> entry : ids.entrySet()) {

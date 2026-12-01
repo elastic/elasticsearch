@@ -811,6 +811,14 @@ public class VerifierTests extends ESTestCase {
 
     }
 
+    // A grouping that a later one of the same name shadows is still verified, before the aggregate drops it (#165753).
+    public void testShadowedGroupingIsStillVerified() {
+        String typeError = "first argument of [gender + 1] must be [date_nanos, datetime, numeric or dense_vector], "
+            + "found value [gender] type [keyword]";
+        defaultAnalyzer().error("from test | stats y = count(x) by x = gender + 1, x = emp_no", containsString(typeError));
+        defaultAnalyzer().error("from test | stats y = count(x) by x = emp_no, x = gender + 1", containsString(typeError));
+    }
+
     public void testAggsIgnoreCanonicalGrouping() {
         // the grouping column should appear verbatim - ignore canonical representation as they complicate things significantly
         // for no real benefit (1+languages != languages + 1)

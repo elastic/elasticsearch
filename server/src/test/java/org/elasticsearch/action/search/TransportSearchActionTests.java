@@ -2642,7 +2642,6 @@ public class TransportSearchActionTests extends ESTestCase {
             )
         );
         assertThat(e.getMessage(), containsString("[_slice] is required when [index.slice.enabled] is true"));
-        // the targets are not named: an expression can expand to indices the caller did not name
         assertThat(e.getMessage(), not(containsString("slice-enabled-index")));
     }
 

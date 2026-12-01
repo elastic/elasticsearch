@@ -388,11 +388,9 @@ public class ReindexValidator {
     }
 
     /**
-     * A search of a slice-enabled index must name the slices it reads. Reindex is the exception: it is how the documents of every slice
-     * are moved between indices, for instance into an index with a newer slice format, and each document is written back to the slice
-     * it was read from. So a source without a {@code _slice} that targets a slice-enabled index is marked as read in slice mode with
-     * unrestricted routing, the internal state that reads every slice. Nothing on the REST layer produces that state. A remote source
-     * is left alone, like its remote index names: neither can be resolved against the local cluster state.
+     * Reindex is the one reader of every slice: it is how the documents of all slices are moved to another index. A local source
+     * with no {@code _slice} that targets a slice-enabled index is marked as read in slice mode with no routing, the state the
+     * search accepts as reading every slice.
      */
     private void markSourceReadingEverySlice(ReindexRequest request, ProjectMetadata projectMetadata) {
         final SearchRequest source = request.getSearchRequest();

@@ -341,9 +341,7 @@ public class SliceSelectionIT extends ESRestTestCase {
         );
     }
 
-    /**
-     * Asserts that a query is rejected because it selects no slice of a slice-enabled index. The error names no index.
-     */
+    /** Asserts that a query is rejected because it selects no slice of a slice-enabled index. */
     private static void assertRejected(String query) {
         ResponseException e = expectThrows(ResponseException.class, query, () -> query(query));
         assertThat(query, e.getResponse().getStatusLine().getStatusCode(), equalTo(400));

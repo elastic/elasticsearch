@@ -568,7 +568,6 @@ public class EsqlCCSUtils {
         if (unwrapped instanceof IndexNotFoundException
             || unwrapped instanceof ElasticsearchSecurityException
             || unwrapped instanceof TaskCancelledException
-            // a query reading a slice-enabled index without selecting its slices is wrong as a whole: it has no partial result
             || unwrapped instanceof SearchSliceRequiredException) {
             return false;
         }

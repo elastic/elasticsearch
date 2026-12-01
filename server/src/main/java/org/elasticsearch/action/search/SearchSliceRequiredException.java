@@ -17,17 +17,13 @@ import org.elasticsearch.rest.RestStatus;
 import java.io.IOException;
 
 /**
- * Raised when a search-style request targets a slice-enabled index without selecting its slices.
- * <p>
- * It has its own type, rather than being an {@link IllegalArgumentException}, so that a caller can still tell it apart after it
- * has crossed the wire, from another node or another cluster. The request is wrong as a whole: a caller that tolerates the
- * failure of some shards must not turn this rejection into a partial result.
+ * Raised when a search-style request targets a slice-enabled index without selecting its slices. It has its own type so that a
+ * caller can recognize it after it has crossed the wire, and not report it as a partial result.
  */
 public final class SearchSliceRequiredException extends ElasticsearchException {
 
     /**
-     * @param requestDescription the kind of request that was rejected, for example {@code search request}. The targeted indices
-     *                           are not named: an expression can expand to many indices, and to indices the caller did not name.
+     * @param requestDescription the kind of request that was rejected, for example {@code search request}
      */
     public SearchSliceRequiredException(String requestDescription) {
         super(

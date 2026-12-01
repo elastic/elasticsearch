@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 164028
+pr: 167519
+summary: Prune STATS BY keys derived from single-valued keys
+type: enhancement

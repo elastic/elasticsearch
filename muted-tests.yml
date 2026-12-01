@@ -80,11 +80,6 @@ tests:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
   method: testRevertModelSnapshot
   issue: https://github.com/elastic/elasticsearch/issues/147383
-- class: org.elasticsearch.indices.state.OpenCloseIndexIT
-  tasks:
-  - :server:internalClusterTest
-  method: testTranslogStats
-  issue: https://github.com/elastic/elasticsearch/issues/149852
 - class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT
   tasks:
   - :x-pack:plugin:esql:qa:server:single-node:generativeTests
@@ -120,9 +115,6 @@ tests:
   - :x-pack:plugin:transform:internalClusterTest
   method: testUpdateTransformWithProjectRouting
   issue: https://github.com/elastic/elasticsearch/issues/147534
-- class: org.elasticsearch.upgrades.IndexingIT
-  method: testIndexing
-  issue: https://github.com/elastic/elasticsearch/issues/140728
 - class: org.elasticsearch.xpack.transform.checkpoint.TransformGetCheckpointIT
   tasks:
   - :x-pack:plugin:transform:internalClusterTest
@@ -151,21 +143,11 @@ tests:
   - :x-pack:plugin:transform:qa:multi-node-tests:javaRestTest
   method: testTransformLifecycleInALoop
   issue: https://github.com/elastic/elasticsearch/issues/155844
-- class: org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingServiceIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testCacheIsWarmedBeforeSearchShardRecoveryWhenVBCCGetsUploaded
-  issue: https://github.com/elastic/elasticsearch/issues/153406
 - class: org.elasticsearch.client.RestClientSingleHostIntegTests
   tasks:
   - :client:rest:test
   method: testRequestResetAndAbort
   issue: https://github.com/elastic/elasticsearch/issues/156177
-- class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeRandomMappingIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
-  method: test
-  issue: https://github.com/elastic/elasticsearch/issues/156415
 - class: org.elasticsearch.xpack.esql.plugin.DataNodeRequestSenderIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -493,11 +475,6 @@ tests:
   - :x-pack:plugin:sql:qa:server:single-node:javaRestTest
   method: testNestedFieldsHierarchy
   issue: https://github.com/elastic/elasticsearch/issues/165099
-- class: org.elasticsearch.repositories.azure.AzureBlobContainerRetriesTests
-  tasks:
-  - :modules:repository-azure:test
-  method: testWriteLargeBlob
-  issue: https://github.com/elastic/elasticsearch/issues/163262
 - class: org.elasticsearch.xpack.esql.optimizer.LocalPhysicalPlanOptimizerTests
   tasks:
   - :x-pack:plugin:esql:test
@@ -595,16 +572,6 @@ tests:
   - :server:internalClusterTest
   method: testTopHitsReleasedAfterSuccessfulHighlight
   issue: https://github.com/elastic/elasticsearch/issues/166292
-- class: org.elasticsearch.index.mapper.KeywordFieldMapperColumnarCompatibilityTests
-  tasks:
-  - :server:test
-  method: testRequiredFieldWithOnlyEmptyStringsIsIgnored
-  issue: https://github.com/elastic/elasticsearch/issues/166431
-- class: org.elasticsearch.index.mapper.KeywordFieldMapperColumnarCompatibilityTests
-  tasks:
-  - :server:test
-  method: testRequiredFieldWithoutValueIsIgnored
-  issue: https://github.com/elastic/elasticsearch/issues/166429
 - class: org.elasticsearch.xpack.search.AsyncSearchActionIT
   tasks:
   - :x-pack:plugin:async-search:internalClusterTest
@@ -632,9 +599,6 @@ tests:
 - class: org.elasticsearch.join.heappressure.HasChildHeapPressureIT
   method: testHasChildClausesWithAvgScores
   issue: https://github.com/elastic/elasticsearch/issues/166396
-- class: org.elasticsearch.index.query.bitmapterms.heappressure.BitmapTermsHeapPressureIT
-  method: testBitmapTermsClauses
-  issue: https://github.com/elastic/elasticsearch/issues/166396
 - class: org.elasticsearch.xpack.stateless.commits.StatelessFileDeletionIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -645,11 +609,6 @@ tests:
   - :x-pack:plugin:esql:test
   method: testCrankyBreakerReleasesAndStatsMatchWrittenRows
   issue: https://github.com/elastic/elasticsearch/issues/166741
-- class: org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsFormatTests
-  tasks:
-  - :server:test
-  method: testDimsDerivedConfigFollowsFieldDimension
-  issue: https://github.com/elastic/elasticsearch/issues/166795
 - class: org.elasticsearch.xpack.esql.action.SerializedPlanBreakerIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -754,11 +713,6 @@ tests:
   - :x-pack:plugin:stateless:test
   method: testSnapshotPrimaryRelocations
   issue: https://github.com/elastic/elasticsearch/issues/167626
-- class: org.elasticsearch.xpack.stateless.StatelessRealTimeGetIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testStress
-  issue: https://github.com/elastic/elasticsearch/issues/166620
 - class: org.elasticsearch.xpack.esql.datasources.AsyncConnectorSourceOperatorFactoryTests
   tasks:
   - :x-pack:plugin:esql:test
@@ -805,16 +759,6 @@ tests:
   method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
     ignore_dynamic_beyond_limit}"
   issue: https://github.com/elastic/elasticsearch/issues/167785
-- class: org.elasticsearch.xpack.stateless.StatelessPluginTests
-  tasks:
-  - :x-pack:plugin:stateless:test
-  method: testMergedSegmentWarmerIsOnlyConfiguredWhenMergeBlobsAreEnabled
-  issue: https://github.com/elastic/elasticsearch/issues/167790
-- class: org.elasticsearch.xpack.stateless.StatelessPluginTests
-  tasks:
-  - :x-pack:plugin:stateless:test
-  method: testMergedSegmentListenerDoesNothingByDefault
-  issue: https://github.com/elastic/elasticsearch/issues/167792
 - class: org.elasticsearch.xpack.security.SecurityPluginTests
   tasks:
   - :x-pack:plugin:security:internalClusterTest
@@ -835,11 +779,6 @@ tests:
   - :x-pack:plugin:stateless:test
   method: testNextUploadProceedsWhileCopyToSplitTargetIsSlow
   issue: https://github.com/elastic/elasticsearch/issues/167871
-- class: org.elasticsearch.index.store.BytesReadHeaderIT
-  tasks:
-  - :server:internalClusterTest
-  method: testTerminateAfterReadsFewerBytes
-  issue: https://github.com/elastic/elasticsearch/issues/167884
 - class: org.elasticsearch.xpack.esql.datasource.grpc.FlightSplitProviderTests
   tasks:
   - :x-pack:plugin:esql-datasource-grpc:test
@@ -860,3 +799,18 @@ tests:
   - :x-pack:plugin:esql:compute:test
   method: testDriverFailingWhileBlockedClosesItsSleep
   issue: https://github.com/elastic/elasticsearch/issues/167990
+- class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeRandomMappingIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
+  method: test
+  issue: https://github.com/elastic/elasticsearch/issues/156415
+- class: org.elasticsearch.xpack.security.EnableSecurityOnBasicLicenseIT
+  tasks:
+  - :x-pack:plugin:security:qa:basic-enable-security:javaRestTest
+  method: testSecurityEnabledSetup
+  issue: https://github.com/elastic/elasticsearch/issues/168185
+- class: org.elasticsearch.xpack.esql.CsvFillNullIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:exponential_histogram.timeseriesAvgOverTimeWithInlineFilterGroupByAll}
+  issue: https://github.com/elastic/elasticsearch/issues/168201

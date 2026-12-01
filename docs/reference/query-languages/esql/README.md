@@ -459,9 +459,7 @@ After changing an Arrow formatter or adding an output type, run:
 ```
 
 This updates `_snippets/generated/x-pack-esql/syntax/arrow-types.md` through the existing snippet generation pipeline.
-CI compares the generated Markdown with the committed snippet. The reference uses standard dropdowns and tabs, with a `{schema-tree}` wrapper around ordinary Markdown field lists.
-The wrapper requires docs-builder's schema-tree renderer; formatting and expand/collapse behavior live in docs-builder.
-Keep the page's experimental lifecycle until Arrow is promoted through the normal release process.
+CI compares the generated Markdown with the committed snippet.
 
 ### Reserved keywords
 

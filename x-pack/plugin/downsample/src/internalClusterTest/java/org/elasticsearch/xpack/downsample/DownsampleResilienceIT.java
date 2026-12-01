@@ -48,7 +48,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BiPredicate;
 
 import static org.hamcrest.Matchers.allOf;
@@ -85,6 +87,8 @@ public class DownsampleResilienceIT extends DownsamplingIntegTestCase {
     private static final int DOC_COUNT = 10_000;
     // Use this timeout for the downsample request to ensure it will not time out while the disruptions are in progress
     private static final TimeValue EXTENDED_WAIT_TIMEOUT = TimeValue.timeValueMinutes(2);
+    // Use this timeout for a test waiting locally for a request waits up to {@link #EXTENDED_WAIT_TIMEOUT}
+    private static final TimeValue LOCAL_WAIT_TIMEOUT = TimeValue.timeValueSeconds(150);
 
     private DownsampleConfig config;
 
@@ -394,13 +398,10 @@ public class DownsampleResilienceIT extends DownsamplingIntegTestCase {
                 // Let the shard-level tasks, including the ones reassigned from the stopped node, write to the downsample index
                 DownsampleDisruptionPlugin.release();
 
-                final Exception originalFailure = expectThrows(Exception.class, () -> downsample.actionGet(EXTENDED_WAIT_TIMEOUT));
+                final Exception originalFailure = awaitFailure(downsample);
                 logger.info("-> the original downsample request failed while node [{}] is down", nodeName, originalFailure);
 
-                final Exception retryFailure = expectThrows(
-                    Exception.class,
-                    () -> startDownsample(coordinator, TARGET).actionGet(EXTENDED_WAIT_TIMEOUT)
-                );
+                final Exception retryFailure = awaitFailure(startDownsample(coordinator, TARGET));
                 logger.info("-> the retried downsample request failed while node [{}] is down", nodeName, retryFailure);
                 assertThat(
                     IndexMetadata.INDEX_DOWNSAMPLE_STATUS.get(indexMetadata(TARGET).getSettings()),
@@ -458,9 +459,17 @@ public class DownsampleResilienceIT extends DownsamplingIntegTestCase {
         ensureStableCluster(otherNodes.size() + 1);
         assertThat(DownsampleDisruptionPlugin.parkedOnNodes().stream().filter(victim::equals).count(), equalTo(tasksOnVictim));
 
-        // This also releases the stale tasks of the isolated node. They are no longer assigned to it and must give up.
+        // Release the stale tasks of the isolated node together with the reassigned ones. The stale tasks are no longer assigned to the
+        // node and must give up before they write to the downsample index. The duplicate writes of a stale task that did not give up
+        // would be ignored, so the final comparison alone would not notice it.
+        DownsampleDisruptionPlugin.observe(DownsampleDisruptionPlugin.actionOnIndex(TransportBulkAction.NAME, TARGET));
         DownsampleDisruptionPlugin.release();
         assertDownsampleSucceeds(downsample);
+        assertThat(
+            "a stale shard-level task of the isolated node wrote to the downsample index",
+            DownsampleDisruptionPlugin.observedOnNodes(),
+            not(hasItem(victim))
+        );
         assertDownsampleCompleted(coordinator, TARGET);
     }
 
@@ -531,7 +540,10 @@ public class DownsampleResilienceIT extends DownsamplingIntegTestCase {
         moveShardsOff(SOURCE, node, true);
 
         DownsampleDisruptionPlugin.release();
-        assertDownsampleSucceedsAfterRetries(downsample, coordinator, TARGET);
+        // The shard-level task is not reassigned, so the original request has to fail for the retry to be meaningful
+        final Exception originalFailure = awaitFailure(downsample);
+        logger.info("-> the original downsample request failed as expected, retrying", originalFailure);
+        assertDownsampleSucceedsAfterRetries(startDownsample(coordinator, TARGET), coordinator, TARGET);
         assertDownsampleCompleted(coordinator, TARGET);
     }
 
@@ -593,7 +605,7 @@ public class DownsampleResilienceIT extends DownsamplingIntegTestCase {
             case BULK_INDEXING -> assertDownsampleSucceedsAfterRetries(downsample, coordinator, TARGET);
             // The failure of a step the master coordinates is reported to the caller, which is expected to retry
             case PERSISTENT_TASK_START, UPDATE_TARGET_SETTINGS, REFRESH_TARGET -> {
-                expectThrows(Exception.class, () -> downsample.actionGet(EXTENDED_WAIT_TIMEOUT));
+                awaitFailure(downsample);
                 assertDownsampleSucceeds(startDownsample(coordinator, TARGET));
             }
         }
@@ -726,17 +738,25 @@ public class DownsampleResilienceIT extends DownsamplingIntegTestCase {
     }
 
     /**
-     * @return the nodes holding a shard of the downsample index that the downsample operation writes documents to. The downsample
-     * index has as many shards as the source index and routes documents the same way, so its shard with a given id receives the
-     * downsampled documents of the source shard with the same id.
+     * @return the ids of the source shards that hold documents, the only ones whose shard-level task writes to the downsample index
      */
-    private static List<String> nodesHoldingTargetShardsWithDocuments() {
+    private static Set<Integer> shardsWithDocuments() {
         final Set<Integer> shardsWithDocuments = new HashSet<>();
         for (ShardStats shardStats : indicesAdmin().prepareStats(SOURCE).setDocs(true).get().getShards()) {
             if (shardStats.getShardRouting().primary() && shardStats.getStats().getDocs().getCount() > 0) {
                 shardsWithDocuments.add(shardStats.getShardRouting().id());
             }
         }
+        return shardsWithDocuments;
+    }
+
+    /**
+     * @return the nodes holding a shard of the downsample index that the downsample operation writes documents to. The downsample
+     * index has as many shards as the source index and routes documents the same way, so its shard with a given id receives the
+     * downsampled documents of the source shard with the same id.
+     */
+    private static List<String> nodesHoldingTargetShardsWithDocuments() {
+        final Set<Integer> shardsWithDocuments = shardsWithDocuments();
         final ClusterState state = clusterAdmin().prepareState(TEST_REQUEST_TIMEOUT).get().getState();
         final List<String> nodes = state.routingTable()
             .allShards(TARGET)
@@ -754,11 +774,13 @@ public class DownsampleResilienceIT extends DownsamplingIntegTestCase {
     private void assertDownsampleSucceedsAfterRetries(ActionFuture<AcknowledgedResponse> downsample, String coordinator, String target)
         throws Exception {
         try {
-            assertTrue(downsample.actionGet(EXTENDED_WAIT_TIMEOUT).isAcknowledged());
+            assertTrue(downsample.get(LOCAL_WAIT_TIMEOUT.millis(), TimeUnit.MILLISECONDS).isAcknowledged());
             logger.info("-> the original downsample request succeeded");
             return;
-        } catch (Exception e) {
+        } catch (ExecutionException e) {
             logger.info("-> the original downsample request failed, retrying", e);
+        } catch (TimeoutException e) {
+            throw new AssertionError("the original downsample request did not complete", e);
         }
         assertBusy(() -> {
             try {
@@ -767,6 +789,26 @@ public class DownsampleResilienceIT extends DownsamplingIntegTestCase {
                 throw new AssertionError("downsample retry failed", e);
             }
         }, 2, TimeUnit.MINUTES);
+    }
+
+    /**
+     * Waits for a downsample request to complete and asserts that it failed. Unlike {@code expectThrows(..., actionGet(timeout))}
+     * this does not accept the local wait timing out as the failure, because a request that hangs is not a request that failed.
+     *
+     * @return the failure of the request
+     */
+    private static Exception awaitFailure(ActionFuture<AcknowledgedResponse> downsample) {
+        try {
+            final AcknowledgedResponse response = downsample.get(LOCAL_WAIT_TIMEOUT.millis(), TimeUnit.MILLISECONDS);
+            throw new AssertionError("expected the downsample request to fail but it returned [" + response + "]");
+        } catch (ExecutionException e) {
+            return e;
+        } catch (TimeoutException e) {
+            throw new AssertionError("the downsample request did not complete", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("interrupted while waiting for the downsample request", e);
+        }
     }
 
     private static void assertDownsampleSucceeds(ActionFuture<AcknowledgedResponse> downsample) {

@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assert.assertArrayEquals;
 import static org.mockito.Mockito.mock;
 
@@ -215,6 +216,55 @@ public final class RestSearchActionTests extends RestActionTestCase {
         assertEquals("[routing] is not allowed together with [_slice]", e.getMessage());
     }
 
+    public void testApplyPointInTimeSlice() {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        SearchRequest searchRequest = pointInTimeSearch("tenant-a,tenant-b");
+        RestSearchAction.applyPointInTimeSlice(searchRequest);
+        assertTrue(searchRequest.isRoutingFromSlice());
+        assertEquals("tenant-a,tenant-b", searchRequest.searchSlice());
+
+        // the same slice given on the request as well, as a multi search header does
+        SearchRequest sameSlice = pointInTimeSearch("tenant-a");
+        sameSlice.searchSlice("tenant-a");
+        RestSearchAction.applyPointInTimeSlice(sameSlice);
+        assertEquals("tenant-a", sameSlice.searchSlice());
+
+        // without a slice in the pit object the request is left as it is
+        SearchRequest noPitSlice = pointInTimeSearch(null);
+        RestSearchAction.applyPointInTimeSlice(noPitSlice);
+        assertFalse(noPitSlice.isRoutingFromSlice());
+        assertNull(noPitSlice.routing());
+
+        SearchRequest noPit = new SearchRequest().source(new SearchSourceBuilder());
+        RestSearchAction.applyPointInTimeSlice(noPit);
+        assertFalse(noPit.isRoutingFromSlice());
+    }
+
+    public void testApplyPointInTimeSliceRejectsConflicts() {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        SearchRequest withRouting = pointInTimeSearch("tenant-a");
+        withRouting.routing("r1");
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> RestSearchAction.applyPointInTimeSlice(withRouting)
+        );
+        assertEquals("[routing] is not allowed together with [_slice]", e.getMessage());
+
+        SearchRequest otherSlice = pointInTimeSearch("tenant-a");
+        otherSlice.searchSlice("tenant-b");
+        e = expectThrows(IllegalArgumentException.class, () -> RestSearchAction.applyPointInTimeSlice(otherSlice));
+        assertEquals("[_slice] of the request [tenant-b] differs from the [_slice] of its point in time [tenant-a]", e.getMessage());
+
+        SearchRequest invalidSlice = pointInTimeSearch("_all");
+        e = expectThrows(IllegalArgumentException.class, () -> RestSearchAction.applyPointInTimeSlice(invalidSlice));
+        assertThat(e.getMessage(), containsString("invalid [_slice] value [_all]"));
+    }
+
+    private static SearchRequest pointInTimeSearch(String pitSlice) {
+        PointInTimeBuilder pit = new PointInTimeBuilder(new BytesArray("pit-id")).setSearchSlice(pitSlice);
+        return new SearchRequest().source(new SearchSourceBuilder().pointInTimeBuilder(pit));
+    }
+
     public void testParseSearchRequestRejectsPathSliceWhenFeatureDisabled() {
         assumeFalse("slice indexing feature flag must be disabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withMethod(RestRequest.Method.GET)
@@ -339,7 +389,7 @@ public final class RestSearchActionTests extends RestActionTestCase {
                 Optional.of(true)
             )
         );
-        assertThat(ex.getMessage(), org.hamcrest.Matchers.containsString("[ccs_minimize_roundtrips] cannot be used with point in time"));
+        assertThat(ex.getMessage(), containsString("[ccs_minimize_roundtrips] cannot be used with point in time"));
         assertFalse(searchRequest.isCcsMinimizeRoundtrips());
     }
 

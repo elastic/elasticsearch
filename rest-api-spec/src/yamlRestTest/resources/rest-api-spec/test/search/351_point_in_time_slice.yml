@@ -183,3 +183,36 @@ setup:
       close_point_in_time:
         body:
           id: "$slice_unscoped_pit_id"
+
+---
+"Multi search over a point in time honours the slice of its pit object":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [point_in_time_slice_in_every_search]
+      reason: the slice of a pit object was only applied by the search endpoint
+  - do:
+      open_point_in_time:
+        index: slice_pit_index
+        _slice: a,b
+        keep_alive: 5m
+  - set: { id: point_in_time_id }
+
+  - do:
+      msearch:
+        body:
+          - {}
+          - { query: { match_all: {} }, pit: { id: "$point_in_time_id", keep_alive: 1m, _slice: a } }
+          - {}
+          - { query: { match_all: {} }, pit: { id: "$point_in_time_id", keep_alive: 1m, _slice: b } }
+  - match: { responses.0.hits.total.value: 1 }
+  - match: { responses.0.hits.hits.0._source.value: va }
+  - match: { responses.1.hits.total.value: 1 }
+  - match: { responses.1.hits.hits.0._source.value: vb }
+
+  - do:
+      close_point_in_time:
+        body:
+          id: "$point_in_time_id"

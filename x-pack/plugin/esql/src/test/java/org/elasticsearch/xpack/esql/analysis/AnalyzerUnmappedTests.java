@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.analysis;
 
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.logging.HeaderWarning;
@@ -19,11 +20,14 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -55,7 +59,6 @@ import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractSubqueryJoin;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
-import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 import org.hamcrest.Matcher;
 import org.hamcrest.Matchers;
 
@@ -85,6 +88,7 @@ import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.hasSize;
@@ -93,6 +97,7 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.startsWith;
 
 // @TestLogging(value = "org.elasticsearch.xpack.esql:TRACE", reason = "debug")
 public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
@@ -1158,6 +1163,64 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
         assertThat(plan.resolved(), is(true));
     }
 
+    private static final String AMBIGUOUS_FOO = "Cannot use field [foo] due to ambiguities";
+
+    /**
+     * [foo] is long in more indices than the error message lists, keyword in another one and unmapped in the last one: the message
+     * still counts the indices it doesn't list.
+     */
+    public void testPartiallyUnmappedConflictCountsUnlistedIndices() {
+        List<FieldCapabilitiesIndexResponse> responses = new ArrayList<>();
+        for (int i = 1; i <= 5; i++) {
+            responses.add(fieldCapabilitiesIndexResponse("idx_long" + i, fieldResponseMap(Map.of("foo", "long", "k", "keyword"))));
+        }
+        responses.add(fieldCapabilitiesIndexResponse("idx_keyword", fieldResponseMap(Map.of("foo", "keyword", "k", "keyword"))));
+        responses.add(fieldCapabilitiesIndexResponse("idx_unmapped", fieldResponseMap("k", "keyword")));
+        FieldCapabilitiesResponse caps = new FieldCapabilitiesResponse(responses, List.of());
+
+        analyzer().addIndex("idx*", mergedResolution("idx*", caps, true))
+            .statementError(
+                setUnmappedLoad("FROM idx* | EVAL x = foo + 1"),
+                allOf(containsString(AMBIGUOUS_FOO), containsString("[long] in [idx_long1, idx_long2, idx_long3] and [2] other indices"))
+            );
+    }
+
+    /**
+     * A caller SET keeps the view as its own branch. A bare time-series aggregation in that view only gets its implicit
+     * {@code _timeseries} column after the branch's columns are determined, and the view must still return it, in the same
+     * position as the view queried without SET, or its body run directly.
+     */
+    public void testCallerSetUnmappedKeepsImplicitTimeSeriesColumnOfView() {
+        String body = "TS k8s | STATS rate = rate(network.total_bytes_in) BY tbucket = TBUCKET(1 hour)";
+        List<String> expected = List.of("rate", "_timeseries", "tbucket");
+        assertThat(outputNames(analyzer().addK8s().statement(body)), equalTo(expected));
+        assertThat(outputNames(analyzer().addK8s().addView("v", body).statement("FROM v")), equalTo(expected));
+        for (Function<String, String> set : List.<Function<String, String>>of(
+            AnalyzerUnmappedTestBase::setUnmappedNullify,
+            AnalyzerUnmappedTestBase::setUnmappedLoad,
+            AnalyzerUnmappedTestBase::setUnmappedLoadAll
+        )) {
+            assertThat(outputNames(analyzer().addK8s().addView("v", body).statement(set.apply("FROM v"))), equalTo(expected));
+        }
+    }
+
+    /**
+     * The {@code LOAD_ALL} command allow-list checks a view body under the view's own mode, not the caller's: {@code TS} is allowed
+     * in a view the caller reads with {@code LOAD_ALL}, but still rejected in a plain subquery next to it, which the caller's mode
+     * does reach.
+     */
+    public void testLoadAllCommandAllowListStopsAtView() {
+        String body = "TS k8s | STATS rate = rate(network.total_bytes_in) BY tbucket = TBUCKET(1 hour)";
+        analyzer().addK8s().addView("v", body).statement(setUnmappedLoadAll("FROM v"));
+        analyzer().addK8s()
+            .addView("v", body)
+            .statementError(setUnmappedLoadAll("FROM v, (" + body + ")"), containsString(Verifier.loadAllUnsupportedCommandMessage("TS")));
+    }
+
+    private static List<String> outputNames(LogicalPlan plan) {
+        return plan.output().stream().map(Attribute::name).toList();
+    }
+
     /**
      * The caller's setting answers a reference the view does not output with a null column at the view's output. The view
      * body is analysed without the setting, so its projections are plain {@link Project}s; surfacing the null column must
@@ -1192,12 +1255,9 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
             assertNullFillAtViewOutput(test().addView("v", body), AnalyzerUnmappedTestBase::setUnmappedNullify, body);
             assertNullFillAtViewOutput(test().addView("v", body), AnalyzerUnmappedTestBase::setUnmappedLoad, body);
             // The view's own mode lets does_not_exist through its RENAME, so a loading caller is told the boundary null-filled it.
-            String remedy = viewMode.equals("load") ? "reference" : "SET unmapped_fields=\"load\" and reference";
             assertWarnings(
-                "SET unmapped_fields=\"load\" does not affect the contents of view [v], so field [does_not_exist] is null in its rows; "
-                    + "to load such fields, the view definition must "
-                    + remedy
-                    + " them itself"
+                "SET unmapped_fields does not affect the contents of a view, so this field is null in its rows; to load it, "
+                    + "the view definition must reference it under SET unmapped_fields=\"load\": [does_not_exist] in view [v]"
             );
         }
     }
@@ -1416,6 +1476,36 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
         for (String suffix : TYPE_CONFLICT_QUERY_SUFFIXES) {
             var plan = ta.statement(setUnmappedLoad("FROM foo, bar " + suffix));
             assertTwoLeggedPunkResolution(plan, "message", DataType.LONG);
+        }
+    }
+
+    /**
+     * A base only converts strings. On a field that is a long in one index and unmapped in another, which is loaded as a keyword where
+     * unmapped, it used to be dropped silently by {@code TO_LONG}, and failed with an internal error in {@code TO_INTEGER}.
+     */
+    public void testBaseConversionOnPartiallyMappedLongFails() {
+        assumeTrue("Requires OPTIONAL_FIELDS_V5", EsqlCapabilities.Cap.OPTIONAL_FIELDS_V5.isEnabled());
+
+        FieldCapabilitiesResponse caps = new FieldCapabilitiesResponse(
+            List.of(
+                fieldCapabilitiesIndexResponse("foo", fieldResponseMap("message", "long")),
+                fieldCapabilitiesIndexResponse("bar", Map.of())
+            ),
+            List.of()
+        );
+        var resolutions = indexResolutions(mergedResolution("foo,bar", caps, true));
+        TestAnalyzer ta = analyzer().minimumTransportVersion(CompactMultiTypeEsField.CompactMultiTypeEsField);
+        for (var entry : resolutions.entrySet()) {
+            ta.addIndex(entry.getKey().indexPattern(), entry.getValue());
+        }
+        for (String function : List.of("TO_LONG", "TO_INTEGER")) {
+            String conversion = function + "(message, 16)";
+            String statement = setUnmappedLoad("FROM foo, bar | EVAL x = " + conversion);
+            var e = expectThrows(VerificationException.class, () -> ta.statement(statement));
+            assertThat(
+                e.getMessage(),
+                containsString("Mapped types [long] of partially unmapped field [message] cannot be accepted in [" + conversion + "]")
+            );
         }
     }
 
@@ -2075,44 +2165,182 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
         );
     }
 
+    private static final String VIEW_BOUNDARY_SINGULAR_ADVICE = "SET unmapped_fields does not affect the contents of a view, so this "
+        + "field is null in its rows; to load it, the view definition must reference it under SET unmapped_fields=\"load\": ";
+    private static final String VIEW_BOUNDARY_PLURAL_ADVICE = "SET unmapped_fields does not affect the contents of views, so these "
+        + "fields are null in their rows; to load them, the view definitions must reference them under SET unmapped_fields=\"load\": ";
+
+    private static AnalyzerContext.ViewBoundary viewBoundary(String viewName) {
+        return new AnalyzerContext.ViewBoundary(null, viewName);
+    }
+
+    private static void addNullFills(
+        Set<AnalyzerContext.ViewBoundaryNullFill> fills,
+        AnalyzerContext.ViewBoundary boundary,
+        String... fields
+    ) {
+        for (String field : fields) {
+            fills.add(new AnalyzerContext.ViewBoundaryNullFill(boundary, field));
+        }
+    }
+
     /**
-     * One warning per view boundary, in the order the fills were recorded, each naming a bounded list of fields.
+     * No null-fills, no warning; a single one reads in the singular.
      */
-    public void testViewBoundaryNullFillWarnings() {
-        var v1 = new AnalyzerContext.ViewBoundary(UnmappedResolution.LOAD, null, "v1", null, false);
-        var v2 = new AnalyzerContext.ViewBoundary(UnmappedResolution.LOAD, "outer", "v2", "v3", false);
+    public void testViewBoundaryNullFillWarningSingle() {
         Set<AnalyzerContext.ViewBoundaryNullFill> fills = new LinkedHashSet<>();
-        fills.add(new AnalyzerContext.ViewBoundaryNullFill(v1, "a"));
-        fills.add(new AnalyzerContext.ViewBoundaryNullFill(v2, "c"));
-        fills.add(new AnalyzerContext.ViewBoundaryNullFill(v1, "b"));
-        String suffix =
-            " null in its rows; to load such fields, the view definition must SET unmapped_fields=\"load\" and reference them itself";
+        assertThat(Analyzer.viewBoundaryNullFillWarning(fills), nullValue());
+        addNullFills(fills, viewBoundary("v"), "a");
+        assertThat(Analyzer.viewBoundaryNullFillWarning(fills), equalTo(VIEW_BOUNDARY_SINGULAR_ADVICE + "[a] in view [v]"));
+    }
+
+    /**
+     * One warning for all view boundaries, with one entry per boundary in the order the fills were recorded. An entry names the
+     * view whose definition SET the mode when it is not the caller's.
+     */
+    public void testViewBoundaryNullFillWarningEntries() {
+        var v1 = viewBoundary("v1");
+        var v2 = new AnalyzerContext.ViewBoundary("outer", "v2");
+        Set<AnalyzerContext.ViewBoundaryNullFill> fills = new LinkedHashSet<>();
+        addNullFills(fills, v1, "a");
+        addNullFills(fills, v2, "c");
+        addNullFills(fills, v1, "b");
         assertThat(
-            Analyzer.viewBoundaryNullFillWarnings(fills),
+            Analyzer.viewBoundaryNullFillWarning(fills),
+            equalTo(VIEW_BOUNDARY_PLURAL_ADVICE + "[a], [b] in view [v1]; [c] in view [v2] (SET by view [outer])")
+        );
+
+        // One view lacking two fields still reads as one view; one field lacking from two views still reads as one field.
+        fills.clear();
+        addNullFills(fills, v1, "a", "b");
+        assertThat(
+            Analyzer.viewBoundaryNullFillWarning(fills),
+            startsWith("SET unmapped_fields does not affect the contents of a view, so these fields are null in its rows; to load them")
+        );
+        fills.clear();
+        addNullFills(fills, v1, "a");
+        addNullFills(fills, v2, "a");
+        assertThat(
+            Analyzer.viewBoundaryNullFillWarning(fills),
+            startsWith("SET unmapped_fields does not affect the contents of views, so this field is null in their rows; to load it")
+        );
+    }
+
+    /**
+     * Views that lack the same fields under the same SET share one entry, so an index pattern over many similar views stays short,
+     * also when their fields were filled in a different order. The same fields under another view's SET, or a different set of fields,
+     * get their own entry.
+     */
+    public void testViewBoundaryNullFillWarningMergesViewsWithSameFields() {
+        Set<AnalyzerContext.ViewBoundaryNullFill> fills = new LinkedHashSet<>();
+        addNullFills(fills, viewBoundary("w0"), "a", "b");
+        addNullFills(fills, viewBoundary("w1"), "b", "a");
+        addNullFills(fills, viewBoundary("w2"), "a");
+        addNullFills(fills, new AnalyzerContext.ViewBoundary("outer", "w3"), "a", "b");
+        assertThat(
+            Analyzer.viewBoundaryNullFillWarning(fills),
             equalTo(
-                List.of(
-                    "SET unmapped_fields=\"load\" does not affect the contents of view [v1], so fields [a], [b] are" + suffix,
-                    "SET unmapped_fields=\"load\" in view [outer] does not affect the contents of view [v2] nested in view [v3], "
-                        + "so field [c] is"
-                        + suffix
-                )
+                VIEW_BOUNDARY_PLURAL_ADVICE + "[a], [b] in views [w0], [w1]; [a] in view [w2]; [a], [b] in view [w3] (SET by view [outer])"
+            )
+        );
+    }
+
+    /**
+     * At most {@link Analyzer#MAX_LISTED_VIEW_BOUNDARY_VIEW_NAMES} views are named; entries that no longer fit are only counted, and
+     * their fields count only if no listed entry names them.
+     */
+    public void testViewBoundaryNullFillWarningCapsViews() {
+        int max = Analyzer.MAX_LISTED_VIEW_BOUNDARY_VIEW_NAMES;
+        int extra = randomIntBetween(1, 100);
+        Set<AnalyzerContext.ViewBoundaryNullFill> fills = new LinkedHashSet<>();
+        StringBuilder listed = new StringBuilder();
+        for (int i = 0; i < max + extra; i++) {
+            addNullFills(fills, viewBoundary("w" + i), "a");
+            if (i < max) {
+                listed.append(i == 0 ? "" : ", ").append("[w").append(i).append("]");
+            }
+        }
+        assertThat(
+            Analyzer.viewBoundaryNullFillWarning(fills),
+            equalTo(
+                "SET unmapped_fields does not affect the contents of views, so this field is null in their rows; to load it, the view "
+                    + "definitions must reference it under SET unmapped_fields=\"load\": [a] in views "
+                    + listed
+                    + " and ["
+                    + extra
+                    + "] more"
             )
         );
 
-        List<String> names = new ArrayList<>();
-        int extra = randomIntBetween(1, 100);
-        for (int i = 0; i < ViewQuerySettings.MAX_LISTED_NAMES_IN_VIEW_WARNINGS + extra; i++) {
-            names.add("f" + i);
-        }
+        // Of the two entries that no longer fit, [a] is already named, so only [b] and [c] count as more fields.
+        addNullFills(fills, viewBoundary("x"), "a", "b");
+        addNullFills(fills, viewBoundary("y"), "c");
         assertThat(
-            Analyzer.viewBoundaryNullFillWarning(
-                new AnalyzerContext.ViewBoundary(UnmappedResolution.LOAD_ALL, null, "v", null, false),
-                names
-            ),
-            containsString(
-                "[f" + (ViewQuerySettings.MAX_LISTED_NAMES_IN_VIEW_WARNINGS - 1) + "] and [" + extra + "] more are null in its rows"
+            Analyzer.viewBoundaryNullFillWarning(fills),
+            equalTo(
+                VIEW_BOUNDARY_PLURAL_ADVICE + "[a] in views " + listed + " and [" + extra + "] more; and [2] more fields in [2] more views"
             )
         );
+    }
+
+    /**
+     * The view that SET the mode counts against {@link Analyzer#MAX_LISTED_VIEW_BOUNDARY_VIEW_NAMES} too, as it is a view name the
+     * warning prints. An entry that no longer fits is only counted, while a later entry that still fits is listed.
+     */
+    public void testViewBoundaryNullFillWarningCountsEveryViewName() {
+        assertThat(Analyzer.MAX_LISTED_VIEW_BOUNDARY_VIEW_NAMES, equalTo(5));
+        Set<AnalyzerContext.ViewBoundaryNullFill> fills = new LinkedHashSet<>();
+        for (int i = 1; i <= 4; i++) {
+            addNullFills(fills, viewBoundary("y" + i), "f" + i);
+        }
+        addNullFills(fills, new AnalyzerContext.ViewBoundary("outer", "x"), "b");
+        addNullFills(fills, viewBoundary("z"), "g");
+        assertThat(
+            Analyzer.viewBoundaryNullFillWarning(fills),
+            equalTo(
+                VIEW_BOUNDARY_PLURAL_ADVICE
+                    + "[f1] in view [y1]; [f2] in view [y2]; [f3] in view [y3]; [f4] in view [y4]; [g] in view [z]; "
+                    + "and [1] more field in [1] more view"
+            )
+        );
+
+        // The name of the view that SET the mode uses up the budget once it is printed: it and x leave room for three more views.
+        fills.clear();
+        addNullFills(fills, new AnalyzerContext.ViewBoundary("outer", "x"), "a");
+        for (int i = 1; i <= 4; i++) {
+            addNullFills(fills, viewBoundary("y" + i), "f" + i);
+        }
+        assertThat(
+            Analyzer.viewBoundaryNullFillWarning(fills),
+            equalTo(
+                VIEW_BOUNDARY_PLURAL_ADVICE
+                    + "[a] in view [x] (SET by view [outer]); [f1] in view [y1]; [f2] in view [y2]; [f3] in view [y3]; "
+                    + "and [1] more field in [1] more view"
+            )
+        );
+    }
+
+    /**
+     * At most {@link Analyzer#MAX_LISTED_VIEW_BOUNDARY_FIELDS} fields are named, counted across entries.
+     */
+    public void testViewBoundaryNullFillWarningCapsFields() {
+        int max = Analyzer.MAX_LISTED_VIEW_BOUNDARY_FIELDS;
+        int extra = randomIntBetween(1, 100);
+        Set<AnalyzerContext.ViewBoundaryNullFill> fills = new LinkedHashSet<>();
+        addNullFills(fills, viewBoundary("v1"), "a", "b");
+        StringBuilder listed = new StringBuilder();
+        for (int i = 0; i < max - 2 + extra; i++) {
+            addNullFills(fills, viewBoundary("v2"), "f" + i);
+            if (i < max - 2) {
+                listed.append(i == 0 ? "" : ", ").append("[f").append(i).append("]");
+            }
+        }
+        addNullFills(fills, viewBoundary("v3"), "a");
+        String expected = VIEW_BOUNDARY_PLURAL_ADVICE + "[a], [b] in view [v1]; " + listed + " and [" + extra + "] more in view [v2]";
+        assertThat(Analyzer.viewBoundaryNullFillWarning(fills), equalTo(expected + "; and [1] more view"));
+
+        addNullFills(fills, viewBoundary("v4"), "g");
+        assertThat(Analyzer.viewBoundaryNullFillWarning(fills), equalTo(expected + "; and [1] more field in [2] more views"));
     }
 
     /**
@@ -2249,6 +2477,44 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
                 setUnmappedLoadAll("TS test | SORT @timestamp | LIMIT 10"),
                 containsString(Verifier.loadAllUnsupportedCommandMessage("TS"))
             );
+    }
+
+    /**
+     * With two groupings of the same name the last wins, and the aggregates refer to it. When the last is an unmapped field, which is
+     * not resolved until the unmapped fields are, the aggregates used to bind to the first one, that the aggregate then drops.
+     */
+    public void testStatsGroupingTwiceByTheSameNameResolvesToTheLastWhenItIsUnmapped() {
+        assertAggregateReferToTheGrouping("FROM test | STATS x = MAX(emp_no), y = COUNT(x) BY x = emp_no, x = does_not_exist", "y", 1);
+    }
+
+    /** Another unmapped grouping between the two of the same name does not change which of them the aggregates refer to. */
+    public void testStatsGroupingTwiceByTheSameNameWithAnotherUnmappedGroupingInBetween() {
+        String query = "FROM test | STATS y = COUNT(x), z = COUNT(w) BY x = emp_no, w = does_not_exist, x = does_not_exist2";
+        assertAggregateReferToTheGrouping(query, "y", 2);
+        assertAggregateReferToTheGrouping(query, "z", 1);
+    }
+
+    /** The mirror of the first: the last grouping of the name is mapped, and the first is unmapped. */
+    public void testStatsGroupingTwiceByTheSameNameResolvesToTheLastWhenTheFirstIsUnmapped() {
+        assertAggregateReferToTheGrouping("FROM test | STATS y = COUNT(x) BY x = does_not_exist, x = emp_no", "y", 1);
+    }
+
+    /**
+     * Analyzes the query under each mode, and checks that every reference inside the aggregate {@code aggregate} is to the given
+     * grouping. The references are those of that aggregate alone, not of the whole aggregate list: STATS adds an output reference for
+     * each grouping, which would satisfy a check by name even when the argument of the aggregate is bound to another grouping.
+     */
+    private void assertAggregateReferToTheGrouping(String query, String aggregate, int grouping) {
+        for (String mode : new String[] { "nullify", "load" }) {
+            LogicalPlan plan = test().statement("SET unmapped_fields=\"" + mode + "\"; " + query);
+            Aggregate stats = plan.collect(Aggregate.class).getFirst();
+            NameId expected = as(stats.groupings().get(grouping), Alias.class).id();
+            Alias function = as(stats.aggregates().stream().filter(a -> a.name().equals(aggregate)).findFirst().orElseThrow(), Alias.class);
+            List<NameId> referenced = new ArrayList<>();
+            function.child().forEachDown(ReferenceAttribute.class, reference -> referenced.add(reference.id()));
+            assertThat(mode, referenced.isEmpty(), is(false));
+            assertThat(mode, referenced, everyItem(equalTo(expected)));
+        }
     }
 
     /**

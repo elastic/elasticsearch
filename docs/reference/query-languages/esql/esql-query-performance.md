@@ -454,6 +454,8 @@ The [**Query activity**](docs-content://deploy-manage/monitor/query-activity.md)
 
 When running an {{esql}} query through the [ES|QL query API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-esql-query), set the `profile` body parameter to `true` to include a `profile` object in the response. The profile output is intended for human debugging and can help identify which parts of a query contribute to its runtime. The response format can change at any time, so use it for investigation rather than automation.
 
+{applies_to}`stack: preview 9.6` Bytes read from indices are only measured on nodes where the `indices.store.metrics.enabled` node setting is `true`. It's `false` by default, and the bytes that aren't measured are reported as `0`. To get complete totals, enable it on every node that holds the data. This setting applies to all searches on the node, not only profiled queries.
+
 ### Query logging
 
 ```{applies_to}
@@ -485,13 +487,15 @@ POST _tasks/<task_id>/_cancel
 ## Optimize queries for {{esql}} Data Federation
 
 ```{applies_to}
-stack: preview =9.5
+stack: preview 9.6+, experimental =9.5
 serverless: preview
 ```
 
 The advice on this page, particularly adding a [`WHERE`](/reference/query-languages/esql/commands/where.md), a [`KEEP`](/reference/query-languages/esql/commands/keep.md), and a [`LIMIT`](/reference/query-languages/esql/commands/limit.md), applies to [external datasets](/reference/query-languages/esql/esql-data-federation-querying.md) as well as indices. Because datasets read from object storage rather than local disk, every unnecessary column or row translates directly into additional network I/O.
 
 Datasets also have their own performance characteristics, including partition pruning, Parquet row-group skipping, late materialization, and metadata caching. For details, refer to [query external datasets](/reference/query-languages/esql/esql-data-federation-querying.md#how-external-data-is-read).
+
+{applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` To size a cluster for federated queries, refer to [size your {{es}} cluster for {{esql}} Data Federation on Amazon S3](/reference/query-languages/esql/esql-data-federation-sizing-s3.md).
 
 ## Related pages
 

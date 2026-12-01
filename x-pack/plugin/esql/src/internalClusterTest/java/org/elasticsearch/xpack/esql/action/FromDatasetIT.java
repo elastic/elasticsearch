@@ -1831,10 +1831,10 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
     }
 
     public void testNumericEpochFormatCoercionUnderDeferredExtraction() throws Exception {
-        // The deferred-extraction twin of testDeclaredEpochSecondFormatOnParquetLongCoerces: ParquetColumnExtractor
-        // never consults fusedInDecode — it always decodes at the file type and coerces through castBlock with the
-        // column's declared formatter — so the deferred (TopN-materialized) read of an int64 + epoch_second column must
-        // produce the SAME instant as the eager scan. Pins extractor/eager parity for the new numeric-format arm.
+        // The deferred-extraction twin of testDeclaredEpochSecondFormatOnParquetLongCoerces. A declared format
+        // defuses the long -> datetime pair specifically, so this int64 column coerces through castBlock while a
+        // formatted string column stays fused and decodes natively; either way the deferred read must produce the
+        // SAME instant as the eager scan.
         assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest("local_ds", Map.of())));
         Path parquet = writeParquetDeferredCoerceFixture(); // physical int64 id = 1,2,3
         Map<String, DatasetFieldMapping> properties = new LinkedHashMap<>();
@@ -5466,14 +5466,11 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
         registerDataset("employees", "local_ds", csvFixture.toUri().toString(), Map.of("format", "csv"));
         registerDataset("employees_alt", "local_ds", csvFixtureAlt.toUri().toString(), Map.of("format", "csv"));
 
-        // Off (the default): the wildcard reaches neither dataset. Unlike the bare-wildcard case, the
-        // exclusion carries no wildcard of its own, so a concrete index counts as requested and a pattern
-        // matching nothing is fatal rather than empty.
-        Exception e = expectThrows(
-            Exception.class,
-            () -> run(syncEsqlQueryRequest("FROM employees*,-employees_alt | STATS c = COUNT(*)"), TIMEOUT).close()
-        );
-        assertThat(e.getMessage(), containsString("Unknown index [employees*,-employees_alt]"));
+        // Off (the default): the wildcard reaches neither dataset. An exclusion only removes names, so it is
+        // never a concrete request of its own, and the query is an empty success as in the bare-wildcard case.
+        try (var response = run(syncEsqlQueryRequest("FROM employees*,-employees_alt | STATS c = COUNT(*)"), TIMEOUT)) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(0L))));
+        }
 
         // On: employees* matches both, exclusion of employees_alt leaves only employees (3 rows)
         try (

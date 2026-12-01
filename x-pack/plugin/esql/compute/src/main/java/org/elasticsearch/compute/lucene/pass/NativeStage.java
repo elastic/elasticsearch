@@ -9,6 +9,8 @@ package org.elasticsearch.compute.lucene.pass;
 
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.ScorerSupplier;
@@ -38,6 +40,11 @@ public final class NativeStage implements PassStage {
     private final Weight weight;
     private final Map<Integer, SegmentState> segments = new HashMap<>();
     private FixedBitSet scratch;
+
+    /** The weight of {@code query} on {@code searcher}, which many drivers can share. */
+    public static Weight weight(IndexSearcher searcher, Query query) throws IOException {
+        return searcher.createWeight(searcher.rewrite(query), ScoreMode.COMPLETE_NO_SCORES, 1f);
+    }
 
     public static NativeStage of(Weight weight) {
         return new NativeStage(weight);

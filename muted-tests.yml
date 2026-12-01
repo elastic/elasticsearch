@@ -740,30 +740,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:prometheus-k8s-delta.delta_all_value_types_promql}
   issue: https://github.com/elastic/elasticsearch/issues/167961
-- class: org.elasticsearch.xpack.esql.expression.function.aggregate.TopTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testGroupingAggregate {TestCase=<big positive doubles>, <positive int>, asc, <long unicode KEYWORDs>}
-  issue: https://github.com/elastic/elasticsearch/issues/168169
-- class: org.elasticsearch.xpack.esql.expression.function.aggregate.TopTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testGroupingAggregate {TestCase=<long alpha TEXTs>, <positive int>, asc, <long unicode TEXTs>}
-  issue: https://github.com/elastic/elasticsearch/issues/168172
-- class: org.elasticsearch.xpack.esql.expression.function.aggregate.TopTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testGroupingAggregate {TestCase=<long alpha KEYWORDs>, <positive int>, asc, <long unicode TEXTs>}
-  issue: https://github.com/elastic/elasticsearch/issues/168174
-- class: org.elasticsearch.xpack.esql.expression.function.aggregate.TopTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testGroupingAggregate {TestCase=<long alpha TEXTs>, <positive int>, asc, <long unicode KEYWORDs>}
-  issue: https://github.com/elastic/elasticsearch/issues/168176
-- class: org.elasticsearch.xpack.esql.expression.function.aggregate.TopTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  issue: https://github.com/elastic/elasticsearch/issues/167247
 - class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeRandomMappingIT
   tasks:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest

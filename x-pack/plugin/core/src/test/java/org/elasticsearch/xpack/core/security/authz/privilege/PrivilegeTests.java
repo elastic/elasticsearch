@@ -614,6 +614,14 @@ public class PrivilegeTests extends ESTestCase {
         verifyClusterActionDenied(ClusterPrivilegeResolver.MANAGE_REINDEX, "cluster:admin/something/else");
     }
 
+    public void testManageContextEnginePrivilege() {
+        verifyClusterActionAllowed(ClusterPrivilegeResolver.MANAGE_CONTEXT_ENGINE, "cluster:admin/xpack/context_engine/memory/put");
+        verifyClusterActionAllowed(ClusterPrivilegeResolver.MANAGE_CONTEXT_ENGINE, "cluster:admin/xpack/context_engine/memory/get");
+        verifyClusterActionDenied(ClusterPrivilegeResolver.MANAGE_CONTEXT_ENGINE, "cluster:monitor/xpack/context_engine/get");
+        verifyClusterActionDenied(ClusterPrivilegeResolver.MANAGE_CONTEXT_ENGINE, "cluster:monitor/something/else");
+        verifyClusterActionDenied(ClusterPrivilegeResolver.MANAGE_CONTEXT_ENGINE, "cluster:admin/something/else");
+    }
+
     public void testReadBoostProfilesPrivilege() {
         verifyClusterActionAllowed(ClusterPrivilegeResolver.READ_BOOST_PROFILES, "cluster:monitor/boost/profile/get");
         verifyClusterActionDenied(ClusterPrivilegeResolver.READ_BOOST_PROFILES, "cluster:monitor/boost/rule/get");

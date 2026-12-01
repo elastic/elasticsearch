@@ -75,6 +75,8 @@ class KibanaOwnedReservedRoleDescriptors {
                 "manage_index_templates",
                 // manage_inference required for Kibana's inference plugin to setup an ELSER endpoint.
                 "manage_inference",
+                // For Kibana to call the Context Engine APIs
+                "manage_context_engine",
                 MonitoringBulkAction.NAME,
                 "manage_saml",
                 "manage_token",

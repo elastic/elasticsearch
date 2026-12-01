@@ -837,6 +837,10 @@ public class ReservedRolesStoreTests extends ESTestCase {
         assertTrue(kibanaRole.cluster().check("cluster:admin/xpack/inference/put", request, authentication));
         assertTrue(kibanaRole.cluster().check("cluster:admin/xpack/inference/delete", request, authentication));
 
+        // Context Engine
+        assertTrue(kibanaRole.cluster().check("cluster:admin/xpack/context_engine/memory/put", request, authentication));
+        assertTrue(kibanaRole.cluster().check("cluster:admin/xpack/context_engine/memory/get", request, authentication));
+
         // Enrich
         assertThat(kibanaRole.cluster().check("cluster:admin/xpack/enrich/put", request, authentication), is(true));
         assertThat(kibanaRole.cluster().check("cluster:admin/xpack/enrich/execute", request, authentication), is(true));

@@ -1821,18 +1821,15 @@ public class SharedBlobCacheWarmingService {
                     )
                 );
             } else {
-                // A task holds its slot in the warmingTaskRunner until all of its range is warmed, and a task of the whole range is ordered
-                // by its start, which is always 0. So the range is split by cache region: each task is ordered by its own offset
-                // in the blob, and gives its slot back after one region, so that the tasks at the start of a blob of another warming can
-                // go first.
+                // A whole-range task holds its warmingTaskRunner slot until done and is ordered by its start, so split by region:
+                // each task has its own offset and frees its slot after one region, letting other warmings' blob starts go first.
                 new RegionWarmingTasks(warmByteRangePerFileConcurrency).start();
             }
         }
 
-        /// Warms the range of the blob with one task per cache region, creating a task when the previous one is done instead of all of
-        /// them upfront, so that the memory used and the tasks queued for a blob do not grow with its size. As in the unsplit warming, at
-        /// most [#WARM_BYTE_RANGE_PER_FILE_CONCURRENCY_SETTING] regions of the blob are warmed at a time. The warming of the blob stops at
-        /// the first task that fails or when it is cancelled, and completes after the tasks that were already created.
+        /// Warms the blob range with one task per cache region, created lazily when a previous one is done so that the memory used and the
+        /// tasks queued do not grow with the blob size. Stops at the first failure or cancellation, and completes after the tasks already
+        /// created.
         private final class RegionWarmingTasks {
             private final int concurrency;
             private final long regionSize = cacheService.getRegionSize();

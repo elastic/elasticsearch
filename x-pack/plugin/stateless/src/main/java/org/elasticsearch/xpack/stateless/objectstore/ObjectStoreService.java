@@ -1981,7 +1981,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
                     final long uploadIoMs = threadPool.relativeTimeInMillis() - uploadIoStartMillis;
                     logger.debug(
                         () -> format(
-                            "%s file %s of size [%s] bytes uploaded in [%s] ms (object store queue [%s] ms)",
+                            "%s blob %s of size [%s] bytes uploaded in [%s] ms (object store queue [%s] ms)",
                             blob.shardId(),
                             blobContainer.path().add(blobName),
                             totalSizeInBytes,

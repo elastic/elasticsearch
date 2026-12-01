@@ -155,7 +155,30 @@ public final class AnalyzerTestUtils {
     }
 
     public static IndexResolver.FieldsInfo fieldsInfoOnCurrentVersion(FieldCapabilitiesResponse caps) {
-        return new IndexResolver.FieldsInfo(caps, TransportVersion.current(), false, false, false, false, true, true, true, null, true);
+        return fieldsInfoOnCurrentVersion(caps, false);
+    }
+
+    /** As {@link #fieldsInfoOnCurrentVersion(FieldCapabilitiesResponse)}, resolved as under the pragma {@code map_type} or not. */
+    public static IndexResolver.FieldsInfo fieldsInfoOnCurrentVersion(FieldCapabilitiesResponse caps, boolean mapType) {
+        return new IndexResolver.FieldsInfo(
+            caps,
+            TransportVersion.current(),
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+            true,
+            null,
+            true,
+            mapType
+        );
+    }
+
+    /** The resolution of {@code caps} as under the pragma {@code map_type} (PROTOTYPE). */
+    public static IndexResolution mapTypeResolution(String indexPattern, FieldCapabilitiesResponse caps) {
+        return IndexResolver.mergedMappings(indexPattern, false, fieldsInfoOnCurrentVersion(caps, true), false, IndexResolver.DO_NOT_GROUP);
     }
 
     public static IndexResolution mergedResolution(String indexPattern, FieldCapabilitiesResponse caps) {

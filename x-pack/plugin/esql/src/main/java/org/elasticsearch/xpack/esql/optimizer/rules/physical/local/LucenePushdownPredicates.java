@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.TypedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.util.Check;
@@ -160,7 +161,8 @@ public interface LucenePushdownPredicates {
         // A field the block loader synthesizes keeps no values of its own. A union-typed field keeps values of the type each
         // index mapped, and the plan asks about the type they are converted to on load, so the values a column holds are not
         // the ones the predicate names.
-        return exp instanceof FieldAttribute fa
+        return isFieldAtName(exp)
+            && exp instanceof FieldAttribute fa
             && fa.field() instanceof FunctionEsField == false
             && fa.field() instanceof UnionTypeEsField == false
             && hasValueQueries(fa);
@@ -177,7 +179,8 @@ public interface LucenePushdownPredicates {
     default boolean isPushableFieldAttribute(Expression exp) {
         // FunctionEsField values are synthesized by the block loader (e.g. LENGTH(kwd), field_extract(...)); there is no indexed Lucene
         // field behind them, so predicates and TopN over them must stay in the compute engine even though they are exact values.
-        if (exp instanceof FieldAttribute fa
+        if (isFieldAtName(exp)
+            && exp instanceof FieldAttribute fa
             && fa.field() instanceof FunctionEsField == false
             && fa.getExactInfo().hasExact()
             && isQueryable(fa)) {
@@ -195,7 +198,17 @@ public interface LucenePushdownPredicates {
     }
 
     static boolean isPushableTextFieldAttribute(Expression exp) {
-        return exp instanceof FieldAttribute fa && fa.dataType() == DataType.TEXT;
+        return isFieldAtName(exp) && exp.dataType() == DataType.TEXT;
+    }
+
+    /**
+     * Whether {@code exp} is a field whose values are at its name on the row's document, so that a Lucene query or sort on that
+     * name, and the shard's statistics about it, are about its values. Every decision to push a field to Lucene starts here.
+     * PROTOTYPE (map type): a struct field of a {@code map} answers no ({@link EsField#valuesAtName}): {@code items.sku} names a
+     * child-document field and {@code attrs._key} a key called {@code _key}, neither of which holds the row's values.
+     */
+    static boolean isFieldAtName(Expression exp) {
+        return exp instanceof FieldAttribute fa && fa.field().valuesAtName();
     }
 
     static boolean isPushableMetadataAttribute(Expression exp) {

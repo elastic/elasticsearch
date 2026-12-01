@@ -1,0 +1,230 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.analysis;
+
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.xpack.esql.TestAnalyzer;
+import org.elasticsearch.xpack.esql.VersionMode;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
+import org.junit.Before;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
+import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.field;
+import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.index;
+import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.resolution;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
+
+/**
+ * The parent of a nested object is an ordinary column of an internal nested type, found when the mapping is read. Ordinary
+ * column resolution, with no nested-specific rewriting, carries it through {@code EVAL}, {@code RENAME} and {@code KEEP}, and
+ * {@code NESTED_EXPAND} and {@code NESTED_ANY} find the collection by the current name of the column.
+ */
+public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
+    private static final String COLUMN_ERROR = "] is a nested collection [";
+
+    public AnalyzerNestedParentColumnTests(VersionMode versionMode) {
+        super(versionMode);
+    }
+
+    @Before
+    public void requireCapability() {
+        assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+    }
+
+    @Override
+    protected List<String> filteredWarnings() {
+        return withDefaultLimitWarning(super.filteredWarnings());
+    }
+
+    public void testTheMappingGivesTheParentAColumnOfTheNestedType() {
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne | NESTED_EXPAND items");
+        EsRelation relation = onlyRelation(plan);
+        FieldAttribute parent = (FieldAttribute) relation.output().stream().filter(a -> a.name().equals("items")).findFirst().orElseThrow();
+        assertThat(parent.dataType(), equalTo(DataType.NESTED));
+        assertThat(parent.synthetic(), is(false));
+    }
+
+    public void testTheParentColumnIsNotInTheOutput() {
+        for (String mode : List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ")) {
+            for (String query : List.of(
+                "FROM ne | NESTED_EXPAND items",
+                "FROM ne | EVAL o = items | NESTED_EXPAND o",
+                "FROM ne | RENAME items AS i | NESTED_EXPAND i | KEEP *",
+                "FROM ne | EVAL o = items | KEEP *"
+            )) {
+                LogicalPlan plan = nestedAnalyzer().statement(mode + query);
+                assertThat(mode + query, plan.output().stream().filter(a -> a.dataType() == DataType.NESTED).toList(), hasSize(0));
+            }
+        }
+    }
+
+    public void testKeepOfTheMappedParentIsRejected() {
+        nestedAnalyzer().error("FROM ne | KEEP items", containsString("[items] is a nested collection"));
+        nestedAnalyzer().error("FROM ne | NESTED_EXPAND items | KEEP id, items", containsString("[items] is a nested collection"));
+    }
+
+    public void testTheParentIsNotAValue() {
+        for (String command : List.of(
+            "WHERE items IS NOT NULL",
+            "EVAL s = items IS NULL",
+            "SORT items",
+            "STATS c = COUNT(items)",
+            "STATS c = COUNT(*) BY items",
+            "MV_EXPAND items"
+        )) {
+            nestedAnalyzer().error("FROM ne | " + command, containsString(COLUMN_ERROR));
+        }
+    }
+
+    public void testAnAliasOfTheParentIsNotAValue() {
+        nestedAnalyzer().error("FROM ne | EVAL o = items | EVAL s = TO_STRING(o)", containsString("found value [o] type [nested]"));
+        nestedAnalyzer().error("FROM ne | RENAME items AS i | WHERE i IS NOT NULL", containsString(COLUMN_ERROR));
+    }
+
+    public void testExpansionFindsTheCollectionByTheCurrentNameOfTheColumn() {
+        for (String query : List.of(
+            "FROM ne | NESTED_EXPAND items",
+            "FROM ne | EVAL o = items | NESTED_EXPAND o",
+            "FROM ne | RENAME items AS o | NESTED_EXPAND o",
+            "FROM ne | EVAL a = items | EVAL b = a | RENAME b AS o | KEEP id, o | NESTED_EXPAND o",
+            "FROM ne | EVAL o = items | DROP items | NESTED_EXPAND o"
+        )) {
+            assertThat(query, onlyExpand(nestedAnalyzer().statement(query)).path(), equalTo("items"));
+        }
+    }
+
+    public void testANameIsTheColumnItIsNowCalled() {
+        assertThat(onlyExpand(nestedAnalyzer().statement("FROM ne | EVAL items = events | NESTED_EXPAND items")).path(), equalTo("events"));
+        assertThat(
+            onlyExpand(nestedAnalyzer().statement("FROM ne | EVAL o = items | EVAL o = events | NESTED_EXPAND o")).path(),
+            equalTo("events")
+        );
+        nestedAnalyzer().error(
+            "FROM ne | EVAL o = items | EVAL o = 1 | NESTED_EXPAND o",
+            containsString("NESTED_EXPAND requires a mapped nested field, not [o]")
+        );
+    }
+
+    public void testANameThatIsNestedInSomeIndicesIsTheValueOfTheOthers() {
+        for (String mode : List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ")) {
+            LogicalPlan plan = nestedAnalyzer().statement(mode + "FROM ne_clash | NESTED_EXPAND items | EVAL v = x::long | KEEP v");
+            assertThat(mode, plan.output().get(0).dataType(), equalTo(DataType.LONG));
+        }
+    }
+
+    public void testExpandingANameThatIsNestedInSomeIndicesOnlyFails() {
+        nestedAnalyzer().error("FROM ne_clash | NESTED_EXPAND x", containsString("NESTED_EXPAND cannot read [x]: [x] is [nested] in"));
+    }
+
+    public void testANameThatIsNestedInAllTheIndicesThatMapItIsTheNestedColumn() {
+        EsRelation relation = onlyRelation(nestedAnalyzer().statement("FROM ne_partial | NESTED_EXPAND items"));
+        assertThat(
+            relation.output().stream().filter(a -> a.name().equals("items")).map(Attribute::dataType).toList(),
+            equalTo(List.of(DataType.NESTED))
+        );
+    }
+
+    public void testAForkBranchValueOfTheNameOfAnotherBranchCollectionWins() {
+        for (String mode : List.of("", "SET unmapped_fields=\"nullify\"; ")) {
+            LogicalPlan plan = nestedAnalyzer().statement(mode + "FROM ne | FORK (EVAL o = items) (EVAL o = 1) | KEEP id, o");
+            assertThat(mode, plan.output().get(1).dataType(), equalTo(DataType.INTEGER));
+        }
+    }
+
+    public void testAForkOfTwoCollectionBranchesStillExpandsAfterTheFork() {
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | KEEP id"
+        );
+        assertThat(plan.output().stream().map(Attribute::name).toList(), not(hasItem("items")));
+    }
+
+    public void testAnyReadsTheCollectionByTheCurrentNameOfTheColumn() {
+        for (String query : List.of(
+            "FROM ne | WHERE NESTED_ANY(items, items.qty > 1)",
+            "FROM ne | EVAL o = items | WHERE NESTED_ANY(o, o.qty > 1)",
+            "FROM ne | RENAME items AS o | WHERE NESTED_ANY(o, o.qty > 1)"
+        )) {
+            List<NestedPredicate> found = new ArrayList<>();
+            nestedAnalyzer().statement(query).forEachExpressionDown(NestedPredicate.class, found::add);
+            assertThat(query, found, hasSize(1));
+            assertThat(query, found.getFirst().path(), equalTo("items"));
+        }
+    }
+
+    private TestAnalyzer nestedAnalyzer() {
+        return AnalyzerNestedExpandTests.nestedAnalyzer(minimumVersionAtLeast(NestedPredicate.VERSION))
+            .addIndex(
+                "ne_clash",
+                resolution(
+                    "ne_clash",
+                    index(
+                        "ne_clash_nested",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.qty", "long"),
+                        field("x", "nested"),
+                        field("x.y", "keyword")
+                    ),
+                    index(
+                        "ne_clash_long",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.qty", "long"),
+                        field("x", "long")
+                    ),
+                    index(
+                        "ne_clash_kw",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.qty", "long"),
+                        field("x", "keyword")
+                    )
+                )
+            )
+            .addIndex(
+                "ne_partial",
+                resolution(
+                    "ne_partial",
+                    index("ne_partial_a", IndexMode.STANDARD, field("id", "keyword"), field("items", "nested"), field("items.qty", "long")),
+                    index("ne_partial_b", IndexMode.STANDARD, field("id", "keyword"))
+                )
+            );
+    }
+
+    private static EsRelation onlyRelation(LogicalPlan plan) {
+        List<EsRelation> found = new ArrayList<>();
+        plan.forEachDown(EsRelation.class, found::add);
+        assertThat(found, hasSize(1));
+        return found.getFirst();
+    }
+
+    private static NestedExpand onlyExpand(LogicalPlan plan) {
+        List<NestedExpand> found = new ArrayList<>();
+        plan.forEachDown(NestedExpand.class, found::add);
+        assertThat(found, hasSize(1));
+        return found.getFirst();
+    }
+}

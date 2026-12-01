@@ -42,7 +42,57 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         assertThat(mapping, hasKey(NestedScopeField.NAMESPACE));
         assertThat(mapping.get(NestedScopeField.NAMESPACE).getProperties().get("items"), instanceOf(NestedScopeField.class));
         assertThat(mapping, hasKey("id"));
-        assertThat(mapping, not(hasKey("items")));
+        assertThat(mapping.get("items").getDataType(), equalTo(DataType.NESTED));
+        assertThat(mapping.get("items").getProperties(), aMapWithSize(0));
+    }
+
+    public void testNestedParentIsAnOrdinaryFieldOfTheNestedTypeWhenEveryIndexThatMapsItNestsIt() {
+        Map<String, EsField> mapping = resolve(
+            true,
+            nestedIndex("a"),
+            index("b", field("id", "keyword")),
+            index("c", field("id", "keyword"), field("items", "nested"), field("items.sku", "keyword"))
+        );
+        assertThat(mapping.get("items").getDataType(), equalTo(DataType.NESTED));
+    }
+
+    public void testNameThatIsNestedInSomeIndicesIsTheValueOfTheOthers() {
+        Map<String, EsField> mapping = resolve(
+            true,
+            index("a", field("x", "nested"), field("x.y", "keyword")),
+            index("b", field("x", "long"))
+        );
+        assertThat(mapping.get("x").getDataType(), equalTo(DataType.LONG));
+        assertThat(mapping.get("x"), not(instanceOf(NestedScopeField.class)));
+    }
+
+    public void testNameThatIsNestedInSomeIndicesConflictsOnlyAmongTheValues() {
+        Map<String, EsField> mapping = resolve(
+            true,
+            index("a", field("x", "nested"), field("x.y", "keyword")),
+            index("b", field("x", "long")),
+            index("c", field("x", "keyword"))
+        );
+        assertThat(mapping.get("x").getDataType(), equalTo(DataType.UNSUPPORTED));
+        assertThat(mapping.get("x"), instanceOf(TypeConflictedField.class));
+        assertThat(
+            ((TypeConflictedField) mapping.get("x")).getTypesToIndices(),
+            equalTo(Map.of("long", Set.of("b"), "keyword", Set.of("c")))
+        );
+    }
+
+    public void testNameThatIsNestedInSomeIndicesAndAnObjectInOthersIsTheObject() {
+        Map<String, EsField> mapping = resolve(
+            true,
+            index("a", field("items", "nested"), field("items.v", "keyword")),
+            index("b", field("items", "object"), field("items.v", "keyword"))
+        );
+        assertThat(mapping.get("items").getDataType(), equalTo(DataType.OBJECT));
+    }
+
+    public void testNestedParentKeepsTheNestedSchemaApart() {
+        Map<String, EsField> mapping = resolve(true, nestedIndex("ne"));
+        assertThat(nestedLeaf(mapping, "items", "sku").getDataType(), equalTo(DataType.KEYWORD));
     }
 
     public void testNestedFieldsAreNotScannedWithoutNestedScope() {

@@ -12,6 +12,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 
@@ -106,11 +107,13 @@ public class EsField implements Writeable {
         Map.entry("DateEsField", DateEsField::new),
         Map.entry("EsField", EsField::new),
         Map.entry("KeywordEsField", KeywordEsField::new),
+        Map.entry("MapEsField", MapEsField::new),
         Map.entry("MissingEsField", MissingEsField::new),
         Map.entry("MultiTypeEsField", MultiTypeEsField::new),
         Map.entry("CompactMultiTypeEsField", CompactMultiTypeEsField::new),
         Map.entry("PotentiallyUnmappedKeywordEsField", PotentiallyUnmappedKeywordEsField::readField),
         Map.entry("TextEsField", TextEsField::new),
+        Map.entry("StructFieldEsField", StructFieldEsField::new),
         Map.entry("UnsupportedEsField", UnsupportedEsField::new)
     );
 
@@ -258,6 +261,14 @@ public class EsField implements Writeable {
     }
 
     /**
+     * {@link #getNodeStringName()} with each identifier it names (a field's name) emitted through {@code mapper}, as a plan's text
+     * emits every identifier, so an anonymizing mapper redacts it. The default names none.
+     */
+    public String getNodeStringName(NodeStringMapper mapper) {
+        return getNodeStringName();
+    }
+
+    /**
      * Returns the simple name, but not the full field path. The latter requires knowing the path of the parent field.
      */
     public String getName() {
@@ -295,6 +306,66 @@ public class EsField implements Writeable {
      */
     public boolean isAggregatable() {
         return aggregatable;
+    }
+
+    /**
+     * PROTOTYPE (map type). The field of a {@code map}'s structs a column projects, and where its values are read.
+     *
+     * @param path  the path of the map
+     * @param field the struct field, relative to the map; for a map whose structs hold names (an open map), a name
+     * @param keyed {@code false}: the struct field {@code field} across the map's structs (child documents for a {@code nested} map,
+     *              entries for a {@code flattened} one), not at any name on the row's document. {@code true}: the value under the
+     *              name {@code field} of an open map, which the row's document holds at {@link #name()}, the map's keyed field
+     * @param structKey the field of the structs at {@code path} that is their key, or {@code null} when they have none: a shard
+     *                  that keeps them as a {@code flattened} field's entries reads that field as the entries' keys and the other
+     *                  as their values
+     */
+    public record InStructs(String path, String field, boolean keyed, @Nullable String structKey) {
+        /** A read of structs without a key. */
+        public InStructs(String path, String field, boolean keyed) {
+            this(path, field, keyed, null);
+        }
+
+        /** The name the projection has under the map's own name, {@code items.sku} or {@code attrs.color}. */
+        public String name() {
+            return path + "." + field;
+        }
+    }
+
+    /**
+     * PROTOTYPE (map type). The field of a map's structs this column projects, or {@code null} if it projects none. Whatever asks the
+     * mapping or the shard's statistics about a field by its name, or builds a Lucene query or sort on that name, describes the
+     * field's values only when they are there; see {@link #valuesAtName}.
+     */
+    @Nullable
+    public InStructs inStructs() {
+        return null;
+    }
+
+    /**
+     * PROTOTYPE (map type). Whether this field's values are at its name on the row's document, so that the mapping, the shard's
+     * statistics and a Lucene query or sort on that name are about them. The field's own answer, through {@link #inStructs}: true
+     * for every field that projects no map, and for a keyed read of an open map.
+     */
+    public final boolean valuesAtName() {
+        InStructs in = inStructs();
+        return in == null || in.keyed();
+    }
+
+    /**
+     * PROTOTYPE (map type). The field of the map this column is, its shape and its binding to the mapping, or {@code null} if the
+     * column is no map. See {@link MapEsField}.
+     */
+    @Nullable
+    public MapEsField map() {
+        return null;
+    }
+
+    /** PROTOTYPE (map type). The shape of the map this column is ({@link #map()}), or {@code null} if the column is no map. */
+    @Nullable
+    public final MapType mapType() {
+        MapEsField map = map();
+        return map == null ? null : map.type();
     }
 
     /**

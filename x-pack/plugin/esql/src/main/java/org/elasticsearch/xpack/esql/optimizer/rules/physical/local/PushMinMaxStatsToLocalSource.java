@@ -97,7 +97,9 @@ public class PushMinMaxStatsToLocalSource extends PhysicalOptimizerRules.Paramet
                 return aggregateExec;
             }
             Expression target = minMax.field();
-            if (target instanceof FieldAttribute == false || isSupported(target.dataType()) == false) {
+            if (target instanceof FieldAttribute == false
+                || ((FieldAttribute) target).field().valuesAtName() == false
+                || isSupported(target.dataType()) == false) {
                 return aggregateExec;
             }
             targets.add((FieldAttribute) target);

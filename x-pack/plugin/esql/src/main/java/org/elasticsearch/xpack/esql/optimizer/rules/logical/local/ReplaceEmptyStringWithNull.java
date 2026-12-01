@@ -109,7 +109,8 @@ public class ReplaceEmptyStringWithNull extends ParameterizedRule<LogicalPlan, L
     }
 
     private static boolean holdsNoEmptyString(FieldAttribute field, LocalLogicalOptimizerContext context) {
-        return context.searchStats().emptyStringReadsAsNull(field.fieldName());
+        // PROTOTYPE (map type): the shard's statistics describe a field's values only where they are at its name
+        return field.field().valuesAtName() && context.searchStats().emptyStringReadsAsNull(field.fieldName());
     }
 
     private static boolean isEmptyString(Expression expression) {

@@ -1822,6 +1822,22 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
         assertFalse(SearchContextStats.from(List.of(unmapped)).nestedFieldIsQueryable(field, DataType.KEYWORD));
     }
 
+    /**
+     * PROTOTYPE (map type). Where flattened keys are fields, {@code attrs._key} is a queryable keyword of the parent document, but no
+     * child document's field: a nested query over {@code attrs} matches nothing, so the shard says no nested query reads it.
+     */
+    public void testFlattenedKeyIsNoNestedChild() throws IOException {
+        SearchExecutionContext base = statsContext("""
+            { "doc": { "properties": {
+              "attrs": { "type": "flattened" },
+              "items": { "type": "nested", "properties": { "sku": { "type": "keyword" } } }
+            } } }""");
+        SearchStats stats = SearchContextStats.from(List.of(new EsqlSearchExecutionContext(base, QueryWarnings.EMIT, Set.of(), true)));
+        assertTrue(stats.isQueryable(new FieldAttribute.FieldName("attrs._key"), DataType.KEYWORD, false));
+        assertFalse(stats.nestedFieldIsQueryable(new FieldAttribute.FieldName("attrs._key"), DataType.KEYWORD));
+        assertTrue(stats.nestedFieldIsQueryable(new FieldAttribute.FieldName("items.sku"), DataType.KEYWORD));
+    }
+
     private static boolean isQueryable(SearchExecutionContext context, String field, DataType type) {
         return SearchContextStats.isQueryable(context, field, type, false);
     }

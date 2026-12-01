@@ -1727,6 +1727,46 @@ public final class FlattenedFieldMapper extends FieldMapper implements PassThrou
             return new BlockSourceReader.BytesRefsBlockLoader(fetcher, sourceBlockLoaderLookup(blContext, name()));
         }
 
+        /**
+         * The entries of this root, read from doc values: one {@code (key, values)} pair per key of a document, in key order.
+         * {@code null} when this root has no doc values or has mapped sub-fields, which this reader does not reproduce. A
+         * value that {@code ignore_above} left out of doc values is not read. PROTOTYPE: the single entry point ES|QL uses to
+         * read a {@code flattened} field as a list of {@code <_key, _value>} structs.
+         */
+        @Nullable
+        public EntriesReader entriesReader(LeafReaderContext context) throws IOException {
+            if (hasDocValues() == false || mappedSubFields.isEmpty() == false) {
+                return null;
+            }
+            FlattenedDocValuesSyntheticFieldLoader loader = new FlattenedDocValuesSyntheticFieldLoader(
+                name(),
+                name() + KEYED_FIELD_SUFFIX,
+                null,
+                null,
+                usesBinaryDocValues,
+                List.of(),
+                false,
+                preserveLeafArrays,
+                usesArrayOrderBinaryDocValues
+            );
+            SourceLoader.SyntheticFieldLoader.DocValuesLoader docValues = loader.docValuesLoader(context.reader(), null);
+            return (doc, consumer) -> {
+                if (docValues == null || docValues.advanceToDoc(doc) == false || loader.hasValue() == false) {
+                    return;
+                }
+                FlattenedFieldSyntheticWriterHelper.KeyedValueProducer producer = loader.getKeyedValueProducer();
+                for (var field = producer.next(); field != null; field = producer.next()) {
+                    consumer.accept(field.key().fullPath(), field.values());
+                }
+            };
+        }
+
+        /** Reads the entries of one document at a time, in increasing document order; see {@link #entriesReader}. */
+        @FunctionalInterface
+        public interface EntriesReader {
+            void read(int doc, BiConsumer<String, List<String>> consumer) throws IOException;
+        }
+
         @Override
         public boolean supportsBlockLoaderConfig(BlockLoaderFunctionConfig config, MappedFieldType.FieldExtractPreference preference) {
             if (config instanceof ExtractFlattenedSubfieldConfig(String key)) {

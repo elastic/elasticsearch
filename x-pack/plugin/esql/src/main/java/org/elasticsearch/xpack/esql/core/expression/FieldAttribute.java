@@ -369,8 +369,9 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
             sb.append(mapper.column(qualifier())).append('.');
         }
         sb.append(mapper.column(name())).append('{').append(label());
-        if (format != NodeStringFormat.LIMITED && field.getNodeStringName().isEmpty() == false) {
-            sb.append('(').append(field.getNodeStringName()).append(')');
+        String fieldString = format == NodeStringFormat.LIMITED ? "" : field.getNodeStringName(mapper);
+        if (fieldString.isEmpty() == false) {
+            sb.append('(').append(fieldString).append(')');
         }
         if (synthetic()) {
             sb.append('$');

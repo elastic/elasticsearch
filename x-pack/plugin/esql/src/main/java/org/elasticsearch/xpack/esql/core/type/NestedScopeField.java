@@ -83,6 +83,47 @@ public final class NestedScopeField extends EsField {
         this.leaf = leaf;
     }
 
+    /** The key field of a {@code flattened} field's entries, from {@link MapEsField#FLATTENED}, which owns it. */
+    public static final String KEY = MapEsField.FLATTENED.key();
+    /** The other field of a {@code flattened} field's entries, from {@link MapEsField#FLATTENED}, which owns it. */
+    public static final String VALUE_FIELD = MapEsField.valueOf(MapEsField.FLATTENED).name();
+
+    /**
+     * The struct schema of a collection whose names come from the data: one struct per entry, with a {@code _key} of
+     * {@code keyType} and a {@code _value} of {@code valueType}. {@code flattened} is the case where both are {@code keyword}.
+     */
+    public static NestedScopeField openCollection(String path, EsField key, EsField value) {
+        Map<String, EsField> fields = new TreeMap<>();
+        fields.put(KEY, new NestedScopeField(KEY, key.getDataType(), new TreeMap<>(), path, Kind.VALUE, null, key));
+        fields.put(VALUE_FIELD, new NestedScopeField(VALUE_FIELD, value.getDataType(), new TreeMap<>(), path, Kind.VALUE, null, value));
+        String name = path.substring(path.lastIndexOf('.') + 1);
+        return new NestedScopeField(name, DataType.SOURCE, fields, path, Kind.COLLECTION, null, null);
+    }
+
+    /**
+     * Adds {@code collections} to the namespace {@code namespace}, which may be {@code null}, at their paths. A path the namespace
+     * already has is left as it is.
+     */
+    public static EsField withCollections(@Nullable EsField namespace, List<NestedScopeField> collections) {
+        if (collections.isEmpty()) {
+            return namespace;
+        }
+        Map<String, EsField> roots = namespace == null ? new TreeMap<>() : new TreeMap<>(namespace.getProperties());
+        for (NestedScopeField collection : collections) {
+            Map<String, EsField> parent = roots;
+            String[] parts = collection.path().split("\\.");
+            for (int i = 0; i < parts.length - 1; i++) {
+                EsField object = parent.computeIfAbsent(
+                    parts[i],
+                    k -> new EsField(k, DataType.OBJECT, new TreeMap<>(), false, TimeSeriesFieldType.NONE)
+                );
+                parent = object.getProperties();
+            }
+            parent.putIfAbsent(parts[parts.length - 1], collection);
+        }
+        return new EsField(NAMESPACE, DataType.OBJECT, roots, false, TimeSeriesFieldType.NONE);
+    }
+
     public String path() {
         return path;
     }

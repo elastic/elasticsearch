@@ -32,7 +32,15 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
         Source source = randomSource();
         LogicalPlan child = randomChild(0);
         int size = between(0, 3);
-        return new NestedExpand(source, child, null, randomAlphaOfLength(5), randomExpanded(size), randomPaths(size));
+        return new NestedExpand(
+            source,
+            child,
+            null,
+            randomAlphaOfLength(5),
+            randomExpanded(size),
+            randomPaths(size),
+            randomBoolean() ? null : randomAlphaOfLength(4)
+        );
     }
 
     @Override
@@ -53,7 +61,7 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
             case 4 -> paths = randomValueOtherThan(paths, () -> randomPaths(size));
             default -> throw new UnsupportedOperationException();
         }
-        return new NestedExpand(instance.source(), child, null, path, expanded, paths);
+        return new NestedExpand(instance.source(), child, null, path, expanded, paths, instance.key());
     }
 
     @Override

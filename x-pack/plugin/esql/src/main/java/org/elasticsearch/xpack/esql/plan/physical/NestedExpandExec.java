@@ -10,10 +10,12 @@ package org.elasticsearch.xpack.esql.plan.physical;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.MapType;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 
@@ -36,12 +38,23 @@ public final class NestedExpandExec extends UnaryExec {
     private final String path;
     private final List<Attribute> expanded;
     private final List<String> paths;
+    /** PROTOTYPE (map type): which of {@link #paths} is the key of the structs, or {@code null}; see {@link NestedExpand#key()}. */
+    @Nullable
+    private final String key;
 
-    public NestedExpandExec(Source source, PhysicalPlan child, String path, List<Attribute> expanded, List<String> paths) {
+    public NestedExpandExec(
+        Source source,
+        PhysicalPlan child,
+        String path,
+        List<Attribute> expanded,
+        List<String> paths,
+        @Nullable String key
+    ) {
         super(source, child);
         this.path = path;
         this.expanded = List.copyOf(expanded);
         this.paths = List.copyOf(paths);
+        this.key = key;
     }
 
     private NestedExpandExec(StreamInput in) throws IOException {
@@ -50,7 +63,8 @@ public final class NestedExpandExec extends UnaryExec {
             in.readNamedWriteable(PhysicalPlan.class),
             in.readString(),
             in.readNamedWriteableCollectionAsList(Attribute.class),
-            in.readStringCollectionAsList()
+            in.readStringCollectionAsList(),
+            in.getTransportVersion().supports(MapType.VERSION) ? in.readOptionalString() : null
         );
     }
 
@@ -62,6 +76,11 @@ public final class NestedExpandExec extends UnaryExec {
         out.writeString(path);
         out.writeNamedWriteableCollection(expanded);
         out.writeStringCollection(paths);
+        if (out.getTransportVersion().supports(MapType.VERSION)) {
+            out.writeOptionalString(key);
+        } else if (key != null) {
+            throw new IllegalStateException("NESTED_EXPAND of structs with a key requires map type transport support");
+        }
     }
 
     @Override
@@ -81,6 +100,11 @@ public final class NestedExpandExec extends UnaryExec {
         return paths;
     }
 
+    @Nullable
+    public String key() {
+        return key;
+    }
+
     @Override
     protected AttributeSet computeReferences() {
         // The operator reads child documents through the parent _doc, which is not one of its output columns.
@@ -94,17 +118,17 @@ public final class NestedExpandExec extends UnaryExec {
 
     @Override
     protected NodeInfo<NestedExpandExec> info() {
-        return NodeInfo.create(this, NestedExpandExec::new, child(), path, expanded, paths);
+        return NodeInfo.create(this, NestedExpandExec::new, child(), path, expanded, paths, key);
     }
 
     @Override
     public NestedExpandExec replaceChild(PhysicalPlan newChild) {
-        return new NestedExpandExec(source(), newChild, path, expanded, paths);
+        return new NestedExpandExec(source(), newChild, path, expanded, paths, key);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(child(), path, expanded, paths);
+        return Objects.hash(child(), path, expanded, paths, key);
     }
 
     @Override
@@ -116,6 +140,10 @@ public final class NestedExpandExec extends UnaryExec {
             return false;
         }
         NestedExpandExec other = (NestedExpandExec) obj;
-        return child().equals(other.child()) && path.equals(other.path) && expanded.equals(other.expanded) && paths.equals(other.paths);
+        return child().equals(other.child())
+            && path.equals(other.path)
+            && expanded.equals(other.expanded)
+            && paths.equals(other.paths)
+            && Objects.equals(key, other.key);
     }
 }

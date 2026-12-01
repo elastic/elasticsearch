@@ -186,7 +186,7 @@ public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, 
             if (fuse == null) {
                 return e;
             }
-            if (fuse.field().field() instanceof UnionTypeEsField) {
+            if (fuse.field().field() instanceof UnionTypeEsField || fuse.field().field().valuesAtName() == false) {
                 return e;
             }
             if (primaries.canPush(nodeWithExpression) == false) {

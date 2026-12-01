@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.MapType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
@@ -48,12 +49,18 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
     private final String path;
     private final List<Attribute> expanded;
     private final List<String> paths;
+    /**
+     * PROTOTYPE (map type): which of {@link #paths} is the key of the structs, from the map column's type, or {@code null} for
+     * structs without one. A shard that keeps the structs as a {@code flattened} field's entries reads it as the entries' keys.
+     */
+    @Nullable
+    private final String key;
 
     private volatile List<Attribute> output;
 
     /** The parsed, unbound command. */
     public NestedExpand(Source source, LogicalPlan child, NamedExpression target) {
-        this(source, child, target, null, List.of(), List.of());
+        this(source, child, target, null, List.of(), List.of(), null);
     }
 
     public NestedExpand(
@@ -62,13 +69,15 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         @Nullable NamedExpression target,
         @Nullable String path,
         List<Attribute> expanded,
-        List<String> paths
+        List<String> paths,
+        @Nullable String key
     ) {
         super(source, child);
         this.target = target;
         this.path = path;
         this.expanded = List.copyOf(expanded);
         this.paths = List.copyOf(paths);
+        this.key = key;
     }
 
     private NestedExpand(StreamInput in) throws IOException {
@@ -78,7 +87,8 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
             null,
             in.readString(),
             in.readNamedWriteableCollectionAsList(Attribute.class),
-            in.readStringCollectionAsList()
+            in.readStringCollectionAsList(),
+            in.getTransportVersion().supports(MapType.VERSION) ? in.readOptionalString() : null
         );
     }
 
@@ -100,6 +110,12 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         out.writeString(path);
         out.writeNamedWriteableCollection(expanded);
         out.writeStringCollection(paths);
+        if (out.getTransportVersion().supports(MapType.VERSION)) {
+            out.writeOptionalString(key);
+        } else if (key != null) {
+            // the analyzer expands a map whose structs have a key only where every node reads its storage
+            throw new IllegalStateException("NESTED_EXPAND of structs with a key requires map type transport support");
+        }
     }
 
     @Override
@@ -129,6 +145,11 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
     /** Each child field's path relative to the nested object. */
     public List<String> paths() {
         return paths;
+    }
+
+    @Nullable
+    public String key() {
+        return key;
     }
 
     @Override
@@ -175,12 +196,12 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
 
     @Override
     public NestedExpand replaceChild(LogicalPlan newChild) {
-        return new NestedExpand(source(), newChild, target, path, expanded, paths);
+        return new NestedExpand(source(), newChild, target, path, expanded, paths, key);
     }
 
     @Override
     protected NodeInfo<NestedExpand> info() {
-        return NodeInfo.create(this, NestedExpand::new, child(), target, path, expanded, paths);
+        return NodeInfo.create(this, NestedExpand::new, child(), target, path, expanded, paths, key);
     }
 
     @Override
@@ -191,7 +212,7 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), target, path, expanded, paths);
+        return Objects.hash(super.hashCode(), target, path, expanded, paths, key);
     }
 
     @Override
@@ -203,6 +224,7 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         return Objects.equals(target, other.target)
             && Objects.equals(path, other.path)
             && expanded.equals(other.expanded)
-            && paths.equals(other.paths);
+            && paths.equals(other.paths)
+            && Objects.equals(key, other.key);
     }
 }

@@ -73,7 +73,7 @@ public class InferNonNullAggConstraint extends OptimizerRules.ParameterizedOptim
                     .filter(f -> f.foldable() == false)
                     .flatMap(f -> InferIsNotNull.resolveExpressionAsRootAttributes(f, aliases, aggregate.inputSet()).stream())
                     // make sure the field exists at the source and is indexed (not runtime)
-                    .filter(a -> a instanceof FieldAttribute fa && stats.isIndexed(fa.fieldName()))
+                    .filter(a -> a instanceof FieldAttribute fa && fa.field().valuesAtName() && stats.isIndexed(fa.fieldName()))
                     .toList();
                 if (attributes.isEmpty()) {
                     // bail out, because all rows are needed for this aggregation and no filter can be added

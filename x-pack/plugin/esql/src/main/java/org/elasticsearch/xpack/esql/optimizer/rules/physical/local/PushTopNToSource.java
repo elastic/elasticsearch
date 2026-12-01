@@ -116,7 +116,7 @@ public class PushTopNToSource extends PhysicalOptimizerRules.ParameterizedOptimi
         }
 
         private static PushableGeoDistance from(FoldContext ctx, Attribute attr, Expression foldable, Order order) {
-            if (attr instanceof FieldAttribute fieldAttribute) {
+            if (attr instanceof FieldAttribute fieldAttribute && LucenePushdownPredicates.isFieldAtName(fieldAttribute)) {
                 Geometry geometry = SpatialRelatesUtils.makeGeometryFromLiteral(ctx, foldable);
                 if (geometry instanceof Point point) {
                     return new PushableGeoDistance(fieldAttribute, order, point);

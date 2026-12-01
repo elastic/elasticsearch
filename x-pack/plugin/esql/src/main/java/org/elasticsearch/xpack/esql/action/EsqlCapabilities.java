@@ -5086,6 +5086,19 @@ public class EsqlCapabilities {
         NESTED_EXPAND(Build.current().isSnapshot()),
 
         /**
+         * PROTOTYPE: one internal {@code map} type, a list of structs. {@code NESTED_EXPAND} also expands a {@code flattened}
+         * field into {@code <_key, _value>} rows, and a renamed map of either kind expands the same way.
+         */
+        MAP_TYPE_PROTOTYPE(Build.current().isSnapshot()),
+
+        /**
+         * A nested collection is a column: {@code EVAL} and {@code RENAME} can name it, {@code KEEP} carries it, and
+         * {@code NESTED_EXPAND} and {@code NESTED_ANY} read it by its current name, also after a {@code FORK} or a subquery.
+         * Snapshot-only like {@link #NESTED_EXPAND}.
+         */
+        NESTED_COLLECTION_COLUMN(Build.current().isSnapshot()),
+
+        /**
          * Streaming execution on {@code POST /_query/stream}: the response streams a columns line, one line
          * per row and a last line (with {@code complete} and {@code next_offset}) as NDJSON as rows are produced.
          * Replaces {@link #STREAMING}: streaming no longer runs on {@code POST /_query}.

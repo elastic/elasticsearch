@@ -26,6 +26,8 @@ import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.MapEsField;
+import org.elasticsearch.xpack.esql.core.type.MapType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.RLike;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.RLikeList;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLikeList;
@@ -41,6 +43,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Grok;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UriParts;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
@@ -84,6 +87,69 @@ public class PlanAnonymizerTests extends ESTestCase {
             assertFalse("'" + secret + "' leaked into logical plan:\n" + out.optimized(), out.optimized().contains(secret));
             assertFalse("'" + secret + "' leaked into physical plan:\n" + out.physical(), out.physical().contains(secret));
             assertFalse("'" + secret + "' leaked into schema:\n" + out.schema(), out.schema().contains(secret));
+        }
+    }
+
+    /** PROTOTYPE (map type): a map column's shape is in the plan's text, its field names redacted like any other identifier. */
+    public void testMapShapeIsAnonymized() {
+        String map = "customer_orders";
+        String sku = "secret_sku";
+        String qty = "secret_quantity";
+        MapType type = new MapType(
+            List.of(
+                new MapType.Field(sku, new EsField(sku, DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)),
+                new MapType.Field(qty, new EsField(qty, DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
+            ),
+            null
+        );
+        EsField column = new MapEsField(
+            new EsField(map, DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
+            type,
+            map,
+            false,
+            false,
+            NestedExpand.VERSION,
+            List.of()
+        );
+        String keyed = "secret_labels";
+        String keyName = "secret_label_name";
+        String valueName = "secret_label_value";
+        MapType keyedType = new MapType(
+            List.of(
+                new MapType.Field(keyName, new EsField(keyName, DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)),
+                new MapType.Field(valueName, new EsField(valueName, DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
+            ),
+            keyName
+        );
+        EsField keyedColumn = new MapEsField(
+            new EsField(keyed, DataType.FLATTENED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
+            keyedType,
+            keyed,
+            true,
+            true,
+            MapType.VERSION,
+            List.of()
+        );
+        EsRelation relation = new EsRelation(
+            Source.EMPTY,
+            INDEX,
+            IndexMode.STANDARD,
+            Map.of(),
+            Map.of(),
+            Map.of(INDEX, new IndexProperties(IndexMode.STANDARD, 0)),
+            List.<Attribute>of(
+                new FieldAttribute(Source.EMPTY, null, null, map, column),
+                new FieldAttribute(Source.EMPTY, null, null, keyed, keyedColumn)
+            )
+        );
+        var out = PlanAnonymizer.forSubmission(randomUUID()).anonymize(null, null, relation, null, null);
+        // a keyed map prints its key, redacted like the field it names
+        assertThat(out.optimized(), containsString("(key "));
+        // the shape is there, fields in name order (secret_quantity, secret_sku), names redacted
+        assertThat(out.optimized(), containsString(": long, "));
+        assertThat(out.optimized(), containsString(": keyword>"));
+        for (String secret : List.of(map, sku, qty, keyed, keyName, valueName)) {
+            assertFalse("'" + secret + "' leaked into logical plan:\n" + out.optimized(), out.optimized().contains(secret));
         }
     }
 

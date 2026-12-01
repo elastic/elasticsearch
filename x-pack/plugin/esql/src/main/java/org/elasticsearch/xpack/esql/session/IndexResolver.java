@@ -49,6 +49,8 @@ import org.elasticsearch.xpack.esql.core.type.IndexAnalyzerGroup;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
+import org.elasticsearch.xpack.esql.core.type.MapEsField;
+import org.elasticsearch.xpack.esql.core.type.MapType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedSingleTypeEsField;
@@ -60,6 +62,7 @@ import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.FieldSemantics;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeRegistry;
 import org.elasticsearch.xpack.esql.view.IndexViewOrigins;
 
@@ -75,10 +78,12 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATETIME;
 import static org.elasticsearch.xpack.esql.core.type.DataType.FLATTENED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
+import static org.elasticsearch.xpack.esql.core.type.DataType.NESTED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.OBJECT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.TEXT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
@@ -171,6 +176,7 @@ public class IndexResolver {
         doResolveIndices(
             createResolveFieldRequest(DEFAULT_OPTIONS, indexPattern, null, fieldNames, null, false, false, false, false),
             false, /* lookup indices never read nested fields */
+            false,
             indexPattern,
             false, /* lookup indices should do not be empty */
             minimumVersion,
@@ -215,6 +221,7 @@ public class IndexResolver {
         QueryBuilder requestFilter,
         boolean includeAllDimensions,
         boolean nestedScope,
+        boolean mapType,
         TransportVersion minimumVersion,
         boolean useAggregateMetricDoubleWhenNotSupported,
         boolean useDenseVectorWhenNotSupported,
@@ -240,6 +247,7 @@ public class IndexResolver {
                 hasTimeSeriesAggregation
             ),
             nestedScope,
+            mapType,
             indexPattern,
             true, /* allow empty index resolution when resolving main pattern */
             minimumVersion,
@@ -280,6 +288,7 @@ public class IndexResolver {
         doResolveIndices(
             createResolveFieldRequest(DEFAULT_OPTIONS, indexPattern, null, ALL_FIELDS, requestFilter, false, false, true, false),
             false, /* exemplar data streams never read nested fields */
+            false,
             indexPattern,
             true, /* the derived data streams may not exist */
             minimumVersion,
@@ -330,6 +339,7 @@ public class IndexResolver {
         QueryBuilder requestFilter,
         boolean includeAllDimensions,
         boolean nestedScope,
+        boolean mapType,
         TransportVersion minimumVersion,
         // Used for bwc with 9.2.0, which supports aggregate_metric_double but doesn't provide its version in the field
         // caps response. We'll just assume the type is supported based on usage in the query to not break compatibility
@@ -360,6 +370,7 @@ public class IndexResolver {
                 hasTimeSeriesAggregation
             ),
             nestedScope,
+            mapType,
             indexPattern,
             true, /* flat index expression could resolve to empty */
             minimumVersion,
@@ -395,6 +406,7 @@ public class IndexResolver {
     private void doResolveIndices(
         EsqlResolveFieldsRequest request,
         boolean nestedScope,
+        boolean mapType,
         String indexPattern,
         boolean allowEmpty,
         TransportVersion minimumVersion,
@@ -450,7 +462,8 @@ public class IndexResolver {
                 needsFieldSemantics,
                 flattenedDataTypeEnabled.getAsBoolean(),
                 namedFields,
-                nestedScope
+                nestedScope,
+                mapType
             );
             LOGGER.debug(
                 "previously assumed minimum transport version [{}] updated to effective version [{}]"
@@ -530,6 +543,7 @@ public class IndexResolver {
      * @param namedFields the names the query uses, which may be keys, or {@code null} if the query reads no keys
      * @param nestedScope whether field caps was asked for the nested fields, as a query with {@code NESTED_EXPAND} does. When
      *                    {@code false} it left them out, so no field is looked up as a nested one and the private schema is not built.
+     * @param mapType PROTOTYPE, the pragma {@code map_type}: a {@code flattened} root gets a struct schema only under it
      */
     public record FieldsInfo(
         FieldCapabilitiesResponse caps,
@@ -542,8 +556,38 @@ public class IndexResolver {
         boolean needsFieldSemantics,
         boolean flattenedDataTypeEnabled,
         @Nullable NamedFields namedFields,
-        boolean nestedScope
+        boolean nestedScope,
+        boolean mapType
     ) {
+        public FieldsInfo(
+            FieldCapabilitiesResponse caps,
+            @Nullable TransportVersion minTransportVersion,
+            boolean currentBuildIsSnapshot,
+            boolean useAggregateMetricDoubleWhenNotSupported,
+            boolean useDenseVectorWhenNotSupported,
+            boolean hasTimeSeriesAggregation,
+            boolean needsAnalyzerGroups,
+            boolean needsFieldSemantics,
+            boolean flattenedDataTypeEnabled,
+            @Nullable NamedFields namedFields,
+            boolean nestedScope
+        ) {
+            this(
+                caps,
+                minTransportVersion,
+                currentBuildIsSnapshot,
+                useAggregateMetricDoubleWhenNotSupported,
+                useDenseVectorWhenNotSupported,
+                hasTimeSeriesAggregation,
+                needsAnalyzerGroups,
+                needsFieldSemantics,
+                flattenedDataTypeEnabled,
+                namedFields,
+                nestedScope,
+                false
+            );
+        }
+
         public FieldsInfo(
             FieldCapabilitiesResponse caps,
             @Nullable TransportVersion minTransportVersion,
@@ -565,6 +609,7 @@ public class IndexResolver {
                 false,
                 flattenedDataTypeEnabled,
                 null,
+                false,
                 false
             );
         }
@@ -591,11 +636,52 @@ public class IndexResolver {
             }
             Set<String> keys = new HashSet<>();
             for (String name : namedFields.names()) {
-                if (name.indexOf('.') > 0 && isLeaf(name) == false) {
+                if (name.indexOf('.') > 0 && isLeaf(name) == false && (mapType == false || declaredByAMap(name) == false)) {
                     keys.add(name);
                 }
             }
             return keys;
+        }
+
+        /**
+         * PROTOTYPE (pragma {@code map_type}): whether {@code name} is under an open map ({@link #isOpenMap}), deciding on the first
+         * root of the name that some index maps as a field that holds keys. {@code attrs._key} then reads the struct field and
+         * {@code attrs.color} the key {@code color}, both through the map column (BindMapProjection), so that they follow a rename
+         * of the map; the name is no key name and makes no column of its own. Where that root is no open map, the name is a key
+         * column as without the pragma. A column of that name an index maps as a leaf still wins.
+         */
+        private boolean declaredByAMap(String name) {
+            for (int dot = name.indexOf('.'); dot > 0; dot = name.indexOf('.', dot + 1)) {
+                Boolean map = openMap(name.substring(0, dot));
+                if (map != null) {
+                    return map;
+                }
+            }
+            return false;
+        }
+
+        /**
+         * PROTOTYPE (pragma {@code map_type}): whether {@code root} is an open map: every index that maps it maps it as a field
+         * that holds keys ({@code flattened}), outside any nested object. The one decision both the key names and the map type the
+         * column gets ({@code collectOpenCollections}) follow, so a root is a key column's parent or a map, never both.
+         */
+        boolean isOpenMap(String root) {
+            return Boolean.TRUE.equals(openMap(root));
+        }
+
+        /** {@link #isOpenMap}, or {@code null} when no index maps {@code root} as a field that holds keys. */
+        @Nullable
+        private Boolean openMap(String root) {
+            boolean holdsKeys = false;
+            boolean map = true;
+            for (FieldCapabilitiesIndexResponse response : caps.getIndexResponses()) {
+                IndexFieldCapabilities fc = response.get().get(root);
+                if (fc != null) {
+                    holdsKeys |= holdsKeys(fc);
+                    map &= holdsKeys(fc) && NestedScopeField.inNestedScope(fc, response.get()) == false;
+                }
+            }
+            return holdsKeys ? map : null;
         }
 
         /**
@@ -724,6 +810,31 @@ public class IndexResolver {
                 }
             )
             : null;
+        if (fieldsInfo.mapType() && fieldsInfo.nestedScope()) {
+            // Prototype (pragma map_type): a flattened root is a map whose names come from the data. Its struct schema is
+            // <_key, _value>, built here, where the schema of every collection is built; nothing downstream asks whether a column
+            // is flattened.
+            List<OpenMap> openMaps = new ArrayList<>();
+            collectOpenCollections(rootFields, "", fieldsInfo, openMaps);
+            nestedNamespace = NestedScopeField.withCollections(nestedNamespace, openMaps.stream().map(OpenMap::collection).toList());
+            for (OpenMap open : openMaps) {
+                // Only where the open collection went into the namespace: a node an index made at that path first (the name is
+                // nested there, or under a nested object) keeps it, and the column is then no map
+                String path = open.collection().path();
+                if (namespaceNode(nestedNamespace, path) == open.collection()) {
+                    // flattened's values under its names are keyed fields of the row's document
+                    attachMapType(
+                        rootFields,
+                        path,
+                        column -> new MapEsField(column, open.type(), path, true, true, MapType.VERSION, List.of())
+                    );
+                }
+            }
+        }
+        if (nestedNamespace != null && fieldsInfo.mapType()) {
+            // Under the pragma only, as for flattened: without it a nested column is the plain field the base resolves
+            attachDeclaredMapTypes(rootFields, nestedNamespace);
+        }
         if (nestedNamespace != null) {
             if (rootFields.containsKey(NestedScopeField.NAMESPACE)) {
                 throw new VerificationException("field [{}] conflicts with the nested scope", NestedScopeField.NAMESPACE);
@@ -789,6 +900,7 @@ public class IndexResolver {
         Map<String, Integer> indexMappingHashToDuplicateCount = new HashMap<>();
         Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps = new HashMap<>();
         Map<String, Set<String>> fieldToMappedIndices = trackUnmappedFieldIndices ? new HashMap<>() : null;
+        Set<String> namesUnderNested = new HashSet<>();
 
         for (FieldCapabilitiesIndexResponse response : fieldCapsResponse.getIndexResponses()) {
             boolean isNew = indexMappingHashToDuplicateCount.compute(response.getIndexMappingHash(), (k, v) -> v == null ? 1 : v + 1) <= 1;
@@ -798,8 +910,12 @@ public class IndexResolver {
                     // ESQL builds the metadata fields if they are asked for without using the resolution.
                     continue;
                 }
-                // Nested fields are visible only through the private scope attached above, never as ordinary columns.
-                if (nestedScope && NestedScopeField.inNestedScope(fc, response.get())) {
+                // What is under a nested object is visible only through the private scope attached below. The nested object itself is
+                // an ordinary field, of the nested type.
+                if (nestedScope && isNested(fc) == false && NestedScopeField.inNestedScope(fc, response.get())) {
+                    if (isNew) {
+                        namesUnderNested.add(fc.name());
+                    }
                     continue;
                 }
                 if (isNew) {
@@ -827,6 +943,25 @@ public class IndexResolver {
                 }
                 if (trackUnmappedFieldIndices) {
                     fieldToMappedIndices.computeIfAbsent(name, k -> new HashSet<>()).add(indexName);
+                }
+            }
+        }
+
+        if (nestedScope) {
+            // A name that an index maps as a nested object and another maps as a field outside any nested object is that field. The
+            // nested object is no value of it, as an index that does not map the name has none. A name that another index maps under a
+            // nested object is a child there, which no ordinary column is.
+            var entries = fieldsCaps.entrySet().iterator();
+            while (entries.hasNext()) {
+                var entry = entries.next();
+                List<IndexFieldCapabilities> caps = entry.getValue().fieldCapabilities;
+                if (caps.stream().anyMatch(IndexResolver::isNested) == false) {
+                    continue;
+                }
+                if (namesUnderNested.contains(entry.getKey())) {
+                    entries.remove();
+                } else if (caps.stream().anyMatch(fc -> isNested(fc) == false)) {
+                    caps.removeIf(IndexResolver::isNested);
                 }
             }
         }
@@ -863,6 +998,10 @@ public class IndexResolver {
     private static boolean isTypeSupported(DataType type, FieldsInfo fieldsInfo) {
         if (type == FLATTENED && fieldsInfo.flattenedDataTypeEnabled() == false) {
             return false;
+        }
+        if (type == NESTED) {
+            // Only a query with a command that reads nested objects asks for them, and those commands are snapshot-only.
+            return fieldsInfo.nestedScope() && type.supportedVersion().supportedOn(fieldsInfo.minTransportVersion(), true);
         }
         if (type.supportedVersion().supportedOn(fieldsInfo.minTransportVersion(), fieldsInfo.currentBuildIsSnapshot())) {
             return true;
@@ -1124,6 +1263,139 @@ public class IndexResolver {
         return new InvalidMappedField(name, stringKeyed, timeSeriesFieldType);
     }
 
+    /** An open collection of the namespace, and the map type of the {@code flattened} column it is made for. */
+    private record OpenMap(NestedScopeField collection, MapType type) {}
+
+    /**
+     * Adds an open collection for each {@code flattened} root under {@code fields} that is an open map
+     * ({@link FieldsInfo#isOpenMap}), by full name, with the root's map type.
+     */
+    private static void collectOpenCollections(Map<String, EsField> fields, String prefix, FieldsInfo fieldsInfo, List<OpenMap> out) {
+        for (EsField field : fields.values()) {
+            String fullName = prefix + field.getName();
+            if (field.getDataType() == FLATTENED) {
+                if (fieldsInfo.isOpenMap(fullName) == false) {
+                    continue;
+                }
+                // flattened is the case K = V = keyword; nothing past this point assumes a type
+                MapType type = MapEsField.FLATTENED;
+                EsField key = type.field(type.key()).field();
+                EsField value = MapEsField.valueOf(type).field();
+                out.add(new OpenMap(NestedScopeField.openCollection(fullName, key, value), type));
+            } else if (field.getProperties().isEmpty() == false) {
+                collectOpenCollections(field.getProperties(), fullName + ".", fieldsInfo, out);
+            }
+        }
+    }
+
+    /**
+     * PROTOTYPE (map type): gives each {@code nested} column the map type of its collection in the namespace {@code namespace}. Its
+     * struct's fields are the leaves of that collection, by name relative to it, and each collection directly under it that is a map
+     * column itself, so the type nests; the other names under it the indices disagree on are the column's conflicts. A collection
+     * the indices disagree on, or with no {@code nested} column of its name, gives no map type, and reading it stays on the
+     * namespace's error path. Inner collections first, so an outer map's fields are the inner map columns.
+     */
+    private static void attachDeclaredMapTypes(Map<String, EsField> rootFields, EsField namespace) {
+        TreeMap<String, NestedScopeField> nodes = new TreeMap<>();
+        collectNamespace(namespace.getProperties(), "", nodes);
+        List<String> collections = nodes.entrySet()
+            .stream()
+            .filter(e -> e.getValue().kind() == NestedScopeField.Kind.COLLECTION)
+            .map(Map.Entry::getKey)
+            .toList();
+        for (String path : collections.reversed()) {
+            EsField column = column(rootFields, path);
+            if (nodes.get(path).conflict() != null || column == null || column.getDataType() != NESTED) {
+                continue;
+            }
+            List<MapType.Field> fields = new ArrayList<>();
+            List<MapEsField.Conflict> conflicts = new ArrayList<>();
+            for (var node : nodes.subMap(path + ".", path + "/").entrySet()) {
+                NestedScopeField scope = node.getValue();
+                String name = node.getKey().substring(path.length() + 1);
+                if (scope.conflict() != null) {
+                    conflicts.add(new MapEsField.Conflict(name, scope.conflict()));
+                }
+                if (scope.kind() == NestedScopeField.Kind.VALUE && scope.path().equals(path)) {
+                    // the type ES|QL reads the field as, as for a column of the relation (Analyzer.mappingAsAttributes)
+                    fields.add(new MapType.Field(name, scope.leaf().withWidenedSmallNumeric()));
+                } else if (scope.kind() == NestedScopeField.Kind.COLLECTION && path.equals(enclosing(collections, node.getKey()))) {
+                    EsField inner = column(rootFields, node.getKey());
+                    if (inner != null && inner.mapType() != null) {
+                        fields.add(new MapType.Field(name, inner));
+                    }
+                }
+            }
+            // a nested field's struct has no key, and the column no value of its own
+            MapType type = new MapType(fields, null);
+            attachMapType(rootFields, path, c -> new MapEsField(c, type, path, false, false, NestedExpand.VERSION, conflicts));
+        }
+    }
+
+    /** The collection of {@code collections} that {@code path} is directly under, or {@code null}. */
+    @Nullable
+    private static String enclosing(List<String> collections, String path) {
+        String enclosing = null;
+        for (String candidate : collections) {
+            if (path.startsWith(candidate + ".") && (enclosing == null || candidate.length() > enclosing.length())) {
+                enclosing = candidate;
+            }
+        }
+        return enclosing;
+    }
+
+    /** Every {@link NestedScopeField} of the namespace, by full name. */
+    private static void collectNamespace(Map<String, EsField> nodes, String prefix, Map<String, NestedScopeField> out) {
+        for (EsField node : nodes.values()) {
+            String fullName = prefix + node.getName();
+            if (node instanceof NestedScopeField scope) {
+                out.put(fullName, scope);
+            }
+            collectNamespace(node.getProperties(), fullName + ".", out);
+        }
+    }
+
+    /** The node of the namespace {@code namespace} at {@code path}, or {@code null}. */
+    @Nullable
+    private static EsField namespaceNode(@Nullable EsField namespace, String path) {
+        EsField node = namespace;
+        for (String part : path.split("\\.")) {
+            node = node == null ? null : node.getProperties().get(part);
+        }
+        return node;
+    }
+
+    /** The column of {@code rootFields} at {@code path}, or {@code null}. */
+    @Nullable
+    private static EsField column(Map<String, EsField> rootFields, String path) {
+        Map<String, EsField> parent = rootFields;
+        EsField column = null;
+        for (String part : path.split("\\.")) {
+            column = parent == null ? null : parent.get(part);
+            parent = column == null ? null : column.getProperties();
+        }
+        return column;
+    }
+
+    /**
+     * Makes the column of {@code rootFields} at {@code path} the map column {@code map} builds from it. The plain field ordinary
+     * resolution makes of a
+     * map is wrapped; so is the field inside the wrapper of a field some indices do not map. Any other field is a bug.
+     */
+    private static void attachMapType(Map<String, EsField> rootFields, String path, Function<EsField, MapEsField> map) {
+        int dot = path.lastIndexOf('.');
+        Map<String, EsField> parent = dot < 0 ? rootFields : column(rootFields, path.substring(0, dot)).getProperties();
+        String name = path.substring(dot + 1);
+        EsField column = parent.get(name);
+        if (column.getClass() == EsField.class) {
+            parent.put(name, map.apply(column));
+        } else if (column instanceof PotentiallyUnmappedSingleTypeEsField unmapped && unmapped.mappedField().getClass() == EsField.class) {
+            parent.put(name, new PotentiallyUnmappedSingleTypeEsField(map.apply(unmapped.mappedField()), unmapped.mappedIndices()));
+        } else {
+            throw new IllegalStateException("map column [" + path + "] is a [" + column.getClass().getSimpleName() + "]");
+        }
+    }
+
     /** The field of {@code fields} that {@code name} is under and that holds it as a key, if any. */
     @Nullable
     private static IndexFieldCapabilities flattenedRoot(Map<String, IndexFieldCapabilities> fields, String name) {
@@ -1136,9 +1408,12 @@ public class IndexResolver {
         return null;
     }
 
-    /** Whether the field holds the names below it: an object, a passthrough object included, or a field that holds them as keys. */
+    /**
+     * Whether the field holds the names below it: an object, a passthrough object included, a nested object, or a field that holds
+     * them as keys.
+     */
     private static boolean holdsNamesBelow(IndexFieldCapabilities fc) {
-        return isObject(fc) || holdsKeys(fc);
+        return isObject(fc) || isNested(fc) || holdsKeys(fc);
     }
 
     /** Whether the field holds the names below it as keys, as a {@code flattened} field does. */

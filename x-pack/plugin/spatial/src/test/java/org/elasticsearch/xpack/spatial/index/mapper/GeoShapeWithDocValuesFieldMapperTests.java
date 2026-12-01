@@ -24,6 +24,8 @@ import org.elasticsearch.geometry.LinearRing;
 import org.elasticsearch.geometry.MultiPoint;
 import org.elasticsearch.geometry.Point;
 import org.elasticsearch.geometry.Polygon;
+import org.elasticsearch.geometry.utils.StandardValidator;
+import org.elasticsearch.geometry.utils.WellKnownText;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.AbstractGeometryFieldMapper;
@@ -56,6 +58,7 @@ import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xpack.spatial.index.mapper.GeometricShapeSyntheticSourceSupport.FieldType;
 
 import java.io.IOException;
+import java.text.ParseException;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -308,35 +311,53 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
     }
 
     /**
-     * A polygon with longitudes beyond the dateline is stored split at the dateline with the orientation of the mapping,
-     * so that the geometry reconstructed from doc values indexes as the polygon did, whatever its winding.
+     * Doc values store the geometry as normalized with the orientation of the mapping, which is what fetching from source
+     * returns. Geometries crossing the dateline are stored split at it, whether their longitudes are out of range or not,
+     * so the reconstructed geometry is what was indexed, whatever its winding.
      */
-    public void testDatelinePolygonDocValuesFollowOrientation() throws IOException {
+    public void testDocValuesStoreNormalizedGeometry() throws IOException, ParseException {
         for (Orientation orientation : Orientation.values()) {
             DocumentMapper mapper = createDocumentMapper(
                 IndexVersionUtils.randomVersionOnOrAfter(IndexVersions.GEOMETRY_DOC_VALUES_V2),
                 fieldMapping(b -> b.field("type", getFieldName()).field("orientation", orientation))
             );
+            GeoShapeIndexer indexer = new GeoShapeIndexer(orientation, FIELD_NAME);
             for (String wkt : List.of(
                 "POLYGON ((170 0, 190 0, 190 10, 170 10, 170 0))",
-                "POLYGON ((170 0, 170 10, 190 10, 190 0, 170 0))"
+                "POLYGON ((170 0, 170 10, 190 10, 190 0, 170 0))",
+                "POLYGON ((170 0, -170 0, -170 10, 170 10, 170 0))",
+                "POLYGON ((-170 0, 170 0, 170 10, -170 10, -170 0))",
+                "POLYGON ((170 -10, 200 -10, 200 10, 170 10, 170 -10), (175 -5, 185 -5, 185 5, 175 5, 175 -5))",
+                "MULTIPOLYGON (((170 0, 170 10, 190 10, 190 0, 170 0)), ((0 0, 1 0, 1 1, 0 1, 0 0)))",
+                "LINESTRING (170 0, 190 0)",
+                "GEOMETRYCOLLECTION (POLYGON ((170 0, 170 10, 190 10, 190 0, 170 0)), POINT (0 0))",
+                "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))"
             )) {
+                String message = wkt + " with orientation " + orientation;
                 ParsedDocument doc = mapper.parse(source(b -> b.field(FIELD_NAME, wkt)));
                 List<IndexableField> fields = doc.rootDoc().getFields(FIELD_NAME);
                 List<IndexableField> docValues = fields.stream().filter(f -> f instanceof BinaryShapeDocValuesField).toList();
-                List<IndexableField> triangles = fields.stream().filter(f -> f instanceof BinaryShapeDocValuesField == false).toList();
                 assertThat(docValues, hasSize(1));
-                GeometryDocValueReader reader = new GeometryDocValueReader(GeometryDocValueFormat.V2);
-                reader.reset(docValues.getFirst().binaryValue());
-                Geometry reconstructed = reader.getGeometry(CoordinateEncoder.GEO);
-                List<IndexableField> reindexed = new GeoShapeIndexer(orientation, FIELD_NAME).indexShape(reconstructed);
-                assertThat(wkt + " with orientation " + orientation, sortedValues(reindexed), equalTo(sortedValues(triangles)));
+                Geometry reconstructed = reconstruct(docValues.getFirst().binaryValue());
+
+                Geometry normalized = indexer.normalize(WellKnownText.fromWKT(StandardValidator.instance(true), false, wkt));
+                CentroidCalculator centroid = new CentroidCalculator();
+                centroid.add(normalized);
+                BytesRef expected = GeometryDocValueWriter.write(
+                    indexer.getIndexableFields(normalized),
+                    CoordinateEncoder.GEO,
+                    centroid,
+                    List.of(normalized)
+                );
+                assertThat(message, reconstructed, equalTo(reconstruct(expected)));
             }
         }
     }
 
-    private static List<BytesRef> sortedValues(List<IndexableField> fields) {
-        return fields.stream().map(f -> BytesRef.deepCopyOf(f.binaryValue())).sorted().toList();
+    private static Geometry reconstruct(BytesRef docValue) throws IOException {
+        GeometryDocValueReader reader = new GeometryDocValueReader(GeometryDocValueFormat.V2);
+        reader.reset(docValue);
+        return reader.getGeometry(CoordinateEncoder.GEO);
     }
 
     /**

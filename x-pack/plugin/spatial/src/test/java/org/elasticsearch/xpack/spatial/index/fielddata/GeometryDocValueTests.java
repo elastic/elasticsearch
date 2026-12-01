@@ -26,11 +26,14 @@ import org.elasticsearch.geometry.Rectangle;
 import org.elasticsearch.geometry.ShapeType;
 import org.elasticsearch.geometry.utils.StandardValidator;
 import org.elasticsearch.geometry.utils.WellKnownText;
+import org.elasticsearch.index.mapper.GeoShapeIndexer;
+import org.elasticsearch.lucene.spatial.CentroidCalculator;
 import org.elasticsearch.lucene.spatial.CoordinateEncoder;
 import org.elasticsearch.lucene.spatial.DimensionalShapeType;
 import org.elasticsearch.lucene.spatial.Extent;
 import org.elasticsearch.lucene.spatial.GeometryDocValueFormat;
 import org.elasticsearch.lucene.spatial.GeometryDocValueReader;
+import org.elasticsearch.lucene.spatial.GeometryDocValueWriter;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.spatial.util.GeoTestUtils;
 import org.hamcrest.BaseMatcher;
@@ -276,15 +279,16 @@ public class GeometryDocValueTests extends ESTestCase {
             GeometryDocValueReader reader = GeoTestUtils.geometryDocValueReader(geometry, CoordinateEncoder.GEO);
             Geometry extracted = reader.getGeometry(CoordinateEncoder.GEO);
             assertNotNull("Iteration " + i + ": expected non-null geometry for " + geometry.type(), extracted);
-            assertThat("Iteration " + i + ": equivalent geometry for " + geometry.type(), extracted, equivalentTo(geometry));
+            Geometry normalized = new GeoShapeIndexer(Orientation.CCW, "test").normalize(geometry);
+            assertThat("Iteration " + i + ": equivalent geometry for " + geometry.type(), extracted, equivalentTo(normalized));
         }
     }
 
     /**
      * The vertex table is written in geometry order, so repeated coordinates (a line revisiting a vertex,
      * polygons sharing vertices) must be stored positionally, while vertices that only exist in the
-     * tessellated triangles (here the dateline split points of a polygon within range, which keeps its
-     * original form) must not disturb the geometry order.
+     * tessellated triangles (here the dateline split points of a geometry written without normalization)
+     * must not disturb the geometry order.
      */
     public void testReconstructionWithRepeatedAndTreeOnlyVertices() throws IOException {
         Line revisiting = new Line(new double[] { 0, 10, 10, 0, 10 }, new double[] { 0, 0, 10, 10, 0 });
@@ -295,6 +299,9 @@ public class GeometryDocValueTests extends ESTestCase {
             )
         );
         Polygon datelineCrossing = new Polygon(
+            new LinearRing(new double[] { 170, 190, 190, 170, 170 }, new double[] { -10, -10, 10, 10, -10 })
+        );
+        Polygon datelineCrossingNormalized = new Polygon(
             new LinearRing(new double[] { 170, -170, -170, 170, 170 }, new double[] { -10, -10, 10, 10, -10 })
         );
         GeometryCollection<Geometry> collection = new GeometryCollection<>(
@@ -304,8 +311,19 @@ public class GeometryDocValueTests extends ESTestCase {
             GeometryDocValueReader reader = GeoTestUtils.geometryDocValueReader(geometry, CoordinateEncoder.GEO);
             assertThat(reader.getGeometry(CoordinateEncoder.GEO), equivalentTo(geometry));
         }
-        GeometryDocValueReader reader = GeoTestUtils.geometryDocValueReader(datelineCrossing, CoordinateEncoder.GEO);
-        assertThat(reader.getGeometry(CoordinateEncoder.GEO), equivalentTo(datelineCrossing));
+        GeoShapeIndexer indexer = new GeoShapeIndexer(Orientation.CCW, "test");
+        CentroidCalculator centroidCalculator = new CentroidCalculator();
+        centroidCalculator.add(datelineCrossing);
+        GeometryDocValueReader reader = new GeometryDocValueReader(GeometryDocValueFormat.V2);
+        reader.reset(
+            GeometryDocValueWriter.write(
+                indexer.indexShape(datelineCrossing),
+                CoordinateEncoder.GEO,
+                centroidCalculator,
+                List.of(datelineCrossing)
+            )
+        );
+        assertThat(reader.getGeometry(CoordinateEncoder.GEO), equivalentTo(datelineCrossingNormalized));
         // The split at the dateline adds vertices that are only referenced by the triangle tree
         assertThat(reader.getVertexTable().size(), greaterThan(4));
     }

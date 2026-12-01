@@ -35,7 +35,6 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 
-import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
@@ -309,92 +308,7 @@ public class TriangleTreeTests extends ESTestCase {
         assertReindexesIdentically("MULTILINESTRING ((170 0, 190 0), (0 0, 1 1))", ShapeType.MULTILINESTRING);
         assertReindexesIdentically("MULTILINESTRING ((0 0, 1 1), (1 1, 2 0))", ShapeType.MULTILINESTRING);
         assertReindexesIdentically("GEOMETRYCOLLECTION (LINESTRING (170 0, 190 0), POINT (0 0))", ShapeType.GEOMETRYCOLLECTION);
-    }
-
-    /**
-     * A polygon with longitudes beyond the dateline is indexed as crossing it. Wrapping each vertex on its own makes the
-     * polygon span more than a hemisphere, which the indexer reads as crossing the dateline only if its winding disagrees
-     * with the orientation, so the polygon is stored split at the dateline. The reconstructed geometry must normalize to
-     * the indexed geometry for any winding and orientation, as fetching from source does.
-     */
-    public void testDatelinePolygonsNormalizeIdentically() throws IOException, ParseException {
-        for (Orientation orientation : Orientation.values()) {
-            assertNormalizesIdentically("POLYGON ((170 0, 190 0, 190 10, 170 10, 170 0))", ShapeType.MULTIPOLYGON, orientation);
-            assertNormalizesIdentically("POLYGON ((170 0, 170 10, 190 10, 190 0, 170 0))", ShapeType.MULTIPOLYGON, orientation);
-            assertNormalizesIdentically("POLYGON ((-170 0, -190 0, -190 10, -170 10, -170 0))", ShapeType.MULTIPOLYGON, orientation);
-            assertNormalizesIdentically("POLYGON ((-170 0, -170 10, -190 10, -190 0, -170 0))", ShapeType.MULTIPOLYGON, orientation);
-            assertNormalizesIdentically("POLYGON ((190 0, 200 0, 200 10, 190 10, 190 0))", ShapeType.POLYGON, orientation);
-            assertNormalizesIdentically(
-                "POLYGON ((170 -10, 200 -10, 200 10, 170 10, 170 -10), (175 -5, 185 -5, 185 5, 175 5, 175 -5))",
-                ShapeType.MULTIPOLYGON,
-                orientation
-            );
-            assertNormalizesIdentically(
-                "MULTIPOLYGON (((170 0, 170 10, 190 10, 190 0, 170 0)), ((0 0, 1 0, 1 1, 0 1, 0 0)))",
-                ShapeType.MULTIPOLYGON,
-                orientation
-            );
-            assertNormalizesIdentically(
-                "GEOMETRYCOLLECTION (POLYGON ((170 0, 170 10, 190 10, 190 0, 170 0)), POINT (0 0))",
-                ShapeType.GEOMETRYCOLLECTION,
-                orientation
-            );
-            // Polygons within range keep their original form, which the indexer reads the same way
-            assertNormalizesIdentically("POLYGON ((-170 0, 170 0, 170 10, -170 10, -170 0))", ShapeType.POLYGON, orientation);
-            assertNormalizesIdentically("POLYGON ((-170 0, -170 10, 170 10, 170 0, -170 0))", ShapeType.POLYGON, orientation);
-        }
-    }
-
-    private static void assertNormalizesIdentically(String wkt, ShapeType expectedType, Orientation orientation) throws IOException,
-        ParseException {
-        Geometry geometry = WellKnownText.fromWKT(StandardValidator.instance(true), false, wkt);
-        GeoShapeIndexer indexer = new GeoShapeIndexer(orientation, "test");
-        List<IndexableField> fieldList = indexer.indexShape(geometry);
-        CentroidCalculator centroidCalculator = new CentroidCalculator();
-        centroidCalculator.add(geometry);
-
-        BytesRef bytesRef = GeometryDocValueWriter.write(
-            fieldList,
-            CoordinateEncoder.GEO,
-            centroidCalculator,
-            List.of(geometry),
-            orientation
-        );
-        GeometryDocValueReader reader = new GeometryDocValueReader(GeometryDocValueFormat.V2);
-        reader.reset(bytesRef);
-        Geometry reconstructed = reader.getGeometry(CoordinateEncoder.GEO);
-        String message = wkt + " with orientation " + orientation;
-        assertThat(message, reconstructed.type(), equalTo(expectedType));
-        assertSameCoordinates(message, indexer.normalize(geometry), indexer.normalize(reconstructed));
-    }
-
-    /** Asserts that two geometries have the same structure, and the same coordinates up to quantization. */
-    private static void assertSameCoordinates(String message, Geometry expected, Geometry actual) {
-        assertSameStructure(message, expected, actual);
-        if (expected instanceof GeometryCollection<?> expectedCollection) {
-            GeometryCollection<?> actualCollection = (GeometryCollection<?>) actual;
-            for (int i = 0; i < expectedCollection.size(); i++) {
-                assertSameCoordinates(message, expectedCollection.get(i), actualCollection.get(i));
-            }
-        } else if (expected instanceof Polygon expectedPolygon) {
-            Polygon actualPolygon = (Polygon) actual;
-            assertSameCoordinates(message, expectedPolygon.getPolygon(), actualPolygon.getPolygon());
-            for (int i = 0; i < expectedPolygon.getNumberOfHoles(); i++) {
-                assertSameCoordinates(message, expectedPolygon.getHole(i), actualPolygon.getHole(i));
-            }
-        } else if (expected instanceof Line expectedLine) {
-            Line actualLine = (Line) actual;
-            assertThat(message, actualLine.length(), equalTo(expectedLine.length()));
-            for (int i = 0; i < expectedLine.length(); i++) {
-                assertThat(message, actualLine.getX(i), closeTo(expectedLine.getX(i), 1e-6));
-                assertThat(message, actualLine.getY(i), closeTo(expectedLine.getY(i), 1e-6));
-            }
-        } else if (expected instanceof Point expectedPoint) {
-            assertThat(message, ((Point) actual).getX(), closeTo(expectedPoint.getX(), 1e-6));
-            assertThat(message, ((Point) actual).getY(), closeTo(expectedPoint.getY(), 1e-6));
-        } else {
-            throw new AssertionError("unexpected geometry " + expected.type());
-        }
+        assertReindexesIdentically("POLYGON ((170 0, 190 0, 190 10, 170 10, 170 0))", ShapeType.POLYGON);
     }
 
     private static void assertReindexesIdentically(String wkt, ShapeType expectedType) throws IOException, ParseException {

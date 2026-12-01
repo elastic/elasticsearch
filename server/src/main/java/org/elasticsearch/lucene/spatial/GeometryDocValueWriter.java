@@ -11,7 +11,6 @@ package org.elasticsearch.lucene.spatial;
 
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.common.geo.Orientation;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.geometry.Geometry;
 import org.elasticsearch.geometry.MultiPoint;
@@ -110,24 +109,10 @@ public class GeometryDocValueWriter {
         CentroidCalculator centroidCalculator,
         List<Geometry> geometries
     ) throws IOException {
-        return write(fields, coordinateEncoder, centroidCalculator, geometries, Orientation.CCW);
-    }
-
-    /**
-     * Same as {@link #write(List, CoordinateEncoder, CentroidCalculator, List)}, for geometries indexed with the given
-     * orientation, which decides how polygons with coordinates out of range are split at the dateline.
-     */
-    public static BytesRef write(
-        List<IndexableField> fields,
-        CoordinateEncoder coordinateEncoder,
-        CentroidCalculator centroidCalculator,
-        List<Geometry> geometries,
-        Orientation orientation
-    ) throws IOException {
         if (fields.isEmpty() == false && isPointsOnly(geometries)) {
             return writeV2Points(fields, coordinateEncoder, centroidCalculator);
         }
-        return writeV2(fields, coordinateEncoder, centroidCalculator, geometries, orientation);
+        return writeV2(fields, coordinateEncoder, centroidCalculator, geometries);
     }
 
     /**
@@ -161,16 +146,6 @@ public class GeometryDocValueWriter {
         CentroidCalculator centroidCalculator,
         List<Geometry> geometries
     ) throws IOException {
-        return writeV2(fields, coordinateEncoder, centroidCalculator, geometries, Orientation.CCW);
-    }
-
-    private static BytesRef writeV2(
-        List<IndexableField> fields,
-        CoordinateEncoder coordinateEncoder,
-        CentroidCalculator centroidCalculator,
-        List<Geometry> geometries,
-        Orientation orientation
-    ) throws IOException {
         final BytesStreamOutput out = new BytesStreamOutput();
 
         // 1. Centroid header
@@ -182,7 +157,7 @@ public class GeometryDocValueWriter {
         // is at least the vertex count of anything but lines of more than two parts, which grow the builder instead.
         final VertexLookupTable.Builder vertexTableBuilder = VertexLookupTable.builder(fields.size() + 2);
         final BytesStreamOutput connectivity = new BytesStreamOutput();
-        GeometryConnectivityWriter.writeTo(connectivity, geometries, coordinateEncoder, orientation, vertexTableBuilder);
+        GeometryConnectivityWriter.writeTo(connectivity, geometries, coordinateEncoder, vertexTableBuilder);
 
         // 3. Build and write extent + treeLength + tree (may append vertices only used by the tree)
         final Extent extent = V2TriangleTreeWriter.writeTo(out, fields, vertexTableBuilder);

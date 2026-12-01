@@ -12,7 +12,6 @@ package org.elasticsearch.lucene.spatial;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchException;
-import org.elasticsearch.common.geo.Orientation;
 import org.elasticsearch.geometry.Geometry;
 import org.elasticsearch.index.mapper.CustomDocValuesField;
 
@@ -26,7 +25,6 @@ public class BinaryShapeDocValuesField extends CustomDocValuesField {
     private final CoordinateEncoder coordinateEncoder;
     private final CentroidCalculator centroidCalculator;
     private final boolean supportsReconstruction;
-    private final Orientation orientation;
     private final List<Geometry> geometries;
 
     /**
@@ -35,42 +33,40 @@ public class BinaryShapeDocValuesField extends CustomDocValuesField {
      *               also cheaper for transient encodings that only need the triangle tree.
      */
     public BinaryShapeDocValuesField(String name, CoordinateEncoder coordinateEncoder, GeometryDocValueFormat format) {
-        this(name, coordinateEncoder, format, Orientation.CCW);
-    }
-
-    /**
-     * @param orientation the orientation the geometries are indexed with, which decides how geographic polygons
-     *                    with coordinates out of range are split at the dateline
-     */
-    public BinaryShapeDocValuesField(
-        String name,
-        CoordinateEncoder coordinateEncoder,
-        GeometryDocValueFormat format,
-        Orientation orientation
-    ) {
         super(name);
         this.fields = new ArrayList<>();
         this.coordinateEncoder = coordinateEncoder;
-        this.orientation = orientation;
         this.centroidCalculator = new CentroidCalculator();
         this.supportsReconstruction = format == GeometryDocValueFormat.V2;
         this.geometries = new ArrayList<>();
     }
 
     /**
-     * Add tessellated fields and the original geometry. The original (pre-normalization) geometry
-     * is used for both centroid calculation and connectivity reconstruction. Using the original
-     * rather than the normalized geometry produces doc-values that are closer to the source,
-     * differing only in coordinate quantization.
+     * Add tessellated fields and a geometry that needs no normalization, which is used for both centroid
+     * calculation and connectivity reconstruction.
      *
      * @param fields   tessellated triangle fields from the indexer
-     * @param geometry the original geometry
+     * @param geometry the geometry, the same before and after normalization
      */
     public void add(List<IndexableField> fields, Geometry geometry) {
+        add(fields, geometry, geometry);
+    }
+
+    /**
+     * Add tessellated fields, the original geometry and its normalized form. The centroid is calculated
+     * from the original geometry, since the parts of a geometry split at the dateline do not share its
+     * centroid. The normalized geometry is stored for reconstruction, so reconstructed geometries are those
+     * that were indexed and that fetching from source returns, differing only in coordinate quantization.
+     *
+     * @param fields             tessellated triangle fields from the indexer
+     * @param geometry           the original geometry
+     * @param normalizedGeometry the geometry as normalized by the indexer
+     */
+    public void add(List<IndexableField> fields, Geometry geometry, Geometry normalizedGeometry) {
         this.fields.addAll(fields);
         this.centroidCalculator.add(geometry);
         if (supportsReconstruction) {
-            this.geometries.add(geometry);
+            this.geometries.add(normalizedGeometry);
         }
     }
 
@@ -78,7 +74,7 @@ public class BinaryShapeDocValuesField extends CustomDocValuesField {
     public BytesRef binaryValue() {
         try {
             return supportsReconstruction
-                ? GeometryDocValueWriter.write(fields, coordinateEncoder, centroidCalculator, geometries, orientation)
+                ? GeometryDocValueWriter.write(fields, coordinateEncoder, centroidCalculator, geometries)
                 : GeometryDocValueWriter.writeLegacy(fields, coordinateEncoder, centroidCalculator);
         } catch (IOException e) {
             throw new ElasticsearchException("failed to encode shape", e);

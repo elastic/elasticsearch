@@ -52,6 +52,7 @@ import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.LimitedBreaker;
@@ -147,6 +148,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     private MyMockClient client;
     private DummyAbstractBulkByPaginatedSearchRequest testRequest;
     private PlainActionFuture<BulkByPaginatedSearchResponse> listener;
+    private ReindexSettings reindexSettings;
     private String scrollId;
     private ThreadPool threadPool;
     private ThreadPool clientThreadPool;
@@ -168,6 +170,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         testRequest = new DummyAbstractBulkByPaginatedSearchRequest(new SearchRequest());
         testRequest.setEligibleForRelocationOnShutdown(true); // for relocation tests
         listener = new PlainActionFuture<>();
+        reindexSettings = new ReindexSettings();
         scrollId = null;
         taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
         testTask = (BulkByPaginatedSearchTask) taskManager.register("don'tcare", "hereeither", testRequest);
@@ -176,6 +179,18 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
         localNode = DiscoveryNodeUtils.builder("thenode").roles(emptySet()).build();
         taskId = new TaskId(localNode.getId(), testTask.getId());
+    }
+
+    /**
+     * Sets the memory_accounting_threshold for actions created after this call, so that tests can use small documents.
+     */
+    private void useMemoryAccountingThreshold(ByteSizeValue threshold) {
+        reindexSettings = new ReindexSettings(
+            new ClusterSettings(
+                Settings.builder().put(ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.getKey(), threshold).build(),
+                Set.of(ReindexSettings.REINDEX_PIT_KEEP_ALIVE_SETTING, ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING)
+            )
+        );
     }
 
     private void setupClient(ThreadPool threadPool) {
@@ -782,13 +797,27 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
-     * Source bytes that a bulk shares with an already reserved page are not reserved again. A copy, as a script or a content type
-     * conversion makes, is, and so is everything when the page is not reserved.
+     * Source bytes that a bulk shares with an already reserved page are not reserved again.
      */
     public void testBulkDoesNotReserveSourceSharedWithReservedPage() throws Exception {
+        assertBulkReservation(true, false);
+    }
+
+    /**
+     * A bulk reserves its source when it does not share it with a reserved page: either the source is a copy, as a script or a
+     * content type conversion makes, or the page is not reserved.
+     */
+    public void testBulkReservesSourceNotSharedWithReservedPage() throws Exception {
+        if (randomBoolean()) {
+            assertBulkReservation(true, true);
+        } else {
+            assertBulkReservation(false, false);
+        }
+    }
+
+    private void assertBulkReservation(boolean pageReserved, boolean copySource) throws Exception {
         boolean usePit = configurePitOrScroll();
-        boolean pageReserved = randomBoolean();
-        boolean copySource = randomBoolean();
+        useMemoryAccountingThreshold(ByteSizeValue.ofKb(1));
         AtomicLong bulkReserved = new AtomicLong();
         CircuitBreaker breaker = new NoopCircuitBreaker("test") {
             @Override
@@ -809,11 +838,13 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
             }
         };
 
+        // Each source alone reaches the threshold, so a source that isn't shared is reserved inside the loop, not only at the end
+        int sourceBytes = Math.toIntExact(reindexSettings.getMemoryAccountingThresholdInBytes());
         List<PaginatedHitSource.BasicHit> hits = List.of(
-            new PaginatedHitSource.BasicHit("idx", "1", -1).setSource(new BytesArray(new byte[100]), XContentType.JSON),
-            new PaginatedHitSource.BasicHit("idx", "2", -1).setSource(new BytesArray(new byte[200]), XContentType.JSON)
+            new PaginatedHitSource.BasicHit("idx", "1", -1).setSource(new BytesArray(new byte[sourceBytes]), XContentType.JSON),
+            new PaginatedHitSource.BasicHit("idx", "2", -1).setSource(new BytesArray(new byte[sourceBytes]), XContentType.JSON)
         );
-        long sharedBytes = pageReserved && copySource == false ? 300 : 0;
+        long sharedBytes = pageReserved && copySource == false ? 2L * sourceBytes : 0;
         // Finishes after this page instead of asking for the next one
         testRequest.setMaxDocs(hits.size());
 
@@ -835,6 +866,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
      */
     public void testPageThatDoesNotFitFailsTask() throws Exception {
         boolean usePit = configurePitOrScroll();
+        useMemoryAccountingThreshold(ByteSizeValue.ofKb(1));
         AtomicReference<String> chargedLabel = new AtomicReference<>();
         CircuitBreaker breaker = new LimitedBreaker("test", ByteSizeValue.ofKb(1)) {
             @Override
@@ -852,8 +884,8 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         action.start();
         assertBusy(() -> assertNotNull(client.lastSearch.get()));
 
-        // Two sources that only together reach the memory_accounting_threshold the dummy action uses, so the page is charged
-        int sourceChars = Math.toIntExact(new ReindexSettings().getMemoryAccountingThresholdInBytes() / 2 + 1);
+        // Two sources that only together reach the memory_accounting_threshold, so the page is reserved
+        int sourceChars = Math.toIntExact(reindexSettings.getMemoryAccountingThresholdInBytes() / 2 + 1);
         SearchHit[] hitArray = IntStream.range(0, 2).mapToObj(i -> {
             SearchHit h = new SearchHit(i, "id").sourceRef(new BytesArray("{\"f\":\"" + "x".repeat(sourceChars) + "\"}"));
             h.sortValues(new Object[] { 0L, "id" }, new DocValueFormat[] { DocValueFormat.RAW, DocValueFormat.RAW });
@@ -2550,7 +2582,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
                 randomFrom(BulkByPaginatedSearchSearchContextMetrics.TaskKind.values()),
                 false,
                 maxTaskShutdownGracePeriod,
-                new ReindexSettings(),
+                AsyncBulkByPaginatedSearchActionTests.this.reindexSettings,
                 circuitBreaker,
                 bulkBreakerLabel,
                 "test_search_hits"

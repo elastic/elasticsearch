@@ -40,10 +40,15 @@ setup:
         body:
           - { index: { _index: synthetic, _id: first } }
           - { kwd: [ b, a, b ], lng: [ 3, 1, 3 ] }
-          - { index: { _index: synthetic, _id: second } }
-          - { kwd: [ c, b, a, b, c ], lng: [ 5, 4, 3, 4, 5 ] }
           - { index: { _index: stored, _id: first } }
           - { kwd: [ b, a, b ], lng: [ 3, 1, 3 ] }
+
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { index: { _index: synthetic, _id: second } }
+          - { kwd: [ c, b, a, b, c ], lng: [ 5, 4, 3, 4, 5 ] }
           - { index: { _index: stored, _id: second } }
           - { kwd: [ c, b, a, b, c ], lng: [ 5, 4, 3, 4, 5 ] }
 
@@ -91,9 +96,21 @@ setup:
   - match: { _source.lng: [ 5, 4, 3, 4, 5 ] }
 
   - do:
+      indices.segments:
+        index: synthetic,stored
+  - match: { indices.synthetic.shards.0.0.num_search_segments: 2 }
+  - match: { indices.stored.shards.0.0.num_search_segments: 2 }
+
+  - do:
       indices.forcemerge:
         index: synthetic,stored
         max_num_segments: 1
+
+  - do:
+      indices.segments:
+        index: synthetic,stored
+  - match: { indices.synthetic.shards.0.0.num_search_segments: 1 }
+  - match: { indices.stored.shards.0.0.num_search_segments: 1 }
 
   - do:
       search:

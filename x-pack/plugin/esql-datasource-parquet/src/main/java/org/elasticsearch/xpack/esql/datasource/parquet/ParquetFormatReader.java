@@ -987,7 +987,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * <p>
      * A pushed {@link ParquetPushedExpressions} turns on late materialization in
      * {@link OptimizedParquetColumnIterator}, whose {@code nextWithLateMaterialization} /
-     * {@code nextTwoPhaseBatch} paths emit their pages without going through
+     * {@code emitFilledTwoPhasePage} paths emit their pages without going through
      * {@code ColumnarRowDropHelper#filterBlocks} — a coercion failure there would null the cell and keep
      * the row. Only the {@code nextStandard} path drops. Returning {@code false} makes the planner keep
      * the predicate in a {@code FilterExec} above the source for {@code skip_row} reads that declare

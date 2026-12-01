@@ -334,13 +334,14 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
 
     /**
      * Selective fill gathers several {@code batchSize} windows of a dictionary-encoded projection
-     * column into one page. Every window's ordinal block shares the column chunk's one dictionary
-     * vector, so the filled page must stay an {@link OrdinalBytesRefBlock} over that vector, with
-     * correct values.
+     * column into one page. Each window's survivors are dense over the small dictionary, so they
+     * stay ordinal when the window is filtered; every window's ordinal block shares the column
+     * chunk's one dictionary vector, so the filled page must stay an {@link OrdinalBytesRefBlock}
+     * over that vector, with correct values.
      */
     public void testSelectiveFillKeepsOrdinalBytesRefBlock() throws IOException {
         int numRows = 20_000;
-        int dictSize = 64;
+        int dictSize = 8;
         Types.MessageTypeBuilder schemaBuilder = Types.buildMessage();
         schemaBuilder.addField(Types.required(INT64).named("id"));
         schemaBuilder.addField(Types.required(BINARY).as(LogicalTypeAnnotation.stringType()).named("name"));
@@ -418,9 +419,9 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
 
     /**
      * Late materialization decodes a keyword projection column for scattered survivors through
-     * {@code PageColumnReader.readSparseRuns}, one block per run of consecutive survivors, gathered
-     * by {@link FilledPageGather}. Runs that are dense over the dictionary must gather into one
-     * {@link OrdinalBytesRefBlock} over the shared dictionary.
+     * {@code readBatchFiltered}: the whole window is decoded and then filtered to the survivors.
+     * Survivors that are dense over the dictionary must stay one {@link OrdinalBytesRefBlock} over
+     * the shared dictionary, also once windows are gathered into a filled page.
      */
     public void testLateMaterializedSparseProjectionKeepsSharedDictionary() throws IOException {
         // Small enough for one row group, so every batch is a full 1000 rows over one dictionary.
@@ -482,117 +483,6 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
             for (int i = 0; i < positions.length; i++) {
                 assertEquals(new BytesRef(i % 2 == 0 ? "a" : "b"), keys[groupIds[i]]);
             }
-        }
-    }
-
-    /**
-     * Isolated survivors are decoded as one-row runs. A filled page gathers the runs of two windows
-     * and is dense over the small dictionary, so it must stay ordinal without copying any value:
-     * no {@code BytesRef} builder is created on the whole read.
-     */
-    public void testSparseProjectionRunsStayOrdinalWithoutCopy() throws IOException {
-        SparseProjectionRead read = readIsolatedSurvivors(5);
-        assertEquals(750, read.rows);
-        assertEquals("every page is dense over the dictionary and stays ordinal", read.pages, read.ordinalPages);
-        assertEquals("no survivor's bytes are copied", 0, read.bytesRefBuilders);
-    }
-
-    /**
-     * Isolated survivors over a dictionary too large for the page to be dense: the page copies the
-     * values, but only once. Joining each window's runs first and then gathering the windows would
-     * create a builder per window as well.
-     */
-    public void testSparseProjectionSurvivorsCopiedOnce() throws IOException {
-        SparseProjectionRead read = readIsolatedSurvivors(1000);
-        assertEquals(750, read.rows);
-        assertEquals("a sparse page must not keep the dictionary", 0, read.ordinalPages);
-        assertEquals("one builder per page: each survivor is copied once", read.pages, read.bytesRefBuilders);
-    }
-
-    private record SparseProjectionRead(int rows, int pages, int ordinalPages, int bytesRefBuilders) {}
-
-    /**
-     * Reads a 3000-row, one-row-group file under a filter keeping every fourth row, so each
-     * 1000-row window has 250 survivors, none adjacent, and a page is gathered from up to two
-     * windows. The keyword projection {@code name} cycles through {@code dictSize} values.
-     */
-    private SparseProjectionRead readIsolatedSurvivors(int dictSize) throws IOException {
-        int numRows = 3_000;
-        Types.MessageTypeBuilder schemaBuilder = Types.buildMessage();
-        schemaBuilder.addField(Types.required(INT64).named("id"));
-        schemaBuilder.addField(Types.required(INT64).named("keep"));
-        schemaBuilder.addField(Types.required(BINARY).as(LogicalTypeAnnotation.stringType()).named("name"));
-        MessageType schema = schemaBuilder.named("isolated_survivors");
-        byte[] data = writeFile(schema, numRows, (g, i) -> {
-            g.append("id", (long) i);
-            g.append("keep", i % 4 == 0 ? 1L : 0L);
-            g.append("name", "v_" + (i % dictSize));
-        });
-        CountingBlockFactory counting = new CountingBlockFactory();
-        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
-        Expression filter = new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
-        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(filter));
-        int rows = 0;
-        int pages = 0;
-        int ordinalPages = 0;
-        BytesRef scratch = new BytesRef();
-        try (
-            CloseableIterator<Page> iter = new ParquetFormatReader(counting, true).withPushedFilter(pushed)
-                .read(storageObject(data), FormatReadContext.of(List.of("id", "keep", "name"), BATCH_SIZE))
-        ) {
-            while (iter.hasNext()) {
-                Page page = iter.next();
-                try {
-                    if (page.getPositionCount() == 0) {
-                        continue;
-                    }
-                    LongBlock ids = page.getBlock(0);
-                    BytesRefBlock names = page.getBlock(2);
-                    for (int p = 0; p < page.getPositionCount(); p++) {
-                        long id = ids.getLong(ids.getFirstValueIndex(p));
-                        assertEquals(0, id % 4);
-                        assertEquals(new BytesRef("v_" + (id % dictSize)), names.getBytesRef(names.getFirstValueIndex(p), scratch));
-                    }
-                    if (names.asOrdinals() != null) {
-                        ordinalPages++;
-                    }
-                    pages++;
-                    rows += page.getPositionCount();
-                } finally {
-                    page.releaseBlocks();
-                }
-            }
-        }
-        return new SparseProjectionRead(rows, pages, ordinalPages, counting.bytesRefBuilders);
-    }
-
-    /**
-     * Counts {@code BytesRef} builders, so a test can tell how many times survivors' bytes are
-     * copied. Used instead of a mock because the real factory does the allocation.
-     */
-    private static final class CountingBlockFactory extends BlockFactory {
-        int bytesRefBuilders;
-
-        CountingBlockFactory() {
-            super(NoopCircuitBreaker.INSTANCE, BigArrays.NON_RECYCLING_INSTANCE);
-        }
-
-        @Override
-        public BytesRefBlock.Builder newBytesRefBlockBuilder(int estimatedSize) {
-            bytesRefBuilders++;
-            return super.newBytesRefBlockBuilder(estimatedSize);
-        }
-
-        @Override
-        public BytesRefBlock.Builder newBytesRefBlockBuilder(int estimatedSize, long byteHint) {
-            bytesRefBuilders++;
-            return super.newBytesRefBlockBuilder(estimatedSize, byteHint);
-        }
-
-        @Override
-        public BytesRefVector.Builder newBytesRefVectorBuilder(int estimatedSize) {
-            bytesRefBuilders++;
-            return super.newBytesRefVectorBuilder(estimatedSize);
         }
     }
 

@@ -4030,12 +4030,12 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * overshoot to just under {@code 1.5 * batchSize}. Empty stored batches are drained between
      * takes. Pages never span row groups.
      *
-     * <p>Known cost: the predicate columns of a stored batch were compacted to its survivors when
-     * phase 1 evaluated the filter, so a page gathered from several batches copies their survivors
-     * a second time. Storing them at full source width instead would hold every phase-1 batch of the
-     * row group per source row rather than per survivor while phase-2 I/O is in flight, which is
-     * worse for exactly the selective filters that need several batches per page. Projection
-     * columns are decoded here and copied once.
+     * <p>Known cost: each stored batch is compacted to its survivors (predicate columns in phase 1,
+     * projection columns by {@code readBatchSparse}), so a page gathered from several batches
+     * copies their survivors a second time. Storing predicate columns at full source width instead
+     * would hold every phase-1 batch of the row group per source row rather than per survivor
+     * while phase-2 I/O is in flight, which is worse for exactly the selective filters that need
+     * several batches per page.
      */
     private Page emitFilledTwoPhasePage() {
         TwoPhaseRowGroup state = twoPhase;
@@ -4067,7 +4067,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 // LIMIT caps the decode itself, so the batch never has to be split afterwards.
                 int keep = Math.min(survivorCount, budgetRoom);
                 boolean pastLimit = rowBudget != FormatReader.NO_LIMIT && keep == budgetRoom;
-                acc.add(materializeTwoPhaseStoredBatch(firstRowOfBatchInRG, keep));
+                acc.add(FilledPageGather.Window.compacted(materializeTwoPhaseStoredBatch(firstRowOfBatchInRG, keep), keep));
                 accRows += keep;
                 pageBatchIndexInRowGroup++;
                 rowsRemainingInGroup -= sourceRows;
@@ -4083,7 +4083,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
     /**
      * Decodes one stored two-phase batch's projection columns and transfers compacted predicate
-     * blocks into a window for {@link FilledPageGather}. {@code emitCount} is the number of survivors to keep (LIMIT may be smaller than
+     * blocks. {@code emitCount} is the number of survivors to keep (LIMIT may be smaller than
      * the stored survivor count). Does not update {@link #rowsRemainingInGroup}, {@link #rowBudget},
      * or counters — the fill loop owns that bookkeeping.
      *
@@ -4092,7 +4092,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * {@code predicateBlocks[col]} the instant we hand the reference off to {@code blocks[col]},
      * so the catch never double-closes a transferred Block.
      */
-    private FilledPageGather.Window materializeTwoPhaseStoredBatch(int firstRowOfBatchInRG, int emitCount) {
+    private Block[] materializeTwoPhaseStoredBatch(int firstRowOfBatchInRG, int emitCount) {
         TwoPhaseRowGroup state = twoPhase;
         int sourceRows = state.currentSourceRows();
         int survivorCount = state.currentSurvivorCount();
@@ -4111,8 +4111,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         // when the catch closed both arrays — observed as the production crash on q23 with a
         // selective LIKE filter.
         Block[] blocks = new Block[attributes.size()];
-        // Projection columns held as the runs of a sparse decode; see PageColumnReader#readSparseRuns.
-        Block[][] runs = null;
         boolean budgetExhaustsBatch = emitCount < survivorCount;
         try {
             if (budgetExhaustsBatch) {
@@ -4175,9 +4173,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                         blocks[col] = fullBlock;
                     }
                 } else if (pageColumnReaders != null && pageColumnReaders[col] != null) {
-                    // Keep the runs: joining them here would copy survivors the page gather copies again.
-                    Block[] colRuns = pageColumnReaders[col].readSparseRuns(sourceRows, blockFactory, survivorPositions, emitCount);
-                    runs = holdSparseRuns(blocks, runs, col, colRuns);
+                    blocks[col] = pageColumnReaders[col].readBatchSparse(sourceRows, blockFactory, survivorPositions, emitCount);
                 } else {
                     Block fullBlock = readColumnBlockNoCleanup(col, info, sourceRows);
                     blocks[col] = filterBlockClosingOnFailure(fullBlock, survivorPositions, emitCount);
@@ -4192,12 +4188,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             // telemetry) classify it correctly.
             ParquetReadFailures.closePreservingCause(e, blocks);
             ParquetReadFailures.closePreservingCause(e, predicateBlocks);
-            closeRuns(e, runs);
             throw e;
         } catch (RuntimeException e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             ParquetReadFailures.closePreservingCause(e, predicateBlocks);
-            closeRuns(e, runs);
             throw ParquetReadFailures.wrap(
                 e,
                 "Failed to emit two-phase Page at row group ["
@@ -4209,7 +4203,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     + "]"
             );
         }
-        return FilledPageGather.Window.of(blocks, runs, emitCount, null, null);
+        return blocks;
     }
 
     /**
@@ -4227,28 +4221,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             }
             if (pageColumnReaders[col] != null) {
                 pageColumnReaders[col].skipRows(rows);
-            }
-        }
-    }
-
-    /**
-     * Stores the result of {@link PageColumnReader#readSparseRuns} for column {@code col} in
-     * {@code runs[col]}, even a single block, so {@link FilledPageGather} knows it came from a sparse
-     * decode and applies the density gate to it. Allocates {@code runs} on first use and returns it.
-     */
-    @Nullable
-    private static Block[][] holdSparseRuns(Block[] blocks, @Nullable Block[][] runs, int col, Block[] colRuns) {
-        Block[][] held = runs == null ? new Block[blocks.length][] : runs;
-        held[col] = colRuns;
-        return held;
-    }
-
-    private static void closeRuns(Exception cause, @Nullable Block[][] runs) {
-        if (runs != null) {
-            for (Block[] colRuns : runs) {
-                if (colRuns != null) {
-                    ParquetReadFailures.closePreservingCause(cause, colRuns);
-                }
             }
         }
     }
@@ -4396,6 +4368,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 if (rgDone) {
                     return null;
                 }
+                // A selective filter can decode a whole row group here without emitting a page.
+                throwIfCancelled();
                 int budgetRoom = rowBudget == FormatReader.NO_LIMIT ? Integer.MAX_VALUE : rowBudget - accRows;
                 if (budgetRoom <= 0) {
                     return accRows > 0 ? finishFilledPage(acc, accRows) : null;
@@ -4432,6 +4406,17 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         } catch (RuntimeException e) {
             Releasables.closeExpectNoException(acc);
             throw e;
+        }
+    }
+
+    /**
+     * Polls the ambient cancellation signal between decode windows, so a hard cancel does not wait
+     * for a fill loop that finds few or no survivors to work through the rest of the row group.
+     * The windows accumulated so far are released by the caller's cleanup.
+     */
+    private static void throwIfCancelled() {
+        if (StorageRetryCancellation.isCancelled()) {
+            throw new TaskCancelledException("ES|QL Parquet read cancelled");
         }
     }
 
@@ -4487,15 +4472,18 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * the prefix of survivors that still fit {@code maxEmit} (remaining LIMIT). fail_fast
      * declared-type coercion must not see later matching rows that LIMIT would drop.
      *
+     * <p>Projection columns with a page reader are bulk-decoded and filtered to the survivors
+     * ({@link PageColumnReader#readBatchFiltered}), and a declared-type cast runs on the survivors
+     * only, so under {@code fail_fast} a value the filter rejects never fails the read. Bulk decode
+     * beats decoding each run of consecutive survivors separately unless survivors are very rare.
+     * LIST columns and columns without a page reader are still cast over the whole window before
+     * the filter, so for them a rejected value can still fail the read or warn.
+     *
      * <p>With {@code holdUncompacted}, single-valued predicate columns (always decoded at full
      * source width to evaluate the filter) are not compacted here: the window keeps them with the
      * survivor positions and {@link FilledPageGather} copies the survivors once, at page build.
-     * Projection columns with a page reader are always kept as the runs of their sparse decode
-     * ({@link PageColumnReader#readSparseRuns}) for the same reason. Known cost: a run block is held
-     * per run (one per survivor under a filter whose survivors are never adjacent) until the page is
-     * built; that is bounded by the page's rows and charged to the breaker. LIST columns, predicate
-     * or projection (no page reader), are still compacted on arrival: they can be arbitrarily wide
-     * per row, which the row-based hold cap does not bound.
+     * LIST columns, predicate or projection (no page reader), are still compacted on arrival: they
+     * can be arbitrarily wide per row, which the row-based hold cap does not bound.
      */
     private FilledPageGather.Window nextWithLateMaterialization(
         int rowsToRead,
@@ -4504,8 +4492,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         boolean holdUncompacted
     ) {
         Block[] blocks = new Block[attributes.size()];
-        // Projection columns held as the runs of a sparse decode; see PageColumnReader#readSparseRuns.
-        Block[][] runs = null;
         boolean[] uncompacted = null;
         try {
             // Phase 1: decode predicate columns
@@ -4605,9 +4591,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 } else if (positions == null) {
                     blocks[col] = readColumnBlockNoCleanup(col, info, rowsToRead);
                 } else if (pageColumnReaders != null && pageColumnReaders[col] != null) {
-                    // Keep the runs: joining them here would copy survivors the page gather copies again.
-                    Block[] colRuns = pageColumnReaders[col].readSparseRuns(rowsToRead, blockFactory, positions, survivorCount);
-                    runs = holdSparseRuns(blocks, runs, col, colRuns);
+                    // Bulk decode then filter; a declared-type cast runs on the survivors only.
+                    blocks[col] = pageColumnReaders[col].readBatchFiltered(rowsToRead, blockFactory, positions, survivorCount);
                 } else {
                     Block fullBlock = readColumnBlockNoCleanup(col, info, rowsToRead);
                     blocks[col] = filterBlockClosingOnFailure(fullBlock, positions, survivorCount);
@@ -4616,19 +4601,19 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
             // Fill any remaining null slots
             for (int col = 0; col < columnInfos.length; col++) {
-                if (blocks[col] == null && (runs == null || runs[col] == null)) {
+                if (blocks[col] == null) {
                     blocks[col] = blockFactory.newConstantNullBlock(survivorCount);
                 }
             }
 
-            return FilledPageGather.Window.of(blocks, runs, survivorCount, anyHeld ? positions : null, uncompacted);
+            return anyHeld
+                ? FilledPageGather.Window.withUncompacted(blocks, survivorCount, positions, uncompacted)
+                : FilledPageGather.Window.compacted(blocks, survivorCount);
         } catch (CircuitBreakingException e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
-            closeRuns(e, runs);
             throw e;
         } catch (Exception e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
-            closeRuns(e, runs);
             throw ParquetReadFailures.wrap(
                 e,
                 "Failed to create late-materialized Page at row group ["

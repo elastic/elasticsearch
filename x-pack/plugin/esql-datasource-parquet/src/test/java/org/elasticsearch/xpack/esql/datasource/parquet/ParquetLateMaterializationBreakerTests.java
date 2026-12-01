@@ -375,8 +375,8 @@ public class ParquetLateMaterializationBreakerTests extends ESTestCase {
 
     /**
      * {@code 2 * ROWS} rows, one {@code url} match in 20, plus a {@code tags} LIST column (no page
-     * reader: decoded at full width, compacted per window) and a {@code counter} column (sparse
-     * page-reader decode). Eight windows of about 51 survivors fill one page at the row-group end.
+     * reader: decoded at full width, compacted per window) and a {@code counter} column (page
+     * reader: decoded at full width, then filtered). Eight windows of about 51 survivors fill one page at the row-group end.
      */
     private byte[] spreadMatchFileWithListColumn() throws IOException {
         MessageType schema = Types.buildMessage()

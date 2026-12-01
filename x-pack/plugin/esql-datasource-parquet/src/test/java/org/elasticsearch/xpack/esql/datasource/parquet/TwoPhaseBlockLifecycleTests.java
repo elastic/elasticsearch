@@ -428,6 +428,7 @@ public class TwoPhaseBlockLifecycleTests extends ESTestCase {
             });
             assertThat("expected the synthetic trip", thrown.getMessage(), org.hamcrest.Matchers.containsString("synthetic"));
             assertTrue("breaker must have actually fired", breaker.tripped());
+            assertTrue("the trip must land on the projection (label) decode", trippedIn(thrown, "readBytesBatch"));
         }
 
         assertEquals("breaker must return to zero — pre-fix double-close masked the breaker error", 0L, breaker.getUsed());
@@ -478,6 +479,7 @@ public class TwoPhaseBlockLifecycleTests extends ESTestCase {
             });
             assertThat("expected the synthetic trip", thrown.getMessage(), org.hamcrest.Matchers.containsString("synthetic"));
             assertTrue("breaker must have actually fired", breaker.tripped());
+            assertTrue("the trip must land in the window decode, not row-group I/O", trippedIn(thrown, "nextWithLateMaterialization"));
         }
 
         assertEquals("breaker must return to zero — pre-fix double-close masked the breaker error", 0L, breaker.getUsed());
@@ -610,14 +612,27 @@ public class TwoPhaseBlockLifecycleTests extends ESTestCase {
         }
     }
 
+    /** True when {@code e} was thrown from inside a method named {@code method}. */
+    private static boolean trippedIn(Exception e, String method) {
+        for (StackTraceElement frame : e.getStackTrace()) {
+            if (frame.getMethodName().equals(method)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * {@link LimitedBreaker} that fires after the test arms it, skipping the first
-     * {@code skipCount} positive-delta allocations. With skip=1 it allows the first block
+     * {@code skipCount} block allocations. With skip=1 it allows the first block
      * allocation (e.g. the first predicate column) and trips on the second — ensuring the
      * first slot is non-null when the exception fires, which is the precondition for the
-     * double-close scenario this class tests.
+     * double-close scenario this class tests. Only {@link BlockFactory} charges count: row-group
+     * I/O buffers charged after arming (a late-mat {@code hasNext()} opens the group) would
+     * otherwise use up the countdown and trip before any block is stored.
      */
     private static final class CountdownArmedTripBreaker extends LimitedBreaker {
+        private static final String BLOCK_FACTORY_LABEL = "<esql_block_factory>";
         private final long limitBytes;
         private int skipAfterArm = -1;
         private boolean tripped = false;
@@ -637,7 +652,7 @@ public class TwoPhaseBlockLifecycleTests extends ESTestCase {
 
         @Override
         public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
-            if (skipAfterArm >= 0 && bytes > 0 && tripped == false) {
+            if (skipAfterArm >= 0 && bytes > 0 && tripped == false && BLOCK_FACTORY_LABEL.equals(label)) {
                 if (skipAfterArm > 0) {
                     skipAfterArm--;
                     super.addEstimateBytesAndMaybeBreak(bytes, label);

@@ -21,7 +21,9 @@ import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
@@ -32,6 +34,7 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -39,6 +42,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
@@ -64,6 +68,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -390,7 +396,7 @@ public class OptimizedParquetReaderTests extends ESTestCase {
         ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(pushedExprs);
 
         StorageObject storageObject = createStorageObject(parquetData);
-        List<Page> pages = readAllPages(reader, storageObject);
+        List<Page> pages = collectPagesStrict(reader.read(storageObject, FormatReadContext.of(null, 1024)));
 
         int totalRows = pages.stream().mapToInt(Page::getPositionCount).sum();
         assertThat("all rows should be eliminated", totalRows, equalTo(0));
@@ -1063,11 +1069,63 @@ public class OptimizedParquetReaderTests extends ESTestCase {
     }
 
     /**
+     * A hard cancel must be observed between late-materialization decode windows: a fill that finds
+     * few survivors would otherwise decode the rest of the row group before returning. The signal
+     * turns true on the fourth poll after the first page, so three one-survivor windows are already
+     * accumulated (held at full source width) when the fill throws, and must be released.
+     */
+    public void testLateMaterializationFillObservesCancellationBetweenWindows() throws Exception {
+        int batchSize = 100;
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("keep")
+            .named("fill_cancel");
+        // The first window's 60 survivors make a page on their own; every later window has one
+        // survivor, so the next page needs many windows.
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> groups = new ArrayList<>(5_000);
+            for (int i = 0; i < 5_000; i++) {
+                groups.add(factory.newGroup().append("id", (long) i).append("keep", i < 60 || i % 100 == 0 ? 1L : 0L));
+            }
+            return groups;
+        });
+        ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null))
+        );
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(64));
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        ParquetFormatReader reader = new ParquetFormatReader(trackingFactory, true).withPushedFilter(pushed);
+        AtomicBoolean armed = new AtomicBoolean();
+        AtomicInteger pollsAfterArming = new AtomicInteger();
+        StorageRetryCancellation.runWithCancellation(() -> armed.get() && pollsAfterArming.incrementAndGet() > 3, () -> {
+            try (
+                CloseableIterator<Page> iter = reader.read(
+                    createStorageObject(parquetData),
+                    FormatReadContext.builder().batchSize(batchSize).build()
+                )
+            ) {
+                Page page = iter.next();
+                try {
+                    assertThat(page.getPositionCount(), equalTo(60));
+                } finally {
+                    page.releaseBlocks();
+                }
+                armed.set(true);
+                expectThrows(TaskCancelledException.class, iter::hasNext);
+                assertThat("cancelled on the fourth window, after three were accumulated", pollsAfterArming.get(), equalTo(4));
+            }
+        });
+        assertThat("cancelled fill must release what it decoded", breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
      * After LIMIT fills from a prefix of a still-open row group, a second {@code next()}
-     * without {@code hasNext()} must throw {@link NoSuchElementException} rather than spin.
-     * Capping projection to {@code maxEmit} makes {@code pastLimit} ({@code newRows > budgetRoom})
-     * unreachable, so {@code rowsRemainingInGroup} stays positive and {@code next()} never
-     * consults {@code hasNext()}.
+     * without {@code hasNext()} must throw {@link NoSuchElementException} rather than spin:
+     * LIMIT caps the window decode to the remaining budget, and the source rows it leaves unread
+     * must not look like buffered data.
      */
     public void testLateMaterializationNextAfterLimitThrowsRatherThanHangs() throws Exception {
         int batchSize = 100;

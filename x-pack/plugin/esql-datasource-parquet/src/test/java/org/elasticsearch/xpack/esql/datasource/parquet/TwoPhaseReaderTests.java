@@ -71,6 +71,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
@@ -211,8 +212,48 @@ public class TwoPhaseReaderTests extends ESTestCase {
     }
 
     public void testTwoPhaseLimitCountsSurvivorsNotSourceRows() throws Exception {
-        int totalRows = 20_000;
-        int batchSize = 1000;
+        List<Page> pages = readAllPages(
+            new ParquetFormatReader(blockFactory, true).withPushedFilter(keepEqualsOne()),
+            new CountingStorageObject(everyHundredthRowFile(), true),
+            FormatReadContext.builder().batchSize(1000).rowLimit(10).build()
+        );
+        try {
+            int total = pages.stream().mapToInt(Page::getPositionCount).sum();
+            assertThat("LIMIT caps emitted survivors", total, equalTo(10));
+            assertThat("selective LIMIT must not emit one page per source window", pages.size(), lessThanOrEqualTo(2));
+        } finally {
+            pages.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
+     * The first stored batch's 10 survivors exactly fill LIMIT 10 while more batches remain in the
+     * row group. A second {@code next()} without {@code hasNext()} must throw
+     * {@link NoSuchElementException} rather than spin on the source rows LIMIT left unread.
+     */
+    public void testTwoPhaseNextAfterExactLimitThrowsRatherThanHangs() throws Exception {
+        try (
+            CloseableIterator<Page> it = new ParquetFormatReader(blockFactory, true).withPushedFilter(keepEqualsOne())
+                .read(
+                    new CountingStorageObject(everyHundredthRowFile(), true),
+                    FormatReadContext.builder().batchSize(1000).rowLimit(10).build()
+                )
+        ) {
+            Page page = it.next();
+            try {
+                assertThat(page.getPositionCount(), equalTo(10));
+            } finally {
+                page.releaseBlocks();
+            }
+            expectThrows(NoSuchElementException.class, it::next);
+        }
+    }
+
+    /**
+     * 20,000 rows in one row group, {@code keep == 1} on every hundredth row, and a fat
+     * {@code label} projection so a native-async read takes the two-phase path.
+     */
+    private byte[] everyHundredthRowFile() throws IOException {
         MessageType schema = Types.buildMessage()
             .required(PrimitiveType.PrimitiveTypeName.INT64)
             .named("id")
@@ -222,29 +263,20 @@ public class TwoPhaseReaderTests extends ESTestCase {
             .as(LogicalTypeAnnotation.stringType())
             .named("label")
             .named("two_phase_limit");
-        byte[] parquetData = buildParquetWithLayout(schema, totalRows, 64L * 1024 * 1024, 1024, i -> {
+        return buildParquetWithLayout(schema, 20_000, 64L * 1024 * 1024, 1024, i -> {
             SimpleGroupFactory factory = new SimpleGroupFactory(schema);
             return factory.newGroup()
                 .append("id", (long) i)
                 .append("keep", i % 100 == 0 ? 1L : 0L)
                 .append("label", repeat('x', 256) + "_" + i);
         });
+    }
+
+    private static ParquetPushedExpressions keepEqualsOne() {
         ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
-        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+        return new ParquetPushedExpressions(
             List.of(new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null))
         );
-        List<Page> pages = readAllPages(
-            new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
-            new CountingStorageObject(parquetData, true),
-            FormatReadContext.builder().batchSize(batchSize).rowLimit(10).build()
-        );
-        try {
-            int total = pages.stream().mapToInt(Page::getPositionCount).sum();
-            assertThat("LIMIT caps emitted survivors", total, equalTo(10));
-            assertThat("selective LIMIT must not emit one page per source window", pages.size(), lessThanOrEqualTo(2));
-        } finally {
-            pages.forEach(Page::releaseBlocks);
-        }
     }
 
     public void testSinglePhaseFilteredReadMatchesWhenInitialPrefetchFails() throws Exception {
@@ -2005,12 +2037,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
         try (CloseableIterator<Page> it = reader.read(obj, ctx)) {
             List<Page> pages = new ArrayList<>();
             while (it.hasNext()) {
-                Page page = it.next();
-                if (page.getPositionCount() == 0) {
-                    page.releaseBlocks();
-                    continue;
-                }
-                pages.add(page);
+                pages.add(it.next());
             }
             return pages;
         }

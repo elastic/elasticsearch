@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.wildcard.mapper;
 
 import org.apache.lucene.util.Accountable;
-import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.settings.Settings;
@@ -29,6 +28,9 @@ import java.util.concurrent.atomic.LongAdder;
  * Cache for the automata that wildcard-field queries build from their source parameters. The percolator builds
  * every candidate's query again for every request, so without it the same patterns are compiled over and over. Any other
  * workload that repeats wildcard, regexp or fuzzy clauses benefits too.
+ * <p>
+ * Only automata built under a circuit breaker use the cache. Builds without one (index-time contexts such as percolator
+ * registration) skip the construction limits that apply under a breaker, so they neither use the cache nor fill it.
  * <p>
  * Keys are records holding every input that determines the value, and never depend on the field or the index. Values are
  * immutable ({@link org.apache.lucene.util.automaton.ByteRunAutomaton} or {@link Boolean}). Callers insert only after a
@@ -61,12 +63,6 @@ public final class WildcardAutomatonCache {
 
     /** Key for the "regexp matches everything" check in {@link WildcardFieldMapper.WildcardFieldType#regexpQuery}. */
     record RegexpMatchesAll(String pattern, int syntaxFlags, int matchFlags, int maxDeterminizedStates) {}
-
-    /**
-     * Wraps the key of a value that was built without a circuit breaker (index-time contexts such as percolator registration). It
-     * skips the breaker-guarded construction limits, so it must never be handed to a search that has a breaker.
-     */
-    private record Unguarded(Object key) {}
 
     /** Key for a fuzzy query's Levenshtein automaton: exactly the inputs of {@code FuzzyQuery#getAutomata}. */
     record Fuzzy(String term, int maxEdits, int prefixLength, boolean transpositions) {}
@@ -104,14 +100,6 @@ public final class WildcardAutomatonCache {
     /** Logs the cache's stats at DEBUG level periodically. */
     public void scheduleStatsLogging(ThreadPool threadPool) {
         threadPool.scheduleWithFixedDelay(this::logStats, STATS_LOG_INTERVAL, threadPool.generic());
-    }
-
-    /**
-     * The cache key for {@code key} built under {@code breaker}. Values built without a breaker get their own namespace, so that a
-     * search that has a breaker only reuses values that were built under the breaker's limits.
-     */
-    static Object key(Object key, @Nullable CircuitBreaker breaker) {
-        return breaker == null ? new Unguarded(key) : key;
     }
 
     /** Returns the value cached for {@code key}, or null on a miss or when {@code cache} is null (the cache is off). */

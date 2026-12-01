@@ -464,14 +464,12 @@ public class WildcardFieldMapper extends FieldMapper {
         }
 
         private boolean regexpMatchesAll(String value, int syntaxFlags, int matchFlags, int maxDeterminizedStates, CircuitBreaker breaker) {
-            WildcardAutomatonCache cache = cache();
+            // without a breaker the check skips the construction limits of a search, so it must not enter or come from the cache
+            WildcardAutomatonCache cache = breaker == null ? null : cache();
             if (cache == null) {
                 return computeRegexpMatchesAll(value, syntaxFlags, matchFlags, maxDeterminizedStates, breaker);
             }
-            Object key = WildcardAutomatonCache.key(
-                new WildcardAutomatonCache.RegexpMatchesAll(value, syntaxFlags, matchFlags, maxDeterminizedStates),
-                breaker
-            );
+            Object key = new WildcardAutomatonCache.RegexpMatchesAll(value, syntaxFlags, matchFlags, maxDeterminizedStates);
             Boolean cached = WildcardAutomatonCache.get(cache, key);
             if (cached != null) {
                 return cached;

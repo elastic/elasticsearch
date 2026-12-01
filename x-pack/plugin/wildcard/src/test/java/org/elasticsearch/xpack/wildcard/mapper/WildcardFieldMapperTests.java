@@ -66,6 +66,7 @@ import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.common.lucene.search.SharedAutomaton;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.Fuzziness;
@@ -133,15 +134,22 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 public class WildcardFieldMapperTests extends MapperTestCase {
 
+    @SuppressWarnings("unchecked")
     static SearchExecutionContext createMockSearchExecutionContext(boolean allowExpensiveQueries, IndexVersion version) {
         SearchExecutionContext searchExecutionContext = mock(SearchExecutionContext.class);
         when(searchExecutionContext.allowExpensiveQueries()).thenReturn(allowExpensiveQueries);
         when(searchExecutionContext.indexVersionCreated()).thenReturn(version);
+        // like the context of a search, which has a circuit breaker and builds the automata that fields share per request
+        when(searchExecutionContext.getCircuitBreaker()).thenReturn(NoopCircuitBreaker.INSTANCE);
+        when(searchExecutionContext.computeAutomatonIfAbsent(any(), any())).thenAnswer(
+            invocation -> ((Supplier<SharedAutomaton>) invocation.getArgument(1)).get()
+        );
         return searchExecutionContext;
     }
 

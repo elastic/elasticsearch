@@ -340,7 +340,14 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
             @Nullable CircuitBreaker breaker,
             @Nullable WildcardAutomatonCache cache
         ) {
-            this(approximation, field, automatonProvider, automatonProvider.getAutomaton(field, breaker, cache), arrayOrder);
+            // without a breaker the automaton skips the construction limits of a search, so it must not enter or come from the cache
+            this(
+                approximation,
+                field,
+                automatonProvider,
+                automatonProvider.getAutomaton(field, breaker, breaker == null ? null : cache),
+                arrayOrder
+            );
         }
 
         private BinaryDvConfirmedAutomatonQuery(
@@ -471,14 +478,13 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
         @Override
         public ByteRunAutomaton getAutomaton(String field, @Nullable CircuitBreaker breaker, @Nullable WildcardAutomatonCache cache) {
             // the automaton does not depend on the field, so this record is the complete cache key
-            Object key = WildcardAutomatonCache.key(this, breaker);
-            ByteRunAutomaton cached = WildcardAutomatonCache.get(cache, key);
+            ByteRunAutomaton cached = WildcardAutomatonCache.get(cache, this);
             if (cached != null) {
                 return cached;
             }
             try {
                 Term term = new Term(field, matchPattern);
-                return WildcardAutomatonCache.put(cache, key, AutomatonQueries.toWildcardByteRunAutomaton(term, caseInsensitive, breaker));
+                return WildcardAutomatonCache.put(cache, this, AutomatonQueries.toWildcardByteRunAutomaton(term, caseInsensitive, breaker));
             } catch (TooComplexToDeterminizeException e) {
                 throw new IllegalArgumentException("Pattern was too complex to determinize", e);
             }
@@ -490,15 +496,14 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
             AutomatonProvider {
         @Override
         public ByteRunAutomaton getAutomaton(String field, @Nullable CircuitBreaker breaker, @Nullable WildcardAutomatonCache cache) {
-            Object key = WildcardAutomatonCache.key(this, breaker);
-            ByteRunAutomaton cached = WildcardAutomatonCache.get(cache, key);
+            ByteRunAutomaton cached = WildcardAutomatonCache.get(cache, this);
             if (cached != null) {
                 return cached;
             }
             try {
                 return WildcardAutomatonCache.put(
                     cache,
-                    key,
+                    this,
                     AutomatonQueries.toRegexpByteRunAutomaton(field, value, syntaxFlags, matchFlags, maxDeterminizedStates, breaker)
                 );
             } catch (TooComplexToDeterminizeException e) {

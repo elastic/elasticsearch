@@ -332,11 +332,11 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
 
     /**
      * Selective fill gathers several {@code batchSize} windows of a dictionary-encoded projection
-     * column into one page. Each window decodes its own dictionary vector here, and the gather
-     * compares dictionaries by identity only, so the values are copied; they must still be correct.
-     * {@link FilledPageGatherTests} covers keeping ordinals over one shared dictionary instance.
+     * column into one page. Every window's ordinal block shares the column chunk's one dictionary
+     * vector, so the filled page must stay an {@link OrdinalBytesRefBlock} over that vector, with
+     * correct values.
      */
-    public void testSelectiveFillKeywordValuesAcrossWindows() throws IOException {
+    public void testSelectiveFillKeepsOrdinalBytesRefBlock() throws IOException {
         int numRows = 20_000;
         int dictSize = 64;
         Types.MessageTypeBuilder schemaBuilder = Types.buildMessage();
@@ -354,6 +354,7 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
         Expression filter = new GreaterThanOrEqual(Source.EMPTY, idAttr, new Literal(Source.EMPTY, 0L, DataType.LONG), null);
         ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(filter));
         int total = 0;
+        int multiWindowPages = 0;
         BytesRef scratch = new BytesRef();
         try (
             CloseableIterator<Page> iter = new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed)
@@ -364,6 +365,11 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
                 try {
                     LongBlock ids = page.getBlock(0);
                     BytesRefBlock names = page.getBlock(1);
+                    assertNotNull("filled page must keep ordinals", names.asOrdinals());
+                    if (page.getPositionCount() > 20) {
+                        // More than one window's 20 survivors: the page was gathered from several windows.
+                        multiWindowPages++;
+                    }
                     for (int p = 0; p < page.getPositionCount(); p++) {
                         long id = ids.getLong(ids.getFirstValueIndex(p));
                         assertEquals(new BytesRef("v_" + (id % dictSize)), names.getBytesRef(names.getFirstValueIndex(p), scratch));
@@ -375,6 +381,7 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
             }
         }
         assertEquals(numRows / 1000 * 20, total);
+        assertTrue("expected pages gathered from several windows", multiWindowPages > 0);
     }
 
     public void testUniqueStringsRemainCorrectAcrossPages() throws IOException {

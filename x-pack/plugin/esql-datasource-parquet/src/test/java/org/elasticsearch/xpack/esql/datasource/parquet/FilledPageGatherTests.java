@@ -195,23 +195,23 @@ public class FilledPageGatherTests extends ESTestCase {
         result.close();
     }
 
-    /** Dense over one dictionary instance: only ordinals are copied and the dictionary is shared. */
-    public void testOrdinalsKeptWhenDenseOverSameDictionary() {
+    /** One dictionary instance: only ordinals are copied and the dictionary is shared. */
+    public void testOrdinalsKeptOverSameDictionary() {
         BytesRefVector dictionary = dictionary("x", "y");
         dictionary.incRef();
         Block first = ordinals(dictionary, 0, 1, 0, 1, 0, 1, 0, 1);
         Block second = ordinals(dictionary, 1, 0, 1, 1);
         List<FilledPageGather.Window> windows = List.of(
-            uncompacted(first, 6, 0, 1, 2, 3, 4, 5),
+            uncompacted(first, 4, 1, 3, 4, 7),
             FilledPageGather.Window.compacted(new Block[] { second }, 4)
         );
         blockFactory.bytesRefBuilders = 0;
-        Block result = FilledPageGather.gatherColumn(windows, 0, 10, blockFactory);
+        Block result = FilledPageGather.gatherColumn(windows, 0, 8, blockFactory);
         OrdinalBytesRefBlock ordinal = ((BytesRefBlock) result).asOrdinals();
-        assertNotNull("dense windows over one dictionary must stay ordinal", ordinal);
+        assertNotNull("windows over one dictionary must stay ordinal", ordinal);
         assertThat(ordinal.getDictionaryVector(), sameInstance(dictionary));
         assertThat("no values copied", blockFactory.bytesRefBuilders, equalTo(0));
-        assertStrings(result, "x", "y", "x", "y", "x", "y", "y", "x", "y", "y");
+        assertStrings(result, "y", "y", "x", "y", "y", "x", "y", "y");
         result.close();
     }
 
@@ -232,7 +232,8 @@ public class FilledPageGatherTests extends ESTestCase {
         result.close();
     }
 
-    public void testOrdinalsCopiedWhenSparse() {
+    /** No density gate: a page sparse over the dictionary still copies only ordinals. */
+    public void testOrdinalsKeptWhenSparse() {
         String[] entries = new String[64];
         for (int i = 0; i < entries.length; i++) {
             entries[i] = "v" + i;
@@ -245,8 +246,12 @@ public class FilledPageGatherTests extends ESTestCase {
             uncompacted(first, 2, 1, 3),
             FilledPageGather.Window.compacted(new Block[] { second }, 2)
         );
+        blockFactory.bytesRefBuilders = 0;
         Block result = FilledPageGather.gatherColumn(windows, 0, 4, blockFactory);
-        assertThat("sparse over the dictionary: copy values", ((BytesRefBlock) result).asOrdinals(), nullValue());
+        OrdinalBytesRefBlock ordinal = ((BytesRefBlock) result).asOrdinals();
+        assertNotNull("sparse windows over one dictionary stay ordinal", ordinal);
+        assertThat(ordinal.getDictionaryVector(), sameInstance(dictionary));
+        assertThat("no values copied", blockFactory.bytesRefBuilders, equalTo(0));
         assertStrings(result, "v9", "v63", "v1", "v2");
         result.close();
     }

@@ -347,9 +347,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * Late-mat fill keeps at most this many {@code batchSize} windows' worth of source rows of one
      * page at full source width, so predicate columns are gathered once rather than compacted per
      * window and copied again. With 4 a page is fully gathered once whenever at least 1/8 of the
-     * source rows survive; below that the extra windows are compacted on arrival. Only predicate
-     * columns are held this way, so the held memory is about 4 unfiltered pages of predicate
-     * columns.
+     * source rows survive; below that the extra windows are compacted on arrival. Only
+     * single-valued predicate columns are held this way (LIST columns are always compacted on
+     * arrival), so the held memory is about 4 unfiltered pages of those columns. The cap counts
+     * rows, not bytes: a wide BYTES_REF predicate column (long plain strings) may hold up to
+     * {@code 4 * batchSize} source rows of values per page.
      */
     static final int MAX_UNCOMPACTED_FILL_WINDOWS = 4;
     /**
@@ -4443,11 +4445,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * the prefix of survivors that still fit {@code maxEmit} (remaining LIMIT). fail_fast
      * declared-type coercion must not see later matching rows that LIMIT would drop.
      *
-     * <p>With {@code holdUncompacted}, predicate columns (always decoded at full source width to
-     * evaluate the filter) are not compacted here: the window keeps them with the survivor
-     * positions and {@link FilledPageGather} copies the survivors once, at page build. Projection
-     * columns without a page reader (LIST) are still compacted on arrival: they can be arbitrarily
-     * wide per row, which the row-based hold cap does not bound.
+     * <p>With {@code holdUncompacted}, single-valued predicate columns (always decoded at full
+     * source width to evaluate the filter) are not compacted here: the window keeps them with the
+     * survivor positions and {@link FilledPageGather} copies the survivors once, at page build.
+     * LIST columns, predicate or projection (no page reader), are still compacted on arrival: they
+     * can be arbitrarily wide per row, which the row-based hold cap does not bound.
      */
     private FilledPageGather.Window nextWithLateMaterialization(
         int rowsToRead,
@@ -4505,14 +4507,19 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 survivorCount = emitCount;
             }
             boolean gatherLater = holdUncompacted && positions != null && survivorCount > 0;
-            if (gatherLater) {
-                uncompacted = new boolean[blocks.length];
-            }
+            boolean anyHeld = false;
             if (positions != null) {
                 for (int col = 0; col < columnInfos.length; col++) {
                     if (isPredicateColumn[col] && blocks[col] != null) {
-                        if (gatherLater) {
+                        // A LIST predicate column can be arbitrarily wide per row; the row-based
+                        // hold cap does not bound it, so compact it now like LIST projections.
+                        ColumnInfo info = columnInfos[col];
+                        if (gatherLater && (info == null || info.maxRepLevel() == 0)) {
+                            if (uncompacted == null) {
+                                uncompacted = new boolean[blocks.length];
+                            }
                             uncompacted[col] = true;
+                            anyHeld = true;
                         } else {
                             blocks[col] = PageColumnReader.filterBlock(blocks[col], positions, survivorCount, blockFactory);
                         }
@@ -4564,7 +4571,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
             }
 
-            return gatherLater
+            return anyHeld
                 ? FilledPageGather.Window.withUncompacted(blocks, survivorCount, positions, uncompacted)
                 : FilledPageGather.Window.compacted(blocks, survivorCount);
         } catch (CircuitBreakingException e) {

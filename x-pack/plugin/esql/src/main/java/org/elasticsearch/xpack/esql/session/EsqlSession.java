@@ -229,6 +229,7 @@ import java.util.function.Consumer;
 
 import static java.util.stream.Collectors.toSet;
 import static org.elasticsearch.xpack.esql.session.SessionUtils.fromPagesBelowSize;
+import static org.elasticsearch.xpack.esql.session.SessionUtils.sendableBlockFactory;
 
 /**
  * Combines all components necessary for the coordinating node to plan and execute an ESQL query,
@@ -1690,7 +1691,7 @@ public class EsqlSession {
                 AtomicReference<Page> localRelationPage = new AtomicReference<>();
                 subPlanAndCallback = new SubPlanAndCallback(subPlans.subPlan(), result -> {
                     // The join may run on the data nodes, so its build side's data is sent along with it.
-                    LocalRelation resultWrapper = resultToPlan(subPlans.subPlan().source(), result, sendableBlockFactory());
+                    LocalRelation resultWrapper = resultToPlan(subPlans.subPlan().source(), result, sendableBlockFactory(blockFactory));
                     localRelationPage.set(resultWrapper.supplier().get());
                     subPlansResults.add(resultWrapper);
                     return HashJoin.newMainPlan(mainPlan, subPlans, resultWrapper);
@@ -1949,20 +1950,6 @@ public class EsqlSession {
         // this page, and building a hash join table from it changes its ref counts.
         page.allowPassingToDifferentDriver();
         return new LocalRelation(planSource, schema, LocalSupplier.of(page));
-    }
-
-    /**
-     * A factory for blocks sent to other nodes in a plan: it never builds blocks backed by big arrays, which a plan read from the wire
-     * can't hold, since nothing closes them (see {@code PlanStreamInput#readCachedBlock}).
-     */
-    private BlockFactory sendableBlockFactory() {
-        BlockFactory parent = blockFactory.parent();
-        return BlockFactory.builder(parent.bigArrays())
-            .breaker(parent.breaker())
-            .maxPrimitiveArraySize(Integer.MAX_VALUE)
-            .bytesRefRamOverestimateThreshold(parent.bytesRefRamOverestimateThreshold())
-            .bytesRefRamOverestimateFactor(parent.bytesRefRamOverestimateFactor())
-            .build();
     }
 
     /**

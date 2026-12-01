@@ -7,19 +7,38 @@
 
 package org.elasticsearch.xpack.esql.plan.logical.join;
 
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.LongBigArrayBlock;
+import org.elasticsearch.compute.data.LongBigArrayVector;
+import org.elasticsearch.compute.data.LongVector;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractLogicalPlanSerializationTests;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelationSerializationTests;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
+import org.elasticsearch.xpack.esql.session.SessionUtils;
 
 import java.io.IOException;
 import java.util.List;
 
 import static org.elasticsearch.xpack.esql.plan.logical.EsRelationSerializationTests.randomEsRelation;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 
 public class HashJoinSerializationTests extends AbstractLogicalPlanSerializationTests<HashJoin> {
     private static final List<HashJoin.Kind> ESQL_KINDS = List.of(HashJoin.Kind.ESQL_LEFT_OUTER_JOIN, HashJoin.Kind.ESQL_INNER_JOIN);
@@ -81,6 +100,61 @@ public class HashJoinSerializationTests extends AbstractLogicalPlanSerialization
         );
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> copyInstance(hashJoin));
         assertThat(e.getMessage(), containsString("a hash join that runs on the coordinator is not sent to other nodes"));
+    }
+
+    /**
+     * A build side over {@link BlockFactory#DEFAULT_MAX_BLOCK_PRIMITIVE_ARRAY_SIZE} would be backed by big arrays if built with the
+     * query's block factory, and a plan read from the wire can't hold those since nothing closes them.
+     */
+    public void testLargeBuildSideRoundTripsWithoutBigArrays() throws IOException {
+        BlockFactory queryFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
+            .breaker(new NoopCircuitBreaker(CircuitBreaker.REQUEST))
+            .build();
+        int positions = Math.toIntExact(BlockFactory.DEFAULT_MAX_BLOCK_PRIMITIVE_ARRAY_SIZE.getBytes() / Long.BYTES) + between(1, 1000);
+        int firstPage = positions / 2;
+        List<Page> pages = List.of(longPage(queryFactory, firstPage), longPage(queryFactory, positions - firstPage));
+        Attribute build = new ReferenceAttribute(randomSource(), randomAlphaOfLength(5), DataType.LONG);
+        Block[] blocks;
+        try {
+            blocks = SessionUtils.fromPagesBelowSize(
+                List.of(build),
+                pages,
+                SessionUtils.sendableBlockFactory(queryFactory),
+                ByteSizeValue.ofMb(10),
+                size -> "too large [" + size + "]"
+            );
+        } finally {
+            Releasables.close(pages);
+        }
+        HashJoin hashJoin = new HashJoin(
+            randomSource(),
+            randomChild(0),
+            new LocalRelation(randomSource(), List.of(build), LocalSupplier.of(new Page(blocks))),
+            randomFieldAttributes(1, 1, false),
+            List.of(build),
+            List.of(),
+            randomFrom(ESQL_KINDS),
+            ExecuteLocation.ANY
+        );
+        try {
+            HashJoin copy = copyInstance(hashJoin);
+            assertEquals(hashJoin, copy);
+            Block copied = ((LocalRelation) copy.right()).supplier().peek().getBlock(0);
+            assertThat(copied.getPositionCount(), equalTo(positions));
+            assertThat(copied, not(instanceOf(LongBigArrayBlock.class)));
+            assertThat(copied.asVector(), not(instanceOf(LongBigArrayVector.class)));
+        } finally {
+            Releasables.close(blocks);
+        }
+    }
+
+    private static Page longPage(BlockFactory factory, int positions) {
+        try (LongVector.FixedBuilder builder = factory.newLongVectorFixedBuilder(positions)) {
+            for (int p = 0; p < positions; p++) {
+                builder.appendLong(randomLong());
+            }
+            return new Page(builder.build().asBlock());
+        }
     }
 
     public void testUnresolvedBuildSideNotSent() {

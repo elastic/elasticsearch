@@ -67,6 +67,20 @@ public class SessionUtils {
         return blocks;
     }
 
+    /**
+     * A factory for blocks sent to other nodes in a plan: it never builds blocks backed by big arrays, which a plan read from the wire
+     * can't hold, since nothing closes them (see {@code PlanStreamInput#readCachedBlock}).
+     */
+    public static BlockFactory sendableBlockFactory(BlockFactory blockFactory) {
+        BlockFactory parent = blockFactory.parent();
+        return BlockFactory.builder(parent.bigArrays())
+            .breaker(parent.breaker())
+            .maxPrimitiveArraySize(Integer.MAX_VALUE)
+            .bytesRefRamOverestimateThreshold(parent.bytesRefRamOverestimateThreshold())
+            .bytesRefRamOverestimateFactor(parent.bytesRefRamOverestimateFactor())
+            .build();
+    }
+
     public static long checkPagesBelowSize(List<Page> pages, ByteSizeValue maxSize, LongFunction<String> exceptionMessage) {
         long currentSize = pages.stream().mapToLong(Page::ramBytesUsedByBlocks).sum();
         if (currentSize > maxSize.getBytes()) {

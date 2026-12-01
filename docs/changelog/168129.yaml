@@ -1,0 +1,19 @@
+area: TSDB
+breaking:
+  area: TSDB
+  details: >-
+    The default `index.look_ahead_time` of time series data streams (TSDS) is reduced from 9 minutes to 4 minutes, and the
+    default `time_series.poll_interval` cluster setting from 3 minutes to 1 minute. With the new defaults, the
+    `end_time` of the write index is always between 4 and 5 minutes ahead of the cluster clock, instead of between
+    9 and 12 minutes.
+  impact: >-
+    Time series data streams that rely on the default `index.look_ahead_time` reject documents with timestamps that are
+    more than about 4 to 5 minutes in the future, instead of about 9 to 12 minutes. To keep a wider window, set
+    `index.look_ahead_time` explicitly in the index template of the data stream. It cannot be lower than
+    `time_series.poll_interval`.
+  notable: false
+  title: Reduce the default look-ahead time of time series data streams
+issues: []
+pr: 168129
+summary: Reduce the default look-ahead time and the poll interval for time series data streams
+type: breaking

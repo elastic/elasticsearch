@@ -48,22 +48,41 @@ public final class StructFieldEsField extends EsField {
         this(
             ((PlanStreamInput) in).readCachedString(),
             DataType.readFrom(in),
-            new InStructs(((PlanStreamInput) in).readCachedString(), ((PlanStreamInput) in).readCachedString(), in.readBoolean())
+            new InStructs(
+                ((PlanStreamInput) in).readCachedString(),
+                ((PlanStreamInput) in).readCachedString(),
+                in.getTransportVersion().supports(MapType.VERSION) && in.readBoolean()
+            )
         );
     }
 
+    /**
+     * Where a node does not read {@link MapType#VERSION}, a keyed read goes as the plain field it is on the data node, the map's keyed
+     * field at its name, as an index-resolved key column does; a struct field goes without the {@code keyed} flag, which it does not
+     * set.
+     */
     @Override
     public void writeContent(StreamOutput out) throws IOException {
+        if (isWrittenPlain(out.getTransportVersion())) {
+            super.writeContent(out);
+            return;
+        }
         ((PlanStreamOutput) out).writeCachedString(getName());
         getDataType().writeTo(out);
         ((PlanStreamOutput) out).writeCachedString(inStructs.path());
         ((PlanStreamOutput) out).writeCachedString(inStructs.field());
-        out.writeBoolean(inStructs.keyed());
+        if (out.getTransportVersion().supports(MapType.VERSION)) {
+            out.writeBoolean(inStructs.keyed());
+        }
     }
 
     @Override
     public String getWriteableName(TransportVersion transportVersion) {
-        return "StructFieldEsField";
+        return isWrittenPlain(transportVersion) ? super.getWriteableName(transportVersion) : "StructFieldEsField";
+    }
+
+    private boolean isWrittenPlain(TransportVersion transportVersion) {
+        return inStructs.keyed() && transportVersion.supports(MapType.VERSION) == false;
     }
 
     /** The struct field it projects, and whether its values are across the map's structs or at its keyed name. */

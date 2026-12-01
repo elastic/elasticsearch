@@ -106,6 +106,7 @@ public class EsField implements Writeable {
         Map.entry("DateEsField", DateEsField::new),
         Map.entry("EsField", EsField::new),
         Map.entry("KeywordEsField", KeywordEsField::new),
+        Map.entry("MapEsField", MapEsField::new),
         Map.entry("MissingEsField", MissingEsField::new),
         Map.entry("MultiTypeEsField", MultiTypeEsField::new),
         Map.entry("CompactMultiTypeEsField", CompactMultiTypeEsField::new),
@@ -332,6 +333,15 @@ public class EsField implements Writeable {
     public final boolean valuesAtName() {
         InStructs in = inStructs();
         return in == null || in.keyed();
+    }
+
+    /**
+     * PROTOTYPE (map type). The type of the map this column is, its shape, or {@code null} if the column is no map. The one question
+     * the planner asks of a column about map-ness; see {@link MapEsField}.
+     */
+    @Nullable
+    public MapType mapType() {
+        return null;
     }
 
     /**

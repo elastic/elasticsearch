@@ -117,10 +117,10 @@ public final class NestedScopeField extends EsField {
         return openValue;
     }
 
-    /** The name of the field of a struct of an open set of names that holds the name. */
-    public static final String KEY = "_key";
-    /** The name of the field of a struct of an open set of names that holds the value. */
-    public static final String VALUE_FIELD = "_value";
+    /** {@link MapType#KEY}, which owns it. */
+    public static final String KEY = MapType.KEY;
+    /** {@link MapType#VALUE}, which owns it. */
+    public static final String VALUE_FIELD = MapType.VALUE;
 
     /**
      * The struct schema of a collection whose names come from the data: one struct per entry, with a {@code _key} of

@@ -578,12 +578,13 @@ $if(long)$
         final long[] values = state.values[partition];
         return state.packShift == 0 ? values : unpack(values, state.packShift);
     }
+
 $else$
     $type$[] partitionValues(GroupingAggregatorFunction.PartitionedState source, int partition) {
         return (($Type$PartitionedState) source).values[partition];
     }
-$endif$
 
+$endif$
     boolean[] partitionSeen(GroupingAggregatorFunction.PartitionedState source, int partition) {
         final boolean[][] seen = (($Type$PartitionedState) source).seen;
         return seen == null ? null : seen[partition];

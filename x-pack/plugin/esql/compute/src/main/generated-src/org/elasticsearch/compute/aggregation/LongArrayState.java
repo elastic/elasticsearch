@@ -464,6 +464,7 @@ final class LongArrayState extends AbstractArrayState implements GroupingAggrega
         final long[] values = state.values[partition];
         return state.packShift == 0 ? values : unpack(values, state.packShift);
     }
+
     boolean[] partitionSeen(GroupingAggregatorFunction.PartitionedState source, int partition) {
         final boolean[][] seen = ((LongPartitionedState) source).seen;
         return seen == null ? null : seen[partition];

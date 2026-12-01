@@ -1168,7 +1168,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             // some mappings do exist. It covers for the case of indexing an empty doc (`{}`).
             // TODO this can be removed if we eagerly create mappings as soon as a new index is created, regardless of
             // whether mappings were provided or not.
-            doc.addDynamicMappingsUpdate(DynamicMappingUpdate.EMPTY);
+            doc.addDynamicMappingsUpdate(DynamicMappingUpdate.INITIAL);
         }
         final Uid uid = Uid.create(mapperService.getIndexSettings().isSliceEnabled(), doc.id(), source.routing());
         return new Engine.Index(

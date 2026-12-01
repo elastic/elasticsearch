@@ -16,7 +16,6 @@ import org.elasticsearch.index.mapper.MapperService.MergeReason;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,11 +25,11 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
- * Collects the dynamic changes to the mappings that parsing a document requires, and makes the {@link DynamicMappingUpdate} from them
- * once parsing is finished.
+ * Collects dynamic changes to the mappings generated while parsing a document, and
+ * constructs a {@link DynamicMappingUpdate} from them once parsing is finished.
  * <p>
- * All the {@link DocumentParserContext}s of a document share one instance, so that the changes are collected whatever level of the
- * document they are made at.
+ * All the {@link DocumentParserContext}s of a document share one instance, so that the
+ * changes are collected whatever level of the document they are made at.
  */
 final class DynamicMappingUpdateBuilder {
 
@@ -38,8 +37,6 @@ final class DynamicMappingUpdateBuilder {
     private final Map<String, ObjectMapper.Builder> objectMappers = new HashMap<>();
     private final Map<String, Mapper> builtMappers = new HashMap<>();
     private final Map<String, List<RuntimeField>> runtimeFields = new HashMap<>();
-    private final Set<String> addedPaths = new HashSet<>();
-    private final Set<String> updatedPaths = new HashSet<>();
     private final CachedBuilders cachedBuilders;
     private int mappersSize = 0;
 
@@ -57,10 +54,6 @@ final class DynamicMappingUpdateBuilder {
      * @throws IllegalArgumentException if the object depth limit has been exceeded
      */
     boolean addMapper(Mapper.Builder builder, String fullPath, DocumentParserContext context) {
-        return addMapper(builder, fullPath, context, false);
-    }
-
-    private boolean addMapper(Mapper.Builder builder, String fullPath, DocumentParserContext context, boolean isUpdate) {
         ParseFieldLimits parseFieldLimits = context.parseFieldLimits();
         MappingLookup mappingLookup = context.mappingLookup();
         // eagerly check object depth limit here to avoid stack overflow errors
@@ -106,7 +99,7 @@ final class DynamicMappingUpdateBuilder {
                 // we could potentially skip the step of adding these to the dynamic mappers, because their parent is already added to
                 // that list, and what is important is that all of the intermediate objects are added to the dynamic object mappers so that
                 // they can be looked up once sub-fields need to be added to them. For simplicity, we treat these like any other object
-                addMapper(childBuilder, childFullPath, context, false);
+                addMapper(childBuilder, childFullPath, context);
             }
         }
 
@@ -116,7 +109,6 @@ final class DynamicMappingUpdateBuilder {
         // dynamically mapped objects when the incoming document defines no sub-fields in them:
         // 1) by default, they would be empty containers in the mappings, is it then important to map them?
         // 2) they can be the result of applying a dynamic template which may define sub-fields or set dynamic, enabled or subobjects.
-        (isUpdate ? updatedPaths : addedPaths).add(fullPath);
         mappers.computeIfAbsent(fullPath, k -> new ArrayList<>()).add(builder);
         return true;
     }
@@ -149,7 +141,7 @@ final class DynamicMappingUpdateBuilder {
         // run the update before registering - updates may throw exceptions on bad data, for
         // example documents with multiple dense_vector fields of different lengths.
         update.accept(builder);
-        addMapper(stored.get(registeredPath), registeredPath, context, true);
+        addMapper(stored.get(registeredPath), registeredPath, context);
         return builder;
     }
 
@@ -217,12 +209,10 @@ final class DynamicMappingUpdateBuilder {
     }
 
     /**
-     * Replaces the mapper builders that were added for a path.
+     * Replaces the mapper builders of a path.
      */
     void replaceMappers(String path, List<Mapper.Builder> builders, DocumentParserContext context) {
         mappers.remove(path);
-        addedPaths.remove(path);
-        updatedPaths.remove(path);
         for (Mapper.Builder builder : builders) {
             addMapper(builder, path, context);
         }
@@ -241,7 +231,6 @@ final class DynamicMappingUpdateBuilder {
                 return false;
             }
         }
-        addedPaths.add(runtimeField.name());
         runtimeFields.computeIfAbsent(runtimeField.name(), k -> new ArrayList<>(1)).add(runtimeField);
         return true;
     }
@@ -319,7 +308,7 @@ final class DynamicMappingUpdateBuilder {
         }
         MappingBuilder mappingBuilder = new MappingBuilder(rootBuilder, Map.of(), null);
         mappingBuilder.normalize(MergeReason.MAPPING_AUTO_UPDATE);
-        return new DynamicMappingUpdate(mappingBuilder.toCompressedXContent(), addedPaths, updatedPaths);
+        return new DynamicMappingUpdate(mappingBuilder.toCompressedXContent(), context.mappingLookup());
     }
 
     /**

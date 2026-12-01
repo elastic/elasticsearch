@@ -11,48 +11,31 @@ package org.elasticsearch.index.mapper;
 
 import org.elasticsearch.common.compress.CompressedXContent;
 
-import java.util.Set;
-
 /**
  * Dynamic field mappings generated while parsing a Document
  *
- * @param source       the serialized update
- * @param addedPaths   the full paths of fields added by the update
- * @param updatedPaths the full paths of fields changed by the update
+ * @param source            the serialized update
+ * @param currentMappings   mappings used during parsing
  */
-public record DynamicMappingUpdate(CompressedXContent source, Set<String> addedPaths, Set<String> updatedPaths) {
+public record DynamicMappingUpdate(CompressedXContent source, MappingLookup currentMappings) {
 
     /**
-     * The update of the mappings of an index that has none, which creates them without adding to them.
+     * Mappings used when an empty document is added to an index with no existing Mappings
      */
-    public static final DynamicMappingUpdate EMPTY = new DynamicMappingUpdate(Mapping.emptyCompressed(), Set.of(), Set.of());
-
-    public DynamicMappingUpdate {
-        addedPaths = Set.copyOf(addedPaths);
-        updatedPaths = Set.copyOf(updatedPaths);
-    }
+    public static final DynamicMappingUpdate INITIAL = new DynamicMappingUpdate(Mapping.emptyCompressed(), MappingLookup.EMPTY);
 
     /**
      * Pre-flight check to see if the update is still needed.
      * <p>
-     * If multiple shards are applying dynamic updates concurrently, then fields added by one shard
-     * may already have made it into the mappings before this update is sent to the master, making
-     * the update unnecessary. This method checks the contents of the update against the latest
-     * MappingLookup.
+     * If multiple shards are applying dynamic updates concurrently, then fields added by one
+     * shard may already have made it into the mappings before this update is sent to the master,
+     * making the update unnecessary. This checks to see if the mappings available to this shard
+     * have been changed since the document was parsed. If they have not, then the update is
+     * still necessary. If they have, then the document should be re-parsed.
      *
-     * @param lookup the current mappings of the index
+     * @param lookup the latest mappings of the index
      */
-    public boolean isNoOpUpdate(MappingLookup lookup) {
-        if (lookup == MappingLookup.EMPTY || updatedPaths.isEmpty() == false) {
-            // the index has no mappings, or the mapping updates existing fields
-            return false;
-        }
-        for (String path : addedPaths) {
-            if (lookup.getMapper(path) == null && lookup.objectMappers().containsKey(path) == false && lookup.getFieldType(path) == null) {
-                // a new path is not in the current set of mappings
-                return false;
-            }
-        }
-        return true;
+    public boolean isStaleUpdate(MappingLookup lookup) {
+        return lookup != MappingLookup.EMPTY && lookup != currentMappings;
     }
 }

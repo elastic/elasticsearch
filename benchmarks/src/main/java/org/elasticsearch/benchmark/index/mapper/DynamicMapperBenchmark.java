@@ -189,7 +189,7 @@ public class DynamicMapperBenchmark {
             }
             ParsedDocument doc = documentMapper.parse(randomFrom(sources));
             if (noMappings) {
-                doc.addDynamicMappingsUpdate(DynamicMappingUpdate.EMPTY);
+                doc.addDynamicMappingsUpdate(DynamicMappingUpdate.INITIAL);
             }
             if (doc.dynamicMappingsUpdate() != null) {
                 mapperService.merge("_doc", doc.dynamicMappingsUpdate(), MapperService.MergeReason.MAPPING_AUTO_UPDATE);

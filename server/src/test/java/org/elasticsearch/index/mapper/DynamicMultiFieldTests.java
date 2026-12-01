@@ -16,7 +16,6 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 
-import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -100,18 +99,6 @@ public class DynamicMultiFieldTests extends MapperServiceTestCase {
 
         assertThat(added, hasSize(1));
         assertThat(added.get(0).leafName(), equalTo("obj.my.field"));
-    }
-
-    public void testUpdatedAndAddedPathsAreRecorded() throws IOException {
-        MapperService mapperService = createMapperService(mapping(b -> { b.startObject("existing").field("type", "text").endObject(); }));
-        DocumentParserContext context = new TestDocumentParserContext(mapperService);
-
-        context.updateMapping("existing", builder -> ((FieldMapper.Builder) builder).addMultiField(keyword(mapperService, "raw")));
-        context.addDynamicMapper(keyword(mapperService, "fresh"), "fresh");
-
-        DynamicMappingUpdate update = context.buildDynamicUpdate();
-        assertThat(update.updatedPaths(), contains("existing"));
-        assertThat(update.addedPaths(), contains("fresh"));
     }
 
     public void testSeveralParentsUpdatedInOneContext() throws IOException {

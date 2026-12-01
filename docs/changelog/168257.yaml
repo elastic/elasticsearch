@@ -1,0 +1,5 @@
+area: "Aggregations, Search"
+issues: []
+pr: 168257
+summary: Add accounting for allocations in `significant_terms`
+type: enhancement

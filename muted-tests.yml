@@ -354,6 +354,11 @@ tests:
   - :server:test
   method: testCheckpointsAndMarkingInSync
   issue: https://github.com/elastic/elasticsearch/issues/167061
+- class: org.elasticsearch.xpack.searchablesnapshots.cache.shared.NodesCachesStatsIntegTests
+  tasks:
+  - :x-pack:plugin:searchable-snapshots:internalClusterTest
+  method: testNodesCachesStats
+  issue: https://github.com/elastic/elasticsearch/issues/166076
 
 # Examples:
 #

@@ -2607,6 +2607,23 @@ result:double | _timeseries:keyword
 472.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""staging"",""pod"":""two"",""region"":""us""}}"
 ;
 
+// Leaving out cluster and pod partitions by region alone, so the region decides which series win.
+topk_without_partitions_by_region
+required_capability: promql_command_v0
+required_capability: promql_topk
+required_capability: promql_reduction_without
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(topk without (cluster, pod) (1, last_over_time(network.eth0.tx[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+409.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""prod"",""pod"":""one"",""region"":[""eu"",""us""]}}"
+908.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""two""}}"
+472.0         | "{""labels"":{""__name__"":""network.eth0.tx"",""cluster"":""staging"",""pod"":""two"",""region"":""us""}}"
+;
+
 bottomk_without_partitions_by_the_rest
 required_capability: promql_command_v0
 required_capability: fix_ts_block_loader_passthrough_aliasing

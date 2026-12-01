@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
@@ -17,9 +18,13 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
+import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext;
+import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 import org.junit.Before;
 
 import java.util.List;
@@ -194,6 +199,40 @@ public class PromqlPlanTopKTests extends AbstractPromqlPlanOptimizerTests {
             return;
         }
         assertThat(planPromql(query).output().stream().map(Attribute::name).toList(), hasItem(MetadataAttribute.TIMESERIES));
+    }
+
+    /**
+     * A {@code without} partition leaves out the metric name a source stores, as Prometheus groups, while the ranked series
+     * keep it: the ranking runs per instance-less label set, and the output reads the whole series container.
+     */
+    public void testTopkWithoutPartitionLeavesOutTheStoredMetricName() {
+        TransportVersion current = TransportVersion.current();
+        assumeTrue("topk without requires the label container functions", PromqlCommand.enableTsMetaFunctions(current));
+        LogicalPlan plan = planPrometheusLayout("topk without (instance) (1, node_memory_MemTotal_bytes)", current);
+        var topNBy = as(plan.collect(TopNBy.class).getFirst(), TopNBy.class);
+        assertThat(groupingNames(topNBy), equalTo(List.of("step", TranslationContext.mapOpen(Set.of(LabelMatcher.NAME, "instance")))));
+        var series = as(plan, Project.class).projections()
+            .stream()
+            .filter(projection -> projection.name().equals(MetadataAttribute.TIMESERIES))
+            .map(projection -> as(Alias.unwrap(projection), Attribute.class).name())
+            .toList();
+        assertThat(series, equalTo(List.of(MetadataAttribute.TIMESERIES)));
+    }
+
+    /**
+     * A {@code without} partition leaves out a {@code __name__} a function derives on a source that stores none, so the
+     * ranking runs per step, and the winners keep their name.
+     */
+    public void testTopkWithoutLeavesOutADerivedMetricName() {
+        String query = "PROMQL index=k8s step=1h result=(topk without (pod) (1, count_values(\"__name__\", network.cost)))";
+        if (containerFunctions() == false) {
+            var e = expectThrows(VerificationException.class, () -> planPromql(query, true));
+            assertThat(e.getMessage(), containsString("topk"));
+            return;
+        }
+        LogicalPlan plan = planPromql(query);
+        assertThat(groupingNames(as(plan.collect(TopNBy.class).getFirst(), TopNBy.class)), equalTo(List.of("step")));
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("result", "step", LabelMatcher.NAME)));
     }
 
     private static List<String> groupingNames(TopNBy topNBy) {

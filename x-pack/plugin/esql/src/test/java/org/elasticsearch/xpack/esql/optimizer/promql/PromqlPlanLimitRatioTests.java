@@ -307,7 +307,10 @@ public class PromqlPlanLimitRatioTests extends AbstractPromqlPlanOptimizerTests 
 
     /** {@code limit_ratio} samples series, not partitions, so a {@code without} plans at every version. */
     public void testLimitRatioWithoutGrouping() {
-        planPromql("PROMQL index=k8s step=1h result=(limit_ratio(0.5, network.bytes_in) without (pod))");
+        var bare = hashOffset("PROMQL index=k8s step=1h result=(limit_ratio(0.5, network.bytes_in))");
+        var without = hashOffset("PROMQL index=k8s step=1h result=(limit_ratio(0.5, network.bytes_in) without (pod))");
+        // A without partition does not change membership: the sample hashes the full series identity, as with no grouping.
+        assertThat(samplingKeyNames(without), equalTo(samplingKeyNames(bare)));
     }
 
     /**

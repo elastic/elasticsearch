@@ -9,6 +9,7 @@
 package org.elasticsearch.index.fielddata.fieldcomparator;
 
 import org.apache.lucene.index.BinaryDocValues;
+import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
@@ -27,6 +28,7 @@ import org.apache.lucene.search.SortField;
 import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.numeric.ColumnarNumericBinaryDocValues;
+import org.elasticsearch.common.lucene.DocValuesSkippers;
 import org.elasticsearch.common.time.DateUtils;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.core.Nullable;
@@ -98,12 +100,17 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
     }
 
     /**
-     * Enables the match tail optimization if {@code sort} is ascending on {@code @timestamp} and the index is sorted by
-     * descending {@code @timestamp}. The caller must check that the query matches all documents and has no {@code search_after}.
+     * Enables the match tail optimization if {@code sort} has one key that is ascending on {@code @timestamp} and the index is sorted
+     * by descending {@code @timestamp}. The caller must check that the query matches all documents and has no {@code search_after}.
      * The tail is set before the first hit, so the caller must also check that the collector does not filter or count hits.
      */
     public static void maybeMarkAsMatchTail(IndexSortConfig indexSortConfig, @Nullable Sort sort) {
-        if (sort == null || sort.getSort().length == 0 || indexSortConfig.containsDescendingTimestampSort() == false) {
+        if (sort == null || indexSortConfig.containsDescendingTimestampSort() == false) {
+            return;
+        }
+        // Documents with the same timestamp come in any order, so a second sort key can prefer documents before the tail. A point
+        // in time search adds one, _shard_doc.
+        if (sort.getSort().length != 1) {
             return;
         }
         SortField primarySort = sort.getSort()[0];
@@ -113,6 +120,11 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
         if (primarySort.getComparatorSource() instanceof LongValuesComparatorSource source) {
             source.setMatchTailQuery();
         }
+    }
+
+    /** Whether the search reads only the tail of each segment, where it can. Visible for tests. */
+    public boolean isMatchTailQuery() {
+        return alwaysMatchTailQuery;
     }
 
     private SortedNumericLongValues loadDocValues(LeafReaderContext context) {
@@ -160,11 +172,9 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
                     @Override
                     protected XNumericComparator<Long>.CompetitiveDISIBuilder buildCompetitiveDISIBuilder(LeafReaderContext context)
                         throws IOException {
-                        if (alwaysMatchTailQuery == false || segmentSortedByDescTimestamp(context) == false
-                        // documents without a value sort last, so they can fill the end of the segment
-                            || allDocsHaveValue(context.reader(), fieldname) == false
-                        // the segment order uses one value of a multi-valued document, the sort can use another
-                            || isSingleValued(context) == false) {
+                        if (alwaysMatchTailQuery == false
+                            || segmentSortedByDescTimestamp(context) == false
+                            || allDocsHaveExactlyOneValue(context, fieldname) == false) {
                             return super.buildCompetitiveDISIBuilder(context);
                         }
                         int maxDoc = context.reader().maxDoc();
@@ -172,9 +182,9 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
                         return new CompetitiveDISIBuilder(this) {
                             @Override
                             protected void setScorer(Scorable scorer) throws IOException {
-                                // The tail holds the smallest values of the segment, so it does not need a full queue. Set it before
-                                // scoring starts: a dense match-all scorer can collect the whole segment in one call, and then an
-                                // update during collection comes too late. The caller must not need the collector to count hits.
+                                // Jump to the tail now, not after the queue is full. A dense match-all scorer collects the whole segment in
+                                // one call, so an update made during collection comes too late. The collector must not need to
+                                // see every hit.
                                 doUpdateCompetitiveIterator();
                             }
 
@@ -287,10 +297,6 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
         };
     }
 
-    private boolean isSingleValued(LeafReaderContext context) {
-        return loadDocValues(context).isSingleton();
-    }
-
     private static boolean firstAndLastDocumentsHaveValue(SortedSetDocValues values, int maxDoc) throws IOException {
         return values.advanceExact(0) && values.advanceExact(maxDoc - 1);
     }
@@ -315,9 +321,28 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
         return false;
     }
 
-    // Whether every document of the segment has a value for the field, false if that can't be determined cheaply.
+    /**
+     * Whether every document of the segment has exactly one value for the field, false if that can't be determined cheaply.
+     * <p>
+     * The tail holds the best hits only then. Documents without a value sort last, so they can fill the end of the segment. And the
+     * segment order uses one value of a multi-valued document while the sort can use another. The data stream timestamp mapper rejects
+     * both for new documents, but an index that got the mapper later can have old documents with no value or with many.
+     * A runtime field that shadows {@code @timestamp} is never single-valued, so its values, which are not in index sort order, are
+     * rejected here too.
+     */
+    private boolean allDocsHaveExactlyOneValue(LeafReaderContext context, String field) throws IOException {
+        LeafReader reader = context.reader();
+        if (allDocsHaveValue(reader, field) == false) {
+            return false;
+        }
+        if (indexFieldData == null) {
+            return DocValues.unwrapSingleton(DocValues.getSortedNumeric(reader, field)) != null;
+        }
+        return loadDocValues(context).isSingleton();
+    }
+
     private static boolean allDocsHaveValue(LeafReader reader, String field) throws IOException {
-        DocValuesSkipper skipper = reader.getDocValuesSkipper(field);
+        DocValuesSkipper skipper = DocValuesSkippers.get(reader, field);
         if (skipper != null) {
             return skipper.docCount() == reader.maxDoc();
         }
@@ -325,7 +350,7 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
         if (points != null) {
             return points.getDocCount() == reader.maxDoc();
         }
-        // A binary numeric column has no skipper and no points, but its metadata knows how many documents have a value
+        // A binary numeric column without a skip index has no skipper and no points, but its metadata knows how many documents have a value
         return reader.getBinaryDocValues(field) instanceof ColumnarNumericBinaryDocValues column && column.isDense();
     }
 

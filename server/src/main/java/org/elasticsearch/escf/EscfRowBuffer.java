@@ -15,6 +15,7 @@ import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.simdjson.Utf8Value;
 import org.elasticsearch.sourcebatch.SourceSchema;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.xcontent.XContentString;
@@ -36,6 +37,12 @@ public final class EscfRowBuffer {
 
     private static final int INITIAL_CAPACITY = 16;
     private static final int INITIAL_PARENT_STACK_DEPTH = 8;
+
+    /**
+     * The {@link #scratchType} of a string array staged as its elements, a {@code Utf8Value[]}; see {@link #utf8StringArrayField}.
+     * Only staged, never encoded, so it is outside the {@link SourceValueType} values.
+     */
+    static final byte UTF8_STRING_ARRAY = 0x40;
 
     private final SourceSchema schema;
 
@@ -146,17 +153,37 @@ public final class EscfRowBuffer {
         return colIdx;
     }
 
-    /** Stages a UTF-8 string value. Returns the leaf column index. */
-    public int stringField(String name, XContentString.UTF8Bytes value) {
+    /**
+     * Stages a string value, copied into its column on {@link EscfBatchBuilder#commit}, so its bytes must not change before then.
+     * Returns the leaf column index.
+     */
+    int utf8StringField(String name, Utf8Value value) {
         int colIdx = addLeaf(name);
         scratchType[colIdx] = SourceValueType.STRING;
         scratchVar[colIdx] = value;
         return colIdx;
     }
 
+    /**
+     * Stages a non-empty string array as its elements, each copied into the column on {@link EscfBatchBuilder#commit}, so their
+     * bytes must not change before then. Returns the leaf column index.
+     */
+    int utf8StringArrayField(String name, Utf8Value[] elements) {
+        assert elements.length > 0 : "an empty array has no string elements to stage";
+        int colIdx = addLeaf(name);
+        scratchType[colIdx] = UTF8_STRING_ARRAY;
+        scratchVar[colIdx] = elements;
+        return colIdx;
+    }
+
+    /** Stages a UTF-8 string value. Returns the leaf column index. */
+    public int stringField(String name, XContentString.UTF8Bytes value) {
+        return stringField(name, value.bytes(), value.offset(), value.length());
+    }
+
     /** Stages a UTF-8 string value from a raw byte slice. Returns the leaf column index. */
     public int stringField(String name, byte[] bytes, int offset, int length) {
-        return stringField(name, new XContentString.UTF8Bytes(bytes, offset, length));
+        return utf8StringField(name, Utf8Value.of(bytes, offset, length));
     }
 
     /**

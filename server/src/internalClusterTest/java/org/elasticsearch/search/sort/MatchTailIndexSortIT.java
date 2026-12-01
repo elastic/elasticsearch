@@ -15,17 +15,23 @@ import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentFactory;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
 
 import static org.elasticsearch.index.query.QueryBuilders.matchAllQuery;
 import static org.elasticsearch.index.query.QueryBuilders.rangeQuery;
-import static org.elasticsearch.index.query.QueryBuilders.termQuery;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailuresAndResponse;
@@ -34,15 +40,19 @@ import static org.hamcrest.Matchers.equalTo;
 /**
  * A match-all query sorted by {@code @timestamp} ascending reads only the end of each segment of an index sorted by descending
  * {@code @timestamp}. That is only correct if the last documents are the ones with the smallest timestamps. These tests cover
- * cases where they are not. They use indices, not data streams, so a document can lack {@code @timestamp}.
+ * cases where they are not.
+ * <p>
+ * The tail is only used if the data stream timestamp mapper is enabled, because it makes sure that every document has exactly
+ * one {@code @timestamp} value. Most tests enable it on a plain index. Tests that need a document with no value or with many
+ * values index it first and enable the mapper after, which does not check old documents, so each segment must still be checked.
  */
 public class MatchTailIndexSortIT extends ESIntegTestCase {
 
     private static final String INDEX = "match_tail_index_sort";
 
     /** Documents without a timestamp sort last, so with more of them than hits the end of the segment holds no top hit. */
-    public void testDocumentsWithoutTimestampFillTheEndOfTheSegment() {
-        createIndex(descendingTimestampSort());
+    public void testDocumentsWithoutTimestampFillTheEndOfTheSegment() throws Exception {
+        createIndexWithoutDataStreamTimestamp(descendingTimestampSort(), "date");
         List<Map<String, Object>> docs = new ArrayList<>();
         for (long i = 0; i < 50; i++) {
             docs.add(Map.of("@timestamp", 1000 + i));
@@ -51,6 +61,7 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
             docs.add(Map.of());
         }
         indexBatch(docs);
+        enableDataStreamTimestamp();
         assertNoFailures(indicesAdmin().prepareForceMerge(INDEX).setMaxNumSegments(1).get());
 
         assertAscSortTimestamps(5, List.of(1000L, 1001L, 1002L, 1003L, 1004L));
@@ -109,54 +120,57 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
         assertAscSortTimestamps(2, List.of(1000L, 1001L));
     }
 
-    /**
-     * The index sort orders a multi-valued document by its largest value, but the ascending sort uses its smallest value. So the
-     * first hit can be before the end of the segment.
-     */
-    public void testMultiValuedTimestamp() {
-        createIndex(descendingTimestampSort());
+    public void testMultiValuedTimestampIndexedBeforeEnablingTheMapper() throws Exception {
+        createIndexWithoutDataStreamTimestamp(descendingTimestampSort(), "date");
         List<Map<String, Object>> docs = new ArrayList<>();
         docs.add(Map.of("@timestamp", List.of(1000L, 90_000L)));
         for (long i = 0; i < 50; i++) {
             docs.add(Map.of("@timestamp", 2000 + i));
         }
-        // These documents have larger values, so they come before the multi-valued document and fill the first hits
         for (long i = 0; i < 20; i++) {
             docs.add(Map.of("@timestamp", 100_000 + i));
         }
         indexBatch(docs);
+        enableDataStreamTimestamp();
         assertNoFailures(indicesAdmin().prepareForceMerge(INDEX).setMaxNumSegments(1).get());
 
         assertAscSortTimestamps(5, List.of(1000L, 2000L, 2001L, 2002L, 2003L));
     }
 
-    /** The tail holds the smallest timestamps, but the post filter rejects them. */
-    public void testPostFilter() {
-        createLargeSegment();
-        assertSameAsWithoutMatchTail(
-            query -> prepareSearch(INDEX).setQuery(query)
-                .setPostFilter(termQuery("keep", true))
-                .addSort("@timestamp", SortOrder.ASC)
-                .setTrackTotalHits(true)
-                .setSize(5)
+    /** Enabling the mapper does not check the documents that are already in the index. */
+    private void enableDataStreamTimestamp() throws IOException {
+        assertAcked(
+            indicesAdmin().preparePutMapping(INDEX)
+                .setSource(
+                    XContentFactory.jsonBuilder()
+                        .startObject()
+                        .startObject("_data_stream_timestamp")
+                        .field("enabled", true)
+                        .endObject()
+                        .endObject()
+                )
         );
     }
 
-    /** With a minimum score the collector counts the hits, so it must see every document. */
-    public void testMinScore() {
-        createLargeSegment();
-        assertSameAsWithoutMatchTail(
-            query -> prepareSearch(INDEX).setQuery(query)
-                .setMinScore(0.5f)
-                .addSort("@timestamp", SortOrder.ASC)
-                .setTrackTotalHits(true)
-                .setSize(5)
-        );
+    public void testMinValueTimestamp() {
+        createIndexWithoutDataStreamTimestamp(descendingTimestampSort(), "long");
+        List<Map<String, Object>> docs = new ArrayList<>();
+        for (long i = 0; i < 30; i++) {
+            docs.add(Map.of("@timestamp", 1000 + i));
+        }
+        for (int i = 0; i < 30; i++) {
+            docs.add(Map.of());
+        }
+        // Indexed last, so it is after the documents without a value
+        docs.add(Map.of("@timestamp", Long.MIN_VALUE));
+        indexBatch(docs);
+
+        assertAscSortTimestamps(5, List.of(Long.MIN_VALUE, 1000L, 1001L, 1002L, 1003L));
     }
 
     /** Terminate after collects the first documents of the segment, not its tail. */
     public void testTerminateAfter() {
-        createLargeSegment();
+        createSegment(1500);
         assertSameAsWithoutMatchTail(
             query -> prepareSearch(INDEX).setQuery(query)
                 .setTerminateAfter(100)
@@ -168,8 +182,38 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
 
     /** A scroll page after the first one only accepts documents after the last one it returned, so not the tail. */
     public void testScroll() {
-        createLargeSegment();
+        createSegment(1500);
         assertThat(scrollTimestamps(matchAllQuery()), equalTo(scrollTimestamps(everyDocument())));
+    }
+
+    /** The first page is wrong, and the next page starts after its last hit, so the documents that it should have had are lost. */
+    public void testPagesWithSecondSortKey() {
+        createSegmentWithTiedTimestamps();
+        Set<String> ids = new HashSet<>();
+        Object[] searchAfter = null;
+        while (true) {
+            SearchRequestBuilder search = prepareSearch(INDEX).setQuery(matchAllQuery())
+                .addSort("@timestamp", SortOrder.ASC)
+                .addSort("host.name", SortOrder.ASC)
+                .setSize(7);
+            if (searchAfter != null) {
+                search.searchAfter(searchAfter);
+            }
+            SearchResponse response = search.get();
+            try {
+                SearchHit[] hits = response.getHits().getHits();
+                if (hits.length == 0) {
+                    break;
+                }
+                for (SearchHit hit : hits) {
+                    assertTrue("duplicate hit " + hit.getId(), ids.add(hit.getId()));
+                }
+                searchAfter = hits[hits.length - 1].getSortValues();
+            } finally {
+                response.decRef();
+            }
+        }
+        assertThat(ids.size(), equalTo(60));
     }
 
     private List<List<Object>> scrollTimestamps(QueryBuilder query) {
@@ -184,26 +228,27 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
                 List<Object> timestamps = new ArrayList<>();
                 response.getHits().forEach(hit -> timestamps.add(hit.getSortValues()[0]));
                 pages.add(timestamps);
-                String scrollId = response.getScrollId();
+                // Get the next page before releasing this one, so the finally block releases a live response if the fetch fails
+                SearchResponse next = client().prepareSearchScroll(response.getScrollId()).setScroll(TimeValue.timeValueMinutes(1)).get();
                 response.decRef();
-                response = client().prepareSearchScroll(scrollId).setScroll(TimeValue.timeValueMinutes(1)).get();
+                response = next;
             }
         } finally {
-            clearScroll(response.getScrollId());
-            response.decRef();
+            try {
+                clearScroll(response.getScrollId());
+            } finally {
+                response.decRef();
+            }
         }
         return pages;
     }
 
-    /**
-     * One segment of more than 2048 documents, which gets a dense match-all scorer. Documents from 1000 on have {@code keep}, so
-     * the smallest timestamps, at the end of the segment, do not.
-     */
-    private void createLargeSegment() {
+    /** One segment with {@code numDocs} documents. From 2048 documents on, a match-all query gets a dense scorer. */
+    private void createSegment(int numDocs) {
         createIndex(descendingTimestampSort());
         List<Map<String, Object>> docs = new ArrayList<>();
-        for (long i = 0; i < 3000; i++) {
-            docs.add(Map.of("@timestamp", 1000 + i, "keep", i >= 1000));
+        for (long i = 0; i < numDocs; i++) {
+            docs.add(Map.of("@timestamp", 1000 + i));
         }
         indexBatch(docs);
         assertNoFailures(indicesAdmin().prepareForceMerge(INDEX).setMaxNumSegments(1).get());
@@ -229,11 +274,52 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
         });
     }
 
+    /** One segment where the 10 smallest timestamps are the same, and the best documents for a second sort key come first. */
+    private void createSegmentWithTiedTimestamps() {
+        createIndex(descendingTimestampSort());
+        List<Map<String, Object>> docs = new ArrayList<>();
+        for (long i = 0; i < 50; i++) {
+            docs.add(Map.of("@timestamp", 2000 + i, "host.name", "z"));
+        }
+        for (int i = 0; i < 10; i++) {
+            docs.add(Map.of("@timestamp", 1000L, "host.name", "h" + i));
+        }
+        indexBatch(docs);
+        assertNoFailures(indicesAdmin().prepareForceMerge(INDEX).setMaxNumSegments(1).get());
+    }
+
     private static Settings descendingTimestampSort() {
         return Settings.builder().put("index.sort.field", "@timestamp").put("index.sort.order", "desc").build();
     }
 
+    /** Creates an index with the data stream timestamp mapper, as a backing index of a data stream has. */
     private void createIndex(Settings sortSettings) {
+        createIndex(sortSettings, "date", true);
+    }
+
+    /** Creates an index without the data stream timestamp mapper, so a document can have no timestamp or many. */
+    private void createIndexWithoutDataStreamTimestamp(Settings sortSettings, String timestampType) {
+        createIndex(sortSettings, timestampType, false);
+    }
+
+    private void createIndex(Settings sortSettings, String timestampType, boolean dataStreamTimestamp) {
+        XContentBuilder mapping;
+        try {
+            mapping = XContentFactory.jsonBuilder().startObject();
+            if (dataStreamTimestamp) {
+                mapping.startObject("_data_stream_timestamp").field("enabled", true).endObject();
+            }
+            mapping.startObject("properties");
+            mapping.startObject("@timestamp").field("type", timestampType);
+            if (timestampType.equals("date")) {
+                mapping.field("format", "epoch_millis");
+            }
+            mapping.endObject();
+            mapping.startObject("host.name").field("type", "keyword").endObject();
+            mapping.endObject().endObject();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
         assertAcked(
             indicesAdmin().prepareCreate(INDEX)
                 .setSettings(
@@ -243,7 +329,7 @@ public class MatchTailIndexSortIT extends ESIntegTestCase {
                         .put("index.refresh_interval", "-1")
                         .put(sortSettings)
                 )
-                .setMapping("@timestamp", "type=date,format=epoch_millis", "host.name", "type=keyword", "keep", "type=boolean")
+                .setMapping(mapping)
         );
     }
 

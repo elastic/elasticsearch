@@ -20,13 +20,13 @@ import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.search.Collector;
+import org.apache.lucene.search.CollectorManager;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.FilterCollector;
 import org.apache.lucene.search.FilterLeafCollector;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.LeafCollector;
-import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Pruning;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.Sort;
@@ -37,6 +37,7 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.analysis.MockAnalyzer;
 import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.index.fielddata.IndexNumericFieldData;
 import org.elasticsearch.index.fielddata.fieldcomparator.LongValuesComparatorSource;
 import org.elasticsearch.index.fielddata.plain.SortedNumericIndexFieldData;
@@ -46,6 +47,7 @@ import org.elasticsearch.search.aggregations.support.CoreValuesSourceType;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
+import java.util.Collection;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -174,11 +176,11 @@ public class SkipperPruningTests extends ESTestCase {
                 Sort sort = new Sort(new SortField("@timestamp", source, false));
                 TopFieldCollector collector = new TopFieldCollectorManager(sort, numHits, null, 0).newCollector();
                 int[] collectedPerLeaf = new int[2];
-                new IndexSearcher(reader).search(new MatchAllDocsQuery(), countingCollector(collector, collectedPerLeaf));
+                searchAllDocs(new IndexSearcher(reader), collector, collectedPerLeaf);
                 assertThat(collector.topDocs().scoreDocs.length, equalTo(numHits));
+                assertThat(collectedPerLeaf[1], lessThanOrEqualTo(numHits + 1));
                 // The tail is set before any hit, so the first segment also reads only its tail
                 assertThat(collectedPerLeaf[0], lessThanOrEqualTo(numHits + 1));
-                assertThat(collectedPerLeaf[1], lessThanOrEqualTo(numHits + 1));
             }
         }
     }
@@ -223,7 +225,7 @@ public class SkipperPruningTests extends ESTestCase {
                 Sort sort = new Sort(new SortField("@timestamp", source, false));
                 TopFieldCollector collector = new TopFieldCollectorManager(sort, numHits, null, between(0, 1)).newCollector();
                 int[] collectedPerLeaf = new int[1];
-                new IndexSearcher(reader).search(new MatchAllDocsQuery(), countingCollector(collector, collectedPerLeaf));
+                searchAllDocs(new IndexSearcher(reader), collector, collectedPerLeaf);
                 ScoreDoc[] hits = collector.topDocs().scoreDocs;
                 assertThat(hits.length, equalTo(numHits));
                 for (int i = 0; i < numHits; i++) {
@@ -232,6 +234,21 @@ public class SkipperPruningTests extends ESTestCase {
                 assertThat(collectedPerLeaf[0], lessThanOrEqualTo(numHits + 1));
             }
         }
+    }
+
+    /** Searches with one collector, because the test reads that collector afterwards. The searcher has no executor, so it has one slice. */
+    private static void searchAllDocs(IndexSearcher searcher, Collector collector, int[] collectedPerLeaf) throws IOException {
+        searcher.search(Queries.ALL_DOCS_INSTANCE, new CollectorManager<Collector, Void>() {
+            @Override
+            public Collector newCollector() {
+                return countingCollector(collector, collectedPerLeaf);
+            }
+
+            @Override
+            public Void reduce(Collection<Collector> collectors) {
+                return null;
+            }
+        });
     }
 
     /** Counts the documents that each leaf collects, and keeps the competitive iterator of the collector. */

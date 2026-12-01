@@ -374,11 +374,126 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
+     * A {@code LIST} whose element is a group has several leaves that the flattener collapses onto the one
+     * logical name of the enclosing list, exactly as a MAP's key and value do. When that list is nested in a
+     * STRUCT it took neither the {@code isTopLevelListLeaf} arm (which reads {@code path[0]}) nor the
+     * map/variant skip, so its differently typed leaf extrema — a {@code String} {@code sku} against a
+     * {@code Long} {@code price} — met in {@code compareStatExtremum}: an {@code AssertionError} under
+     * {@code -ea}, and a meaningless last-writer-wins min/max otherwise. Metadata resolution alone was enough
+     * to hit it, so even {@code STATS COUNT(*)} over such a file failed in any test or CI run.
+     * <p>
+     * {@code isUnsupportedGroupDescendedLeaf} now skips every leaf under a list nested in a struct whose own
+     * ESQL type is {@code UNSUPPORTED}, which covers this shape while leaving {@code struct<list<primitive>>}
+     * publishing as {@link #testStructNestedListPublishedWithUnknownNullCount} pins.
+     */
+    public void testStructNestedListOfStructsPublishesNoFoldedStat() throws Exception {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              required int64 id;
+              optional group outer {
+                optional group items (LIST) {
+                  repeated group list {
+                    optional group element {
+                      optional binary sku (UTF8);
+                      optional int64 price;
+                    }
+                  }
+                }
+              }
+            }
+            """);
+
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> rows = new ArrayList<>();
+            for (int r = 0; r < 3; r++) {
+                Group g = factory.newGroup();
+                g.add("id", (long) r);
+                Group items = g.addGroup("outer").addGroup("items");
+                items.addGroup("list").addGroup("element").append("sku", "sku-" + r).append("price", (long) r * 10);
+                items.addGroup("list").addGroup("element").append("sku", "sku-" + r + "b").append("price", (long) r * 10 + 1);
+                rows.add(g);
+            }
+            return rows;
+        });
+
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        // Resolving metadata at all is half the assertion: the fold used to throw here under -ea.
+        SourceMetadata metadata = reader.metadata(createStorageObject(parquetData));
+        assertTrue(metadata.statistics().isPresent());
+        Map<String, SourceStatistics.ColumnStatistics> cols = metadata.statistics().get().columnStatistics().get();
+
+        assertFalse("no folded stats for the list of structs", cols.containsKey("outer.items"));
+        assertFalse("no phantom marker under the struct root", cols.containsKey("outer"));
+        // The flat control keeps its concrete null count, so the skip is scoped to the folded leaves.
+        assertTrue(cols.containsKey("id"));
+        assertEquals(OptionalLong.of(0L), cols.get("id").nullCount());
+    }
+
+    /**
+     * The {@code buildRowGroupStats} half of {@link #testStructNestedListOfStructsPublishesNoFoldedStat}. That
+     * path has no UNSUPPORTED publish filter, so the skip is the only thing keeping folded
+     * last-writer-wins keys out of a split's serialized statistics, where a planner would then push them
+     * down. Mirrors {@link #testHomogeneousMapPublishesNoFoldedSplitStat}.
+     */
+    public void testStructNestedListOfStructsPublishesNoFoldedSplitStat() throws Exception {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              required int64 id;
+              optional group top (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional binary sku (UTF8);
+                    optional int64 price;
+                  }
+                }
+              }
+              optional group outer {
+                optional group items (LIST) {
+                  repeated group list {
+                    optional group element {
+                      optional binary sku (UTF8);
+                      optional int64 price;
+                    }
+                  }
+                }
+              }
+            }
+            """);
+
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> rows = new ArrayList<>();
+            for (int r = 0; r < 3; r++) {
+                Group g = factory.newGroup();
+                g.add("id", (long) r);
+                g.addGroup("top").addGroup("list").addGroup("element").append("sku", "top-" + r).append("price", (long) r);
+                Group items = g.addGroup("outer").addGroup("items");
+                items.addGroup("list").addGroup("element").append("sku", "sku-" + r).append("price", (long) r * 10);
+                rows.add(g);
+            }
+            return rows;
+        });
+
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        List<RangeAwareFormatReader.SplitRange> ranges = reader.discoverSplitRanges(createStorageObject(parquetData));
+        assertEquals(1, ranges.size());
+        Map<String, Object> stats = ranges.getFirst().statistics();
+        assertNull("no folded min in split stats", stats.get("_stats.columns.outer.items.min"));
+        assertNull("no folded max in split stats", stats.get("_stats.columns.outer.items.max"));
+        assertNull("no folded null_count in split stats", stats.get("_stats.columns.outer.items.null_count"));
+        assertNull("no folded size in split stats", stats.get("_stats.columns.outer.items.size_bytes"));
+        // The flat control is still serialized, so the skip is scoped to the folded leaves.
+        assertNotNull("flat column still serialized", stats.get("_stats.columns.id.size_bytes"));
+        // A top-level list of structs keeps main's size marker under its own name, and nothing more.
+        assertNotNull("top-level list keeps its size marker", stats.get("_stats.columns.top.size_bytes"));
+        assertNull("top-level list publishes no min", stats.get("_stats.columns.top.min"));
+    }
+
+    /**
      * Regression for the Parquet MAP footer-stats crash: a {@code MAP<K,V>} has two physical leaves
      * ({@code m.key_value.key}, {@code m.key_value.value}) that the flattener collapses to one logical
      * name {@code m}. Folding their heterogeneously typed footer stats (String key vs Long value) into
      * one entry threw {@link ClassCastException} in the min/max merge, surfacing as an HTTP 500 before
-     * type resolution — so even {@code STATS COUNT(*)} failed. {@code isMapOrVariantDescendedLeaf} now skips
+     * type resolution — so even {@code STATS COUNT(*)} failed. {@code isUnsupportedGroupDescendedLeaf} now skips
      * every map-descended leaf, so metadata resolves, the map surfaces as {@code UNSUPPORTED} (never
      * published as a stat), and the sibling scalar keeps its concrete stats.
      */
@@ -678,7 +793,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
 
     /**
      * Reverse nesting ({@code list<map<string,int64>>}): a MAP reached through an enclosing LIST rather
-     * than being the outermost group. This exercises the ordering of the {@code isMapOrVariantDescendedLeaf} check
+     * than being the outermost group. This exercises the ordering of the {@code isUnsupportedGroupDescendedLeaf} check
      * ahead of the top-level-list-leaf branch — the map leaves must be skipped (not mis-keyed as a
      * top-level list size marker), metadata must resolve, and no stats are published for the list-of-map
      * column while the sibling scalar keeps its stats.
@@ -835,7 +950,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
      * <p>
      * The BINARY {@code metadata} normalizes to a {@code String} extremum while the INT32
      * {@code typed_value} normalizes to an {@code Integer}; both collapse onto the name {@code var}, so
-     * without the {@code isMapOrVariantDescendedLeaf} skip they meet in the min/max merge and trip the
+     * without the {@code isUnsupportedGroupDescendedLeaf} skip they meet in the min/max merge and trip the
      * heterogeneity net in {@link ParquetFormatReader#compareStatExtremum} — an {@code AssertionError}
      * under {@code -ea} (so, here), and a meaningless {@code 0} comparison in production. The real
      * {@code shredded_variant/case-046.parquet} fixture cannot pin this because its INT32 leaf is

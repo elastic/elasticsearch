@@ -1,5 +1,5 @@
-area: "Aggregations, Search"
-issues: []
+area: Aggregations
+issues: [ 166396 ]
 pr: 168257
-summary: Add accounting for allocations in `significant_terms`
+summary: Add breaker accounting for allocations in `significant_terms`
 type: enhancement

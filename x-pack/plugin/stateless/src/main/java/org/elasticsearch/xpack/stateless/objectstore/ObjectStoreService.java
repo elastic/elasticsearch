@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.stateless.objectstore;
 
 import org.apache.lucene.index.IndexFileNames;
+import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRunnable;
@@ -103,6 +104,7 @@ import java.util.NavigableMap;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentSkipListMap;
@@ -414,8 +416,8 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     private final ThreadPool threadPool;
     private final ThrottledTaskRunner uploadTranslogTaskRunner;
     private final InstrumentedThrottledTaskRunner<ActionListener<Releasable>> uploadTaskRunner;
-    private final Map<ShardId, PrimaryTermAndGeneration> lastRequestedCommitUploads = Assertions.ENABLED
-        ? ConcurrentCollections.newConcurrentMap()
+    private final Map<Directory, PrimaryTermAndGeneration> lastRequestedCommitUploads = Assertions.ENABLED
+        ? Collections.synchronizedMap(new WeakHashMap<>())
         : null;
     private final ConcurrentLinkedQueue<String> translogBlobsToDelete = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<StaleCompoundCommit> commitBlobsToDelete = new ConcurrentLinkedQueue<>();
@@ -866,7 +868,8 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     }
 
     private boolean isRunning() {
-        return lifecycleState() == Lifecycle.State.STARTED;
+        final Lifecycle.State state = lifecycleState();
+        return state != Lifecycle.State.INITIALIZED && state != Lifecycle.State.CLOSED;
     }
 
     private void ensureRunning() {
@@ -924,8 +927,9 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     }
 
     /**
-     * Uploads a batched compound commit to the object store. The uploads run in the order they are requested, so the commits of a shard
-     * are expected to be requested in generation order.
+     * Uploads a batched compound commit to the object store. Queued uploads are dequeued in FIFO order, but the runner executes several
+     * uploads concurrently so this does not order uploads across shards, nor the completion of uploads. The caller must request the
+     * commits of a shard in generation order and wait for earlier uploads of the shard to complete before the next one can proceed.
      *
      * @param blobContainer the container of the shard for the primary term of the commit
      */
@@ -943,9 +947,14 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         );
     }
 
+    /**
+     * Tracked per directory, which lives as long as one shard allocation, so that a new allocation of the same shard on this node (e.g. a
+     * retried relocation) is not compared with the commits requested by an abandoned one, and entries do not outlive the shard.
+     */
     private boolean assertRequestedInGenerationOrder(VirtualBatchedCompoundCommit commit) {
         final var requested = commit.getPrimaryTermAndGeneration();
-        final var previous = lastRequestedCommitUploads.put(commit.getShardId(), requested);
+        final var directory = commit.getPendingCompoundCommits().getFirst().getCommitReference().getDirectory();
+        final var previous = lastRequestedCommitUploads.put(BlobStoreCacheDirectory.unwrapDirectory(directory), requested);
         assert previous == null || previous.primaryTerm() != requested.primaryTerm() || previous.generation() <= requested.generation()
             : commit.getShardId() + " upload of commit " + requested + " requested after the upload of " + previous;
         return true;
@@ -953,7 +962,8 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
 
     // package private for tests
     /**
-     * Uploads a blob of any kind. Uploads run in the order they are requested.
+     * Uploads a blob of any kind. Queued uploads are dequeued in FIFO order, but the runner executes several uploads concurrently, so
+     * callers must serialize dependent writes themselves.
      *
      * @param blobContainer  the container the blob is written to, which must be the one of the shard and of the primary term of the blob
      * @param blobAttributes the attributes that describe the blob in the upload duration metric
@@ -1022,7 +1032,6 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         } catch (Exception e) {
             // Enqueueing can fail once the service is shutting down while uploads are still in flight: notify the listener so callers
             // release the references they hold (e.g. commit refs) rather than leaking them.
-            assert isRunning() == false : "enqueue task failed while object store service is running: " + e;
             listener.onFailure(e);
         }
     }

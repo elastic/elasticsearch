@@ -33,10 +33,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
@@ -298,6 +296,22 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
         assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 
+    /** Adds a row of the parent position and the child's fields for each row of {@code rows}, and releases its fields. */
+    private static void addRows(NestedChildren.Rows rows, List<List<Object>> sink) {
+        LongBlock prices = (LongBlock) rows.fields()[0];
+        BytesRefBlock notes = (BytesRefBlock) rows.fields()[1];
+        for (int i = 0; i < rows.count(); i++) {
+            sink.add(
+                Arrays.asList(
+                    rows.positions()[rows.offset() + i],
+                    prices.isNull(i) ? null : prices.getLong(prices.getFirstValueIndex(i)),
+                    notes.isNull(i) ? null : notes.getBytesRef(notes.getFirstValueIndex(i), new BytesRef()).utf8ToString()
+                )
+            );
+        }
+        releaseFields(rows);
+    }
+
     private static void releaseFields(NestedChildren.Rows rows) {
         for (Block field : rows.fields()) {
             field.close();
@@ -308,16 +322,7 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
         var context = driverContext();
         Page page = parents(context.blockFactory(), 0, 4);
         DocVector docs = page.<DocBlock>getBlock(0).asVector();
-        NestedChildren.Factory withoutColumns = NestedChildren.factory(
-            shards(),
-            "items",
-            List.of(),
-            List.of(),
-            List.of(),
-            PlannerSettings.DEFAULTS,
-            EsqlTestUtils.TEST_CFG
-        );
-        try (NestedChildren children = withoutColumns.get(context)) {
+        try (NestedChildren children = childrenWithoutColumns().get(context)) {
             long before = context.breaker().getUsed();
             try (NestedChildren.Expansion first = children.expand(docs, 2)) {
                 expectThrows(IllegalStateException.class, () -> children.expand(docs, 2));
@@ -340,25 +345,25 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
         assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 
-    public void testFirstPageOnlyEnumeratesThatPageOfChildren() {
+    public void testFirstRowsOnlyTakeAPageOfBuffers() {
         var context = driverContext();
-        AtomicInteger checks = new AtomicInteger();
-        context.initializeEarlyTerminationChecker(checks::incrementAndGet);
-        Operator operator = factory(2).get(context);
-        operator.addInput(parents(context.blockFactory(), 0, 200));
-
-        Page first = operator.getOutput();
-        int checksForFirstPage = checks.get();
-        first.releaseBlocks();
-        while (operator.canProduceMoreDataWithoutExtraInput()) {
-            operator.getOutput().releaseBlocks();
+        Page page = parents(context.blockFactory(), 0, 200);
+        DocVector docs = page.<DocBlock>getBlock(0).asVector();
+        try (NestedChildren children = childrenWithoutColumns().get(context)) {
+            long before = context.breaker().getUsed();
+            try (NestedChildren.Expansion expansion = children.expand(docs, 2)) {
+                NestedChildren.Rows rows = expansion.next();
+                assertThat(rows.count(), equalTo(2));
+                assertThat(expansion.hasNext(), is(true));
+                assertThat(context.breaker().getUsed() - before, equalTo(5L * Integer.BYTES * 2));
+            }
         }
-        int checksForAllPages = checks.get();
-        operator.close();
-
-        assertThat(checksForAllPages, greaterThan(50));
-        assertThat(checksForFirstPage * 20, lessThan(checksForAllPages));
+        page.releaseBlocks();
         assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    private NestedChildren.Factory childrenWithoutColumns() {
+        return NestedChildren.factory(shards(), "items", List.of(), List.of(), List.of(), PlannerSettings.DEFAULTS, EsqlTestUtils.TEST_CFG);
     }
 
     public void testFactoryRejectsNonPositivePageSize() {
@@ -500,15 +505,13 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
                 releaseFields(rows);
                 assertThat(first.hasNext(), is(true));
             }
-            int total = 0;
+            List<List<Object>> actual = new ArrayList<>();
             try (NestedChildren.Expansion second = children.expand(docs, 64)) {
                 while (second.hasNext()) {
-                    NestedChildren.Rows rows = second.next();
-                    total += rows.count();
-                    releaseFields(rows);
+                    addRows(second.next(), actual);
                 }
             }
-            assertThat(total, equalTo(expectedRows(range(0, 100)).size()));
+            assertThat(actual, equalTo(expectedRows(range(0, 100))));
         }
         page.releaseBlocks();
         assertThat(context.breaker().getUsed(), equalTo(0L));

@@ -435,12 +435,26 @@ public final class NestedChildren implements Releasable {
         void grow(int rows) {
             long bytes = (long) ARRAYS * (rows - capacity()) * Integer.BYTES;
             context.breaker().addEstimateBytesAndMaybeBreak(bytes, BREAKER_LABEL);
-            reserved += bytes;
-            rowParents = Arrays.copyOf(rowParents, rows);
-            rowChildren = Arrays.copyOf(rowChildren, rows);
-            childShards = Arrays.copyOf(childShards, rows);
-            childSegments = Arrays.copyOf(childSegments, rows);
-            docs = Arrays.copyOf(docs, rows);
+            boolean grown = false;
+            try {
+                int[] grownParents = Arrays.copyOf(rowParents, rows);
+                int[] grownChildren = Arrays.copyOf(rowChildren, rows);
+                int[] grownShards = Arrays.copyOf(childShards, rows);
+                int[] grownSegments = Arrays.copyOf(childSegments, rows);
+                int[] grownDocs = Arrays.copyOf(docs, rows);
+                rowParents = grownParents;
+                rowChildren = grownChildren;
+                childShards = grownShards;
+                childSegments = grownSegments;
+                docs = grownDocs;
+                grown = true;
+            } finally {
+                if (grown) {
+                    reserved += bytes;
+                } else {
+                    context.breaker().addWithoutBreaking(-bytes);
+                }
+            }
         }
 
         @Override

@@ -253,7 +253,7 @@ setup:
   - length: { values: 3 }
 
 ---
-"Objects of parents in different segments each come once when pages are smaller than the objects":
+"Objects of parents indexed by separate refreshes each come once when pages are smaller than the objects":
   - do:
       bulk:
         refresh: true
@@ -280,8 +280,10 @@ setup:
   - match: { values.1: ["1", "b"] }
   - match: { values.2: ["2", null] }
   - match: { values.3: ["3", "c"] }
+  - match: { values.4: ["3", "d"] }
   - match: { values.5: ["3", "e"] }
   - match: { values.6: ["4", "f"] }
+  - match: { values.7: ["4", "g"] }
   - match: { values.8: ["4", "h"] }
 
 ---

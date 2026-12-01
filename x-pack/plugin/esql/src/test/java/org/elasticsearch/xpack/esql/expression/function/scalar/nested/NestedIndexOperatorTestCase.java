@@ -84,7 +84,8 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
 
     /**
      * How many shards the parents are spread over, parent {@code i} in shard {@code i % shardCount()}. Every shard reads the
-     * same index.
+     * same index and the same reader, so this covers the shard ids of the doc vectors, not a bitset taken from another shard's
+     * reader.
      */
     protected int shardCount() {
         return 1;

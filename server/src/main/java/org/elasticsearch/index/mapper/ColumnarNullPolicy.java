@@ -25,8 +25,9 @@ import org.elasticsearch.index.IndexVersions;
  *
  * <p>In a strictly columnar index:
  * <ul>
- *   <li>created on or after {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG}, every remaining null is dropped: {@code [null]} is an
- *   absent field and {@code ["a", null, "b"]} is {@code ["a", "b"]}. No doc value, norm, term or point is written for it.</li>
+ *   <li>created on or after {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG}, every remaining null is dropped:
+ *   {@code [null]} is an absent field and {@code ["a", null, "b"]} is {@code ["a", "b"]}. No doc value, norm, term or point is written for
+ *   it.</li>
  *   <li>created before it, a null keeps a slot only where it is an element of the field's own array, which is the position synthetic
  *   source has to put it back into; {@code f: null} and {@code f: []} say the document has nothing for the field. A merge does not
  *   change this, since such an index keeps writing the slots.</li>
@@ -35,22 +36,14 @@ import org.elasticsearch.index.IndexVersions;
  */
 public final class ColumnarNullPolicy {
 
-    /**
-     * Gates dropping the nulls of a strictly columnar index. While it is off every index keeps recording null slots, whatever version
-     * it was created at, and no index created by a build with the flag on depends on the behaviour.
-     */
     public static final FeatureFlag FEATURE_FLAG = new FeatureFlag("columnar_drops_null_elements");
 
     private ColumnarNullPolicy() {}
 
-    /**
-     * Whether the index drops every null that remains after {@code null_value}, rather than keeping a slot for some of them.
-     */
     public static boolean dropsNulls(IndexSettings indexSettings) {
         return dropsNulls(indexSettings.getMode(), indexSettings.getIndexVersionCreated());
     }
 
-    /** Like {@link #dropsNulls(IndexSettings)}, for a mapper that kept the mode and version rather than the settings. */
     public static boolean dropsNulls(IndexMode mode, IndexVersion indexVersionCreated) {
         return FEATURE_FLAG.isEnabled()
             && mode.isStrictColumnar()
@@ -61,8 +54,7 @@ public final class ColumnarNullPolicy {
      * Whether a {@code null} that remains after {@code null_value} keeps a slot.
      *
      * @param elementOfFieldArray whether the null is an element of the field's own array, as opposed to the field's whole value or an
-     *                            element of an array of objects. The latter is not an order to promise: flattening
-     *                            {@code obj: [{f: null}, {f: "a"}]} into {@code f: [null, "a"]} is not something synthetic source does.
+     *                            element of an array of objects. Corresponds to {@code DocumentParserContext.isImmediateParentAnArray()}.
      */
     public static boolean keepsNullSlot(IndexSettings indexSettings, boolean elementOfFieldArray) {
         if (indexSettings.getMode().isStrictColumnar() == false) {
@@ -71,6 +63,10 @@ public final class ColumnarNullPolicy {
         if (dropsNulls(indexSettings)) {
             return false;
         }
+        // Only the legacy behavior of a strictly columnar index reaches here: one created before
+        // COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG, or one created at or after it while the feature flag is off. It keeps a slot only
+        // for a null that is an element of the field's own array. Once the feature flag is removed, an index created at or after the
+        // version that replaces it either is not strictly columnar or drops its nulls, so this stays for the older indices alone.
         return elementOfFieldArray;
     }
 

@@ -64,6 +64,9 @@ import org.elasticsearch.xpack.esql.expression.promql.function.PromqlBuiltinFunc
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDefinition;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
+import org.elasticsearch.xpack.esql.into.IntoOptions;
+import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
+import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -72,11 +75,9 @@ import org.elasticsearch.xpack.esql.plan.logical.Grok;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
-import org.elasticsearch.xpack.esql.plan.logical.ViewUnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
-import org.elasticsearch.xpack.esql.plan.logical.join.InnerJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinType;
@@ -84,6 +85,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.ResolvingProject;
 import org.elasticsearch.xpack.esql.plan.logical.promql.HistogramFraction;
 import org.elasticsearch.xpack.esql.plan.logical.promql.HistogramQuantile;
@@ -137,6 +139,7 @@ import static org.elasticsearch.xpack.esql.index.EsIndexGenerator.randomEsIndex;
 import static org.elasticsearch.xpack.esql.index.EsIndexGenerator.randomIndexProperties;
 import static org.elasticsearch.xpack.esql.index.EsIndexGenerator.randomRemotesWithIndices;
 import static org.elasticsearch.xpack.esql.plan.AbstractNodeSerializationTests.randomFieldAttributes;
+import static org.elasticsearch.xpack.esql.plan.logical.IntoSerializationTests.randomIntoOptions;
 import static org.elasticsearch.xpack.esql.plan.physical.LookupJoinExecSerializationTests.randomJoinOnExpression;
 import static org.elasticsearch.xpack.esql.type.EsFieldTestUtils.randomEsField;
 import static org.mockito.Mockito.mock;
@@ -198,7 +201,7 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         CIDRMatch.class,
         Fork.class,
         UnionAll.class,
-        ViewUnionAll.class
+        BranchPlan.class
     );
 
     // List of classes that are "unresolved" NamedExpression subclasses, therefore not suitable for use with logical/physical plan nodes.
@@ -423,11 +426,12 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
             return JoinTypes.ANTI;
         } else if (toBuildClass == MarkJoin.class) {
             return JoinTypes.MARK;
-        } else if (toBuildClass == InnerJoin.class) {
-            return JoinTypes.INNER;
-        } else if (toBuildClass == Join.class || toBuildClass == LookupJoin.class || toBuildClass == InlineJoin.class) {
-            return JoinTypes.LEFT;
-        }
+        } else if (toBuildClass == Join.class
+            || toBuildClass == LookupJoin.class
+            || toBuildClass == InlineJoin.class
+            || toBuildClass == SubqueryJoin.class) {
+                return JoinTypes.LEFT;
+            }
         throw new IllegalArgumentException("Unknown join plan node [" + toBuildClass.getName() + "]; no JoinType mapping defined");
     }
 
@@ -521,6 +525,8 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         } else if (argClass == Grok.Parser.class) {
             // Grok.Parser is a record / final, cannot be mocked
             return Grok.pattern(Source.EMPTY, randomGrokPattern());
+        } else if (argClass == IntoOptions.class) {
+            return randomIntoOptions();
         } else if (argClass == FileList.class) {
             // FileList implementations are package-private; use coordinator sentinel.
             return FileList.UNRESOLVED;
@@ -575,6 +581,10 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         } else if (argClass == Stat.class) {
             // record field
             return new EsStatsQueryExec.BasicStat(randomRealisticUnicodeOfLength(10), randomFrom(StatsType.values()), null);
+        } else if (argClass == BranchIdentity.class) {
+            // BranchIdentity is a record (final), so the mock fallback cannot proxy it; build a real one. BranchPlan's
+            // constructor normalizes the identity map against the branch map, so random keys are fine.
+            return randomFrom(BranchIdentity.INDEX, BranchIdentity.SUBQUERY, BranchIdentity.view(randomIdentifier()));
         } else if (argClass == Integer.class) {
             return randomInt();
         } else if (argClass == Double.class) {
@@ -583,10 +593,10 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
             // SemiJoin/AntiJoin/MarkJoin assert on their config type, so feed the matching one.
             return joinTypeFor(toBuildClass);
         } else if (toBuildClass == ResolvingProject.class && argType == LogicalPlan.class) {
-            // ResolvingProject's ctor asserts at most one $$unmapped_fields in the child output. randomResolvedExpression can draw
+            // ResolvingProject's ctor asserts at most one _unmapped_fields in the child output. randomResolvedExpression can draw
             // UnmappedFieldsAttribute for any Attribute arg, letting the random tree stack two — a shape the analyzer never builds.
             return randomEsRelation();
-        } else if (List.of(Fork.class, MergeExec.class, UnionAll.class, ViewUnionAll.class).contains(toBuildClass)
+        } else if (List.of(Fork.class, MergeExec.class, UnionAll.class, BranchPlan.class).contains(toBuildClass)
             && argType == LogicalPlan.class) {
                 // limit recursion of plans, in order to prevent stackoverflow errors
                 return randomEsRelation();
@@ -656,11 +666,7 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         }
         if (argClass == SliceSelection.class) {
             // a record, which cannot be mocked
-            return randomFrom(
-                SliceSelection.UNSPECIFIED,
-                SliceSelection.ALL,
-                SliceSelection.of(randomList(1, 3, () -> randomAlphaOfLengthBetween(1, 8)))
-            );
+            return randomFrom(SliceSelection.UNSPECIFIED, SliceSelection.of(randomList(1, 3, () -> randomAlphaOfLengthBetween(1, 8))));
         }
         if (argClass == IndexProperties.class) {
             IndexMode mode = randomFrom(IndexMode.availableModes());

@@ -14,15 +14,20 @@ import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.ReplaceSampledStatsBySampleAndStats;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.EnableSpatialDistancePushdown;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.EvaluateNestedPredicateInLucene;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ExtractDimensionFieldsAfterAggregation;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.InjectRowPositionForRecordRef;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.InsertExternalFieldExtraction;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.InsertFieldExtraction;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LoadNestedFromIndex;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushCountByKeywordToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushCountQueryAndTagsToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushExpressionsToFieldLoad;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushFiltersToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushLimitToExternalSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushLimitToSource;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushMinMaxStatsToLocalSource;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushNestedPredicateToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushSampleToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushStatsToExternalSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushStatsToSource;
@@ -31,9 +36,9 @@ import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushTopNToSou
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ReplaceRoundToWithQueryAndTags;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ReplaceSampledStatsByExactStats;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ReplaceSourceAttributes;
-import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SkipUnmappedFieldsExtraction;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SpatialDocValuesExtraction;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SpatialShapeDocValuesExtraction;
+import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRuleExecutor;
 
@@ -69,6 +74,7 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
             throw new VerificationException(failures);
         }
         log.debug("Local Physical plan:\n{}", optimizedPlan);
+        PlanJsonLog.debug(PlanJsonLog.Stage.LOCAL_PHYSICAL, optimizedPlan);
         return optimizedPlan;
     }
 
@@ -82,9 +88,12 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
             new PushTopNToSource(),
             new PushLimitToSource(),
             new PushLimitToExternalSource(),
+            new PushNestedPredicateToSource(),
+            new EvaluateNestedPredicateInLucene(),
             new PushFiltersToSource(),
             new PushSampleToSource(),
             new ReplaceSampledStatsByExactStats(),
+            new PushMinMaxStatsToLocalSource(),
             new PushStatsToSource(),
             new PushStatsToExternalSource(),
             new PushTopNIntoExternalSource(),
@@ -100,7 +109,8 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
             "Substitute RoundTo with QueryAndTags",
             Limiter.ONCE,
             new ReplaceRoundToWithQueryAndTags(),
-            new PushCountQueryAndTagsToSource()
+            new PushCountQueryAndTagsToSource(),
+            new PushCountByKeywordToSource()
         );
 
         // add the field extraction in just one pass
@@ -109,9 +119,9 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
             "Field extraction",
             Limiter.ONCE,
             new PushExpressionsToFieldLoad(), // It's important for this to run after Query and Tags
+            new LoadNestedFromIndex(),
             new ExtractDimensionFieldsAfterAggregation(),
             new InsertFieldExtraction(),
-            new SkipUnmappedFieldsExtraction(),
             new SpatialDocValuesExtraction(),
             new SpatialShapeDocValuesExtraction(),
             // Runs after PushTopNIntoExternalSource (which lives in the pushdown batch above) so we

@@ -11,6 +11,7 @@ import org.apache.logging.log4j.Level;
 import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
+import org.apache.lucene.util.StringHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.blobcache.BlobCacheMetrics;
@@ -41,7 +42,7 @@ import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.threadpool.ThreadPool;
-import org.elasticsearch.xpack.stateless.StatelessPlugin;
+import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.TestUtils;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSettings;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
@@ -49,12 +50,14 @@ import org.elasticsearch.xpack.stateless.cache.TimestampCapturingEvictionPolicy;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReader;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReaderService;
 import org.elasticsearch.xpack.stateless.cache.reader.MutableObjectStoreUploadTracker;
-import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
-import org.elasticsearch.xpack.stateless.commits.BlobFile;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
+import org.elasticsearch.xpack.stateless.commits.Blob;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
 import org.elasticsearch.xpack.stateless.commits.InternalFilesReplicatedRanges;
+import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
+import org.elasticsearch.xpack.stateless.commits.TimestampFieldValueRange;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.engine.StatelessReaderHeapBreaker;
 import org.elasticsearch.xpack.stateless.test.FakeStatelessNode;
@@ -106,6 +109,11 @@ public class SearchDirectoryTests extends ESTestCase {
         return createFakeStatelessNode(regionSize, cacheSize, false, false);
     }
 
+    private FakeStatelessNode createFakeStatelessNode(ByteSizeValue regionSize, ByteSizeValue cacheSize, Settings additionalNodeSettings)
+        throws IOException {
+        return createFakeStatelessNode(regionSize, cacheSize, false, false, IndexVersion.current(), additionalNodeSettings);
+    }
+
     private FakeStatelessNode createFakeStatelessNode(
         ByteSizeValue regionSize,
         ByteSizeValue cacheSize,
@@ -122,6 +130,17 @@ public class SearchDirectoryTests extends ESTestCase {
         boolean timestampBackfillEnabled,
         IndexVersion creationVersion
     ) throws IOException {
+        return createFakeStatelessNode(regionSize, cacheSize, hasTimestampField, timestampBackfillEnabled, creationVersion, Settings.EMPTY);
+    }
+
+    private FakeStatelessNode createFakeStatelessNode(
+        ByteSizeValue regionSize,
+        ByteSizeValue cacheSize,
+        boolean hasTimestampField,
+        boolean timestampBackfillEnabled,
+        IndexVersion creationVersion,
+        Settings additionalNodeSettings
+    ) throws IOException {
         return createFakeStatelessNode(regionSize, cacheSize, originalCacheBlobReader -> new CacheBlobReader() {
             @Override
             public ByteRange getRange(long position, int length, long remainingFileLength) {
@@ -134,7 +153,13 @@ public class SearchDirectoryTests extends ESTestCase {
             public void getRangeInputStream(long position, int length, ActionListener<InputStream> listener) {
                 originalCacheBlobReader.getRangeInputStream(position, length, listener);
             }
-        }, originalBlobContainer -> originalBlobContainer, hasTimestampField, timestampBackfillEnabled, creationVersion);
+        },
+            originalBlobContainer -> originalBlobContainer,
+            hasTimestampField,
+            timestampBackfillEnabled,
+            creationVersion,
+            additionalNodeSettings
+        );
     }
 
     private FakeStatelessNode createFakeStatelessNode(
@@ -146,6 +171,28 @@ public class SearchDirectoryTests extends ESTestCase {
         boolean timestampBackfillEnabled,
         IndexVersion creationVersion
     ) throws IOException {
+        return createFakeStatelessNode(
+            regionSize,
+            cacheSize,
+            objectStoreCacheBlobReaderWrapper,
+            blobContainerWrapper,
+            hasTimestampField,
+            timestampBackfillEnabled,
+            creationVersion,
+            Settings.EMPTY
+        );
+    }
+
+    private FakeStatelessNode createFakeStatelessNode(
+        ByteSizeValue regionSize,
+        ByteSizeValue cacheSize,
+        Function<CacheBlobReader, CacheBlobReader> objectStoreCacheBlobReaderWrapper,
+        Function<BlobContainer, BlobContainer> blobContainerWrapper,
+        boolean hasTimestampField,
+        boolean timestampBackfillEnabled,
+        IndexVersion creationVersion,
+        Settings additionalNodeSettings
+    ) throws IOException {
         return new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry()) {
 
             @Override
@@ -154,7 +201,8 @@ public class SearchDirectoryTests extends ESTestCase {
                     .put(super.nodeSettings())
                     .put(NodeRoleSettings.NODE_ROLES_SETTING.getKey(), DiscoveryNodeRole.SEARCH_ROLE.roleName())
                     .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), cacheSize)
-                    .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), regionSize);
+                    .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), regionSize)
+                    .put(additionalNodeSettings);
                 return settings.build();
             }
 
@@ -219,7 +267,7 @@ public class SearchDirectoryTests extends ESTestCase {
                             }
                         },
                         System::nanoTime,
-                        threadPool.executor(StatelessPlugin.SHARD_READ_THREAD_POOL),
+                        threadPool.executor(StatelessThreadPools.SHARD_READ_THREAD_POOL),
                         new ThreadLocalDirectoryMetricHolder<>(BlobStoreCacheDirectoryMetrics::new)
                     ) {
                         @Override
@@ -272,7 +320,7 @@ public class SearchDirectoryTests extends ESTestCase {
             final var blobContainer = searchDirectory.getBlobContainer(primaryTerm);
             final int minFileSize = CodecUtil.footerLength();
 
-            final String blobName = BatchedCompoundCommit.blobNameFromGeneration(1L);
+            final String blobName = BccBlob.blobNameFromGeneration(1L);
             long blobLength = 0L;
             long generation = 0L;
 
@@ -441,7 +489,8 @@ public class SearchDirectoryTests extends ESTestCase {
 
             {
                 searchDirectory.retainFiles(Set.of());
-                List<BlobLocation> blobLocations = createBlobLocations("blob1", 5);
+                final String blobName = BccBlob.blobNameFromGeneration(1);
+                List<BlobLocation> blobLocations = createBlobLocations(blobName, 5);
                 searchDirectory.updateCommit(
                     createCommit(
                         searchDirectory.shardId,
@@ -459,7 +508,7 @@ public class SearchDirectoryTests extends ESTestCase {
                 Collection<BlobFileRanges> blobFilesAndHighesRanges = searchDirectory.getHighestOffsetSegmentInfos();
                 assertEquals(1, blobFilesAndHighesRanges.size());
                 BlobFileRanges range = blobFilesAndHighesRanges.iterator().next();
-                assertEquals("blob1", range.blobName());
+                assertEquals(blobName, range.blobName());
                 assertEquals(blobLocations.getLast().offset(), range.blobLocation().offset());
             }
 
@@ -469,7 +518,7 @@ public class SearchDirectoryTests extends ESTestCase {
 
                 int numBlobs = randomIntBetween(2, 10);
                 for (int i = 0; i < numBlobs; i++) {
-                    String blobName = "blob_" + i;
+                    String blobName = BccBlob.blobNameFromGeneration(i + 1);
                     List<BlobLocation> blobLocations = createBlobLocations(blobName, 5);
                     expectedLocations.put(blobName, blobLocations.getFirst());
                     searchDirectory.updateCommit(
@@ -545,6 +594,151 @@ public class SearchDirectoryTests extends ESTestCase {
         }
     }
 
+    public void testBlobLengthTracksMetadataUpdates() throws IOException {
+        final var settings = Settings.builder()
+            .put(StatelessSharedBlobCacheService.STATELESS_CACHE_EVICT_OBSOLETE_REGIONS_ENABLED_SETTING.getKey(), false)
+            .build();
+        try (var node = createFakeStatelessNode(ByteSizeValue.ofBytes(4096), ByteSizeValue.ofBytes(4096), settings)) {
+            final var searchDirectory = SearchDirectory.unwrapDirectory(node.searchStore.directory());
+            final Blob blob1, blob2;
+            if (randomBoolean()) {
+                blob1 = new BccBlob(new PrimaryTermAndGeneration(1L, 1L));
+                blob2 = new BccBlob(new PrimaryTermAndGeneration(1L, 2L));
+            } else {
+                var segmentId = randomByteArrayOfLength(StringHelper.ID_LENGTH);
+                blob1 = new MergeBlob(MergeBlob.blobName(segmentId), 1L);
+                var otherSegmentId = randomArrayOtherThan(segmentId, () -> randomByteArrayOfLength(StringHelper.ID_LENGTH));
+                blob2 = new MergeBlob(MergeBlob.blobName(otherSegmentId), 1L);
+            }
+            assertThat(searchDirectory.blobLength(blob1).isPresent(), equalTo(false));
+
+            final var locationA = new BlobLocation(blob1, 0L, 100L);
+            final var locationB = new BlobLocation(blob1, 100L, 150L);
+            final var otherBlob = new BlobLocation(blob2, 0L, 40L);
+            searchDirectory.updateCommit(
+                new StatelessCompoundCommit(
+                    searchDirectory.shardId,
+                    new PrimaryTermAndGeneration(1L, 1L),
+                    1L,
+                    "_na_",
+                    Map.of("fileA", locationA, "fileB", locationB),
+                    250L,
+                    Set.of("fileA", "fileB"),
+                    0L,
+                    InternalFilesReplicatedRanges.EMPTY,
+                    Map.of(),
+                    null
+                )
+            );
+            assertThat(searchDirectory.blobLength(blob1).getAsLong(), equalTo(250L));
+            assertThat(searchDirectory.blobLength(blob2).isPresent(), equalTo(false));
+
+            final var locationC = new BlobLocation(blob1, 250L, 80L);
+            searchDirectory.updateCommit(
+                new StatelessCompoundCommit(
+                    searchDirectory.shardId,
+                    new PrimaryTermAndGeneration(1L, 1L),
+                    2L,
+                    "_na_",
+                    Map.of("fileA", locationA, "fileB", locationB, "fileC", locationC, "other", otherBlob),
+                    370L,
+                    Set.of("fileC", "other"),
+                    0L,
+                    InternalFilesReplicatedRanges.EMPTY,
+                    Map.of(),
+                    null
+                )
+            );
+            assertThat(searchDirectory.blobLength(blob1).getAsLong(), equalTo(330L));
+            assertThat(searchDirectory.blobLength(blob2).getAsLong(), equalTo(40L));
+            assertThat(searchDirectory.blobLength(new BccBlob(new PrimaryTermAndGeneration(2L, 1L))).isPresent(), equalTo(false));
+
+            // Dropping files, including the one at the end, leaves the length while any file still references the blob.
+            searchDirectory.retainFiles(Set.of("fileA", "fileC", "other"));
+            assertThat(searchDirectory.blobLength(blob1).getAsLong(), equalTo(330L));
+            assertThat(searchDirectory.blobLength(blob2).getAsLong(), equalTo(40L));
+
+            searchDirectory.retainFiles(Set.of("fileA", "other"));
+            assertThat(searchDirectory.blobLength(blob1).getAsLong(), equalTo(330L));
+            assertThat(searchDirectory.blobLength(blob2).getAsLong(), equalTo(40L));
+
+            searchDirectory.retainFiles(Set.of("other"));
+            assertThat(searchDirectory.blobLength(blob1).isPresent(), equalTo(false));
+            assertThat(searchDirectory.blobLength(blob2).getAsLong(), equalTo(40L));
+        }
+    }
+
+    public void testBlobLengthUsesFurthestFileEnd() throws IOException {
+        try (var node = createFakeStatelessNode(ByteSizeValue.ofBytes(4096), ByteSizeValue.ofBytes(4096))) {
+            final var searchDirectory = SearchDirectory.unwrapDirectory(node.searchStore.directory());
+            // fileLater starts further into the blob, but fileEarly extends past it.
+            final var fileEarly = createBlobLocation(1L, 1L, 0L, 500L);
+            final var fileLater = createBlobLocation(1L, 1L, 400L, 10L);
+            searchDirectory.updateCommit(
+                new StatelessCompoundCommit(
+                    searchDirectory.shardId,
+                    new PrimaryTermAndGeneration(1L, 1L),
+                    1L,
+                    "_na_",
+                    Map.of("fileEarly", fileEarly, "fileLater", fileLater),
+                    500L,
+                    Set.of(),
+                    0L,
+                    InternalFilesReplicatedRanges.EMPTY,
+                    Map.of(),
+                    null
+                )
+            );
+            assertThat(searchDirectory.blobLength(fileEarly.blob()).getAsLong(), equalTo(500L));
+        }
+    }
+
+    public void testGenerationalFileCopyExtendsBlobItIsNotStoredIn() throws IOException {
+        try (var node = createFakeStatelessNode(ByteSizeValue.ofBytes(4096), ByteSizeValue.ofBytes(4096))) {
+            final var searchDirectory = SearchDirectory.unwrapDirectory(node.searchStore.directory());
+            final String generationalFile = "_0_1.fnm";
+            final var firstLocation = createBlobLocation(1L, 1L, 0L, 80L);
+            searchDirectory.updateCommit(
+                new StatelessCompoundCommit(
+                    searchDirectory.shardId,
+                    new PrimaryTermAndGeneration(1L, 1L),
+                    1L,
+                    "_na_",
+                    Map.of(generationalFile, firstLocation),
+                    80L,
+                    Set.of(generationalFile),
+                    0L,
+                    InternalFilesReplicatedRanges.EMPTY,
+                    Map.of(),
+                    null
+                )
+            );
+            assertThat(searchDirectory.blobLength(firstLocation.blob()).getAsLong(), equalTo(80L));
+
+            // A later commit carries the same generational file from a longer copy in a new blob. The directory keeps
+            // the first location, but the copy still extends the new blob past the file that is stored there.
+            final var copiedLocation = createBlobLocation(1L, 2L, 40L, 200L);
+            final var newFile = createBlobLocation(1L, 2L, 0L, 40L);
+            searchDirectory.updateCommit(
+                new StatelessCompoundCommit(
+                    searchDirectory.shardId,
+                    new PrimaryTermAndGeneration(1L, 2L),
+                    2L,
+                    "_na_",
+                    Map.of(generationalFile, copiedLocation, "fileD", newFile),
+                    240L,
+                    Set.of(generationalFile),
+                    0L,
+                    InternalFilesReplicatedRanges.EMPTY,
+                    Map.of(),
+                    null
+                )
+            );
+            assertThat(searchDirectory.blobLength(firstLocation.blob()).getAsLong(), equalTo(80L));
+            assertThat(searchDirectory.blobLength(newFile.blob()).getAsLong(), equalTo(240L));
+        }
+    }
+
     private String randomNonSiFileName() {
         String siExtension = LuceneFilesExtensions.SI.getExtension();
         return randomValueOtherThanMany(name -> name.endsWith(siExtension), () -> randomAlphaOfLength(10));
@@ -576,10 +770,10 @@ public class SearchDirectoryTests extends ESTestCase {
             )
         ) {
             final var searchDirectory = SearchDirectory.unwrapDirectory(node.searchStore.directory());
-            BlobFile blobFile = new BlobFile("stateless_commit_1", new PrimaryTermAndGeneration(1, 1));
+            BccBlob bccBlob = new BccBlob("stateless_commit_1", new PrimaryTermAndGeneration(1, 1));
             var compoundCommit = TestUtils.getCommitWithInternalFilesReplicatedRanges(
                 searchDirectory.shardId,
-                blobFile,
+                bccBlob,
                 "_na_",
                 0,
                 regionSize.getBytes()
@@ -614,7 +808,7 @@ public class SearchDirectoryTests extends ESTestCase {
             // Commit A: fileA and the generational file are internal with timeRangeA.
             final var locationA = createBlobLocation(1L, 1L, 0L, 100L);
             final var genLocationGen1 = createBlobLocation(1L, 1L, 100L, 100L);
-            final var timeRangeA = new StatelessCompoundCommit.TimestampFieldValueRange(1000L, 2000L);
+            final var timeRangeA = new TimestampFieldValueRange(1000L, 2000L);
             searchDirectory.updateCommit(
                 createCommitWithTimestamp(
                     node.shardId,
@@ -639,7 +833,7 @@ public class SearchDirectoryTests extends ESTestCase {
             // the generational file has been copied into the gen-2 BCC, so commit B lists it at a *new* blob location.
             final var locationB = createBlobLocation(1L, 2L, 0L, 100L);
             final var genLocationGen2 = createBlobLocation(1L, 2L, 100L, 100L);
-            final var timeRangeB = new StatelessCompoundCommit.TimestampFieldValueRange(5000L, 6000L);
+            final var timeRangeB = new TimestampFieldValueRange(5000L, 6000L);
             searchDirectory.updateCommit(
                 createCommitWithTimestamp(
                     node.shardId,
@@ -710,8 +904,8 @@ public class SearchDirectoryTests extends ESTestCase {
             final var genFileSeg1 = "_1_1.fnm"; // soft-delete of segment _1, first written into BCC (1,2)
 
             // Backing bytes for the two BCC blobs so the generational files can actually be opened once their BCC is pinned.
-            writeBlob(blobContainer, BatchedCompoundCommit.blobNameFromGeneration(1L), 300);
-            writeBlob(blobContainer, BatchedCompoundCommit.blobNameFromGeneration(2L), 300);
+            writeBlob(blobContainer, BccBlob.blobNameFromGeneration(1L), 300);
+            writeBlob(blobContainer, BccBlob.blobNameFromGeneration(2L), 300);
 
             // Notification for the commit in BCC (1,1): segment _0 and its first soft-delete gen file, all internal to BCC (1,1).
             searchDirectory.updateCommit(
@@ -748,8 +942,8 @@ public class SearchDirectoryTests extends ESTestCase {
 
             // putIfAbsent keeps _0's gen file pinned to its first-seen BCC (1,1); _1's gen file is in BCC (1,2): the live commit is
             // multi-BCC.
-            assertThat(searchDirectory.getBlobLocation(genFileSeg0).getBatchedCompoundCommitTermAndGeneration(), equalTo(bcc1));
-            assertThat(searchDirectory.getBlobLocation(genFileSeg1).getBatchedCompoundCommitTermAndGeneration(), equalTo(bcc2));
+            assertThat(asInstanceOf(BccBlob.class, searchDirectory.getBlobLocation(genFileSeg0).blob()).termAndGeneration(), equalTo(bcc1));
+            assertThat(asInstanceOf(BccBlob.class, searchDirectory.getBlobLocation(genFileSeg1).blob()).termAndGeneration(), equalTo(bcc2));
 
             // The lagging refresh opens the older segment's generational file for the first time: it must acquire BCC (1,1).
             // Before the fix this throws "Cannot acquire [term=1, gen=1] for generational file [_0_1.liv]" because only the latest
@@ -832,15 +1026,12 @@ public class SearchDirectoryTests extends ESTestCase {
             }
         }) {
             final var searchDirectory = SearchDirectory.unwrapDirectory(node.searchStore.directory());
-            final var range = new StatelessCompoundCommit.TimestampFieldValueRange(1000L, 2000L);
+            final var range = new TimestampFieldValueRange(1000L, 2000L);
             final var locationWithTs = createBlobLocation(1L, 1L, 0L, regionSize.getBytes());
             final var locationWithoutTs = createBlobLocation(1L, 2L, 0L, regionSize.getBytes());
             final var withTimestamp = new BlobFileRanges(locationWithTs, range);
             final var withoutTimestamp = new BlobFileRanges(locationWithoutTs, null);
-            searchDirectory.updateMetadata(
-                Map.of("file-with-ts", withTimestamp, "file-without-ts", withoutTimestamp),
-                2 * regionSize.getBytes()
-            );
+            searchDirectory.mergeMetadata(Map.of("file-with-ts", withTimestamp, "file-without-ts", withoutTimestamp), false);
             // Mark the latest BCC as uploaded so the cache reader routes both files through the object store path
             searchDirectory.updateLatestUploadedBcc(new PrimaryTermAndGeneration(1L, 2L));
 
@@ -870,14 +1061,15 @@ public class SearchDirectoryTests extends ESTestCase {
                 equalTo(MINIMAL_CACHE_TIMESTAMP)
             );
 
-            final var metadataBlobName = BatchedCompoundCommit.blobNameFromGeneration(3L);
+            final var metadataBlobName = BccBlob.blobNameFromGeneration(3L);
             final var metadataTermAndGen = new PrimaryTermAndGeneration(1L, 3L);
             searchDirectory.updateLatestUploadedBcc(metadataTermAndGen);
-            var metadataReadDirectory = searchDirectory.createMetadataReadDirectory(true);
-            metadataReadDirectory.updateMetadata(
+            var metadataReadDirectory = searchDirectory.createNewInstance(
+                searchDirectory.blobContainer.get(),
+                true,
                 Map.of(
                     metadataBlobName,
-                    new BlobFileRanges(new BlobLocation(new BlobFile(metadataBlobName, metadataTermAndGen), 0L, regionSize.getBytes()))
+                    new BlobFileRanges(new BlobLocation(new BccBlob(metadataBlobName, metadataTermAndGen), 0L, regionSize.getBytes()))
                 ),
                 regionSize.getBytes()
             );
@@ -894,7 +1086,7 @@ public class SearchDirectoryTests extends ESTestCase {
     }
 
     public void testResolveRegionTimestampMillisFallback() throws IOException {
-        final var range = new StatelessCompoundCommit.TimestampFieldValueRange(1000L, 2000L);
+        final var range = new TimestampFieldValueRange(1000L, 2000L);
         final long rangeMidpoint = BlobFileRanges.midpointMillisOrUnknownForCache(range);
         final var regionSize = ByteSizeValue.ofBytes(4096);
         final var cacheSize = ByteSizeValue.ofBytes(regionSize.getBytes() * 100L);
@@ -980,7 +1172,7 @@ public class SearchDirectoryTests extends ESTestCase {
             IndexVersions.MINIMUM_COMPATIBLE.before(SearchDirectory.TIMESTAMP_FIELD_VALUE_RANGE_INTRODUCED_VERSION)
         );
 
-        final var range = new StatelessCompoundCommit.TimestampFieldValueRange(1000L, 2000L);
+        final var range = new TimestampFieldValueRange(1000L, 2000L);
         final long rangeMidpoint = BlobFileRanges.midpointMillisOrUnknownForCache(range);
         final var regionSize = ByteSizeValue.ofBytes(4096);
         final var cacheSize = ByteSizeValue.ofBytes(regionSize.getBytes() * 100L);
@@ -1129,8 +1321,8 @@ public class SearchDirectoryTests extends ESTestCase {
             final long primaryTerm = 1L;
             final var orphanTermAndGen = new PrimaryTermAndGeneration(primaryTerm, 1L);
             final var reReadTermAndGen = new PrimaryTermAndGeneration(primaryTerm, 2L);
-            final var orphanBlobName = BatchedCompoundCommit.blobNameFromGeneration(orphanTermAndGen.generation());
-            final var reReadBlobName = BatchedCompoundCommit.blobNameFromGeneration(reReadTermAndGen.generation());
+            final var orphanBlobName = BccBlob.blobNameFromGeneration(orphanTermAndGen.generation());
+            final var reReadBlobName = BccBlob.blobNameFromGeneration(reReadTermAndGen.generation());
 
             final var orphanKey = new FileCacheKey(node.shardId, primaryTerm, orphanBlobName);
             final var reReadKey = new FileCacheKey(node.shardId, primaryTerm, reReadBlobName);
@@ -1217,7 +1409,7 @@ public class SearchDirectoryTests extends ESTestCase {
         long generation,
         Map<String, BlobLocation> commitFiles,
         Set<String> internalFiles,
-        @Nullable StatelessCompoundCommit.TimestampFieldValueRange timestampRange
+        @Nullable TimestampFieldValueRange timestampRange
     ) {
         return new StatelessCompoundCommit(
             shardId,
@@ -1239,7 +1431,8 @@ public class SearchDirectoryTests extends ESTestCase {
         int offset = randomIntBetween(0, 500);  // model some initial offset in the File
         int length = randomIntBetween(10, 200);  // some small file length initially
         for (int i = 0; i < n; i++) {
-            locations.add(new BlobLocation(new BlobFile(blobName, new PrimaryTermAndGeneration(1, -1)), offset, length));
+            var termAndGeneration = new PrimaryTermAndGeneration(1, BccBlob.parseGenerationFromBlobName(blobName));
+            locations.add(new BlobLocation(new BccBlob(blobName, termAndGeneration), offset, length));
             offset += length;
             // randomly increase next file length a bit
             length += randomIntBetween(50, 200);

@@ -8,9 +8,11 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.Build;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
+import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksResponse;
 import org.elasticsearch.action.admin.cluster.reroute.ClusterRerouteUtils;
 import org.elasticsearch.action.fieldcaps.TransportFieldCapabilitiesAction;
@@ -21,18 +23,24 @@ import org.elasticsearch.cluster.coordination.FollowersChecker;
 import org.elasticsearch.cluster.coordination.LeaderChecker;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.component.Lifecycle;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.operator.DriverTaskRunner;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.FailingFieldPlugin;
 import org.elasticsearch.test.disruption.NetworkDisruption;
 import org.elasticsearch.test.disruption.ServiceDisruptionScheme;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.transport.RemoteClusterService;
+import org.elasticsearch.transport.TransportChannel;
+import org.elasticsearch.transport.TransportResponse;
 import org.elasticsearch.transport.TransportSettings;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -43,6 +51,7 @@ import org.elasticsearch.xpack.esql.EsqlStreamTestUtils.StreamOutcome;
 import org.elasticsearch.xpack.esql.EsqlStreamTestUtils.Terminal;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.plugin.ComputeService;
+import org.elasticsearch.xpack.esql.plugin.DataNodeComputeResponses;
 import org.elasticsearch.xpack.esql.plugin.TransportEsqlQueryAction;
 import org.junit.After;
 import org.junit.Before;
@@ -50,6 +59,7 @@ import org.junit.BeforeClass;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
@@ -61,6 +71,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
@@ -68,17 +79,24 @@ import java.util.stream.Collectors;
 import static org.elasticsearch.test.ESIntegTestCase.Scope.TEST;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlStreamTestUtils.assertStreamInvariants;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.in;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.not;
 
 /**
  * Integration tests for the ES|QL streaming API under network disruption.
- * Tests the pre-stream fault (non-200 HTTP status + single NDJSON error line) and
- * post-stream fault (error as the last NDJSON line, HTTP 200 already flushed) regimes.
+ * Tests the fault-before-first-page case (non-200 HTTP status and a single NDJSON error line) and
+ * the fault-after-first-page case (HTTP 200, at least one row line, and an error as the last
+ * NDJSON line). The response is only sent once the first page arrives, so a 200 response never ends
+ * in an error with no row lines.
  *
  * {@code numClientNodes = 1} gives a stable shard-free node to pin the REST client to and
  * ensures every compute request is a genuine inter-node transport hop. Real Netty HTTP is
@@ -128,6 +146,14 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
             .put(super.nodeSettings(nodeOrdinal, otherSettings))
             .put(DEFAULT_SETTINGS)
             .put(ExchangeService.INACTIVE_SINKS_INTERVAL_SETTING, SINK_INACTIVE_INTERVAL)
+            .put(
+                HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_OVERHEAD_SETTING.getKey(),
+                HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_OVERHEAD_SETTING.getDefault(Settings.EMPTY)
+            )
+            .put(
+                HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_TYPE_SETTING.getKey(),
+                HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_TYPE_SETTING.getDefault(Settings.EMPTY)
+            )
             .build();
         logger.info("settings {}", settings);
         return settings;
@@ -343,6 +369,38 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    /**
+     * A request body whose query produces pages of at most {@code pageSize} rows. With the default page size a small result
+     * fits in a handful of pages, so the query can finish before a mid-stream disruption lands. A small page size keeps the
+     * engine producing pages (and exchange fetches in flight) while the client is paused, so the disruption hits a running
+     * query. Callers must check {@link #canUseQueryPragmas()}.
+     */
+    private static String streamBody(String query, int pageSize) {
+        try (XContentBuilder builder = JsonXContent.contentBuilder()) {
+            builder.startObject().field("query", query);
+            builder.startObject("pragma").field("page_size", pageSize).endObject();
+            builder.field("accept_pragma_risks", true);
+            return Strings.toString(builder.endObject());
+        } catch (IOException e) {
+            throw new AssertionError("failed to build stream request body", e);
+        }
+    }
+
+    /** Like {@link #streamBody(String, int)}, with extra top-level fields such as {@code max_rows} or {@code max_bytes}. */
+    private static String streamBody(String query, int pageSize, Map<String, Object> extraFields) {
+        try (XContentBuilder builder = JsonXContent.contentBuilder()) {
+            builder.startObject().field("query", query);
+            builder.startObject("pragma").field("page_size", pageSize).endObject();
+            builder.field("accept_pragma_risks", true);
+            for (Map.Entry<String, Object> field : extraFields.entrySet()) {
+                builder.field(field.getKey(), field.getValue());
+            }
+            return Strings.toString(builder.endObject());
+        } catch (IOException e) {
+            throw new AssertionError("failed to build stream request body", e);
+        }
+    }
+
     private static String describe(StreamOutcome outcome) {
         return Strings.format(
             "httpStatus=%s, lines=%d, terminal=%s, error=%s, transportFailure=%s",
@@ -355,7 +413,7 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testHappyPathOverRealHttp() throws Exception {
-        StreamOutcome outcome = stream(streamBody("FROM " + STREAM_INDEX + " | LIMIT 100"), null, "batch_size=5");
+        StreamOutcome outcome = stream(streamBody("FROM " + STREAM_INDEX + " | LIMIT 100"), null);
         assertServerFullyCleanedUp();
         assertStreamInvariants(outcome, false, 100);
         assertThat("happy path must produce a footer", outcome.terminal(), equalTo(Terminal.FOOTER));
@@ -363,37 +421,218 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
 
     public void testFaultBeforeStreamStartYieldsHttpError() throws Exception {
         failActionOnAllNodes(TransportFieldCapabilitiesAction.ACTION_NODE_NAME, "injected field-caps failure for pre-stream test");
-        StreamOutcome outcome = stream(streamBody("FROM " + STREAM_INDEX + " | LIMIT 100"), null, "batch_size=5");
+        StreamOutcome outcome = stream(streamBody("FROM " + STREAM_INDEX + " | LIMIT 100"), null);
         assertServerFullyCleanedUp();
         assertStreamInvariants(outcome, false, 100);
         assertNotEquals("field-caps fault before stream start must produce a non-200 HTTP status", 200, (int) outcome.httpStatus());
         assertThat("terminal must be an error line", outcome.terminal(), equalTo(Terminal.ERROR));
     }
 
-    private void assertPostStreamFaultBecomesErrorLine(String action) throws Exception {
-        AtomicLong faultHits = failActionOnAllNodes(action, "injected failure for post-stream test");
-        StreamOutcome outcome = stream(
-            streamBody("FROM " + STREAM_INDEX + " | LIMIT 1000"),
-            null,
-            "batch_size=5",
-            "allow_partial_results=false"
-        );
+    private void assertFaultBeforeFirstPageYieldsHttpError(String action) throws Exception {
+        AtomicLong faultHits = failActionOnAllNodes(action, "injected failure before the first page");
+        StreamOutcome outcome = stream(streamBody("FROM " + STREAM_INDEX + " | LIMIT 1000"), null, "allow_partial_results=false");
         assertThat("injected fault on [" + action + "] was never invoked; " + describe(outcome), faultHits.get(), greaterThan(0L));
         assertServerFullyCleanedUp();
         assertStreamInvariants(outcome, false, 1000);
-        assertThat("HTTP status must be 200 because it was already flushed", outcome.httpStatus(), equalTo(200));
-        assertThat("stream must have started with a columns line", outcome.lines().get(0), hasKey("columns"));
-        assertThat("error after stream start must arrive as last NDJSON line", outcome.terminal(), equalTo(Terminal.ERROR));
-        assertNotEquals("in-body status must not be 200", 200, ((Number) outcome.terminalLine().get("status")).intValue());
+        assertNotEquals("a fault before the first page must produce a non-200 HTTP status", 200, (int) outcome.httpStatus());
+        assertThat(outcome.terminal(), equalTo(Terminal.ERROR));
         assertNotEquals("error type must not be remote_transport_exception", "remote_transport_exception", outcome.errorType());
     }
 
-    public void testFaultAfterStreamStartYieldsErrorAsLastLine() throws Exception {
-        assertPostStreamFaultBecomesErrorLine(ExchangeService.OPEN_EXCHANGE_ACTION_NAME);
+    public void testOpenExchangeFaultBeforeFirstPageYieldsHttpError() throws Exception {
+        assertFaultBeforeFirstPageYieldsHttpError(ExchangeService.OPEN_EXCHANGE_ACTION_NAME);
     }
 
-    public void testExchangeFaultAfterStreamStartYieldsErrorAsLastLine() throws Exception {
-        assertPostStreamFaultBecomesErrorLine(ExchangeService.EXCHANGE_ACTION_NAME);
+    public void testExchangeFaultBeforeFirstPageYieldsHttpError() throws Exception {
+        assertFaultBeforeFirstPageYieldsHttpError(ExchangeService.EXCHANGE_ACTION_NAME);
+    }
+
+    public void testExchangeFaultAfterFirstPageYieldsErrorAsLastLine() throws Exception {
+        assumeTrue("requires query pragmas for page_size", canUseQueryPragmas());
+        AtomicLong faultHits = new AtomicLong();
+        AtomicBoolean firstFetchPassed = new AtomicBoolean();
+        AtomicBoolean failing = new AtomicBoolean();
+        List<TransportChannel> held = new ArrayList<>();
+        for (String node : internalCluster().getNodeNames()) {
+            MockTransportService.getInstance(node)
+                .addRequestHandlingBehavior(ExchangeService.EXCHANGE_ACTION_NAME, (handler, request, channel, task) -> {
+                    // One fetch delivers the first page; parking the rest keeps the exchange from draining before the fault is armed.
+                    if (firstFetchPassed.compareAndSet(false, true)) {
+                        handler.messageReceived(request, channel, task);
+                        return;
+                    }
+                    synchronized (held) {
+                        if (failing.get() == false) {
+                            held.add(channel);
+                            return;
+                        }
+                    }
+                    faultHits.incrementAndGet();
+                    channel.sendResponse(new RuntimeException("injected failure after the first page"));
+                });
+        }
+        StreamOutcome outcome = streamPausingAt(1, streamBody("FROM " + STREAM_INDEX + " | LIMIT 1000", 5), true, () -> {
+            List<TransportChannel> toFail;
+            synchronized (held) {
+                failing.set(true);
+                toFail = List.copyOf(held);
+                held.clear();
+            }
+            for (TransportChannel channel : toFail) {
+                faultHits.incrementAndGet();
+                channel.sendResponse(new RuntimeException("injected failure after the first page"));
+            }
+        }, "allow_partial_results=false");
+        assertServerFullyCleanedUp();
+        assertStreamInvariants(outcome, false, 1000);
+        assertThat(outcome.httpStatus(), equalTo(200));
+        assertThat("line 1 must be a row", outcome.lines().get(1), instanceOf(List.class));
+        assertThat("the exchange fault must be hit after the first page", faultHits.get(), greaterThan(0L));
+        assertThat("an exchange fault after the first page must end with an error line", outcome.terminal(), equalTo(Terminal.ERROR));
+        assertNotEquals("error type must not be remote_transport_exception", "remote_transport_exception", outcome.errorType());
+    }
+
+    public void testBreakerTripBeforeFirstPageYieldsHttpError() throws Exception {
+        setRequestCircuitBreakerLimit(ByteSizeValue.ofBytes(between(256, 512)));
+        StreamOutcome outcome;
+        try {
+            outcome = stream(
+                streamBody("FROM " + STREAM_INDEX + " | STATS c = COUNT_DISTINCT(value) BY tag"),
+                null,
+                "allow_partial_results=false"
+            );
+        } finally {
+            setRequestCircuitBreakerLimit(null);
+        }
+        assertServerFullyCleanedUp();
+        assertStreamInvariants(outcome, false, 10);
+        assertThat(
+            "a breaker trip before the first page must surface as HTTP 429",
+            outcome.httpStatus(),
+            equalTo(RestStatus.TOO_MANY_REQUESTS.getStatus())
+        );
+        assertThat(outcome.terminal(), equalTo(Terminal.ERROR));
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testFailureFooterCarriesCompletedSubPlanWarnings() throws Exception {
+        String query = "FROM "
+            + FAIL_INDEX
+            + " | INLINE STATS m = MAX(TO_INTEGER(CONCAT(\"a\", TO_STRING(x)))) | KEEP fail_me, m | LIMIT 100";
+        StreamOutcome outcome = stream(streamBody(query), null, "allow_partial_results=false");
+        assertServerFullyCleanedUp();
+        assertThat(describe(outcome), outcome.terminal(), equalTo(Terminal.ERROR));
+
+        Map<String, Object> footer = outcome.terminalLine();
+        logger.info("--> failure footer: {}", footer);
+        List<String> warnings = (List<String>) footer.get("warnings");
+        assertThat(warnings, hasItem(containsString("evaluation of [TO_INTEGER(")));
+        assertThat(footer, hasKey("took"));
+        Map<String, Object> error = (Map<String, Object>) footer.get("error");
+        assertThat(error, hasKey("root_cause"));
+        assertThat(footer, not(hasKey("documents_found")));
+    }
+
+    /**
+     * A response that ends at {@code max_rows} or {@code max_bytes} builds its last line while the query is still running. If an
+     * earlier phase (here the IN-subquery) already did partial work, the last line must say so: {@code complete: false} for the
+     * truncation, and {@code is_partial: true} with the phase's warnings for the partial work.
+     *
+     * <p>The coordinator learns about that work only from the completion info of the earlier phase's data-node responses. It is
+     * not recorded in the execution info until the final result arrives, which is after the response has ended. A real source of
+     * such work is a lenient external read that dropped records; here the subquery's data-node responses are rewritten instead, so
+     * the test needs no external source. A small page size keeps the outer query blocked on back-pressure when the limit is reached,
+     * so its final result cannot arrive first and mark the execution info partial.</p>
+     */
+    @SuppressWarnings("unchecked")
+    public void testLimitFooterReportsPartialIntermediatePhase() throws Exception {
+        assumeTrue("requires query pragmas for page_size", canUseQueryPragmas());
+        String subIndex = "stream_sub";
+        int subDocCount = 50;
+        assertAcked(
+            prepareCreate(subIndex).setSettings(Settings.builder().put("index.number_of_shards", 1).put("index.number_of_replicas", 0))
+                .setMapping("value", "type=integer")
+        );
+        List<IndexRequestBuilder> docs = new ArrayList<>(subDocCount);
+        for (int i = 0; i < subDocCount; i++) {
+            docs.add(client().prepareIndex(subIndex).setSource(Map.of("value", i)));
+        }
+        indexRandom(true, docs);
+        ensureGreen(subIndex);
+
+        String partialWarning = "Line 1:1: injected partial work in an earlier phase; results are partial";
+        AtomicLong rewrites = new AtomicLong();
+        for (String node : internalCluster().getNodeNames()) {
+            MockTransportService.getInstance(node)
+                .addRequestHandlingBehavior(ComputeService.DATA_ACTION_NAME, (handler, request, channel, task) -> {
+                    if (request instanceof IndicesRequest indicesRequest && Arrays.asList(indicesRequest.indices()).contains(subIndex)) {
+                        handler.messageReceived(request, new PartialWorkChannel(channel, partialWarning, rewrites), task);
+                    } else {
+                        handler.messageReceived(request, channel, task);
+                    }
+                });
+        }
+
+        // Every row of the outer query matches, so the unlimited result is subDocCount rows; the limit must cut it short.
+        String query = "FROM " + STREAM_INDEX + " | WHERE value IN (FROM " + subIndex + " | KEEP value) | SORT value | KEEP value";
+        Map<String, Object> limit = randomBoolean() ? Map.of("max_rows", between(1, 10)) : Map.of("max_bytes", between(1, 30));
+        StreamOutcome outcome = stream(streamBody(query, 5, limit), null, "allow_partial_results=true");
+        assertServerFullyCleanedUp();
+
+        assertThat("the subquery's data-node responses must have been rewritten; " + describe(outcome), rewrites.get(), greaterThan(0L));
+        assertThat(describe(outcome), outcome.httpStatus(), equalTo(200));
+        assertThat(describe(outcome), outcome.terminal(), equalTo(Terminal.FOOTER));
+        Map<String, Object> footer = outcome.terminalLine();
+        assertThat("limit " + limit + ", footer " + footer, footer.get("complete"), equalTo(false));
+        assertThat("rows were left unsent", outcome.rowCount(), lessThan((long) subDocCount));
+        assertThat("an earlier phase's partial work must show in the last line", footer.get("is_partial"), equalTo(true));
+        assertThat((List<String>) footer.get("warnings"), hasItem(partialWarning));
+    }
+
+    /** Delegates to {@code delegate}, but marks every data-node compute response as partial work with {@code warning}. */
+    private static final class PartialWorkChannel implements TransportChannel {
+        private final TransportChannel delegate;
+        private final String warning;
+        private final AtomicLong rewrites;
+
+        PartialWorkChannel(TransportChannel delegate, String warning, AtomicLong rewrites) {
+            this.delegate = delegate;
+            this.warning = warning;
+            this.rewrites = rewrites;
+        }
+
+        @Override
+        public String getProfileName() {
+            return delegate.getProfileName();
+        }
+
+        @Override
+        public void sendResponse(TransportResponse response) {
+            delegate.sendResponse(rewrite(response));
+        }
+
+        @Override
+        public void sendResponse(TransportResponse response, CircuitBreaker circuitBreaker) {
+            delegate.sendResponse(rewrite(response), circuitBreaker);
+        }
+
+        @Override
+        public void sendResponse(Exception exception) {
+            delegate.sendResponse(exception);
+        }
+
+        @Override
+        public TransportVersion getVersion() {
+            return delegate.getVersion();
+        }
+
+        private TransportResponse rewrite(TransportResponse response) {
+            TransportResponse rewritten = DataNodeComputeResponses.markPartial(response, warning);
+            if (rewritten != response) {
+                rewrites.incrementAndGet();
+            }
+            return rewritten;
+        }
     }
 
     private void assertShardFailureMidStream(boolean allowPartial) throws Exception {
@@ -406,7 +645,7 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
             STREAM_INDEX,
             limit
         );
-        StreamOutcome outcome = stream(body, null, "batch_size=5", "allow_partial_results=" + allowPartial);
+        StreamOutcome outcome = stream(body, null, "allow_partial_results=" + allowPartial);
         assertServerFullyCleanedUp();
         assertStreamInvariants(outcome, allowPartial, limit);
         if (allowPartial) {
@@ -470,7 +709,7 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
                 refCount = ((Number) rows.get(0).get(0)).longValue();
                 assertThat("COUNT over all-failing shards must be 0", refCount, equalTo(0L));
             }
-            StreamOutcome outcome = stream(streamBody(query), null, "batch_size=5", "allow_partial_results=true");
+            StreamOutcome outcome = stream(streamBody(query), null, "allow_partial_results=true");
             assertServerFullyCleanedUp();
             assertStreamInvariants(outcome, true, 1);
             assertThat("HTTP status must be 200", outcome.httpStatus(), equalTo(200));
@@ -490,7 +729,7 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
         } else {
             expectThrows(Exception.class, () -> run(request).close());
 
-            StreamOutcome outcome = stream(streamBody(query), null, "batch_size=5", "allow_partial_results=false");
+            StreamOutcome outcome = stream(streamBody(query), null, "allow_partial_results=false");
             assertServerFullyCleanedUp();
             assertStreamInvariants(outcome, false, 1);
             assertThat(
@@ -510,24 +749,25 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testNodeRestartMidStream() throws Exception {
+        assumeTrue("requires query pragmas for page_size", canUseQueryPragmas());
         StreamOutcome outcome = streamPausingAt(
             1,
-            streamBody("FROM " + STREAM_INDEX + " | LIMIT 1000"),
+            streamBody("FROM " + STREAM_INDEX + " | LIMIT 1000", 2),
             true,
-            () -> internalCluster().restartRandomDataNode(),
-            "batch_size=2"
+            () -> internalCluster().restartRandomDataNode()
         );
         assertServerFullyCleanedUp();
         assertStreamInvariants(outcome, false, 1000);
     }
 
     public void testClientAbortsMidStream() throws Exception {
+        assumeTrue("requires query pragmas for page_size", canUseQueryPragmas());
         int abortAfterLines = between(2, 6);
-        StreamOutcome outcome = stream(streamBody("FROM " + STREAM_INDEX + " | LIMIT 1000"), (lineIndex, line, control) -> {
+        StreamOutcome outcome = stream(streamBody("FROM " + STREAM_INDEX + " | LIMIT 1000", 2), (lineIndex, line, control) -> {
             if (lineIndex == abortAfterLines - 1) {
                 control.abort();
             }
-        }, "batch_size=2");
+        });
         assertServerFullyCleanedUp();
         assertThat("status must be 200 — abort is a client decision after stream started", outcome.httpStatus(), equalTo(200));
         assertThat("no terminal line expected after abort", outcome.terminal(), equalTo(Terminal.NONE));
@@ -536,16 +776,16 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testSlowConsumerUnderNetworkDelay() throws Exception {
+        assumeTrue("requires query pragmas for page_size", canUseQueryPragmas());
         ServiceDisruptionScheme delay = installDisruption(
             NetworkDisruption.NetworkDelay.random(random(), TimeValue.timeValueMillis(2000), TimeValue.timeValueMillis(5000))
         );
 
         StreamOutcome outcome = streamPausingAt(
             1,
-            streamBody("FROM " + STREAM_INDEX + " | EVAL pad = REPEAT(\"x\", 2048) | LIMIT 1000"),
+            streamBody("FROM " + STREAM_INDEX + " | EVAL pad = REPEAT(\"x\", 2048) | LIMIT 1000", 2),
             true,
-            delay::startDisrupting,
-            "batch_size=2"
+            delay::startDisrupting
         );
 
         assertServerFullyCleanedUp();
@@ -554,6 +794,7 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testRandomDisruptionDuringStream() throws Exception {
+        assumeTrue("requires query pragmas for page_size", canUseQueryPragmas());
         boolean allowPartial = randomBoolean();
         int pageSize = between(1, 8);
         int limit = randomBoolean() ? between(100, 1000) : streamDocCount + between(1, 100);
@@ -565,16 +806,15 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
             limit,
             faultAtLine
         );
-        String body = streamBody("FROM " + STREAM_INDEX + " | LIMIT " + limit);
+        String body = streamBody("FROM " + STREAM_INDEX + " | LIMIT " + limit, pageSize);
         String partialParam = "allow_partial_results=" + allowPartial;
-        String batchParam = "batch_size=" + pageSize;
 
         ServiceDisruptionScheme scheme = addRandomDisruptionScheme();
 
         if (faultAtLine == 0) {
             logger.info("--> pre-stream disruption [{}]", scheme);
             scheme.startDisrupting();
-            StreamOutcome outcome = stream(body, null, partialParam, batchParam);
+            StreamOutcome outcome = stream(body, null, partialParam);
             assertServerFullyCleanedUp();
             assertStreamInvariants(outcome, allowPartial, limit);
             assertStreamDeliveredCompleteRows(outcome, limit);
@@ -583,7 +823,7 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
             StreamOutcome outcome = streamPausingAt(gateLineIndex, body, false, () -> {
                 logger.info("--> post-stream disruption [{}] at line {}", scheme, faultAtLine);
                 scheme.startDisrupting();
-            }, partialParam, batchParam);
+            }, partialParam);
             assertServerFullyCleanedUp();
             assertStreamInvariants(outcome, allowPartial, limit);
             assertStreamDeliveredCompleteRows(outcome, limit);
@@ -687,7 +927,7 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
             new EsqlStreamQueryRequest(source, ActionListener.wrap(resultStream -> {
                 nullColumnsRef.set(resultStream.nullColumns());
                 resultStream.publisher().subscribe(subscriber);
-            }, subscriber.failure::set), true, randomIntBetween(1, 10))
+            }, subscriber.failure::set), true)
         );
         future.actionGet(TimeValue.timeValueSeconds(60));
         subscriber.rethrowIfFailed();

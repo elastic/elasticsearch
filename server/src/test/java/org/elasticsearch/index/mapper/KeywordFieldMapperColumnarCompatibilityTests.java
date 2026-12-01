@@ -9,18 +9,33 @@
 
 package org.elasticsearch.index.mapper;
 
+import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.Tokenizer;
+import org.apache.lucene.analysis.core.KeywordTokenizer;
+import org.apache.lucene.analysis.miscellaneous.ASCIIFoldingFilter;
+import org.apache.lucene.analysis.miscellaneous.TrimFilter;
+import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
-import org.elasticsearch.index.codec.columnar.ColumnarDocValuesFormatSelector;
-import org.elasticsearch.indices.recovery.RecoverySettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.analysis.AnalyzerScope;
+import org.elasticsearch.index.analysis.IndexAnalyzers;
+import org.elasticsearch.index.analysis.LowercaseNormalizer;
+import org.elasticsearch.index.analysis.NamedAnalyzer;
+import org.elasticsearch.test.index.IndexVersionUtils;
+import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Parity tests for {@link KeywordFieldMapper#mapColumnBatch} against the row path.
@@ -63,10 +78,38 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
     }
 
     private static Settings columnarSettings() {
-        return Settings.builder()
-            .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
-            .put(RecoverySettings.INDICES_RECOVERY_SOURCE_ENABLED_SETTING.getKey(), false)
-            .build();
+        return Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+    }
+
+    // A normalizer with a name other than "lowercase" keeps the original value for synthetic source by default.
+    private static final String CUSTOM_NORMALIZER = "custom_lowercase";
+
+    // Changes the length of a value in both directions: white space is trimmed, and "ß" becomes "ss".
+    private static final String TRIM_AND_FOLD_NORMALIZER = "trim_and_fold";
+
+    private static Analyzer trimAndFoldNormalizer() {
+        return new Analyzer() {
+            @Override
+            protected TokenStreamComponents createComponents(String fieldName) {
+                final Tokenizer tokenizer = new KeywordTokenizer();
+                return new TokenStreamComponents(tokenizer, new ASCIIFoldingFilter(new TrimFilter(tokenizer)));
+            }
+        };
+    }
+
+    @Override
+    protected IndexAnalyzers createIndexAnalyzers(IndexSettings indexSettings) {
+        return IndexAnalyzers.of(
+            Map.of("default", new NamedAnalyzer("default", AnalyzerScope.INDEX, new StandardAnalyzer())),
+            Map.of(
+                "lowercase",
+                new NamedAnalyzer("lowercase", AnalyzerScope.INDEX, new LowercaseNormalizer()),
+                CUSTOM_NORMALIZER,
+                new NamedAnalyzer(CUSTOM_NORMALIZER, AnalyzerScope.INDEX, new LowercaseNormalizer()),
+                TRIM_AND_FOLD_NORMALIZER,
+                new NamedAnalyzer(TRIM_AND_FOLD_NORMALIZER, AnalyzerScope.INDEX, trimAndFoldNormalizer())
+            )
+        );
     }
 
     public void testSingleValue() throws IOException {
@@ -116,6 +159,53 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
         );
     }
 
+    private static Settings emptyStringAsNullSettings() {
+        return Settings.builder().put(columnarSettings()).put(FieldMapper.EMPTY_KEYWORD_STRING_AS_NULL_SETTING.getKey(), true).build();
+    }
+
+    public void testEmptyStringAsNull() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "keyword").endObject()),
+            emptyStringAsNullSettings(),
+            batch(
+                "empty string as null",
+                1L,
+                doc("d1", 1L, "{\"f\":\"\"}"),
+                doc("d2", 2L, "{\"f\":\"alpha\"}"),
+                doc("d3", 3L, "{\"f\":null}"),
+                doc("d4", 4L, "{}")
+            )
+        );
+    }
+
+    public void testEmptyStringAsNullWithinAnArray() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "keyword").endObject()),
+            emptyStringAsNullSettings(),
+            batch(
+                "empty string as null within an array",
+                1L,
+                doc("d1", 1L, "{\"f\":[\"alpha\",\"\",\"beta\"]}"),
+                doc("d2", 2L, "{\"f\":[\"\"]}"),
+                doc("d3", 3L, "{\"f\":[\"\",\"\"]}")
+            )
+        );
+    }
+
+    public void testEmptyStringAsNullTakesTheNullValue() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "keyword").field("null_value", "NA").endObject()),
+            emptyStringAsNullSettings(),
+            batch(
+                "empty string as null takes the null value",
+                1L,
+                doc("d1", 1L, "{\"f\":\"\"}"),
+                doc("d2", 2L, "{\"f\":[\"alpha\",\"\"]}"),
+                doc("d3", 3L, "{}")
+            )
+        );
+    }
+
     public void testMixedBatch() throws IOException {
         assertColumnarMatchesXContent(
             mapping(b -> b.startObject(FIELD).field("type", "keyword").endObject()),
@@ -159,6 +249,30 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
                 doc("d4", 4L, "{}")
             )
         );
+    }
+
+    /**
+     * A scalar JSON float keeps the client's spelling even when it is not canonical (#163555). Array elements still
+     * index the canonical rendering under batch indexing until part 2 carries their spellings.
+     */
+    public void testDoubleValuesKeepSpelling() throws IOException {
+        for (SourceEncoder encoder : SourceEncoder.available()) {
+            assertColumnarMatchesXContent(
+                mapping(b -> b.startObject(FIELD).field("type", "keyword").endObject()),
+                columnarSettings(),
+                encoder,
+                batch(
+                    "double spellings, " + encoder,
+                    1L,
+                    doc("d1", 1L, "{\"f\":-1.90}"),
+                    doc("d2", 2L, "{\"f\":1e3}"),
+                    doc("d3", 3L, "{\"f\":2.5}"),
+                    doc("d4", 4L, "{}"),
+                    doc("d5", 5L, "{\"f\":123.41999816894531}"),
+                    doc("d6", 6L, "{\"f\":12.40}")
+                )
+            );
+        }
     }
 
     public void testBooleanValues() throws IOException {
@@ -249,7 +363,7 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
         // One string value, one absent doc, and an empty string.
         assertColumnarMatchesXContent(mapping(b -> {
             b.startObject(FIELD).field("type", "keyword");
-            b.startObject("doc_values").field("multi_value", false).endObject();
+            b.field("multi_value", false);
             b.endObject();
         }),
             columnarSettings(),
@@ -267,7 +381,7 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
         // Present value, absent doc ({}), and explicit JSON null without null_value -> absent.
         assertColumnarMatchesXContent(mapping(b -> {
             b.startObject(FIELD).field("type", "keyword");
-            b.startObject("doc_values").field("multi_value", false).endObject();
+            b.field("multi_value", false);
             b.endObject();
         }),
             columnarSettings(),
@@ -285,7 +399,7 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
         // Explicit JSON null is substituted with null_value.
         assertColumnarMatchesXContent(mapping(b -> {
             b.startObject(FIELD).field("type", "keyword").field("null_value", "NULL");
-            b.startObject("doc_values").field("multi_value", false).endObject();
+            b.field("multi_value", false);
             b.endObject();
         }),
             columnarSettings(),
@@ -303,7 +417,7 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
         // index:false — only the binary DV column is emitted, no terms column.
         assertColumnarMatchesXContent(mapping(b -> {
             b.startObject(FIELD).field("type", "keyword").field("index", false);
-            b.startObject("doc_values").field("multi_value", false).endObject();
+            b.field("multi_value", false);
             b.endObject();
         }), columnarSettings(), batch("no-index dv-only multi_value=false", 1L, doc("d1", 1L, "{\"f\":\"only_dv\"}"), doc("d2", 2L, "{}")));
     }
@@ -312,7 +426,7 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
         // Default index:true — both a terms column and a binary DV column are emitted.
         assertColumnarMatchesXContent(mapping(b -> {
             b.startObject(FIELD).field("type", "keyword");
-            b.startObject("doc_values").field("multi_value", false).endObject();
+            b.field("multi_value", false);
             b.endObject();
         }),
             columnarSettings(),
@@ -330,7 +444,7 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
         // Numeric and boolean scalars are stringified by utf8Cursor, matching the row path.
         assertColumnarMatchesXContent(mapping(b -> {
             b.startObject(FIELD).field("type", "keyword");
-            b.startObject("doc_values").field("multi_value", false).endObject();
+            b.field("multi_value", false);
             b.endObject();
         }),
             columnarSettings(),
@@ -347,7 +461,7 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
     public void testIgnoreAboveIsNoOpMultiValueFalse() throws IOException {
         assertColumnarMatchesXContent(mapping(b -> {
             b.startObject(FIELD).field("type", "keyword").field("ignore_above", 8);
-            b.startObject("doc_values").field("multi_value", false).endObject();
+            b.field("multi_value", false);
             b.endObject();
         }),
             columnarSettings(),
@@ -361,7 +475,7 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
         // because the source STRING column contains no null slots (explicit JSON nulls promote to UNION).
         assertColumnarMatchesXContent(mapping(b -> {
             b.startObject(FIELD).field("type", "keyword").field("null_value", "NULL");
-            b.startObject("doc_values").field("multi_value", false).endObject();
+            b.field("multi_value", false);
             b.endObject();
         }),
             columnarSettings(),
@@ -380,7 +494,7 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
         // the fast path.
         assertColumnarMatchesXContent(mapping(b -> {
             b.startObject(FIELD).field("type", "keyword");
-            b.startObject("doc_values").field("multi_value", false).endObject();
+            b.field("multi_value", false);
             b.endObject();
         }),
             columnarSettings(),
@@ -399,7 +513,7 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
         // length-validation scan across many rows.
         assertColumnarMatchesXContent(mapping(b -> {
             b.startObject(FIELD).field("type", "keyword");
-            b.startObject("doc_values").field("multi_value", false).endObject();
+            b.field("multi_value", false);
             b.endObject();
         }),
             columnarSettings(),
@@ -423,7 +537,7 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
         // zero-copy, matching the row path which extracts the sole element.
         assertColumnarMatchesXContent(mapping(b -> {
             b.startObject(FIELD).field("type", "keyword");
-            b.startObject("doc_values").field("multi_value", false).endObject();
+            b.field("multi_value", false);
             b.endObject();
         }),
             columnarSettings(),
@@ -483,7 +597,7 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
         final FieldMapper mapper = (FieldMapper) mapperService.mappingLookup().getMapper(FIELD);
         assertFalse(
             "a dimension whose routing is extracted while mapping must not be columnar",
-            mapper.supportsColumnarParse(mapperService.getIndexSettings())
+            mapper.supportsColumnarParse(mapperService.getIndexSettings(), Set.of())
         );
     }
 
@@ -503,8 +617,106 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
         );
         assertTrue(
             "TSDB keyword dimensions now take the columnar path via SORTED_SET emission",
-            mapper.supportsColumnarParse(mapperService.getIndexSettings())
+            mapper.supportsColumnarParse(mapperService.getIndexSettings(), Set.of())
         );
+    }
+
+    /** A stored keyword records no offsets, so index-level {@code keep: arrays} sends the array to {@code _ignored_source}. */
+    public void testTsdbKeepArraysStoredArrayBailsOut() throws IOException {
+        assertTsdbKeepModeArrayBailsOut(
+            tsdbKeepSettings("arrays"),
+            b -> b.field("type", "keyword").field("store", true),
+            "[\"b\",\"a\",\"b\"]"
+        );
+    }
+
+    /** As above, for a field-level keep mode, which does not propagate to the sub-field that would otherwise record offsets. */
+    public void testTsdbFieldKeepArraysStoredArrayBailsOut() throws IOException {
+        assertTsdbKeepModeArrayBailsOut(
+            tsdbKeepSettings(null),
+            b -> b.field("type", "keyword").field("store", true).field("synthetic_source_keep", "arrays"),
+            "[\"b\",\"a\",\"b\"]"
+        );
+    }
+
+    public void testTsdbFieldKeepArraysMultiFieldArrayBailsOut() throws IOException {
+        assertTsdbKeepModeArrayBailsOut(tsdbKeepSettings(null), b -> {
+            b.field("type", "keyword").field("synthetic_source_keep", "arrays");
+            b.startObject("fields").startObject("sub").field("type", "keyword").endObject().endObject();
+        }, "[\"b\",\"a\",\"b\"]");
+    }
+
+    /** Under {@code synthetic_source_keep: all} the row path keeps every value of the field in {@code _ignored_source}. */
+    public void testTsdbFieldKeepAllArrayBailsOut() throws IOException {
+        assertTsdbKeepModeArrayBailsOut(
+            tsdbKeepSettings(null),
+            b -> b.field("type", "keyword").field("synthetic_source_keep", "all"),
+            "[\"b\",\"a\"]"
+        );
+    }
+
+    /**
+     * Under {@code synthetic_source_keep: all} the row path copies every value of the field, scalars included, into
+     * {@code _ignored_source}, which the columnar path does not write, so the field is not eligible for the columnar path at all.
+     * Without the setting the same field is.
+     */
+    public void testTsdbFieldKeepAllIsNotColumnar() throws IOException {
+        for (boolean keepAll : new boolean[] { false, true }) {
+            final var mapperService = createMapperService(tsdbKeepSettings(null), mapping(b -> {
+                b.startObject("@timestamp").field("type", "date").endObject();
+                b.startObject("dim").field("type", "keyword").field("time_series_dimension", true).endObject();
+                b.startObject(FIELD).field("type", "keyword");
+                if (keepAll) {
+                    b.field("synthetic_source_keep", "all");
+                }
+                b.endObject();
+            }));
+            final FieldMapper mapper = (FieldMapper) mapperService.mappingLookup().getMapper(FIELD);
+            assertEquals(
+                "keep all: " + keepAll,
+                keepAll == false,
+                mapper.supportsColumnarParse(mapperService.getIndexSettings(), Set.of())
+            );
+        }
+    }
+
+    /**
+     * {@code f} is a plain {@code keyword} field next to a keyword dimension, so its row-path handling of arrays is decided by
+     * {@code synthetic_source_keep} rather than by being a dimension.
+     */
+    private static Settings tsdbKeepSettings(String indexKeep) {
+        final Settings.Builder builder = Settings.builder()
+            .put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES.getName())
+            .putList(IndexMetadata.INDEX_DIMENSIONS.getKey(), "dim")
+            .put(IndexSettings.TIME_SERIES_START_TIME.getKey(), "-9999-01-01T00:00:00Z")
+            .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), "9999-01-01T00:00:00Z");
+        if (indexKeep != null) {
+            builder.put(Mapper.SYNTHETIC_SOURCE_KEEP_INDEX_SETTING.getKey(), indexKeep);
+        }
+        return builder.build();
+    }
+
+    /**
+     * Maps one {@code f} array under a keep mode the row path honours by writing {@code _ignored_source} (or offsets), which the
+     * columnar path does not, and asserts the batch is refused so it falls back to the row path.
+     */
+    private void assertTsdbKeepModeArrayBailsOut(
+        Settings settings,
+        CheckedConsumer<XContentBuilder, IOException> fieldMapping,
+        String array
+    ) throws IOException {
+        final var mapperService = createMapperService(settings, mapping(b -> {
+            b.startObject("@timestamp").field("type", "date").endObject();
+            b.startObject("dim").field("type", "keyword").field("time_series_dimension", true).endObject();
+            b.startObject(FIELD);
+            fieldMapping.accept(b);
+            b.endObject();
+        }));
+        final UnsupportedOperationException ex = expectThrows(
+            UnsupportedOperationException.class,
+            () -> mapColumnarLeaf(mapperService, FIELD, "{\"@timestamp\":1705320000000,\"f\":" + array + "}")
+        );
+        assertTrue(ex.getMessage(), ex.getMessage().contains("may keep array source outside a strict-columnar index mode"));
     }
 
     /** TIME_SERIES settings listing {@code f} under the given dimension-source setting. */
@@ -526,23 +738,14 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
     // =========================================================================
 
     private static Settings columnarCodecSettings() {
-        return Settings.builder()
-            .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
-            .put(IndexSettings.COLUMNAR_CODEC_ENABLED_SETTING.getKey(), true)
-            .put(RecoverySettings.INDICES_RECOVERY_SOURCE_ENABLED_SETTING.getKey(), false)
-            .build();
-    }
-
-    private void assumeColumnarCodecEnabled() {
-        assumeTrue("columnar_codec feature flag must be enabled", ColumnarDocValuesFormatSelector.COLUMNAR_CODEC_FEATURE_FLAG.isEnabled());
+        return Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
     }
 
     public void testColumnarCodecSingleValue() throws IOException {
-        assumeColumnarCodecEnabled();
         final boolean multiValue = randomBoolean();
         assertColumnarMatchesXContent(mapping(b -> {
             b.startObject(FIELD).field("type", "keyword");
-            b.startObject("doc_values").field("multi_value", multiValue).endObject();
+            b.field("multi_value", multiValue);
             b.endObject();
         }),
             columnarCodecSettings(),
@@ -558,12 +761,11 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
     }
 
     public void testColumnarCodecNoIndexDocValuesOnly() throws IOException {
-        assumeColumnarCodecEnabled();
         final boolean multiValue = randomBoolean();
         // index:false, so the doc-values column is the only output and cannot ride along with a terms column.
         assertColumnarMatchesXContent(mapping(b -> {
             b.startObject(FIELD).field("type", "keyword").field("index", false);
-            b.startObject("doc_values").field("multi_value", multiValue).endObject();
+            b.field("multi_value", multiValue);
             b.endObject();
         }),
             columnarCodecSettings(),
@@ -577,12 +779,11 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
     }
 
     public void testColumnarCodecIgnoreAbove() throws IOException {
-        assumeColumnarCodecEnabled();
         final boolean multiValue = randomBoolean();
         // A value that trips ignore_above writes no doc value, and deoptimizes the shared terms column it would have ridden on.
         assertColumnarMatchesXContent(mapping(b -> {
             b.startObject(FIELD).field("type", "keyword").field("ignore_above", 8);
-            b.startObject("doc_values").field("multi_value", multiValue).endObject();
+            b.field("multi_value", multiValue);
             b.endObject();
         }),
             columnarCodecSettings(),
@@ -597,11 +798,10 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
     }
 
     public void testColumnarCodecNullValueSubstitution() throws IOException {
-        assumeColumnarCodecEnabled();
         final boolean multiValue = randomBoolean();
         assertColumnarMatchesXContent(mapping(b -> {
             b.startObject(FIELD).field("type", "keyword").field("null_value", "NULL");
-            b.startObject("doc_values").field("multi_value", multiValue).endObject();
+            b.field("multi_value", multiValue);
             b.endObject();
         }),
             columnarCodecSettings(),
@@ -616,12 +816,11 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
     }
 
     public void testColumnarCodecScalarCoercions() throws IOException {
-        assumeColumnarCodecEnabled();
         final boolean multiValue = randomBoolean();
         // A non-STRING source column is built through the shared builder, whichever framing the doc values take.
         assertColumnarMatchesXContent(mapping(b -> {
             b.startObject(FIELD).field("type", "keyword");
-            b.startObject("doc_values").field("multi_value", multiValue).endObject();
+            b.field("multi_value", multiValue);
             b.endObject();
         }),
             columnarCodecSettings(),
@@ -636,7 +835,6 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
     }
 
     public void testColumnarCodecArrayOrder() throws IOException {
-        assumeColumnarCodecEnabled();
         // The multi-valued arm, where the payload replaces both the inline-null blob and its .counts companion.
         assertColumnarMatchesXContent(
             mapping(b -> b.startObject(FIELD).field("type", "keyword").endObject()),
@@ -649,6 +847,130 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
                 doc("d3", 3L, "{\"f\":[null]}"),
                 doc("d4", 4L, "{\"f\":[]}"),
                 doc("d5", 5L, "{}")
+            )
+        );
+    }
+
+    // ---- normalizer ---------------------------------------------------------------------------
+
+    public void testNormalizer() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "keyword").field("normalizer", "lowercase").endObject()),
+            columnarSettings(),
+            batch(
+                "normalizer",
+                1L,
+                doc("d1", 1L, "{\"f\":\"MiXed\"}"),
+                doc("d2", 2L, "{\"f\":[\"Alpha\",null,\"BETA\",\"alpha\"]}"),
+                doc("d3", 3L, "{}"),
+                doc("d4", 4L, "{\"f\":null}"),
+                doc("d5", 5L, "{\"f\":\"already lower\"}"),
+                doc("d6", 6L, "{\"f\":\"ÀÉÎ Straße\"}")
+            ),
+            batch("normalizer on booleans", 1L, doc("d1", 1L, "{\"f\":true}"), doc("d2", 2L, "{\"f\":[false,true]}"))
+        );
+    }
+
+    public void testNormalizerMultiValueFalse() throws IOException {
+        // A STRING source column, which without the normalizer would be the output column itself.
+        assertColumnarMatchesXContent(mapping(b -> {
+            b.startObject(FIELD).field("type", "keyword").field("normalizer", "lowercase");
+            b.field("multi_value", false);
+            b.endObject();
+        }),
+            columnarSettings(),
+            batch(
+                "normalizer multi_value=false",
+                1L,
+                doc("d1", 1L, "{\"f\":\"Hello\"}"),
+                doc("d2", 2L, "{}"),
+                doc("d3", 3L, "{\"f\":\"WORLD\"}")
+            ),
+            batch("normalizer multi_value=false, dense", 1L, doc("d1", 1L, "{\"f\":\"A\"}"), doc("d2", 2L, "{\"f\":\"b\"}"))
+        );
+    }
+
+    public void testNormalizerAppliesToNullValue() throws IOException {
+        final boolean multiValue = randomBoolean();
+        assertColumnarMatchesXContent(mapping(b -> {
+            b.startObject(FIELD).field("type", "keyword").field("normalizer", "lowercase").field("null_value", "Not Available");
+            b.field("multi_value", multiValue);
+            b.endObject();
+        }),
+            columnarSettings(),
+            batch(
+                "normalizer with null_value multi_value=" + multiValue,
+                1L,
+                doc("d1", 1L, "{\"f\":null}"),
+                doc("d2", 2L, "{\"f\":\"Real\"}"),
+                doc("d3", 3L, "{}")
+            )
+        );
+    }
+
+    public void testNormalizerWithIgnoreAbove() throws IOException {
+        final boolean multiValue = randomBoolean();
+        // ignore_above reads the raw value, and the copy kept for synthetic source is the raw value too. Strictly columnar indices
+        // make ignore_above inert from IGNORE_ABOVE_NO_OP_IN_COLUMNAR, so this runs on the last version before it.
+        assertColumnarMatchesXContent(IndexVersionUtils.getPreviousVersion(IndexVersions.IGNORE_ABOVE_NO_OP_IN_COLUMNAR), mapping(b -> {
+            b.startObject(FIELD).field("type", "keyword").field("normalizer", TRIM_AND_FOLD_NORMALIZER);
+            b.field("normalizer_skip_store_original_value", true).field("ignore_above", 5);
+            b.field("multi_value", multiValue);
+            b.endObject();
+        }),
+            columnarSettings(),
+            batch(
+                "normalizer with ignore_above multi_value=" + multiValue,
+                1L,
+                doc("d1", 1L, "{\"f\":\"  ab  \"}"),    // above the limit, below it when normalized: ignored
+                doc("d2", 2L, "{\"f\":\"ßßß\"}"),       // below the limit, above it when normalized: indexed
+                doc("d3", 3L, "{\"f\":\"Short\"}"),
+                doc("d4", 4L, "{}")
+            )
+        );
+    }
+
+    public void testNormalizerSubFieldNextToTextSubField() throws IOException {
+        // The shape of process.name in the Elastic Endpoint mappings.
+        assertColumnarMatchesXContent(mapping(b -> {
+            b.startObject(FIELD).field("type", "keyword").field("ignore_above", 1024);
+            b.startObject("fields");
+            b.startObject("caseless").field("type", "keyword").field("normalizer", "lowercase").field("ignore_above", 1024).endObject();
+            b.startObject("text").field("type", "text").endObject();
+            b.endObject();
+            b.endObject();
+        }),
+            columnarSettings(),
+            batch(
+                "normalizer sub-field next to text sub-field",
+                1L,
+                doc("d1", 1L, "{\"f\":\"Cmd.EXE\"}"),
+                doc("d2", 2L, "{\"f\":[\"PowerShell.exe\",null,\"svchost.EXE\"]}"),
+                doc("d3", 3L, "{}"),
+                doc("d4", 4L, "{\"f\":\"" + "X".repeat(1025) + "\"}")
+            )
+        );
+    }
+
+    public void testCustomNormalizerSubField() throws IOException {
+        // A sub-field is not in _source, so strict columnar mode accepts a normalizer that keeps the original value there.
+        assertColumnarMatchesXContent(mapping(b -> {
+            b.startObject(FIELD).field("type", "keyword");
+            b.startObject("fields")
+                .startObject("norm")
+                .field("type", "keyword")
+                .field("normalizer", CUSTOM_NORMALIZER)
+                .endObject()
+                .endObject();
+            b.endObject();
+        }),
+            columnarSettings(),
+            batch(
+                "custom normalizer sub-field",
+                1L,
+                doc("d1", 1L, "{\"f\":\"MiXed\"}"),
+                doc("d2", 2L, "{\"f\":[\"B\",\"a\"]}"),
+                doc("d3", 3L, "{}")
             )
         );
     }
@@ -744,7 +1066,7 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
         assertColumnarMatchesXContent(mapping(b -> {
             b.startObject(FIELD).field("type", "keyword");
             b.startObject("fields").startObject("raw").field("type", "keyword");
-            b.startObject("doc_values").field("multi_value", false).endObject();
+            b.field("multi_value", false);
             b.endObject().endObject();
             b.endObject();
         }),
@@ -778,7 +1100,7 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
         // on_failure=FAIL document-level error instead.
         final var mapperService = createMapperService(columnarSettings(), mapping(b -> {
             b.startObject(FIELD).field("type", "keyword");
-            b.startObject("doc_values").field("multi_value", false).endObject();
+            b.field("multi_value", false);
             b.endObject();
         }));
         expectThrows(UnsupportedOperationException.class, () -> mapColumnarLeaf(mapperService, FIELD, "{\"f\":[\"a\",\"b\"]}"));
@@ -790,10 +1112,147 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
         // on_failure=FAIL document-level error instead.
         final var mapperService = createMapperService(columnarSettings(), mapping(b -> {
             b.startObject(FIELD).field("type", "keyword");
-            b.startObject("doc_values").field("nullability", false).endObject();
+            b.field("nullability", false);
             b.endObject();
         }));
         expectThrows(UnsupportedOperationException.class, () -> mapColumnarLeaf(mapperService, FIELD, "{\"f\":\"value\"}", "{\"f\":null}"));
+    }
+
+    private static Settings requiredIgnoreSettings(Settings settings) {
+        return Settings.builder().put(settings).put(FieldMapper.DOC_VALUES_ON_FAILURE_SETTING.getKey(), "ignore").build();
+    }
+
+    public void testNullsAreNotValuesWithoutNullValueWhenSingleValued() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "keyword").field("multi_value", false).endObject()),
+            columnarSettings(),
+            batch("nulls only", 1L, doc("d1", 1L, "{\"f\":\"a\"}"), doc("d2", 2L, "{\"f\":[null,null]}"), doc("d3", 3L, "{\"f\":[null]}"))
+        );
+    }
+
+    /** With a null_value a null element is a real value, so {@code [null,null]} is two values and a single-valued field rejects it. */
+    public void testNullsAreValuesWithNullValueWhenSingleValued() throws IOException {
+        final var mapperService = createMapperService(
+            columnarSettings(),
+            mapping(b -> b.startObject(FIELD).field("type", "keyword").field("multi_value", false).field("null_value", "NA").endObject())
+        );
+        expectThrows(
+            UnsupportedOperationException.class,
+            () -> mapColumnarLeaf(mapperService, FIELD, "{\"f\":\"a\"}", "{\"f\":[null,null]}")
+        );
+    }
+
+    /** A null next to a real value is not a second value without a null_value, so a single-valued field accepts {@code ["a",null]}. */
+    public void testRealValueWithNullIsSingleValuedWithoutNullValue() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "keyword").field("multi_value", false).endObject()),
+            columnarSettings(),
+            batch("value and null", 1L, doc("d1", 1L, "{\"f\":[\"a\",null]}"), doc("d2", 2L, "{\"f\":[null,\"b\"]}"))
+        );
+    }
+
+    /** With a null_value the null in {@code ["a",null]} is a real second value, so a single-valued field rejects it. */
+    public void testRealValueWithNullIsMultiValuedWithNullValue() throws IOException {
+        final var mapperService = createMapperService(
+            columnarSettings(),
+            mapping(b -> b.startObject(FIELD).field("type", "keyword").field("multi_value", false).field("null_value", "NA").endObject())
+        );
+        expectThrows(UnsupportedOperationException.class, () -> mapColumnarLeaf(mapperService, FIELD, "{\"f\":[\"a\",null]}"));
+    }
+
+    /**
+     * A nullability=false field whose array holds no non-null value has no value, so under on_failure=ignore the batch path records it in
+     * _ignored as the row path does, and still writes the doc values any other array writes, null slots included. Both in-order layouts
+     * are covered: the columnar codec's payload, and the inline-null blob plus count column of indices created before the codec. A
+     * document without the field, or where it is null, goes in _ignored the same way.
+     */
+    public void testRequiredFieldWithoutValueIsIgnored() throws IOException {
+        final boolean multiValue = randomBoolean();
+        final String values = multiValue
+            ? "[\"" + randomAlphanumericOfLength(5) + "\",\"" + randomAlphanumericOfLength(5) + "\"]"
+            : "[\"" + randomAlphanumericOfLength(5) + "\"]";
+        assertColumnarMatchesXContent(
+            randomFrom(IndexVersion.current(), IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG)),
+            mapping(
+                b -> b.startObject(FIELD).field("type", "keyword").field("nullability", false).field("multi_value", multiValue).endObject()
+            ),
+            requiredIgnoreSettings(columnarSettings()),
+            batch(
+                "required field without a value",
+                1L,
+                doc("d1", 1L, "{\"f\":" + values + "}"),
+                doc("d2", 2L, "{\"f\":" + randomFrom("[]", "[[]]", "[null]", "[null,null]") + "}")
+            ),
+            batch("missing and null", 1L, doc("d1", 1L, "{\"f\":" + values + "}"), doc("d2", 2L, "{}"), doc("d3", 3L, "{\"f\":null}"))
+        );
+    }
+
+    /**
+     * An empty string read as null does not satisfy nullability=false either, on its own or as the only value in an array. The second
+     * batch is a STRING column, which holds no arrays, but still needs the check because of the empty string.
+     */
+    public void testRequiredFieldWithOnlyEmptyStringsIsIgnored() throws IOException {
+        final boolean multiValue = randomBoolean();
+        assertColumnarMatchesXContent(
+            mapping(
+                b -> b.startObject(FIELD).field("type", "keyword").field("nullability", false).field("multi_value", multiValue).endObject()
+            ),
+            requiredIgnoreSettings(emptyStringAsNullSettings()),
+            batch(
+                "required field with only empty strings",
+                1L,
+                doc("d1", 1L, "{\"f\":[\"" + randomAlphanumericOfLength(5) + "\"]}"),
+                doc("d2", 2L, "{\"f\":" + randomFrom("\"\"", "[\"\"]", "[\"\",null]", "[[\"\"]]") + "}")
+            ),
+            batch(
+                "STRING column with an empty string",
+                1L,
+                doc("d1", 1L, "{\"f\":\"" + randomAlphanumericOfLength(5) + "\"}"),
+                doc("d2", 2L, "{\"f\":\"\"}")
+            )
+        );
+    }
+
+    /** Under index-level nullability=false a multi-field is required too, so it is recorded in _ignored next to its parent. */
+    public void testRequiredMultiFieldWithoutValueIsIgnored() throws IOException {
+        final String values = "[\"" + randomAlphanumericOfLength(5) + "\"]";
+        assertColumnarMatchesXContent(mapping(b -> {
+            b.startObject(FIELD).field("type", "keyword");
+            b.startObject("fields").startObject("raw").field("type", "keyword").endObject().endObject();
+            b.endObject();
+        }),
+            requiredIgnoreSettings(
+                Settings.builder().put(columnarSettings()).put(FieldMapper.DOC_VALUES_NULLABILITY_SETTING.getKey(), false).build()
+            ),
+            batch(
+                "required multi-field without a value",
+                1L,
+                doc("d1", 1L, "{\"f\":" + values + "}"),
+                doc("d2", 2L, "{\"f\":" + randomFrom("[]", "[[]]", "[null]", "[null,null]") + "}")
+            ),
+            batch("missing and null", 1L, doc("d1", 1L, "{\"f\":" + values + "}"), doc("d2", 2L, "{}"), doc("d3", 3L, "{\"f\":null}"))
+        );
+    }
+
+    /**
+     * A null_value exempts a field from nullability=false, as on the row path: a null document reads as the null_value and a missing one
+     * is allowed, so neither goes in _ignored.
+     */
+    public void testRequiredFieldWithNullValueIsNotIgnored() throws IOException {
+        final String nullValue = randomAlphanumericOfLength(5);
+        assertColumnarMatchesXContent(
+            mapping(
+                b -> b.startObject(FIELD).field("type", "keyword").field("nullability", false).field("null_value", nullValue).endObject()
+            ),
+            requiredIgnoreSettings(columnarSettings()),
+            batch(
+                "null_value",
+                1L,
+                doc("d1", 1L, "{\"f\":\"" + randomAlphanumericOfLength(5) + "\"}"),
+                doc("d2", 2L, "{}"),
+                doc("d3", 3L, "{\"f\":" + randomFrom("null", "[null]") + "}")
+            )
+        );
     }
 
     public void testMixedTypeSubFields() throws IOException {
@@ -929,6 +1388,77 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
         );
     }
 
+    public void testTsdbNormalizer() throws IOException {
+        // SORTED_SET doc values hold the normalized values, so values that differ only by case collapse on both paths.
+        assertColumnarMatchesXContent(mapping(b -> {
+            b.startObject("@timestamp").field("type", "date").endObject();
+            b.startObject(FIELD).field("type", "keyword").field("time_series_dimension", true).endObject();
+            b.startObject("tag").field("type", "keyword").field("normalizer", "lowercase").endObject();
+        }),
+            tsdbDimensionSettings(),
+            batch(
+                "TSDB keyword normalizer",
+                1L,
+                doc(tsdbId(ST_TS_A), ST_ROUTING, ST_TSID, 1L, "{\"f\":\"host-a\",\"tag\":\"MiXed\",\"@timestamp\":" + ST_TS_A + "}"),
+                doc(
+                    tsdbId(ST_TS_A + 1000L),
+                    ST_ROUTING,
+                    ST_TSID,
+                    2L,
+                    "{\"f\":\"host-a\",\"tag\":[\"Dup\",\"DUP\",\"other\"],\"@timestamp\":" + (ST_TS_A + 1000L) + "}"
+                ),
+                doc(tsdbId(ST_TS_A + 2000L), ST_ROUTING, ST_TSID, 3L, "{\"f\":\"host-a\",\"@timestamp\":" + (ST_TS_A + 2000L) + "}")
+            )
+        );
+    }
+
+    public void testTsdbNormalizerWithIgnoreAbove() throws IOException {
+        // ignore_above is active in TSDB at the current version. It reads the raw value, and the fallback keeps the raw value too.
+        assertColumnarMatchesXContent(mapping(b -> {
+            b.startObject("@timestamp").field("type", "date").endObject();
+            b.startObject(FIELD).field("type", "keyword").field("time_series_dimension", true).endObject();
+            b.startObject("tag").field("type", "keyword").field("normalizer", TRIM_AND_FOLD_NORMALIZER);
+            b.field("normalizer_skip_store_original_value", true).field("ignore_above", 5);
+            b.endObject();
+        }),
+            tsdbDimensionSettings(),
+            batch(
+                "TSDB keyword normalizer with ignore_above",
+                1L,
+                // above the limit, below it when normalized: ignored
+                doc(tsdbId(ST_TS_A), ST_ROUTING, ST_TSID, 1L, "{\"f\":\"host-a\",\"tag\":\"  ab  \",\"@timestamp\":" + ST_TS_A + "}"),
+                // "ßßß" is below the limit, above it when normalized: indexed
+                doc(
+                    tsdbId(ST_TS_A + 1000L),
+                    ST_ROUTING,
+                    ST_TSID,
+                    2L,
+                    "{\"f\":\"host-a\",\"tag\":[\"ßßß\",\"  ab  \",\"ok\"],\"@timestamp\":" + (ST_TS_A + 1000L) + "}"
+                ),
+                doc(tsdbId(ST_TS_A + 2000L), ST_ROUTING, ST_TSID, 3L, "{\"f\":\"host-a\",\"@timestamp\":" + (ST_TS_A + 2000L) + "}")
+            )
+        );
+    }
+
+    public void testTsdbNormalizerKeepingOriginalValueIsNotColumnar() throws IOException {
+        // The original value goes to _ignored_source, which the batch path does not write outside the strictly columnar modes.
+        for (boolean skipStoreOriginalValue : new boolean[] { false, true }) {
+            final var mapperService = createMapperService(tsdbKeepSettings(null), mapping(b -> {
+                b.startObject("@timestamp").field("type", "date").endObject();
+                b.startObject("dim").field("type", "keyword").field("time_series_dimension", true).endObject();
+                b.startObject(FIELD).field("type", "keyword").field("normalizer", "lowercase");
+                b.field("normalizer_skip_store_original_value", skipStoreOriginalValue);
+                b.endObject();
+            }));
+            final FieldMapper mapper = (FieldMapper) mapperService.mappingLookup().getMapper(FIELD);
+            assertEquals(
+                "normalizer_skip_store_original_value=" + skipStoreOriginalValue,
+                skipStoreOriginalValue,
+                mapper.supportsColumnarParse(mapperService.getIndexSettings(), Set.of())
+            );
+        }
+    }
+
     public void testTsdbIgnoreAboveSingleValuePerDoc() throws IOException {
         // One ignore_above-exceeded value per document is stored as a synthetic-source fallback blob.
         // The batch path must emit the SeparateCount blob + .counts sidecar to match the row path.
@@ -976,6 +1506,52 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
                 doc(tsdbId(ST_TS_A + 1000L), ST_ROUTING, ST_TSID, 2L, "{\"f\":\"other\",\"@timestamp\":" + (ST_TS_A + 1000L) + "}")
             )
         );
+    }
+
+    public void testNoIndexValueLongerThanMaxTermLengthOrderedPath() throws IOException {
+        // index:false with multi-value doc values stores values in array order, which takes the ordered batch path.
+        final String longValue = "a".repeat(IndexWriter.MAX_TERM_LENGTH + 1);
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "keyword").field("index", false).endObject()),
+            columnarSettings(),
+            batch(
+                "no-index value longer than max term length, ordered path",
+                1L,
+                doc("d1", 1L, "{\"f\":\"" + longValue + "\"}"),
+                doc("d2", 2L, "{\"f\":[\"short\",\"" + longValue + "\"]}"),
+                doc("d3", 3L, "{}")
+            )
+        );
+    }
+
+    public void testNoIndexValueLongerThanMaxTermLengthUnorderedPath() throws IOException {
+        // multi_value=false does not record array order, which takes the unordered batch path.
+        final String longValue = "a".repeat(IndexWriter.MAX_TERM_LENGTH + 1);
+        assertColumnarMatchesXContent(mapping(b -> {
+            b.startObject(FIELD).field("type", "keyword").field("index", false);
+            b.field("multi_value", false);
+            b.endObject();
+        }),
+            columnarSettings(),
+            batch(
+                "no-index value longer than max term length, unordered path",
+                1L,
+                doc("d1", 1L, "{\"f\":\"" + longValue + "\"}"),
+                doc("d2", 2L, "{}")
+            )
+        );
+    }
+
+    public void testNoIndexValueLongerThanNonIndexedFieldLimitThrows() throws IOException {
+        final MapperService mapperService = createMapperService(
+            Settings.builder()
+                .put(columnarSettings())
+                .put(IndexSettings.NON_INDEXED_FIELD_MAX_VALUE_LENGTH_SETTING.getKey(), "64kb")
+                .build(),
+            mapping(b -> b.startObject(FIELD).field("type", "keyword").field("index", false).endObject())
+        );
+        final String longValue = "a".repeat(64 * 1024 + 1);
+        expectThrows(IllegalArgumentException.class, () -> mapColumnarLeaf(mapperService, FIELD, "{\"f\":\"" + longValue + "\"}"));
     }
 
     public void testTsdbSortedSetDocValuesWithLargeTermThrows() throws IOException {

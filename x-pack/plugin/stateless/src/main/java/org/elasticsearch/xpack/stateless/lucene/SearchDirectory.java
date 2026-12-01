@@ -34,7 +34,8 @@ import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReader;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReaderService;
 import org.elasticsearch.xpack.stateless.cache.reader.MutableObjectStoreUploadTracker;
-import org.elasticsearch.xpack.stateless.commits.BlobFile;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
+import org.elasticsearch.xpack.stateless.commits.Blob;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
@@ -56,6 +57,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.LongFunction;
+import java.util.stream.Collectors;
 
 import static org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit.isGenerationalFile;
 
@@ -78,6 +80,15 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
     private final MutableObjectStoreUploadTracker objectStoreUploadTracker;
 
     /**
+     * Exclusive end ({@code offset + fileLength}) of the furthest file observed for each blob, keyed by the blob's primary
+     * term and generation. The value only grows, because an uploaded blob is immutable and a virtual batched compound
+     * commit only grows. A generational file copy extends the blob that carried it even when the directory keeps an earlier
+     * location for that file. Removing a file does not shrink the length. The entry is dropped once no retained file
+     * references the blob.
+     */
+    private volatile Map<Blob, Long> blobLengths = Map.of();
+
+    /**
      * Map of terms/generations that are currently in use by opened Lucene generational files.
      */
     private final Map<PrimaryTermAndGeneration, RefCounted> generationalFilesTermAndGens;
@@ -92,6 +103,8 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
 
     private final boolean hasTimestampField;
     private final long fallbackRegionTimestampMillis;
+    private volatile Map<String, BlobFileRanges> currentMetadata = Map.of();
+    private volatile long currentDataSetSizeInBytes = 0L;
 
     public SearchDirectory(
         StatelessSharedBlobCacheService cacheService,
@@ -107,6 +120,17 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
         this.generationalFilesTermAndGens = new HashMap<>();
         this.hasTimestampField = hasTimestampField;
         this.fallbackRegionTimestampMillis = resolveFallbackRegionTimestampMillis(hasTimestampField, creationVersion);
+    }
+
+    @Override
+    protected Map<String, BlobFileRanges> getCurrentMetadata() {
+        return currentMetadata;
+    }
+
+    @Override
+    public long estimateDataSetSizeInBytes() {
+        // data set size is equal to the size of the last commit fetched from the object store
+        return currentDataSetSizeInBytes;
     }
 
     private static long resolveFallbackRegionTimestampMillis(boolean hasTimestampField, IndexVersion creationVersion) {
@@ -197,7 +221,8 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
         return objectStoreUploadTracker.getLatestUploadInfo(bccTermAndGen).isUploaded();
     }
 
-    private Releasable acquireGenerationalFileTermAndGeneration(PrimaryTermAndGeneration termAndGen, String name) {
+    private Releasable acquireGenerationalFileTermAndGeneration(BlobLocation blobLocation, String name) {
+        final var termAndGen = generationalFileBcc(blobLocation);
         synchronized (generationalFilesTermAndGens) {
             var refCounted = generationalFilesTermAndGens.get(termAndGen);
             if (refCounted == null || refCounted.tryIncRef() == false) {
@@ -246,7 +271,7 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
         if (isGenerationalFile(name) == false) {
             return super.doOpenInput(name, context, blobFileRanges, cacheService.getBlobCacheMetrics());
         }
-        var releasable = acquireGenerationalFileTermAndGeneration(blobFileRanges.getBatchedCompoundCommitTermAndGeneration(), name);
+        var releasable = acquireGenerationalFileTermAndGeneration(blobFileRanges.blobLocation(), name);
         return doOpenInput(name, context, blobFileRanges, cacheService.getBlobCacheMetrics(), releasable);
     }
 
@@ -334,19 +359,51 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
     }
 
     /**
+     * The exclusive end ({@code offset + fileLength}) of the furthest file observed for the blob.
+     * Empty when the provided blob is not tracked.
+     * <p>
+     * The value grows as a virtual batched compound commit is appended, including when a generational file is carried
+     * in a later blob whose location this directory does not store. It is kept while any file still references the blob,
+     * because an uploaded blob is immutable and a virtual one only grows, so it can stay past the end of the files that
+     * remain after a later file is removed.
+     */
+    public OptionalLong blobLength(Blob blob) {
+        final Long length = blobLengths.get(blob);
+        return length == null ? OptionalLong.empty() : OptionalLong.of(length);
+    }
+
+    /**
      * Removes superfluous files
      * @param filesToRetain the files to retain
      */
     public void retainFiles(Set<String> filesToRetain) {
-        if (filesToRetain.containsAll(currentMetadata.keySet()) == false) {
+        final var current = currentMetadata;
+        if (filesToRetain.containsAll(current.keySet()) == false) {
             assert assertCompareAndSetUpdatingCommitThread(null, Thread.currentThread());
             try {
-                final var updated = new HashMap<>(currentMetadata);
-                final var filesRemoved = updated.keySet().retainAll(filesToRetain);
+                final var currentLengths = blobLengths;
+                final var blobsRetained = new HashSet<Blob>(currentLengths.size());
+                final var updated = new HashMap<String, BlobFileRanges>(current.size());
+
+                for (var entry : current.entrySet()) {
+                    if (filesToRetain.contains(entry.getKey())) {
+                        updated.put(entry.getKey(), entry.getValue());
+                        blobsRetained.add(entry.getValue().blobLocation().blob());
+                    }
+                }
                 assert updated.keySet().containsAll(filesToRetain)
                     : "missing files [" + Sets.difference(filesToRetain, updated.keySet()) + "]";
-                currentMetadata = Map.copyOf(updated);
+                final boolean filesRemoved = updated.size() < current.size();
                 assert filesRemoved;
+
+                // A removed file does not drop its blob while another retained file still references it.
+                if (blobsRetained.size() != currentLengths.size()) {
+                    final var lengths = new HashMap<>(currentLengths);
+                    lengths.keySet().retainAll(blobsRetained);
+                    blobLengths = Map.copyOf(lengths);
+                }
+                currentMetadata = Map.copyOf(updated);
+                assert assertBlobLengthsMatchMetadata(currentMetadata, blobLengths);
 
                 if (filesRemoved && cacheService.isEvictObsoleteRegionsEnabled()) {
                     maybeScheduleObsoleteRegionsEviction();
@@ -419,10 +476,10 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
     }
 
     @Override
-    public CacheBlobReader getCacheBlobReader(String fileName, BlobFile blobFile) {
+    public CacheBlobReader getCacheBlobReader(String fileName, Blob blob) {
         return getCacheBlobReader(
             fileName,
-            blobFile,
+            blob,
             objectStoreUploadTracker,
             BlobCacheMetrics.CachePopulationReason.CacheMiss,
             cacheService.getShardReadThreadPoolExecutor(),
@@ -431,11 +488,11 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
     }
 
     @Override
-    public CacheBlobReader getCacheBlobReaderForWarming(BlobFile blobFile) {
+    public CacheBlobReader getCacheBlobReaderForWarming(Blob blob) {
         assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.GENERIC);
         return getCacheBlobReader(
-            blobFile.blobName(),
-            blobFile,
+            blob.blobName(),
+            blob,
             objectStoreUploadTracker,
             BlobCacheMetrics.CachePopulationReason.Warming,
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
@@ -451,13 +508,13 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
      * We allow creating this reader from any thread but the actual downloading of
      * bytes will happen on the stateless_prewarm pool.
      *
-     * @param blobFile the blob file
+     * @param blob the blob file
      * @return a CacheBlobReader for reading the specified file
      */
-    public CacheBlobReader getCacheBlobReaderForSearchOnlineWarming(BlobFile blobFile) {
+    public CacheBlobReader getCacheBlobReaderForSearchOnlineWarming(Blob blob) {
         return getCacheBlobReader(
-            blobFile.blobName(),
-            blobFile,
+            blob.blobName(),
+            blob,
             objectStoreUploadTracker,
             BlobCacheMetrics.CachePopulationReason.OnlinePrewarming,
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
@@ -473,17 +530,17 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
      * We allow creating this reader from any thread but the actual downloading of
      * bytes will happen on the stateless_prewarm pool.
      *
-     * @param blobFile   blob file
+     * @param blob      the blob containing the file
      * @param isUploaded when {@code true} the file's BCC generation is known to be uploaded (from the notification), so the blob-store
      *                   reader is used directly rather than relying on the upload tracker — which may not yet reflect the upload because
      *                   {@code updateLatestUploadedBcc} is deferred until after prefetch completes
      * @return a CacheBlobReader for reading the specified file
      */
-    public CacheBlobReader getCacheBlobReaderForPreFetching(BlobFile blobFile, boolean isUploaded) {
+    public CacheBlobReader getCacheBlobReaderForPreFetching(Blob blob, boolean isUploaded) {
         var tracker = isUploaded ? MutableObjectStoreUploadTracker.ALWAYS_UPLOADED : objectStoreUploadTracker;
         return getCacheBlobReader(
-            blobFile.blobName(),
-            blobFile,
+            blob.blobName(),
+            blob,
             tracker,
             BlobCacheMetrics.CachePopulationReason.PreFetchingNewCommit,
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
@@ -493,7 +550,7 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
 
     private CacheBlobReader getCacheBlobReader(
         String fileName,
-        BlobFile blobFile,
+        Blob blob,
         MutableObjectStoreUploadTracker tracker,
         BlobCacheMetrics.CachePopulationReason cachePopulationReason,
         Executor executor,
@@ -502,7 +559,7 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
         return cacheBlobReaderService.getCacheBlobReader(
             shardId,
             this::getBlobContainer,
-            blobFile,
+            blob,
             tracker,
             totalBytesWarmedFromObjectStore::add,
             totalBytesWarmedFromIndexing::add,
@@ -522,20 +579,24 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
     /// Creates a metadata-read directory that stamps regions according to `timestampBackfillEnabled`.
     /// Caller should ensure that `backfillMetadataReadTimestamps` is called after the reads are done if backfill was enabled.
     public BlobStoreCacheDirectory createMetadataReadDirectory(boolean timestampBackfillEnabled) {
-        return createNewInstance(blobContainer.get(), timestampBackfillEnabled);
+        return createNewInstance(blobContainer.get(), timestampBackfillEnabled, Map.of(), 0L);
     }
 
     /// Default implementation with timestamp backfill disabled. For timestamp enabled metadata reads an intermediate directory should be
     /// created with [#createMetadataReadDirectory(boolean)] and then another directory via [#createPerBccMetadataReadDirectory].
     @Override
-    public BlobStoreCacheDirectory createPerBccMetadataReadDirectory() {
-        return createMetadataReadDirectory(false);
+    public BlobStoreCacheDirectory createPerBccMetadataReadDirectory(Map<String, BlobFileRanges> metadata, long dataSetSizeInBytes) {
+        return createNewInstance(blobContainer.get(), false, metadata, dataSetSizeInBytes);
     }
 
-    private BlobStoreCacheDirectory createNewInstance(
+    // package private for testing
+    BlobStoreCacheDirectory createNewInstance(
         @Nullable LongFunction<BlobContainer> blobContainerFunction,
-        boolean timestampBackfillEnabled
+        boolean timestampBackfillEnabled,
+        Map<String, BlobFileRanges> metadata,
+        long dataSetSizeInBytes
     ) {
+        final Map<String, BlobFileRanges> installedMetadata = Map.copyOf(metadata);
         return new BlobStoreCacheDirectory(
             cacheService,
             shardId,
@@ -544,6 +605,16 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
             blobContainerFunction
         ) {
             @Override
+            protected Map<String, BlobFileRanges> getCurrentMetadata() {
+                return installedMetadata;
+            }
+
+            @Override
+            public long estimateDataSetSizeInBytes() {
+                return dataSetSizeInBytes;
+            }
+
+            @Override
             protected long fallbackRegionTimestampMillis() {
                 return timestampBackfillEnabled
                     ? SharedBlobCacheService.BACKFILL_IN_PROGRESS_TIMESTAMP
@@ -551,12 +622,12 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
             }
 
             @Override
-            protected CacheBlobReader getCacheBlobReader(String fileName, BlobFile blobFile) {
+            protected CacheBlobReader getCacheBlobReader(String fileName, Blob blob) {
                 // feeds CacheFileReader (demand reads a warming thread blocks on): accounted as warming, but must bypass
                 // the fill-memory budget to avoid queuing behind the speculative region fetches
                 return SearchDirectory.this.getCacheBlobReader(
                     fileName,
-                    blobFile,
+                    blob,
                     objectStoreUploadTracker,
                     BlobCacheMetrics.CachePopulationReason.Warming,
                     getCacheService().getShardReadThreadPoolExecutor(),
@@ -565,10 +636,10 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
             }
 
             @Override
-            public CacheBlobReader getCacheBlobReaderForWarming(BlobFile blobFile) {
+            public CacheBlobReader getCacheBlobReaderForWarming(Blob blob) {
                 return SearchDirectory.this.getCacheBlobReader(
-                    blobFile.blobName(),
-                    blobFile,
+                    blob.blobName(),
+                    blob,
                     objectStoreUploadTracker,
                     BlobCacheMetrics.CachePopulationReason.Warming,
                     getCacheService().getShardReadThreadPoolExecutor(),
@@ -585,8 +656,16 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
             /// @return the [BlobStoreCacheDirectory] for a single BCC metadata read through cache that inherits parent's
             /// fallbackRegionTimestampMillis value.
             @Override
-            public BlobStoreCacheDirectory createPerBccMetadataReadDirectory() {
-                return SearchDirectory.this.createNewInstance(this::getBlobContainer, timestampBackfillEnabled);
+            public BlobStoreCacheDirectory createPerBccMetadataReadDirectory(
+                Map<String, BlobFileRanges> childMetadata,
+                long childDataSetSizeInBytes
+            ) {
+                return SearchDirectory.this.createNewInstance(
+                    this::getBlobContainer,
+                    timestampBackfillEnabled,
+                    childMetadata,
+                    childDataSetSizeInBytes
+                );
             }
         };
     }
@@ -707,12 +786,14 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
         mergeMetadata(incomingFileRanges, true);
     }
 
-    private void mergeMetadata(final Map<String, BlobFileRanges> incomingFileRanges, final boolean pitContextRelocationTransfer) {
+    // package private for testing
+    void mergeMetadata(final Map<String, BlobFileRanges> incomingFileRanges, final boolean pitContextRelocationTransfer) {
         assert assertCompareAndSetUpdatingCommitThread(null, Thread.currentThread());
 
         var previousGenerationalFilesTermAndGen = this.lastAcquiredGenerationalFilesTermAndGen;
         try {
             final var reconciledMetadata = new HashMap<>(currentMetadata);
+            final var lengths = new HashMap<>(blobLengths);
             //
             // Distinct BCC term/generations referenced by the generational files in this incoming metadata.
             //
@@ -751,15 +832,20 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
                     // one (latest) BCC like recovery does. That needs the search node to know the latest unuploaded copies
                     // (read the unuploaded VBCC from the indexing shard, or track unuploaded StatelessCompoundCommits) to
                     // override the blob-file-ranges timestamp.
-                    var incoming = reconciledRanges.blobLocation().getBatchedCompoundCommitTermAndGeneration();
+                    var incoming = reconciledRanges.blobLocation();
                     if (reconciledMetadata.putIfAbsent(fileName, reconciledRanges) != null) {
                         // read the first known location
-                        incoming = reconciledMetadata.get(fileName).blobLocation().getBatchedCompoundCommitTermAndGeneration();
+                        incoming = reconciledMetadata.get(fileName).blobLocation();
                     }
+                    var termAndGeneration = generationalFileBcc(incoming);
+                    // The commit carried this file at reconciledRanges. When the directory keeps an earlier location,
+                    // that value is the copy, which is not stored, but the copy still occupies bytes in its blob.
+                    extendBlobLength(lengths, reconciledRanges.blobLocation());
                     // Pin the BCC of the location we actually keep, which is what doOpenInput will use.
-                    incomingGenerationalFilesTermAndGens.add(incoming);
+                    incomingGenerationalFilesTermAndGens.add(termAndGeneration);
                 } else {
                     reconciledMetadata.put(fileName, reconciledRanges);
+                    extendBlobLength(lengths, reconciledRanges.blobLocation());
                 }
                 commitSize += reconciledRanges.blobLocation().fileLength();
             }
@@ -790,7 +876,9 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
                 // commit has no generational files, and we're not opening a PIT reader during relocation
                 this.lastAcquiredGenerationalFilesTermAndGen = null;
             }
+            blobLengths = Map.copyOf(lengths);
             currentMetadata = Map.copyOf(reconciledMetadata);
+            assert assertBlobLengthsMatchMetadata(currentMetadata, blobLengths);
             if (pitContextRelocationTransfer == false) {
                 currentDataSetSizeInBytes = commitSize;
             }
@@ -812,7 +900,7 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
         final var bccs = new HashSet<PrimaryTermAndGeneration>();
         for (var entry : incomingFileRanges.entrySet()) {
             if (isGenerationalFile(entry.getKey())) {
-                bccs.add(entry.getValue().blobLocation().getBatchedCompoundCommitTermAndGeneration());
+                bccs.add(generationalFileBcc(entry.getValue().blobLocation()));
             }
         }
         final boolean result = bccs.size() <= 1;
@@ -835,5 +923,35 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
             return incomingRanges;
         }
         return existingRanges.reconcileWith(incomingRanges);
+    }
+
+    /**
+     * Move the blob's stored length forward when {@code location} ends past it. A file that ends at or before the stored
+     * length leaves it unchanged.
+     */
+    private static void extendBlobLength(Map<Blob, Long> lengths, BlobLocation location) {
+        final long end = Math.addExact(location.offset(), location.fileLength());
+        lengths.merge(location.blob(), end, Math::max);
+    }
+
+    /**
+     * {@code blobLengths} is keyed by the blob instance referenced in {@code metadata}.
+     * Length values are not checked: a generational file copy can extend a blob past every file that remains stored,
+     * and removing a file does not shrink a length.
+     */
+    private static boolean assertBlobLengthsMatchMetadata(Map<String, BlobFileRanges> metadata, Map<Blob, Long> blobLengths) {
+        final Set<Blob> referenced = metadata.values().stream().map(ranges -> ranges.blobLocation().blob()).collect(Collectors.toSet());
+        assert blobLengths.keySet().equals(referenced) : "blob lengths " + blobLengths.keySet() + " must contain only " + referenced;
+        return true;
+    }
+
+    /**
+     * Generational files are carried over into every BCC and are never stored in a merge blob, so they are always located in a BCC.
+     */
+    private static PrimaryTermAndGeneration generationalFileBcc(BlobLocation location) {
+        if (location.blob() instanceof BccBlob bccBlob) {
+            return bccBlob.termAndGeneration();
+        }
+        throw new IllegalStateException("expecting BCC blob for generational file: " + location);
     }
 }

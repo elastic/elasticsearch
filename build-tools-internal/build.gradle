@@ -7,7 +7,7 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-import org.apache.tools.ant.filters.ReplaceTokens
+import org.elasticsearch.gradle.internal.conventions.filters.ReplaceTokens
 import org.elasticsearch.gradle.internal.conventions.info.GitInfo
 import org.gradle.process.CommandLineArgumentProvider
 
@@ -51,6 +51,10 @@ gradlePlugin {
     distro {
       id = 'elasticsearch.distro'
       implementationClass = 'org.elasticsearch.gradle.internal.distribution.ElasticsearchDistributionPlugin'
+    }
+    distributionLayout {
+      id = 'elasticsearch.distribution-layout'
+      implementationClass = 'org.elasticsearch.gradle.internal.distribution.DistributionLayoutPlugin'
     }
     distroTest {
       id = 'elasticsearch.distro-test'
@@ -100,6 +104,10 @@ gradlePlugin {
       id = 'elasticsearch.internal-distribution-bwc-setup'
       implementationClass = 'org.elasticsearch.gradle.internal.InternalDistributionBwcSetupPlugin'
     }
+    internalDistributionPackageCheck {
+      id = 'elasticsearch.internal-distribution-package-check'
+      implementationClass = 'org.elasticsearch.gradle.internal.distribution.InternalDistributionPackageCheckPlugin'
+    }
     internalDistributionDownload {
       id = 'elasticsearch.internal-distribution-download'
       implementationClass = 'org.elasticsearch.gradle.internal.InternalDistributionDownloadPlugin'
@@ -131,6 +139,10 @@ gradlePlugin {
     nativeLibraryBuild {
       id = 'elasticsearch.native-library-build'
       implementationClass = 'org.elasticsearch.gradle.internal.nativelibs.NativeLibraryBuildPlugin'
+    }
+    nativeLibraryCollection {
+      id = 'elasticsearch.native-library-collection'
+      implementationClass = 'org.elasticsearch.gradle.internal.nativelibs.NativeLibraryCollectionPlugin'
     }
     javaToolChainPlugin {
       id = 'elasticsearch.java-toolchain'
@@ -232,9 +244,9 @@ gradlePlugin {
       id = 'elasticsearch.yaml-rest-compat-test'
       implementationClass = 'org.elasticsearch.gradle.internal.test.rest.compat.compat.YamlRestCompatTestPlugin'
     }
-    cacheTestFixtures {
-        id = 'elasticsearch.cache-test-fixtures'
-        implementationClass = 'org.elasticsearch.gradle.internal.packer.CacheTestFixtureResourcesPlugin'
+    dockerImageCache {
+        id = 'elasticsearch.docker-image-cache'
+        implementationClass = 'org.elasticsearch.gradle.internal.docker.DockerImageCachePlugin'
     }
     yamlRestTest {
       id = 'elasticsearch.internal-yaml-rest-test'
@@ -418,6 +430,27 @@ tasks.register("integTest", Test) {
   jvmArgumentProviders.add({
     ["-Djava.io.tmpdir=${tempDir}", "-Dorg.gradle.testkit.dir=${testKitDir}"] as List<String>
   } as CommandLineArgumentProvider)
+
+  // Func tests of plugins that work on test tasks run their fixture projects with the real runner of the Elasticsearch tests. This
+  // build is built before the :test:vintage-randomized-runner project that holds it, so the project cannot be a dependency here. The runner only
+  // needs the randomized runner and JUnit 4, which the fixtures have anyway, so they compile a copy of its sources: the runner and the
+  // class it reads the seeds of the iterations of tests with, which must stay free of other dependencies.
+  // The sources are task inputs, so that the tests run again when the runner changes, and the paths are not, for cache relocatability.
+  def esRandomizedRunnerSources = [
+    esRandomizedRunnerSource       : "ESRandomizedRunner.java",
+    esRandomizedRunnerIterationSeedsSource: "IterationSeeds.java"
+  ].collectEntries { propertyName, fileName ->
+    [(propertyName): layout.projectDirectory.file("../test/vintage-randomized-runner/src/main/java/org/elasticsearch/test/junit/runner/${fileName}")]
+  }
+  esRandomizedRunnerSources.each { propertyName, source ->
+    inputs.file(source).withPropertyName(propertyName).withPathSensitivity(PathSensitivity.NONE)
+  }
+  jvmArgumentProviders.add({
+    [
+      "-Des.randomized.runner.source=${esRandomizedRunnerSources.esRandomizedRunnerSource.asFile}".toString(),
+      "-Des.randomized.runner.iteration.seeds.source=${esRandomizedRunnerSources.esRandomizedRunnerIterationSeedsSource.asFile}".toString()
+    ]
+  } as CommandLineArgumentProvider)
 }
 
 tasks.named("check").configure { dependsOn("integTest", "archunitTest") }
@@ -456,7 +489,9 @@ def resolveMainWrapperVersion() {
 abstract class JacksonAlignmentRule implements ComponentMetadataRule {
   void execute(ComponentMetadataContext ctx) {
     ctx.details.with {d ->
-      if (d.id.group.startsWith("com.fasterxml.jackson")) {
+      // jackson-annotations is released without a patch version (e.g. 2.21), so aligning it would
+      // put it on a different jackson-bom version than the other modules and conflict with the enforced platform
+      if (d.id.group.startsWith("com.fasterxml.jackson") && d.id.name != "jackson-annotations") {
         // declare that Jackson modules all belong to the Jackson virtual platform
         belongsTo("com.fasterxml.jackson:jackson-bom:${d.id.version}")
       }

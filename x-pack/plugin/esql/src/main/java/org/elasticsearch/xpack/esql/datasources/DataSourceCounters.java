@@ -47,10 +47,11 @@ public final class DataSourceCounters {
         // ---- unattributed counters ----
         counters.inc("datasources.storage.retries.total", acc.storageRetries());
         for (int i = 0; i < DataSourceUsageAccumulator.ERROR_TYPE_COUNT; i++) {
-            counters.inc(
-                "datasources.storage.errors.by_error_type." + DataSourceUsageAccumulator.ERROR_TYPE_NAMES.get(i),
-                acc.storageErrorsByErrorType(i)
-            );
+            String errorType = DataSourceUsageAccumulator.ERROR_TYPE_NAMES.get(i);
+            if (DataSourceUsageAccumulator.ERROR_TYPE_CLOSED.equals(errorType)) {
+                continue; // only a query is refused for a closed data source: storage never fails that way
+            }
+            counters.inc("datasources.storage.errors.by_error_type." + errorType, acc.storageErrorsByErrorType(i));
         }
         // datasources.queries.cancelled.total mirrors the APM QUERIES_CANCELLED_TOTAL instrument (a dedicated
         // cancelled counter). datasources.queries.by_outcome.cancelled (populated below) mirrors QUERIES_TOTAL
@@ -69,7 +70,9 @@ public final class DataSourceCounters {
         for (int i = 0; i < DataSourceUsageAccumulator.ERROR_TYPE_COUNT; i++) {
             String errorType = DataSourceUsageAccumulator.ERROR_TYPE_NAMES.get(i);
             counters.inc("datasources.queries.failures.by_error_type." + errorType, acc.queryFailures(i));
-            counters.inc("datasources.discovery.failures.by_error_type." + errorType, acc.discoveryFailures(i));
+            if (DataSourceUsageAccumulator.ERROR_TYPE_CLOSED.equals(errorType) == false) {
+                counters.inc("datasources.discovery.failures.by_error_type." + errorType, acc.discoveryFailures(i));
+            }
         }
 
         // ---- config-change counters (kind × op, kind × type, and rejected kind × reason) ----
@@ -125,8 +128,6 @@ public final class DataSourceCounters {
         }
 
         // ---- per-component CPU counters (ns) ----
-        // Note: execution, read, and split_discovery are real per-thread CPU time; planning is wall
-        // time. The total therefore mixes the two measurement kinds.
         long cpuTotal = 0;
         for (int i = 0; i < DataSourceUsageAccumulator.CPU_COMPONENT_COUNT; i++) {
             long v = acc.queryCpuNanos(i);
@@ -134,6 +135,21 @@ public final class DataSourceCounters {
             cpuTotal += v;
         }
         counters.inc("datasources.queries.cpu_nanos.total", cpuTotal);
+        // The CPU of the queries that failed or were cancelled: not billed, so not part of the keys above, which keep matching the
+        // billing signal.
+        for (int o = 0; o < DataSourceUsageAccumulator.OUTCOME_COUNT; o++) {
+            if (o == DataSourceUsageAccumulator.OUTCOME_SUCCESS) {
+                continue;
+            }
+            String prefix = "datasources.queries.cpu_nanos.by_outcome." + DataSourceUsageAccumulator.OUTCOME_NAMES.get(o) + ".";
+            long unsuccessfulCpuTotal = 0;
+            for (int i = 0; i < DataSourceUsageAccumulator.CPU_COMPONENT_COUNT; i++) {
+                long v = acc.queryCpuNanos(o, i);
+                counters.inc(prefix + DataSourceUsageAccumulator.CPU_COMPONENT_NAMES.get(i), v);
+                unsuccessfulCpuTotal += v;
+            }
+            counters.inc(prefix + "total", unsuccessfulCpuTotal);
+        }
 
         // ---- time histograms (no type/format attribute) ----
         List<String> ts = DataSourceUsageAccumulator.TIME_SUFFIXES;

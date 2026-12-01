@@ -12,12 +12,17 @@ import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
 import org.elasticsearch.action.search.ShardSearchFailure;
+import org.elasticsearch.action.support.IndexComponentSelector;
 import org.elasticsearch.action.support.IndicesOptions;
+import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.indices.IndicesExpressionGrouper;
 import org.elasticsearch.license.XPackLicenseState;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.transport.ConnectTransportException;
 import org.elasticsearch.transport.NoSuchRemoteClusterException;
 import org.elasticsearch.transport.RemoteClusterAware;
@@ -27,10 +32,13 @@ import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo.Cluster;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
+import org.elasticsearch.xpack.esql.view.IndexViewOrigins;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -158,7 +166,7 @@ public class EsqlCCSUtils {
         Map<String, FieldCapabilitiesFailure> unavailable = determineUnavailableRemoteClusters(failures);
         for (Map.Entry<String, FieldCapabilitiesFailure> entry : unavailable.entrySet()) {
             String clusterAlias = entry.getKey();
-            boolean skipUnavailable = execInfo.getCluster(clusterAlias).isSkipUnavailable();
+            boolean skipUnavailable = execInfo.shouldSkipOnFailure(clusterAlias);
             RemoteTransportException e = new RemoteTransportException(
                 Strings.format("Remote cluster [%s] (with setting skip_unavailable=%s) is not available", clusterAlias, skipUnavailable),
                 entry.getValue().getException()
@@ -175,12 +183,14 @@ public class EsqlCCSUtils {
      * Update the state for clusters that returned zero matching indices — fail the query, mark the cluster as skipped, or mark it as done.
      * @param executionInfo - The per-cluster CCS state
      * @param indexResolutions - The collection of IndexResolution objects produced by field-caps
+     * @param indexViewOrigins - The views each index pattern was reached through, described in errors about missing indices.
      * @param usedFilter - Whether the query had a request-level filter.
      */
     static void updateExecutionInfoWithClustersWithNoMatchingIndices(
         EsqlExecutionInfo executionInfo,
         Collection<IndexResolution> indexResolutions,
         Collection<IndexResolution> linkedResolution,
+        IndexViewOrigins indexViewOrigins,
         boolean usedFilter
     ) {
         if (executionInfo.clusterInfo.isEmpty()) {
@@ -212,8 +222,8 @@ public class EsqlCCSUtils {
          */
         for (String c : clustersWithNoMatchingIndices) {
             var cluster = executionInfo.getCluster(c);
-            if (concreteIndexRequested(cluster.getIndexExpression())) {
-                String error = Strings.format("Unknown index [%s]", cluster.getQualifiedIndexExpression());
+            if (concreteIndexRequested(executionInfo.getIndexExpressions(c))) {
+                String error = unknownIndexError(cluster.getQualifiedIndexExpression(), indexViewOrigins);
                 if (executionInfo.shouldSkipOnFailure(c) == false || usedFilter) {
                     if (fatalErrorMessage == null) {
                         fatalErrorMessage = new StringBuilder(error);
@@ -232,25 +242,7 @@ public class EsqlCCSUtils {
                     );
                 }
             } else {
-                // We check for the valid resolution because if we have empty resolution it's still an error.
-                for (IndexResolution indexResolution : indexResolutions) {
-                    if (indexResolution.isValid()) {
-                        List<FieldCapabilitiesFailure> failures = indexResolution.failures().getOrDefault(c, List.of());
-                        // No matching indices, no concrete index requested, and no error in field-caps; just mark as done.
-                        if (failures.isEmpty()) {
-                            markClusterWithFinalStateAndNoShards(executionInfo, c, Cluster.Status.SUCCESSFUL, null);
-                        } else {
-                            // skip reporting index_not_found exceptions to avoid spamming users with such errors
-                            // when queries use a remote cluster wildcard, e.g., `*:my-logs*`.
-                            Exception nonIndexNotFound = failures.stream()
-                                .map(FieldCapabilitiesFailure::getException)
-                                .filter(ex -> ExceptionsHelper.unwrap(ex, IndexNotFoundException.class) == null)
-                                .findAny()
-                                .orElse(null);
-                            markClusterWithFinalStateAndNoShards(executionInfo, c, Cluster.Status.SKIPPED, nonIndexNotFound);
-                        }
-                    }
-                }
+                markClusterWithNoMatchingIndices(executionInfo, c, indexResolutions);
             }
         }
         // When views split a query into multiple branches, each branch gets its own IndexResolution. A branch for an unauthorized
@@ -265,7 +257,7 @@ public class EsqlCCSUtils {
                     continue;
                 }
                 if (executionInfo.shouldSkipOnFailure(clusterAlias) == false || usedFilter) {
-                    String error = Strings.format("Unknown index [%s]", indexResolution.get().name());
+                    String error = unknownIndexError(indexResolution.get().name(), indexViewOrigins);
                     if (fatalErrorMessage == null) {
                         fatalErrorMessage = new StringBuilder(error);
                     } else {
@@ -280,21 +272,142 @@ public class EsqlCCSUtils {
         }
     }
 
+    /**
+     * A wildcard cluster that matched no indices. Several resolutions can name the same cluster, one per
+     * {@link IndexPattern}. A resolution that did not query the cluster has an empty failure list, and marking from
+     * each resolution in turn would let that empty list overwrite a real field-caps failure.
+     */
+    private static void markClusterWithNoMatchingIndices(
+        EsqlExecutionInfo executionInfo,
+        String clusterAlias,
+        Collection<IndexResolution> indexResolutions
+    ) {
+        boolean sawValid = false;
+        boolean sawFailure = false;
+        Exception nonIndexNotFound = null;
+        for (IndexResolution indexResolution : indexResolutions) {
+            if (indexResolution.isValid() == false) {
+                continue;
+            }
+            sawValid = true;
+            for (FieldCapabilitiesFailure failure : indexResolution.failures().getOrDefault(clusterAlias, List.of())) {
+                sawFailure = true;
+                if (nonIndexNotFound == null && ExceptionsHelper.unwrap(failure.getException(), IndexNotFoundException.class) == null) {
+                    nonIndexNotFound = failure.getException();
+                }
+            }
+        }
+        if (sawValid == false) {
+            return;
+        }
+        if (sawFailure == false) {
+            // No matching indices, no concrete index requested, and no error in field-caps; just mark as done.
+            markClusterWithFinalStateAndNoShards(executionInfo, clusterAlias, Cluster.Status.SUCCESSFUL, null);
+        } else {
+            // skip reporting index_not_found exceptions to avoid spamming users with such errors
+            // when queries use a remote cluster wildcard, e.g., `*:my-logs*`.
+            markClusterWithFinalStateAndNoShards(executionInfo, clusterAlias, Cluster.Status.SKIPPED, nonIndexNotFound);
+        }
+    }
+
+    static String unknownIndexError(String indexExpression, IndexViewOrigins indexViewOrigins) {
+        String error = "Unknown index [" + indexExpression + "]";
+        return indexViewOrigins.describe(indexExpression).map(views -> error + " " + views).orElse(error);
+    }
+
+    /**
+     * Whether any of the expressions, each the part of one source pattern, requests a concrete index.
+     * See {@link #concreteIndexRequested(String)}.
+     */
+    static boolean concreteIndexRequested(List<String> indexExpressions) {
+        for (String indexExpression : indexExpressions) {
+            if (concreteIndexRequested(indexExpression)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether the expression names at least one concrete (non-wildcard) index that must exist, so that resolving
+     * it to nothing is an "Unknown index" error rather than an empty result. Exclusions only ever remove names, so
+     * they are never requests on their own, and a concrete inclusion stops counting once a later exclusion removes
+     * it, mirroring the ordered evaluation in {@code IndexNameExpressionResolver}: {@code index-1,-index-1} and
+     * {@code index-1,-index*} request nothing, while {@code index-1,index-2,-index-2} still requests {@code index-1}.
+     * <p>
+     * As in the resolver, an exclusion only removes names on its own cluster ({@code -*} is local, {@code remote:-*}
+     * is remote) and with its own selector (no selector means {@code ::data}). The expression must be a single
+     * source pattern: exclusions never reach across from one pattern to another.
+     */
     // visible for testing
     static boolean concreteIndexRequested(String indexExpression) {
         if (Strings.isNullOrBlank(indexExpression)) {
             return false;
         }
+        Set<ConcreteName> concreteInclusions = new HashSet<>();
         for (String expr : indexExpression.split(",")) {
-            if (expr.charAt(0) == '<' || expr.startsWith("-<")) {
-                // skip date math expressions
+            if (expr.isEmpty() || expr.startsWith("<") || expr.startsWith("-<")) {
+                // skip empty segments and date math expressions
                 continue;
             }
-            if (expr.indexOf('*') < 0) {
-                return true;
+            boolean exclusion = expr.startsWith("-");
+            RemoteClusterAware.QualifiedIndexExpression qualified = RemoteClusterAware.splitIndexName(exclusion ? expr.substring(1) : expr);
+            String local = qualified.indexExpression();
+            if (exclusion == false && qualified.clusterAlias() != null && local.startsWith("-")) {
+                exclusion = true;
+                local = local.substring(1);
+            }
+            if (local.startsWith("<")) {
+                // skip remote date math expressions
+                continue;
+            }
+            Tuple<String, String> resourceAndSelector = IndexNameExpressionResolver.splitSelectorExpression(local);
+            String resource = resourceAndSelector.v1();
+            String selector = resourceAndSelector.v2() == null ? IndexComponentSelector.DATA.getKey() : resourceAndSelector.v2();
+            if (exclusion) {
+                excludeFrom(concreteInclusions, qualified.clusterAlias(), resource, selector);
+            } else if (expr.indexOf('*') < 0) {
+                concreteInclusions.add(new ConcreteName(qualified.getClusterGroupingKey(), resource, selector));
             }
         }
-        return false;
+        return concreteInclusions.isEmpty() == false;
+    }
+
+    /**
+     * Removes the concrete inclusions an exclusion cancels. An exact name on a known cluster is a set lookup, so a long
+     * pattern of names and exclusions stays linear. Wildcards are matched one exclusion at a time, as the resolver does,
+     * rather than combined into one automaton, whose determinization can exceed Lucene's limit for several complex wildcards.
+     */
+    private static void excludeFrom(Set<ConcreteName> concreteInclusions, @Nullable String clusterAlias, String resource, String selector) {
+        if (concreteInclusions.isEmpty()) {
+            return;
+        }
+        if (Regex.isSimpleMatchPattern(resource) == false && (clusterAlias == null || Regex.isSimpleMatchPattern(clusterAlias) == false)) {
+            String cluster = clusterAlias == null ? RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY : clusterAlias;
+            concreteInclusions.remove(new ConcreteName(cluster, resource, selector));
+            return;
+        }
+        ExclusionScope scope = new ExclusionScope(clusterAlias, selector);
+        concreteInclusions.removeIf(name -> scope.contains(name) && Regex.simpleMatch(resource, name.resource()));
+    }
+
+    /**
+     * A concrete inclusion: the cluster grouping key, the index, alias, view or data stream name, and its selector.
+     */
+    private record ConcreteName(String cluster, String resource, String selector) {}
+
+    /**
+     * Where an exclusion applies: the cluster alias or alias pattern it was qualified with ({@code null} for the local
+     * cluster), and its selector.
+     */
+    private record ExclusionScope(@Nullable String clusterPattern, String selector) {
+        boolean contains(ConcreteName name) {
+            if (selector.equals(name.selector()) == false) {
+                return false;
+            }
+            boolean local = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY.equals(name.cluster());
+            return clusterPattern == null ? local : local == false && Regex.simpleMatch(clusterPattern, name.cluster());
+        }
     }
 
     // visible for testing
@@ -336,7 +449,17 @@ public class EsqlCCSUtils {
             return;
         }
         try {
-            for (IndexPattern indexPattern : indexPatterns) {
+            // A pattern can occur twice: once for the query and once inside a view body (see IndexPattern#insideView). Both name the
+            // same indices, which must not be registered for their cluster twice: each registration appends to the index expression.
+            // Sort by pattern text. indexPatterns is a hash set keyed by IndexPattern, whose hash includes the view scope, so
+            // iterating it directly would make "Unknown index [...]" list names in hash order.
+            List<IndexPattern> orderedPatterns = new ArrayList<>(indexPatterns);
+            orderedPatterns.sort(Comparator.comparing(IndexPattern::indexPattern));
+            Set<String> registered = new HashSet<>();
+            for (IndexPattern indexPattern : orderedPatterns) {
+                if (registered.add(indexPattern.indexPattern()) == false) {
+                    continue;
+                }
                 var groupedIndices = indicesGrouper.groupIndices(
                     IndicesOptions.DEFAULT,
                     Strings.splitStringByCommaToArray(indexPattern.indexPattern()),
@@ -441,7 +564,9 @@ public class EsqlCCSUtils {
      */
     public static boolean canAllowPartial(Exception e) {
         Throwable unwrapped = ExceptionsHelper.unwrapCause(e);
-        if (unwrapped instanceof IndexNotFoundException || unwrapped instanceof ElasticsearchSecurityException) {
+        if (unwrapped instanceof IndexNotFoundException
+            || unwrapped instanceof ElasticsearchSecurityException
+            || unwrapped instanceof TaskCancelledException) {
             return false;
         }
         return true;

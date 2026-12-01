@@ -12,15 +12,17 @@ import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
-import org.elasticsearch.common.Strings;
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.geo.GeoJson;
 import org.elasticsearch.common.geo.Orientation;
 import org.elasticsearch.common.geo.ShapeRelation;
 import org.elasticsearch.common.geo.SpatialStrategy;
 import org.elasticsearch.geo.GeometryTestUtils;
 import org.elasticsearch.geometry.Circle;
+import org.elasticsearch.geometry.LinearRing;
 import org.elasticsearch.geometry.MultiPoint;
 import org.elasticsearch.geometry.Point;
+import org.elasticsearch.geometry.Polygon;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.AbstractGeometryFieldMapper;
@@ -40,15 +42,17 @@ import org.elasticsearch.index.query.GeoShapeQueryBuilder;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.legacygeo.mapper.LegacyGeoShapeFieldMapper;
 import org.elasticsearch.legacygeo.mapper.LegacyGeoShapeFieldMapper.GeoShapeFieldType;
+import org.elasticsearch.lucene.spatial.BinaryShapeDocValuesField;
+import org.elasticsearch.lucene.spatial.CentroidCalculator;
+import org.elasticsearch.lucene.spatial.CoordinateEncoder;
+import org.elasticsearch.lucene.spatial.GeometryDocValueFormat;
+import org.elasticsearch.lucene.spatial.GeometryDocValueWriter;
 import org.elasticsearch.script.GeometryFieldScript;
 import org.elasticsearch.script.ScriptFactory;
 import org.elasticsearch.test.index.IndexVersionUtils;
-import org.elasticsearch.xcontent.ToXContent.MapParams;
-import org.elasticsearch.xcontent.ToXContent.Params;
 import org.elasticsearch.xpack.spatial.index.mapper.GeometricShapeSyntheticSourceSupport.FieldType;
 
 import java.io.IOException;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -269,6 +273,38 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
     }
 
     /**
+     * Indices created before {@link IndexVersions#GEOMETRY_DOC_VALUES_V2} keep writing the legacy doc-values format,
+     * so that their on-disk format matches what the index version declares.
+     */
+    public void testDocValuesFormatFollowsIndexVersion() throws IOException {
+        assertDocValuesFormat(
+            IndexVersionUtils.randomPreviousCompatibleWriteVersion(IndexVersions.GEOMETRY_DOC_VALUES_V2),
+            GeometryDocValueFormat.LEGACY
+        );
+        assertDocValuesFormat(IndexVersionUtils.randomVersionOnOrAfter(IndexVersions.GEOMETRY_DOC_VALUES_V2), GeometryDocValueFormat.V2);
+    }
+
+    private void assertDocValuesFormat(IndexVersion version, GeometryDocValueFormat expectedFormat) throws IOException {
+        DocumentMapper mapper = createDocumentMapper(version, fieldMapping(b -> b.field("type", getFieldName())));
+        var fieldType = (AbstractShapeGeometryFieldMapper.AbstractShapeGeometryFieldType<?>) mapper.mappers().getFieldType(FIELD_NAME);
+        assertThat("index version " + version, fieldType.docValueFormat(), equalTo(expectedFormat));
+
+        Polygon polygon = new Polygon(new LinearRing(new double[] { 0, 10, 10, 0, 0 }, new double[] { 0, 0, 10, 10, 0 }));
+        ParsedDocument doc = mapper.parse(source(b -> b.field(FIELD_NAME, "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))")));
+        List<IndexableField> fields = doc.rootDoc().getFields(FIELD_NAME);
+        List<IndexableField> docValues = fields.stream().filter(f -> f instanceof BinaryShapeDocValuesField).toList();
+        List<IndexableField> triangles = fields.stream().filter(f -> f instanceof BinaryShapeDocValuesField == false).toList();
+        assertThat(docValues, hasSize(1));
+        CentroidCalculator centroid = new CentroidCalculator();
+        centroid.add(polygon);
+        BytesRef expected = switch (expectedFormat) {
+            case LEGACY -> GeometryDocValueWriter.writeLegacy(triangles, CoordinateEncoder.GEO, centroid);
+            case V2 -> GeometryDocValueWriter.write(triangles, CoordinateEncoder.GEO, centroid, List.of(polygon));
+        };
+        assertThat("index version " + version, docValues.getFirst().binaryValue(), equalTo(expected));
+    }
+
+    /**
      * Test that store parameter correctly parses
      */
     public void testStore() throws IOException {
@@ -452,8 +488,8 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
     }
 
     public void testSerializeDefaults() throws Exception {
-        DocumentMapper defaultMapper = createDocumentMapper(fieldMapping(this::minimalMapping));
-        String serialized = toXContentString((GeoShapeWithDocValuesFieldMapper) defaultMapper.mappers().getMapper(FIELD_NAME));
+        MapperService mapperService = createMapperService(fieldMapping(this::minimalMapping));
+        String serialized = toXContentString(mapperService);
         assertTrue(serialized, serialized.contains("\"orientation\":\"" + Orientation.RIGHT + "\""));
         assertTrue(serialized, serialized.contains("\"doc_values\":true"));
         assertTrue(serialized, serialized.contains("\"store\":false"));
@@ -465,14 +501,14 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
         boolean store = randomBoolean();
         boolean index = randomBoolean();
         Orientation orientation = randomBoolean() ? Orientation.LEFT : Orientation.RIGHT;
-        DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> {
+        MapperService mapperService = createMapperService(fieldMapping(b -> {
             b.field("type", getFieldName());
             b.field("doc_values", docValues);
             b.field("store", store);
             b.field("index", index);
             b.field("orientation", orientation);
         }));
-        String serialized = toXContentString((GeoShapeWithDocValuesFieldMapper) mapper.mappers().getMapper(FIELD_NAME));
+        String serialized = toXContentString(mapperService);
         assertTrue(serialized, serialized.contains("\"orientation\":\"" + orientation + "\""));
         assertTrue(serialized, serialized.contains("\"doc_values\":" + docValues));
         assertTrue(serialized, serialized.contains("\"store\":" + store));
@@ -481,11 +517,11 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
 
     public void testSerializeDocValues() throws IOException {
         boolean docValues = randomBoolean();
-        DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> {
+        MapperService mapperService = createMapperService(fieldMapping(b -> {
             b.field("type", getFieldName());
             b.field("doc_values", docValues);
         }));
-        String serialized = toXContentString((GeoShapeWithDocValuesFieldMapper) mapper.mappers().getMapper(FIELD_NAME));
+        String serialized = toXContentString(mapperService);
         assertTrue(serialized, serialized.contains("\"orientation\":\"" + Orientation.RIGHT + "\""));
         assertTrue(serialized, serialized.contains("\"doc_values\":" + docValues));
         assertTrue(serialized, serialized.contains("\"store\":false"));
@@ -544,17 +580,8 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
         assertThat(ex.getCause().getMessage(), containsString("Polygon self-intersection at lat=0.5 lon=0.5"));
     }
 
-    public String toXContentString(AbstractShapeGeometryFieldMapper<?> mapper, boolean includeDefaults) {
-        if (includeDefaults) {
-            Params params = new MapParams(Collections.singletonMap("include_defaults", "true"));
-            return Strings.toString(mapper, params);
-        } else {
-            return Strings.toString(mapper);
-        }
-    }
-
-    public String toXContentString(AbstractShapeGeometryFieldMapper<?> mapper) {
-        return toXContentString(mapper, true);
+    public String toXContentString(MapperService mapperService) throws IOException {
+        return fieldMappingToString(mapperService, FIELD_NAME, INCLUDE_DEFAULTS);
     }
 
     @Override
@@ -597,5 +624,11 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
     @Override
     protected List<SortShortcutSupport> getSortShortcutSupport() {
         return List.of();
+    }
+
+    @Override
+    protected boolean supportsDynamicallyAddedMultiFields() {
+        // multi-fields have no effect on a geo_shape field, and adding one is only warned about
+        return false;
     }
 }

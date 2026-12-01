@@ -120,6 +120,7 @@ public class StoredFieldsSequentialIT extends ESRestTestCase {
                 .entry("read_nanos", IntOrLongMatcher.isIntOrLong())
                 .entry("read_cpu_nanos", IntOrLongMatcher.isIntOrLong())
                 .entry("cpu_nanos", IntOrLongMatcher.isIntOrLong())
+                .entry("driver_nanos", IntOrLongMatcher.isIntOrLong())
                 .entry("profile", getProfileMatcher())
                 .extraOk()
         );
@@ -224,7 +225,8 @@ public class StoredFieldsSequentialIT extends ESRestTestCase {
                 greaterThanOrEqualTo(1)
             ).extraOk();
             MapMatcher expectedOp = matchesMap().entry("operator", name)
-                .entry("status", matchesMap().entry("readers_built", readersBuilt).extraOk());
+                .entry("status", matchesMap().entry("readers_built", readersBuilt).extraOk())
+                .extraOk();
             assertMap(o, expectedOp);
         }
     }

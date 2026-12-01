@@ -9,6 +9,8 @@
 
 package org.elasticsearch.index.codec.tsdb;
 
+import com.carrotsearch.randomizedtesting.annotations.Listeners;
+
 import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.codecs.DocValuesFormat;
 import org.apache.lucene.document.BinaryDocValuesField;
@@ -20,12 +22,17 @@ import org.apache.lucene.document.SortedSetDocValuesField;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.DocValues;
+import org.apache.lucene.index.DocValuesSkipIndexType;
+import org.apache.lucene.index.DocValuesSkipper;
+import org.apache.lucene.index.FieldInfo;
+import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LogByteSizeMergePolicy;
 import org.apache.lucene.index.NumericDocValues;
+import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.index.SortedDocValues;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
@@ -38,12 +45,14 @@ import org.apache.lucene.search.SortedNumericSortField;
 import org.apache.lucene.search.SortedSetSortField;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.BaseDocValuesFormatTestCase;
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IOFunction;
 import org.apache.lucene.util.PrintStreamInfoStream;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.common.Randomness;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.logging.LogConfigurator;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.index.codec.bwc.Elasticsearch900Lucene101Codec;
@@ -55,7 +64,11 @@ import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.BlockLoader.OptionalColumnAtATimeReader;
 import org.elasticsearch.index.mapper.TestBlock;
 import org.elasticsearch.index.mapper.blockloader.docvalues.CustomBinaryDocValuesReader;
+import org.elasticsearch.lucene.store.DocValuesDiskUsage;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.junit.listener.ReproduceInfoPrinter;
+import org.elasticsearch.test.junit.runner.ESRandomizedRunner;
+import org.junit.runner.RunWith;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -79,6 +92,7 @@ import static org.elasticsearch.test.ESTestCase.between;
 import static org.elasticsearch.test.ESTestCase.randomAlphaOfLength;
 import static org.elasticsearch.test.ESTestCase.randomAlphaOfLengthBetween;
 import static org.elasticsearch.test.ESTestCase.randomBoolean;
+import static org.elasticsearch.test.ESTestCase.randomByteArrayOfLength;
 import static org.elasticsearch.test.ESTestCase.randomFrom;
 import static org.elasticsearch.test.ESTestCase.randomIntBetween;
 import static org.elasticsearch.test.ESTestCase.randomLong;
@@ -87,6 +101,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThan;
 
 /**
  * Shared test suite for TSDB doc values formats. Tests all five doc value types (numeric,
@@ -107,6 +122,9 @@ import static org.hamcrest.Matchers.instanceOf;
  * }
  * }</pre>
  */
+@Listeners(ReproduceInfoPrinter.class)
+@LuceneTestCase.SuppressReproduceLine
+@RunWith(ESRandomizedRunner.class)
 public abstract class AbstractTSDBDocValuesFormatTests extends BaseDocValuesFormatTestCase {
 
     protected static final String TIMESTAMP_FIELD = "@timestamp";
@@ -179,6 +197,163 @@ public abstract class AbstractTSDBDocValuesFormatTests extends BaseDocValuesForm
             sortedDocValues = DocValues.unwrapSingleton(leafReader.getSortedSetDocValues(field));
         }
         return (BaseSortedDocValues) sortedDocValues;
+    }
+
+    private static final class DiskUsageTotals implements DocValuesDiskUsage.Visitor {
+        final Map<String, Long> dataComponents = new HashMap<>();
+        long dataBytes;
+        long metadataBytes;
+        long skipperBytes;
+
+        @Override
+        public void docValuesData(String component, long bytes) {
+            dataComponents.merge(component, bytes, Long::sum);
+            dataBytes += bytes;
+        }
+
+        @Override
+        public void docValuesMetadata(long bytes) {
+            assertThat(bytes, greaterThan(0L));
+            metadataBytes += bytes;
+        }
+
+        @Override
+        public void docValuesSkipperData(long bytes) {
+            skipperBytes += bytes;
+        }
+    }
+
+    private static long segmentFileBytes(Directory dir, SegmentReader segmentReader, String extension) throws IOException {
+        long bytes = 0;
+        for (String file : segmentReader.getSegmentInfo().files()) {
+            if (extension.equals(IndexFileNames.getExtension(file))) {
+                bytes += dir.fileLength(file);
+            }
+        }
+        return bytes;
+    }
+
+    /**
+     * Bounds the bytes of a file that belong to no field: its header, its footer and any end marker. The skipper
+     * and data totals are checked against their own files so that swapping the two cannot go unnoticed.
+     */
+    private static final long MAX_UNATTRIBUTED_BYTES = 512;
+
+    private static void assertAccountsForAllFileBytes(Directory dir, SegmentReader segmentReader, DiskUsageTotals totals)
+        throws IOException {
+        final long dataAndMetadataFileBytes = segmentFileBytes(dir, segmentReader, "dvd") + segmentFileBytes(dir, segmentReader, "dvm");
+        final long dataAndMetadataBytes = totals.dataBytes + totals.metadataBytes;
+        assertThat(dataAndMetadataFileBytes - dataAndMetadataBytes, greaterThanOrEqualTo(0L));
+        assertThat(dataAndMetadataFileBytes - dataAndMetadataBytes, lessThan(MAX_UNATTRIBUTED_BYTES));
+
+        final long skipperFileBytes = segmentFileBytes(dir, segmentReader, "dvs");
+        assertThat(skipperFileBytes - totals.skipperBytes, greaterThanOrEqualTo(0L));
+        assertThat(skipperFileBytes - totals.skipperBytes, lessThan(MAX_UNATTRIBUTED_BYTES));
+    }
+
+    /**
+     * The sizes reported from the metadata must account for every byte of the doc values files, apart from the
+     * headers, footers and end markers that do not belong to any field.
+     */
+    public void testVisitDiskUsageAccountsForAllFileBytes() throws Exception {
+        final int numDocs = randomIntBetween(200, 2000);
+        try (Directory dir = newDirectory()) {
+            IndexWriterConfig config = new IndexWriterConfig().setCodec(getCodec()).setUseCompoundFile(false);
+            try (IndexWriter writer = new IndexWriter(dir, config)) {
+                for (int i = 0; i < numDocs; i++) {
+                    Document doc = new Document();
+                    doc.add(NumericDocValuesField.indexedField("numeric", randomLong()));
+                    doc.add(SortedNumericDocValuesField.indexedField("sorted_numeric", i));
+                    doc.add(SortedNumericDocValuesField.indexedField("sorted_numeric", randomLong()));
+                    doc.add(new BinaryDocValuesField("binary", new BytesRef(randomAlphaOfLengthBetween(0, 50))));
+                    doc.add(SortedDocValuesField.indexedField("sorted", new BytesRef(randomAlphaOfLength(3))));
+                    doc.add(SortedSetDocValuesField.indexedField("sorted_set", new BytesRef(randomAlphaOfLength(3))));
+                    doc.add(SortedSetDocValuesField.indexedField("sorted_set", new BytesRef(randomAlphaOfLength(3))));
+                    writer.addDocument(doc);
+                }
+                writer.commit();
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                assertThat(reader.leaves().size(), equalTo(1));
+                final SegmentReader segmentReader = (SegmentReader) reader.leaves().get(0).reader();
+                assertThat(segmentReader.getDocValuesReader(), instanceOf(DocValuesDiskUsage.class));
+                final var diskUsage = (DocValuesDiskUsage) segmentReader.getDocValuesReader();
+
+                final DiskUsageTotals totals = new DiskUsageTotals();
+                for (FieldInfo field : segmentReader.getFieldInfos()) {
+                    final DiskUsageTotals fieldTotals = new DiskUsageTotals();
+                    assertTrue(field.name, diskUsage.visitDiskUsage(field, fieldTotals));
+                    assertThat(field.name, fieldTotals.dataBytes, greaterThan(0L));
+                    if (field.docValuesSkipIndexType() == DocValuesSkipIndexType.NONE) {
+                        assertThat(field.name, fieldTotals.skipperBytes, equalTo(0L));
+                    } else {
+                        assertThat(field.name, fieldTotals.skipperBytes, greaterThan(0L));
+                    }
+                    totals.dataBytes += fieldTotals.dataBytes;
+                    totals.metadataBytes += fieldTotals.metadataBytes;
+                    totals.skipperBytes += fieldTotals.skipperBytes;
+                }
+                assertAccountsForAllFileBytes(dir, segmentReader, totals);
+            }
+        }
+    }
+
+    /**
+     * A codec whose format parameters are fixed, so that two of them differ in nothing but whether prefix partitions are
+     * written.
+     */
+    protected abstract Codec getCodecWithPrefixPartitions(boolean writePrefixPartitions);
+
+    /**
+     * The partition table of a prefix-partitioned primary sort field is data of that field. Writing the same documents
+     * with and without partitions must differ in the data file by exactly the bytes reported for the partitions.
+     */
+    public void testVisitDiskUsageReportsExactPrefixPartitionBytes() throws Exception {
+        final int numDocs = randomIntBetween(200, 2000);
+        final List<BytesRef> terms = new ArrayList<>(numDocs);
+        for (int i = 0; i < numDocs; i++) {
+            final byte[] term = randomByteArrayOfLength(4);
+            term[0] = (byte) randomIntBetween(0, 8);
+            terms.add(new BytesRef(term));
+        }
+
+        long dataFileBytesWithoutPartitions = 0;
+        for (boolean writePartitions : new boolean[] { false, true }) {
+            try (Directory dir = newDirectory()) {
+                IndexWriterConfig config = new IndexWriterConfig().setCodec(getCodecWithPrefixPartitions(writePartitions))
+                    .setUseCompoundFile(false)
+                    .setIndexSort(new Sort(new SortField("first", SortField.Type.STRING)));
+                try (IndexWriter writer = new IndexWriter(dir, config)) {
+                    for (BytesRef term : terms) {
+                        Document doc = new Document();
+                        doc.add(new SortedDocValuesField("first", term));
+                        writer.addDocument(doc);
+                    }
+                    writer.commit();
+                }
+                try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                    assertThat(reader.leaves().size(), equalTo(1));
+                    final SegmentReader segmentReader = (SegmentReader) reader.leaves().get(0).reader();
+                    final var sortedValues = segmentReader.getSortedDocValues("first");
+                    assertThat(sortedValues, instanceOf(PartitionedDocValues.class));
+                    assertThat(((PartitionedDocValues) sortedValues).prefixPartitionBits() > 0, equalTo(writePartitions));
+
+                    final DiskUsageTotals totals = new DiskUsageTotals();
+                    final var diskUsage = (DocValuesDiskUsage) segmentReader.getDocValuesReader();
+                    assertTrue(diskUsage.visitDiskUsage(segmentReader.getFieldInfos().fieldInfo("first"), totals));
+                    assertAccountsForAllFileBytes(dir, segmentReader, totals);
+
+                    final long dataFileBytes = segmentFileBytes(dir, segmentReader, "dvd");
+                    if (writePartitions) {
+                        assertThat(totals.dataComponents.get("partitions"), greaterThan(0L));
+                        assertThat(totals.dataComponents.get("partitions"), equalTo(dataFileBytes - dataFileBytesWithoutPartitions));
+                    } else {
+                        assertFalse(totals.dataComponents.containsKey("partitions"));
+                        dataFileBytesWithoutPartitions = dataFileBytes;
+                    }
+                }
+            }
+        }
     }
 
     public void testBlockWiseBinary() throws Exception {
@@ -308,6 +483,142 @@ public abstract class AbstractTSDBDocValuesFormatTests extends BaseDocValuesForm
                 }
             }
         }
+    }
+
+    private enum NumericShape {
+        /** {@code NumericDocValuesField}: always written through a singleton wrapper. */
+        NUMERIC,
+        /** {@code SortedNumericDocValuesField} with exactly one value in every document that has the field. */
+        SORTED_NUMERIC_SINGLE,
+        /** {@code SortedNumericDocValuesField} with one or more values per document, and at least one document with several. */
+        SORTED_NUMERIC_MULTI
+    }
+
+    /**
+     * The numeric writer walks single-valued fields directly and multi-valued fields through the sorted-numeric API. Both
+     * paths build the skip index and encode the blocks, so check that for each shape, dense and sparse, flushed and merged,
+     * the values read back, and every skip index interval, match what was indexed.
+     */
+    public void testNumericValuesAndSkipIndex() throws Exception {
+        for (NumericShape shape : NumericShape.values()) {
+            for (boolean sparse : new boolean[] { false, true }) {
+                for (boolean merge : new boolean[] { false, true }) {
+                    doTestNumericValuesAndSkipIndex(shape, sparse, merge);
+                }
+            }
+        }
+    }
+
+    private void doTestNumericValuesAndSkipIndex(NumericShape shape, boolean sparse, boolean merge) throws Exception {
+        final String field = "value";
+        final int numDocs = randomIntBetween(1, 3 * 4096);
+        // Indexed by the position the document was added at; null when the document has no value.
+        final long[][] expectedByPosition = new long[numDocs][];
+        int docsWithValue = 0;
+        var config = getTimeSeriesIndexWriterConfig(null, TIMESTAMP_FIELD);
+        try (var dir = newDirectory(); var iw = new IndexWriter(dir, config)) {
+            for (int i = 0; i < numDocs; i++) {
+                var d = new Document();
+                d.add(SortedNumericDocValuesField.indexedField(TIMESTAMP_FIELD, BASE_TIMESTAMP + 1000L * i));
+                if (i == 0 || sparse == false || randomIntBetween(0, 3) != 0) {
+                    final int count = switch (shape) {
+                        case NUMERIC, SORTED_NUMERIC_SINGLE -> 1;
+                        case SORTED_NUMERIC_MULTI -> docsWithValue == 0 ? 2 : randomIntBetween(1, 4);
+                    };
+                    final long[] values = new long[count];
+                    for (int j = 0; j < count; j++) {
+                        values[j] = randomLong();
+                    }
+                    Arrays.sort(values);
+                    for (long v : values) {
+                        switch (shape) {
+                            case NUMERIC -> d.add(NumericDocValuesField.indexedField(field, v));
+                            case SORTED_NUMERIC_SINGLE, SORTED_NUMERIC_MULTI -> d.add(SortedNumericDocValuesField.indexedField(field, v));
+                        }
+                    }
+                    expectedByPosition[i] = values;
+                    docsWithValue++;
+                }
+                iw.addDocument(d);
+                // Several segments, so that the merge below has something to merge.
+                if (merge && i % 1000 == 999) {
+                    iw.commit();
+                }
+            }
+            if (merge) {
+                iw.forceMerge(1);
+            }
+
+            try (var reader = DirectoryReader.open(iw)) {
+                var leaf = getOnlyLeafReader(reader);
+                assertEquals(numDocs, leaf.maxDoc());
+
+                // The index is sorted on the timestamp, so map each document back to the position it was added at.
+                final long[][] expectedByDocId = new long[numDocs][];
+                var timestamps = DocValues.unwrapSingleton(leaf.getSortedNumericDocValues(TIMESTAMP_FIELD));
+                // Reads a NUMERIC field as sorted-numeric too, so that every shape is checked the same way.
+                var dv = DocValues.getSortedNumeric(leaf, field);
+                for (int doc = timestamps.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = timestamps.nextDoc()) {
+                    final int position = Math.toIntExact((timestamps.longValue() - BASE_TIMESTAMP) / 1000L);
+                    final long[] indexedValues = expectedByPosition[position];
+                    expectedByDocId[doc] = indexedValues;
+                    if (indexedValues == null) {
+                        assertFalse(dv.advanceExact(doc));
+                    } else {
+                        assertTrue(dv.advanceExact(doc));
+                        assertEquals(indexedValues.length, dv.docValueCount());
+                        for (long v : indexedValues) {
+                            assertEquals(v, dv.nextValue());
+                        }
+                    }
+                }
+
+                var skipper = leaf.getDocValuesSkipper(field);
+                assertNotNull(skipper);
+                assertSkipIntervals(skipper, expectedByDocId, docsWithValue);
+            }
+        }
+    }
+
+    /** Checks the global statistics, and each level-0 interval, of a skip index against the values per document. */
+    private static void assertSkipIntervals(DocValuesSkipper skipper, long[][] expectedByDocId, int docsWithValue) throws IOException {
+        assertEquals(docsWithValue, skipper.docCount());
+        assertEquals(minValue(expectedByDocId, 0, expectedByDocId.length - 1), skipper.minValue());
+        assertEquals(maxValue(expectedByDocId, 0, expectedByDocId.length - 1), skipper.maxValue());
+        int covered = 0;
+        for (skipper.advance(0); skipper.minDocID(0) != DocIdSetIterator.NO_MORE_DOCS; skipper.advance(skipper.maxDocID(0) + 1)) {
+            final int from = skipper.minDocID(0);
+            final int to = skipper.maxDocID(0);
+            assertEquals(minValue(expectedByDocId, from, to), skipper.minValue(0));
+            assertEquals(maxValue(expectedByDocId, from, to), skipper.maxValue(0));
+            int docs = 0;
+            for (int doc = from; doc <= to; doc++) {
+                docs += expectedByDocId[doc] != null ? 1 : 0;
+            }
+            assertEquals(docs, skipper.docCount(0));
+            covered += docs;
+        }
+        assertEquals(docsWithValue, covered);
+    }
+
+    private static long minValue(long[][] expectedByDocId, int from, int to) {
+        long min = Long.MAX_VALUE;
+        for (int doc = from; doc <= to; doc++) {
+            if (expectedByDocId[doc] != null) {
+                min = Math.min(min, expectedByDocId[doc][0]); // sorted ascending
+            }
+        }
+        return min;
+    }
+
+    private static long maxValue(long[][] expectedByDocId, int from, int to) {
+        long max = Long.MIN_VALUE;
+        for (int doc = from; doc <= to; doc++) {
+            if (expectedByDocId[doc] != null) {
+                max = Math.max(max, expectedByDocId[doc][expectedByDocId[doc].length - 1]);
+            }
+        }
+        return max;
     }
 
     public void testForceMergeDenseCase() throws Exception {
@@ -2165,6 +2476,10 @@ public abstract class AbstractTSDBDocValuesFormatTests extends BaseDocValuesForm
     }
 
     abstract static class BytesRefBuilderStub implements BlockLoader.BytesRefBuilder {
+        @Override
+        public BlockLoader.BytesRefBuilder appendBytesReference(BytesReference value) {
+            throw new UnsupportedOperationException();
+        }
 
         @Override
         public BlockLoader.BytesRefBuilder appendBytesRef(BytesRef value) {

@@ -13,8 +13,6 @@ import org.elasticsearch.xpack.esql.generator.Column;
 import org.elasticsearch.xpack.esql.generator.GenerationContext;
 import org.elasticsearch.xpack.esql.generator.QueryExecutor;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
-import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
-import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 
 import java.util.List;
 import java.util.Map;
@@ -37,27 +35,15 @@ public class DedupGenerator implements CommandGenerator {
         }
         // DEDUP runs over every column in scope, so a non-groupable column would produce a
         // VerificationException. Skip rather than emit a query we know would be rejected.
-        // Unsupported columns are the exception: DEDUP ignores them instead of rejecting them.
+        // Unsupported columns are the exception: DEDUP ignores them instead of rejecting them,
+        // unless they are union types, which come back as unsupported with all of their types.
         for (Column c : previousOutput) {
             DataType dt = DataType.fromTypeName(c.type());
-            if (dt != null && dt != DataType.UNSUPPORTED && dt.isGroupable() == false) {
-                return EMPTY_DESCRIPTION;
-            }
-            // DEDUP also rejects union-type columns, which come back as unsupported with all of their types.
-            if (dt == DataType.UNSUPPORTED && Dedup.isUnionType(c.originalTypes())) {
-                return EMPTY_DESCRIPTION;
-            }
-            // When every subquery has a column as unsupported, original_types only shows the first subquery's types, which can hide
-            // a union type in another subquery that DEDUP rejects.
-            if (dt == DataType.UNSUPPORTED && hasUnionAll(previousCommands)) {
+            if (dt == DataType.UNSUPPORTED ? c.originalTypes().size() > 1 : dt != null && dt.isGroupable() == false) {
                 return EMPTY_DESCRIPTION;
             }
         }
         return new CommandDescription(DEDUP, this, " | DEDUP ", Map.of());
-    }
-
-    private static boolean hasUnionAll(List<CommandDescription> previousCommands) {
-        return previousCommands.stream().anyMatch(command -> Boolean.TRUE.equals(command.context().get(FromGenerator.HAS_UNION_ALL)));
     }
 
     @Override

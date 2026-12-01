@@ -1329,9 +1329,8 @@ suggested_type:
   - match: { columns.3.suggested_cast: "keyword" }
   - length: { values: 2 }
 
-
 ---
-DEDUP rejects a union type column:
+DEDUP rejects a union type column like LIMIT BY:
   - requires:
       test_runner_features: [capabilities]
       capabilities:
@@ -1339,10 +1338,16 @@ DEDUP rejects a union type column:
           path: /_query
           parameters: []
           capabilities: [dedup_rejects_union_type_columns]
-      reason: "DEDUP rejects columns with conflicting types"
+      reason: "DEDUP rejects union type columns"
 
   - do:
-      catch: '/DEDUP cannot compare columns with conflicting types: \[event_duration\] with types \[keyword, long\];/'
+      catch: '/Cannot use field \[event_duration\] due to ambiguities being mapped as \[2\] incompatible types/'
+      esql.query:
+        body:
+          query: 'FROM events_ip_* | KEEP event_duration | LIMIT 1 BY event_duration'
+
+  - do:
+      catch: '/Cannot use field \[event_duration\] due to ambiguities being mapped as \[2\] incompatible types/'
       esql.query:
         body:
           query: 'FROM events_ip_* | KEEP event_duration | DEDUP'

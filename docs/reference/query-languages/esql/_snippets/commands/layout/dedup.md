@@ -65,14 +65,9 @@ Every column in scope is part of the comparison, so `DEDUP` reads every column o
 :::{include} ../../generated/x-pack-esql/syntax/dedup-unsupported-types.md
 :::
 
-{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` `DEDUP` also fails when a column in scope has different types in the indices, views or subqueries it reads (a union type), because such a column cannot be compared until it is converted. For example, if `emp_no` is `integer` in one index and `long` in another, `FROM employees, employees_incompatible | KEEP emp_no | DEDUP` fails. Before `DEDUP`, either:
+Every column in scope is checked as if it were listed in `LIMIT 1 BY`. A column that `LIMIT 1 BY` rejects makes `DEDUP` fail, with one exception: a column of an `unsupported` type is always `null`, so it cannot tell rows apart, and `DEDUP` ignores it.
 
-- Convert the column to a single type, for example `EVAL emp_no = emp_no::long | DEDUP`, when rows that differ in it should stay apart. The converted column is compared and returned.
-- Drop the column, for example `DROP emp_no | DEDUP`, when it shouldn't count. Rows that differ only in that column become duplicates, and the column is not returned.
-
-{applies_to}`stack: preview =9.6` {applies_to}`serverless: unavailable` `DEDUP` ignores a union-type column when comparing rows: such a column is returned as `null` until it is converted, so it cannot tell rows apart. For example, `FROM employees, employees_incompatible | KEEP emp_no | DEDUP` returns a single row. A later conversion such as `EVAL e = emp_no::long` does not bring the removed rows back. To deduplicate on the value of such a field, convert it first and then `DEDUP`: `EVAL e = emp_no::long | DROP emp_no | DEDUP`.
-
-Columns of an `unsupported` type are always `null`, so they are ignored when comparing rows, and `DEDUP` does not fail because of them.
+A field mapped to incompatible types across the indices or subqueries a query reads (a union type) is not ignored. For example, if `emp_no` is `integer` in one index and `long` in another, `FROM employees, employees_incompatible | KEEP emp_no | DEDUP` fails with the same error as `LIMIT 1 BY emp_no`. Convert the field to a single type before `DEDUP`, as in `EVAL emp_no = emp_no::long | DEDUP`, or drop it.
 
 Full-text searches on indexed fields (such as `MATCH` or `KQL`) can't appear after `DEDUP` in the same pipeline.
 

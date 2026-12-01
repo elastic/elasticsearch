@@ -4882,8 +4882,9 @@ public class EsqlCapabilities {
         DEDUP_IGNORES_SYNTHETIC_UNION_CONVERSIONS,
 
         /**
-         * {@code DEDUP} rejects columns whose type differs between the indices or subqueries it reads, instead of leaving them out
-         * of the comparison. Older nodes silently collapsed rows that differed only in such a column.
+         * {@code DEDUP} rejects a union-type column, one with different types across the indices or subqueries it reads, with the
+         * error {@code LIMIT 1 BY} gives for that column. Older nodes left such columns out of the comparison and silently collapsed
+         * rows that differed only in them.
          */
         DEDUP_REJECTS_UNION_TYPE_COLUMNS,
 

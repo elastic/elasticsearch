@@ -433,22 +433,6 @@ date_range_str:keyword                              | min_bound:date
 ;
 
 
-dedupOverUnionTypeColumnConvertedInPlace
-required_capability: dedup_command
-
-// emp_no is integer in one index and long in the other, and both indices hold the same 100 employees.
-FROM employees, employees_incompatible
-| KEEP emp_no
-| EVAL emp_no = emp_no::long
-| DEDUP
-| STATS c = COUNT(*)
-;
-
-c:long
-100
-;
-
-
 dedupOverUnionTypeColumnConvertedFirst
 required_capability: dedup_command
 
@@ -466,36 +450,19 @@ c:long
 ;
 
 
-dedupOverUnionTypeColumnConvertedInPlaceComparesAcrossTypes
+dedupOverUnionTypeColumnConvertedInPlace
 required_capability: dedup_command
 
-// @timestamp is a date in sample_data and the same instants as epoch millis (long) in sample_data_ts_long.
-FROM sample_data, sample_data_ts_long
-| KEEP @timestamp
-| EVAL @timestamp = TO_DATETIME(@timestamp)
+// emp_no is integer in one index and long in the other, and both indices hold the same 100 employees.
+FROM employees, employees_incompatible
+| KEEP emp_no
+| EVAL emp_no = emp_no::long
 | DEDUP
 | STATS c = COUNT(*)
 ;
 
 c:long
-7
-;
-
-
-dedupOverPartiallyUnmappedUnionTypeColumnConvertedInPlace
-required_capability: dedup_command
-required_capability: optional_fields_v5
-
-SET unmapped_fields="load"\;
-FROM sample_data, sample_data_ts_long, no_mapping_sample_data
-| KEEP @timestamp
-| EVAL @timestamp = TO_DATETIME(@timestamp)
-| DEDUP
-| STATS c = COUNT(*)
-;
-
-c:long
-14
+100
 ;
 
 

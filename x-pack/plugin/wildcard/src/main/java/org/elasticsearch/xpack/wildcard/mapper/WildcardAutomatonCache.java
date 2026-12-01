@@ -8,10 +8,12 @@
 package org.elasticsearch.xpack.wildcard.mapper;
 
 import org.apache.lucene.util.Accountable;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -19,11 +21,12 @@ import org.elasticsearch.threadpool.ThreadPool;
 
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
- * Node-wide cache for the automata that wildcard-field queries build from their source parameters. The percolator builds
+ * Cache for the automata that wildcard-field queries build from their source parameters. The percolator builds
  * every candidate's query again for every request, so without it the same patterns are compiled over and over. Any other
  * workload that repeats wildcard, regexp or fuzzy clauses benefits too.
  * <p>
@@ -56,10 +59,14 @@ public final class WildcardAutomatonCache {
     /** Rough cost of a map node and a key record, on top of the key's strings. */
     private static final long ENTRY_OVERHEAD_BYTES = 128;
 
-    private static volatile WildcardAutomatonCache nodeCache;
-
     /** Key for the "regexp matches everything" check in {@link WildcardFieldMapper.WildcardFieldType#regexpQuery}. */
     record RegexpMatchesAll(String pattern, int syntaxFlags, int matchFlags, int maxDeterminizedStates) {}
+
+    /**
+     * Wraps the key of a value that was built without a circuit breaker (index-time contexts such as percolator registration). It
+     * skips the breaker-guarded construction limits, so it must never be handed to a search that has a breaker.
+     */
+    private record Unguarded(Object key) {}
 
     /** Key for a fuzzy query's Levenshtein automaton: exactly the inputs of {@code FuzzyQuery#getAutomata}. */
     record Fuzzy(String term, int maxEdits, int prefixLength, boolean transpositions) {}
@@ -72,6 +79,7 @@ public final class WildcardAutomatonCache {
     private final LongAdder misses = new LongAdder();
     private final LongAdder tooLarge = new LongAdder();
     private final LongAdder full = new LongAdder();
+    private final AtomicBoolean fullLogged = new AtomicBoolean();
 
     WildcardAutomatonCache(long maxBytes, long maxEntryBytes) {
         this.maxBytes = maxBytes;
@@ -82,31 +90,37 @@ public final class WildcardAutomatonCache {
         return List.of(MAX_BYTES, MAX_ENTRY_BYTES);
     }
 
-    /** Enables the node-wide cache if {@code max_bytes} is positive, and logs its stats periodically. */
-    public static void install(Settings settings, ThreadPool threadPool) {
+    /** Returns a new cache configured by the node settings, or null if {@code max_bytes} is not positive (the default). */
+    public static WildcardAutomatonCache create(Settings settings) {
         long max = MAX_BYTES.get(settings).getBytes();
         if (max <= 0) {
-            return;
+            return null;
         }
         WildcardAutomatonCache cache = new WildcardAutomatonCache(max, MAX_ENTRY_BYTES.get(settings).getBytes());
-        nodeCache = cache;
         logger.info("wildcard automaton cache enabled: max_bytes [{}] max_entry_bytes [{}]", cache.maxBytes, cache.maxEntryBytes);
-        threadPool.scheduleWithFixedDelay(cache::logStats, STATS_LOG_INTERVAL, threadPool.generic());
+        return cache;
     }
 
-    static void setNodeCache(WildcardAutomatonCache cache) {
-        nodeCache = cache;
+    /** Logs the cache's stats at DEBUG level periodically. */
+    public void scheduleStatsLogging(ThreadPool threadPool) {
+        threadPool.scheduleWithFixedDelay(this::logStats, STATS_LOG_INTERVAL, threadPool.generic());
     }
 
-    /** Returns the node-wide cached value for {@code key}, or null on a miss or when the cache is off. */
-    static <V> V get(Object key) {
-        WildcardAutomatonCache cache = nodeCache;
+    /**
+     * The cache key for {@code key} built under {@code breaker}. Values built without a breaker get their own namespace, so that a
+     * search that has a breaker only reuses values that were built under the breaker's limits.
+     */
+    static Object key(Object key, @Nullable CircuitBreaker breaker) {
+        return breaker == null ? new Unguarded(key) : key;
+    }
+
+    /** Returns the value cached for {@code key}, or null on a miss or when {@code cache} is null (the cache is off). */
+    static <V> V get(@Nullable WildcardAutomatonCache cache, Object key) {
         return cache == null ? null : cache.lookup(key);
     }
 
-    /** Offers a successfully built {@code value} to the node-wide cache; returns {@code value}. */
-    static <V> V put(Object key, V value) {
-        WildcardAutomatonCache cache = nodeCache;
+    /** Offers a successfully built {@code value} to {@code cache} (if it is not null); returns {@code value}. */
+    static <V> V put(@Nullable WildcardAutomatonCache cache, Object key, V value) {
         if (cache != null && value != null) {
             cache.insert(key, value);
         }
@@ -133,6 +147,9 @@ public final class WildcardAutomatonCache {
         if (bytes.addAndGet(size) > maxBytes) {
             bytes.addAndGet(-size);
             full.increment();
+            if (fullLogged.compareAndSet(false, true)) {
+                logger.info("wildcard automaton cache is full ([{}] bytes): further automata are not cached", maxBytes);
+            }
             return;
         }
         if (map.putIfAbsent(key, value) != null) {
@@ -148,6 +165,14 @@ public final class WildcardAutomatonCache {
         return map.size();
     }
 
+    long hits() {
+        return hits.sum();
+    }
+
+    long tooLargeRejections() {
+        return tooLarge.sum();
+    }
+
     long fullRejections() {
         return full.sum();
     }
@@ -157,7 +182,10 @@ public final class WildcardAutomatonCache {
     }
 
     void logStats() {
-        logger.info(
+        if (logger.isDebugEnabled() == false) {
+            return;
+        }
+        logger.debug(
             "wildcard automaton cache: entries [{}] bytes [{}/{}] hits [{}] misses [{}] "
                 + "not cached (too large) [{}] not cached (cache full) [{}]",
             map.size(),

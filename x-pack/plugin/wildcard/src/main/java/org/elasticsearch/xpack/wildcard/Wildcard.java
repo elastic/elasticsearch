@@ -22,10 +22,13 @@ import java.util.Map;
 
 public class Wildcard extends Plugin implements MapperPlugin {
 
+    /** Each node has its own cache; it is created from the node settings in {@link #createComponents}. */
+    private volatile WildcardAutomatonCache automatonCache;
+
     @Override
     public Map<String, Mapper.TypeParser> getMappers() {
         Map<String, Mapper.TypeParser> mappers = new LinkedHashMap<>();
-        mappers.put(WildcardFieldMapper.CONTENT_TYPE, WildcardFieldMapper.PARSER);
+        mappers.put(WildcardFieldMapper.CONTENT_TYPE, WildcardFieldMapper.parser(() -> automatonCache));
         return Collections.unmodifiableMap(mappers);
     }
 
@@ -36,7 +39,11 @@ public class Wildcard extends Plugin implements MapperPlugin {
 
     @Override
     public Collection<?> createComponents(PluginServices services) {
-        WildcardAutomatonCache.install(services.environment().settings(), services.threadPool());
+        WildcardAutomatonCache cache = WildcardAutomatonCache.create(services.environment().settings());
+        if (cache != null) {
+            cache.scheduleStatsLogging(services.threadPool());
+        }
+        automatonCache = cache;
         return List.of();
     }
 }

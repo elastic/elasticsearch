@@ -432,6 +432,25 @@ The following parameters are accepted by `wildcard` fields:
 :   Do not index any string longer than this value. Defaults to `2147483647` in standard indices so that all values would be accepted, and `8191` in logsdb indices to protect against Lucene's term byte-length limit of `32766`.
 
 
+### Automaton cache for wildcard fields [wildcard-automaton-cache]
+
+```{applies_to}
+stack: ga 9.7
+```
+
+`wildcard`, `prefix`, `regexp` and `fuzzy` queries on a `wildcard` field compile an automaton when the query is built. A workload that builds the same queries again and again, such as percolating documents against many stored queries, compiles the same patterns over and over. A node can keep the compiled automata in a cache that is shared by all `wildcard` fields on the node. The cache is off by default.
+
+The following [static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting) node settings configure it. Changing them requires a node restart.
+
+`wildcard.automaton_cache.max_bytes`
+:   The memory the cache can use, as a byte size (for example `1gb`) or a percentage of the heap (for example `5%`). Defaults to `0`, which turns the cache off.
+
+`wildcard.automaton_cache.max_entry_bytes`
+:   Automata larger than this are not cached. Defaults to `2mb`.
+
+Cached automata are not charged to a [circuit breaker](/reference/elasticsearch/configuration-reference/circuit-breaker-settings.md), but the cache never uses more than `wildcard.automaton_cache.max_bytes` of heap, and queries are still charged for the automata they use. The cache does not evict entries. When it is full, automata that are not in it are built for each query, as without a cache, and the node logs a message once. Entries are kept until the node restarts, so size the cache for the patterns your queries use over time. Set the `org.elasticsearch.xpack.wildcard.mapper.WildcardAutomatonCache` logger to `DEBUG` to log the number of entries, the bytes used and the hit and miss counts every minute.
+
+
 ### Limitations [_limitations]
 
 * `wildcard` fields are untokenized like keyword fields, so do not support queries that rely on word positions such as phrase queries.

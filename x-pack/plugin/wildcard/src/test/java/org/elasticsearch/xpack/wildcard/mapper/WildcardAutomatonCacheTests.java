@@ -15,6 +15,7 @@ import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.FuzzyQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.WildcardQuery;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
@@ -23,13 +24,15 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperBuilderContext;
 import org.elasticsearch.index.mapper.MultiValuedBinaryDocValuesField;
+import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.test.ESTestCase;
-import org.junit.After;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -41,26 +44,26 @@ import java.util.Locale;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CyclicBarrier;
-import java.util.function.Supplier;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
+import static org.mockito.Mockito.when;
 
 public class WildcardAutomatonCacheTests extends ESTestCase {
 
     private static final String[] NON_ASCII = { "héllo", "HÉLLO", "bücher.de", "пример.рф", "例え.テスト", "a😀b", "ǅemal", "straße" };
 
-    @After
-    public void disableNodeCache() {
-        WildcardAutomatonCache.setNodeCache(null);
-    }
+    private record TestQuery(Function<WildcardAutomatonCache, Query> build) {}
 
     /**
      * Runs random wildcard, regexp and fuzzy queries over random ASCII and non-ASCII values with the cache off, then twice with
-     * it on (a miss, then a hit) in a shuffled order that mixes keys differing only in one flag, and expects the same matches.
+     * it on (a miss, then a hit) in a shuffled order that mixes keys differing only in one flag. The documents each query
+     * matches must be the same ones, and in the second round every query must be served from the cache.
      */
     public void testCachedAutomataMatchFreshOnes() throws IOException {
         List<String> values = new ArrayList<>(List.of(NON_ASCII));
@@ -71,7 +74,7 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
                 default -> randomAlphaOfLength(3).toLowerCase(Locale.ROOT) + "." + randomFrom(NON_ASCII);
             });
         }
-        List<Supplier<Query>> queries = new ArrayList<>();
+        List<TestQuery> queries = new ArrayList<>();
         for (int i = 0; i < 60; i++) {
             String value = randomFrom(values);
             String wildcard = randomWildcard(value);
@@ -82,19 +85,53 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
             boolean transpositions = randomBoolean();
             for (boolean caseInsensitive : new boolean[] { false, true }) {
                 queries.add(
-                    () -> BinaryDvConfirmedQuery.fromWildcardQuery(Queries.ALL_DOCS_INSTANCE, "f", wildcard, caseInsensitive, false, null)
+                    new TestQuery(
+                        cache -> BinaryDvConfirmedQuery.fromWildcardQuery(
+                            Queries.ALL_DOCS_INSTANCE,
+                            "f",
+                            wildcard,
+                            caseInsensitive,
+                            false,
+                            null,
+                            cache
+                        )
+                    )
                 );
             }
             queries.add(
-                () -> BinaryDvConfirmedQuery.fromRegexpQuery(Queries.ALL_DOCS_INSTANCE, "f", regexp, RegExp.ALL, flags, 10000, false, null)
+                new TestQuery(
+                    cache -> BinaryDvConfirmedQuery.fromRegexpQuery(
+                        Queries.ALL_DOCS_INSTANCE,
+                        "f",
+                        regexp,
+                        RegExp.ALL,
+                        flags,
+                        10000,
+                        false,
+                        null,
+                        cache
+                    )
+                )
             );
             queries.add(
-                () -> BinaryDvConfirmedQuery.fromRegexpQuery(Queries.ALL_DOCS_INSTANCE, "f", regexp, RegExp.ALL, 0, 10000, false, null)
+                new TestQuery(
+                    cache -> BinaryDvConfirmedQuery.fromRegexpQuery(
+                        Queries.ALL_DOCS_INSTANCE,
+                        "f",
+                        regexp,
+                        RegExp.ALL,
+                        0,
+                        10000,
+                        false,
+                        null,
+                        cache
+                    )
+                )
             );
-            queries.add(() -> {
+            queries.add(new TestQuery(cache -> {
                 FuzzyQuery fuzzy = new FuzzyQuery(new Term("f", value), maxEdits, prefixLength, 50, transpositions);
-                return BinaryDvConfirmedQuery.fromFuzzyQuery(Queries.ALL_DOCS_INSTANCE, "f", value, fuzzy, false, null);
-            });
+                return BinaryDvConfirmedQuery.fromFuzzyQuery(Queries.ALL_DOCS_INSTANCE, "f", value, fuzzy, false, null, cache);
+            }));
         }
 
         try (Directory dir = newDirectory(); RandomIndexWriter writer = new RandomIndexWriter(random(), dir)) {
@@ -106,13 +143,12 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
             }
             try (DirectoryReader reader = writer.getReader()) {
                 IndexSearcher searcher = new IndexSearcher(reader);
-                List<Integer> expected = new ArrayList<>();
-                for (var query : queries) {
-                    expected.add(searcher.count(query.get()));
+                List<Set<Integer>> expected = new ArrayList<>();
+                for (TestQuery query : queries) {
+                    expected.add(matchingDocs(searcher, query.build.apply(null)));
                 }
 
                 WildcardAutomatonCache cache = new WildcardAutomatonCache(64 << 20, 2 << 20);
-                WildcardAutomatonCache.setNodeCache(cache);
                 for (int round = 0; round < 2; round++) {
                     List<Integer> order = new ArrayList<>();
                     for (int i = 0; i < queries.size(); i++) {
@@ -120,41 +156,138 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
                     }
                     Collections.shuffle(order, random());
                     for (int i : order) {
-                        Query query = queries.get(i).get();
-                        assertThat(query.toString(), searcher.count(query), equalTo(expected.get(i)));
+                        long hitsBefore = cache.hits();
+                        Query query = queries.get(i).build.apply(cache);
+                        if (round == 1) {
+                            assertThat("query [" + query + "] was not served from the cache", cache.hits(), equalTo(hitsBefore + 1));
+                        }
+                        assertThat(query.toString(), matchingDocs(searcher, query), equalTo(expected.get(i)));
                     }
                 }
                 assertThat(cache.size(), greaterThan(0));
+                assertThat(cache.tooLargeRejections(), equalTo(0L));
+                assertThat(cache.fullRejections(), equalTo(0L));
             }
         }
     }
 
+    private static Set<Integer> matchingDocs(IndexSearcher searcher, Query query) throws IOException {
+        Set<Integer> docs = new HashSet<>();
+        for (ScoreDoc scoreDoc : searcher.search(query, searcher.getIndexReader().maxDoc() + 1).scoreDocs) {
+            docs.add(scoreDoc.doc);
+        }
+        return docs;
+    }
+
     public void testRegexpMatchesAllIsCached() {
-        MappedFieldType fieldType = new WildcardFieldMapper.Builder("field", IndexVersion.current()).build(
+        WildcardAutomatonCache cache = new WildcardAutomatonCache(1 << 20, 1 << 20);
+        MappedFieldType fieldType = new WildcardFieldMapper.Builder("field", IndexVersion.current(), () -> cache).build(
             MapperBuilderContext.root(false, false)
         ).fieldType();
-        WildcardAutomatonCache cache = new WildcardAutomatonCache(1 << 20, 1 << 20);
-        WildcardAutomatonCache.setNodeCache(cache);
         for (int round = 0; round < 2; round++) {
+            long hitsBefore = cache.hits();
             Query all = fieldType.regexpQuery(".*", RegExp.ALL, 0, 10000, null, WildcardFieldMapperTests.MOCK_CONTEXT);
             assertThat(all, instanceOf(FieldExistsQuery.class));
             Query some = fieldType.regexpQuery("ab.*", RegExp.ALL, 0, 10000, null, WildcardFieldMapperTests.MOCK_CONTEXT);
             assertThat(some, not(instanceOf(FieldExistsQuery.class)));
+            // the second round finds the two "matches all" checks and the run automaton of "ab.*" in the cache
+            assertThat(cache.hits() - hitsBefore, equalTo(round == 0 ? 0L : 3L));
         }
-        // the two "matches all" checks and the run automaton of "ab.*"
         assertThat(cache.size(), equalTo(3));
+    }
+
+    /**
+     * Values built without a circuit breaker (index-time contexts such as percolator registration) skip the construction limits
+     * that apply under a breaker, so a search that has a breaker must not be served from them, and the other way around.
+     */
+    public void testBuildsWithAndWithoutBreakerDoNotShareEntries() {
+        CircuitBreaker breaker = NoopCircuitBreaker.INSTANCE;
+        List<BiFunction<CircuitBreaker, WildcardAutomatonCache, Query>> builds = List.of(
+            (b, cache) -> BinaryDvConfirmedQuery.fromWildcardQuery(Queries.ALL_DOCS_INSTANCE, "f", "*ab*", false, false, b, cache),
+            (b, cache) -> BinaryDvConfirmedQuery.fromRegexpQuery(
+                Queries.ALL_DOCS_INSTANCE,
+                "f",
+                "ab.*",
+                RegExp.ALL,
+                0,
+                10000,
+                false,
+                b,
+                cache
+            )
+        );
+        for (var build : builds) {
+            WildcardAutomatonCache cache = new WildcardAutomatonCache(1 << 20, 1 << 20);
+            build.apply(null, cache);
+            assertThat(cache.size(), equalTo(1));
+            assertThat(cache.hits(), equalTo(0L));
+
+            build.apply(breaker, cache);
+            assertThat("the build with a breaker doesn't use the entry built without one", cache.hits(), equalTo(0L));
+            assertThat(cache.size(), equalTo(2));
+
+            build.apply(null, cache);
+            build.apply(breaker, cache);
+            assertThat("each kind of build uses its own entry", cache.hits(), equalTo(2L));
+            assertThat(cache.size(), equalTo(2));
+        }
+    }
+
+    /** The "matches all" check follows the same rule as the automata. */
+    public void testRegexpMatchesAllWithAndWithoutBreakerDoNotShareEntries() {
+        WildcardAutomatonCache cache = new WildcardAutomatonCache(1 << 20, 1 << 20);
+        MappedFieldType fieldType = new WildcardFieldMapper.Builder("field", IndexVersion.current(), () -> cache).build(
+            MapperBuilderContext.root(false, false)
+        ).fieldType();
+        SearchExecutionContext guarded = WildcardFieldMapperTests.createMockSearchExecutionContext(true, IndexVersion.current());
+        when(guarded.getCircuitBreaker()).thenReturn(NoopCircuitBreaker.INSTANCE);
+
+        fieldType.regexpQuery("ab.*", RegExp.ALL, 0, 10000, null, WildcardFieldMapperTests.MOCK_CONTEXT);
+        long hitsBefore = cache.hits();
+        fieldType.regexpQuery("ab.*", RegExp.ALL, 0, 10000, null, guarded);
+        assertThat("the guarded search doesn't use the entry built without a breaker", cache.hits(), equalTo(hitsBefore));
+        fieldType.regexpQuery("ab.*", RegExp.ALL, 0, 10000, null, guarded);
+        assertThat("but its own entry", cache.hits() - hitsBefore, greaterThan(0L));
+    }
+
+    /** Field types with different caches (nodes in one JVM) never see each other's entries. */
+    public void testFieldTypesOfDifferentCachesAreIndependent() {
+        WildcardAutomatonCache first = new WildcardAutomatonCache(1 << 20, 1 << 20);
+        WildcardAutomatonCache second = new WildcardAutomatonCache(1 << 20, 1 << 20);
+        for (WildcardAutomatonCache cache : new WildcardAutomatonCache[] { first, second, null }) {
+            MappedFieldType fieldType = new WildcardFieldMapper.Builder("field", IndexVersion.current(), () -> cache).build(
+                MapperBuilderContext.root(false, false)
+            ).fieldType();
+            fieldType.regexpQuery("ab.*", RegExp.ALL, 0, 10000, null, WildcardFieldMapperTests.MOCK_CONTEXT);
+        }
+        assertThat(first.size(), equalTo(2));
+        assertThat(second.size(), equalTo(2));
+        assertThat(first.hits() + second.hits(), equalTo(0L));
     }
 
     public void testFailedBuildsAreNotCached() throws IOException {
         WildcardAutomatonCache cache = new WildcardAutomatonCache(1 << 20, 1 << 20);
-        WildcardAutomatonCache.setNodeCache(cache);
         for (int round = 0; round < 2; round++) {
             expectThrows(
                 IllegalArgumentException.class,
-                () -> BinaryDvConfirmedQuery.fromWildcardQuery(Queries.ALL_DOCS_INSTANCE, "f", "*a????????????*", false, false, null)
+                () -> BinaryDvConfirmedQuery.fromWildcardQuery(Queries.ALL_DOCS_INSTANCE, "f", "*a????????????*", false, false, null, cache)
             );
         }
         assertThat(cache.size(), equalTo(0));
+    }
+
+    public void testEntryLargerThanTheEntryCapIsRejectedWhileThereIsRoom() {
+        long maxEntryBytes = between(1_000, 10_000);
+        WildcardAutomatonCache cache = new WildcardAutomatonCache(1 << 30, maxEntryBytes);
+        cache.insert("too large", (Accountable) () -> maxEntryBytes + 1);
+        assertNull(cache.lookup("too large"));
+        assertThat(cache.tooLargeRejections(), equalTo(1L));
+        assertThat(cache.fullRejections(), equalTo(0L));
+        assertThat(cache.bytes(), equalTo(0L));
+
+        cache.insert("fits", (Accountable) () -> 100);
+        assertNotNull(cache.lookup("fits"));
+        assertThat(cache.tooLargeRejections(), equalTo(1L));
     }
 
     public void testFullCacheKeepsEntriesAndRejectsNewOnes() {

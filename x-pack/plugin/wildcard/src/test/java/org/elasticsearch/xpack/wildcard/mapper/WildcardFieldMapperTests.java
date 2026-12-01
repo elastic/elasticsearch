@@ -166,13 +166,18 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         return false;
     }
 
+    /** The automaton cache of the field types these tests build; a subclass overrides it to run the tests with a cache. */
+    protected Supplier<WildcardAutomatonCache> automatonCache() {
+        return () -> null;
+    }
+
     @Before
     public void initWildcardFieldTypes() throws Exception {
-        Builder builder = new WildcardFieldMapper.Builder(WILDCARD_FIELD_NAME, IndexVersion.current());
+        Builder builder = new WildcardFieldMapper.Builder(WILDCARD_FIELD_NAME, IndexVersion.current(), automatonCache());
         builder.ignoreAbove(MAX_FIELD_LENGTH);
         wildcardFieldType = builder.build(MapperBuilderContext.root(false, false));
 
-        Builder builder79 = new WildcardFieldMapper.Builder(WILDCARD_FIELD_NAME, IndexVersions.V_7_9_0);
+        Builder builder79 = new WildcardFieldMapper.Builder(WILDCARD_FIELD_NAME, IndexVersions.V_7_9_0, automatonCache());
         wildcardFieldType79 = builder79.build(MapperBuilderContext.root(false, false));
 
         org.elasticsearch.index.mapper.KeywordFieldMapper.Builder kwBuilder = new KeywordFieldMapper.Builder(
@@ -1229,7 +1234,8 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             pattern,
             false,
             false,
-            NoopCircuitBreaker.INSTANCE
+            NoopCircuitBreaker.INSTANCE,
+            null
         );
         Query ciQ = BinaryDvConfirmedQuery.fromWildcardQuery(
             Queries.ALL_DOCS_INSTANCE,
@@ -1237,7 +1243,8 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             pattern,
             true,
             false,
-            NoopCircuitBreaker.INSTANCE
+            NoopCircuitBreaker.INSTANCE,
+            null
         );
         assertNotEquals(csQ, ciQ);
         assertNotEquals(csQ.hashCode(), ciQ.hashCode());
@@ -1249,7 +1256,8 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             pattern,
             false,
             false,
-            NoopCircuitBreaker.INSTANCE
+            NoopCircuitBreaker.INSTANCE,
+            null
         );
         assertEquals(csQ, csQ2);
         assertEquals(csQ.hashCode(), csQ2.hashCode());
@@ -1261,7 +1269,8 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             pattern,
             false,
             true,
-            NoopCircuitBreaker.INSTANCE
+            NoopCircuitBreaker.INSTANCE,
+            null
         );
         assertNotEquals(csQ, arrayOrderQ);
         assertNotEquals(csQ.hashCode(), arrayOrderQ.hashCode());

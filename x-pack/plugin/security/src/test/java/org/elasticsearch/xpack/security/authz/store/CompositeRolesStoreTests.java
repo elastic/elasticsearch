@@ -1062,21 +1062,7 @@ public class CompositeRolesStoreTests extends ESTestCase {
             assertTrue(privileges.compareAndSet(null, listener));
         });
         final RoleDescriptor descriptor = asyncBuild ? roleWithApplicationPrivilege("shared-role", "app", "read") : SHARED_ROLE;
-        // Like API key role references, this emits a response header synchronously while parsing its own descriptors.
-        final RoleReference roleReference = new RoleReference() {
-            @Override
-            public RoleKey id() {
-                return new RoleKey(Set.of("shared-role"), "test-source");
-            }
-
-            @Override
-            public void resolve(RoleReferenceResolver resolver, ActionListener<RolesRetrievalResult> listener) {
-                threadContext.addResponseHeader("resolution-warning", "deprecated field");
-                final RolesRetrievalResult result = new RolesRetrievalResult();
-                result.addDescriptors(Set.of(descriptor));
-                listener.onResponse(result);
-            }
-        };
+        final RoleReference roleReference = roleReferenceWithResolutionWarning(threadContext, descriptor, "deprecated field");
         final ProjectId projectId = randomUniqueProjectId();
         final PlainActionFuture<Role> first = new PlainActionFuture<>();
         try (ThreadContext.StoredContext ignored = threadContext.newEmptyContext()) {
@@ -1121,6 +1107,64 @@ public class CompositeRolesStoreTests extends ESTestCase {
             );
             assertSame(first.actionGet(), cached.actionGet());
         }
+    }
+
+    public void testResolutionWarningsFromBothRoleReferencesReachIntersectionListener() {
+        final ThreadContext threadContext = new ThreadContext(SECURITY_ENABLED_SETTINGS);
+        for (boolean firstCompletesLast : new boolean[] { false, true }) {
+            final AtomicReference<ActionListener<Collection<ApplicationPrivilegeDescriptor>>> privileges = new AtomicReference<>();
+            final CompositeRolesStore store = setupRolesStore(SECURITY_ENABLED_SETTINGS, threadContext, listener -> {
+                fail("unexpected role retrieval");
+            }, listener -> {
+                assertTrue(firstCompletesLast);
+                assertTrue(privileges.compareAndSet(null, listener));
+            });
+            final RoleDescriptor assigned = firstCompletesLast ? roleWithApplicationPrivilege("assigned", "app", "read") : SHARED_ROLE;
+            final RoleDescriptor limitedBy = new RoleDescriptor("limited-by", new String[] { "monitor" }, null, null);
+            final Subject subject = mock(Subject.class);
+            when(subject.getRoleReferenceIntersection(any())).thenReturn(
+                new RoleReferenceIntersection(
+                    roleReferenceWithResolutionWarning(threadContext, assigned, "assigned warning"),
+                    roleReferenceWithResolutionWarning(threadContext, limitedBy, "limited-by warning")
+                )
+            );
+            final PlainActionFuture<Role> role = new PlainActionFuture<>();
+            try (ThreadContext.StoredContext ignored = threadContext.newEmptyContext()) {
+                store.getRole(subject, ActionListener.runBefore(role, () -> {
+                    assertThat(
+                        threadContext.getResponseHeaders().get("resolution-warning"),
+                        containsInAnyOrder("assigned warning", "limited-by warning")
+                    );
+                }));
+                assertEquals(firstCompletesLast == false, role.isDone());
+            }
+            if (firstCompletesLast) {
+                privileges.get().onResponse(List.of());
+            }
+            role.actionGet();
+        }
+    }
+
+    // Like API key references, this emits a warning during synchronous parsing before role building starts.
+    private static RoleReference roleReferenceWithResolutionWarning(
+        ThreadContext threadContext,
+        RoleDescriptor descriptor,
+        String warning
+    ) {
+        return new RoleReference() {
+            @Override
+            public RoleKey id() {
+                return new RoleKey(Set.of(descriptor.getName()), "test-source");
+            }
+
+            @Override
+            public void resolve(RoleReferenceResolver resolver, ActionListener<RolesRetrievalResult> listener) {
+                threadContext.addResponseHeader("resolution-warning", warning);
+                final RolesRetrievalResult result = new RolesRetrievalResult();
+                result.addDescriptors(Set.of(descriptor));
+                listener.onResponse(result);
+            }
+        };
     }
 
     public void testNegativeLookupsAreCached() {

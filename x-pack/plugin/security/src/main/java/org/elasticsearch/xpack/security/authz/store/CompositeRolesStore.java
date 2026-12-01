@@ -252,10 +252,23 @@ public class CompositeRolesStore {
         final RoleReferenceIntersection roleReferenceIntersection = subject.getRoleReferenceIntersection(anonymousUser);
         final String workflow = WorkflowService.readWorkflowFromThreadContext(threadContext);
         final ProjectId projectId = projectResolver.getProjectId();
-        roleReferenceIntersection.buildRole(
-            (roleReference, listener) -> buildRoleFromRoleReference(roleReference, projectId, listener),
-            roleActionListener.delegateFailureAndWrap((l, role) -> l.onResponse(role.forWorkflow(workflow)))
+        final ActionListener<Role> workflowListener = roleActionListener.delegateFailureAndWrap(
+            (l, role) -> l.onResponse(role.forWorkflow(workflow))
         );
+        if (roleReferenceIntersection.getRoleReferences().size() == 1) {
+            roleReferenceIntersection.buildRole(
+                (roleReference, listener) -> buildRoleFromRoleReference(roleReference, projectId, listener),
+                workflowListener
+            );
+        } else {
+            // Resolution headers are recorded by the submitting thread before each reference can notify the group.
+            // Replay them when the whole intersection completes, regardless of which reference finishes last.
+            final List<Map<String, List<String>>> resolutionHeaders = new ArrayList<>();
+            roleReferenceIntersection.buildRole(
+                (roleReference, listener) -> buildRoleFromRoleReference(roleReference, projectId, resolutionHeaders::add, listener),
+                ActionListener.runBefore(workflowListener, () -> resolutionHeaders.forEach(this::addResolutionResponseHeaders))
+            );
+        }
     }
 
     // Accessible by tests
@@ -284,6 +297,15 @@ public class CompositeRolesStore {
     }
 
     public void buildRoleFromRoleReference(RoleReference roleReference, ProjectId projectId, ActionListener<Role> roleActionListener) {
+        buildRoleFromRoleReference(roleReference, projectId, this::addResolutionResponseHeaders, roleActionListener);
+    }
+
+    private void buildRoleFromRoleReference(
+        RoleReference roleReference,
+        ProjectId projectId,
+        Consumer<Map<String, List<String>>> resolutionHeadersConsumer,
+        ActionListener<Role> roleActionListener
+    ) {
         final RoleKey roleKey = roleReference.id();
         if (roleKey == RoleKey.ROLE_KEY_SUPERUSER) {
             roleActionListener.onResponse(superuserRole);
@@ -371,17 +393,19 @@ public class CompositeRolesStore {
         }
         // The shared lookup retains its result if it completes inline. Register the initiating request once its context is restored
         // and the resolution headers are available, so its continuation sees the warnings on either completion path.
+        if (resolutionResponseHeaders.isEmpty() == false) {
+            resolutionHeadersConsumer.accept(resolutionResponseHeaders);
+        }
         sharedLookup.addListener(
             new ContextPreservingActionListener<>(
                 threadContext.newRestorableContext(false),
-                ActionListener.runBefore(roleActionListener, () -> {
-                    resolutionResponseHeaders.forEach(
-                        (name, values) -> values.forEach(value -> threadContext.addResponseHeader(name, value))
-                    );
-                    logRoleDeprecations(roleDeprecations.get());
-                })
+                ActionListener.runBefore(roleActionListener, () -> logRoleDeprecations(roleDeprecations.get()))
             )
         );
+    }
+
+    private void addResolutionResponseHeaders(Map<String, List<String>> headers) {
+        headers.forEach((name, values) -> values.forEach(value -> threadContext.addResponseHeader(name, value)));
     }
 
     private void invalidateRoleCache(ProjectScoped<RoleKey> cacheKey, SubscribableListener<Role> sharedLookup) {

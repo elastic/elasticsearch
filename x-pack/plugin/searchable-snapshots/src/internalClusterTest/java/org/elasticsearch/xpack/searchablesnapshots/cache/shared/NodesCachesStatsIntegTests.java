@@ -217,7 +217,14 @@ public class NodesCachesStatsIntegTests extends BaseFrozenSearchableSnapshotsInt
     private static String describeRouting(ClusterState state, String index) {
         return state.routingTable().index(index).allShards().flatMap(shardTable -> shardTable.allShards()).map(shard -> {
             final var node = shard.currentNodeId() == null ? null : state.nodes().get(shard.currentNodeId());
-            return "[" + shard.id() + "]=" + (node == null ? "unassigned" : node.getName()) + ":" + shard.state();
+            final var target = shard.relocatingNodeId() == null ? null : state.nodes().get(shard.relocatingNodeId());
+            return "["
+                + shard.id()
+                + "]="
+                + (node == null ? "unassigned" : node.getName())
+                + (target == null ? "" : "->" + target.getName())
+                + ":"
+                + shard.state();
         }).collect(joining(", "));
     }
 }

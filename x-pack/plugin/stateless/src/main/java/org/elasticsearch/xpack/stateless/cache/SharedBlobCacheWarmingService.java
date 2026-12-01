@@ -401,25 +401,12 @@ public class SharedBlobCacheWarmingService {
         Setting.Property.Dynamic
     );
 
-    /// Whether the warming tasks of a search shard recovery of the same priority are ordered by their offset in their blob, so that the
-    /// tasks at the start of a blob go before the ones deeper in a blob. When disabled, the tasks of the same priority run in the order
-    /// they were created.
+    /// Whether the warming tasks of a search shard recovery are ordered, within a priority, by their offset in their blob, so that tasks
+    /// at the start of a blob go before the ones deeper in it. The offline warming of a blob is then split in one task per cache region.
+    /// When disabled, tasks of the same priority run in creation order.
     ///
-    /// Only the tasks of a search shard recovery have a blob offset, the tasks of the other warmings (including [Type#HOLLOWING] and
-    /// [Type#UNHOLLOWING], which have the same priority as [Type#SEARCH]) have the offset 0. As the offset is a sort key, when enabled
-    /// these tasks go before the tasks of a search shard recovery that are past the first cache region, whenever they were created, and
-    /// keep the order they were created in among themselves. A comparison that ignored the offset for the tasks of different types
-    /// would not be a consistent order, which a priority queue requires.
-    ///
-    /// When enabled, the offline warming of a blob is also split in one task per cache region, as a task of the whole range of a blob is
-    /// ordered by its start, which is always 0, and keeps its slot until the whole range is warmed. The tasks of a blob are created one
-    /// after the other, at most [#WARM_BYTE_RANGE_PER_FILE_CONCURRENCY_SETTING] at a time, so the tasks queued do not grow with the size
-    /// of the blob. The metrics counting the offline warming of the blobs, like [#BLOB_CACHE_WARMING_BCC_BLOBS_ENQUEUED_CURRENT_METRIC],
-    /// still count the blobs, not these tasks.
-    ///
-    /// The value of the setting is read when a task is created, and the task keeps the key it was ordered by. The [#warmingTaskRunner]
-    /// queue orders a task when it is inserted, so the key of a queued task must not change. When the setting is changed, the tasks
-    /// that are already created are not reordered: it applies to the tasks created after the change.
+    /// Tasks of other warmings, like [Type#HOLLOWING] and [Type#UNHOLLOWING], have offset 0, so they go before the search tasks past the
+    /// first cache region. Applies to the tasks created after a change of the setting; queued tasks are not reordered.
     public static final Setting<Boolean> ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING = Setting.boolSetting(
         "stateless.blob_cache_warming.order_tasks_by_blob_offset",
         false,
@@ -2433,12 +2420,8 @@ public class SharedBlobCacheWarmingService {
             this.position = position;
         }
 
-        /// The key to order this task by among the tasks of the same priority: the offset in its blob of the first byte this task warms
-        /// when the tasks are ordered by it, see [SharedBlobCacheWarmingService#ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING], otherwise 0.
-        /// The tasks that warm the start of a blob go before the ones deeper in a blob, so that a warming that has just started gets ahead
-        /// of a warming that has already progressed. Tasks that are not tied to a blob offset have 0, so within a priority they go before
-        /// the ordered tasks that are past the start of their blob, whatever their type: the order has to be the same for every pair of
-        /// tasks to be a consistent order.
+        /// The key to order this task by among the tasks of the same priority: the offset in its blob of the first byte it warms when
+        /// ordered by it, see [SharedBlobCacheWarmingService#ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING], otherwise 0.
         long orderingBlobOffset() {
             return 0;
         }

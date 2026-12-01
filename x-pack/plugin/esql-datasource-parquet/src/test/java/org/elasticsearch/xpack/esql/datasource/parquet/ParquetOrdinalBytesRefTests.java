@@ -419,7 +419,7 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
     /**
      * Late materialization decodes a keyword projection column for scattered survivors through
      * {@code readBatchSparse}, one chunk per run of consecutive survivors, joined by
-     * {@link BlockChunks#concat}. Runs of two distinct values (no constant run) that are dense over
+     * {@link BlockChunks#concat}. Runs of distinct values (no constant run) that are dense over
      * the dictionary must join into one {@link OrdinalBytesRefBlock} over the shared dictionary.
      */
     public void testLateMaterializedSparseProjectionKeepsSharedDictionary() throws IOException {
@@ -433,8 +433,9 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
         MessageType schema = schemaBuilder.named("ordinal_sparse_projection");
         byte[] data = writeFile(schema, numRows, (g, i) -> {
             g.append("id", (long) i);
-            // Runs of two consecutive survivors per ten rows; consecutive rows never share a name.
-            g.append("keep", i % 10 < 2 ? 1L : 0L);
+            // Runs of four consecutive survivors per ten rows; consecutive rows never share a name. 400
+            // survivors per batch fill more than one page, so pages after the first must reuse the dictionary.
+            g.append("keep", i % 10 < 4 ? 1L : 0L);
             g.append("name", "v_" + (i % dictSize));
         });
 
@@ -446,13 +447,8 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
             List.of("id", "keep", "name"),
             (id, name) -> assertEquals(new BytesRef("v_" + (id % dictSize)), name)
         );
-        assertEquals(numRows / 5, counts.rows);
-        // Selective fill may gather every window into one page. That page stays ordinal only when all
-        // its windows share the column chunk's dictionary vector, so it proves the same property.
-        assertTrue(
-            "batches of one column chunk must share its dictionary vector",
-            counts.pages == 1 || counts.pagesSharingPreviousDictionary > 0
-        );
+        assertEquals(numRows * 2 / 5, counts.rows);
+        assertTrue("batches of one column chunk must share its dictionary vector", counts.pagesSharingPreviousDictionary > 0);
     }
 
     /**
@@ -489,7 +485,7 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
         }
     }
 
-    private record SharedDictionaryCounts(int rows, int pages, int pagesSharingPreviousDictionary) {}
+    private record SharedDictionaryCounts(int rows, int pagesSharingPreviousDictionary) {}
 
     /**
      * Reads {@code columns} under the pushed {@code filter} and checks that every non-empty page's
@@ -504,7 +500,6 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
     ) throws IOException {
         ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(filter));
         int rows = 0;
-        int pages = 0;
         int pagesSharingPreviousDictionary = 0;
         BytesRefVector previousDictionary = null;
         try (
@@ -530,13 +525,12 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
                     }
                     previousDictionary = ordinal.getDictionaryVector();
                     rows += page.getPositionCount();
-                    pages++;
                 } finally {
                     page.releaseBlocks();
                 }
             }
         }
-        return new SharedDictionaryCounts(rows, pages, pagesSharingPreviousDictionary);
+        return new SharedDictionaryCounts(rows, pagesSharingPreviousDictionary);
     }
 
     public void testUniqueStringsRemainCorrectAcrossPages() throws IOException {

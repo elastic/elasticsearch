@@ -36,8 +36,9 @@ import java.util.List;
  * <p>Keyword columns whose windows are all {@link OrdinalBytesRefBlock}s over one dictionary
  * instance (each column chunk shares one, see {@code PageColumnReader}) stay ordinal, so only
  * ordinals are copied; if every gathered ordinal is the same the page becomes a constant block.
- * There is no density gate: only ordinals are copied either way, and a single-window page already
- * keeps its ordinal block whatever its density. Windows that are constant {@code BytesRef} blocks of
+ * The page stays ordinal only when it is dense over the dictionary
+ * ({@link OrdinalBytesRefBlock#isDense}), the same gate {@code PageColumnReader.filterBlock} applies to a
+ * single window, so a sparse page does not keep a large dictionary alive. Windows that are constant {@code BytesRef} blocks of
  * one value stay constant. Dictionaries are compared by identity only: comparing their contents
  * costs as much as the copy it would avoid. Anything else is copied value by value.
  */
@@ -193,7 +194,7 @@ final class FilledPageGather {
 
     /**
      * Gathers only the ordinals when every window is an {@link OrdinalBytesRefBlock} over the same
-     * dictionary instance (or all null). Returns a constant block
+     * dictionary instance (or all null) and the page is dense over that dictionary. Returns a constant block
      * when every gathered ordinal is the same, otherwise an ordinal block holding its own
      * dictionary reference. Returns {@code null}, having allocated nothing, when the windows do not
      * qualify.
@@ -218,7 +219,7 @@ final class FilledPageGather {
                 return null;
             }
         }
-        if (dictionary == null) {
+        if (dictionary == null || OrdinalBytesRefBlock.isDense(totalRows, dictionary.getPositionCount()) == false) {
             return null;
         }
         IntBlock ordinals;

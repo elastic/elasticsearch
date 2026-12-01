@@ -51,7 +51,7 @@ Install, secure, upgrade, monitor, and tune {{es}}.
 Add data to {{es}}, map fields, and manage data over its lifecycle.
 
 - [Adding data to {{es}}](docs-content://manage-data/ingest.md)
-- [Connectors](https://www.elastic.co/docs/reference/search-connectors)
+- [Connectors](/reference/search-connectors/index.md)
 - [Web crawler](https://www.elastic.co/search-labs/blog/elastic-open-crawler-release)
 - [Data streams](docs-content://manage-data/data-store/data-streams.md)
 - [Ingest pipelines](docs-content://manage-data/ingest/transform-enrich/ingest-pipelines.md)
@@ -81,8 +81,8 @@ Search, query, and analyze your data with {{es}}.
 
 Work with {{es}} from your code and extend it with plugins.
 
-- [](/reference/elasticsearch/rest-apis/index.md)
-- [{{es}} clients](https://www.elastic.co/docs/reference/elasticsearch-clients)
+- [{{es}} API reference]({{es-apis}}) and [{{es-serverless}} API reference]({{es-serverless-apis}})
+- [{{es}} clients](docs-content://reference/elasticsearch-clients/index.md)
 - [](/reference/scripting-languages/painless/painless.md)
 - [](/reference/elasticsearch-plugins/index.md)
 

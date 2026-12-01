@@ -224,10 +224,13 @@ public final class SplitTimeSeriesByTsid implements LogicalPlanPostOptimizerRule
             if (seriesMillis == 0) {
                 continue;
             }
-            groups += Math.ceilDiv(seriesMillis, spanMillis);
+            long estimatedSeries = Math.ceilDiv(seriesMillis, spanMillis);
             long bucketMillis = bucketMillis(timeBucket, indexStats.startMillis(), indexStats.endMillis());
             if (bucketMillis != NO_BUCKET) {
-                groups += Math.ceilDiv(seriesMillis, bucketMillis);
+                // add one extra bucket per series because its time range can cross a bucket boundary.
+                groups += Math.ceilDiv(seriesMillis, bucketMillis) + estimatedSeries;
+            } else {
+                groups += estimatedSeries;
             }
         }
         return groups;

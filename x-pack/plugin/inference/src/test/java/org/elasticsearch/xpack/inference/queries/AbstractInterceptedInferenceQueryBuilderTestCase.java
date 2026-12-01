@@ -520,8 +520,8 @@ public abstract class AbstractInterceptedInferenceQueryBuilderTestCase<T extends
 
             InferenceException e = assertThrows(InferenceException.class, () -> rewriteAndFetch(query, queryRewriteContext));
 
-            // The message names the inference ID but not the remote cluster that it was resolved on
-            assertThat(e.getMessage(), equalTo("Inference ID [" + inferenceId + "] query inference error"));
+            // The message names the remote cluster that the inference ID was resolved on
+            assertThat(e.getMessage(), equalTo("Inference ID [" + remoteClusterAlias + ":" + inferenceId + "] query inference error"));
             assertThat(e.getCause(), instanceOf(cause.getClass()));
             assertThat(e.getCause().getMessage(), equalTo(cause.getMessage()));
             assertThat(e.status(), equalTo(expectedStatus));

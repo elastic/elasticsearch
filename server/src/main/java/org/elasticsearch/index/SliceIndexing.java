@@ -193,7 +193,7 @@ public final class SliceIndexing {
      * Parses and validates slice routing for search APIs.
      * <p>
      * Slice is encoded in the path as {@code /{index}/{_slice}/_search}, or supplied as the {@code _slice} parameter. The value may
-     * be a single slice or a comma-separated list (for example {@code tenant-a,tenant-b}). To search every slice, omit the slice.
+     * be a single slice or a comma-separated list (for example {@code tenant-a,tenant-b}). A search of a slice-enabled index must give one.
      *
      * @param sliceSupported whether the calling handler supports slices, i.e. registers {@code {_slice}} path segment routes.
      *                       Handlers that do not (for example plugin routes such as {@code /{prefix}/{index}/_search}) never

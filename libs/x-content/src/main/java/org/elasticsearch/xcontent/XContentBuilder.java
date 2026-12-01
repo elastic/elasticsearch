@@ -35,6 +35,7 @@ import java.util.EnumSet;
 import java.util.GregorianCalendar;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -1164,15 +1165,74 @@ public final class XContentBuilder implements Closeable, Flushable {
         if (writeStartAndEndHeaders) {
             startObject();
         }
+        writeMapEntries(values);
+        if (writeStartAndEndHeaders) {
+            endObject();
+        }
+        return this;
+    }
+
+    /*
+     * The JIT records receiver-type profiles per bytecode, so a single entry loop that sees every Map implementation
+     * has megamorphic entrySet()/iterator()/hasNext()/next()/getKey()/getValue() call sites. Ingest documents are a mixture of
+     * HashMap, LinkedHashMap and immutable maps (Map.of/Map.copyOf), so the loop is deliberately duplicated per common
+     * implementation: each copy gets its own, usually monomorphic, profile. Do not fold these back into a shared helper.
+     * Exact class checks are used because LinkedHashMap extends HashMap.
+     * The JDK has two distinct immutable map classes, ImmutableCollections.Map1 (exactly one entry) and
+     * ImmutableCollections.MapN (zero or two or more entries), so each gets its own loop copy. They are not accidental duplicates.
+     */
+    private static final Class<?> IMMUTABLE_MAP_1 = Map.of("a", 1).getClass();
+    private static final Class<?> IMMUTABLE_MAP_N = Map.of("a", 1, "b", 2).getClass();
+
+    private void writeMapEntries(Map<String, ?> values) throws IOException {
+        final Class<?> type = values.getClass();
+        if (type == HashMap.class) {
+            writeHashMapEntries(values);
+        } else if (type == LinkedHashMap.class) {
+            writeLinkedHashMapEntries(values);
+        } else if (type == IMMUTABLE_MAP_1) {
+            writeImmutableMap1Entries(values);
+        } else if (type == IMMUTABLE_MAP_N) {
+            writeImmutableMapNEntries(values);
+        } else {
+            writeOtherMapEntries(values);
+        }
+    }
+
+    private void writeHashMapEntries(Map<String, ?> values) throws IOException {
         for (Map.Entry<String, ?> value : values.entrySet()) {
             field(value.getKey());
             // pass ensureNoSelfReferences=false as we already performed the check at a higher level
             unknownValue(value.getValue(), false);
         }
-        if (writeStartAndEndHeaders) {
-            endObject();
+    }
+
+    private void writeLinkedHashMapEntries(Map<String, ?> values) throws IOException {
+        for (Map.Entry<String, ?> value : values.entrySet()) {
+            field(value.getKey());
+            unknownValue(value.getValue(), false);
         }
-        return this;
+    }
+
+    private void writeImmutableMap1Entries(Map<String, ?> values) throws IOException {
+        for (Map.Entry<String, ?> value : values.entrySet()) {
+            field(value.getKey());
+            unknownValue(value.getValue(), false);
+        }
+    }
+
+    private void writeImmutableMapNEntries(Map<String, ?> values) throws IOException {
+        for (Map.Entry<String, ?> value : values.entrySet()) {
+            field(value.getKey());
+            unknownValue(value.getValue(), false);
+        }
+    }
+
+    private void writeOtherMapEntries(Map<String, ?> values) throws IOException {
+        for (Map.Entry<String, ?> value : values.entrySet()) {
+            field(value.getKey());
+            unknownValue(value.getValue(), false);
+        }
     }
 
     public XContentBuilder field(String name, Iterable<?> values) throws IOException {

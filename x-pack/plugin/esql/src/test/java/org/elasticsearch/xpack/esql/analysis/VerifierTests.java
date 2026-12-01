@@ -5618,6 +5618,24 @@ public class VerifierTests extends AnalyzerTestCase {
         );
     }
 
+    public void testDedupRejectsUnionTypeColumnBehindUnsupportedSubqueryLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(unsupportedInEverySubqueryAnalyzer(), "FROM (FROM ranges | KEEP x), (FROM ints_longs | KEEP x)", "x");
+    }
+
+    public void testDedupRejectsUnionTypeColumnBeforeUnsupportedSubqueryLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(unsupportedInEverySubqueryAnalyzer(), "FROM (FROM ints_longs | KEEP x), (FROM ranges | KEEP x)", "x");
+    }
+
+    public void testDedupIgnoresColumnOfUnsupportedTypesInEverySubquery() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        unsupportedInEverySubqueryAnalyzer().query("FROM (FROM ranges | KEEP x, name), (FROM other_ranges | KEEP x, name) | DEDUP");
+    }
+
     public void testDedupAcceptsUnionTypeColumnConvertedOrDropped() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
         dedupUnionTypesAnalyzer().query("FROM test* | EVAL multi_typed = multi_typed::long | DROP other_multi_typed | DEDUP");
@@ -5653,6 +5671,26 @@ public class VerifierTests extends AnalyzerTestCase {
             new EsField("name", KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
         );
         return analyzer().addIndex("test*", IndexResolution.valid(EsIndexGenerator.esIndex("test*", mapping))).stripErrorPrefix(true);
+    }
+
+    /**
+     * Indices where {@code x} is unsupported in every one: a plain unsupported type in {@code ranges} and {@code other_ranges},
+     * and a union of {@code integer} and {@code long} in {@code ints_longs}.
+     */
+    private TestAnalyzer unsupportedInEverySubqueryAnalyzer() {
+        EsField name = new EsField("name", KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+        Map<String, EsField> ranges = Map.of("x", new UnsupportedEsField("x", List.of("ip_range")), "name", name);
+        Map<String, EsField> otherRanges = Map.of("x", new UnsupportedEsField("x", List.of("integer_range")), "name", name);
+        Map<String, EsField> intsLongs = Map.of(
+            "x",
+            new InvalidMappedField("x", new TreeMap<>(Map.of("integer", Set.of("ints"), "long", Set.of("longs")))),
+            "name",
+            name
+        );
+        return analyzer().addIndex("ranges", IndexResolution.valid(EsIndexGenerator.esIndex("ranges", ranges)))
+            .addIndex("other_ranges", IndexResolution.valid(EsIndexGenerator.esIndex("other_ranges", otherRanges)))
+            .addIndex("ints_longs", IndexResolution.valid(EsIndexGenerator.esIndex("ints_longs", intsLongs)))
+            .stripErrorPrefix(true);
     }
 
     private void checkVectorFunctionsNullArgs(String functionInvocation) throws Exception {

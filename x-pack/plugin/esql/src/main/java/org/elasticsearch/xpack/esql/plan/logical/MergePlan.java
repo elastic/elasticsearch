@@ -19,10 +19,12 @@ import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
@@ -30,6 +32,7 @@ import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -459,7 +462,7 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
 
     public static List<Attribute> outputUnion(List<LogicalPlan> subplans) {
         List<Attribute> output = new ArrayList<>();
-        Set<String> names = new HashSet<>();
+        Map<String, Integer> positions = new HashMap<>();
         // these are attribute names we know should have an UNSUPPORTED data type in the merge output
         Set<String> unsupportedAttributesNames = outputUnsupportedAttributeNames(subplans);
 
@@ -474,15 +477,31 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
 
                 // Keep union-type cast synthetics ($$field$converted_to$type): a conversion above the merge still references them. Drop
                 // only IN-subquery marks/consts, which are local to the rewrite and leak if they become merge columns.
-                if (names.contains(attr.name()) == false
-                    && attr != NO_FIELDS.getFirst()
-                    && InSubqueryResolver.isInSubquerySynthetic(attr) == false) {
-                    names.add(attr.name());
+                if (attr == NO_FIELDS.getFirst() || InSubqueryResolver.isInSubquerySynthetic(attr)) {
+                    continue;
+                }
+                Integer position = positions.get(attr.name());
+                if (position == null) {
+                    positions.put(attr.name(), output.size());
                     output.add(attr);
+                } else if (hasTypeConflict(attr) && hasTypeConflict(output.get(position)) == false) {
+                    // Every branch has this column as UNSUPPORTED. Keep a union type over a plain unsupported type, so the merged
+                    // column is not mistaken for one that is always null.
+                    output.set(position, attr);
                 }
             }
         }
         return output;
+    }
+
+    /**
+     * Whether {@code attr} is a union type: a field with different types across the indices or subqueries it is read from.
+     */
+    private static boolean hasTypeConflict(Attribute attr) {
+        if (attr instanceof UnsupportedAttribute ua) {
+            return ua.originalTypes().size() > 1;
+        }
+        return attr instanceof FieldAttribute fa && fa.hasTypeConflicts();
     }
 
     /**

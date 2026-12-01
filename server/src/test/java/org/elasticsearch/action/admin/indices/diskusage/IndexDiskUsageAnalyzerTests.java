@@ -543,7 +543,8 @@ public class IndexDiskUsageAnalyzerTests extends ESTestCase {
             (fieldName, type) -> NumericPipeline::defaultPipeline,
             field -> field.name.startsWith("columnar_string") ? ColumnarFieldType.STRING : ColumnarFieldType.LONG,
             ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
-            (fieldName, type) -> plainWithSkipper,
+            // The other string field keeps the default options, so its dictionary or vocabulary summary stays covered.
+            (fieldName, type) -> fieldName.equals("columnar_string_sorted") ? plainWithSkipper : StringColumnOptions.DEFAULT,
             FormatVersion.CURRENT
         );
         final DocValuesFormat luceneFormat = new Lucene90DocValuesFormat();

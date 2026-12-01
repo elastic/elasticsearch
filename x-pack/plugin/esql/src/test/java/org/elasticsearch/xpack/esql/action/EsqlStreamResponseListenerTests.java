@@ -166,7 +166,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
     }
 
     public void testStoreFailureReplacesTheFooter() throws IOException {
-        Subscribed s = subscribe(simpleColumns(), null);
+        Subscribed s = subscribe(new StreamOptions(StreamOptions.Store.NONE, 3, StreamOptions.NO_LIMIT));
         s.listener().onStoreFailure(new IllegalStateException("store failed"));
 
         Drained drained = drainStream(s, List.of(buildSimplePage(1, "a")), 100L, List.of());

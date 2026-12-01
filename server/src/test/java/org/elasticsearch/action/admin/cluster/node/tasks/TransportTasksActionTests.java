@@ -92,6 +92,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.containsString;
@@ -959,15 +960,23 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
         return breakerServices;
     }
 
+    private void respondWhen(BooleanSupplier ready, Runnable respond) {
+        if (ready.getAsBoolean()) {
+            respond.run();
+        } else {
+            threadPool.schedule(() -> respondWhen(ready, respond), TimeValue.timeValueMillis(5), threadPool.generic());
+        }
+    }
+
     private TestTasksAction[] newTasksActions(int bigReplyNode, int smallReplyLength) {
         return newTasksActions(bigReplyNode, Math.toIntExact(IN_FLIGHT_LIMIT.getBytes()) * 4, smallReplyLength);
     }
 
     private TestTasksAction[] newTasksActions(int bigReplyNode, int bigReplyLength, int smallReplyLength) {
-        return newTasksActions(bigReplyNode, bigReplyLength, smallReplyLength, () -> {});
+        return newTasksActions(bigReplyNode, bigReplyLength, smallReplyLength, () -> true);
     }
 
-    private TestTasksAction[] newTasksActions(int bigReplyNode, int bigReplyLength, int smallReplyLength, Runnable beforeBigReply) {
+    private TestTasksAction[] newTasksActions(int bigReplyNode, int bigReplyLength, int smallReplyLength, BooleanSupplier bigReplyReady) {
         final TestTasksAction[] tasksActions = new TestTasksAction[nodesCount];
         for (int i = 0; i < testNodes.length; i++) {
             final int node = i;
@@ -985,10 +994,10 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
                     ActionListener<TestTaskResponse> listener
                 ) {
                     if (node == bigReplyNode) {
-                        beforeBigReply.run();
+                        respondWhen(bigReplyReady, () -> listener.onResponse(new TestTaskResponse("x".repeat(bigReplyLength))));
+                    } else {
+                        listener.onResponse(new TestTaskResponse("x".repeat(smallReplyLength)));
                     }
-                    final int length = node == bigReplyNode ? bigReplyLength : smallReplyLength;
-                    listener.onResponse(new TestTaskResponse("x".repeat(length)));
                 }
             };
         }
@@ -1006,7 +1015,7 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
             bigReplyNode,
             Math.toIntExact(IN_FLIGHT_LIMIT.getBytes()) * 4,
             16,
-            () -> assertTrue(waitUntil(() -> breaker.getUsed() > usedBefore))
+            () -> breaker.getUsed() > usedBefore
         );
         final long trippedBefore = breaker.getTrippedCount();
 

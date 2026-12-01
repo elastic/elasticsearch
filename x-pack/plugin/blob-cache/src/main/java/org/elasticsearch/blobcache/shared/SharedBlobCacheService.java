@@ -16,6 +16,7 @@ import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.RefCountingListener;
 import org.elasticsearch.action.support.RefCountingRunnable;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.blobcache.BlobCacheMetrics;
 import org.elasticsearch.blobcache.BlobCacheUtils;
 import org.elasticsearch.blobcache.common.ByteRange;
@@ -604,7 +605,8 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
     }
 
     /**
-     * Fetch and write in cache a region of a blob if there are enough free pages in the cache to do so.
+     * Fetch and write in cache a region of a blob if the region is already in cache, or if a free region or a freq0 region can be taken
+     * for it.
      * <p>
      * This method returns as soon as the download tasks are instantiated, but the tasks themselves
      * are run on the bulk executor.
@@ -619,9 +621,9 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
      * @param fetchExecutor    an executor to use for reading from the blob store
      * @param timestampMillis  representative data timestamp to stamp on the cache region
      * @param listener         a listener that is completed with {@code true} if the current thread triggered the fetching of the region, in
-     *                         which case the data is available in cache. The listener is completed with {@code false} in every other cases:
+     *                         which case the data is available in cache. The listener is completed with {@code false} in every other case:
      *                         if the region to write is already available in cache, if the region is pending fetching via another thread or
-     *                         if there is not enough free pages to fetch the region.
+     *                         if the region is not in cache and no region is free nor can be evicted to make room for it.
      */
     public void maybeFetchRegion(
         final KeyType cacheKey,
@@ -638,7 +640,10 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
     /**
      * Fetch and write in cache a region of a blob.
      * <p>
-     * If {@code force} is {@code true} and no free regions remain, an existing region will be evicted to make room.
+     * If the region is not in cache and no free regions remain, an existing region is evicted to make room. With {@code force == false}
+     * only a freq0 region may be evicted, with {@code force == true} a region of any frequency may be evicted.
+     * In both cases the eviction policy decides which regions are evictable. A region that is already in cache needs no room, so its
+     * missing bytes are fetched without evicting anything.
      * </p>
      *
      * <p>
@@ -653,13 +658,13 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
      * @param blobLength       the length of the blob from which the region is fetched (used to compute the size of the ending region)
      * @param writer           a writer that handles writing of newly downloaded data to the shared cache
      * @param fetchExecutor    an executor to use for reading from the blob store
-     * @param force            flag indicating whether the cache should free an occupied region to accommodate the requested
-     *                         region when none are free.
+     * @param force            flag indicating whether the cache may evict a region of any frequency, rather than only a freq0 one,
+     *                         to accommodate the requested region when none are free.
      * @param timestampMillis  representative data timestamp to stamp on the cache region
      * @param listener         a listener that is completed with {@code true} if the current thread triggered the fetching of the region, in
-     *                         which case the data is available in cache. The listener is completed with {@code false} in every other cases:
+     *                         which case the data is available in cache. The listener is completed with {@code false} in every other case:
      *                         if the region to write is already available in cache, if the region is pending fetching via another thread or
-     *                         if there is not enough free pages to fetch the region.
+     *                         if the region is not in cache and no region is free nor can be evicted to make room for it.
      */
     public void fetchRegion(
         final KeyType cacheKey,
@@ -671,7 +676,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
         final long timestampMillis,
         final ActionListener<Boolean> listener
     ) {
-        if (force == false && freeRegions.isEmpty()) {
+        if (force == false && freeRegions.isEmpty() && cache.getIfPresent(cacheKey, region) == null) {
             var incoming = new CacheFileRegion<>(
                 this,
                 new RegionKey<>(cacheKey, region),
@@ -692,14 +697,15 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
                 return;
             }
             final CacheFileRegion<KeyType> entry = get(cacheKey, blobLength, region, timestampMillis);
-            entry.populate(regionRange, writer, fetchExecutor, listener);
+            entry.populate(regionRange, writer, fetchExecutor, false, listener);
         } catch (Exception e) {
             listener.onFailure(e);
         }
     }
 
     /**
-     * Fetch and write in cache a range within a blob region if there is at least a free page in the cache to do so.
+     * Fetch and write in cache a range within a blob region if the region is already in cache, or if a free region or a freq0 region can
+     * be taken for it.
      * <p>
      * This method returns as soon as the download tasks are instantiated, but the tasks themselves
      * are run on the bulk executor.
@@ -714,10 +720,13 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
      * @param writer           a writer that handles writing of newly downloaded data to the shared cache
      * @param fetchExecutor    an executor to use for reading from the blob store
      * @param timestampMillis  representative data timestamp to stamp on the cache region
+     * @param awaitPendingFill when {@code true} and the range is pending fetching via another thread, the listener is not completed until
+     *                         that other thread is done, even when the cache is full. See {@link CacheFileRegion#populate} for the effect
+     *                         on the listener contract.
      * @param listener         a listener that is completed with {@code true} if the current thread triggered the fetching of the range, in
-     *                         which case the data is available in cache. The listener is completed with {@code false} in every other cases:
+     *                         which case the data is available in cache. The listener is completed with {@code false} in every other case:
      *                         if the range to write is already available in cache, if the range is pending fetching via another thread or
-     *                         if there is not enough free pages to fetch the range.
+     *                         if the region is not in cache and no region is free nor can be evicted to make room for it.
      */
     public void maybeFetchRange(
         final KeyType cacheKey,
@@ -727,15 +736,19 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
         final RangeMissingHandler writer,
         final Executor fetchExecutor,
         final long timestampMillis,
+        final boolean awaitPendingFill,
         final ActionListener<Boolean> listener
     ) {
-        fetchRange(cacheKey, region, range, blobLength, writer, fetchExecutor, false, timestampMillis, listener);
+        fetchRange(cacheKey, region, range, blobLength, writer, fetchExecutor, false, timestampMillis, awaitPendingFill, listener);
     }
 
     /**
      * Fetch and write in cache a range within a blob region.
      * <p>
-     * If {@code force} is {@code true} and no free regions remain, an existing region will be evicted to make room.
+     * If the region is not in cache and no free regions remain, an existing region is evicted to make room. With {@code force == false}
+     * only a freq0 region may be evicted, with {@code force == true} a region of any frequency may be evicted.
+     * In both cases the eviction policy decides which regions are evictable. A region that is already in cache needs no room, so the
+     * missing part of the range is fetched without evicting anything.
      * </p>
      * <p>
      * This method returns as soon as the download tasks are instantiated, but the tasks themselves
@@ -750,13 +763,16 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
      * @param blobLength       the length of the blob from which the region is fetched (used to compute the size of the ending region)
      * @param writer           a writer that handles writing of newly downloaded data to the shared cache
      * @param fetchExecutor    an executor to use for reading from the blob store
-     * @param force            flag indicating whether the cache should free an occupied region to accommodate the requested
-     *                         range when none are free.
+     * @param force            flag indicating whether the cache may evict a region of any frequency, rather than only a freq0 one,
+     *                         to accommodate the requested range when none are free.
      * @param timestampMillis  representative data timestamp to stamp on the cache region
+     * @param awaitPendingFill when {@code true} and the range is pending fetching via another thread, the listener is not completed until
+     *                         that other thread is done, even when the cache is full. See {@link CacheFileRegion#populate} for the effect
+     *                         on the listener contract.
      * @param listener         a listener that is completed with {@code true} if the current thread triggered the fetching of the range, in
-     *                         which case the data is available in cache. The listener is completed with {@code false} in every other cases:
+     *                         which case the data is available in cache. The listener is completed with {@code false} in every other case:
      *                         if the range to write is already available in cache, if the range is pending fetching via another thread or
-     *                         if there is not enough free pages to fetch the range.
+     *                         if the region is not in cache and no region is free nor can be evicted to make room for it.
      */
     public void fetchRange(
         final KeyType cacheKey,
@@ -767,9 +783,10 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
         final Executor fetchExecutor,
         final boolean force,
         final long timestampMillis,
+        final boolean awaitPendingFill,
         final ActionListener<Boolean> listener
     ) {
-        if (force == false && freeRegions.isEmpty()) {
+        if (force == false && freeRegions.isEmpty() && cache.getIfPresent(cacheKey, region) == null) {
             var incoming = new CacheFileRegion<>(
                 this,
                 new RegionKey<>(cacheKey, region),
@@ -794,6 +811,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
                 regionRange,
                 writerWithOffset(writer, Math.toIntExact(range.start() - getRegionStart(region))),
                 fetchExecutor,
+                awaitPendingFill,
                 listener
             );
         } catch (Exception e) {
@@ -1414,16 +1432,23 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
          * @param rangeToWrite the range of bytes to populate
          * @param writer a writer that handles writing of newly downloaded data to the shared cache
          * @param executor the executor used to download and to write new data
-         * @param listener a listener that is completed with {@code true} if the current thread triggered the download and write of the
-         *                 range, in which case the listener is completed once writing is done. The listener is completed with {@code false}
-         *                 if the range to write is already available in cache or if another thread will download and write the range. The
-         *                 listener may be invoked on the current thread, and executor thread or another executor thread used by another
-         *                 caller.
+         * @param awaitPendingFill when {@code true}, the listener is not completed until every byte of the range is resident in cache,
+         *                         including bytes that another caller is downloading and writing. Use this when the caller must not report
+         *                         success for bytes that are not resident in cache yet.
+         * @param listener a listener that is completed with {@code true} if the current thread triggered the download and write of (part
+         *                 of) the range, and with {@code false} if the range is already available in cache or another caller is downloading
+         *                 and writing all of it. Without {@code awaitPendingFill}, {@code true} only covers the gaps this caller wrote,
+         *                 {@code false} says nothing about whether the range is resident, and a failure by another caller is not reported.
+         *                 With {@code awaitPendingFill}, either value is delivered only once the whole range is resident, and the listener
+         *                 is completed with the exception if a download or write anywhere in the range fails, including one by another
+         *                 caller. The listener may be invoked on the current thread, an executor thread or another executor thread used by
+         *                 another caller.
          */
         void populate(
             final ByteRange rangeToWrite,
             final RangeMissingHandler writer,
             final Executor executor,
+            final boolean awaitPendingFill,
             final ActionListener<Boolean> listener
         ) {
             if (rangeToWrite.isEmpty()) {
@@ -1433,15 +1458,28 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             try {
                 incRefEnsureOpen();
                 try (RefCountingRunnable refs = new RefCountingRunnable(CacheFileRegion.this::decRef)) {
+                    ActionListener<Void> wholeRangeAvailableListener;
+                    final ActionListener<Boolean> anythingFetchedListener;
+                    if (awaitPendingFill) {
+                        final var wholeRangeAvailable = new SubscribableListener<Void>();
+                        wholeRangeAvailableListener = wholeRangeAvailable;
+                        anythingFetchedListener = delayResponseUntil(wholeRangeAvailable, listener);
+                    } else {
+                        wholeRangeAvailableListener = ActionListener.noop();
+                        anythingFetchedListener = listener;
+                    }
+                    if (Assertions.ENABLED) {
+                        wholeRangeAvailableListener = ActionListener.runBefore(wholeRangeAvailableListener, () -> {
+                            assert blobCacheService.regionOwners.get(nonVolatileIO()) == this;
+                        });
+                    }
                     final var gapsOpt = tracker.waitForRange(
                         rangeToWrite,
                         rangeToWrite,
-                        Assertions.ENABLED ? ActionListener.releaseAfter(ActionListener.running(() -> {
-                            assert blobCacheService.regionOwners.get(nonVolatileIO()) == this;
-                        }), refs.acquire()) : refs.acquireListener()
+                        ActionListener.releaseAfter(wholeRangeAvailableListener, refs.acquire())
                     );
                     if (gapsOpt.isEmpty()) {
-                        listener.onResponse(false);
+                        anythingFetchedListener.onResponse(false);
                         return;
                     }
                     executor.execute(new AbstractRunnable() {
@@ -1451,7 +1489,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
                         protected void doRun() {
                             final List<SparseFileTracker.Gap> gaps = gapsOpt.get().claim();
                             if (gaps.isEmpty()) {
-                                listener.onResponse(false);
+                                anythingFetchedListener.onResponse(false);
                                 return;
                             }
                             final SourceInputStreamFactory streamFactory = writer.sharedInputStreamFactory(gaps);
@@ -1463,8 +1501,8 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
                                 )
                             );
                             final ActionListener<Void> gapsDoneListener = streamFactory != null
-                                ? ActionListener.releaseBefore(streamFactory, listener.map(unused -> true))
-                                : listener.map(unused -> true);
+                                ? ActionListener.releaseBefore(streamFactory, anythingFetchedListener.map(unused -> true))
+                                : anythingFetchedListener.map(unused -> true);
                             try (var gapsListener = new RefCountingListener(gapsDoneListener)) {
                                 // Use current thread to fill the gaps in order
                                 for (SparseFileTracker.Gap gap : gaps) {
@@ -1480,7 +1518,7 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
 
                         @Override
                         public void onFailure(Exception e) {
-                            listener.onFailure(e);
+                            anythingFetchedListener.onFailure(e);
                         }
 
                         @Override
@@ -1492,6 +1530,10 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             } catch (Exception e) {
                 listener.onFailure(e);
             }
+        }
+
+        private static <T> ActionListener<T> delayResponseUntil(SubscribableListener<Void> condition, ActionListener<T> listener) {
+            return listener.delegateFailureAndWrap((l, response) -> condition.addListener(l.map(ignored -> response)));
         }
 
         void populateAndRead(

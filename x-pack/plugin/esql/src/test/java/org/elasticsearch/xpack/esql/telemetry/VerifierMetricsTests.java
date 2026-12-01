@@ -32,6 +32,7 @@ import static org.elasticsearch.xpack.esql.telemetry.FeatureMetric.FROM;
 import static org.elasticsearch.xpack.esql.telemetry.FeatureMetric.GROK;
 import static org.elasticsearch.xpack.esql.telemetry.FeatureMetric.INLINE_STATS;
 import static org.elasticsearch.xpack.esql.telemetry.FeatureMetric.IN_SUBQUERY;
+import static org.elasticsearch.xpack.esql.telemetry.FeatureMetric.JOIN_SUBQUERY;
 import static org.elasticsearch.xpack.esql.telemetry.FeatureMetric.KEEP;
 import static org.elasticsearch.xpack.esql.telemetry.FeatureMetric.LET;
 import static org.elasticsearch.xpack.esql.telemetry.FeatureMetric.LIMIT;
@@ -262,6 +263,14 @@ public class VerifierMetricsTests extends ESTestCase {
         assertMetrics(c, Map.of(EVAL, 1L, STATS, 1L, FROM, 1L, RENAME, 1L, LOOKUP_JOIN_ON_EXPRESSION, 1L), Map.of("max", 1L));
     }
 
+    public void testJoinSubquery() {
+        assumeTrue("JOIN on a subquery required", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
+        Counters c = esql("""
+            row key = 1, left_value = "left"
+            | left outer join (row key = 1, right_value = "right" | keep key, right_value) on key""");
+        assertMetrics(c, Map.of(ROW, 1L, KEEP, 1L, JOIN_SUBQUERY, 1L));
+    }
+
     public void testBinaryPlanAfterInlineStats() {
         assumeTrue("INLINE STATS required", EsqlCapabilities.Cap.INLINE_STATS.isEnabled());
         Counters c = esql("""
@@ -412,8 +421,13 @@ public class VerifierMetricsTests extends ESTestCase {
         assertMetrics(c, Map.of(INLINE_STATS, 1L, FROM, 1L, IN_SUBQUERY, 1L, SORT, 1L, LIMIT, 1L, KEEP, 1L), Map.of("count", 1L));
     }
 
+    public void testInto() {
+        assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
+        Counters c = esql("ROW a = 1 | INTO dst");
+        assertMetrics(c, Map.of(FeatureMetric.INTO, 1L, ROW, 1L));
+    }
+
     public void testLet() {
-        assumeTrue("requires NAMED_SUBQUERY_LET capability", EsqlCapabilities.Cap.NAMED_SUBQUERY_LET.isEnabled());
         Counters c = esql("""
             LET top = (from employees | sort salary DESC | limit 3);
             LET bottom = (from employees | sort salary ASC | limit 3);
@@ -462,7 +476,7 @@ public class VerifierMetricsTests extends ESTestCase {
             verifier = new Verifier(metrics, new XPackLicenseState(() -> 0L));
         }
         // Mirror EsqlSession: LET and IN_SUBQUERY are not visible to the analyzer/verifier plan walk, so each is incremented
-        // once per query from the parsed statement. LET is counted when the statement has bindings, before LetResolver
+        // once per query from the parsed statement. LET is counted when the statement has named subqueries, before LetResolver
         // substitutes them into the plan. IN_SUBQUERY is counted on the LET-resolved plan, before InSubquery is resolved into
         // SemiJoin/AntiJoin/MarkJoin. Then analyze.
         // WHERE is counted by the analyzer/verifier plan walk via FeatureMetric.WHERE matching Filter/SemiJoin/AntiJoin in the

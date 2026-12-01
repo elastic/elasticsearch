@@ -170,6 +170,7 @@ import org.elasticsearch.xpack.esql.optimizer.LogicalPreOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceRegexMatch;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch;
 import org.elasticsearch.xpack.esql.parser.EsqlParser;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
@@ -902,6 +903,10 @@ public class EsqlSession {
         ActionListener<Versioned<Result>> listener
     ) {
         // Committed: from here on the query is observable as a fast path query.
+        if (fastQuery.limit() == null) {
+            // The analyzer's warning for a query without a LIMIT, see AddImplicitLimit.
+            HeaderWarning.addWarning("No limit defined, adding default limit of [{}]", analyzerSettings.resultTruncationDefaultSize());
+        }
         EsqlQueryProfile profile = executionInfo.queryProfile();
         for (TimeSpanMarker marker : List.of(
             profile.parsing(),
@@ -1191,6 +1196,13 @@ public class EsqlSession {
         } else {
             output = relationAttributes;
             fragmentOutput = relationAttributes;
+        }
+        // The fetch phase loads the columns the cut does not read for the global winners only. It is planned by a rule of the
+        // logical optimizer and executed by a coordinator plan this method does not build, so a query the rule would rewrite
+        // goes through the full pipeline, which is the faster way to run it.
+        LogicalPlan optimized = new Project(source, plan, output);
+        if (new PlanFetch().apply(optimized, optimizerContext) != optimized) {
+            return null;
         }
         // The full pipeline always projects inside the fragment (ProjectAwayColumns) and keeps a projection on top.
         plan = new Project(source, plan, fragmentOutput);

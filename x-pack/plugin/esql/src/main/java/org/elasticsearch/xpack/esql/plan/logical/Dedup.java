@@ -74,20 +74,33 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
     }
 
     /**
-     * The columns DEDUP compares. Synthetic attributes (e.g. union-type conversions pushed into UnionAll branches)
-     * are dropped before the final output, so the user never dedups on them. Unsupported columns are always null,
-     * so they cannot tell rows apart. The {@code _unmapped_fields} column that {@code LOAD_ALL} adds is a key like
-     * any other: rows that differ only in unmapped fields are different rows. {@code _doc} is internal and
-     * implicitly dropped.
+     * The columns DEDUP compares, each checked as if it were listed in {@code LIMIT 1 BY}. Synthetic attributes
+     * (e.g. union-type conversions pushed into UnionAll branches) are dropped before the final output, so the user
+     * never dedups on them. A column of an unsupported type is always null, so it cannot tell rows apart and is
+     * ignored. A union-type column, one with different types across the indices or subqueries it is read from, is
+     * also an {@link UnsupportedAttribute}, but it has values, so it is a key and fails verification like it does in
+     * {@code LIMIT 1 BY}. The {@code _unmapped_fields} column that {@code LOAD_ALL} adds is a key like any other:
+     * rows that differ only in unmapped fields are different rows. {@code _doc} is internal and implicitly dropped.
      */
     private static boolean isDedupKey(Attribute attr) {
-        return attr.dataType() != DataType.DOC_DATA_TYPE && attr instanceof UnsupportedAttribute == false && attr.synthetic() == false;
+        if (attr.dataType() == DataType.DOC_DATA_TYPE || attr.synthetic()) {
+            return false;
+        }
+        if (attr instanceof UnsupportedAttribute ua) {
+            return ua.originalTypes().size() > 1;
+        }
+        return true;
     }
 
     @Override
     public void postAnalysisVerification(Failures failures) {
         for (Attribute attr : child().output()) {
-            if (isDedupKey(attr) && Aggregate.isUnsupportedGrouping(attr)) {
+            if (isDedupKey(attr) == false) {
+                continue;
+            }
+            if (attr instanceof UnsupportedAttribute ua) {
+                failures.add(fail(ua, ua.unresolvedMessage()));
+            } else if (Aggregate.isUnsupportedGrouping(attr)) {
                 failures.add(
                     fail(
                         attr,

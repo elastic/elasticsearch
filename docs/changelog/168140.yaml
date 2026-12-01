@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 164588
+pr: 168140
+summary: "[Dedup] Reject union-type columns like LIMIT BY"
+type: bug

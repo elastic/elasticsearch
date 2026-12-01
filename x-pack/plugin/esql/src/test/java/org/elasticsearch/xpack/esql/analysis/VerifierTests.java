@@ -49,6 +49,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.assumeHighlightImplicitQueryAndFieldsEnabled;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
@@ -5574,6 +5575,84 @@ public class VerifierTests extends AnalyzerTestCase {
     public void testDedupRejectsAggregateMetricDoubleWhenInSchema() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
         k8sDownsampled().error("FROM k8s | DEDUP", containsString("cannot dedup on [aggregate_metric_double] type for column"));
+    }
+
+    public void testDedupRejectsUnionTypeColumnLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(dedupUnionTypesAnalyzer(), "FROM test* | KEEP multi_typed", "multi_typed");
+    }
+
+    public void testDedupRejectsEveryUnionTypeColumnInScope() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().error(
+            "FROM test* | DEDUP",
+            allOf(
+                containsString(
+                    "Cannot use field [multi_typed] due to ambiguities being mapped as [2] incompatible types:"
+                        + " [integer] in [test1], [long] in [test2]"
+                ),
+                containsString(
+                    "Cannot use field [other_multi_typed] due to ambiguities being mapped as [2] incompatible types:"
+                        + " [ip] in [test1], [keyword] in [test2]"
+                ),
+                not(containsString("[unsupported]"))
+            )
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnConvertedAfterDedup() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().error(
+            "FROM test* | KEEP multi_typed | DEDUP | EVAL x = multi_typed::long",
+            containsString("Cannot use field [multi_typed] due to ambiguities")
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnFromSubqueriesLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            analyzer().addEmployees().addIndex("employees_incompatible", "mapping-default-incompatible.json").stripErrorPrefix(true),
+            "FROM (FROM employees | KEEP emp_no), (FROM employees_incompatible | KEEP emp_no)",
+            "emp_no"
+        );
+    }
+
+    public void testDedupAcceptsUnionTypeColumnConvertedOrDropped() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().query("FROM test* | EVAL multi_typed = multi_typed::long | DROP other_multi_typed | DEDUP");
+    }
+
+    public void testDedupIgnoresUnsupportedColumn() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().query("FROM test* | KEEP unsupported, name | DEDUP");
+    }
+
+    /**
+     * DEDUP compares every column as if it were listed in {@code LIMIT 1 BY}, so it rejects {@code column} with the error
+     * {@code LIMIT 1 BY column} gives, apart from the location.
+     */
+    private static void assertDedupRejectsLikeLimitBy(TestAnalyzer analyzer, String query, String column) {
+        String limitBy = analyzer.error(query + " | LIMIT 1 BY " + column, containsString("[" + column + "]"));
+        String withoutLocation = limitBy.substring(limitBy.indexOf(": ") + 2);
+        analyzer.error(query + " | DEDUP", allOf(startsWith("1:"), containsString(": " + withoutLocation)));
+    }
+
+    /**
+     * An index pattern with two union-type columns, a column of an unsupported type and a regular one.
+     */
+    private TestAnalyzer dedupUnionTypesAnalyzer() {
+        Map<String, EsField> mapping = Map.of(
+            "multi_typed",
+            new InvalidMappedField("multi_typed", new TreeMap<>(Map.of("integer", Set.of("test1"), "long", Set.of("test2")))),
+            "other_multi_typed",
+            new InvalidMappedField("other_multi_typed", new TreeMap<>(Map.of("ip", Set.of("test1"), "keyword", Set.of("test2")))),
+            "unsupported",
+            new UnsupportedEsField("unsupported", List.of("ip_range")),
+            "name",
+            new EsField("name", KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        return analyzer().addIndex("test*", IndexResolution.valid(EsIndexGenerator.esIndex("test*", mapping))).stripErrorPrefix(true);
     }
 
     private void checkVectorFunctionsNullArgs(String functionInvocation) throws Exception {

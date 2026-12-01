@@ -291,22 +291,21 @@ FROM employees,
       | WHERE client_ip == "172.21.3.15")
      metadata _index
 | WHERE (emp_no >= 10091 AND emp_no < 10094) OR emp_no IS NULL
-| EVAL _index = MV_LAST(SPLIT(_index, ":"))
+| EVAL index_name = MV_LAST(SPLIT(_index, ":"))
 | SORT emp_no
-| KEEP _index, emp_no, languages, client_ip
+| KEEP index_name, emp_no, languages, client_ip
 // end::subquery_with_filter[]
 ;
-warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 
 // tag::subquery_with_filter-result[]
-_index:keyword | emp_no:integer | languages:integer | client_ip:ip
-employees      | 10091          | 3                 | null
-employees      | 10092          | 1                 | null
-employees      | 10093          | 3                 | null
-sample_data    | null           | null              | 172.21.3.15
-sample_data    | null           | null              | 172.21.3.15
-sample_data    | null           | null              | 172.21.3.15
-sample_data    | null           | null              | 172.21.3.15
+index_name:keyword | emp_no:integer | languages:integer | client_ip:ip
+employees          | 10091          | 3                 | null
+employees          | 10092          | 1                 | null
+employees          | 10093          | 3                 | null
+sample_data        | null           | null              | 172.21.3.15
+sample_data        | null           | null              | 172.21.3.15
+sample_data        | null           | null              | 172.21.3.15
+sample_data        | null           | null              | 172.21.3.15
 // end::subquery_with_filter-result[]
 ;
 
@@ -319,22 +318,21 @@ FROM employees,
       | STATS cnt = count(*) by _index, client_ip)
      metadata _index
 | WHERE (emp_no >= 10091 AND emp_no < 10094) OR emp_no IS NULL
-| EVAL _index = MV_LAST(SPLIT(_index, ":"))
-| SORT _index, emp_no, client_ip
-| KEEP _index, emp_no, languages, cnt, client_ip
+| EVAL index_name = MV_LAST(SPLIT(_index, ":"))
+| SORT index_name, emp_no, client_ip
+| KEEP index_name, emp_no, languages, cnt, client_ip
 // end::subquery_with_aggregation[]
 ;
-warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 
 // tag::subquery_with_aggregation-result[]
-_index:keyword | emp_no:integer | languages:integer | cnt:long | client_ip:ip
-employees | 10091          | 3                 | null     | null
-employees | 10092          | 1                 | null     | null
-employees | 10093          | 3                 | null     | null
-sample_data | null           | null              | 1        | 172.21.0.5
-sample_data | null           | null              | 1        | 172.21.2.113
-sample_data | null           | null              | 1        | 172.21.2.162
-sample_data | null           | null              | 4        | 172.21.3.15
+index_name:keyword | emp_no:integer | languages:integer | cnt:long | client_ip:ip
+employees          | 10091          | 3                 | null     | null
+employees          | 10092          | 1                 | null     | null
+employees          | 10093          | 3                 | null     | null
+sample_data        | null           | null              | 1        | 172.21.0.5
+sample_data        | null           | null              | 1        | 172.21.2.113
+sample_data        | null           | null              | 1        | 172.21.2.162
+sample_data        | null           | null              | 4        | 172.21.3.15
 // end::subquery_with_aggregation-result[]
 ;
 
@@ -348,18 +346,17 @@ FROM employees,
      (FROM sample_data_str metadata _index
       | STATS cnt = count(*) by _index, client_ip)
      metadata _index
-| EVAL client_ip = client_ip::ip, _index = MV_LAST(SPLIT(_index, ":"))
+| EVAL client_ip = client_ip::ip, index_name = MV_LAST(SPLIT(_index, ":"))
 | WHERE client_ip == "172.21.3.15" AND cnt >0
-| SORT _index, emp_no, client_ip
-| KEEP _index, emp_no, languages, cnt, client_ip
+| SORT index_name, emp_no, client_ip
+| KEEP index_name, emp_no, languages, cnt, client_ip
 // end::multiple_subqueries[]
 ;
-warningRegex:Column name \[_index\] starts with \[_\], which is reserved for internal columns
 
 // tag::multiple_subqueries-result[]
-_index:keyword | emp_no:integer | languages:integer | cnt:long | client_ip:ip
-sample_data |null           | null              | 4        | 172.21.3.15
-sample_data_str |null           | null              | 4        | 172.21.3.15
+index_name:keyword | emp_no:integer | languages:integer | cnt:long | client_ip:ip
+sample_data        | null           | null              | 4        | 172.21.3.15
+sample_data_str    | null           | null              | 4        | 172.21.3.15
 // end::multiple_subqueries-result[]
 ;
 

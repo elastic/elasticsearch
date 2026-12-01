@@ -134,6 +134,7 @@ public class ReservedComposableIndexTemplateAction
         var requests = prepare(source);
         ClusterState clusterState = prevState.state();
         ProjectMetadata project = clusterState.getMetadata().getProject(projectId);
+        final ProjectMetadata originalProject = project;
 
         // We transform in the following order:
         // 1. create or update component templates (composable templates depend on them)
@@ -149,13 +150,13 @@ public class ReservedComposableIndexTemplateAction
         // 1. create or update component templates (composable templates depend on them)
         for (var request : components) {
             ComponentTemplate template = indexTemplateService.normalizeComponentTemplate(request.componentTemplate());
-            project = indexTemplateService.addComponentTemplate(project, false, request.name(), template);
+            project = indexTemplateService.addComponentTemplate(project, false, request.name(), template, false);
         }
 
         // 2. create or update composable index templates, no overlap validation
         for (var request : composables) {
             MetadataIndexTemplateService.validateV2TemplateRequest(project, request.name(), request.indexTemplate());
-            project = indexTemplateService.addIndexTemplateV2(project, false, request.name(), request.indexTemplate(), false);
+            project = indexTemplateService.addIndexTemplateV2(project, false, request.name(), request.indexTemplate(), false, false);
         }
 
         Set<String> composableEntities = composables.stream().map(r -> reservedComposableIndexName(r.name())).collect(Collectors.toSet());
@@ -167,7 +168,7 @@ public class ReservedComposableIndexTemplateAction
         // 3. delete composable index templates (this will fail on attached data streams, unless we added a higher priority one)
         if (composablesToDelete.isEmpty() == false) {
             var composableNames = composablesToDelete.stream().map(c -> composableIndexNameFromReservedName(c)).toArray(String[]::new);
-            project = MetadataIndexTemplateService.innerRemoveIndexTemplateV2(project, composableNames);
+            project = MetadataIndexTemplateService.innerRemoveIndexTemplateV2(project, false, composableNames);
         }
 
         // 4. validate for v2 composable template overlaps
@@ -182,8 +183,14 @@ public class ReservedComposableIndexTemplateAction
         // 5. delete component templates (this will check if there are any related composable index templates and fail)
         if (componentsToDelete.isEmpty() == false) {
             var componentNames = componentsToDelete.stream().map(c -> componentNameFromReservedName(c)).toArray(String[]::new);
-            project = MetadataIndexTemplateService.innerRemoveComponentTemplate(project, componentNames);
+            project = MetadataIndexTemplateService.innerRemoveComponentTemplate(project, false, componentNames);
         }
+
+        MetadataIndexTemplateService.validateSliceEnabledUnchangedForDataStreams(
+            originalProject,
+            project,
+            "reserved composable template update"
+        );
 
         return new TransformState(
             ClusterState.builder(clusterState).putProjectMetadata(project).build(),

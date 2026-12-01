@@ -307,6 +307,20 @@ public class MetadataIndexTemplateService {
         final String name,
         final ComponentTemplate template
     ) throws IOException {
+        return addComponentTemplate(project, create, name, template, true);
+    }
+
+    /**
+     * Adds or updates a component template, optionally deferring validation of its effect on slice-enabled data streams. Reserved-state
+     * updates defer this validation until all component and composable template changes in the same document have been applied.
+     */
+    public ProjectMetadata addComponentTemplate(
+        final ProjectMetadata project,
+        final boolean create,
+        final String name,
+        final ComponentTemplate template,
+        final boolean validateSliceEnabledForDataStreams
+    ) throws IOException {
         final ComponentTemplate existingTemplate = project.componentTemplates().get(name);
         if (existingTemplate != null) {
             if (create) {
@@ -398,7 +412,9 @@ public class MetadataIndexTemplateService {
                 throw validationFailure;
             }
         }
-        validateSliceEnabledUnchangedForDataStreams(project, projectWithComponentTemplateAdded, "component template [" + name + "]");
+        if (validateSliceEnabledForDataStreams) {
+            validateSliceEnabledUnchangedForDataStreams(project, projectWithComponentTemplateAdded, "component template [" + name + "]");
+        }
 
         if (finalComponentTemplate.template().lifecycle() != null) {
             // We do not know if this lifecycle will belong to an internal data stream, so we fall back to a non internal.
@@ -503,6 +519,18 @@ public class MetadataIndexTemplateService {
 
     // Exposed for ReservedComponentTemplateAction
     public static ProjectMetadata innerRemoveComponentTemplate(ProjectMetadata project, String... names) {
+        return innerRemoveComponentTemplate(project, true, names);
+    }
+
+    /**
+     * Removes component templates, optionally deferring validation of their effect on slice-enabled data streams. Reserved-state updates
+     * defer this validation until all component and composable template changes in the same document have been applied.
+     */
+    public static ProjectMetadata innerRemoveComponentTemplate(
+        ProjectMetadata project,
+        boolean validateSliceEnabledForDataStreams,
+        String... names
+    ) {
         validateCanBeRemoved(project, names);
 
         final Set<String> templateNames = new HashSet<>();
@@ -545,11 +573,13 @@ public class MetadataIndexTemplateService {
             builder.removeComponentTemplate(templateName);
         }
         final ProjectMetadata updatedProject = builder.build();
-        validateSliceEnabledUnchangedForDataStreams(
-            project,
-            updatedProject,
-            "removing component templates " + new TreeSet<>(templateNames)
-        );
+        if (validateSliceEnabledForDataStreams) {
+            validateSliceEnabledUnchangedForDataStreams(
+                project,
+                updatedProject,
+                "removing component templates " + new TreeSet<>(templateNames)
+            );
+        }
         return updatedProject;
     }
 
@@ -691,6 +721,21 @@ public class MetadataIndexTemplateService {
         final ComposableIndexTemplate template,
         final boolean validateV2Overlaps
     ) throws Exception {
+        return addIndexTemplateV2(project, create, name, template, validateV2Overlaps, true);
+    }
+
+    /**
+     * Adds or updates a composable template, optionally deferring validation of its effect on slice-enabled data streams. Reserved-state
+     * updates defer this validation until all component and composable template changes in the same document have been applied.
+     */
+    public ProjectMetadata addIndexTemplateV2(
+        final ProjectMetadata project,
+        final boolean create,
+        final String name,
+        final ComposableIndexTemplate template,
+        final boolean validateV2Overlaps,
+        final boolean validateSliceEnabledForDataStreams
+    ) throws Exception {
         final ComposableIndexTemplate existing = project.templatesV2().get(name);
         if (create && existing != null) {
             throw new IllegalArgumentException("index template [" + name + "] already exists");
@@ -747,7 +792,9 @@ public class MetadataIndexTemplateService {
 
         validateIndexTemplateV2(project, name, finalIndexTemplate);
         final ProjectMetadata updatedProject = ProjectMetadata.builder(project).put(name, finalIndexTemplate).build();
-        validateSliceEnabledUnchangedForDataStreams(project, updatedProject, "composable template [" + name + "]");
+        if (validateSliceEnabledForDataStreams) {
+            validateSliceEnabledUnchangedForDataStreams(project, updatedProject, "composable template [" + name + "]");
+        }
         logger.info(
             "{} index template [{}] for index patterns {}",
             existing == null ? "adding" : "updating",
@@ -974,8 +1021,17 @@ public class MetadataIndexTemplateService {
      * setting is final per index, so a change would only reach later backing indices and leave the stream mixing indices with and without
      * slices: slice writes would start failing at an arbitrary rollover and slice searches would silently skip some generations. Changing
      * it requires a new data stream.
+     * <p>
+     * A data stream is only reported when the change alters the value its templates resolve to <em>and</em> the new value differs from
+     * its current write index. So a template edit that leaves the resolved value alone is always accepted, even for a data stream that
+     * already disagrees with its templates, and a change that brings the templates back in line with the write index (for example after
+     * a snapshot restore) is accepted too. Only the template settings are resolved; no {@link IndexSettingProvider} contributes
+     * {@code index.slice.enabled}.
+     * <p>
+     * This only guards template changes. Other operations can still attach a backing index with a different value to an existing data
+     * stream, such as {@code _data_stream/_modify} with {@code add_backing_index} and snapshot restore.
      */
-    private static void validateSliceEnabledUnchangedForDataStreams(
+    public static void validateSliceEnabledUnchangedForDataStreams(
         ProjectMetadata currentProject,
         ProjectMetadata updatedProject,
         String changeDescription
@@ -1264,6 +1320,18 @@ public class MetadataIndexTemplateService {
 
     // Public because it's used by ReservedComposableIndexTemplateAction
     public static ProjectMetadata innerRemoveIndexTemplateV2(ProjectMetadata project, String... names) {
+        return innerRemoveIndexTemplateV2(project, true, names);
+    }
+
+    /**
+     * Removes composable templates, optionally deferring validation of their effect on slice-enabled data streams. Reserved-state updates
+     * defer this validation until all component and composable template changes in the same document have been applied.
+     */
+    public static ProjectMetadata innerRemoveIndexTemplateV2(
+        ProjectMetadata project,
+        boolean validateSliceEnabledForDataStreams,
+        String... names
+    ) {
         Set<String> templateNames = new HashSet<>();
 
         if (names.length > 1) {
@@ -1322,11 +1390,13 @@ public class MetadataIndexTemplateService {
             builder.removeIndexTemplate(templateName);
         }
         final ProjectMetadata updatedProject = builder.build();
-        validateSliceEnabledUnchangedForDataStreams(
-            project,
-            updatedProject,
-            "removing composable templates " + new TreeSet<>(templateNames)
-        );
+        if (validateSliceEnabledForDataStreams) {
+            validateSliceEnabledUnchangedForDataStreams(
+                project,
+                updatedProject,
+                "removing composable templates " + new TreeSet<>(templateNames)
+            );
+        }
         return updatedProject;
     }
 

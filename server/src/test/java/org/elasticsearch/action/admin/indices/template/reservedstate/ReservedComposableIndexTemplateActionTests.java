@@ -18,6 +18,7 @@ import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.DataStreamLifecycleSettings;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
@@ -34,8 +35,12 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Strings;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexSettingProviders;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.InvalidIndexTemplateException;
@@ -66,6 +71,7 @@ import static org.elasticsearch.action.admin.indices.template.reservedstate.Rese
 import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
@@ -981,6 +987,106 @@ public class ReservedComposableIndexTemplateActionTests extends ESTestCase {
             ReservedComposableIndexTemplateAction.NAME,
             modifiedKeysOK,
             prOK::name
+        );
+    }
+
+    /**
+     * Moving the slice setting between templates in one reserved-state document must be validated against the final effective template,
+     * rather than against the temporary state after only the component template has been updated.
+     */
+    public void testMovesSliceSettingAtomicallyBetweenTemplates() throws Exception {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        final var action = new ReservedComposableIndexTemplateAction(templateService);
+        final TransformState initialState = processJSON(action, transformState(), """
+            {
+              "component_templates": {
+                "slice-component": {
+                  "template": {
+                    "settings": {
+                      "index.slice.enabled": true
+                    }
+                  }
+                }
+              },
+              "composable_index_templates": {
+                "slice-template": {
+                  "index_patterns": ["slice-*"],
+                  "composed_of": ["slice-component"],
+                  "data_stream": {}
+                }
+              }
+            }""");
+
+        final String dataStreamName = "slice-ds";
+        final String backingIndexName = ".ds-slice-ds-000001";
+        final String backingIndexUuid = "slice-ds-uuid";
+        final ProjectMetadata project = ProjectMetadata.builder(initialState.state().getMetadata().getProject(projectId))
+            .put(
+                DataStream.builder(dataStreamName, Collections.singletonList(new Index(backingIndexName, backingIndexUuid)))
+                    .setGeneration(1)
+                    .build()
+            )
+            .put(
+                IndexMetadata.builder(backingIndexName)
+                    .settings(
+                        indexSettings(IndexVersion.current(), 1, 0).put(IndexMetadata.SETTING_INDEX_UUID, backingIndexUuid)
+                            .put(IndexMetadata.SETTING_INDEX_HIDDEN, true)
+                            .put(IndexSettings.SLICE_ENABLED.getKey(), true)
+                    )
+            )
+            .build();
+        final TransformState stateWithDataStream = new TransformState(
+            ClusterState.builder(initialState.state()).putProjectMetadata(project).build(),
+            initialState.keys()
+        );
+
+        final TransformState updatedState = processJSON(action, stateWithDataStream, """
+            {
+              "component_templates": {
+                "slice-component": {
+                  "template": {}
+                }
+              },
+              "composable_index_templates": {
+                "slice-template": {
+                  "index_patterns": ["slice-*"],
+                  "composed_of": ["slice-component"],
+                  "template": {
+                    "settings": {
+                      "index.slice.enabled": true
+                    }
+                  },
+                  "data_stream": {}
+                }
+              }
+            }""");
+
+        final ProjectMetadata updatedProject = updatedState.state().getMetadata().getProject(projectId);
+        assertTrue(IndexSettings.SLICE_ENABLED.get(MetadataIndexTemplateService.resolveSettings(updatedProject, "slice-template")));
+
+        final IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> processJSON(action, updatedState, """
+            {
+              "component_templates": {
+                "slice-component": {
+                  "template": {}
+                }
+              },
+              "composable_index_templates": {
+                "slice-template": {
+                  "index_patterns": ["slice-*"],
+                  "composed_of": ["slice-component"],
+                  "template": {
+                    "settings": {
+                      "index.slice.enabled": false
+                    }
+                  },
+                  "data_stream": {}
+                }
+              }
+            }"""));
+        assertThat(
+            e.getMessage(),
+            containsString("reserved composable template update would change [index.slice.enabled] to [false] for data streams [slice-ds]")
         );
     }
 

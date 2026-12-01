@@ -187,6 +187,7 @@ import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.logical.Explain;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Fetch;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
@@ -216,6 +217,7 @@ import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plan.physical.EstimatesRowSize;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
+import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
@@ -1062,7 +1064,8 @@ public class EsqlSession {
         List<Order> orders,
         Literal limit,
         List<Attribute> fragmentOutput,
-        List<Attribute> output
+        List<? extends NamedExpression> output,
+        @Nullable Fetch fetch
     ) {}
 
     /**
@@ -1078,16 +1081,21 @@ public class EsqlSession {
         Source source = Source.EMPTY;
         List<Attribute> mapped = Analyzer.mappingAsAttributes(source, esIndex.mapping());
         Map<String, FieldAttribute> byName = new HashMap<>();
-        Set<String> flattened = new HashSet<>();
+        // A parent that is a flattened field in some index holds the name as one of its keys there. The parent is then either
+        // flattened everywhere or, when another index maps it differently (say a keyword with this name as a multi-field), a
+        // field with conflicting types, so any parent that is not a plain field of another type sends the query to the full
+        // pipeline, which knows how to read keys.
+        Set<String> mayHoldKeys = new HashSet<>();
         for (Attribute attribute : mapped) {
-            if (attribute.dataType() == DataType.FLATTENED) {
-                flattened.add(attribute.name());
+            if (attribute.dataType() == DataType.FLATTENED
+                || (attribute instanceof FieldAttribute fieldAttribute && isPlainField(fieldAttribute.field()) == false)) {
+                mayHoldKeys.add(attribute.name());
             }
         }
         for (String name : fastQuery.referencedFields()) {
             for (int dot = name.indexOf('.'); dot > 0; dot = name.indexOf('.', dot + 1)) {
-                if (flattened.contains(name.substring(0, dot))) {
-                    return null; // a key of a flattened field in some index: the full pipeline knows how to read it
+                if (mayHoldKeys.contains(name.substring(0, dot))) {
+                    return null;
                 }
             }
         }
@@ -1197,16 +1205,20 @@ public class EsqlSession {
             output = relationAttributes;
             fragmentOutput = relationAttributes;
         }
-        // The fetch phase loads the columns the cut does not read for the global winners only. It is planned by a rule of the
-        // logical optimizer and executed by a coordinator plan this method does not build, so a query the rule would rewrite
-        // goes through the full pipeline, which is the faster way to run it.
+        // The fetch phase loads the columns the cut does not read for the global winners only. The rule of the logical optimizer
+        // that plans it decides here as well, on the plan the optimizer would hand it: when it rewrites the plan, the data nodes
+        // run what is below the Fetch and the coordinator fetches on top of its own cut (see fastPathPhysical).
         LogicalPlan optimized = new Project(source, plan, output);
-        if (new PlanFetch().apply(optimized, optimizerContext) != optimized) {
-            return null;
+        LogicalPlan withFetch = new PlanFetch().apply(optimized, optimizerContext);
+        if (withFetch != optimized) {
+            if (withFetch instanceof Project project && project.child() instanceof Fetch fetch) {
+                return new FastPathLogical(fetch.child(), orders, limitLiteral, fetch.child().output(), project.projections(), fetch);
+            }
+            return null; // a shape of the rule this method does not know
         }
         // The full pipeline always projects inside the fragment (ProjectAwayColumns) and keeps a projection on top.
         plan = new Project(source, plan, fragmentOutput);
-        return new FastPathLogical(plan, orders, limitLiteral, fragmentOutput, output);
+        return new FastPathLogical(plan, orders, limitLiteral, fragmentOutput, output, null);
     }
 
     /**
@@ -1218,6 +1230,20 @@ public class EsqlSession {
         physical = logical.orders().isEmpty()
             ? new LimitExec(source, physical, logical.limit(), null)
             : new TopNExec(source, physical, logical.orders(), logical.limit(), null).withSortedInput();
+        Fetch fetch = logical.fetch();
+        if (fetch != null) {
+            // What the mapper builds for a Fetch: the projection below it, then the fetch of the other columns for the winners.
+            physical = new ProjectExec(source, physical, logical.fragmentOutput());
+            physical = new FetchExec(
+                fetch.source(),
+                physical,
+                fetch.doc(),
+                fetch.fetchedAttributes(),
+                fetch.indexPattern(),
+                fetch.originalIndices(),
+                null
+            );
+        }
         physical = new ProjectExec(source, physical, logical.output());
         return EstimatesRowSize.estimateRowSize(0, physical);
     }

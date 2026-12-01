@@ -20,6 +20,7 @@ import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.CheckedConsumer;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ListMatcher;
 import org.elasticsearch.test.MapMatcher;
 import org.elasticsearch.test.TestClustersThreadFilter;
@@ -57,6 +58,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.test.ListMatcher.matchesList;
@@ -1529,11 +1531,16 @@ public class RestEsqlIT extends RestEsqlTestCase {
             assertEquals("{\"errors\":false}", EntityUtils.toString(bulkResponse.getEntity(), StandardCharsets.UTF_8));
 
             // Naming the field reads only that field. The wildcard reads the whole _source, though it matches the same field. A wildcard
-            // that matches every unmapped field reads it once per document too. Each query must return every document.
-            Map<String, Object> named = sourceReadProfile("load_all", index, "KEEP mapped, u099", docs);
-            Map<String, Object> wildcard = sourceReadProfile("load_all", index, "KEEP mapped, u099*", docs);
-            Map<String, Object> allFields = sourceReadProfile("load_all", index, "KEEP mapped, u*", docs);
-            Map<String, Object> load = sourceReadProfile("load", index, "KEEP mapped, u099", docs);
+            // that matches every unmapped field reads it once per document too. Each query must return every document, and the
+            // _unmapped_fields column, where there is one, must hold the fields that the wildcard matches, so that the counters are
+            // read for the fields that were materialized and not for a column that is empty.
+            Set<String> allKeys = IntStream.range(0, fields)
+                .mapToObj(f -> String.format(Locale.ROOT, "u%03d", f))
+                .collect(Collectors.toSet());
+            Map<String, Object> named = sourceReadProfile("load_all", index, "KEEP mapped, u099", docs, null);
+            Map<String, Object> wildcard = sourceReadProfile("load_all", index, "KEEP mapped, u099*", docs, Set.of("u099"));
+            Map<String, Object> allFields = sourceReadProfile("load_all", index, "KEEP mapped, u*", docs, allKeys);
+            Map<String, Object> load = sourceReadProfile("load", index, "KEEP mapped, u099", docs, null);
 
             assertThat(sourceCounter(named, "source_docs_loaded"), equalTo((long) docs));
             assertThat(sourceCounter(named, "source_bytes_loaded"), greaterThan(0L));
@@ -1558,9 +1565,17 @@ public class RestEsqlIT extends RestEsqlTestCase {
 
     /**
      * Runs a query under {@code unmapped_fields}, pins what the profile reports for the setting and that the query returned
-     * {@code expectedRows} rows, and returns its {@code data} reader.
+     * {@code expectedRows} rows, and returns its {@code data} reader. When {@code expectedUnmappedKeys} is not {@code null}, every
+     * row must have an {@code _unmapped_fields} object with exactly those keys, and when it is {@code null} the query must not return
+     * that column.
      */
-    private Map<String, Object> sourceReadProfile(String setting, String index, String projection, int expectedRows) throws IOException {
+    private Map<String, Object> sourceReadProfile(
+        String setting,
+        String index,
+        String projection,
+        int expectedRows,
+        @Nullable Set<String> expectedUnmappedKeys
+    ) throws IOException {
         RequestObjectBuilder builder = requestObjectBuilder().query(
             "SET unmapped_fields=\"" + setting.toUpperCase(Locale.ROOT) + "\"; FROM " + index + " | " + projection + " | LIMIT 1000"
         ).profile(true);
@@ -1570,7 +1585,25 @@ public class RestEsqlIT extends RestEsqlTestCase {
         @SuppressWarnings("unchecked")
         Map<String, Object> profile = (Map<String, Object>) result.get("profile");
         assertThat(profile.get("unmapped_fields"), equalTo(setting));
-        assertThat(((List<?>) result.get("values")).size(), equalTo(expectedRows));
+        List<?> rows = (List<?>) result.get("values");
+        assertThat(rows.size(), equalTo(expectedRows));
+        int unmappedColumn = -1;
+        List<?> columns = (List<?>) result.get("columns");
+        for (int c = 0; c < columns.size(); c++) {
+            if ("_unmapped_fields".equals(((Map<?, ?>) columns.get(c)).get("name"))) {
+                unmappedColumn = c;
+            }
+        }
+        if (expectedUnmappedKeys == null) {
+            assertThat("the query returned an _unmapped_fields column", unmappedColumn, equalTo(-1));
+        } else {
+            assertThat("the query did not return an _unmapped_fields column", unmappedColumn, greaterThanOrEqualTo(0));
+            for (Object row : rows) {
+                Object unmapped = ((List<?>) row).get(unmappedColumn);
+                assertThat(unmapped, instanceOf(Map.class));
+                assertThat(((Map<?, ?>) unmapped).keySet(), equalTo(expectedUnmappedKeys));
+            }
+        }
         return findSingleReaderProfile("data", result);
     }
 

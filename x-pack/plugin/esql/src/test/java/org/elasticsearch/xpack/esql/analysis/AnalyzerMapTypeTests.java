@@ -510,6 +510,15 @@ public class AnalyzerMapTypeTests extends AnalyzerTestCase {
         assertThat(projection(plan, "o.sku").path(), equalTo("items"));
     }
 
+    /** NESTED_EXPAND makes exactly the columns the map type's record columns name, for both kinds. */
+    public void testExpandProducesTheShapesRecordColumns() {
+        for (String map : List.of("items", "attrs")) {
+            LogicalPlan plan = consuming().statement("FROM nf | NESTED_EXPAND " + map);
+            List<String> expected = column(plan, map).field().mapType().recordColumns().stream().map(f -> map + "." + f.name()).toList();
+            assertThat(names(expand(plan).expanded()), equalTo(expected));
+        }
+    }
+
     // --- helpers ---
 
     private TestAnalyzer typedOpenSet() {

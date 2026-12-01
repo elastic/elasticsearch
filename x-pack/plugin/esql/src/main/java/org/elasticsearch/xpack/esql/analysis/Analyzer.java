@@ -85,6 +85,7 @@ import org.elasticsearch.xpack.esql.core.type.CompactMultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
+import org.elasticsearch.xpack.esql.core.type.MapType;
 import org.elasticsearch.xpack.esql.core.type.MissingEsField;
 import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
@@ -1949,6 +1950,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             String name = target.name();
             FieldAttribute origin = NestedReference.origin(expand.child(), name);
             String path = origin != null ? origin.name() : name;
+            MapType type = origin == null ? null : NestedReference.unexpandedMapType(expand.child(), origin);
+            if (type != null) {
+                return consumed(expandMap(expand, target, origin, type), name, context);
+            }
+            // No map column of that name, or one whose map is already expanded: the namespace says why
             String rootName = NestedScopeField.PREFIX + path;
             FieldAttribute root = null;
             Set<String> collections = new HashSet<>();
@@ -2023,7 +2029,50 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 expanded.add(fieldAttribute(expand.source(), parentName, childName, ((NestedScopeField) child.field()).leaf(), false));
                 paths.add(relative);
             }
-            NestedExpand bound = new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
+            return consumed(new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths), name, context);
+        }
+
+        /**
+         * Binds {@code NESTED_EXPAND} of the map column {@code origin} by its map type: the struct's columns are the type's
+         * {@link MapType#recordColumns}, named under the name the command reads, and a map the indices disagree on, or one under
+         * another map, is refused.
+         */
+        private static NestedExpand expandMap(NestedExpand expand, NamedExpression target, FieldAttribute origin, MapType type) {
+            String name = target.name();
+            String path = origin.name();
+            if (NestedRowChecks.fromLookupIndex(expand.child(), origin.id())) {
+                throw nestedExpandError(
+                    target,
+                    "NESTED_EXPAND cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
+                );
+            }
+            if (type.enclosing() != null) {
+                throw nestedExpandError(target, "NESTED_EXPAND supports one nesting level");
+            }
+            checkNestedExpandReadsIndexRows(expand.child(), target);
+            MapType.Field conflict = type.firstConflict();
+            if (conflict != null) {
+                // one path is read for all indices
+                throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + path + "." + conflict.name() + "]: " + conflict.conflict());
+            }
+            List<Attribute> expanded = new ArrayList<>();
+            List<String> paths = new ArrayList<>();
+            for (MapType.Field field : type.recordColumns()) {
+                String childName = name + "." + field.name();
+                String parentName = childName.substring(0, childName.lastIndexOf('.'));
+                expanded.add(fieldAttribute(expand.source(), parentName, childName, field.field(), false));
+                paths.add(field.name());
+            }
+            return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
+        }
+
+        /**
+         * Under the pragma {@code map_type}, {@code bound} with the map it expands consumed: see below. Without it, {@code bound}
+         * as it is.
+         */
+        private static LogicalPlan consumed(NestedExpand bound, String name, AnalyzerContext context) {
+            String path = bound.path();
+            List<Attribute> expanded = bound.expanded();
             if (context.configuration().pragmas().mapType() == false) {
                 return bound;
             }
@@ -2034,7 +2083,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // Another copy of the map (EVAL a = attrs) is another column, and stays.
             Set<NameId> kept = new HashSet<>();
             expanded.forEach(a -> kept.add(a.id()));
-            Set<NameId> projections = NestedReference.projectionsOf(expand.child(), path);
+            Set<NameId> projections = NestedReference.projectionsOf(bound.child(), path);
             List<Attribute> output = bound.output()
                 .stream()
                 .filter(
@@ -2043,7 +2092,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         || (inNestedPath(a.name(), name) == false && projections.contains(a.id()) == false)
                 )
                 .toList();
-            return output.size() == bound.output().size() ? bound : new Project(expand.source(), bound, output);
+            return output.size() == bound.output().size() ? bound : new Project(bound.source(), bound, output);
         }
 
         private static boolean inNestedPath(String attributeName, String path) {

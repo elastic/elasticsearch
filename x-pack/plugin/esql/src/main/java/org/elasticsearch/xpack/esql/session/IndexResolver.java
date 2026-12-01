@@ -1284,7 +1284,8 @@ public class IndexResolver {
                 NestedScopeField scope = node.getValue();
                 String name = node.getKey().substring(path.length() + 1);
                 if (scope.kind() == NestedScopeField.Kind.VALUE && scope.path().equals(path)) {
-                    fields.add(new MapType.Field(name, scope.leaf(), scope.conflict()));
+                    // the type ES|QL reads the field as, as for a column of the relation (Analyzer.mappingAsAttributes)
+                    fields.add(new MapType.Field(name, scope.leaf().withWidenedSmallNumeric(), scope.conflict()));
                 } else if (scope.conflict() != null) {
                     EsField field = new EsField(scope.getName(), scope.getDataType(), Map.of(), false, EsField.TimeSeriesFieldType.NONE);
                     conflicts.add(new MapType.Field(name, field, scope.conflict()));

@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.local.ResolvingProject;
 
@@ -303,6 +304,17 @@ public final class NestedReference {
             }
             return p;
         });
+    }
+
+    /**
+     * The map type of the map column whose mapped field is {@code origin}, as {@code input} reads it: {@code null} once a
+     * {@code NESTED_EXPAND} in {@code input} expanded that map, whose structs are then rows, so it is not expanded again. The
+     * column itself stays what it is for everything else.
+     */
+    @Nullable
+    public static MapType unexpandedMapType(LogicalPlan input, FieldAttribute origin) {
+        boolean expanded = input.anyMatch(p -> p instanceof NestedExpand expand && expand.bound() && expand.path().equals(origin.name()));
+        return expanded ? null : origin.field().mapType();
     }
 
     /** The collection a column of {@code input} called {@code name} stands for, or {@code null}. */

@@ -711,7 +711,8 @@ public class TestAnalyzer {
     }
 
     private LogicalPlan parseQuery(String query, QueryParams params) {
-        return EsqlTestUtils.TEST_PARSER.parseQuery(query, params);
+        // Analyzer tests are not about the warning for column names starting with _; they may use such names freely.
+        return EsqlTestUtils.TEST_PARSER.parseQuery(query, params, false);
     }
 
     /**
@@ -934,7 +935,7 @@ public class TestAnalyzer {
      * applied to the analyzer context automatically.
      */
     public LogicalPlan statement(String query) {
-        var statement = TEST_PARSER.createStatement(query);
+        var statement = TEST_PARSER.createStatement(query, false);
         unmappedResolution = statement.setting(QuerySettings.UNMAPPED_FIELDS);
         wildcardsMatchDatasets = statement.setting(QuerySettings.WILDCARDS_MATCH_DATASETS);
         var analyzed = buildAnalyzer().analyze(resolveViewsAndInSubqueries(statement.plan()));

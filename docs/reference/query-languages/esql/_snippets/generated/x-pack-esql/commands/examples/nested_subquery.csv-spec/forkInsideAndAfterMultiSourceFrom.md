@@ -2,7 +2,7 @@
 
 ```esql
 FROM (FROM employees | WHERE emp_no >= 10091 AND emp_no < 10093 | FORK (WHERE emp_no == 10091) (WHERE emp_no == 10092)),
-     (FROM employees | WHERE emp_no >= 10092 AND emp_no < 10094 | EVAL _fork = "fork1")
+     (FROM employees | WHERE emp_no >= 10092 AND emp_no < 10094)
 | FORK (WHERE emp_no > 10091) (WHERE emp_no <= 10091)
 | KEEP _fork, emp_no
 | SORT _fork, emp_no

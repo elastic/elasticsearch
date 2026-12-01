@@ -113,12 +113,7 @@ public final class KMeansFloatVectorValues extends ClusteringFloatVectorValues {
     }
 
     /**
-     * Like {@link #build(IndexInput, IndexInput, int, int)} but polls {@code abortCheck} while the vectors are read.
-     *
-     * @param abortCheck polled from {@link #vectorValue(int)} every {@link #ABORT_CHECK_INTERVAL} reads, so that a
-     *                   merge can be abandoned part-way through clustering or quantization (see
-     *                   {@code MergeState#checkAborted()}). Copies made with {@link #copy()} poll it on their own
-     *                   reads, possibly from worker threads. {@code null} when reading cannot be aborted.
+     * Like {@link #build(IndexInput, IndexInput, int, int)} but provides {@code abortCheck} to poll while the vectors are read.
      */
     public static KMeansFloatVectorValues build(
         IndexInput vectors,
@@ -131,8 +126,8 @@ public final class KMeansFloatVectorValues extends ClusteringFloatVectorValues {
     }
 
     /**
-     * Like {@link #build(IndexInput, IndexInput, int, int, IOContext)} but polls {@code abortCheck} while the
-     * vectors are read, see {@link #build(IndexInput, IndexInput, int, int, IORunnable)}.
+     * Like {@link #build(IndexInput, IndexInput, int, int, IOContext)} but provides {@code abortCheck} to poll while the
+     * vectors are read.
      */
     public static KMeansFloatVectorValues build(
         IndexInput vectors,
@@ -231,8 +226,7 @@ public final class KMeansFloatVectorValues extends ClusteringFloatVectorValues {
     }
 
     /**
-     * Reads vectors from an {@link IndexInput}. Not thread safe: the read counter and the scratch vector are per
-     * instance, so each thread must use its own {@link #copy()}.
+     * Reads vectors from an {@link IndexInput}. Each thread must use its own {@link #copy()}.
      */
     private static final class OffHeapVectorSupplier implements VectorSupplier {
         private final IndexInput vectors;

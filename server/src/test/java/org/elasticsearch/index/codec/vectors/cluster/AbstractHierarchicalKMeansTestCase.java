@@ -425,11 +425,10 @@ public abstract class AbstractHierarchicalKMeansTestCase<V> extends ESTestCase {
         throws IOException;
 
     /**
-     * At merge time the vectors being clustered are read from a temp file through off-heap values that poll an abort
-     * check as they are read. Clustering plus SOAR reads every vector at least once, so the check must be polled at
+     * At merge time the vectors are read from a temp file through off-heap values that poll an abort
+     * check as they are read. Clustering reads every vector at least once, so the check must be polled at
      * least once per {@link KMeansFloatVectorValues#ABORT_CHECK_INTERVAL} vectors, and an abort raised at any of those
-     * polls must reach the caller as a {@link MergePolicy.MergeAbortedException}, also when the poll happens on one of
-     * the worker threads of a concurrent clustering, which read through their own copies of the values.
+     * polls must reach the caller as a {@link MergePolicy.MergeAbortedException}.
      */
     public void testAbortPropagatesFromOffHeapVectors() throws IOException {
         int nClusters = random().nextInt(4, 16);

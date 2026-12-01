@@ -444,9 +444,9 @@ public class IvfAutoCalibration {
     }
 
     /**
-     * Like {@link #calibrate(FloatVectorValues, VectorSimilarityFunction, int, CalibrationMode)} but polls
-     * {@code abortCheck}, when not {@code null}, before each error model fit of the candidate sweep so that a
-     * merge can be abandoned part-way through calibration (see {@code MergeState#checkAborted()}).
+     * Like {@link #calibrate(FloatVectorValues, VectorSimilarityFunction, int, CalibrationMode)} but provides
+     * {@code abortCheck} to poll, when not {@code null}, before each error model fit of the candidate sweep so that a
+     * merge can be abandoned part-way through calibration.
      */
     protected IvfSegmentConfig calibrate(
         FloatVectorValues floatVectorValues,
@@ -655,8 +655,7 @@ public class IvfAutoCalibration {
      * reached. Preconditioning is the inner loop so both values are tried for each {@code (encoding, rerank)}
      * pair before advancing to a more expensive combination.
      * <p>
-     * {@code abortCheck} is polled before every error model fit. It must stay at this level: the fits inside
-     * {@link ErrorModel} swallow {@link IOException}s and would hide a merge abort.
+     * {@code abortCheck} is polled before every error model fit to interrupt the calibration if the merge has been aborted.
      */
     private SweepOutcome sweepCandidates(
         VectorSimilarityFunction similarityFunction,

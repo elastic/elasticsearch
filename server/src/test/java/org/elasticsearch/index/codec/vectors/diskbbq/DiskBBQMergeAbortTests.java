@@ -109,21 +109,23 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
     }
 
     public void testES940MergeAbort() throws IOException {
+        ES940DiskBBQVectorsFormat.QuantEncoding encoding = randomFrom(
+            ES940DiskBBQVectorsFormat.QuantEncoding.ONE_BIT_4BIT_QUERY,
+            ES940DiskBBQVectorsFormat.QuantEncoding.TWO_BIT_4BIT_QUERY_PACKED,
+            ES940DiskBBQVectorsFormat.QuantEncoding.FOUR_BIT_SYMMETRIC_PACKED,
+            ES940DiskBBQVectorsFormat.QuantEncoding.SEVEN_BIT_SYMMETRIC
+        );
+        boolean precondition = randomBoolean();
         runAbortScenario(
             () -> new ES940DiskBBQVectorsFormat(
-                randomFrom(
-                    ES940DiskBBQVectorsFormat.QuantEncoding.ONE_BIT_4BIT_QUERY,
-                    ES940DiskBBQVectorsFormat.QuantEncoding.TWO_BIT_4BIT_QUERY_PACKED,
-                    ES940DiskBBQVectorsFormat.QuantEncoding.FOUR_BIT_SYMMETRIC_PACKED,
-                    ES940DiskBBQVectorsFormat.QuantEncoding.SEVEN_BIT_SYMMETRIC
-                ),
+                encoding,
                 VECTORS_PER_CLUSTER,
                 CENTROIDS_PER_PARENT_CLUSTER,
                 DenseVectorFieldMapper.ElementType.FLOAT,
                 false,
                 mergeExecutorService,
                 numMergeWorkers,
-                randomBoolean(),
+                precondition,
                 ES940DiskBBQVectorsFormat.DEFAULT_PRECONDITIONING_BLOCK_DIMENSION
             ),
             "ES940DiskBBQVectorsWriter",
@@ -132,16 +134,18 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
     }
 
     public void testES950MergeAbort() throws IOException {
+        QuantEncoding encoding = randomFrom(QuantEncoding.values());
+        boolean precondition = randomBoolean();
         runAbortScenario(
             () -> new ES950DiskBBQVectorsFormat(
-                randomFrom(QuantEncoding.values()),
+                encoding,
                 VECTORS_PER_CLUSTER,
                 CENTROIDS_PER_PARENT_CLUSTER,
                 DenseVectorFieldMapper.ElementType.FLOAT,
                 false,
                 mergeExecutorService,
                 numMergeWorkers,
-                randomBoolean(),
+                precondition,
                 ES950DiskBBQVectorsFormat.DEFAULT_PRECONDITIONING_BLOCK_DIMENSION,
                 0,
                 IvfFlushConfigSource.empty(),
@@ -154,16 +158,18 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
     }
 
     public void testESNextMergeAbort() throws IOException {
+        QuantEncoding encoding = randomFrom(QuantEncoding.values());
+        boolean precondition = randomBoolean();
         runAbortScenario(
             () -> new ESNextDiskBBQVectorsFormat(
-                randomFrom(QuantEncoding.values()),
+                encoding,
                 VECTORS_PER_CLUSTER,
                 CENTROIDS_PER_PARENT_CLUSTER,
                 DenseVectorFieldMapper.ElementType.FLOAT,
                 false,
                 mergeExecutorService,
                 numMergeWorkers,
-                randomBoolean(),
+                precondition,
                 ESNextDiskBBQVectorsFormat.DEFAULT_PRECONDITIONING_BLOCK_DIMENSION,
                 0,
                 null,
@@ -201,9 +207,11 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
     /**
      * Runs the same forced merge twice over identical indices. The first run is not aborted and records which code
      * polled for an abort. The second run aborts the merge at one of the polls made from the IVF code, picked at random,
-     * and checks the index is left in a clean state.
+     * checks that the abort landed in the IVF code, in the same phase as in the first run when the merge is single
+     * threaded, and checks the index is left in a clean state.
      *
-     * @param format             builds the vectors format under test; it may use the merge executor of this test
+     * @param format             builds the vectors format under test; it may use the merge executor of this test and
+     *                           must build an equivalent format on every call so both runs poll in the same order
      * @param postingsWriterClass the class that writes the posting lists from the quantized temp file and is expected to
      *                           poll for an abort once per centroid, or {@code null} when the format has no such pass
      * @param expectCalibration  whether auto calibration runs on merge for this format and is expected to poll
@@ -251,13 +259,19 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
 
         // abort run: the merge is aborted at one of the IVF polls and must leave the index untouched
         long abortAt = randomFrom(ivfPolls);
-        AbortingMergePolicy aborting = new AbortingMergePolicy(abortAt, null);
+        List<String> abortPhases = new ArrayList<>();
+        AbortingMergePolicy aborting = new AbortingMergePolicy(abortAt, abortPhases);
         try (Directory dir = newDirectory()) {
             try (IndexWriter writer = newIndexWriter(dir, format.get(), vectors)) {
                 writer.getConfig().setMergePolicy(aborting);
                 IOException e = expectThrows(IOException.class, () -> writer.forceMerge(1));
                 assertThat(e.getCause(), instanceOf(MergePolicy.MergeAbortedException.class));
                 assertThat(aborting.polls.get(), greaterThanOrEqualTo(abortAt));
+                String abortedPhase = abortPhases.get((int) abortAt - 1);
+                assertNotNull("the abort did not land in the IVF merge code", abortedPhase);
+                if (mergeExecutorService == null) {
+                    assertEquals(phases.get((int) abortAt - 1), abortedPhase);
+                }
                 try (DirectoryReader reader = DirectoryReader.open(writer)) {
                     assertEquals("the aborted merge must not have produced a segment", NUM_SEGMENTS, reader.leaves().size());
                 }
@@ -280,7 +294,7 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
             IndexWriterConfig config = newIndexWriterConfig();
             config.setCodec(TestUtil.alwaysKnnVectorsFormat(format.get()));
             config.setMergeScheduler(new SerialMergeScheduler());
-            config.setMergePolicy(new AbortingMergePolicy(Long.MAX_VALUE, null));
+            config.setMergePolicy(new AbortingMergePolicy(Long.MAX_VALUE, new ArrayList<>()));
             try (IndexWriter writer = new IndexWriter(dir, config)) {
                 writer.forceMerge(1);
                 assertMergedAndSearchable(writer, liveDocs, vectors[0]);
@@ -341,8 +355,8 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
     /**
      * Wraps every merge so that {@code isAborted()} counts how often it is polled and marks the merge as aborted on the
      * {@code abortAt}th poll, the same way the stateless {@code IndexEngine} marks a merge as aborted from its
-     * {@code isAborted()} override once a relocation starts. When {@code phases} is not null, the innermost class of
-     * this package on the stack of each poll is recorded, or {@code null} for polls made by Lucene itself.
+     * {@code isAborted()} override once a relocation starts. The innermost class of this package on the stack of each
+     * poll is recorded in {@code phases} at the index of the poll, or {@code null} for polls made by Lucene itself.
      */
     private static class AbortingMergePolicy extends OneMergeWrappingMergePolicy {
 
@@ -364,11 +378,10 @@ public class DiskBBQMergeAbortTests extends ESTestCase {
                     if (super.isAborted()) {
                         return true;
                     }
-                    long poll = polls.incrementAndGet();
-                    if (phases != null) {
-                        synchronized (phases) {
-                            phases.add(innermostVectorsFrame());
-                        }
+                    long poll;
+                    synchronized (phases) {
+                        poll = polls.incrementAndGet();
+                        phases.add(innermostVectorsFrame());
                     }
                     if (poll == abortAt) {
                         setAborted();

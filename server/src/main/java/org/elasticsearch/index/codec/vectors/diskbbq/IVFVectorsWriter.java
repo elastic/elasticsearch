@@ -267,16 +267,21 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
     ) throws IOException;
 
     /**
-     * Creates a {@link CentroidSupplier} from off-heap centroid data, usually as part of a merge
+     * Creates a {@link CentroidSupplier} from off-heap centroid data as part of a merge. Clustering the centroids again
+     * for the second level can take a while on large merges, so the values the supplier exposes through
+     * {@link CentroidSupplier#asKmeansFloatVectorValues()} must poll {@link MergeState#checkAborted()} while they are
+     * read.
      *
      * @param centroidsInput        The centroids as concatenated float32 values
      * @param centroidAssignments   Centroid assignment information
      * @param fieldInfo             field info
+     * @param mergeState            the merge whose abort state the supplier polls
      */
     public abstract CentroidSupplier createCentroidSupplier(
         IndexInput centroidsInput,
         CentroidAssignments centroidAssignments,
-        FieldInfo fieldInfo
+        FieldInfo fieldInfo,
+        MergeState mergeState
     ) throws IOException;
 
     /**
@@ -840,7 +845,7 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
                     final CentroidSupplier centroidSupplier;
                     final CentroidOffsetAndLength centroidOffsetAndLength;
 
-                    centroidSupplier = createCentroidSupplier(centroidsInput, assignments, fieldInfo);
+                    centroidSupplier = createCentroidSupplier(centroidsInput, assignments, fieldInfo, mergeState);
 
                     // write initial centroid index (we might need to read it later for overspilling)
                     centroidOffset = ivfCentroids.alignFilePointer(Float.BYTES);

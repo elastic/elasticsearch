@@ -20,6 +20,8 @@ import org.elasticsearch.common.geo.SpatialStrategy;
 import org.elasticsearch.geo.GeometryTestUtils;
 import org.elasticsearch.geometry.Circle;
 import org.elasticsearch.geometry.Geometry;
+import org.elasticsearch.geometry.GeometryCollection;
+import org.elasticsearch.geometry.Line;
 import org.elasticsearch.geometry.LinearRing;
 import org.elasticsearch.geometry.MultiPoint;
 import org.elasticsearch.geometry.Point;
@@ -64,6 +66,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.elasticsearch.legacygeo.mapper.LegacyGeoShapeFieldMapper.DEPRECATED_PARAMETERS;
+import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -313,7 +316,9 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
     /**
      * Doc values store the geometry as normalized with the orientation of the mapping, which is what fetching from source
      * returns. Geometries crossing the dateline are stored split at it, whether their longitudes are out of range or not,
-     * so the reconstructed geometry is what was indexed, whatever its winding.
+     * so the reconstructed geometry is what was indexed, whatever its winding. Polygons shifted by more than one turn are
+     * indexed as the band their normalization gives, which normalizing again would turn into a strip across the dateline,
+     * so the band itself must be stored.
      */
     public void testDocValuesStoreNormalizedGeometry() throws IOException, ParseException {
         for (Orientation orientation : Orientation.values()) {
@@ -331,6 +336,10 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
                 "MULTIPOLYGON (((170 0, 170 10, 190 10, 190 0, 170 0)), ((0 0, 1 0, 1 1, 0 1, 0 0)))",
                 "LINESTRING (170 0, 190 0)",
                 "GEOMETRYCOLLECTION (POLYGON ((170 0, 170 10, 190 10, 190 0, 170 0)), POINT (0 0))",
+                "GEOMETRYCOLLECTION (POINT (181 0))",
+                "POLYGON ((530 0, 530 10, 550 10, 550 0, 530 0))",
+                "POLYGON ((-530 0, -530 10, -550 10, -550 0, -530 0))",
+                "POLYGON ((370 0, 370 10, 380 10, 380 0, 370 0))",
                 "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))"
             )) {
                 String message = wkt + " with orientation " + orientation;
@@ -350,7 +359,43 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
                     List.of(normalized)
                 );
                 assertThat(message, reconstructed, equalTo(reconstruct(expected)));
+                assertSameCoordinates(message, normalized, reconstructed);
             }
+        }
+    }
+
+    /** Asserts that two geometries have the same structure, and the same coordinates up to quantization. */
+    private static void assertSameCoordinates(String message, Geometry expected, Geometry actual) {
+        assertThat(message, actual.type(), equalTo(expected.type()));
+        switch (expected) {
+            case GeometryCollection<?> expectedCollection -> {
+                GeometryCollection<?> actualCollection = (GeometryCollection<?>) actual;
+                assertThat(message, actualCollection.size(), equalTo(expectedCollection.size()));
+                for (int i = 0; i < expectedCollection.size(); i++) {
+                    assertSameCoordinates(message, expectedCollection.get(i), actualCollection.get(i));
+                }
+            }
+            case Polygon expectedPolygon -> {
+                Polygon actualPolygon = (Polygon) actual;
+                assertThat(message, actualPolygon.getNumberOfHoles(), equalTo(expectedPolygon.getNumberOfHoles()));
+                assertSameCoordinates(message, expectedPolygon.getPolygon(), actualPolygon.getPolygon());
+                for (int i = 0; i < expectedPolygon.getNumberOfHoles(); i++) {
+                    assertSameCoordinates(message, expectedPolygon.getHole(i), actualPolygon.getHole(i));
+                }
+            }
+            case Line expectedLine -> {
+                Line actualLine = (Line) actual;
+                assertThat(message, actualLine.length(), equalTo(expectedLine.length()));
+                for (int i = 0; i < expectedLine.length(); i++) {
+                    assertThat(message, actualLine.getX(i), closeTo(expectedLine.getX(i), 1e-6));
+                    assertThat(message, actualLine.getY(i), closeTo(expectedLine.getY(i), 1e-6));
+                }
+            }
+            case Point expectedPoint -> {
+                assertThat(message, ((Point) actual).getX(), closeTo(expectedPoint.getX(), 1e-6));
+                assertThat(message, ((Point) actual).getY(), closeTo(expectedPoint.getY(), 1e-6));
+            }
+            default -> throw new AssertionError("unexpected geometry " + expected.type());
         }
     }
 

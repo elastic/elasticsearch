@@ -251,11 +251,16 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
      * Whether the parameter is the value of a {@code SET}. The reserved value is not recognized there: the value that applies is
      * the one after all the {@code SET}s of the statement, and a {@code SET} value is decided before the later ones are known, so
      * recognizing it would depend on the order of the {@code SET}s. It is a plain value instead, which the settings validation
-     * accepts or rejects as for any other value, so a setting that can't take it fails with its usual error.
+     * accepts or rejects as for any other value, so a setting that can't take it fails with its usual error. That includes a
+     * parameter nested in the value, like the one in {@code SET approximation = {"rows": ?x}}.
      */
     private static boolean isSetValue(EsqlBaseParser.ParameterContext ctx) {
-        return ctx.getParent() instanceof EsqlBaseParser.InputParameterContext constant
-            && constant.getParent() instanceof EsqlBaseParser.SetFieldContext;
+        for (ParserRuleContext parent = ctx.getParent(); parent != null; parent = parent.getParent()) {
+            if (parent instanceof EsqlBaseParser.SetFieldContext) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private Expression visitParameter(EsqlBaseParser.ParameterContext ctx, QueryParam param) {

@@ -226,8 +226,11 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.LongFunction;
 
 import static java.util.stream.Collectors.toSet;
+import static org.elasticsearch.xpack.esql.session.SessionUtils.checkPagesBelowSize;
+import static org.elasticsearch.xpack.esql.session.SessionUtils.fromPages;
 import static org.elasticsearch.xpack.esql.session.SessionUtils.fromPagesBelowSize;
 import static org.elasticsearch.xpack.esql.session.SessionUtils.sendableBlockFactory;
 
@@ -1691,7 +1694,12 @@ public class EsqlSession {
                 AtomicReference<Page> localRelationPage = new AtomicReference<>();
                 subPlanAndCallback = new SubPlanAndCallback(subPlans.subPlan(), result -> {
                     // The join may run on the data nodes, so its build side's data is sent along with it.
-                    LocalRelation resultWrapper = resultToPlan(subPlans.subPlan().source(), result, sendableBlockFactory(blockFactory));
+                    LocalRelation resultWrapper = resultToPlan(
+                        subPlans.subPlan().source(),
+                        result,
+                        sendableBlockFactory(blockFactory),
+                        true
+                    );
                     localRelationPage.set(resultWrapper.supplier().get());
                     subPlansResults.add(resultWrapper);
                     return HashJoin.newMainPlan(mainPlan, subPlans, resultWrapper);
@@ -1917,24 +1925,28 @@ public class EsqlSession {
     }
 
     private LocalRelation resultToPlan(Source planSource, Result result) {
-        return resultToPlan(planSource, result, blockFactory);
+        return resultToPlan(planSource, result, blockFactory, false);
     }
 
     /**
-     * Turns a sub-plan's result into a {@link LocalRelation}, building its blocks with {@code factory}.
+     * Turns a sub-plan's result into a {@link LocalRelation}, building its blocks with {@code factory}. The result pages are always
+     * checked against {@link PlannerSettings#INTERMEDIATE_LOCAL_RELATION_MAX_SIZE}. With {@code checkCopiedSize} the copied blocks are
+     * checked too: copying expands ordinal and constant blocks, and a relation sent to every data node must stay within the limit.
      */
-    private LocalRelation resultToPlan(Source planSource, Result result, BlockFactory factory) {
+    private LocalRelation resultToPlan(Source planSource, Result result, BlockFactory factory, boolean checkCopiedSize) {
         List<Attribute> schema = result.schema();
-        Block[] blocks = fromPagesBelowSize(
-            schema,
-            result.pages(),
-            factory,
-            plannerSettings.intermediateLocalRelationMaxSize(),
-            actual -> "sub-plan execution results too large ["
-                + ByteSizeValue.ofBytes(actual)
-                + "] > "
-                + plannerSettings.intermediateLocalRelationMaxSize()
-        );
+        ByteSizeValue maxSize = plannerSettings.intermediateLocalRelationMaxSize();
+        LongFunction<String> tooLarge = actual -> "sub-plan execution results too large ["
+            + ByteSizeValue.ofBytes(actual)
+            + "] > "
+            + maxSize;
+        Block[] blocks;
+        if (checkCopiedSize) {
+            blocks = fromPagesBelowSize(schema, result.pages(), factory, maxSize, tooLarge);
+        } else {
+            checkPagesBelowSize(result.pages(), maxSize, tooLarge);
+            blocks = fromPages(schema, result.pages(), factory);
+        }
         Page page = blocks.length == 0 ? new Page(0) : new Page(blocks);
         if (LOGGER.isDebugEnabled()) {
             LOGGER.debug(

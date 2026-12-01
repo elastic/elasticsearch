@@ -43,18 +43,12 @@ public class PreparedEsqlQueryRequest extends EsqlQueryRequest {
         this.analyzeOnly = analyzeOnly;
     }
 
-    private PreparedEsqlQueryRequest(EsqlQueryRequest source, EsqlStatement statement, String queryDescription) {
-        super(source);
+    private PreparedEsqlQueryRequest(EsqlQueryRequest source, EsqlStatement statement, String queryDescription, boolean analyzeOnly) {
+        // A request that stops after analysis has nothing to wait for, so it is synchronous whatever its source is
+        super(source, analyzeOnly == false && source.async());
         this.statement = statement;
         this.queryDescription = PREPARED_QUERY_PREFIX + queryDescription;
-        this.analyzeOnly = false;
-    }
-
-    private PreparedEsqlQueryRequest(EsqlQueryRequest source, boolean async, EsqlStatement statement, String queryDescription) {
-        super(source, async);
-        this.statement = statement;
-        this.queryDescription = PREPARED_QUERY_PREFIX + queryDescription;
-        this.analyzeOnly = true;
+        this.analyzeOnly = analyzeOnly;
     }
 
     /**
@@ -86,14 +80,14 @@ public class PreparedEsqlQueryRequest extends EsqlQueryRequest {
      * under the same filter, settings and pragmas as that query.
      */
     public static PreparedEsqlQueryRequest analyzeOnly(EsqlQueryRequest source, EsqlStatement statement, String queryDescription) {
-        return new PreparedEsqlQueryRequest(source, false, statement, queryDescription);
+        return new PreparedEsqlQueryRequest(source, statement, queryDescription, true);
     }
 
     /**
      * Creates a request backed by {@code statement} with all other properties copied from {@code source}.
      */
     public static PreparedEsqlQueryRequest from(EsqlQueryRequest source, EsqlStatement statement, String queryDescription) {
-        return new PreparedEsqlQueryRequest(source, statement, queryDescription);
+        return new PreparedEsqlQueryRequest(source, statement, queryDescription, false);
     }
 
     /**

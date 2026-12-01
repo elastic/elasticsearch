@@ -773,6 +773,9 @@ public class EsqlSession {
             for (QuerySettingDef<?> setting : ViewQuerySettings.SETTINGS) {
                 analysis.set(setting, null);
             }
+            // The caller's filter applies to the rows the view returns. Here it would narrow the indices the body is analyzed
+            // against, and a mistake in the body could go unnoticed.
+            analysis.filter(null);
         }
         client.execute(
             EsqlQueryAction.INSTANCE,

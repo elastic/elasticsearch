@@ -47,9 +47,7 @@ public class UnreferencedNamedSubqueryRestIT extends ESRestTestCase {
 
     @Before
     public void createTestIndex() throws IOException {
-        if (indexExists(INDEX) == false) {
-            createIndex(INDEX, null, "\"properties\": {\"k\": {\"type\": \"keyword\"}, \"n\": {\"type\": \"integer\"}}");
-        }
+        createIndex(INDEX, null, "\"properties\": {\"k\": {\"type\": \"keyword\"}, \"n\": {\"type\": \"integer\"}}");
     }
 
     public void testReferencedNamedSubqueryHasNoWarning() throws IOException {
@@ -158,6 +156,35 @@ public class UnreferencedNamedSubqueryRestIT extends ESRestTestCase {
     }
 
     /**
+     * The caller's filter applies to the rows a view returns. It must not narrow the indices that a named subquery declared by
+     * the view is analyzed against, or a mistake in it could pass, here the type conflict of {@code k} between the two indices.
+     */
+    public void testCallerFilterDoesNotReachUnreferencedNamedSubqueryInView() throws IOException {
+        String other = "unreferenced-let-other-index";
+        createIndex(other, null, "\"properties\": {\"k\": {\"type\": \"integer\"}}");
+        putView(
+            "unreferenced-let-filter-view",
+            "LET unused = (FROM " + INDEX + ", " + other + " | EVAL x = k + 1); FROM " + INDEX + " | KEEP n"
+        );
+        String filter = "\"filter\": {\"term\": {\"_index\": \"" + other + "\"}}";
+        assertQueryFails("FROM unreferenced-let-filter-view", null, "Cannot use field [k] due to ambiguities");
+        assertQueryFails("FROM unreferenced-let-filter-view", filter, "Cannot use field [k] due to ambiguities");
+    }
+
+    /**
+     * The warnings are added once the unreferenced named subqueries pass their analysis. If the query then fails, its error
+     * response carries them as well.
+     */
+    public void testWarningIsReturnedWhenTheQueryFails() {
+        ResponseException e = expectThrows(
+            ResponseException.class,
+            containsString("Unknown index [no-such-index-for-let]"),
+            () -> query("LET unused = (ROW x = 1); FROM no-such-index-for-let")
+        );
+        assertThat(letWarnings(e.getResponse()), contains("Line 1:5: LET subquery [unused] is declared but never referenced"));
+    }
+
+    /**
      * The warnings of the response, without the one about the default limit that most of these queries get.
      */
     private static List<String> letWarnings(Response response) {
@@ -165,7 +192,11 @@ public class UnreferencedNamedSubqueryRestIT extends ESRestTestCase {
     }
 
     private void assertQueryFails(String query, String message) {
-        ResponseException e = expectThrows(ResponseException.class, containsString(message), () -> query(query));
+        assertQueryFails(query, null, message);
+    }
+
+    private void assertQueryFails(String query, String extraBody, String message) {
+        ResponseException e = expectThrows(ResponseException.class, containsString(message), () -> query(query, extraBody));
         assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
     }
 

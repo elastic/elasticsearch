@@ -7,7 +7,9 @@
 
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
@@ -17,6 +19,8 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
@@ -27,6 +31,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Present;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Div;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Mul;
@@ -924,6 +929,41 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         )) {
             assertNotNull(promql, planPrometheusLayout(promql));
         }
+    }
+
+    /**
+     * Value transforms, arithmetic and {@code bool} comparisons decide at analysis, by the cluster's minimum version, whether
+     * they drop a stored {@code __name__}: with a node that predates the label container functions they keep it, as before.
+     * The translation agrees with the output they declare either way: the result reads the series' labels without the name,
+     * or the source's.
+     */
+    public void testStoredMetricNameDropFollowsTheMinimumVersion() {
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        for (TransportVersion version : List.of(old, TransportVersion.current())) {
+            boolean drops = PromqlCommand.enableTsMetaFunctions(version);
+            String series = drops ? "_timeseries$__name__" : MetadataAttribute.TIMESERIES;
+            assertThat(projectedFrom("abs(node_memory_MemTotal_bytes)", version, MetadataAttribute.TIMESERIES), equalTo(series));
+            assertThat(projectedFrom("node_memory_MemTotal_bytes > bool 1", version, MetadataAttribute.TIMESERIES), equalTo(series));
+            assertThat(
+                projectedFrom("node_memory_MemTotal_bytes > 1", version, MetadataAttribute.TIMESERIES),
+                equalTo(MetadataAttribute.TIMESERIES)
+            );
+            assertThat(
+                projectedFrom("sum by (__name__, job) (node_memory_MemTotal_bytes * 2)", version, "__name__"),
+                equalTo(drops ? "__name__" : "labels.__name__")
+            );
+        }
+    }
+
+    /** The name of the attribute the command projects as its output column {@code column}. */
+    private String projectedFrom(String promql, TransportVersion version, String column) {
+        Project project = as(planPrometheusLayout(promql, version), Project.class);
+        for (NamedExpression projection : project.projections()) {
+            if (projection.name().equals(column)) {
+                return as(Alias.unwrap(projection), Attribute.class).name();
+            }
+        }
+        throw new AssertionError("no column [" + column + "] in " + project.projections());
     }
 
     private List<String> outputNames(String promql) {

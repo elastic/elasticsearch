@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plan.logical.promql;
 
 import org.elasticsearch.common.time.DateUtils;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
@@ -27,7 +28,6 @@ import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AbsentOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountOverTime;
-import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.PresentOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.TimeSeriesAggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
@@ -51,7 +51,6 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
-import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.PackDims;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
@@ -253,6 +252,19 @@ public record TranslationContext(
             LogicalPlan plan = emitTimeSeriesAlias(intermediateResult, new NameId());
             return doTranslateFinal(plan, intermediateResult.kind().constant);
         }
+        if (dropsMetricName()) {
+            for (LogicalPlan branch : branches) {
+                // An or matches its operands without the name, keeping one series per label set: an operand outputting __name__,
+                // as by (__name__) or count_values("__name__", ...) does, may hold several, all of which Prometheus keeps.
+                if (branch.output().stream().anyMatch(attribute -> LabelMatcher.NAME.equals(mapFinite(attribute)))) {
+                    throw new VerificationException(
+                        "set operator [or] over an operand with a [{}] label is not supported at this time [{}]",
+                        LabelMatcher.NAME,
+                        branch.sourceText()
+                    );
+                }
+            }
+        }
         // Compile every branch as its own module (own step/value ids, own shifted evaluation timestamp), then link.
         var intermediateResultPlan = doTranslateUnion(
             branches.stream().map(b -> translateIntermediate(b, new NameId(), new NameId())).toList()
@@ -353,24 +365,11 @@ public record TranslationContext(
         // The attribute ids chosen here are preserved by name when the analyzer later recomputes the UnionAll output,
         // so the groupings below remain valid. The command coda projects the synthetic branch tag away.
         List<Attribute> unionOutput = VectorBinarySet.unionOutputByName(branchPlans);
-        // Without the name a branch holds several series of one label set only where it derives __name__, as
-        // count_values("__name__", ...) or label_replace into __name__ does; a selector names one metric.
-        boolean severalPerLabelSet = dropsMetricName() && derivesMetricName(cmd.promqlPlan());
-        if (severalPerLabelSet) {
-            // The dedup below compares the branch tag to a value: the union's tag must not share its id with the first branch's
-            // constant, which the optimizer would fold into the comparison.
-            unionOutput = new ArrayList<>(unionOutput);
-            for (int i = 0; i < unionOutput.size(); i++) {
-                Attribute tag = unionOutput.get(i);
-                if (tag.name().equals(cmd.branchColumnName())) {
-                    unionOutput.set(i, new ReferenceAttribute(source, null, tag.name(), tag.dataType()));
-                }
-            }
-        }
         var union = new UnionAll(source, branchPlans, unionOutput);
 
         // Left-preferring dedup: group by every column except the value and the branch tag, keep the lowest branch. Where
-        // results drop the metric name a series' labels group without it, which Prometheus' or leaves out.
+        // results drop the metric name a series' labels group without it, which Prometheus' or leaves out: translateFinal
+        // rejects an operand outputting it, so each holds one series per label set.
         var groupings = new ArrayList<Expression>();
         Attribute branchAttr = null;
         LogicalPlan plan = union;
@@ -378,8 +377,6 @@ public record TranslationContext(
             if (attr.name().equals(cmd.branchColumnName())) {
                 branchAttr = attr;
             } else if (packings.contains(attr.name())) {
-                continue;
-            } else if (dropsMetricName() && LabelMatcher.NAME.equals(mapFinite(attr))) {
                 continue;
             } else if (attr.name().equals(MetadataAttribute.TIMESERIES) && dropsMetricName()) {
                 Alias signature = new Alias(source, "$prom_sig", unset(attr, Stream.of(LabelMatcher.NAME)));
@@ -389,36 +386,8 @@ public record TranslationContext(
                 groupings.add(attr);
             }
         }
-        if (severalPerLabelSet == false) {
-            // A branch holds one series per label set, so the lowest branch holding it is its one row.
-            var order = new Order(source, branchAttr, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
-            return new TopNBy(source, plan, List.of(order), new Literal(source, 1, DataType.INTEGER), groupings);
-        }
-        // Prometheus keeps every series of the lowest branch holding a label set. The labels are packed into one key per step:
-        // a null or multivalued label would not group back onto its rows. Runs the union twice, so only where it must.
-        var keys = new ArrayList<Attribute>();
-        Attribute step = null;
-        for (Expression grouping : groupings) {
-            Attribute attribute = (Attribute) grouping;
-            if (attribute.name().equals(cmd.stepColumnName())) {
-                step = attribute;
-            } else {
-                keys.add(attribute);
-            }
-        }
-        assert step != null : "invariant: a union groups by step, got " + groupings;
-        var by = new ArrayList<Attribute>(List.of(step));
-        if (keys.isEmpty() == false) {
-            Attribute key = new ReferenceAttribute(source, null, "$prom_key", DataType.KEYWORD);
-            plan = new PackDims(source, plan, keys, key);
-            by.add(key);
-        }
-        Alias lowest = new Alias(source, "$prom_branch", new Min(source, branchAttr));
-        var aggregates = new ArrayList<NamedExpression>(by.size() + 1);
-        aggregates.add(lowest);
-        aggregates.addAll(by);
-        plan = new InlineStats(source, new Aggregate(source, plan, new ArrayList<>(by), aggregates));
-        return new Filter(source, plan, new Equals(source, branchAttr, lowest.toAttribute()));
+        var order = new Order(source, branchAttr, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
+        return new TopNBy(source, plan, List.of(order), new Literal(source, 1, DataType.INTEGER), groupings);
     }
 
     /**
@@ -893,14 +862,6 @@ public record TranslationContext(
         aggregates.add(step);
         aggregates.addAll(keys);
         return aggregates;
-    }
-
-    /** Whether {@code plan} derives a {@code __name__} label: a count_values or relabel writing it. */
-    private static boolean derivesMetricName(LogicalPlan plan) {
-        return plan.anyMatch(
-            node -> node instanceof CountValuesAggregate countValues && LabelMatcher.NAME.equals(mapFinite(countValues.valueLabel()))
-                || node instanceof MetadataManipulationFunction relabel && LabelMatcher.NAME.equals(mapFinite(relabel.destination()))
-        );
     }
 
     /** Flattens a left-associative top-level {@code or} chain into branches; branch 0 has the highest precedence. */

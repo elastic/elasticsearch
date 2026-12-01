@@ -23,6 +23,7 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
@@ -735,10 +736,60 @@ public class IntoPageWriterTests extends ComputeTestCase {
         );
     }
 
+    public void testMissingNameMatchingTimeSeriesTemplateWithADimensionInADynamicTemplateIsNotEligible() throws IOException {
+        assertTemplateDestinationRejected(
+            Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES),
+            """
+                {"dynamic_templates":[{"labels":{"path_match":"labels.*","mapping":{"type":"keyword","time_series_dimension":true}}}],
+                 "properties":{"host":{"type":"keyword","time_series_dimension":true}}}""",
+            "INTO [metrics-logs-123] does not support indices that route from _source"
+        );
+    }
+
+    public void testMissingNameMatchingTimeSeriesTemplateWithTheDimensionsStrategyDisabledIsNotEligible() throws IOException {
+        assertTemplateDestinationRejected(
+            Settings.builder()
+                .put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES)
+                .put(IndexMetadata.INDEX_DIMENSIONS_TSID_STRATEGY_ENABLED.getKey(), false),
+            """
+                {"properties":{"host":{"type":"keyword","time_series_dimension":true}}}""",
+            "INTO [metrics-logs-123] does not support indices that route from _source"
+        );
+    }
+
+    public void testMissingNameMatchingTimeSeriesTemplateWithADynamicTemplateThatMapsNoDimensionIsEligible() throws IOException {
+        ComposableIndexTemplate template = ComposableIndexTemplate.builder()
+            .indexPatterns(List.of("metrics-*"))
+            .template(
+                Template.builder()
+                    .settings(Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES))
+                    .mappings(CompressedXContent.fromJSON("""
+                        {"dynamic_templates":[{"labels":{"path_match":"labels.*","mapping":{"type":"keyword"}}}],
+                         "properties":{"host":{"type":"keyword","time_series_dimension":true}}}"""))
+            )
+            .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+            .build();
+        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).put("my-template", template).build();
+        assertPreBuilt(project, "metrics-logs-123", true);
+    }
+
     public void testNodeAcceptsMissingNameMatchingEligibleTemplate() {
         ComposableIndexTemplate template = ComposableIndexTemplate.builder().indexPatterns(List.of("metrics-*")).build();
         ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).put("my-template", template).build();
         IntoPageWriter.Factory.requireBatchDestinationUnchanged(true, project, "metrics-logs-123");
+    }
+
+    private static void assertTemplateDestinationRejected(Settings.Builder settings, String mappings, String message) throws IOException {
+        ComposableIndexTemplate template = ComposableIndexTemplate.builder()
+            .indexPatterns(List.of("metrics-*"))
+            .template(Template.builder().settings(settings).mappings(CompressedXContent.fromJSON(mappings)))
+            .build();
+        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).put("my-template", template).build();
+        expectThrows(
+            ElasticsearchStatusException.class,
+            equalTo(message),
+            () -> IntoPageWriter.Factory.requireBatchDestination(true, project, "metrics-logs-123")
+        );
     }
 
     private static void assertTemplateDestinationRejected(Settings.Builder settings, String message) {

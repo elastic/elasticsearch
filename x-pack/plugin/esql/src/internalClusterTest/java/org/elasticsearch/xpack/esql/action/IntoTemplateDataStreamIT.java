@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
@@ -90,6 +91,24 @@ public class IntoTemplateDataStreamIT extends AbstractEsqlIntegTestCase {
         try (EsqlQueryResponse response = run("FROM " + TIME_SERIES_DATA_STREAM + " | STATS hosts = COUNT_DISTINCT(host)")) {
             assertThat(getValuesList(response), equalTo(List.of(List.of(2L))));
         }
+    }
+
+    public void testTemplateWithADimensionInADynamicTemplateIsRefusedWithoutCreatingTheDataStream() throws IOException {
+        putDataStreamTemplate(TIME_SERIES_DATA_STREAM, Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES), """
+            {
+              "dynamic_templates":[{"labels":{"path_match":"labels.*","mapping":{"type":"keyword","time_series_dimension":true}}}],
+              "properties":{
+                "@timestamp":{"type":"date"},
+                "host":{"type":"keyword","time_series_dimension":true},
+                "cpu":{"type":"double","time_series_metric":"gauge"}}}""");
+
+        expectThrows(
+            ElasticsearchStatusException.class,
+            equalTo("INTO [" + TIME_SERIES_DATA_STREAM + "] does not support indices that route from _source"),
+            () -> run(Strings.format("ROW @timestamp = NOW(), host = \"a\", cpu = 0.5 | INTO %s", TIME_SERIES_DATA_STREAM)).close()
+        );
+
+        assertFalse(indexExists(TIME_SERIES_DATA_STREAM));
     }
 
     private static void putDataStreamTemplate(String name, Settings.Builder settings, String mappings) throws IOException {

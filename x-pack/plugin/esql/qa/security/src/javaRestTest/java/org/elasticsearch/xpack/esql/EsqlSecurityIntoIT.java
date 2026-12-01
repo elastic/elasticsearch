@@ -311,10 +311,10 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
         assertThat(
             reason,
             equalTo(
-                "action [indices:admin/auto_create] is unauthorized for user ["
+                "INTO [into-templated-denied] failed: action [indices:admin/auto_create] is unauthorized for user [test-admin] run as ["
                     + CREATE_DOC_TEMPLATED_USER
-                    + "] on [into-templated-denied]: "
-                    + "INTO creates the destination from an index template, which needs the privilege to create an index"
+                    + "] with effective roles [into_create_doc_templated] on indices [into-templated-denied], "
+                    + "this action is granted by the index privileges [auto_configure,create_index,manage,all]"
             )
         );
         assertFalse("nothing was created", indexExists("into-templated-denied"));

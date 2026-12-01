@@ -17,6 +17,7 @@ import org.elasticsearch.action.bulk.ShardBatchIndexer;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.search.ShardSearchFailure;
+import org.elasticsearch.action.support.AutoCreateIndex;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
@@ -44,6 +45,7 @@ import org.elasticsearch.compute.operator.PlanTimeProfile;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.mapper.IndexModeFieldMapper;
@@ -308,6 +310,7 @@ public class EsqlSession {
     private final EsqlParser parser;
     private final PreAnalyzer preAnalyzer;
     private final IntoDestinationAuthorizer intoDestinationAuthorizer;
+    private final AutoCreateIndex autoCreateIndex;
     private final Verifier verifier;
     private final Metrics metrics;
     private final EsqlFunctionRegistry functionRegistry;
@@ -498,6 +501,7 @@ public class EsqlSession {
         this.localNodeName = services.clusterService().getNodeName();
         this.clusterUuid = resolveClusterUuid(services.clusterService());
         this.intoDestinationAuthorizer = IntoDestinationAuthorizer.create(services.client(), threadPool.executor(ThreadPool.Names.SEARCH));
+        this.autoCreateIndex = services.autoCreateIndex();
         this.projectMetadata = projectMetadata;
         this.ipLocationService = services.ipLocationService();
     }
@@ -2107,6 +2111,7 @@ public class EsqlSession {
                     // filter, and a ROW source needs no index privilege that would stop the caller first.
                     authorizeIntoDestinations(
                         intoDestinationAuthorizer,
+                        autoCreateIndex,
                         scopeIndexPatternsInViews(rewritten, unmappedResolution, viewSettings),
                         projectMetadata,
                         configuration.explainOnly() == false,
@@ -3812,10 +3817,10 @@ public class EsqlSession {
      * allowed to write to each of them. Fails with the denial a bulk would give otherwise. Nothing about a destination is reported
      * before this, so a caller who may not write cannot tell whether it exists.
      * <p>
-     * A destination that does not exist is an error, unless a composable index template matches it and does not forbid auto creation: the
-     * first bulk then creates it, and the caller is also authorized to create it. Only a caller who was authorized is told that it does
-     * not exist. These requirements apply only when {@code writes} is set; without it the destination does not need to exist, nothing is
-     * created, and the caller is only authorized to write.
+     * A destination that does not exist is an error, unless a composable index template matches it and a bulk would create it, which
+     * the cluster decides as it does for the bulk: the first bulk then creates it, and is the one to check that the caller may. Only a
+     * caller who was authorized is told that it does not exist. These requirements apply only when {@code writes} is set; without it
+     * the destination does not need to exist, nothing is created, and the caller is only authorized to write.
      * <p>
      * Date math is resolved here, once, and the resolved name replaces the typed one in the plan. The authorization, the planning
      * checks and the writer, on whichever node it runs, then all see one name, instead of each resolving the expression again and
@@ -3824,6 +3829,7 @@ public class EsqlSession {
     // visible for testing
     static void authorizeIntoDestinations(
         IntoDestinationAuthorizer authorizer,
+        AutoCreateIndex autoCreateIndex,
         LogicalPlan parsed,
         ProjectMetadata project,
         boolean writes,
@@ -3840,22 +3846,36 @@ public class EsqlSession {
         );
         String target = resolved.collect(Into.class).getFirst().destination();
         IndexAbstraction abstraction = project.getIndicesLookup().get(target);
-        // A view or a dataset is not created over whatever template matches its name, so only a name that is absent can be created.
-        // TODO: the cluster setting action.auto_create_index is not consulted. When it forbids the destination, a template that does not
-        // forbid it itself is let through here, and the first bulk fails.
-        boolean creates = writes && abstraction == null && matchedTemplateAllowsAutoCreate(project, target);
-        authorizer.authorize(target, creates, listener.map(ignored -> {
-            if (writes && creates == false && isWritableDestination(abstraction) == false) {
+        // Nothing but the authorization comes before this, and templates are only looked at once it has succeeded
+        authorizer.authorize(target, listener.map(ignored -> {
+            if (writes
+                && isWritableDestination(abstraction) == false
+                && isCreatedFromTemplate(autoCreateIndex, project, target, abstraction) == false) {
                 throw new ElasticsearchStatusException("INTO destination [{}] does not exist", RestStatus.NOT_FOUND, target);
             }
             return resolved;
         }));
     }
 
-    /** Whether a composable template matches {@code target} and does not forbid that a bulk creates it, as the bulk itself checks. */
-    private static boolean matchedTemplateAllowsAutoCreate(ProjectMetadata project, String target) {
-        String name = MetadataIndexTemplateService.findV2Template(project, target, false);
-        return name != null && project.templatesV2().get(name).getAllowAutoCreate() != Boolean.FALSE;
+    /**
+     * Whether the first bulk creates the missing {@code target} from a composable template that matches it, as {@link AutoCreateIndex}
+     * decides for the bulk itself. A view or a dataset is not created over, whatever template matches its name.
+     */
+    private static boolean isCreatedFromTemplate(
+        AutoCreateIndex autoCreateIndex,
+        ProjectMetadata project,
+        String target,
+        @Nullable IndexAbstraction abstraction
+    ) {
+        if (abstraction != null || MetadataIndexTemplateService.findV2Template(project, target, false) == null) {
+            return false;
+        }
+        try {
+            return autoCreateIndex.shouldAutoCreate(target, project);
+        } catch (IndexNotFoundException forbidden) {
+            // The template, or the cluster setting action.auto_create_index, forbids creating it
+            return false;
+        }
     }
 
     /**

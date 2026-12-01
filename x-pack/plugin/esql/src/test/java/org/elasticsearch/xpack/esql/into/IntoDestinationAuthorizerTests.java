@@ -21,26 +21,14 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
-import org.elasticsearch.xpack.core.security.action.user.HasPrivilegesAction;
-import org.elasticsearch.xpack.core.security.action.user.HasPrivilegesRequest;
-import org.elasticsearch.xpack.core.security.action.user.HasPrivilegesResponse;
-import org.elasticsearch.xpack.core.security.authc.AuthenticationTestHelper;
-import org.elasticsearch.xpack.core.security.authz.RoleDescriptor.IndicesPrivileges;
-import org.elasticsearch.xpack.core.security.authz.permission.ResourcePrivileges;
-import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.esql.action.EsqlIntoDestinationAction;
 import org.junit.After;
 import org.junit.Before;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executor;
-import java.util.concurrent.atomic.AtomicInteger;
 
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.singleValue;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
@@ -88,102 +76,9 @@ public class IntoDestinationAuthorizerTests extends ESTestCase {
         }
     }
 
-    public void testWritingToAnExistingDestinationDoesNotAskForTheCreationPrivilege() throws Exception {
-        RecordingClient client = new RecordingClient(threadPool, null);
-        authenticateAs("alice");
-        authorize(client, "dest", false).actionGet();
-
-        assertThat(client.actions, equalTo(List.of(EsqlIntoDestinationAction.NAME)));
-    }
-
-    public void testCreatingTheDestinationAsksForTheCreationPrivilegeOfTheCaller() throws Exception {
-        RecordingClient client = new RecordingClient(threadPool, null);
-        authenticateAs("alice");
-        authorize(client, "dest", true).actionGet();
-
-        assertThat(client.actions, equalTo(List.of(EsqlIntoDestinationAction.NAME, HasPrivilegesAction.NAME)));
-        HasPrivilegesRequest request = (HasPrivilegesRequest) client.requests.get(1);
-        assertThat(request.username(), equalTo("alice"));
-        IndicesPrivileges privileges = singleValue(List.of(request.indexPrivileges()));
-        assertThat(privileges.getIndices(), equalTo(new String[] { "dest" }));
-        assertThat(privileges.getPrivileges(), equalTo(new String[] { "create_index", "auto_configure" }));
-    }
-
-    public void testAutoConfigureAloneIsEnoughToCreateTheDestination() throws Exception {
-        RecordingClient client = new RecordingClient(threadPool, null);
-        client.grantedPrivilege = "auto_configure";
-        authenticateAs("alice");
-
-        authorize(client, "dest", true).actionGet();
-    }
-
-    public void testBothDecisionsAreDeliveredOnTheExecutorWhenTheCreationPrivilegeIsGranted() throws Exception {
-        authenticateAs("alice");
-        AtomicInteger deliveries = new AtomicInteger();
-
-        authorizeCountingDeliveries(new RecordingClient(threadPool, null), deliveries).actionGet();
-
-        assertThat(deliveries.get(), equalTo(2));
-    }
-
-    public void testBothDecisionsAreDeliveredOnTheExecutorWhenTheCreationPrivilegeIsMissing() throws Exception {
-        authenticateAs("alice");
-        AtomicInteger deliveries = new AtomicInteger();
-        RecordingClient client = new RecordingClient(threadPool, null);
-        client.grantedPrivilege = null;
-
-        ElasticsearchSecurityException e = expectThrows(
-            ElasticsearchSecurityException.class,
-            equalTo(
-                "action [indices:admin/auto_create] is unauthorized for user [alice] on [dest]: "
-                    + "INTO creates the destination from an index template, which needs the privilege to create an index"
-            ),
-            authorizeCountingDeliveries(client, deliveries)::actionGet
-        );
-
-        assertThat(e.status(), equalTo(RestStatus.FORBIDDEN));
-        assertThat(deliveries.get(), equalTo(2));
-    }
-
-    public void testCreationPrivilegeIsNotAskedForACallerWhoMayNotWrite() throws Exception {
-        ElasticsearchSecurityException denial = new ElasticsearchSecurityException("denied", RestStatus.FORBIDDEN);
-        RecordingClient client = new RecordingClient(threadPool, denial);
-        authenticateAs("alice");
-
-        ExecutionException e = expectThrows(ExecutionException.class, authorize(client, "dest", true)::get);
-        // A caller who may not write must not learn whether the destination exists, which asking about its creation would tell
-        assertThat(e.getCause(), sameInstance(denial));
-        assertThat(client.actions, equalTo(List.of(EsqlIntoDestinationAction.NAME)));
-    }
-
-    public void testCreationPrivilegeIsNotAskedForARequestWithoutAuthentication() {
-        RecordingClient client = new RecordingClient(threadPool, null);
-        authorize(client, "dest", true).actionGet();
-
-        assertThat(client.actions, equalTo(List.of(EsqlIntoDestinationAction.NAME)));
-    }
-
-    private void authenticateAs(String username) throws IOException {
-        AuthenticationTestHelper.builder().user(new User(username)).build(false).writeToContext(threadPool.getThreadContext());
-    }
-
     private static PlainActionFuture<Void> authorize(RecordingClient client, String destination) {
-        return authorize(client, destination, false);
-    }
-
-    private static PlainActionFuture<Void> authorize(RecordingClient client, String destination, boolean creates) {
         PlainActionFuture<Void> future = new PlainActionFuture<>();
-        IntoDestinationAuthorizer.create(client, EsExecutors.DIRECT_EXECUTOR_SERVICE).authorize(destination, creates, future);
-        return future;
-    }
-
-    private static PlainActionFuture<Void> authorizeCountingDeliveries(RecordingClient client, AtomicInteger deliveries) {
-        Executor counting = task -> {
-            deliveries.incrementAndGet();
-            task.run();
-        };
-        PlainActionFuture<Void> future = new PlainActionFuture<>();
-        IntoDestinationAuthorizer.create(client, counting).authorize("dest", true, future);
+        IntoDestinationAuthorizer.create(client, EsExecutors.DIRECT_EXECUTOR_SERVICE).authorize(destination, future);
         return future;
     }
 
@@ -193,8 +88,6 @@ public class IntoDestinationAuthorizerTests extends ESTestCase {
         final List<ActionRequest> requests = new ArrayList<>();
         @Nullable
         private final Exception failure;
-        @Nullable
-        String grantedPrivilege = "create_index";
 
         RecordingClient(ThreadPool threadPool, @Nullable Exception failure) {
             super(threadPool);
@@ -211,16 +104,6 @@ public class IntoDestinationAuthorizerTests extends ESTestCase {
             requests.add(request);
             if (failure != null) {
                 listener.onFailure(failure);
-            } else if (action == HasPrivilegesAction.INSTANCE) {
-                HasPrivilegesRequest has = (HasPrivilegesRequest) request;
-                @SuppressWarnings("unchecked")
-                ActionListener<HasPrivilegesResponse> answer = (ActionListener<HasPrivilegesResponse>) listener;
-                // As the API answers: for each privilege that was asked, whether the caller has it, so a caller with one of them has
-                // a complete match for none of the requests that ask for both
-                ResourcePrivileges.Builder resource = ResourcePrivileges.builder(has.indexPrivileges()[0].getIndices()[0]);
-                resource.addPrivilege("create_index", "create_index".equals(grantedPrivilege));
-                resource.addPrivilege("auto_configure", "auto_configure".equals(grantedPrivilege));
-                answer.onResponse(new HasPrivilegesResponse(has.username(), false, Map.of(), List.of(resource.build()), Map.of()));
             } else {
                 super.doExecute(action, request, listener);
             }

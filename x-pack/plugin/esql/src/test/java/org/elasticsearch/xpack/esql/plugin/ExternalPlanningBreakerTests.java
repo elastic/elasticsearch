@@ -669,6 +669,7 @@ public class ExternalPlanningBreakerTests extends ESTestCase {
             null,
             mock(PlannerSettings.Holder.class),
             null,
+            null,
             null
         );
         return new ComputeService(

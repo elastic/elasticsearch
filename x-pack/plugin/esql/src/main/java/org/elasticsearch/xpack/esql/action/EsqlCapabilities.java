@@ -1242,6 +1242,11 @@ public class EsqlCapabilities {
         JOIN_ON_SUBQUERY(Build.current().isSnapshot()),
 
         /**
+         * {@code INNER JOIN} on a subquery, as in {@code FROM a | INNER JOIN (FROM b | ...) ON key}.
+         */
+        INNER_JOIN_ON_SUBQUERY(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
          */
         LOOKUP_JOIN_TEXT(JOIN_LOOKUP_V12.isEnabled()),

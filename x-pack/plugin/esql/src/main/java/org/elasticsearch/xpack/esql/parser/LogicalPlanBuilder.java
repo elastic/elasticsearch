@@ -121,6 +121,7 @@ import org.elasticsearch.xpack.esql.plan.logical.inference.InferencePlan;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinType;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
@@ -1431,8 +1432,12 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             throw new ParsingException(source, "JOIN is in preview and only available in SNAPSHOT build");
         }
 
-        if (ctx.type.getType() == EsqlBaseParser.DEV_JOIN_LEFT && ctx.subqueryJoinTarget() != null) {
-            return leftOuterSubqueryJoin(source, ctx.subqueryJoinTarget(), ctx.joinCondition());
+        if (ctx.subqueryJoinTarget() != null) {
+            return switch (ctx.type.getType()) {
+                case EsqlBaseParser.DEV_JOIN_LEFT -> subqueryJoin(source, JoinTypes.LEFT, ctx.subqueryJoinTarget(), ctx.joinCondition());
+                case EsqlBaseParser.DEV_JOIN_INNER -> subqueryJoin(source, JoinTypes.INNER, ctx.subqueryJoinTarget(), ctx.joinCondition());
+                default -> throw new AssertionError("the grammar has no [" + ctx.type.getText() + " JOIN] on a subquery");
+            };
         }
 
         if (ctx.type.getType() != EsqlBaseParser.JOIN_LOOKUP) {
@@ -1484,17 +1489,20 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
     }
 
     /**
-     * Builds {@code LEFT OUTER JOIN (subquery) ON field1, field2}. Each field names a column on both sides.
+     * Builds {@code LEFT OUTER JOIN (subquery) ON field1, field2} or {@code INNER JOIN (subquery) ON field1, field2}. Each field
+     * names a column on both sides.
      */
-    private PlanFactory leftOuterSubqueryJoin(
+    private PlanFactory subqueryJoin(
         Source source,
+        JoinType type,
         EsqlBaseParser.SubqueryJoinTargetContext target,
         EsqlBaseParser.JoinConditionContext condition
     ) {
         if (target.subquery() == null) {
             throw new ParsingException(
                 source(target),
-                "LEFT OUTER JOIN requires a subquery, found [{}]; use [(FROM {})] instead",
+                "{} JOIN requires a subquery, found [{}]; use [(FROM {})] instead",
+                type.joinName(),
                 target.getText(),
                 target.getText()
             );
@@ -1511,7 +1519,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
         }
         List<Attribute> joinFields = processFieldBasedJoin(expressions).joinFields();
         LogicalPlan subquery = visitSubquery(target.subquery());
-        return p -> new SubqueryJoin(source, p, subquery, new JoinConfig(JoinTypes.LEFT, joinFields, joinFields, null));
+        return p -> new SubqueryJoin(source, p, subquery, new JoinConfig(type, joinFields, joinFields, null));
     }
 
     private record JoinInfo(List<Attribute> joinFields, List<Expression> joinExpressions) {}

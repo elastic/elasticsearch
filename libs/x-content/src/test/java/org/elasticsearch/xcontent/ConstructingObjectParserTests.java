@@ -20,6 +20,7 @@ import org.hamcrest.Matcher;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BiConsumer;
 
@@ -591,6 +592,34 @@ public class ConstructingObjectParserTests extends ESTestCase {
         );
     }
 
+    /**
+     * Each ordered field must retain its own callback while construction is deferred.
+     */
+    public void testAllOrderedModeCallbacksBeforeConstruction() throws IOException {
+        try (XContentParser parser = createParser(JsonXContent.jsonXContent, """
+            {
+              "named": [{ "b": {} }, { "a": {} }],
+              "named_in_constructor": [{ "c": {} }]
+            }""")) {
+            NamedObjectHolder holder = NamedObjectHolder.PARSER.apply(parser, null);
+            assertEquals(List.of("named", "named_in_constructor"), holder.orderedFields);
+        }
+    }
+
+    /**
+     * Callbacks for fields parsed after construction must still run immediately.
+     */
+    public void testOrderedModeCallbacksAfterConstruction() throws IOException {
+        try (XContentParser parser = createParser(JsonXContent.jsonXContent, """
+            {
+              "named_in_constructor": [{ "c": {} }],
+              "named": [{ "b": {} }, { "a": {} }]
+            }""")) {
+            NamedObjectHolder holder = NamedObjectHolder.PARSER.apply(parser, null);
+            assertEquals(List.of("named_in_constructor", "named"), holder.orderedFields);
+        }
+    }
+
     static class NamedObjectHolder {
         @SuppressWarnings("unchecked")
         public static final ConstructingObjectParser<NamedObjectHolder, Void> PARSER = new ConstructingObjectParser<>(
@@ -601,7 +630,7 @@ public class ConstructingObjectParserTests extends ESTestCase {
             PARSER.declareNamedObjects(
                 ConstructingObjectParser.constructorArg(),
                 NamedObject.PARSER,
-                NamedObjectHolder::keepNamedInOrder,
+                NamedObjectHolder::keepNamedInConstructorInOrder,
                 new ParseField("named_in_constructor")
             );
             PARSER.declareNamedObjects(
@@ -615,6 +644,7 @@ public class ConstructingObjectParserTests extends ESTestCase {
         private List<NamedObject> named;
         private List<NamedObject> namedInConstructor;
         private boolean namedSuppliedInOrder = false;
+        private final List<String> orderedFields = new ArrayList<>();
 
         NamedObjectHolder(List<NamedObject> namedInConstructor) {
             this.namedInConstructor = namedInConstructor;
@@ -626,6 +656,12 @@ public class ConstructingObjectParserTests extends ESTestCase {
 
         public void keepNamedInOrder() {
             namedSuppliedInOrder = true;
+            orderedFields.add("named");
+        }
+
+        private void keepNamedInConstructorInOrder() {
+            namedSuppliedInOrder = true;
+            orderedFields.add("named_in_constructor");
         }
     }
 

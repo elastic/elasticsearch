@@ -725,7 +725,7 @@ public record TranslationContext(
     public Expression labels(IntermediateResult table) {
         Source source = cmd.source();
         Set<String> finest = table.schema().finestSkip();
-        Expression labels = finest == null ? Literal.keyword(source, "{}") : table.packed(finest);
+        Expression labels = finest == null ? Literal.keyword(source, "{}") : packed(table, finest);
         for (String label : table.schema().labels()) {
             Attribute column = table.label(label);
             Expression value = column == null ? new Literal(source, null, DataType.KEYWORD)
@@ -799,7 +799,7 @@ public record TranslationContext(
             skips.add(promoted);
         }
         Set<String> finest = finestFirst(skips).getFirst();
-        columns.add(new Alias(source, mapOpen(finest), unset(labels, finest.stream())));
+        columns.add(new Alias(source, packingName(finest), unset(labels, finest.stream())));
         for (String label : wanted.labels()) {
             columns.add(
                 new Alias(source, label, new TimeSeriesMetadataPath(source, labels, Literal.keyword(source, labelName(label)), roots))

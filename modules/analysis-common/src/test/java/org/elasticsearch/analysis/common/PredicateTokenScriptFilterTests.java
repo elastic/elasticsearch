@@ -90,7 +90,7 @@ public class PredicateTokenScriptFilterTests extends ESTokenStreamTestCase {
             new StablePluginsRegistry()
         );
 
-        IndexAnalyzers analyzers = module.getAnalysisRegistry().build(IndexCreationContext.CREATE_INDEX, idxSettings);
+        IndexAnalyzers analyzers = closeBeforeLeakCheck(module.getAnalysisRegistry().build(IndexCreationContext.CREATE_INDEX, idxSettings));
 
         try (NamedAnalyzer analyzer = analyzers.get("myAnalyzer")) {
             assertNotNull(analyzer);

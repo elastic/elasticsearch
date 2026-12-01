@@ -76,7 +76,7 @@ public class AnalysisModuleTests extends ESTestCase {
 
     public IndexAnalyzers getIndexAnalyzers(AnalysisRegistry registry, Settings settings) throws IOException {
         IndexSettings idxSettings = IndexSettingsModule.newIndexSettings("test", settings);
-        return registry.build(IndexCreationContext.CREATE_INDEX, idxSettings);
+        return closeBeforeLeakCheck(registry.build(IndexCreationContext.CREATE_INDEX, idxSettings));
     }
 
     public AnalysisRegistry getNewRegistry(Settings settings) {

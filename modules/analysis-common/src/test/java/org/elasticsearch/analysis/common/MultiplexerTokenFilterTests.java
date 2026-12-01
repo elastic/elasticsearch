@@ -45,11 +45,13 @@ public class MultiplexerTokenFilterTests extends ESTokenStreamTestCase {
             .build();
         IndexSettings idxSettings = IndexSettingsModule.newIndexSettings("index", indexSettings);
 
-        IndexAnalyzers indexAnalyzers = new AnalysisModule(
-            TestEnvironment.newEnvironment(settings),
-            Collections.singletonList(new CommonAnalysisPlugin()),
-            new StablePluginsRegistry()
-        ).getAnalysisRegistry().build(IndexCreationContext.CREATE_INDEX, idxSettings);
+        IndexAnalyzers indexAnalyzers = closeBeforeLeakCheck(
+            new AnalysisModule(
+                TestEnvironment.newEnvironment(settings),
+                Collections.singletonList(new CommonAnalysisPlugin()),
+                new StablePluginsRegistry()
+            ).getAnalysisRegistry().build(IndexCreationContext.CREATE_INDEX, idxSettings)
+        );
 
         try (NamedAnalyzer analyzer = indexAnalyzers.get("myAnalyzer")) {
             assertNotNull(analyzer);
@@ -80,11 +82,13 @@ public class MultiplexerTokenFilterTests extends ESTokenStreamTestCase {
             .build();
         IndexSettings idxSettings = IndexSettingsModule.newIndexSettings("index", indexSettings);
 
-        IndexAnalyzers indexAnalyzers = new AnalysisModule(
-            TestEnvironment.newEnvironment(settings),
-            Collections.singletonList(new CommonAnalysisPlugin()),
-            new StablePluginsRegistry()
-        ).getAnalysisRegistry().build(IndexCreationContext.CREATE_INDEX, idxSettings);
+        IndexAnalyzers indexAnalyzers = closeBeforeLeakCheck(
+            new AnalysisModule(
+                TestEnvironment.newEnvironment(settings),
+                Collections.singletonList(new CommonAnalysisPlugin()),
+                new StablePluginsRegistry()
+            ).getAnalysisRegistry().build(IndexCreationContext.CREATE_INDEX, idxSettings)
+        );
 
         try (NamedAnalyzer analyzer = indexAnalyzers.get("myAnalyzer")) {
             assertNotNull(analyzer);
@@ -125,10 +129,12 @@ public class MultiplexerTokenFilterTests extends ESTokenStreamTestCase {
     }
 
     private static IndexAnalyzers buildAnalyzers(Settings settings, IndexSettings idxSettings) throws IOException {
-        return new AnalysisModule(
-            TestEnvironment.newEnvironment(settings),
-            Collections.singletonList(new CommonAnalysisPlugin()),
-            new StablePluginsRegistry()
-        ).getAnalysisRegistry().build(IndexCreationContext.CREATE_INDEX, idxSettings);
+        return closeBeforeLeakCheck(
+            new AnalysisModule(
+                TestEnvironment.newEnvironment(settings),
+                Collections.singletonList(new CommonAnalysisPlugin()),
+                new StablePluginsRegistry()
+            ).getAnalysisRegistry().build(IndexCreationContext.CREATE_INDEX, idxSettings)
+        );
     }
 }

@@ -741,7 +741,7 @@ public class IndicesServiceTests extends ESSingleNodeTestCase {
             .numberOfShards(1)
             .numberOfReplicas(0)
             .build();
-        MapperService mapperService = indicesService.createIndexMapperServiceForValidation(indexMetadata);
+        MapperService mapperService = closeBeforeLeakCheck(indicesService.createIndexMapperServiceForValidation(indexMetadata));
         assertNotNull(mapperService.parserContext().typeParser("fake-mapper"));
         Similarity sim = mapperService.parserContext().getSimilarity("test").get();
         assertThat(sim, instanceOf(NonNegativeScoresSimilarity.class));
@@ -1084,7 +1084,9 @@ public class IndicesServiceTests extends ESSingleNodeTestCase {
         DocumentMapper existingDocumentMapper = indexService.mapperService().documentMapper();
         assertNotNull(existingDocumentMapper);
         // Create the mapper service with the same index metadata that we used to update the mapping to ensure the document mapper is reused
-        DocumentMapper temporaryDocumentMapper = indicesService.createIndexMapperServiceForValidation(newIndexMetadata).documentMapper();
+        DocumentMapper temporaryDocumentMapper = closeBeforeLeakCheck(
+            indicesService.createIndexMapperServiceForValidation(newIndexMetadata)
+        ).documentMapper();
         assertNotNull(temporaryDocumentMapper);
         assertSame(existingDocumentMapper, temporaryDocumentMapper);
     }
@@ -1119,8 +1121,9 @@ public class IndicesServiceTests extends ESSingleNodeTestCase {
         DocumentMapper existingDocumentMapper = indexService.mapperService().documentMapper();
         assertNotNull(existingDocumentMapper);
         // Create the mapper service with the initial index metadata to ensure the document mapper is NOT reused as the mapping is different
-        DocumentMapper temporaryDocumentMapper = indicesService.createIndexMapperServiceForValidation(initialIndexMetadata)
-            .documentMapper();
+        DocumentMapper temporaryDocumentMapper = closeBeforeLeakCheck(
+            indicesService.createIndexMapperServiceForValidation(initialIndexMetadata)
+        ).documentMapper();
         assertNull(temporaryDocumentMapper);
     }
 

@@ -116,6 +116,7 @@ import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.CheckedRunnable;
+import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.core.PathUtilsForTesting;
 import org.elasticsearch.core.RefCounted;
@@ -188,6 +189,7 @@ import org.junit.rules.TestRule;
 import org.junit.rules.TestWatcher;
 import org.junit.runner.RunWith;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.annotation.ElementType;
@@ -665,7 +667,13 @@ public abstract class ESTestCase extends LuceneTestCase {
     }
 
     @AfterClass
-    public static void assertNoSuiteLeaks() {
+    public static void assertNoSuiteLeaks() throws IOException {
+        List<Closeable> toClose;
+        synchronized (closeAfterSuiteBeforeLeakCheck) {
+            toClose = new ArrayList<>(closeAfterSuiteBeforeLeakCheck);
+            closeAfterSuiteBeforeLeakCheck.clear();
+        }
+        IOUtils.close(toClose);
         suiteLeakWindow.assertNoLeaks();
     }
 
@@ -714,6 +722,7 @@ public abstract class ESTestCase extends LuceneTestCase {
             // before() never ran (e.g. setUp() threw AssumptionViolatedException before @Before executed)
             return;
         }
+        closeTestResources();
         // Poll briefly to let any in-flight ref-count decrements (e.g. respondAndRelease finally blocks
         // running on a search thread) finish before asserting, since those can race with the test thread.
         long deadline = System.nanoTime() + 500_000_000L;
@@ -721,6 +730,48 @@ public abstract class ESTestCase extends LuceneTestCase {
             Thread.sleep(5);
         }
         testLeakWindow.assertNoLeaks();
+    }
+
+    /**
+     * For a fixture created lazily in the first test's {@code @Before} that outlives that test: leak trackers created so far no longer
+     * count against the per-test check. The suite-level check still covers them, so the fixture must be closed by the end of the suite.
+     */
+    protected final void excludeLeakTrackersCreatedSoFarFromTestWindow() {
+        testLeakWindow = LeakTracker.newWindow();
+    }
+
+    private static final List<Closeable> closeAfterTest = Collections.synchronizedList(new ArrayList<>());
+    private static final List<Closeable> closeAfterSuiteBeforeLeakCheck = Collections.synchronizedList(new ArrayList<>());
+    private static volatile boolean testRunning = false;
+
+    @Before
+    public final void markTestRunning() {
+        testRunning = true;
+    }
+
+    /**
+     * Closes {@code resource} when the current test ends, before the leak check (Lucene's closeAfterTest runs after it), or when the
+     * suite ends if called outside a test (e.g. from a {@code @BeforeClass}). For resources that static test helpers create and cannot
+     * return ownership of.
+     */
+    public static <T extends Closeable> T closeBeforeLeakCheck(T resource) {
+        if (testRunning) {
+            closeAfterTest.add(resource);
+            return resource;
+        }
+        closeAfterSuiteBeforeLeakCheck.add(resource);
+        return resource;
+    }
+
+    // Called from verifyNoOutstandingLeakTrackerLeaks() rather than being its own @After, so it cannot run after the leak check.
+    private void closeTestResources() throws IOException {
+        testRunning = false;
+        List<Closeable> toClose;
+        synchronized (closeAfterTest) {
+            toClose = new ArrayList<>(closeAfterTest);
+            closeAfterTest.clear();
+        }
+        IOUtils.close(toClose);
     }
 
     /**
@@ -2616,7 +2667,7 @@ public abstract class ESTestCase extends LuceneTestCase {
         Map<String, CharFilterFactory> charFilters = analysisRegistry.buildCharFilterFactories(indexSettings);
         assertValidSharingKeys(analysisRegistry, indexSettings, tokenFilters, tokenizers, charFilters);
         return new TestAnalysis(
-            analysisRegistry.build(IndexCreationContext.CREATE_INDEX, indexSettings),
+            closeBeforeLeakCheck(analysisRegistry.build(IndexCreationContext.CREATE_INDEX, indexSettings)),
             tokenFilters,
             tokenizers,
             charFilters

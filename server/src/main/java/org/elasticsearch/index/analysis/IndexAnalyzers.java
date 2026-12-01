@@ -11,6 +11,7 @@ package org.elasticsearch.index.analysis;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.transport.LeakTracker;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -158,6 +159,9 @@ public interface IndexAnalyzers extends Closeable {
             // evicting cache entries that other indices still reference.
             private final AtomicBoolean closed = new AtomicBoolean();
 
+            // Fails any test that never closes an instance holding shared cache references.
+            private final Releasable leakTracker = releasables.isEmpty() ? () -> {} : LeakTracker.track(this);
+
             @Override
             public int heldReferences() {
                 return closed.get() ? 0 : releasables.size();
@@ -189,6 +193,7 @@ public interface IndexAnalyzers extends Closeable {
                     .filter(a -> a.scope() == AnalyzerScope.INDEX)
                     .forEach(closeables::add);
                 closeables.addAll(releasables);
+                closeables.add(leakTracker::close);
                 IOUtils.close(closeables);
             }
 

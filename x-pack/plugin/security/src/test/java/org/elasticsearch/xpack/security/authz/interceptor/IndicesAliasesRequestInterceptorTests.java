@@ -44,6 +44,7 @@ import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.security.Security;
 import org.elasticsearch.xpack.security.audit.AuditTrail;
 import org.elasticsearch.xpack.security.audit.AuditTrailService;
+import org.elasticsearch.xpack.security.audit.AuditUtil;
 
 import java.util.Collections;
 import java.util.List;
@@ -105,6 +106,39 @@ public class IndicesAliasesRequestInterceptorTests extends ESTestCase {
         assertDateMathAliasIsResolved(rolloverRequest("<view-{now/d}>"), RolloverAction.NAME, "my-alias");
     }
 
+    public void testRolloverTargetWithADataSelectorIsCheckedForDlsOrFlsUnderTheIndexName() {
+        // the access control of the first pass is keyed by "my-alias", and looking up a name with a data selector is not valid
+        final ElasticsearchSecurityException e = expectThrows(
+            ElasticsearchSecurityException.class,
+            () -> intercept(
+                rolloverRequest("my-alias::data", "view-x"),
+                RolloverAction.NAME,
+                "my-alias",
+                true,
+                true,
+                AuthorizationResult.granted(),
+                mock(AuthorizationEngine.class),
+                null
+            )
+        );
+        assertEquals(RestStatus.BAD_REQUEST, e.status());
+    }
+
+    public void testRolloverTargetWithADataSelectorIsComparedUnderTheIndexName() {
+        final AuthorizationEngine engine = mock(AuthorizationEngine.class);
+        intercept(
+            rolloverRequest("my-alias::data", "view-x"),
+            RolloverAction.NAME,
+            "my-alias",
+            true,
+            false,
+            AuthorizationResult.granted(),
+            engine,
+            null
+        );
+        verifyAliasPermissionsChecked(engine, Map.of("my-alias", List.of("view-x")));
+    }
+
     public void testResizeWithoutBodyAliasesIsNotChecked() {
         assertNotChecked(resizeRequest(null), TransportResizeAction.TYPE.name(), "target");
     }
@@ -153,14 +187,28 @@ public class IndicesAliasesRequestInterceptorTests extends ESTestCase {
     private void assertAliasWithMorePermissionsIsRejectedAndAudited(TransportRequest request, String action, String index) {
         final AuthorizationEngine engine = mock(AuthorizationEngine.class);
         final AuditTrail auditTrail = mock(AuditTrail.class);
+        final ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+        final Authentication authentication = AuthenticationTestHelper.builder().build();
         final ElasticsearchSecurityException e = expectThrows(
             ElasticsearchSecurityException.class,
-            () -> intercept(request, action, index, true, false, AuthorizationResult.deny(), engine, auditTrail)
+            () -> intercept(
+                request,
+                action,
+                index,
+                true,
+                false,
+                AuthorizationResult.deny(),
+                engine,
+                auditTrail,
+                threadContext,
+                authentication
+            )
         );
         assertEquals(RestStatus.FORBIDDEN, e.status());
         assertEquals("Adding an alias is not allowed when the alias has more permissions than any of the indices", e.getMessage());
         verifyAliasPermissionsChecked(engine, Map.of(index, List.of("view-x")));
-        verify(auditTrail).accessDenied(any(), any(), eq(action), eq(request), eq(EmptyAuthorizationInfo.INSTANCE));
+        verify(auditTrail).accessDenied(eq(requestId), eq(authentication), eq(action), eq(request), eq(EmptyAuthorizationInfo.INSTANCE));
     }
 
     private void assertDateMathAliasIsResolved(TransportRequest request, String action, String index) {
@@ -188,7 +236,11 @@ public class IndicesAliasesRequestInterceptorTests extends ESTestCase {
     }
 
     private static RolloverRequest rolloverRequest(String bodyAlias) {
-        final RolloverRequest request = new RolloverRequest("my-alias", null);
+        return rolloverRequest("my-alias", bodyAlias);
+    }
+
+    private static RolloverRequest rolloverRequest(String target, String bodyAlias) {
+        final RolloverRequest request = new RolloverRequest(target, null);
         if (bodyAlias != null) {
             request.getCreateIndexRequest().alias(new Alias(bodyAlias));
         }
@@ -213,7 +265,6 @@ public class IndicesAliasesRequestInterceptorTests extends ESTestCase {
      * Intercepts the request for a caller whose first authorization pass resolved the given access control for the given index (the
      * rollover target or the resize target index), and for whom the alias permissions check has the given result.
      */
-    @SuppressWarnings("unchecked")
     private void intercept(
         TransportRequest request,
         String action,
@@ -224,7 +275,33 @@ public class IndicesAliasesRequestInterceptorTests extends ESTestCase {
         AuthorizationEngine engine,
         AuditTrail auditTrail
     ) {
-        final ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        intercept(
+            request,
+            action,
+            index,
+            dlsFlsFeatureEnabled,
+            indexHasDlsOrFls,
+            aliasPermissionsResult,
+            engine,
+            auditTrail,
+            new ThreadContext(Settings.EMPTY),
+            AuthenticationTestHelper.builder().build()
+        );
+    }
+
+    @SuppressWarnings("unchecked")
+    private void intercept(
+        TransportRequest request,
+        String action,
+        String index,
+        boolean dlsFlsFeatureEnabled,
+        boolean indexHasDlsOrFls,
+        AuthorizationResult aliasPermissionsResult,
+        AuthorizationEngine engine,
+        AuditTrail auditTrail,
+        ThreadContext threadContext,
+        Authentication authentication
+    ) {
         final IndicesAccessControl.IndexAccessControl indexAccessControl;
         if (indexHasDlsOrFls) {
             final boolean useFls = randomBoolean();
@@ -249,7 +326,7 @@ public class IndicesAliasesRequestInterceptorTests extends ESTestCase {
             auditTrailService,
             dlsFlsFeatureEnabled
         );
-        final RequestInfo requestInfo = new RequestInfo(AuthenticationTestHelper.builder().build(), request, action, null);
+        final RequestInfo requestInfo = new RequestInfo(authentication, request, action, null);
         final PlainActionFuture<Void> future = new PlainActionFuture<>();
         interceptor.intercept(requestInfo, engine, EmptyAuthorizationInfo.INSTANCE).addListener(future);
         future.actionGet();

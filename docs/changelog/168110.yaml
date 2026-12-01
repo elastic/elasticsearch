@@ -1,5 +1,5 @@
 area: Authorization
 issues: []
 pr: 168110
-summary: Authorize rollover and resize aliases. A rollover with an explicit new index now needs the create_index privilege on it, and a rollover or resize with aliases in the request body now needs alias management privileges on those aliases and on the target, and no more permissions on an alias than on the target
+summary: Authorize rollover and resize aliases. A rollover with an explicit new index now needs the create_index privilege on it. A rollover or resize with aliases in the request body now also needs alias management privileges on the aliases, on the rollover target or resize target, and on an explicit new index, and the caller must not have more permissions on an alias than on the target
 type: bug

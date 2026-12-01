@@ -172,7 +172,14 @@ public final class IndicesAliasesRequestInterceptor implements RequestIntercepto
             .stream()
             .map(alias -> IndexNameExpressionResolver.resolveDateMathExpression(alias.name()))
             .toList();
-        return aliasNames.isEmpty() ? Map.of() : Map.of(IndexNameExpressionResolver.resolveDateMathExpression(index), aliasNames);
+        if (aliasNames.isEmpty()) {
+            return Map.of();
+        }
+        // the access control of the first pass is keyed by the index name, without a selector
+        final String indexName = IndexNameExpressionResolver.resolveDateMathExpression(
+            IndexNameExpressionResolver.splitSelectorExpression(index).v1()
+        );
+        return Map.of(indexName, aliasNames);
     }
 
     private static boolean hasDlsOrFls(@Nullable IndicesAccessControl.IndexAccessControl indexAccessControl) {

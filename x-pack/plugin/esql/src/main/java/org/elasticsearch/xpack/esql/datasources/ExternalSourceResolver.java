@@ -1885,7 +1885,7 @@ public class ExternalSourceResolver {
     /**
      * The source as it leaves the resolver, with the nested-column description it may carry. With the feature off there is
      * none. With it on, a description is kept only for a column the resolved schema still reads as {@code unsupported} under
-     * that name, which a partition column shadowing a list, or a declared mapping renaming or retyping it, is not.
+     * that name, which a partition column shadowing a list is not.
      */
     ExternalSourceResolution.ResolvedSource publishNestedColumns(ExternalSourceResolution.ResolvedSource source) {
         ExternalSourceMetadata metadata = source.metadata();

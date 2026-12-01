@@ -191,6 +191,7 @@ import org.elasticsearch.xpack.esql.querylog.EsqlQueryLog;
 import org.elasticsearch.xpack.esql.session.EsqlLicenseChecker;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
+import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 import org.elasticsearch.xpack.esql.timeseries.TransportTsidPrefixHistogramAction;
 import org.elasticsearch.xpack.esql.view.DeleteViewAction;
 import org.elasticsearch.xpack.esql.view.GetViewAction;
@@ -415,6 +416,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
     private final SetOnce<BooleanSupplier> batchIndexingSupported = new SetOnce<>();
     private final SetOnce<EscfBulkService> escfBulkService = new SetOnce<>();
     private final SetOnce<CircuitBreaker> storedStreamBreaker = new SetOnce<>();
+    private final SetOnce<StreamMetrics> streamMetrics = new SetOnce<>();
 
     /** Closed by {@link #close()} on node shutdown to release S3/Azure workload-identity resources. */
     private volatile DataSourceModule dataSourceModule;
@@ -435,6 +437,10 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             new EscfBulkService(services.indexingPressure(), services.threadPool().generic(), services.bigArrays().bytesRefRecycler())
         );
         this.storedStreamBreaker.set(services.bigArrays().breakerService().getBreaker(CircuitBreaker.REQUEST));
+        // Streaming is unreleased: where its route is not registered, nothing could record these, so they are not registered either.
+        this.streamMetrics.set(
+            RestEsqlStreamQueryAction.ENABLED ? new StreamMetrics(services.telemetryProvider().getMeterRegistry()) : StreamMetrics.NOOP
+        );
         BatchIndexingEnabled batchIndexingEnabled = new BatchIndexingEnabled(services.clusterService().getClusterSettings());
         this.batchIndexingSupported.set(() -> ShardBatchIndexer.isBatchIndexingSupported(batchIndexingEnabled, services.clusterService()));
         var blockFactoryProvider = blockFactoryProvider(
@@ -942,7 +948,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                     batchIndexingSupported.get(),
                     escfBulkService.get(),
                     storedStreamBreaker.get(),
-                    restHandlersServices.projectResolver()
+                    restHandlersServices.projectResolver(),
+                    streamMetrics.get()
                 )
             );
             // A stream can be read or deleted only where it can be created, and only when its results are stored.

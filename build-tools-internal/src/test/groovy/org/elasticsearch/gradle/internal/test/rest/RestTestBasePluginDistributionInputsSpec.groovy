@@ -9,6 +9,7 @@
 
 package org.elasticsearch.gradle.internal.test.rest
 
+import org.elasticsearch.gradle.internal.docker.ServerLauncherNativeImage
 import org.gradle.testfixtures.ProjectBuilder
 import spock.lang.Specification
 import spock.lang.TempDir
@@ -56,5 +57,24 @@ class RestTestBasePluginDistributionInputsSpec extends Specification {
             "elasticsearch-9.5.8-SNAPSHOT/lib/tools/server-launcher/server-launcher.options",
             "elasticsearch-9.5.8-SNAPSHOT/modules/foo/server-launcher",
         ]
+    }
+
+    def "native launcher input records presence and native-image settings"() {
+        given:
+        def project = ProjectBuilder.builder().withProjectDir(tmp).build()
+        def launcher = new File(tmp, "elasticsearch-9.5.8-SNAPSHOT/lib/tools/server-launcher/server-launcher")
+        def files = project.fileTree(tmp).matching { it.include(RestTestBasePlugin.NON_REPRODUCIBLE_DISTRIBUTION_FILES) }
+        def input = new RestTestBasePlugin.NativeLauncherInput("default-native-launcher", files)
+
+        expect:
+        input.nativeLauncher == "absent"
+        input.asArguments().isEmpty()
+
+        when:
+        launcher.parentFile.mkdirs()
+        launcher.text = "native"
+
+        then:
+        input.nativeLauncher == ServerLauncherNativeImage.settings()
     }
 }

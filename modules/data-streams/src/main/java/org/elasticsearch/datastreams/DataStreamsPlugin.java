@@ -27,6 +27,7 @@ import org.elasticsearch.action.datastreams.lifecycle.ExplainDataStreamLifecycle
 import org.elasticsearch.action.datastreams.lifecycle.GetDataStreamLifecycleAction;
 import org.elasticsearch.action.datastreams.lifecycle.PutDataStreamLifecycleAction;
 import org.elasticsearch.client.internal.OriginSettingClient;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Setting;
@@ -95,6 +96,7 @@ import org.elasticsearch.rest.RestHandler;
 
 import java.io.IOException;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -137,6 +139,15 @@ public class DataStreamsPlugin extends Plugin implements ActionPlugin, Extensibl
             lookAheadTime = DataStreamsPlugin.MAX_LOOK_AHEAD_TIME;
         }
         return lookAheadTime;
+    }
+
+    /**
+     * Calculates the end time of a time series backing index that is created or refreshed at {@code from}. The poll interval is
+     * included so that the effective look ahead time does not drop below the configured one before
+     * {@link UpdateTimeSeriesRangeService} runs again.
+     */
+    public static Instant calculateTimeSeriesEndTime(Instant from, TimeValue lookAheadTime, TimeValue pollInterval) {
+        return DataStream.getCanonicalTimestampBound(from.plusMillis(lookAheadTime.getMillis() + pollInterval.getMillis()));
     }
 
     public static final String LIFECYCLE_CUSTOM_INDEX_METADATA_KEY = "data_stream_lifecycle";
@@ -325,7 +336,13 @@ public class DataStreamsPlugin extends Plugin implements ActionPlugin, Extensibl
     @Override
     public Collection<IndexSettingProvider> getAdditionalIndexSettingProviders(IndexSettingProvider.Parameters parameters) {
         final List<IndexSettingProvider> providers = new ArrayList<>();
-        providers.add(new TimeSeriesIndexSettingsProvider(parameters.mapperServiceFactory(), settings));
+        providers.add(
+            TimeSeriesIndexSettingsProvider.create(
+                parameters.mapperServiceFactory(),
+                settings,
+                parameters.clusterService().getClusterSettings()
+            )
+        );
         providers.add(new ES95CodecClusterSettingProvider(parameters.clusterService().getClusterSettings()));
         return providers;
     }

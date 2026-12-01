@@ -34,7 +34,6 @@ import org.elasticsearch.threadpool.ThreadPool;
 
 import java.io.IOException;
 import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -137,9 +136,7 @@ public class UpdateTimeSeriesRangeService extends AbstractLifecycleComponent imp
                 IndexMetadata im = project.getIndexSafe(head);
                 Instant currentEnd = IndexSettings.TIME_SERIES_END_TIME.get(im.getSettings());
                 TimeValue lookAheadTime = DataStreamsPlugin.getLookAheadTime(im.getSettings());
-                Instant newEnd = DataStream.getCanonicalTimestampBound(
-                    now.plus(lookAheadTime.getMillis(), ChronoUnit.MILLIS).plus(pollInterval.getMillis(), ChronoUnit.MILLIS)
-                );
+                Instant newEnd = DataStreamsPlugin.calculateTimeSeriesEndTime(now, lookAheadTime, pollInterval);
                 if (newEnd.isAfter(currentEnd)) {
                     Settings settings = Settings.builder()
                         .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), DEFAULT_DATE_TIME_FORMATTER.format(newEnd))

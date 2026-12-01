@@ -681,3 +681,8 @@ tests:
   - :x-pack:plugin:esql:test
   method: testCompactMultiTypeEsFieldIsAtLeastTenTimesSmallerThanLegacy
   issue: https://github.com/elastic/elasticsearch/issues/168217
+- class: org.elasticsearch.xpack.esql.type.MultiTypeEsFieldMemoryTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testCompactInvalidMappedFieldIsAtLeastTenTimesSmallerThanLegacy
+  issue: https://github.com/elastic/elasticsearch/issues/168219

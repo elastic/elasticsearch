@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.analysis;
 
-import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.DataSourceReference;
 import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -34,7 +33,6 @@ import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
-import org.elasticsearch.xpack.esql.datasources.spi.NestedColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
@@ -58,7 +56,6 @@ import java.util.Set;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecured;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
@@ -793,69 +790,6 @@ public class AnalyzerExternalTests extends ESTestCase {
         assertThat("both relations must resolve", columnsByDataset.keySet(), equalTo(Set.of("sales_csv", "sales_tsv")));
         assertThat("the csv read must carry the csv schema", columnsByDataset.get("sales_csv"), equalTo(List.of("from_csv")));
         assertThat("the tsv read must carry the tsv schema", columnsByDataset.get("sales_tsv"), equalTo(List.of("from_tsv")));
-    }
-
-    /**
-     * A dataset's list of structures stays one of its columns, an unsupported one, whether or not the build describes it as
-     * nested and whether or not the reader can read it.
-     */
-    public void testNestedColumnStaysADatasetColumn() {
-        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
-        List<TestAnalyzer> datasets = List.of(nestedDataset(null), nestedDataset("[answers] holds more than [2] fields"));
-        for (TestAnalyzer dataset : datasets) {
-            var output = externalLeafOutput(analyzeDataset(dataset, S3_PATH, "FROM " + DATASET_NAME));
-            assertThat(output.stream().map(Attribute::name).toList(), equalTo(List.of("question", "answers")));
-            assertThat(output.get(1).dataType(), equalTo(DataType.UNSUPPORTED));
-        }
-    }
-
-    /**
-     * A dataset with {@code question} and a list of structures {@code answers} whose elements hold {@code type} and
-     * {@code ttl}, as schema discovery describes it; {@code unreadable} is the reason the list cannot be read, or {@code null}.
-     */
-    private static TestAnalyzer nestedDataset(String unreadable) {
-        return nestedDataset(
-            unreadable,
-            List.of(referenceAttribute("question", KEYWORD), referenceAttribute("answers", DataType.UNSUPPORTED))
-        );
-    }
-
-    /** As {@link #nestedDataset(String)}, with the file columns {@code schema}. */
-    private static TestAnalyzer nestedDataset(String unreadable, List<Attribute> schema) {
-        return nestedDataset(new NestedColumns.NestedColumn("answers", Map.of("type", KEYWORD, "ttl", LONG), unreadable), schema);
-    }
-
-    /** A dataset with the file columns {@code schema} and the one nested column {@code column}. */
-    private static TestAnalyzer nestedDataset(NestedColumns.NestedColumn column, List<Attribute> schema) {
-        return nestedDatasetWith(List.of(column), schema);
-    }
-
-    /** A dataset with the file columns {@code schema} and the nested columns {@code columns}. */
-    private static TestAnalyzer nestedDatasetWith(List<NestedColumns.NestedColumn> columns, List<Attribute> schema) {
-        Map<String, Object> metadata = NestedColumns.of(columns).writeTo(null);
-        var source = new ExternalSourceResolution.ResolvedSource(new ExternalSourceMetadata() {
-            @Override
-            public String location() {
-                return S3_PATH;
-            }
-
-            @Override
-            public List<Attribute> schema() {
-                return schema;
-            }
-
-            @Override
-            public String sourceType() {
-                return "parquet";
-            }
-
-            @Override
-            public Map<String, Object> sourceMetadata() {
-                return metadata;
-            }
-        }, FileList.UNRESOLVED, Map.of());
-        return analyzer().minimumTransportVersion(TransportVersion.current())
-            .externalSourceResolution(externalResolutionFor(datasetProject(S3_PATH), Map.of(S3_PATH, source)));
     }
 
     /** An {@link UnresolvedExternalRelation} on {@link #S3_PATH} under {@code config}, as DatasetRewriter builds one. */

@@ -5670,16 +5670,6 @@ public class VerifierTests extends AnalyzerTestCase {
         analyzer.query(query + " | DEDUP");
     }
 
-    public void testDedupRejectsTimeSeriesRoleConflictMergedWithNullSubqueryLikeLimitBy() {
-        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
-        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        assertDedupRejectsLikeLimitBy(
-            unsupportedInEverySubqueryAnalyzer(),
-            "FROM (FROM role_conflict | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name)",
-            "x"
-        );
-    }
-
     /**
      * DEDUP compares every column as if it were listed in {@code LIMIT 1 BY}, so it rejects {@code column} with the error
      * {@code LIMIT 1 BY column} gives, apart from the location.
@@ -5721,16 +5711,9 @@ public class VerifierTests extends AnalyzerTestCase {
             "name",
             name
         );
-        Map<String, EsField> roleConflict = Map.of(
-            "x",
-            new InvalidMappedTsField("x", "Cannot use field [x], it is a dimension in [test1] and a metric in [test2]"),
-            "name",
-            name
-        );
         return analyzer().addIndex("ranges", IndexResolution.valid(EsIndexGenerator.esIndex("ranges", ranges)))
             .addIndex("other_ranges", IndexResolution.valid(EsIndexGenerator.esIndex("other_ranges", otherRanges)))
             .addIndex("ints_longs", IndexResolution.valid(EsIndexGenerator.esIndex("ints_longs", intsLongs)))
-            .addIndex("role_conflict", IndexResolution.valid(EsIndexGenerator.esIndex("role_conflict", roleConflict)))
             .stripErrorPrefix(true);
     }
 

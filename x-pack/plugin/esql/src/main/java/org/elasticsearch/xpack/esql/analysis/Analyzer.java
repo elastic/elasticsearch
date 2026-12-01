@@ -6555,14 +6555,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // Its presence in unsupportedAttributes also signals that commonType should be UNSUPPORTED.
             UnsupportedAttribute unsupported = unsupportedAttributes.computeIfAbsent(columnIndex, k -> {
                 List<String> dataTypes = collectIncompatibleTypes(k, outputs);
-                UnsupportedAttribute merged = new UnsupportedAttribute(
+                return new UnsupportedAttribute(
                     oldAttr.source(),
                     oldAttr.name(),
                     new UnsupportedEsField(oldAttr.name(), dataTypes),
                     "Column [" + oldAttr.name() + "] has conflicting data types in subqueries: " + dataTypes,
                     oldAttr.id()
                 );
-                return merged.isAlwaysNull() ? unsupportedWithValues(oldAttr, k, outputs, merged) : merged;
             });
 
             if (outputToPlans.containsKey(unionAttr)) {
@@ -6578,25 +6577,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 newAliases.add(nullAlias);
                 return nullAlias.toAttribute();
             }
-        }
-
-        /**
-         * Every subquery has this column as {@code unsupported} or {@code null}, so its type names cannot tell a column with values, such
-         * as a time-series role conflict, from one that is always null. Keep the first such subquery's column so the merged one is not
-         * mistaken for an always null column.
-         */
-        private static UnsupportedAttribute unsupportedWithValues(
-            Attribute oldAttr,
-            int columnIndex,
-            List<List<Attribute>> outputs,
-            UnsupportedAttribute merged
-        ) {
-            for (List<Attribute> out : outputs) {
-                if (out.get(columnIndex) instanceof UnsupportedAttribute ua && ua.isAlwaysNull() == false) {
-                    return new UnsupportedAttribute(oldAttr.source(), oldAttr.name(), ua.field(), ua.unresolvedMessage(), oldAttr.id());
-                }
-            }
-            return merged;
         }
 
         private static List<String> collectIncompatibleTypes(int columnIndex, List<List<Attribute>> outputs) {

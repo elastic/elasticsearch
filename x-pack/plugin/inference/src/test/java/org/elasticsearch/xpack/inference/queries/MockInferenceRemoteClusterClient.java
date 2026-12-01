@@ -47,9 +47,13 @@ public class MockInferenceRemoteClusterClient implements RemoteClusterClient {
     private final MockInferenceGenerator inferenceGenerator;
 
     public MockInferenceRemoteClusterClient(RemoteClusterConfig remoteClusterConfig) {
+        this(remoteClusterConfig, new MockInferenceGenerator(remoteClusterConfig.inferenceEndpoints()));
+    }
+
+    public MockInferenceRemoteClusterClient(RemoteClusterConfig remoteClusterConfig, MockInferenceGenerator inferenceGenerator) {
         this.connection = createMockConnection(remoteClusterConfig.transportVersion());
         this.clusterInferenceFieldsMap = createClusterInferenceFieldsMap(remoteClusterConfig.indexConfigs());
-        this.inferenceGenerator = new MockInferenceGenerator(remoteClusterConfig.inferenceEndpoints());
+        this.inferenceGenerator = inferenceGenerator;
     }
 
     @Override

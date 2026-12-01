@@ -86,10 +86,15 @@ public class InterceptedInferenceKnnVectorQueryBuilderTests extends AbstractInte
     }
 
     @Override
-    protected KnnVectorQueryBuilder createQueryBuilder(String field) {
-        return new KnnVectorQueryBuilder(field, new TextEmbeddingQueryVectorBuilder(DENSE_INFERENCE_ID, "foo"), 30, 200, 30f, 0.2f).boost(
-            randomFloatBetween(0.1f, 4.0f, true)
-        )
+    protected KnnVectorQueryBuilder createQueryBuilder(String field, boolean explicitInferenceId) {
+        return new KnnVectorQueryBuilder(
+            field,
+            new TextEmbeddingQueryVectorBuilder(explicitInferenceId ? DENSE_INFERENCE_ID : null, "foo"),
+            30,
+            200,
+            30f,
+            0.2f
+        ).boost(randomFloatBetween(0.1f, 4.0f, true))
             .queryName(randomAlphanumericOfLength(5))
             .addFilterQuery(new TermsQueryBuilder(IndexFieldMapper.NAME, randomAlphanumericOfLength(5)));
     }

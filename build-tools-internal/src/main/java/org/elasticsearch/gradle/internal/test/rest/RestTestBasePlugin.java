@@ -427,6 +427,10 @@ public class RestTestBasePlugin implements Plugin<Project> {
         /**
          * Distinguishes runs against the native launcher from runs against the JVM fallback (the native-image build is
          * skipped without Docker), and invalidates results when the native-image settings change.
+         * <p>
+         * shortcut: the settings are those of this checkout, also for BWC distributions built from another branch, so a
+         * settings-only change on a BWC branch does not invalidate upgrade tests here. That branch's own REST tests do pick
+         * it up. Ship the settings inside the distribution if upgrade tests need to track them.
          */
         @Input
         public String getNativeLauncher() {

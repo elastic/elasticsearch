@@ -223,6 +223,15 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         /// Hold primaryTerm so that [updatePendingAllocationTracker] can correctly cleanup stale ticket.
         record AwaitingRecoveryRetry(int localRecoveryRetries, long primaryTerm) implements PendingAllocationState {}
 
+        /// A local attempt just concluded -- either recovery succeeded and [RecoveryListener#onRecoveryDone] sent
+        /// `shardStarted`, or a failure was handled without a local retry ([FailureStrategy#FAIL_SILENT]) -- but this
+        /// node's own cluster state hasn't yet caught up to reflect that outcome. Retains the retry count for
+        /// [#getLocalRecoveryRetryCount] during that gap, so the health report doesn't briefly look healthier than it
+        /// is. Unlike [AwaitingRecoveryRetry], nothing is scheduled to continue this attempt: a later [createShard]
+        /// for this allocation is free to proceed (this doesn't block, unlike [FailureReported]) but starts its own
+        /// count from zero, since this ticket doesn't represent a continuation of the same attempt.
+        record AttemptConcluded(int localRecoveryRetries, long primaryTerm) implements PendingAllocationState {}
+
         /// Failure has been (or is being) reported to master; will prevent shard creation for this allocation until removed.
         /// Only cleared when shard allocation becomes stale through a cluster state update.
         ///
@@ -255,20 +264,12 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     }
 
     /// Local recovery retry count for the shard allocation identified by `routing`, which must be
-    /// assigned to this node. [pendingAllocationStates] is checked first, since it's the only place
-    /// the count survives while [Shard] instance is non-existent (retry window and after shard failure).
-    /// Otherwise, falls back to the local shard's own [Shard#recoveryState].
+    /// assigned to this node. The tickets in [pendingAllocationStates] cover the whole recovery range,
+    /// even when [Shard] is non-existent (retry window, after shard failure, after recovery) and while
+    /// we are waiting for our local cluster state to reflect a shard has started or has been removed.
     public int getLocalRecoveryRetryCount(ShardRouting routing) {
         final PendingAllocationState pending = pendingAllocationStates.get(ShardAllocationId.fromRouting(routing));
-        if (pending != null) {
-            return pending.localRecoveryRetries();
-        }
-        final AllocatedIndex<? extends Shard> indexService = indicesService.indexService(routing.index());
-        final Shard shard = indexService == null ? null : indexService.getShardOrNull(routing.id());
-        if (shard == null || shard.routingEntry().isSameAllocation(routing) == false) {
-            return 0;
-        }
-        return shard.recoveryState().getLocalRetries();
+        return pending == null ? 0 : pending.localRecoveryRetries();
     }
 
     private final RepositoriesService repositoriesService;
@@ -524,9 +525,10 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
 
     /**
      * Removes pending-allocation-state entries no longer allocated to this node, or re-allocated under a
-     * different allocation id or primary term. {@link PendingAllocationState.InFlight} and
-     * {@link PendingAllocationState.AwaitingRecoveryRetry} entries are also removed once their allocation
-     * stops initializing, since their lifecycle only makes sense up until the shard is started.
+     * different allocation id or primary term. {@link PendingAllocationState.InFlight},
+     * {@link PendingAllocationState.AwaitingRecoveryRetry}, and {@link PendingAllocationState.AttemptConcluded}
+     * entries are also removed once their allocation stops initializing, since their lifecycle only makes sense
+     * up until the shard is started.
      * For {@link PendingAllocationState.FailureReported} entries, either drops the entry once
      * master has processed the failure, or resends it if master hasn't yet -- the initial failure report
      * is sent separately, from {@link #createIndicesAndUpdateShards}, except for a
@@ -554,6 +556,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             switch (entry.getValue()) {
                 case PendingAllocationState.InFlight ticket -> evictIfAttemptStale(key, ticket, currentRouting, state);
                 case PendingAllocationState.AwaitingRecoveryRetry ticket -> evictIfAttemptStale(key, ticket, currentRouting, state);
+                case PendingAllocationState.AttemptConcluded ticket -> evictIfAttemptStale(key, ticket, currentRouting, state);
                 case PendingAllocationState.FailureReported ticket -> evictOrResendFailure(key, ticket, currentRouting, state, masterNode);
             }
         }
@@ -1255,6 +1258,8 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         if (current instanceof PendingAllocationState.InFlight || current instanceof PendingAllocationState.FailureReported) {
             return Optional.empty();
         }
+        // Deliberately does not carry the count over from AttemptConcluded: that ticket doesn't represent a
+        // continuation of the attempt it concluded, so a fresh attempt starts counting from zero.
         int retries = current instanceof PendingAllocationState.AwaitingRecoveryRetry(var n, var ignoredTerm) ? n : 0;
         var inFlightTicket = new PendingAllocationState.InFlight(threadPool.relativeTimeInMillis(), retries, primaryTerm);
         pendingAllocationStates.put(key, inFlightTicket);
@@ -1638,8 +1643,14 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             ShardLongFieldRange eventIngestedMillisFieldRange
         ) {
             final var key = ShardAllocationId.fromRouting(shardRouting);
-            // Relies on InFlight#equals using reference-identity rather than value-equality
-            pendingAllocationStates.remove(key, inFlightTicket);
+            // Relies on InFlight#equals using reference-identity rather than value-equality. Replaced with
+            // AttemptConcluded, not removed outright, so the retry count is still visible to
+            // getLocalRecoveryRetryCount until this node's cluster state catches up with the shard being started.
+            pendingAllocationStates.replace(
+                key,
+                inFlightTicket,
+                new PendingAllocationState.AttemptConcluded(inFlightTicket.localRecoveryRetries(), primaryTerm)
+            );
             shardStateAction.shardStarted(
                 shardRouting,
                 primaryTerm,
@@ -1763,11 +1774,17 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                         }, ActionListener.noop());
                 }
                 case FAIL_SILENT -> {
-                    // sendFailShard (which would otherwise overwrite this entry with FailureReported) didn't run,
-                    // so nothing else clears this ticket -- there's no further attempt coming for it.
-                    // TODO: Keep retry count until shard allocation is removed elasticsearch-team/#5864
+                    // sendFailShard (which would otherwise overwrite this entry with FailureReported) didn't run, and
+                    // nothing is scheduled to continue this attempt. Replaced with AttemptConcluded rather than
+                    // removed, so the retry count (frozen, not bumped -- this isn't a local retry) stays visible to
+                    // getLocalRecoveryRetryCount until this node's cluster state reflects whatever happens to this
+                    // allocation next. Does not block a future createShard for it.
                     logger.debug("{} clearing creating-shard ticket: recovery failure strategy [{}]", key, finalStrategy);
-                    pendingAllocationStates.remove(key, inFlightTicket);
+                    pendingAllocationStates.replace(
+                        key,
+                        inFlightTicket,
+                        new PendingAllocationState.AttemptConcluded(inFlightTicket.localRecoveryRetries(), primaryTerm)
+                    );
                 }
                 case FAIL_SILENT_AND_BLOCK -> {
                     // Master isn't being told about this failure now, so it won't necessarily have removed the allocation by the next
@@ -1944,10 +1961,8 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         Executor shardCloseExecutor,
         Releasable onClosed
     ) {
-        // Snapshot before removeShard, which can close the local Shard that this would otherwise read from.
-        final int localRecoveryRetries = getLocalRecoveryRetryCount(shardRouting);
         removeShard(shardRouting, message, failure, shardCloseExecutor, onClosed);
-        sendFailShard(shardRouting, primaryTerm, message, failure, state, localRecoveryRetries);
+        sendFailShard(shardRouting, primaryTerm, message, failure, state);
     }
 
     private void sendFailShard(

@@ -53,6 +53,7 @@ import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.PrimaryReplicaSyncer;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.shard.ShardLongFieldRange;
+import org.elasticsearch.indices.cluster.IndicesClusterStateService.PendingAllocationState.AttemptConcluded;
 import org.elasticsearch.indices.cluster.IndicesClusterStateService.PendingAllocationState.AwaitingRecoveryRetry;
 import org.elasticsearch.indices.recovery.FailureStrategy;
 import org.elasticsearch.indices.recovery.PeerRecoveryTargetService;
@@ -194,7 +195,7 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         assertTrue(deterministicTaskQueue.hasRunnableTasks());
     }
 
-    public void testRetryApplierRecreatesShardAndClearsContext() {
+    public void testRetryApplierRecreatesShardAndSetAttemptConcluded() {
         ShardRouting shardRouting = applyInitializingPrimary();
         int createsBefore = indicesService.createShardCalls.get();
 
@@ -212,7 +213,8 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         verify(shardStateAction, never()).localShardFailed(any(), anyString(), any(), any(), any());
 
         indicesService.completeRecoveryViaListener();
-        assertFalse(indicesClusterStateService.pendingAllocationStates.containsKey(allocationKey(shardRouting)));
+        assertFalse(isInFlight(shardRouting));
+        assertTrue(isAttemptConcluded(shardRouting));
     }
 
     public void testConsecutiveRetriesIncrementLocalRetries() {
@@ -349,7 +351,8 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         assertNotNull(indicesService.getShardOrNull(shardRouting.shardId()));
 
         indicesService.completeRecoveryViaListener();
-        assertFalse(indicesClusterStateService.pendingAllocationStates.containsKey(allocationKey(shardRouting)));
+        assertFalse(isInFlight(shardRouting));
+        assertTrue(isAttemptConcluded(shardRouting));
     }
 
     public void testGiveUpOnAllocationChangeThenClusterStateCreates() {
@@ -459,7 +462,8 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         assertTrue(isInFlight(shardRouting));
 
         indicesService.completeRecoveryViaListener();
-        assertFalse(indicesClusterStateService.pendingAllocationStates.containsKey(allocationKey(shardRouting)));
+        assertFalse(isInFlight(shardRouting));
+        assertTrue(isAttemptConcluded(shardRouting));
         verify(shardStateAction).shardStarted(eq(shardRouting), anyLong(), anyString(), any(), any(), any());
     }
 
@@ -571,6 +575,35 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         assertThat(indicesService.getShardOrNull(shardRouting.shardId()).recoveryState().getLocalRetries(), equalTo(0));
     }
 
+    public void testAttemptConcludedEvictedWhenAllocationIdChanges() {
+        ShardRouting shardRouting = applyInitializingPrimary();
+        int retries = randomIntBetween(1, 5);
+        handleRecoveryFailureWithRetries(shardRouting, retries);
+        deterministicTaskQueue.runAllRunnableTasks();
+
+        indicesClusterStateService.handleRecoveryFailure(
+            shardRouting,
+            FAIL_SILENT,
+            primaryTerm(shardRouting),
+            new Exception("master will find out another way"),
+            currentInFlight(shardRouting)
+        );
+        assertTrue(isAttemptConcluded(shardRouting));
+
+        // A fresh allocation for the same shardId must evict the old allocation's
+        // AttemptConcluded via the key for the OLD allocation
+        ShardRouting newAllocation = TestShardRouting.newShardRouting(
+            shardRouting.shardId(),
+            shardRouting.currentNodeId(),
+            true,
+            ShardRoutingState.INITIALIZING
+        );
+        applyState(stateWithShardRouting(newAllocation));
+
+        assertFalse(isAttemptConcluded(shardRouting));
+        assertFalse(indicesClusterStateService.pendingAllocationStates.containsKey(allocationKey(shardRouting)));
+    }
+
     /// [IndicesClusterStateService#getLocalRecoveryRetryCount] must cover the awaiting retry window when no [IndexShard] is alive.
     public void testGetLocalRecoveryRetryCountIncludesAwaitingRecoveryRetry() {
         ShardRouting shardRouting = applyInitializingPrimary();
@@ -595,10 +628,11 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         assertThat(indicesClusterStateService.getLocalRecoveryRetryCount(shardRouting), equalTo(retries));
     }
 
-    /// [RecoveryListener#onRecoveryDone] releases the InFlight ticket before [ShardStateAction#shardStarted] reaches master,
-    /// so a shard that just finished recovering can briefly have no ticket while master still sees it as initializing.
-    /// [IndexShard#recoveryState()] still has the count for that window, so it must be reported from there instead.
-    public void testGetLocalRecoveryRetryCountFallsBackToRecoveryStateAfterTicketReleased() {
+    /// [RecoveryListener#onRecoveryDone] replaces the InFlight ticket with [AttemptConcluded] before
+    /// [ShardStateAction#shardStarted] reaches master, so a shard that just finished recovering still has
+    /// something for [IndicesClusterStateService#getLocalRecoveryRetryCount] to read while master still sees it
+    /// as initializing.
+    public void testGetLocalRecoveryRetryCountReadsAttemptConcludedTicketAfterRecoveryDone() {
         ShardRouting shardRouting = applyInitializingPrimary();
         int retries = randomIntBetween(1, 5);
         handleRecoveryFailureWithRetries(shardRouting, retries);
@@ -606,14 +640,16 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         assertTrue(isInFlight(shardRouting));
 
         indicesService.completeRecoveryViaListener();
-        assertFalse(indicesClusterStateService.pendingAllocationStates.containsKey(allocationKey(shardRouting)));
+        assertThat(attemptConcludedRetryCount(shardRouting), equalTo(retries));
         assertNotNull(indicesService.getShardOrNull(shardRouting.shardId()));
 
         assertThat(indicesClusterStateService.getLocalRecoveryRetryCount(shardRouting), equalTo(retries));
     }
 
-    /// [IndicesClusterStateService#getLocalRecoveryRetryCount] should not filter on active shards.
-    public void testGetLocalRecoveryRetryCountForActiveShard() {
+    /// Once a cluster state is applied showing the shard as started, the [AttemptConcluded] ticket left by
+    /// [RecoveryListener#onRecoveryDone] is evicted like any other stale ticket , and
+    /// [IndicesClusterStateService#getLocalRecoveryRetryCount] has nothing left to report.
+    public void testGetLocalRecoveryRetryCountIsZeroOnceShardStartedIsApplied() {
         ShardRouting shardRouting = applyInitializingPrimary();
         int retries = randomIntBetween(1, 5);
         handleRecoveryFailureWithRetries(shardRouting, retries);
@@ -628,8 +664,9 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         ).withAllocationId(shardRouting.allocationId()).build();
         applyState(stateWithShardRouting(started));
         assertTrue(indicesService.getShardOrNull(shardRouting.shardId()).routingEntry().active());
+        assertFalse(indicesClusterStateService.pendingAllocationStates.containsKey(allocationKey(started)));
 
-        assertThat(indicesClusterStateService.getLocalRecoveryRetryCount(started), equalTo(retries));
+        assertThat(indicesClusterStateService.getLocalRecoveryRetryCount(started), equalTo(0));
     }
 
     /// A shard that's never failed has an InFlight ticket with a zero retry count.
@@ -680,8 +717,7 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         assertThat(indicesClusterStateService.getLocalRecoveryRetryCount(shardRouting), equalTo(retries));
     }
 
-    /// When failing a shard we must carry forward the retry count for that shard into the failure ticket,
-    /// also when failure doesn't go through [RecoveryListener#onRecoveryFailure]
+    /// When failing a shard we must carry forward the retry count from [AttemptConcluded].
     public void testGetLocalRecoveryRetryCountCarriesForwardWhenShardFailsAfterTicketReleased() {
         ShardRouting shardRouting = applyInitializingPrimary();
         int retries = randomIntBetween(1, 5);
@@ -689,7 +725,7 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         deterministicTaskQueue.runAllRunnableTasks();
 
         indicesService.completeRecoveryViaListener();
-        assertFalse(indicesClusterStateService.pendingAllocationStates.containsKey(allocationKey(shardRouting)));
+        assertThat(attemptConcludedRetryCount(shardRouting), equalTo(retries));
         assertThat(indicesClusterStateService.getLocalRecoveryRetryCount(shardRouting), equalTo(retries));
 
         // An unrelated engine failure, reported via the onShardFailure callback
@@ -701,6 +737,37 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         assertTrue(isFailureReported(shardRouting));
         assertNull(indicesService.getShardOrNull(shardRouting.shardId()));
         assertThat(indicesClusterStateService.getLocalRecoveryRetryCount(shardRouting), equalTo(retries));
+    }
+
+    /// Unlike [testGetLocalRecoveryRetryCountCarriesForwardWhenShardFailsAfterTicketReleased] , once a cluster state
+    /// is applied that actually reflects the shard as started, the [AttemptConcluded] ticket is evicted and there's
+    /// nothing left to carry forward: a later unrelated failure must not inherit any retry count, since we're no longer
+    /// "inside" a recovery attempt -- it's a fresh failure against a long-settled shard, same as if it had never retried
+    /// at all.
+    public void testGetLocalRecoveryRetryCountDoesNotCarryForwardAfterShardStartedIsApplied() {
+        ShardRouting shardRouting = applyInitializingPrimary();
+        int retries = randomIntBetween(1, 5);
+        handleRecoveryFailureWithRetries(shardRouting, retries);
+        deterministicTaskQueue.runAllRunnableTasks();
+        indicesService.completeRecoveryViaListener();
+
+        ShardRouting started = TestShardRouting.shardRoutingBuilder(
+            shardRouting.shardId(),
+            shardRouting.currentNodeId(),
+            true,
+            ShardRoutingState.STARTED
+        ).withAllocationId(shardRouting.allocationId()).build();
+        applyState(stateWithShardRouting(started));
+        assertFalse(indicesClusterStateService.pendingAllocationStates.containsKey(allocationKey(started)));
+
+        // An unrelated engine failure, reported via the onShardFailure callback like IndicesService#createShard wires it.
+        final var onShardFailure = indicesService.lastOnShardFailure;
+        assertNotNull(onShardFailure);
+        onShardFailure.accept(new IndexShard.ShardFailure(started, primaryTerm(started), "simulated engine failure", null));
+        deterministicTaskQueue.runAllRunnableTasks();
+
+        assertTrue(isFailureReported(started));
+        assertThat(indicesClusterStateService.getLocalRecoveryRetryCount(started), equalTo(0));
     }
 
     /// No pending allocation state and no local [IndexShard] at all.
@@ -878,6 +945,10 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
 
     public void testFailSilentDoesNotBlockRecreation() {
         ShardRouting shardRouting = applyInitializingPrimary();
+        int retries = randomIntBetween(1, 5);
+        handleRecoveryFailureWithRetries(shardRouting, retries);
+        deterministicTaskQueue.runAllRunnableTasks();
+
         indicesClusterStateService.handleRecoveryFailure(
             shardRouting,
             FAIL_SILENT,
@@ -885,13 +956,18 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
             new Exception("master will find out another way"),
             currentInFlight(shardRouting)
         );
-        assertFalse(indicesClusterStateService.pendingAllocationStates.containsKey(allocationKey(shardRouting)));
+        // Replaced with AttemptConcluded, not cleared outright, so the count survives until this node's cluster
+        // state reflects what happens to this allocation next.
+        assertThat(attemptConcludedRetryCount(shardRouting), equalTo(retries));
+        assertThat(indicesClusterStateService.getLocalRecoveryRetryCount(shardRouting), equalTo(retries));
 
         int createsBefore = indicesService.createShardCalls.get();
         applyState(stateWithShardRouting(shardRouting));
 
         assertThat(indicesService.createShardCalls.get(), equalTo(createsBefore + 1));
         verify(shardStateAction, never()).localShardFailed(any(), anyString(), any(), any(), any());
+        // Not a continuation of the attempt that was silently dropped -- the recreated shard starts counting fresh.
+        assertThat(indicesService.getShardOrNull(shardRouting.shardId()).recoveryState().getLocalRetries(), equalTo(0));
     }
 
     public void testFailSilentAndBlockEvictedWhenPrimaryTermBumped() {
@@ -1323,10 +1399,11 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         deterministicTaskQueue.runAllTasksInTimeOrder();
 
         assertNotNull(indicesService.getShardOrNull(shardRouting.shardId()));
-        // InFlight is held through recovery, then released once recovery actually finishes.
+        // InFlight is held through recovery, then replaced with AttemptConcluded once recovery actually finishes.
         assertTrue(isInFlight(shardRouting));
         indicesService.completeRecoveryViaListener();
-        assertFalse(indicesClusterStateService.pendingAllocationStates.containsKey(allocationKey(shardRouting)));
+        assertFalse(isInFlight(shardRouting));
+        assertTrue(isAttemptConcluded(shardRouting));
     }
 
     public void testLockWaitGivesUpWhenAllocationGoesStale() {
@@ -1621,6 +1698,16 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         return indicesClusterStateService.pendingAllocationStates.get(
             allocationKey(routing)
         ) instanceof IndicesClusterStateService.PendingAllocationState.FailureReported;
+    }
+
+    private boolean isAttemptConcluded(ShardRouting routing) {
+        return indicesClusterStateService.pendingAllocationStates.get(allocationKey(routing)) instanceof AttemptConcluded;
+    }
+
+    private int attemptConcludedRetryCount(ShardRouting routing) {
+        var current = indicesClusterStateService.pendingAllocationStates.get(allocationKey(routing));
+        assertThat(current, instanceOf(AttemptConcluded.class));
+        return current.localRecoveryRetries();
     }
 
     private long primaryTerm(ShardRouting shardRouting) {

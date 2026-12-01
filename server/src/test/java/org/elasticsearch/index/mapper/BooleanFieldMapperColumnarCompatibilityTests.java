@@ -464,7 +464,7 @@ public class BooleanFieldMapperColumnarCompatibilityTests extends AbstractColumn
         );
     }
 
-    /** With synthetic_source_keep=arrays outside strict columnar the row path records offsets even for {@code [true]}, so the batch falls back. */
+    /** With synthetic_source_keep=arrays outside strict columnar the row path records offsets even for [true], so the batch falls back. */
     public void testArrayOutsideStrictColumnarBailsOut() throws IOException {
         final Settings settings = Settings.builder()
             .put(tsdbSettings())

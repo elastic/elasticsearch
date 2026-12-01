@@ -28,7 +28,6 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 
-import static org.elasticsearch.cluster.routing.ShardRoutingState.INITIALIZING;
 import static org.elasticsearch.cluster.routing.ShardRoutingState.STARTED;
 import static org.elasticsearch.cluster.routing.TestShardRouting.shardRoutingBuilder;
 import static org.hamcrest.Matchers.aMapWithSize;
@@ -54,10 +53,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
 
         final String node1Name = randomIdentifier();
         final String node2Name = randomValueOtherThan(node1Name, ESTestCase::randomIdentifier);
-        final String primaryNodeName = randomValueOtherThan(
-            node1Name,
-            () -> randomValueOtherThan(node2Name, ESTestCase::randomIdentifier)
-        );
+        final String primaryNodeName = randomValueOtherThan(node1Name, () -> randomValueOtherThan(node2Name, ESTestCase::randomIdentifier));
         final SearchCopyDemand node1SearchCopyDemand = randomSearchcopyDemand();
         final SearchCopyDemand node2SearchCopyDemand = randomSearchcopyDemand();
 
@@ -98,8 +94,14 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
 
         // However, the average load should factor in all search shards
         final NodeSearchLoadCalculator.PerReplicaDemand perReplicaDemand = nodeSearchLoads.perReplicaDemands().get(shardId);
-        assertThat(perReplicaDemand.cpu(), equalTo((node1SearchCopyDemand.cpuDemand() + node2SearchCopyDemand.cpuDemand()) / numberOfReplicas));
-        assertThat(perReplicaDemand.threads(), equalTo((node1SearchCopyDemand.threadDemand() + node2SearchCopyDemand.threadDemand()) / numberOfReplicas));
+        assertThat(
+            perReplicaDemand.cpu(),
+            equalTo((node1SearchCopyDemand.cpuDemand() + node2SearchCopyDemand.cpuDemand()) / numberOfReplicas)
+        );
+        assertThat(
+            perReplicaDemand.threads(),
+            equalTo((node1SearchCopyDemand.threadDemand() + node2SearchCopyDemand.threadDemand()) / numberOfReplicas)
+        );
     }
 
     /**
@@ -272,10 +274,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         assertThat(sourceNodeLoad.cpuCharge(), equalTo(sourceSearchCopyDemand.cpuDemand()));
         assertThat(sourceNodeLoad.threadCharge(), equalTo(sourceSearchCopyDemand.threadDemand()));
         assertThat(sourceNodeLoad.utilCpu(), equalTo(sourceSearchCopyDemand.cpuDemand() / sourceNodeSearchCapacity.nodeCompute()));
-        assertThat(
-            sourceNodeLoad.utilThreads(),
-            equalTo(sourceSearchCopyDemand.threadDemand() / sourceNodeSearchCapacity.threadBudget())
-        );
+        assertThat(sourceNodeLoad.utilThreads(), equalTo(sourceSearchCopyDemand.threadDemand() / sourceNodeSearchCapacity.threadBudget()));
 
         // The destination has not started the copy
         assertThat(nodeSearchLoads.nodeLoads(), not(hasKey(targetNodeName)));

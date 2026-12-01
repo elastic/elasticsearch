@@ -300,7 +300,11 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
      */
     private static boolean isAssignmentTarget(ParserRuleContext ctx) {
         ParserRuleContext parent = ctx.getParent();
-        if (parent == null || parent.children == null) {
+        if (parent == null || parent.children == null
+        // These lists only hold names and commas, never an assignment. Skipping them avoids looking for the name among the
+        // children of a list that can be long, like the columns of a KEEP, for every one of its names.
+            || parent instanceof EsqlBaseParser.QualifiedNamePatternsContext
+            || parent instanceof EsqlBaseParser.QualifiedNamesContext) {
             return false;
         }
         int index = parent.children.indexOf(ctx);
@@ -1360,10 +1364,7 @@ public abstract class ExpressionBuilder extends IdentifierBuilder {
         Source src = source(ctx);
         NamedExpression enrichField = enrichFieldName(ctx.enrichField);
         NamedExpression newName = enrichFieldName(ctx.newName);
-        if (newName == null) {
-            return enrichField;
-        }
-        return new Alias(src, newName.name(), enrichField);
+        return newName == null ? enrichField : new Alias(src, newName.name(), enrichField);
     }
 
     private NamedExpression enrichFieldName(EsqlBaseParser.QualifiedNamePatternContext ctx) {

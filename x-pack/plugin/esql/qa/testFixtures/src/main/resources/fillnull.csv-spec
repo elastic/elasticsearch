@@ -1635,6 +1635,7 @@ FROM employees
 | EVAL _foo = gender, _fox = gender
 | FILLNULL "x" ON _fo*
 ;
+warningRegex:Column name \[_foo\] starts with \[_\], which is reserved for internal columns
 
 gender:keyword | _foo:keyword | _fox:keyword
 null           | x            | x
@@ -1692,6 +1693,7 @@ FROM employees
 | EVAL _score = gender
 | FILLNULL "x" ON gender, _score
 ;
+warningRegex:Column name \[_score\] starts with \[_\], which is reserved for internal columns
 
 gender:keyword | _score:keyword
 x              | x

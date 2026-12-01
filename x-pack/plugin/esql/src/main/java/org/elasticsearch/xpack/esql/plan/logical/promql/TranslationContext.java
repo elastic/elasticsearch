@@ -111,6 +111,12 @@ public record TranslationContext(
     private static final Instant EPOCH_MIN = Instant.EPOCH;
     private static final Instant EPOCH_MAX = Instant.ofEpochMilli(DateUtils.MAX_MILLIS_BEFORE_9999);
 
+    /**
+     * The name of a key derived from a label container to group by, as Prometheus calls the labels a node matches or ranks
+     * within a signature. A key is not a label container: it stands beside the one it derives from until the node is done.
+     */
+    public static final String SIGNATURE = "$prom_sig";
+
     /** The command exposes every label of the result series: the full open label space. */
     public TranslationContext(PromqlCommand cmd, AnalyzerContext analyzer) {
         this(cmd, analyzer, null, open(), null, AbstractTimeSeriesMetadataFunction.roots(analyzer.indexResolution().values()));
@@ -189,7 +195,10 @@ public record TranslationContext(
      */
     public IntermediateResult translate(LogicalPlan node) {
         if (node instanceof PromqlPlan promql) {
-            return promql.translate(this);
+            IntermediateResult table = promql.translate(this);
+            assert enableTsMetaFunctions() == false || labelContainers(table.plan()).size() <= 1
+                : "invariant: a table carries at most one label container, got " + labelContainers(table.plan()) + " from " + node;
+            return table;
         }
         throw new QlIllegalArgumentException("Unsupported PromQL plan node: {}", node);
     }
@@ -275,46 +284,24 @@ public record TranslationContext(
 
     /* Shared by every `final` translation root */
     private LogicalPlan doTranslateFinal(LogicalPlan plan, boolean localRelation) {
-        assert enableTsMetaFunctions() == false || carriesOneLabelContainer(plan)
-            : "invariant: every node carries at most one label container, got " + plan;
         plan = emitNullsFilter(cmd.source(), emitFinalProjection(plan), cmd.valueAttribute());
         return localRelation ? plan : emitByStepFilter(plan);
     }
 
     /**
-     * Whether every node above the source outputs at most one label container: with the label container functions a node
-     * changing the labels of a table's one label container replaces it rather than adding another. A label container is
-     * {@code _timeseries} or a value derived from one by leaving labels out of it or writing labels into it; one a node only
-     * groups by, as the labels an {@code or} matches on, is a key rather than a container.
+     * The label containers {@code plan} outputs. With the label container functions a table carries one, as
+     * {@code _timeseries}: a node changing its labels replaces it rather than adding another. A label container is
+     * {@code _timeseries} or a value derived from one by leaving labels out of it or writing labels into it. A node may hold
+     * more of them while it works, as a key to group by or the containers of the operands it joins, but not in its result.
      */
-    private static boolean carriesOneLabelContainer(LogicalPlan plan) {
-        Set<NameId> containers = new HashSet<>();
-        Set<NameId> keys = new HashSet<>();
-        plan.forEachUp(node -> {
-            node.forEachExpression(Alias.class, alias -> {
-                if (isLabelContainer(alias.child(), containers)) {
-                    containers.add(alias.id());
-                }
-            });
-            List<? extends Expression> groupings = switch (node) {
-                case Aggregate aggregate -> aggregate.groupings();
-                case TopNBy topNBy -> topNBy.groupings();
-                case PackDims packDims -> packDims.dims();
-                default -> List.of();
-            };
-            for (Expression grouping : groupings) {
-                if (grouping instanceof NamedExpression named) {
-                    keys.add(named.id());
-                }
+    private static List<Attribute> labelContainers(LogicalPlan plan) {
+        Set<NameId> derived = new HashSet<>();
+        plan.forEachUp(node -> node.forEachExpression(Alias.class, alias -> {
+            if (isLabelContainer(alias.child(), derived)) {
+                derived.add(alias.id());
             }
-        });
-        return plan.anyMatch(
-            node -> node.children().isEmpty() == false
-                && node.output()
-                    .stream()
-                    .filter(attribute -> keys.contains(attribute.id()) == false && isLabelContainer(attribute, containers))
-                    .count() > 1
-        ) == false;
+        }));
+        return plan.output().stream().filter(attribute -> isLabelContainer(attribute, derived)).toList();
     }
 
     private static boolean isLabelContainer(Expression expression, Set<NameId> containers) {
@@ -429,7 +416,7 @@ public record TranslationContext(
             } else if (packings.contains(attr.name())) {
                 continue;
             } else if (attr.name().equals(MetadataAttribute.TIMESERIES) && dropsMetricName()) {
-                Alias signature = new Alias(source, "$prom_sig", unset(attr, Stream.of(LabelMatcher.NAME)));
+                Alias signature = new Alias(source, SIGNATURE, unset(attr, Stream.of(LabelMatcher.NAME)));
                 plan = new Eval(source, plan, List.of(signature));
                 groupings.add(signature.toAttribute());
             } else if (attr.name().equals(cmd.valueColumnName()) == false) {

@@ -237,7 +237,7 @@ public final class MetadataManipulationFunction extends PromqlFunctionCall {
             // series' identity is the relabeled one; every coarser packing derives from it.
             Set<String> finest = aggregated.schema().finestSkip();
             if (finest.contains(name) == false) {
-                Attribute packing = aggregated.packed(finest);
+                Attribute packing = context.packed(aggregated, finest);
                 var written = new TimeSeriesMetadataSet(
                     source,
                     packing,
@@ -262,13 +262,21 @@ public final class MetadataManipulationFunction extends PromqlFunctionCall {
             plan = new Project(context.cmd().source(), plan, unshadowed);
         }
         TranslationSchema schema = union(aggregated.schema(), finite(List.of(name)));
+        var relabeled = new IntermediateResult(
+            plan,
+            schema,
+            aggregated.value(),
+            aggregated.step(),
+            aggregated.pendingFilter(),
+            Kind.AFTER_INITIAL_AGGREGATE
+        );
         // A relabel that may overwrite a label can leave two series with one label set, which Prometheus fails. The check reads
         // every label of a series: the label columns of a concrete input, or the packing with the label columns it leaves out.
         Set<String> finest = schema.finestSkip();
         boolean complete = concrete || finest != null && schema.labels().containsAll(finest);
         if (context.enableTsMetaFunctions() && overwrites && complete) {
             var labels = new ArrayList<Attribute>();
-            Attribute packing = opaque ? TranslationContext.find(plan.output(), TranslationContext.mapOpen(schema.finestSkip())) : null;
+            Attribute packing = opaque ? context.packed(relabeled, finest) : null;
             if (packing != null) {
                 labels.add(packing);
             }
@@ -286,14 +294,7 @@ public final class MetadataManipulationFunction extends PromqlFunctionCall {
                 TranslationContext.DUPLICATE_LABELSET
             );
         }
-        return new IntermediateResult(
-            plan,
-            schema,
-            aggregated.value(),
-            aggregated.step(),
-            aggregated.pendingFilter(),
-            Kind.AFTER_INITIAL_AGGREGATE
-        );
+        return relabeled.with(plan, schema, aggregated.value());
     }
 
     /**

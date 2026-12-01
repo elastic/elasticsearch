@@ -15,12 +15,15 @@ import org.elasticsearch.xpack.esql.generator.EsqlQueryGenerator;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator.CommandDescription;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator.ValidationResult;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.generator.command.CommandGenerator.EMPTY_DESCRIPTION;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
@@ -40,9 +43,10 @@ public class FillNullGeneratorTests extends ESTestCase {
 
     public void testValueTargetedFillLeavingANullFailsValidation() {
         CommandDescription command = valueTargeted("a");
-        // Column "a" is still null in a row after a FILLNULL that targeted it with a type-matched value: that must fail.
-        List<List<Object>> before = List.of(Arrays.asList(null, "x"), Arrays.asList(5, "y"));
-        List<List<Object>> after = List.of(Arrays.asList(null, "x"), Arrays.asList(5, "y"));
+        // Column "a" holds a null after a FILLNULL that targeted it with a type-matched value: that must fail. The null is in a row
+        // where the input had none, so only a check of the result alone, not of the rows that were null in the input, catches it.
+        List<List<Object>> before = List.of(Arrays.asList(5, "x"), Arrays.asList(7, "y"));
+        List<List<Object>> after = List.of(Arrays.asList(5, "x"), Arrays.asList(null, "y"));
 
         ValidationResult result = FillNullGenerator.INSTANCE.validateOutput(List.of(), command, SCHEMA, before, SCHEMA, after);
 
@@ -62,33 +66,37 @@ public class FillNullGeneratorTests extends ESTestCase {
     }
 
     public void testDefaultTargetedFillIsNotHeldToTheNoNullInvariant() {
-        // DEFAULT can leave nulls (types with no default), so a leftover null must not fail validation.
+        // DEFAULT can leave nulls (types with no default), so a leftover null must not fail validation. A datetime has no default,
+        // so the null in "d" is one that DEFAULT really leaves behind.
+        List<Column> schema = List.of(column("d", "datetime"), column("b", "keyword"));
         CommandDescription command = new CommandDescription(
             FillNullGenerator.FILL_NULL,
             FillNullGenerator.INSTANCE,
-            " | fillnull DEFAULT ON a",
-            Map.of(FillNullGenerator.FILLED_FIELDS, List.of("a"), FillNullGenerator.HAS_FILL_VALUE, false)
+            " | fillnull DEFAULT ON d",
+            Map.of(FillNullGenerator.FILLED_FIELDS, List.of("d"), FillNullGenerator.HAS_FILL_VALUE, false)
         );
         List<List<Object>> before = List.of(Arrays.asList(null, "x"));
         List<List<Object>> after = List.of(Arrays.asList(null, "x"));
 
-        ValidationResult result = FillNullGenerator.INSTANCE.validateOutput(List.of(), command, SCHEMA, before, SCHEMA, after);
+        ValidationResult result = FillNullGenerator.INSTANCE.validateOutput(List.of(), command, schema, before, schema, after);
 
         assertTrue(result.errorMessage(), result.success());
     }
 
     public void testAllFieldsFillIsNotHeldToTheNoNullInvariant() {
-        // ON * fills only the compatible columns, so a leftover null must not fail validation.
+        // ON * fills only the compatible columns, so a leftover null must not fail validation. The value 0 does not fit a keyword,
+        // so the null in "k" is one that "0 ON *" really leaves behind.
+        List<Column> schema = List.of(column("a", "integer"), column("k", "keyword"));
         CommandDescription command = new CommandDescription(
             FillNullGenerator.FILL_NULL,
             FillNullGenerator.INSTANCE,
             " | fillnull 0 ON *",
             Map.of(FillNullGenerator.ALL_FIELDS, Boolean.TRUE)
         );
-        List<List<Object>> before = List.of(Arrays.asList(null, "x"));
-        List<List<Object>> after = List.of(Arrays.asList(null, "x"));
+        List<List<Object>> before = List.of(Arrays.asList(1, null));
+        List<List<Object>> after = List.of(Arrays.asList(1, null));
 
-        ValidationResult result = FillNullGenerator.INSTANCE.validateOutput(List.of(), command, SCHEMA, before, SCHEMA, after);
+        ValidationResult result = FillNullGenerator.INSTANCE.validateOutput(List.of(), command, schema, before, schema, after);
 
         assertTrue(result.errorMessage(), result.success());
     }
@@ -126,14 +134,18 @@ public class FillNullGeneratorTests extends ESTestCase {
                 assertNull(command.context().get(FillNullGenerator.FILLED_FIELDS));
             } else {
                 assertThat(command.context().get(FillNullGenerator.FILLED_FIELDS), instanceOf(List.class));
-                assertFalse(((List<?>) command.context().get(FillNullGenerator.FILLED_FIELDS)).isEmpty());
+                List<?> filled = (List<?>) command.context().get(FillNullGenerator.FILLED_FIELDS);
+                assertFalse(filled.isEmpty());
+                // The context holds the concrete columns the targets select, which a pattern is expanded to: the validator looks them up
+                // by name, so a pattern kept as text would silently skip its columns.
+                assertThat(command.commandString(), filled, containsInAnyOrder(selectedColumns(command, previousOutput).toArray()));
+                // Classified by the fill operand: a string value may spell DEFAULT, as in fillnull "DEFAULT" ON k.
                 if (Boolean.TRUE.equals(command.context().get(FillNullGenerator.HAS_FILL_VALUE))) {
                     valueTargeted++;
-                    // A concrete value, not DEFAULT.
-                    assertThat(command.commandString(), not(containsString("DEFAULT")));
+                    assertThat(command.commandString(), fillOperand(command), not(equalTo("DEFAULT")));
                 } else {
                     defaultTargeted++;
-                    assertThat(command.commandString(), containsString("DEFAULT"));
+                    assertThat(command.commandString(), fillOperand(command), equalTo("DEFAULT"));
                 }
             }
         }
@@ -184,6 +196,29 @@ public class FillNullGeneratorTests extends ESTestCase {
         assertThat("no ON * generated", onStar, greaterThan(0));
         assertThat("no eligible column filled by name", namedEligible, greaterThan(0));
         assertThat("no prefix pattern generated", patternEmitted, greaterThan(0));
+    }
+
+    /** The fill value or {@code DEFAULT} between {@code fillnull} and {@code ON} in a {@code | fillnull <operand> ON <targets>} command. */
+    private static String fillOperand(CommandDescription command) {
+        String prefix = " | fillnull ";
+        assertThat(command.commandString(), startsWith(prefix));
+        int on = command.commandString().lastIndexOf(" ON ");
+        assertThat(command.commandString(), on, greaterThan(prefix.length() - 1));
+        return command.commandString().substring(prefix.length(), on);
+    }
+
+    /** The concrete columns of {@code columns} that the targets of {@code command} select: a name is itself, a pattern its matches. */
+    private static List<String> selectedColumns(CommandDescription command, List<Column> columns) {
+        List<String> selected = new ArrayList<>();
+        for (String target : targets(command)) {
+            if (target.endsWith("*")) {
+                String prefix = EsqlQueryGenerator.unquote(target.substring(0, target.length() - 1));
+                columns.stream().map(Column::name).filter(n -> n.startsWith(prefix)).distinct().forEach(selected::add);
+            } else {
+                selected.add(EsqlQueryGenerator.unquote(target));
+            }
+        }
+        return selected;
     }
 
     /** The comma-separated targets after {@code ON} in a {@code | fillnull <value> ON <targets>} command. */

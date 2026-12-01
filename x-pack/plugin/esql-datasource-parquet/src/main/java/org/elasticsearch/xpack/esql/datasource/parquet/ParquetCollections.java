@@ -137,8 +137,8 @@ final class ParquetCollections {
      * Adds the element's fields to {@code out}, or sets {@code unreadable} and stops at the first field that cannot be
      * read. A plain value is one field, typed as the same field is as a column
      * ({@link ParquetFormatReader#convertParquetTypeToEsql}); a struct's fields are further fields of the same element, as
-     * long as their depth in the file's schema is within the column walk's flattening depth. A list in either layout, a map, and a field with no type
-     * each make the whole list unreadable. Each field is charged by its dotted path, the name the record keeps.
+     * long as their depth in the file's schema is within the column walk's flattening depth. A list in either layout, a map,
+     * and a field with no type each make the whole list unreadable. Each field is charged by its dotted path, the name the record keeps.
      */
     private static void leaves(GroupType group, String prefix, String path, int depth, List<Leaf> out, String[] unreadable, Walk walk) {
         if (depth > ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH) {

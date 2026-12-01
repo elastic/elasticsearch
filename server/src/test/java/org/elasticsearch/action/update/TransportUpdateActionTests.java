@@ -144,7 +144,7 @@ public class TransportUpdateActionTests extends ESTestCase {
                 mock(UpdateHelper.class),
                 new ActionFilters(new HashSet<>()),
                 indexNameExpressionResolver,
-                mock(IndicesService.class, withSettings().stubOnly()),
+                mock(IndicesService.class),
                 new AutoCreateIndex(
                     Settings.EMPTY,
                     new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
@@ -524,10 +524,10 @@ public class TransportUpdateActionTests extends ESTestCase {
     }
 
     /**
-     * The parsed source map only has to live inside {@link UpdateHelper#prepare}, so an update with no {@code _source} to return must
+     * The parsed source map only has to live inside {@link UpdateHelper#prepare}, so an update that returns no {@code _source} must
      * not keep it reachable while its bulk is in flight.
      */
-    public void testUpdateWithoutSourceDoesNotRetainSourceMapWhileBulkIsInFlight() throws Exception {
+    public void testUpdateWithoutSourceDoesNotRetainTheMap() throws Exception {
         final XContentType contentType = randomContentType();
         final SampleDocument document = new SampleDocument();
         final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
@@ -543,7 +543,7 @@ public class TransportUpdateActionTests extends ESTestCase {
     /**
      * An unfiltered {@code _source: true} update returns the bytes that were sent to the bulk, so it never needs the source map.
      */
-    public void testUpdateWithUnfilteredSourceReturnsIndexedBytesAndDoesNotRetainSourceMapWhileBulkIsInFlight() throws Exception {
+    public void testUnfilteredSourceUpdateReturnsIndexedBytesWithoutRetainingTheMap() throws Exception {
         final XContentType contentType = randomContentType();
         final SampleDocument document = new SampleDocument();
         final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
@@ -561,7 +561,7 @@ public class TransportUpdateActionTests extends ESTestCase {
      * A filtered {@code _source} is built from the bytes the index request carried before the bulk ran, even if the bulk rewrote the
      * request's source (as inference does). The source map is not kept alive to do it.
      */
-    public void testUpdateWithFilteredSourceReturnsFilteredPreBulkSourceAndDoesNotRetainSourceMapWhileBulkIsInFlight() throws Exception {
+    public void testFilteredUpdateReturnsPreBulkSourceWithoutRetainingTheMap() throws Exception {
         final XContentType contentType = randomContentType();
         final SampleDocument document = new SampleDocument();
         final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
@@ -582,7 +582,7 @@ public class TransportUpdateActionTests extends ESTestCase {
     /**
      * A delete that returns no {@code _source} has no use for the source map, so it must not be kept reachable while the bulk runs.
      */
-    public void testDeleteWithoutSourceDoesNotRetainSourceMapWhileBulkIsInFlight() throws Exception {
+    public void testDeleteWithoutSourceDoesNotRetainTheMap() throws Exception {
         final XContentType contentType = randomContentType();
         final SampleDocument document = new SampleDocument();
         final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
@@ -596,10 +596,27 @@ public class TransportUpdateActionTests extends ESTestCase {
     }
 
     /**
+     * With {@code _source} switched off the includes are ignored, so a delete has no use for the map even though a filter is present.
+     */
+    public void testDeleteWithSourceDisabledAndIncludesDoesNotRetainTheMap() throws Exception {
+        final XContentType contentType = randomContentType();
+        final SampleDocument document = new SampleDocument();
+        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
+        final UpdateRequest request = updateRequest().fetchSource(document.randomIncludes(), document.randomExcludes()).fetchSource(false);
+        final InFlightUpdate update = startUpdate(request, () -> deletedResult(document, contentType, reachabilityChecker));
+
+        final InFlightBulk bulk = update.awaitBulk();
+        reachabilityChecker.ensureUnreachable();
+        completeBulk(bulk, DocWriteRequest.OpType.DELETE, new DeleteResponse(SHARD_ID, "1", 0, 1, 2, true));
+
+        assertNull(update.awaitResponse().getGetResult());
+    }
+
+    /**
      * A delete that asks for a filtered {@code _source} has no other copy of the document, because the bulk delete carries no source,
      * so the map stays reachable until the response is built and is released straight afterwards.
      */
-    public void testDeleteWithFilteredSourceKeepsSourceMapUntilTheResponseIsBuilt() throws Exception {
+    public void testFilteredDeleteKeepsTheMapOnlyUntilTheResponseIsBuilt() throws Exception {
         final XContentType contentType = randomContentType();
         final SampleDocument document = new SampleDocument();
         final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
@@ -644,7 +661,7 @@ public class TransportUpdateActionTests extends ESTestCase {
     }
 
     private static BytesReference expectedFilteredSource(UpdateRequest request, SampleDocument document, XContentType contentType) {
-        // A fresh copy of the document, so the original map that the action works on stays unreferenced by the test.
+        // Built from a new copy of the document so the test never holds the map the action is working on.
         return UpdateHelper.extractGetResult(
             request,
             SHARD_ID.getIndexName(),
@@ -680,8 +697,8 @@ public class TransportUpdateActionTests extends ESTestCase {
     private InFlightUpdate startUpdate(UpdateRequest request, Supplier<UpdateHelper.Result> resultFactory) throws Exception {
         final InFlightUpdate inFlight = new InFlightUpdate();
 
-        // The real UpdateHelper needs a live shard with a translog and engine to look the document up, so it's stubbed to return the
-        // result the scenario needs. thenAnswer rather than thenReturn, so the stub doesn't keep the result (and its map) alive.
+        // The real UpdateHelper needs a live shard and engine to look the document up, so it's stubbed to return the scenario's result.
+        // The result is built per call because a fixed return value would keep the map reachable from the stub.
         final UpdateHelper updateHelper = mock(UpdateHelper.class, withSettings().stubOnly());
         when(updateHelper.prepare(any(), any(), any(), any(), any())).thenAnswer(invocation -> resultFactory.get());
 
@@ -732,13 +749,7 @@ public class TransportUpdateActionTests extends ESTestCase {
                 EmptySystemIndices.INSTANCE
             ),
             client
-        ) {
-            @Override
-            protected Executor executor(ShardId shardId) {
-                // shardOperation asserts it's running on a write thread.
-                return THREAD_POOL.executor(ThreadPool.Names.WRITE);
-            }
-        };
+        );
 
         @SuppressWarnings("unchecked")
         final RequestHandlerRegistry<UpdateRequest> shardHandler = (RequestHandlerRegistry<UpdateRequest>) transportService

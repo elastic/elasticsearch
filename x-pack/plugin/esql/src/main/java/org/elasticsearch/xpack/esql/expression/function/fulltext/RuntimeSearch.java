@@ -22,7 +22,6 @@ import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.similarities.BooleanSimilarity;
 import org.apache.lucene.search.similarities.Similarity;
 import org.apache.lucene.util.BytesRef;
-import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -75,8 +74,7 @@ public final class RuntimeSearch {
      * and the score evaluator of a {@code match} each compile their own query, so each has its own budget. No circuit
      * breaker accounts for the automata, they live as long as the query runs, and concurrent queries add up, so the
      * budget is small relative to the heap. It still fits 32 distinct 20-character terms at {@code fuzziness: AUTO}
-     * (two edits, about 360 KB of automata each) with room to spare, even though a clause is admitted on its
-     * {@link FuzzyQueries#estimateBytes} estimate (about 950 KB for such a term) rather than its actual size.
+     * (two edits, about 360 KB of automata each) with room to spare.
      */
     static final long PREBUILT_FUZZY_AUTOMATA_BUDGET_BYTES = ByteSizeValue.ofMb(16).getBytes();
 
@@ -239,8 +237,7 @@ public final class RuntimeSearch {
      * automata are built once instead of on every per-row rewrite against the {@link MemoryIndex}. Equal clauses,
      * such as a repeated word, share one instance. Clauses that don't fit in what is left of
      * {@link #PREBUILT_FUZZY_AUTOMATA_BUDGET_BYTES} stay plain {@link FuzzyQuery}s and keep rebuilding their automata
-     * per row. So does a clause whose automaton is too complex to determinize, which fails when the query first runs.
-     * The walk covers the {@link BooleanQuery} and {@link BoostQuery} wrappers a compiled {@code match} query can
+     * per row. The walk covers the {@link BooleanQuery} and {@link BoostQuery} wrappers a compiled {@code match} query can
      * contain and returns the same instance for any subtree it leaves unchanged.
      */
     static Query prebuildFuzzyAutomata(Query query) {
@@ -282,14 +279,14 @@ public final class RuntimeSearch {
         }
 
         private FuzzyQuery prebuild(FuzzyQuery fuzzy) {
-            // the estimate scales with the segment count, and the per-row MemoryIndex has one segment
+            // Skips building automata that the estimate already rules out. The estimate scales with the segment count,
+            // and the per-row MemoryIndex has one segment.
             if (FuzzyQueries.estimateBytes(fuzzy, 1) > remainingBytes) {
                 return fuzzy;
             }
-            PrebuiltFuzzyQuery query;
-            try {
-                query = new PrebuiltFuzzyQuery(fuzzy);
-            } catch (TooComplexToDeterminizeException e) {
+            PrebuiltFuzzyQuery query = new PrebuiltFuzzyQuery(fuzzy);
+            // The estimate charges nothing for the prefix, but the automata hold it, so they can be larger than estimated
+            if (query.ramBytesUsed() > remainingBytes) {
                 return fuzzy;
             }
             remainingBytes -= query.ramBytesUsed();

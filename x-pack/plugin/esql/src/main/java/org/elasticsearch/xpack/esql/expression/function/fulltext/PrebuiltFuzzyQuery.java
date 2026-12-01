@@ -12,7 +12,6 @@ import org.apache.lucene.index.Terms;
 import org.apache.lucene.index.TermsEnum;
 import org.apache.lucene.search.BoostAttribute;
 import org.apache.lucene.search.FuzzyQuery;
-import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.TopTermsRewrite;
 import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.AttributeSource;
@@ -21,7 +20,6 @@ import org.apache.lucene.util.RamUsageEstimator;
 import org.apache.lucene.util.UnicodeUtil;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.apache.lucene.util.automaton.LevenshteinAutomata;
-import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -32,13 +30,14 @@ import java.util.Arrays;
  * Runtime {@code match} rewrites its query per row against a fresh single-document
  * {@link org.apache.lucene.index.memory.MemoryIndex}, and a plain {@link FuzzyQuery} rebuilds its automata on every
  * rewrite. Lucene avoids keeping automata on the query because query caches use queries as keys. That doesn't apply
- * here: the query lives only as long as the evaluator factory. No circuit breaker accounts for the automata. Instead,
+ * here: {@link org.apache.lucene.index.memory.MemoryIndex#createSearcher} disables the query cache, and the query
+ * lives only as long as the evaluator factory. No circuit breaker accounts for the automata. Instead,
  * {@link RuntimeSearch#prebuildFuzzyAutomata} keeps the {@link #ramBytesUsed} of all prebuilt clauses in a compiled
  * query under a fixed budget and leaves the rest as plain {@link FuzzyQuery}s.
  * <p>
- * One instance serves the evaluators of every driver running the query. That is safe because the terms enum only reads
- * the automata. {@link CompiledAutomaton#floor} writes to scratch state inside the automaton and must not be called
- * on them.
+ * One instance serves the evaluators of every driver created from the same evaluator factory. That is safe because
+ * the terms enum only reads the automata. {@link CompiledAutomaton#floor} writes to scratch state inside the
+ * automaton and must not be called on them.
  * <p>
  * Hits and scores are identical to {@link FuzzyQuery}: the terms enum sets the same {@link BoostAttribute} as
  * {@code FuzzyTermsEnum}, and the inherited rewrite method selects and scores the terms. The enum doesn't lower the
@@ -52,16 +51,14 @@ final class PrebuiltFuzzyQuery extends FuzzyQuery implements Accountable {
     private final CompiledAutomaton[] automata;
     private final int termLength;
 
-    /**
-     * @throws TooComplexToDeterminizeException if an automaton for the term is too complex to determinize
-     */
     PrebuiltFuzzyQuery(FuzzyQuery query) {
         super(
             query.getTerm(),
             query.getMaxEdits(),
             query.getPrefixLength(),
-            // FuzzyQuery has no maxExpansions getter; it only feeds equals/hashCode and validation, so take it from the rewrite method
-            query.getRewriteMethod() instanceof TopTermsRewrite<?> topTerms ? topTerms.getSize() : FuzzyQuery.defaultMaxExpansions,
+            // FuzzyQuery has no maxExpansions getter. The value only feeds equals/hashCode and validation: the rewrite method limits
+            // the terms, and equals compares it too.
+            FuzzyQuery.defaultMaxExpansions,
             query.getTranspositions(),
             query.getRewriteMethod()
         );
@@ -98,14 +95,6 @@ final class PrebuiltFuzzyQuery extends FuzzyQuery implements Accountable {
     @Override
     public CompiledAutomaton getAutomata() {
         return automata[automata.length - 1];
-    }
-
-    @Override
-    public void visit(QueryVisitor visitor) {
-        if (visitor.acceptField(getField())) {
-            CompiledAutomaton automaton = getAutomata();
-            visitor.consumeTermsMatching(this, getField(), () -> automaton.runAutomaton);
-        }
     }
 
     @Override

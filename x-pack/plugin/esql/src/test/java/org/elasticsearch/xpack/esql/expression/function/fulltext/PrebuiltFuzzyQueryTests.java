@@ -243,7 +243,7 @@ public class PrebuiltFuzzyQueryTests extends ESTestCase {
                 options.put("boost", randomFrom(0.5f, 2.0f, 3.5f));
             }
             if (randomBoolean()) {
-                options.put("prefix_length", between(0, 2));
+                options.put("prefix_length", between(0, 10));
             }
             if (randomBoolean()) {
                 options.put("max_expansions", between(1, 10));
@@ -357,8 +357,44 @@ public class PrebuiltFuzzyQueryTests extends ESTestCase {
     }
 
     /**
-     * The evaluators of every driver share one {@link PrebuiltFuzzyQuery}, so concurrent searches, each on its own
-     * {@link MemoryIndex}, must match and score like the plain {@link FuzzyQuery}.
+     * {@link FuzzyQueries#estimateBytes} charges nothing for the prefix, but the automata hold it. With a prefix that
+     * covers a long term and {@code max_expansions: 1} the automata are larger than estimated, and a budget that fits
+     * the estimate but not the automata leaves the clause plain.
+     */
+    public void testClauseLargerThanEstimateStaysPlain() {
+        String text = randomWord(ASCII_ALPHABET, 200);
+        FuzzyQuery plain = new FuzzyQuery(new Term(FIELD, text), 2, text.length(), 1, randomBoolean());
+        long estimate = FuzzyQueries.estimateBytes(plain, 1);
+        long actual = new PrebuiltFuzzyQuery(plain).ramBytesUsed();
+        assertThat(actual, greaterThan(estimate));
+
+        assertSame(plain, RuntimeSearch.prebuildFuzzyAutomata(plain, randomLongBetween(estimate, actual - 1)));
+        assertThat(RuntimeSearch.prebuildFuzzyAutomata(plain, actual), instanceOf(PrebuiltFuzzyQuery.class));
+    }
+
+    /**
+     * {@code fuzzy_rewrite: top_terms_0} parses to a rewrite that keeps no terms. The prebuilt query accepts it and
+     * behaves like the plain {@link FuzzyQuery} on rows with and without a matching term.
+     */
+    public void testTopTermsZero() throws IOException {
+        MultiTermQuery.RewriteMethod rewriteMethod = QueryParsers.parseRewriteMethod(
+            randomFrom("top_terms_0", "top_terms_boost_0", "top_terms_blended_freqs_0"),
+            null,
+            LoggingDeprecationHandler.INSTANCE
+        );
+        FuzzyQuery plain = new FuzzyQuery(new Term(FIELD, "abcd"), 1, 0, 50, true, rewriteMethod);
+        PrebuiltFuzzyQuery prebuilt = new PrebuiltFuzzyQuery(plain);
+        MemoryIndex memoryIndex = new MemoryIndex();
+        for (String row : List.of("abcd abcc", "wxyz")) {
+            memoryIndex.reset();
+            memoryIndex.addField(FIELD, row, Lucene.STANDARD_ANALYZER);
+            assertSameHitsAndScores(memoryIndex, plain, prebuilt);
+        }
+    }
+
+    /**
+     * Drivers created from the same evaluator factory share one {@link PrebuiltFuzzyQuery}, so concurrent searches,
+     * each on its own {@link MemoryIndex}, must match and score like the plain {@link FuzzyQuery}.
      */
     public void testConcurrentSearchesShareQuery() {
         FuzzyQuery plain = new FuzzyQuery(new Term(FIELD, "abcd"), 2, between(0, 2), between(1, 10), randomBoolean());

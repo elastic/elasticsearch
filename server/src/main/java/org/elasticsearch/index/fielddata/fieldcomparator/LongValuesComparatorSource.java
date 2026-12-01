@@ -9,6 +9,7 @@
 package org.elasticsearch.index.fielddata.fieldcomparator;
 
 import org.apache.lucene.index.BinaryDocValues;
+import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
@@ -308,6 +309,9 @@ public class LongValuesComparatorSource extends IndexFieldData.XFieldComparatorS
         LeafReader reader = context.reader();
         if (allDocsHaveValue(reader, field) == false) {
             return false;
+        }
+        if (indexFieldData == null) {
+            return DocValues.unwrapSingleton(DocValues.getSortedNumeric(reader, field)) != null;
         }
         return loadDocValues(context).isSingleton();
     }

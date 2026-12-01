@@ -1683,6 +1683,7 @@ public class StatelessPlugin extends Plugin
             TranslogConfig translogConfig = config.getTranslogConfig();
             replicator.setBigArrays(translogConfig.getBigArrays());
             if (config.isPromotableToPrimary()) {
+                assert replicator.isRegistered(config.getShardId()) : config.getShardId() + " not registered with translog replicator";
                 TranslogConfig newTranslogConfig = new TranslogConfig(
                     translogConfig.getShardId(),
                     translogConfig.getTranslogPath(),

@@ -367,6 +367,11 @@ public class StatelessIndexNodeRecoveryListener extends AbstractStatelessRecover
                     snapshotsCommitService.getExtraReferenceConsumers(indexShard.shardId())
                 );
             }
+            // StatelessIndexNodeLifecycleListener registers the shard with the translog replicator earlier in the
+            // beforeIndexShardRecovery chain. Otherwise, markShardCommitUploaded would silently ignore uploaded commits.
+            assert translogReplicator.isRegistered(indexShard.shardId())
+                : indexShard.shardId() + " not registered with translog replicator";
+
             statelessCommitService.addConsumerForNewUploadedBcc(indexShard.shardId(), info -> {
                 Set<String> uploadedFiles = info.uploadedBcc()
                     .compoundCommits()

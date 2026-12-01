@@ -165,9 +165,6 @@ Vector Search:
 
 
 ## 9.4.10 [elasticsearch-9.4.10-release-notes]
-```{applies_to}
-stack: ga 9.4.10
-```
 
 ### Highlights [elasticsearch-9.4.10-highlights]
 

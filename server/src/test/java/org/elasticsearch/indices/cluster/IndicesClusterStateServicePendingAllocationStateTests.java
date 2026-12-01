@@ -459,6 +459,37 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         verify(shardStateAction, never()).localShardFailed(any(), anyString(), any(), any(), any());
     }
 
+    public void testAbortIgnoredWhenFailureAlreadyReported() {
+        ShardRouting shardRouting = applyInitializingPrimary();
+        RecoveryListener recoveryListener = indicesService.lastRecoveryListener;
+        assertNotNull(recoveryListener);
+        MockIndexShard shard = indicesService.getShardOrNull(shardRouting.shardId());
+        assertNotNull(shard);
+        var inFlightTicket = currentInFlight(shardRouting);
+
+        // A different failure path (e.g. FailedShardHandler racing in first) already reported this allocation's
+        // failure to master, replacing the same InFlight ticket with FailureReported.
+        indicesClusterStateService.handleRecoveryFailure(
+            shardRouting,
+            FAIL_SEND,
+            primaryTerm(shardRouting),
+            new Exception("already failed via a different path"),
+            inFlightTicket
+        );
+        assertTrue(isFailureReported(shardRouting));
+
+        // The original recovery's own listener aborts late, holding the now-stale InFlight reference. It must be a
+        // no-op: the replace's CAS only succeeds against that exact instance, so FailureReported survives
+        // untouched, not clobbered by a fresh AttemptConcluded.
+        recoveryListener.onRecoveryFailure(
+            new RecoveryFailedException(shard.recoveryState(), "simulated", new Exception("simulated")),
+            ABORT
+        );
+
+        assertTrue(isFailureReported(shardRouting));
+        verify(shardStateAction, times(1)).localShardFailed(eq(shardRouting), anyString(), any(), any(), any());
+    }
+
     public void testInFlightHeldThroughRecoveryReleasedOnCompletion() {
         ShardRouting shardRouting = applyInitializingPrimary();
         // Unlike shard construction alone, the InFlight ticket spans the whole recovery: it must still

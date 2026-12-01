@@ -1670,7 +1670,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 // means (or the master already knows because the master initiated it, e.g. by moving the shard).
                 // Replaced with AttemptConcluded rather than removed, so the retry count stays visible to
                 // getLocalRecoveryRetryCount until this node's cluster state reflects whatever happens to this
-                // allocation next -- same as FAIL_SILENT, and equally non-blocking for a future createShard.
+                // allocation next.
                 final var key = ShardAllocationId.fromRouting(shardRouting);
                 if (pendingAllocationStates.replace(
                     key,

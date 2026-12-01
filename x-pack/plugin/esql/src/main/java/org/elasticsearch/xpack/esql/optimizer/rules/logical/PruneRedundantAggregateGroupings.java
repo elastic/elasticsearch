@@ -42,7 +42,7 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.isIntegral;
  * (e.g. {@code EVAL m = x - 1 | STATS ... BY x, m}) is also re-emitted, but only if {@link ValueCardinality} proves every key it
  * reads single-valued.
  * <p>
- * The proof matters because the dependency holds only while {@code x} is single-valued: on a row where {@code x} is a list, the
+ * The dependency holds only while {@code x} is single-valued: on a row where {@code x} is a list, the
  * query as written evaluates {@code x - 1} to {@code null} (with a warning), while the aggregate unrolls the list into one group per
  * element. Recomputing {@code m} per group would then produce a number where the query returns {@code null}, and the group set itself
  * can differ (a list row and a scalar row with a shared element fall into one group after the rewrite but two before it). A derived

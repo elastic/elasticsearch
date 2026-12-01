@@ -21,6 +21,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.mapper.MapperService;
+import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.translog.Translog;
 
@@ -70,7 +71,10 @@ class BulkPrimaryExecutionContext {
     private DocWriteRequest<?> requestToExecute;
     private BulkItemResponse executionResult;
     private int updateRetryCounter;
-    private long noopMappingUpdateRetryForMappingVersion;
+    // the mappings that a stale mapping update was last retried for
+    // TODO move mapping version directly onto MappingLookup so that there is
+    // no publishing race in MapperService and we can store a long here instead.
+    private MappingLookup staleMappingUpdateRetryForMappings;
     // whether an operation of the request required a mapping update
     private boolean hasMappingUpdate;
     private int mappingUpdateLookAheadEnd;
@@ -122,7 +126,7 @@ class BulkPrimaryExecutionContext {
         updateRetryCounter = 0;
         requestToExecute = null;
         executionResult = null;
-        noopMappingUpdateRetryForMappingVersion = -1;
+        staleMappingUpdateRetryForMappings = null;
         assert assertInvariants(ItemProcessingState.INITIAL);
     }
 
@@ -285,16 +289,16 @@ class BulkPrimaryExecutionContext {
      * Don't bother the master node if the mapping update is a noop.
      * This may happen if there was a concurrent mapping update that added the same field.
      *
-     * @param mappingVersion the current mapping version. This is used to guard against infinite loops.
-     * @throws IllegalStateException if retried multiple times with the same mapping version, to guard against infinite loops.
+     * @param mappings the current mappings of the index. This is used to guard against infinite loops.
+     * @throws IllegalStateException if retried multiple times with the same mappings, to guard against infinite loops.
      */
-    public void resetForNoopMappingUpdateRetry(long mappingVersion) {
+    public void resetForNoopMappingUpdateRetry(MappingLookup mappings) {
         assert assertInvariants(ItemProcessingState.TRANSLATED);
-        if (noopMappingUpdateRetryForMappingVersion == mappingVersion) {
+        if (staleMappingUpdateRetryForMappings == mappings) {
             // this should never happen, if we end up here, there's probably a bug
             // seems like we're in a live lock/infinite loop here
             // we've already re-tried and are about to retry again
-            // as no state has changed in the meantime (the mapping version is still the same),
+            // as no state has changed in the meantime (the mappings are still the same),
             // we can't expect another retry would yield a different result
             // a possible cause:
             // maybe we added more dynamic mappers in DocumentParserContext.getDynamicMapper than possible according to the field limit
@@ -305,7 +309,7 @@ class BulkPrimaryExecutionContext {
             throw new IllegalStateException(message);
         }
         resetForExecutionRetry();
-        noopMappingUpdateRetryForMappingVersion = mappingVersion;
+        staleMappingUpdateRetryForMappings = mappings;
     }
 
     /** resets the current item state, prepare for a new execution */
@@ -316,7 +320,7 @@ class BulkPrimaryExecutionContext {
         }
         requestToExecute = null;
         executionResult = null;
-        noopMappingUpdateRetryForMappingVersion = -1;
+        staleMappingUpdateRetryForMappings = null;
         assert assertInvariants(ItemProcessingState.INITIAL);
     }
 

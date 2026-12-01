@@ -99,6 +99,7 @@ import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.not;
 import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.hamcrest.Matchers.arrayWithSize;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -1925,10 +1926,12 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
         Engine.IndexResult successfulResult = new FakeIndexResult(1, 1, 10, true, resultLocation, "id");
 
         MapperService mapperService = mock(MapperService.class);
-        when(mapperService.mappingLookup()).thenReturn(MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD));
-        // on the second invocation, the mapping version is incremented
-        // so that the second mapping update attempt doesn't trigger the infinite loop prevention
-        when(mapperService.mappingVersion()).thenReturn(0L, 0L, 1L);
+        // on the second invocation, the mappings have changed again, with the mapping version still unchanged because it is published
+        // after the mappings, so that the second mapping update attempt doesn't trigger the infinite loop prevention
+        when(mapperService.mappingLookup()).thenReturn(
+            MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD),
+            MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD)
+        );
 
         IndexShard shard = mockShard(null, mapperService);
         when(shard.applyIndexOperationOnPrimary(anyLong(), any(), any(), anyLong(), anyLong(), anyLong(), anyBoolean())).thenReturn(
@@ -1936,7 +1939,7 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             // the mapping update will be a noop and the operation is retired without contacting the master
             mappingUpdate,
             // the second invocation also returns a mapping update result
-            // this doesn't trigger the infinite loop detection because MapperService#mappingVersion returns a different mapping version
+            // this doesn't trigger the infinite loop detection because MapperService#mappingLookup returns different mappings
             mappingUpdate,
             // on the third attempt, return a successful result, indicating that no mapping update needs to be executed
             successfulResult
@@ -1975,6 +1978,70 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
 
         latch.await();
         verify(mapperService, Mockito.atLeast(2)).mappingLookup();
+    }
+
+    /**
+     * When the mappings changed for an unrelated reason while the document was parsed, the document is parsed again, and the update
+     * that it still needs is the one that is sent to the master.
+     */
+    public void testStaleMappingUpdateIsRecomputedAndSentToTheMasterIfStillNeeded() throws Exception {
+        MappingLookup afterUnrelatedChange = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        CompressedXContent stillNeeded = new CompressedXContent("""
+            {"_doc":{"properties":{"field":{"type":"keyword"}}}}
+            """);
+        Engine.IndexResult staleUpdate = new Engine.IndexResult(DynamicMappingUpdate.INITIAL, "id");
+        Engine.IndexResult recomputedUpdate = new Engine.IndexResult(new DynamicMappingUpdate(stillNeeded, afterUnrelatedChange), "id");
+        Engine.IndexResult successfulResult = new FakeIndexResult(1, 1, 10, true, new Translog.Location(42, 42, 42), "id");
+
+        MapperService mapperService = mock(MapperService.class);
+        when(mapperService.mappingLookup()).thenReturn(afterUnrelatedChange);
+
+        IndexShard shard = mockShard(null, mapperService);
+        when(shard.applyIndexOperationOnPrimary(anyLong(), any(), any(), anyLong(), anyLong(), anyLong(), anyBoolean())).thenReturn(
+            // parsed against mappings that have been replaced since: stale, so the document is parsed again without the master
+            staleUpdate,
+            // parsed against the current mappings, so the update is still needed
+            recomputedUpdate,
+            // parsed again once the master has applied the update
+            successfulResult
+        );
+        when(shard.routingEntry()).thenReturn(newShardRouting(ShardRouting.Role.DEFAULT));
+
+        UpdateHelper updateHelper = mock(UpdateHelper.class);
+        when(updateHelper.prepare(any(), eq(shard), any(), any(), any())).thenReturn(
+            new UpdateHelper.Result(
+                new IndexRequest("index").id("id").source(Requests.INDEX_CONTENT_TYPE, "field", "value"),
+                randomBoolean() ? DocWriteResponse.Result.CREATED : DocWriteResponse.Result.UPDATED,
+                Collections.singletonMap("field", "value"),
+                Requests.INDEX_CONTENT_TYPE
+            )
+        );
+
+        BulkItemRequest[] items = new BulkItemRequest[] {
+            new BulkItemRequest(0, new UpdateRequest("index", "id").doc(Requests.INDEX_CONTENT_TYPE, "field", "value")) };
+        BulkShardRequest bulkShardRequest = new BulkShardRequest(shardId, SplitShardCountSummary.IRRELEVANT, RefreshPolicy.NONE, items);
+
+        List<CompressedXContent> sentToMaster = new ArrayList<>();
+        final CountDownLatch latch = new CountDownLatch(1);
+        TransportShardBulkAction.performOnPrimary(
+            bulkShardRequest,
+            shard,
+            updateHelper,
+            threadPool::absoluteTimeInMillis,
+            (update, shardId, listener) -> {
+                sentToMaster.add(update);
+                listener.onResponse(null);
+            },
+            (listener, mappingVersion) -> listener.onResponse(null),
+            new LatchedActionListener<>(ActionTestUtils.assertNoFailureListener(result -> {
+                BulkItemResponse primaryResponse = result.replicaRequest().items()[0].getPrimaryResponse();
+                assertFalse(primaryResponse.isFailed());
+            }), latch),
+            threadPool.executor(Names.WRITE)
+        );
+
+        latch.await();
+        assertThat(sentToMaster, contains(stillNeeded));
     }
 
     private IndexShard mockShard(IndexSettings indexSettings, MapperService mapperService) {

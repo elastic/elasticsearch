@@ -592,15 +592,18 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
     ) {
         final var mapperService = primary.mapperService();
         final long initialMappingVersion = mapperService.mappingVersion();
+        // the listeners below must not hold on to the result, which refers to the mappings that the document was parsed with
+        final String resultId = result.getId();
         try {
-            if (result.getRequiredDynamicMappingUpdate().isStaleUpdate(mapperService.mappingLookup())) {
-                context.resetForNoopMappingUpdateRetry(mapperService.mappingVersion());
+            final MappingLookup mappings = mapperService.mappingLookup();
+            if (result.getRequiredDynamicMappingUpdate().isStaleUpdate(mappings)) {
+                context.resetForNoopMappingUpdateRetry(mappings);
                 return true;
             }
         } catch (Exception e) {
             logger.info(() -> format("%s mapping update rejected by primary", primary.shardId()), e);
-            assert result.getId() != null;
-            onComplete(exceptionToResult(e, primary, false, version, result.getId()), context, updateResult);
+            assert resultId != null;
+            onComplete(exceptionToResult(e, primary, false, version, resultId), context, updateResult);
             return true;
         }
 
@@ -628,7 +631,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
 
             @Override
             public void onFailure(Exception e) {
-                onComplete(exceptionToResult(e, primary, false, version, result.getId()), context, updateResult);
+                onComplete(exceptionToResult(e, primary, false, version, resultId), context, updateResult);
                 // Requesting mapping update failed, so we don't have to wait for a cluster state update
                 assert context.isInitial();
                 itemDoneListener.onResponse(null);

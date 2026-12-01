@@ -53,7 +53,7 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 
 /**
- * Lists the tasks through a real HTTP connection, to check that the replies of the other nodes are charged to the request
+ * Lists the tasks through a real HTTP connection, to check that the replies of the other nodes are charged to the in-flight requests
  * breaker of the coordinating node while they arrive and are held, that a reply too large for it fails only that node, and that a client
  * which closes its connection releases what is held before the other nodes answer.
  */
@@ -61,7 +61,7 @@ import static org.hamcrest.Matchers.hasSize;
 public class ListTasksBreakerIT extends ESIntegTestCase {
 
     private static final String NODE_TASKS_ACTION = TransportListTasksAction.TYPE.name() + "[n]";
-    private static final ByteSizeValue REQUEST_LIMIT = ByteSizeValue.ofMb(2);
+    private static final ByteSizeValue IN_FLIGHT_LIMIT = ByteSizeValue.ofMb(2);
 
     private final AtomicReference<SubscribableListener<Void>> hold = new AtomicReference<>();
     private final AtomicReference<CountDownLatch> held = new AtomicReference<>();
@@ -77,8 +77,7 @@ public class ListTasksBreakerIT extends ESIntegTestCase {
             .put(super.nodeSettings(ordinal, otherSettings))
             .put(NetworkModule.HTTP_DEFAULT_TYPE_SETTING.getKey(), Netty4Plugin.NETTY_HTTP_TRANSPORT_NAME)
             .put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false)
-            .put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), REQUEST_LIMIT)
-            .put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_TYPE_SETTING.getKey(), "memory")
+            .put(HierarchyCircuitBreakerService.IN_FLIGHT_REQUESTS_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), IN_FLIGHT_LIMIT)
             .build();
     }
 
@@ -114,12 +113,12 @@ public class ListTasksBreakerIT extends ESIntegTestCase {
         );
     }
 
-    private CircuitBreaker requestBreaker(String node) {
-        return internalCluster().getInstance(CircuitBreakerService.class, node).getBreaker(CircuitBreaker.REQUEST);
+    private CircuitBreaker inFlightBreaker(String node) {
+        return internalCluster().getInstance(CircuitBreakerService.class, node).getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
     }
 
     private long[] usedBytes(List<String> nodes) {
-        return nodes.stream().mapToLong(node -> requestBreaker(node).getUsed()).toArray();
+        return nodes.stream().mapToLong(node -> inFlightBreaker(node).getUsed()).toArray();
     }
 
     private void assertUsedBytesAre(List<String> nodes, long[] expected) throws Exception {
@@ -156,17 +155,17 @@ public class ListTasksBreakerIT extends ESIntegTestCase {
         internalCluster().getInstance(TransportService.class, node).getTaskManager().unregister(task);
     }
 
-    public void testReplyTooLargeForRequestBreakerFailsOnlyThatNode() throws Exception {
+    public void testReplyTooLargeForInFlightBreakerFailsOnlyThatNode() throws Exception {
         final List<String> nodes = startCluster();
         final String coordinator = nodes.get(0);
         final String smallNode = nodes.get(1);
         final String bigNode = nodes.get(2);
         sendRestRequestsTo(coordinator);
         final long[] usedBefore = usedBytes(nodes);
-        final long trippedBefore = requestBreaker(coordinator).getTrippedCount();
+        final long trippedBefore = inFlightBreaker(coordinator).getTrippedCount();
 
         final Task small = registerTask(smallNode, "internal:test/list_tasks_breaker", 1024);
-        final Task big = registerTask(bigNode, "internal:test/list_tasks_breaker", Math.toIntExact(REQUEST_LIMIT.getBytes()) * 2);
+        final Task big = registerTask(bigNode, "internal:test/list_tasks_breaker", Math.toIntExact(IN_FLIGHT_LIMIT.getBytes()) * 2);
         try {
             final Request request = new Request("GET", "/_tasks");
             request.addParameter("detailed", "true");
@@ -178,7 +177,7 @@ public class ListTasksBreakerIT extends ESIntegTestCase {
             assertThat(response.evaluate("node_failures.0.node_id"), equalTo(getNodeId(bigNode)));
             assertThat(response.evaluate("node_failures.0.caused_by.type"), equalTo("circuit_breaking_exception"));
             assertThat(response.evaluate("nodes." + getNodeId(smallNode) + ".tasks"), aMapWithSize(1));
-            assertThat(requestBreaker(coordinator).getTrippedCount(), equalTo(trippedBefore + 1));
+            assertThat(inFlightBreaker(coordinator).getTrippedCount(), equalTo(trippedBefore + 1));
             assertUsedBytesAre(nodes, usedBefore);
         } finally {
             unregisterTask(smallNode, small);
@@ -219,11 +218,11 @@ public class ListTasksBreakerIT extends ESIntegTestCase {
             final Cancellable cancellable = getRestClient().performRequestAsync(request, wrapAsRestResponseListener(future));
 
             safeAwait(held.get());
-            assertBusy(() -> assertThat(requestBreaker(coordinator).getUsed(), greaterThan(usedBefore[nodes.indexOf(coordinator)])));
+            assertBusy(() -> assertThat(inFlightBreaker(coordinator).getUsed(), greaterThan(usedBefore[nodes.indexOf(coordinator)])));
 
             cancellable.cancel();
             assertAllCancellableTasksAreCancelled(TransportListTasksAction.TYPE.name());
-            assertBusy(() -> assertThat(requestBreaker(coordinator).getUsed(), equalTo(usedBefore[nodes.indexOf(coordinator)])));
+            assertBusy(() -> assertThat(inFlightBreaker(coordinator).getUsed(), equalTo(usedBefore[nodes.indexOf(coordinator)])));
         } finally {
             releaseNodeRequests();
         }

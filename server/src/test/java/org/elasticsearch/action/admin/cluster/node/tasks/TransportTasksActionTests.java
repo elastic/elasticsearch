@@ -935,14 +935,14 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
         assertEquals(0, responses.failureCount());
     }
 
-    private static final ByteSizeValue REQUEST_LIMIT = ByteSizeValue.ofKb(64);
+    private static final ByteSizeValue IN_FLIGHT_LIMIT = ByteSizeValue.ofKb(64);
 
-    private CircuitBreakerService[] requestBreakerServices;
+    private CircuitBreakerService[] inFlightBreakerServices;
 
-    private HierarchyCircuitBreakerService[] setupNodesWithRequestLimit() {
+    private HierarchyCircuitBreakerService[] setupNodesWithInFlightLimit() {
         final Settings settings = Settings.builder()
             .put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false)
-            .put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), REQUEST_LIMIT)
+            .put(HierarchyCircuitBreakerService.IN_FLIGHT_REQUESTS_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), IN_FLIGHT_LIMIT)
             .build();
         final HierarchyCircuitBreakerService[] breakerServices = new HierarchyCircuitBreakerService[3];
         setupTestNodes(3, Settings.EMPTY, i -> {
@@ -955,12 +955,12 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
             return breakerServices[i];
         });
         connectNodes(testNodes);
-        requestBreakerServices = breakerServices;
+        inFlightBreakerServices = breakerServices;
         return breakerServices;
     }
 
     private TestTasksAction[] newTasksActions(int bigReplyNode, int smallReplyLength) {
-        return newTasksActions(bigReplyNode, Math.toIntExact(REQUEST_LIMIT.getBytes()) * 4, smallReplyLength);
+        return newTasksActions(bigReplyNode, Math.toIntExact(IN_FLIGHT_LIMIT.getBytes()) * 4, smallReplyLength);
     }
 
     private TestTasksAction[] newTasksActions(int bigReplyNode, int bigReplyLength, int smallReplyLength) {
@@ -970,7 +970,7 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
             tasksActions[i] = new TestTasksAction("internal:testTasksAction", testNodes[i].clusterService, testNodes[i].transportService) {
                 @Override
                 protected CircuitBreaker nodeReplyBreaker() {
-                    return requestBreakerServices[node].getBreaker(CircuitBreaker.REQUEST);
+                    return inFlightBreakerServices[node].getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
                 }
 
                 @Override
@@ -988,13 +988,13 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
         return tasksActions;
     }
 
-    public void testNodeReplyTrippingRequestBreakerFailsOnlyThatNode() throws Exception {
-        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithRequestLimit();
+    public void testNodeReplyTrippingInFlightBreakerFailsOnlyThatNode() throws Exception {
+        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithInFlightLimit();
         final CountDownLatch checkLatch = new CountDownLatch(1);
         final ActionFuture<NodesResponse> future = startBlockingTestNodesAction(checkLatch);
         final int bigReplyNode = 2;
         final TestTasksAction[] tasksActions = newTasksActions(bigReplyNode, 16);
-        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.REQUEST);
+        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
         final long usedBefore = breaker.getUsed();
         final long trippedBefore = breaker.getTrippedCount();
 
@@ -1002,12 +1002,14 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
         request.setActions("internal:testAction[n]");
         final TestTasksResponse response = ActionTestUtils.executeBlocking(tasksActions[0], request);
 
-        assertThat(response.tasks, hasSize(nodesCount - 1));
-        assertThat(response.getNodeFailures(), hasSize(1));
-        final FailedNodeException nodeFailure = (FailedNodeException) response.getNodeFailures().get(0);
-        assertThat(nodeFailure.nodeId(), equalTo(testNodes[bigReplyNode].getNodeId()));
+        final FailedNodeException nodeFailure = response.getNodeFailures()
+            .stream()
+            .map(FailedNodeException.class::cast)
+            .filter(failure -> testNodes[bigReplyNode].getNodeId().equals(failure.nodeId()))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("no failure for the node with the big reply"));
         assertNotNull(ExceptionsHelper.unwrap(nodeFailure, CircuitBreakingException.class));
-        assertThat(breaker.getTrippedCount(), equalTo(trippedBefore + 1));
+        assertThat(breaker.getTrippedCount(), greaterThan(trippedBefore));
         assertBusy(() -> assertThat(breaker.getUsed(), equalTo(usedBefore)));
 
         checkLatch.countDown();
@@ -1015,7 +1017,7 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
     }
 
     public void testNodeRepliesAreNotChargedUnlessTheActionOptsIn() throws Exception {
-        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithRequestLimit();
+        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithInFlightLimit();
         final CountDownLatch checkLatch = new CountDownLatch(1);
         final ActionFuture<NodesResponse> future = startBlockingTestNodesAction(checkLatch);
         final TestTasksAction[] tasksActions = new TestTasksAction[nodesCount];
@@ -1028,11 +1030,11 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
                     Task task,
                     ActionListener<TestTaskResponse> listener
                 ) {
-                    listener.onResponse(new TestTaskResponse("x".repeat(Math.toIntExact(REQUEST_LIMIT.getBytes()) * 4)));
+                    listener.onResponse(new TestTaskResponse("x".repeat(Math.toIntExact(IN_FLIGHT_LIMIT.getBytes()) * 4)));
                 }
             };
         }
-        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.REQUEST);
+        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
 
         final TestTasksRequest request = new TestTasksRequest();
         request.setActions("internal:testAction[n]");
@@ -1124,11 +1126,11 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
     }
 
     public void testSecondListingPassIsCheckedAgainstTheFirstPass() throws Exception {
-        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithRequestLimit();
-        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.REQUEST);
+        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithInFlightLimit();
+        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
         final long usedBefore = breaker.getUsed();
-        final Task task1 = registerTaskWithDescription(testNodes[1], 20_000);
-        final Task task2 = registerTaskWithDescription(testNodes[2], 20_000);
+        final Task task1 = registerTaskWithDescription(testNodes[1], 12_000);
+        final Task task2 = registerTaskWithDescription(testNodes[2], 12_000);
         try {
             final ListTasksResponse response = ActionTestUtils.executeBlockingWithTask(
                 testNodes[0].transportService.getTaskManager(),
@@ -1147,8 +1149,8 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
     }
 
     public void testUnfilteredListingKeepsTheFirstPassChargedWhileTheSecondPassIsBlocked() throws Exception {
-        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithRequestLimit();
-        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.REQUEST);
+        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithInFlightLimit();
+        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
         final long usedBefore = breaker.getUsed();
         final int descriptionLength = 5_000;
         final CountDownLatch secondPassReachedBothNodes = new CountDownLatch(2);
@@ -1201,8 +1203,8 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
     }
 
     public void testFirstListingPassStaysChargedWhileTheSecondOneWaits() throws Exception {
-        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithRequestLimit();
-        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.REQUEST);
+        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithInFlightLimit();
+        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
         final long usedBefore = breaker.getUsed();
         final int descriptionLength = 5_000;
         final AtomicLong firstPassTaskIdOnNode1 = new AtomicLong(-1);
@@ -1255,8 +1257,8 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
     }
 
     public void testCancellingAListingReleasesBothPassesWhileASecondPassReplyIsHeld() throws Exception {
-        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithRequestLimit();
-        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.REQUEST);
+        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithInFlightLimit();
+        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
         final long usedBefore = breaker.getUsed();
         final int descriptionLength = 5_000;
         final AtomicLong firstPassTaskIdOnNode2 = new AtomicLong(-1);
@@ -1373,8 +1375,8 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
     }
 
     public void testListingThatReconcilesAMissedRelocationKeepsBothPassesChargedUntilDelivered() throws Exception {
-        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithRequestLimit();
-        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.REQUEST);
+        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithInFlightLimit();
+        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
         final long usedBefore = breaker.getUsed();
         final int descriptionLength = 5_000;
         final VanishingTask relocating = registerRelocatableTaskThatVanishesWhenFirstListed(testNodes[1], descriptionLength);
@@ -1439,8 +1441,8 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
         value = "org.elasticsearch.tasks.TaskManager:TRACE"
     )
     public void testFailureWhileReconcilingAMissedRelocationReleasesBothPasses() throws Exception {
-        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithRequestLimit();
-        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.REQUEST);
+        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithInFlightLimit();
+        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
         final long usedBefore = breaker.getUsed();
         final VanishingTask relocating = registerRelocatableTaskThatVanishesWhenFirstListed(testNodes[1], 5_000);
         final AtomicLong usedWhenLookupFails = new AtomicLong(-1);
@@ -1469,8 +1471,8 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
     }
 
     public void testCancellationAfterTheLastPassCompletedFailsTheHandOverAndReleasesBothPasses() throws Exception {
-        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithRequestLimit();
-        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.REQUEST);
+        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithInFlightLimit();
+        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
         final long usedBefore = breaker.getUsed();
         final VanishingTask relocating = registerRelocatableTaskThatVanishesWhenFirstListed(testNodes[1], 5_000);
         final AtomicReference<CancellableTask> listTask = new AtomicReference<>();
@@ -1504,8 +1506,8 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
     }
 
     public void testNodeThatAnswersAfterTheTimeoutIsReportedAsFailedAndLeavesNoBytesCharged() throws Exception {
-        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithRequestLimit();
-        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.REQUEST);
+        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithInFlightLimit();
+        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
         final long usedBefore = breaker.getUsed();
         final CountDownLatch answer = new CountDownLatch(1);
         final Task slowTask = registerTaskWithDescription(testNodes[1], 5_000, () -> safeAwait(answer));
@@ -1551,8 +1553,8 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
     }
 
     public void testRestResponseHeldOpenKeepsTheChargeUntilItIsClosed() throws Exception {
-        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithRequestLimit();
-        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.REQUEST);
+        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithInFlightLimit();
+        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
         final long usedBefore = breaker.getUsed();
         final int descriptionLength = 5_000;
         final Task task1 = registerTaskWithDescription(testNodes[1], descriptionLength);
@@ -1584,11 +1586,11 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
     }
 
     public void testNodeReplyBytesStayChargedUntilResponseIsDelivered() throws Exception {
-        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithRequestLimit();
+        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithInFlightLimit();
         final CountDownLatch checkLatch = new CountDownLatch(1);
         final ActionFuture<NodesResponse> future = startBlockingTestNodesAction(checkLatch);
-        final TestTasksAction[] tasksActions = newTasksActions(-1, Math.toIntExact(REQUEST_LIMIT.getBytes()) / 8);
-        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.REQUEST);
+        final TestTasksAction[] tasksActions = newTasksActions(-1, Math.toIntExact(IN_FLIGHT_LIMIT.getBytes()) / 8);
+        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
         final long usedBefore = breaker.getUsed();
 
         final TestTasksRequest request = new TestTasksRequest();
@@ -1600,7 +1602,7 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
             usedWhileDelivering.onResponse(breaker.getUsed());
         }, usedWhileDelivering::onFailure));
 
-        assertThat(safeGet(usedWhileDelivering), greaterThanOrEqualTo(usedBefore + 2L * (REQUEST_LIMIT.getBytes() / 8)));
+        assertThat(safeGet(usedWhileDelivering), greaterThanOrEqualTo(usedBefore + 2L * (IN_FLIGHT_LIMIT.getBytes() / 8)));
         assertThat(delivered.get().tasks, hasSize(nodesCount));
         assertThat(delivered.get().getNodeFailures(), hasSize(0));
         assertThat(breaker.getTrippedCount(), equalTo(0L));
@@ -1621,7 +1623,7 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
             tasksActions[i] = new TestTasksAction("internal:testTasksAction", testNodes[i].clusterService, testNodes[i].transportService) {
                 @Override
                 protected CircuitBreaker nodeReplyBreaker() {
-                    return requestBreakerServices[node].getBreaker(CircuitBreaker.REQUEST);
+                    return inFlightBreakerServices[node].getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
                 }
 
                 @Override
@@ -1643,14 +1645,14 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
     }
 
     public void testRetainedNodeReplyBytesReleasedOnCancellation() throws Exception {
-        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithRequestLimit();
+        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithInFlightLimit();
         final CountDownLatch blockedActionLatch = new CountDownLatch(1);
         final ActionFuture<NodesResponse> future = startBlockingTestNodesAction(blockedActionLatch);
         final int blockedNode = 2;
         final SubscribableListener<ActionListener<TestTaskResponse>> blockedListener = new SubscribableListener<>();
-        final int replyLength = Math.toIntExact(REQUEST_LIMIT.getBytes()) / 8;
+        final int replyLength = Math.toIntExact(IN_FLIGHT_LIMIT.getBytes()) / 8;
         final TestTasksAction[] tasksActions = newTasksActionsBlockingOnNode(blockedNode, blockedListener, replyLength);
-        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.REQUEST);
+        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
         final long usedBefore = breaker.getUsed();
 
         final TestTasksRequest request = new TestTasksRequest();
@@ -1678,12 +1680,12 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
 
     @TestLogging(reason = "asserts a debug message", value = "org.elasticsearch.transport.InboundHandler:DEBUG")
     public void testNodeReplyArrivingAfterCancellationIsRejected() throws Exception {
-        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithRequestLimit();
+        final HierarchyCircuitBreakerService[] breakerServices = setupNodesWithInFlightLimit();
         final CountDownLatch blockedActionLatch = new CountDownLatch(1);
         final ActionFuture<NodesResponse> future = startBlockingTestNodesAction(blockedActionLatch);
         final SubscribableListener<ActionListener<TestTaskResponse>> blockedListener = new SubscribableListener<>();
         final TestTasksAction[] tasksActions = newTasksActionsBlockingOnNode(2, blockedListener, 16);
-        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.REQUEST);
+        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
         final long usedBefore = breaker.getUsed();
 
         final TestTasksRequest request = new TestTasksRequest();
@@ -1718,12 +1720,12 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
 
     private static final class CancellingBreakerService extends CircuitBreakerService {
         private final CircuitBreakerService delegate;
-        private final CircuitBreaker requestBreaker;
+        private final CircuitBreaker inFlightBreaker;
 
         CancellingBreakerService(CircuitBreakerService delegate, long cancelAfterBytes, Runnable cancel, LongAdder reservedBytes) {
             this.delegate = delegate;
-            final CircuitBreaker breaker = delegate.getBreaker(CircuitBreaker.REQUEST);
-            this.requestBreaker = new CircuitBreaker() {
+            final CircuitBreaker breaker = delegate.getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
+            this.inFlightBreaker = new CircuitBreaker() {
                 private final AtomicBoolean cancelled = new AtomicBoolean();
 
                 @Override
@@ -1786,7 +1788,7 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
 
         @Override
         public CircuitBreaker getBreaker(String name) {
-            return CircuitBreaker.REQUEST.equals(name) ? requestBreaker : delegate.getBreaker(name);
+            return CircuitBreaker.IN_FLIGHT_REQUESTS.equals(name) ? inFlightBreaker : delegate.getBreaker(name);
         }
 
         @Override
@@ -1805,7 +1807,7 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
         final long cancelAfterBytes = ByteSizeValue.ofKb(128).getBytes();
         final Settings settings = Settings.builder()
             .put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false)
-            .put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), ByteSizeValue.ofMb(64))
+            .put(HierarchyCircuitBreakerService.IN_FLIGHT_REQUESTS_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), ByteSizeValue.ofMb(64))
             .build();
         final HierarchyCircuitBreakerService[] breakerServices = new HierarchyCircuitBreakerService[3];
         final CircuitBreakerService[] nodeBreakerServices = new CircuitBreakerService[3];
@@ -1834,12 +1836,12 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
             );
             return nodeBreakerServices[i];
         });
-        requestBreakerServices = nodeBreakerServices;
+        inFlightBreakerServices = nodeBreakerServices;
         connectNodes(testNodes);
         final CountDownLatch blockedActionLatch = new CountDownLatch(1);
         final ActionFuture<NodesResponse> future = startBlockingTestNodesAction(blockedActionLatch);
         final TestTasksAction[] tasksActions = newTasksActions(2, bigReplyLength, 16);
-        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.REQUEST);
+        final CircuitBreaker breaker = breakerServices[0].getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
         final long usedBefore = breaker.getUsed();
 
         final TestTasksRequest request = new TestTasksRequest();

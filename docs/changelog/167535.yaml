@@ -1,5 +1,5 @@
 area: Task Management
 issues: []
 pr: 167535
-summary: "`GET _tasks` charges the replies of other nodes to the request circuit breaker and reports a node whose reply doesn't fit the circuit breaker as a node failure"
+summary: "`GET _tasks` charges the replies of other nodes to the in-flight requests circuit breaker and reports a node whose reply doesn't fit the circuit breaker as a node failure"
 type: enhancement

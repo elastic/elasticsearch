@@ -9,7 +9,6 @@
 
 package org.elasticsearch.entitlement.config;
 
-import org.elasticsearch.entitlement.bridge.SystemPropertiesWrapper;
 import org.elasticsearch.entitlement.rules.EntitlementRulesBuilder;
 import org.elasticsearch.entitlement.rules.Policies;
 import org.elasticsearch.entitlement.rules.TypeToken;
@@ -28,17 +27,13 @@ import java.lang.foreign.SymbolLookup;
 import java.lang.invoke.MethodHandle;
 import java.nio.file.Path;
 import java.util.List;
-import java.util.Map;
 import java.util.Properties;
-import java.util.function.BiFunction;
 import java.util.function.Consumer;
-import java.util.function.Function;
 
 public class SystemInstrumentation implements InstrumentationConfig {
     @Override
     public void init(InternalInstrumentationRegistry registry) {
         EntitlementRulesBuilder builder = new EntitlementRulesBuilder(registry);
-        Properties systemPropertiesWrapper = new SystemPropertiesWrapper(System::getProperties);
 
         builder.on(Runtime.class, rule -> {
             rule.callingVoid(Runtime::exit, Integer.class).enforce(Policies::exitVM).elseThrowNotEntitled();
@@ -54,8 +49,8 @@ public class SystemInstrumentation implements InstrumentationConfig {
         builder.on(System.class, rule -> {
             rule.callingVoidStatic(System::exit, Integer.class).enforce(Policies::exitVM).elseThrowNotEntitled();
             rule.callingStatic(System::setProperty, String.class, String.class).enforce(Policies::writeProperty).elseReturn(null);
-            // the returned object is live, so callers that may not change global state get a wrapper that checks each write
-            rule.callingStatic(System::getProperties).enforce(Policies::changeJvmGlobalState).elseReturn(systemPropertiesWrapper);
+            // the returned object is live and can be written to
+            rule.callingStatic(System::getProperties).enforce(Policies::writeAllSystemProperties).elseThrowNotEntitled();
             rule.callingVoidStatic(System::setProperties, Properties.class).enforce(Policies::changeJvmGlobalState).elseThrowNotEntitled();
             rule.callingStatic(System::clearProperty, String.class).enforce(Policies::writeProperty).elseReturn(null);
             rule.callingVoidStatic(System::setIn, InputStream.class).enforce(Policies::changeJvmGlobalState).elseThrowNotEntitled();
@@ -65,56 +60,6 @@ public class SystemInstrumentation implements InstrumentationConfig {
                 .enforce(path -> Policies.fileRead(Path.of(path)).and(Policies.loadingNativeLibraries()))
                 .elseThrowNotEntitled();
             rule.callingVoidStatic(System::loadLibrary, String.class).enforce(Policies::loadingNativeLibraries).elseThrowNotEntitled();
-        });
-
-        // Trusted code can call the wrapper, so these checks find the caller from the stack.
-        // The methods that write many keys check all keys first, so that a denied call writes nothing.
-        // They then write through the methods that write one key, which check again in case the keys changed.
-        builder.on(SystemPropertiesWrapper.class, rule -> {
-            TypeToken<Object> object = TypeToken.of(Object.class);
-            TypeToken<BiFunction<? super Object, ? super Object, ?>> biFunction = new TypeToken<>() {};
-            rule.calling(SystemPropertiesWrapper::setProperty, String.class, String.class)
-                .enforce((_, key) -> Policies.writePropertyFromStack(key))
-                .elseThrowNotEntitled();
-            rule.calling(SystemPropertiesWrapper::put, Object.class, Object.class)
-                .enforce((_, key) -> Policies.writePropertyFromStack(key))
-                .elseThrowNotEntitled();
-            rule.calling(SystemPropertiesWrapper::remove, Object.class)
-                .enforce((_, key) -> Policies.writePropertyFromStack(key))
-                .elseThrowNotEntitled();
-            rule.calling(SystemPropertiesWrapper::remove, Object.class, Object.class)
-                .enforce((_, key) -> Policies.writePropertyFromStack(key))
-                .elseThrowNotEntitled();
-            rule.calling(SystemPropertiesWrapper::putIfAbsent, Object.class, Object.class)
-                .enforce((_, key) -> Policies.writePropertyFromStack(key))
-                .elseThrowNotEntitled();
-            rule.calling(SystemPropertiesWrapper::replace, Object.class, Object.class)
-                .enforce((_, key) -> Policies.writePropertyFromStack(key))
-                .elseThrowNotEntitled();
-            rule.calling(SystemPropertiesWrapper::replace, Object.class, Object.class, Object.class)
-                .enforce((_, key) -> Policies.writePropertyFromStack(key))
-                .elseThrowNotEntitled();
-            rule.calling(SystemPropertiesWrapper::computeIfAbsent, object, new TypeToken<Function<? super Object, ?>>() {})
-                .enforce((_, key) -> Policies.writePropertyFromStack(key))
-                .elseThrowNotEntitled();
-            rule.calling(SystemPropertiesWrapper::computeIfPresent, object, biFunction)
-                .enforce((_, key) -> Policies.writePropertyFromStack(key))
-                .elseThrowNotEntitled();
-            rule.calling(SystemPropertiesWrapper::compute, object, biFunction)
-                .enforce((_, key) -> Policies.writePropertyFromStack(key))
-                .elseThrowNotEntitled();
-            rule.calling(SystemPropertiesWrapper::merge, object, object, biFunction)
-                .enforce((_, key) -> Policies.writePropertyFromStack(key))
-                .elseThrowNotEntitled();
-            rule.callingVoid(SystemPropertiesWrapper::putAll, new TypeToken<Map<?, ?>>() {})
-                .enforce((_, map) -> Policies.writePropertiesFromStack(map.keySet()))
-                .elseThrowNotEntitled();
-            rule.callingVoid(SystemPropertiesWrapper::clear)
-                .enforce(wrapper -> Policies.writePropertiesFromStack(wrapper.keySet()))
-                .elseThrowNotEntitled();
-            rule.callingVoid(SystemPropertiesWrapper::replaceAll, biFunction)
-                .enforce((wrapper, _) -> Policies.writePropertiesFromStack(wrapper.keySet()))
-                .elseThrowNotEntitled();
         });
 
         builder.on(ProcessBuilder.class, rule -> {

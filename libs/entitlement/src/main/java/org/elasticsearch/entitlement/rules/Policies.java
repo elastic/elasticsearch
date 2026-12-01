@@ -13,7 +13,6 @@ import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.entitlement.rules.function.Call1;
 import org.elasticsearch.entitlement.rules.function.Call2;
 import org.elasticsearch.entitlement.rules.function.CheckMethod;
-import org.elasticsearch.entitlement.runtime.policy.PolicyChecker;
 
 import java.io.File;
 import java.net.URL;
@@ -21,10 +20,6 @@ import java.net.URLConnection;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.util.ArrayList;
-import java.util.Collection;
-import java.util.List;
-import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -321,6 +316,15 @@ public class Policies {
     }
 
     /**
+     * Returns a check method for writing any system property.
+     *
+     * @return a check method that verifies entitlement for writing all system properties
+     */
+    public static CheckMethod writeAllSystemProperties() {
+        return (callingClass, policyChecker) -> policyChecker.checkWriteAllSystemProperties(callingClass);
+    }
+
+    /**
      * Returns a check method for writing system properties.
      *
      * @param property the property name being written
@@ -328,41 +332,6 @@ public class Policies {
      */
     public static CheckMethod writeProperty(String property) {
         return (callingClass, policyChecker) -> policyChecker.checkWriteProperty(callingClass, property);
-    }
-
-    /**
-     * Returns a check method for writing a system property through an object that trusted code may call.
-     * It ignores the direct caller and checks the nearest class on the stack that is not trusted.
-     *
-     * @param key the property name being written, must be a string
-     * @return a check method that verifies entitlement for writing the specified property
-     */
-    public static CheckMethod writePropertyFromStack(Object key) {
-        return (callingClass, policyChecker) -> checkWritePropertyFromStack(policyChecker, key);
-    }
-
-    /**
-     * Like {@link #writePropertyFromStack}, but for a write to many keys. Every key is checked before any is written.
-     *
-     * @param keys the property names being written, copied here so that later changes are not seen
-     * @return a check method that verifies entitlement for writing all of the specified properties
-     */
-    public static CheckMethod writePropertiesFromStack(Collection<?> keys) {
-        List<Object> copy = new ArrayList<>(keys);
-        return (callingClass, policyChecker) -> {
-            for (Object key : copy) {
-                checkWritePropertyFromStack(policyChecker, key);
-            }
-        };
-    }
-
-    private static void checkWritePropertyFromStack(PolicyChecker policyChecker, Object key) {
-        Objects.requireNonNull(key);
-        if (key instanceof String property) {
-            policyChecker.checkWritePropertyFromStack(property);
-        } else {
-            throw new IllegalArgumentException("system property keys must be strings");
-        }
     }
 
     /**

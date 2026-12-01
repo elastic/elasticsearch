@@ -127,9 +127,6 @@ tests:
   - :server:internalClusterTest
   method: testTranslogStats
   issue: https://github.com/elastic/elasticsearch/issues/149852
-- class: org.elasticsearch.xpack.esql.ccq.MultiClusterSpecIntsIT
-  method: test {csv-spec:ints.valuesLongGrouped}
-  issue: https://github.com/elastic/elasticsearch/issues/149905
 - class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT
   method: test {feature:UNMAPPED_FIELDS_LOAD}
   issue: https://github.com/elastic/elasticsearch/issues/148619
@@ -244,11 +241,6 @@ tests:
   - :x-pack:plugin:ccr:internalClusterTest
   method: testSeqNoPartiallyRetainedByCcrLease
   issue: https://github.com/elastic/elasticsearch/issues/152498
-- class: org.elasticsearch.xpack.esql.expression.function.aggregate.SumSerializationTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testSerializeSumWithOverflowingLongSupplier
-  issue: https://github.com/elastic/elasticsearch/issues/152506
 - class: org.elasticsearch.xpack.stateless.recovery.IndexingShardRelocationIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -279,11 +271,6 @@ tests:
   - :x-pack:plugin:transform:test
   method: testRunOneJobAtATime
   issue: https://github.com/elastic/elasticsearch/issues/153770
-- class: org.elasticsearch.xpack.esql.qa.parquet.ParquetTestingIT
-  tasks:
-  - :x-pack:plugin:esql-datasource-parquet:qa:javaRestTest
-  method: testParquetFile {delta_byte_array}
-  issue: https://github.com/elastic/elasticsearch/issues/153841
 - class: org.elasticsearch.xpack.esql.CsvIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -325,11 +312,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testDeclaredCoercionWarningsStayBoundedAcrossFanOut
   issue: https://github.com/elastic/elasticsearch/issues/154023
-- class: org.elasticsearch.xpack.esql.action.CrossClusterQueryIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testNoBothIncludeCcsMetadataAndIncludeExecutionMetadata
-  issue: https://github.com/elastic/elasticsearch/issues/155123
 - class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterEsqlSpecApproximationIT
   method: test {csv-spec:approximation.Rename stats group key}
   issue: https://github.com/elastic/elasticsearch/issues/155194
@@ -484,11 +466,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testRetainCommitForReadersAfterShardReplicasSetToZero
   issue: https://github.com/elastic/elasticsearch/issues/160377
-- class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
-  method: test {feature:PROMQL}
-  issue: https://github.com/elastic/elasticsearch/issues/160378
 - class: org.elasticsearch.index.codec.vectors.es818.ES818HnswBinaryQuantizedVectorsFormatTests
   tasks:
   - :server:test

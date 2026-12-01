@@ -42,6 +42,7 @@ import java.util.TreeSet;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.getFieldAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.fieldCapabilitiesIndexResponse;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.fieldResponseMap;
@@ -311,10 +312,14 @@ public class AnalyzerUnionTypesConversionFunctionsTests extends AnalyzerTestCase
 
     /**
      * The types a conversion function accepts and that can be in a union here, sorted by name. Found by analyzing the function over
-     * a field of each type, not by asking the function, so a type dropped by mistake from what it supports is noticed.
+     * a field of each type, not by asking the function, so a type dropped by mistake from what it supports is noticed. A type the
+     * function only tolerates, resolving to {@code null} with a warning, is not one it accepts.
      */
     private List<DataType> acceptedUnionableTypes(FunctionDefinition definition) {
         return UNIONABLE_TYPES.stream().filter(type -> {
+            if (resolvesStrictly(definition, type) == false) {
+                return false;
+            }
             try {
                 analyze(definition.name(), "", type, type);
                 return true;
@@ -323,6 +328,19 @@ public class AnalyzerUnionTypesConversionFunctionsTests extends AnalyzerTestCase
                 return false;
             }
         }).sorted(Comparator.comparing(DataType::typeName)).toList();
+    }
+
+    /** Whether the function applied to a field of the type resolves without being lenient about the type of its input. */
+    private static boolean resolvesStrictly(FunctionDefinition definition, DataType type) {
+        try {
+            Object function = definition.build(
+                new UnresolvedFunction(Source.EMPTY, definition.name(), List.of(getFieldAttribute("value", type))),
+                TEST_CFG
+            );
+            return function instanceof ConvertFunction convert && convert.strictTypeResolution().resolved();
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     /** The function applied to just a field of the type, or {@code null} if it doesn't accept that. */

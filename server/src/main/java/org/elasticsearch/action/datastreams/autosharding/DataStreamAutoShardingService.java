@@ -925,7 +925,7 @@ public class DataStreamAutoShardingService {
         private static void logFlushedDecision(FlushedDecisions decisions) {
             if (decisions.highestLoadIncreaseDecisions.isEmpty() == false) {
                 logger.info(
-                    "Auto-sharding decisions [last {}, top {} by load] with increase recommendation:{}",
+                    "Data stream auto-sharding decisions [last {}, top {} by load] with increase recommendation:{}",
                     TimeValue.timeValueMillis(FLUSH_INTERVAL_MILLIS),
                     BUFFER_SIZE,
                     formatDecisions(decisions.highestLoadIncreaseDecisions)
@@ -933,7 +933,7 @@ public class DataStreamAutoShardingService {
             }
             if (decisions.highestLoadNonIncreaseDecisions.isEmpty() == false) {
                 logger.info(
-                    "Auto-sharding decisions [last {}, top {} by load] without increase recommendation:{}",
+                    "Data stream auto-sharding decisions [last {}, top {} by load] without increase recommendation:{}",
                     TimeValue.timeValueMillis(FLUSH_INTERVAL_MILLIS),
                     BUFFER_SIZE,
                     formatDecisions(decisions.highestLoadNonIncreaseDecisions)

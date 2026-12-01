@@ -330,7 +330,10 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
                     case UPDATED -> {
                         IndexRequest indexRequest = result.action();
                         // we fetch it from the index request so we don't generate the bytes twice, its already done in the index request
+                        // The callback keeps only the bytes and their type, because the parsed map can be much larger than the bytes and
+                        // would otherwise stay reachable until the bulk completes.
                         final BytesReference indexSourceBytes = indexRequest.source();
+                        final XContentType indexSourceContentType = indexRequest.getContentType();
                         client.bulk(
                             toSingleItemBulkRequest(indexRequest),
                             unwrappingSingleItemBulkResponse(ActionListener.<DocWriteResponse>wrap(response -> {
@@ -343,6 +346,9 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
                                     response.getVersion(),
                                     response.getResult()
                                 );
+                                Tuple<XContentType, Map<String, Object>> sourceAndContent = returnsFilteredSource(request)
+                                    ? XContentHelper.convertToMap(indexSourceBytes, true, indexSourceContentType)
+                                    : Tuple.tuple(indexSourceContentType, null);
                                 update.setGetResult(
                                     UpdateHelper.extractGetResult(
                                         request,
@@ -351,8 +357,8 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
                                         response.getSeqNo(),
                                         response.getPrimaryTerm(),
                                         response.getVersion(),
-                                        result.updatedSourceAsMap(),
-                                        result.updateSourceContentType(),
+                                        sourceAndContent.v2(),
+                                        sourceAndContent.v1(),
                                         indexSourceBytes
                                     )
                                 );
@@ -363,6 +369,9 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
                     }
                     case DELETED -> {
                         DeleteRequest deleteRequest = result.action();
+                        // The callback keeps only these two locals, so the map is held only when the response returns a filtered source.
+                        final Map<String, Object> deletedSourceAsMap = returnsFilteredSource(request) ? result.updatedSourceAsMap() : null;
+                        final XContentType deletedSourceContentType = result.updateSourceContentType();
                         client.bulk(
                             toSingleItemBulkRequest(deleteRequest),
                             unwrappingSingleItemBulkResponse(ActionListener.<DeleteResponse>wrap(response -> {
@@ -383,8 +392,8 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
                                         response.getSeqNo(),
                                         response.getPrimaryTerm(),
                                         response.getVersion(),
-                                        result.updatedSourceAsMap(),
-                                        result.updateSourceContentType(),
+                                        deletedSourceAsMap,
+                                        deletedSourceContentType,
                                         null
                                     )
                                 );
@@ -440,6 +449,13 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
             return;
         }
         listener.onFailure(cause instanceof Exception ? (Exception) cause : new NotSerializableExceptionWrapper(cause));
+    }
+
+    /**
+     * Whether the response returns a filtered {@code _source}, which is the only case where the updated source map is read.
+     */
+    private static boolean returnsFilteredSource(UpdateRequest request) {
+        return request.fetchSource() != null && request.fetchSource().fetchSource() && request.fetchSource().filter() != null;
     }
 
     /**

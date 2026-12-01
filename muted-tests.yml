@@ -115,9 +115,6 @@ tests:
   - :x-pack:plugin:transform:internalClusterTest
   method: testUpdateTransformWithProjectRouting
   issue: https://github.com/elastic/elasticsearch/issues/147534
-- class: org.elasticsearch.upgrades.IndexingIT
-  method: testIndexing
-  issue: https://github.com/elastic/elasticsearch/issues/140728
 - class: org.elasticsearch.xpack.transform.checkpoint.TransformGetCheckpointIT
   tasks:
   - :x-pack:plugin:transform:internalClusterTest

@@ -23,7 +23,8 @@ public enum ChunkCodec {
     /** Chunk bytes are stored verbatim, which lets a reader take values straight from the mapped input. */
     IDENTITY((byte) 0) {
         @Override
-        public ChunkCompressor newCompressor() {
+        public ChunkCompressor newCompressor(int compressionLevel) {
+            checkCompressionLevel(compressionLevel);
             return IdentityChunkCodec.COMPRESSOR;
         }
 
@@ -36,8 +37,8 @@ public enum ChunkCodec {
     /** Chunk bytes are Zstd-compressed through the native binding. */
     ZSTD((byte) 1) {
         @Override
-        public ChunkCompressor newCompressor() {
-            return new ZstdChunkCodec.Compressor();
+        public ChunkCompressor newCompressor(int compressionLevel) {
+            return new ZstdChunkCodec.Compressor(checkCompressionLevel(compressionLevel));
         }
 
         @Override
@@ -45,6 +46,17 @@ public enum ChunkCodec {
             return new ZstdChunkCodec.Decompressor();
         }
     };
+
+    public static final int MIN_COMPRESSION_LEVEL = 1;
+
+    /**
+     * Compression runs in a critical downcall, which holds off safepoints until the chunk is done. Higher
+     * levels are several times slower per chunk, so they are not offered.
+     */
+    public static final int MAX_COMPRESSION_LEVEL = 9;
+
+    /** The level used for a column unless it is configured otherwise. */
+    public static final int DEFAULT_COMPRESSION_LEVEL = 1;
 
     private final byte id;
 
@@ -62,8 +74,21 @@ public enum ChunkCodec {
         return this == IDENTITY;
     }
 
-    /** A compressor for one writer; not shared between them. */
-    public abstract ChunkCompressor newCompressor();
+    /**
+     * A compressor for one writer; not shared between them. The level only changes how the writer searches for
+     * matches, so any level is read back by the same decompressor. {@link #IDENTITY} ignores it.
+     */
+    public abstract ChunkCompressor newCompressor(int compressionLevel);
+
+    /** Returns {@code level}, or throws when it is outside the supported range. */
+    public static int checkCompressionLevel(int level) {
+        if (level < MIN_COMPRESSION_LEVEL || level > MAX_COMPRESSION_LEVEL) {
+            throw new IllegalArgumentException(
+                "compression level must be in [" + MIN_COMPRESSION_LEVEL + ", " + MAX_COMPRESSION_LEVEL + "], got " + level
+            );
+        }
+        return level;
+    }
 
     /** A decompressor for one reader; not shared between them. */
     public abstract ChunkDecompressor newDecompressor();

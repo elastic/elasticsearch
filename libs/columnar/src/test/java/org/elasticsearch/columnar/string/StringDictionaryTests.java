@@ -416,6 +416,7 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
             new DictionaryPolicy(4096, 0.5, 0.01),
             SummaryPolicy.sized(200),
             ChunkCodec.ZSTD,
+            ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
             StringColumnOptions.DEFAULT_SIZES,
             StringColumnOptions.DEFAULT_SINGLE_VALUED,
             StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
@@ -837,6 +838,7 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
             ROOMY,
             StringColumnOptions.DEFAULT_SUMMARY,
             randomChunkCodec(),
+            ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
             new StringColumnOptions.Sizes(
                 randomValidBlockSize(),
                 randomChunkBounds(randomTargetChunkBytes()),
@@ -894,6 +896,7 @@ public class StringDictionaryTests extends ColumnarStringTestCase {
                         DictionaryPolicy.NONE,
                         StringColumnOptions.DEFAULT_SUMMARY,
                         randomChunkCodec(),
+                        ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
                         new StringColumnOptions.Sizes(
                             randomValidBlockSize(),
                             randomChunkBounds(randomTargetChunkBytes()),

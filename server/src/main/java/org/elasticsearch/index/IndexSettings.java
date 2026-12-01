@@ -18,6 +18,8 @@ import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.routing.IndexRouting;
+import org.elasticsearch.columnar.string.StringColumnOptions;
+import org.elasticsearch.columnar.substrate.ChunkCodec;
 import org.elasticsearch.common.logging.Loggers;
 import org.elasticsearch.common.settings.AbstractScopedSettings;
 import org.elasticsearch.common.settings.IndexScopedSettings;
@@ -1493,6 +1495,45 @@ public final class IndexSettings {
         Build.current().isSnapshot(),
         Property.IndexScope,
         Property.Dynamic
+    );
+
+    /** Gates the two settings that tune how the ColumNAR codec compresses string columns while the experiment is under way. */
+    public static final FeatureFlag COLUMNAR_STRING_COMPRESSION_FEATURE_FLAG = new FeatureFlag("columnar_string_compression");
+
+    /**
+     * Whether the two ColumNAR string compression settings exist. They are registered only in snapshot builds, and only while the
+     * {@code columnar_string_compression} feature flag is enabled. Setting the feature flag property does not expose them in a release
+     * build.
+     */
+    public static boolean columnarStringCompressionAvailable() {
+        return Build.current().isSnapshot() && COLUMNAR_STRING_COMPRESSION_FEATURE_FLAG.isEnabled();
+    }
+
+    /**
+     * The bytes a chunk of a ColumNAR string column grows to before it is closed, for the compressed streams of the string fields of
+     * an index. A field that sets its own chunk target, such as a payload column, keeps it. The cap on values of a chunk still
+     * applies. The {@code vectordb_columnar} mode caps chunks at 32kb, so a larger value does not raise them there. Indices that
+     * are not in a strict columnar mode write no ColumNAR columns and ignore it. Only registered while
+     * {@link #columnarStringCompressionAvailable()}.
+     */
+    public static final Setting<ByteSizeValue> COLUMNAR_STRING_COMPRESSION_CHUNK_SIZE_SETTING = Setting.byteSizeSetting(
+        "index.columnar.string.compression.chunk_size",
+        ByteSizeValue.ofBytes(StringColumnOptions.DEFAULT_PLAIN_CHUNKS.targetBytes()),
+        ByteSizeValue.ofKb(4),
+        ByteSizeValue.ofMb(64),
+        Property.IndexScope
+    );
+
+    /**
+     * The Zstd level the chunks of a ColumNAR string column are compressed with, for every string field of a strict columnar index.
+     * Only registered while {@link #columnarStringCompressionAvailable()}.
+     */
+    public static final Setting<Integer> COLUMNAR_STRING_COMPRESSION_LEVEL_SETTING = Setting.intSetting(
+        "index.columnar.string.compression.level",
+        ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
+        ChunkCodec.MIN_COMPRESSION_LEVEL,
+        ChunkCodec.MAX_COMPRESSION_LEVEL,
+        Property.IndexScope
     );
 
     /**

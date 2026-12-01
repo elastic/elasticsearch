@@ -35,6 +35,7 @@ public class PlainStringColumnLayoutTests extends ColumnarStringTestCase {
             DictionaryPolicy.NONE,
             SummaryPolicy.NONE,
             codec,
+            ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
             new StringColumnOptions.Sizes(
                 BLOCK,
                 new ChunkBounds(chunkBytes, StringColumnOptions.DEFAULT_MAX_VALUES_PER_CHUNK),

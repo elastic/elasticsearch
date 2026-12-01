@@ -34,21 +34,24 @@ import java.lang.foreign.MemorySegment;
  */
 final class ZstdChunkCodec {
 
-    private static final int LEVEL = 1;
-
     private static final Zstd ZSTD = Zstd.instance();
 
     private ZstdChunkCodec() {}
 
     static final class Compressor implements ChunkCompressor {
 
+        private final int level;
         private byte[] scratch = new byte[0];
+
+        Compressor(int level) {
+            this.level = level;
+        }
 
         @Override
         public int write(byte[] src, int length, DataOutput out) throws IOException {
             final int bound = ZSTD.compressBound(length);
             scratch = ArrayUtil.growNoCopy(scratch, bound);
-            final int compressed = ZSTD.compress(scratch, 0, scratch.length, src, 0, length, LEVEL);
+            final int compressed = ZSTD.compress(scratch, 0, scratch.length, src, 0, length, level);
             out.writeBytes(scratch, 0, compressed);
             return compressed;
         }

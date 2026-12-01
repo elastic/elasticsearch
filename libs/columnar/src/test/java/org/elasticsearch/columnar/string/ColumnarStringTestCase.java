@@ -195,6 +195,7 @@ public abstract class ColumnarStringTestCase extends ESTestCase {
                 policy,
                 StringColumnOptions.DEFAULT_SUMMARY,
                 chunkCodec,
+                ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
                 sizes,
                 StringColumnOptions.DEFAULT_SINGLE_VALUED,
                 StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,

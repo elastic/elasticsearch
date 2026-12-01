@@ -459,35 +459,26 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         verify(shardStateAction, never()).localShardFailed(any(), anyString(), any(), any(), any());
     }
 
-    public void testAbortIgnoredWhenFailureAlreadyReported() {
+    public void testAbortIgnoredWhenAllocationNoLongerCurrent() {
         ShardRouting shardRouting = applyInitializingPrimary();
         RecoveryListener recoveryListener = indicesService.lastRecoveryListener;
         assertNotNull(recoveryListener);
         MockIndexShard shard = indicesService.getShardOrNull(shardRouting.shardId());
         assertNotNull(shard);
-        var inFlightTicket = currentInFlight(shardRouting);
 
-        // A different failure path (e.g. FailedShardHandler racing in first) already reported this allocation's
-        // failure to master, replacing the same InFlight ticket with FailureReported.
-        indicesClusterStateService.handleRecoveryFailure(
-            shardRouting,
-            FAIL_SEND,
-            primaryTerm(shardRouting),
-            new Exception("already failed via a different path"),
-            inFlightTicket
-        );
-        assertTrue(isFailureReported(shardRouting));
+        // The allocation moves off this node entirely: updatePendingAllocationTracker's sweep cleans up the
+        // InFlight ticket, with nothing replacing it (this node has no further stake in this allocation).
+        applyState(stateWithShardMovedOffLocalNode(shardRouting));
+        assertTrue(indicesClusterStateService.pendingAllocationStates.isEmpty());
 
-        // The original recovery's own listener aborts late, holding the now-stale InFlight reference. It must be a
-        // no-op: the replace's CAS only succeeds against that exact instance, so FailureReported survives
-        // untouched, not clobbered by a fresh AttemptConcluded.
+        // The stale recovery's own listener aborts late must not leave an AttemptConcluded ticket
         recoveryListener.onRecoveryFailure(
             new RecoveryFailedException(shard.recoveryState(), "simulated", new Exception("simulated")),
             ABORT
         );
 
-        assertTrue(isFailureReported(shardRouting));
-        verify(shardStateAction, times(1)).localShardFailed(eq(shardRouting), anyString(), any(), any(), any());
+        assertTrue(indicesClusterStateService.pendingAllocationStates.isEmpty());
+        verify(shardStateAction, never()).localShardFailed(any(), anyString(), any(), any(), any());
     }
 
     public void testInFlightHeldThroughRecoveryReleasedOnCompletion() {

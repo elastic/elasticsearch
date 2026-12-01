@@ -17,6 +17,7 @@ import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 import com.carrotsearch.randomizedtesting.annotations.TestMethodProviders;
 
 import org.elasticsearch.core.SuppressForbidden;
+import org.elasticsearch.test.junit.listener.ReproduceInfoPrinter;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
@@ -29,6 +30,9 @@ import org.junit.runner.notification.RunListener;
 import org.junit.runner.notification.RunNotifier;
 import org.junit.runner.notification.StoppedByUserException;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
@@ -46,7 +50,9 @@ import static com.carrotsearch.randomizedtesting.SysGlobals.SYSPROP_TESTCLASS;
 import static com.carrotsearch.randomizedtesting.SysGlobals.SYSPROP_TESTMETHOD;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -524,6 +530,52 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
         assertThat(EXECUTED_TESTS.get(), equalTo(2));
     }
 
+    /** The runner adds the {@link ReproduceInfoPrinter} itself, so no test class has to register it. */
+    public void testReproduceLineIsPrintedOnceForEveryFailedTest() throws Exception {
+        ESRandomizedRunner runner = runnerWithoutIterations(FailingFixture.class, VINTAGE_LIKE_FILTER_PREFIX);
+
+        String printed = captureStandardError(() -> runner.run(new RunNotifier()));
+
+        // testFails has two variants
+        assertThat(countOccurrences(printed, "REPRODUCE WITH:"), equalTo(2));
+        assertThat(printed, containsString("--tests \"" + FailingFixture.class.getName() + ".testFails {p=a}\""));
+        assertThat(printed, containsString("--tests \"" + FailingFixture.class.getName() + ".testFails {p=b}\""));
+    }
+
+    /** With {@code tests.iters} the line of a failed iteration has the seed of the iteration, and a name that Gradle can select. */
+    public void testReproduceLineOfAnIterationHasItsSeed() throws Exception {
+        ESRandomizedRunner runner = withIterations(2, () -> new ESRandomizedRunner(FailingFixture.class, VINTAGE_LIKE_FILTER_PREFIX));
+
+        String printed = captureStandardError(() -> runner.run(new RunNotifier()));
+
+        // 2 variants, 2 iterations
+        assertThat(countOccurrences(printed, "REPRODUCE WITH:"), equalTo(4));
+        assertThat(printed, not(containsString("{seed=")));
+        assertThat(printed, not(containsString(" seed=[")));
+        assertThat(countOccurrences(printed, "-Dtests.seed="), equalTo(4));
+    }
+
+    @SuppressForbidden(reason = "the repro line is printed to the standard error")
+    private static String captureStandardError(ThrowingRunnable body) throws Exception {
+        PrintStream originalErr = System.err;
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        System.setErr(new PrintStream(captured, true, StandardCharsets.UTF_8));
+        try {
+            body.run();
+        } finally {
+            System.setErr(originalErr);
+        }
+        return captured.toString(StandardCharsets.UTF_8);
+    }
+
+    private static int countOccurrences(String text, String part) {
+        int count = 0;
+        for (int index = text.indexOf(part); index >= 0; index = text.indexOf(part, index + part.length())) {
+            count++;
+        }
+        return count;
+    }
+
     /** Registered with {@code @Listeners}, and rejects every test it is told about. */
     public static final class RejectingListener extends RunListener {
         @Override
@@ -809,6 +861,11 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
                 System.setProperty(key, previous);
             }
         }
+    }
+
+    @FunctionalInterface
+    private interface ThrowingRunnable {
+        void run() throws Exception;
     }
 
     @FunctionalInterface

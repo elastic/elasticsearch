@@ -32,6 +32,9 @@ class TestingConventionsPrecommitPluginFuncTest extends AbstractGradleInternalPl
                 "org.elasticsearch.test.rest.yaml.ESClientYamlSuiteTestCase",
                 "org.elasticsearch.test.AbstractMultiClustersTestCase"
         )
+        repository.generateInheritedAnnotations('org.apache.lucene', 'tests.util', "1.0",
+                "org.apache.lucene.tests.util.LuceneTestCase\$SuppressReproduceLine"
+        )
         repository.generateJar('org.junit', 'junit', "4.42",
                 "org.junit.Assert", "org.junit.Test"
         )
@@ -223,6 +226,47 @@ class TestingConventionsPrecommitPluginFuncTest extends AbstractGradleInternalPl
         result.task(":testTestingConventions").outcome == TaskOutcome.SUCCESS
     }
 
+    def "test classes run by ESRandomizedRunner must suppress the reproduce line of Lucene"() {
+        given:
+        simpleJavaBuild()
+        runnerClasses()
+        runWithClazz("org.acme.valid.SomeTests", "org.elasticsearch.test.junit.runner.ESRandomizedRunner")
+        // the annotation is inherited, the subclass of an annotated class is fine as well
+        file("src/test/java/org/acme/valid/InheritingTests.java").text = """
+            package org.acme.valid;
+            public class InheritingTests extends SomeTests {}
+        """.stripIndent()
+        // the rule is about the runner of the Elasticsearch tests, which is the one that prints the line itself
+        runWithClazz("org.acme.valid.PlainRunnerTests", "com.carrotsearch.randomizedtesting.RandomizedRunner", false)
+        buildFile << """
+        tasks.named('testTestingConventions').configure {
+            allowPlainRandomizedRunner = true
+        }
+        """
+
+        when:
+        def result = gradleRunner("precommit").build()
+        then:
+        result.task(":testTestingConventions").outcome == TaskOutcome.SUCCESS
+
+        when:
+        runWithClazz("org.acme.UnsuppressedTests", "org.elasticsearch.test.junit.runner.ESRandomizedRunner", false)
+        file("src/test/java/org/acme/InheritingUnsuppressedTests.java").text = """
+            package org.acme;
+            public class InheritingUnsuppressedTests extends UnsuppressedTests {}
+        """.stripIndent()
+        result = gradleRunner("precommit").buildAndFail()
+        then:
+        result.task(":testTestingConventions").outcome == TaskOutcome.FAILED
+        result.output.contains("Following test classes run with ESRandomizedRunner")
+        result.output.contains("must be annotated with @LuceneTestCase.SuppressReproduceLine")
+        result.output.contains("org.acme.UnsuppressedTests")
+        result.output.contains("org.acme.InheritingUnsuppressedTests")
+        result.output.contains("org.acme.valid.SomeTests") == false
+        result.output.contains("org.acme.valid.PlainRunnerTests") == false
+        assertProblemsReportContainsProblem("Lucene reproduce line")
+    }
+
     @Unroll
     def "applies conventions on #sourceSetName tests"() {
         given:
@@ -292,12 +336,15 @@ class TestingConventionsPrecommitPluginFuncTest extends AbstractGradleInternalPl
         """.stripIndent()
     }
 
-    private void runWithClazz(String className, String runner) {
+    private void runWithClazz(String className, String runner, boolean suppressReproduceLine = true) {
         int lastDot = className.lastIndexOf('.')
         File clazzFile = file("src/test/java/${className.replace('.', '/')}.java")
         clazzFile.parentFile.mkdirs()
+        // The nested annotation of the generated LuceneTestCase is referred to by its binary name, see LocalRepositoryFixture
+        String suppress = suppressReproduceLine ? "@org.apache.lucene.tests.util.LuceneTestCase\$SuppressReproduceLine" : ""
         clazzFile.text = """
             package ${className.substring(0, lastDot)};
+            ${suppress}
             @org.junit.runner.RunWith(${runner}.class)
             public class ${className.substring(lastDot + 1)} extends org.apache.lucene.tests.util.LuceneTestCase {
                 public void testMe() {}

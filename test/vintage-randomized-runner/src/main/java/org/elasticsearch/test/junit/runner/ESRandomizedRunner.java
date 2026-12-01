@@ -10,6 +10,7 @@ package org.elasticsearch.test.junit.runner;
 
 import com.carrotsearch.randomizedtesting.RandomizedRunner;
 
+import org.elasticsearch.test.junit.listener.ReproduceInfoPrinter;
 import org.junit.runner.Description;
 import org.junit.runner.Result;
 import org.junit.runner.Runner;
@@ -41,6 +42,8 @@ import java.util.Set;
  * The description is also flattened to the suite and its tests, dropping the per-method suites {@link RandomizedRunner} adds. It runs
  * tests in random order, so with those suites the Vintage engine keeps one per method in progress at once, and on every test start it
  * copies and scans all their children: quadratic in the number of tests, which made suites with tens of thousands of tests time out.
+ * <p>
+ * Every suite gets a {@link ReproduceInfoPrinter}, which prints how to reproduce a failed test.
  */
 public final class ESRandomizedRunner extends Runner implements Filterable {
 
@@ -91,7 +94,10 @@ public final class ESRandomizedRunner extends Runner implements Filterable {
 
     @Override
     public void run(RunNotifier actualNotifier) {
-        delegate.run(new ExposingNotifier(actualNotifier));
+        ExposingNotifier notifier = new ExposingNotifier(actualNotifier);
+        // On the notifier of RandomizedRunner, so that it sees the descriptions with the seeds of the iterations.
+        notifier.addListener(new ReproduceInfoPrinter());
+        delegate.run(notifier);
     }
 
     /**

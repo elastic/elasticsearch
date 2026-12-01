@@ -10,6 +10,7 @@
 package org.elasticsearch.gradle.internal.test.rerun
 
 import org.elasticsearch.gradle.fixtures.AbstractGradleFuncTest
+import org.elasticsearch.gradle.internal.test.RandomizedRunnerSources
 import org.gradle.testkit.runner.TaskOutcome
 
 class InternalTestRerunPluginFuncTest extends AbstractGradleFuncTest {
@@ -386,7 +387,7 @@ class InternalTestRerunPluginFuncTest extends AbstractGradleFuncTest {
      * exclude exactly the ones that were successful.
      */
     void parameterizedTestSetup(boolean optOutOfIndividualTestPruning = false) {
-        Map<String, String> runnerSources = esRandomizedRunnerSources()
+        Map<String, String> runnerSources = RandomizedRunnerSources.sources()
         buildFile << """
         allprojects {
                 apply plugin: 'java'
@@ -473,16 +474,5 @@ class InternalTestRerunPluginFuncTest extends AbstractGradleFuncTest {
             }
             """
         }
-    }
-
-    /**
-     * The sources of the runner of the Elasticsearch tests, by their path below a source directory, which the fixture projects
-     * compile. They cannot be a dependency of this build, see the integTest task definition in build.gradle.
-     */
-    static Map<String, String> esRandomizedRunnerSources() {
-        [
-            "org/elasticsearch/test/junit/runner/ESRandomizedRunner.java": new File(System.getProperty("es.randomized.runner.source")).text,
-            "org/elasticsearch/test/junit/runner/IterationSeeds.java": new File(System.getProperty("es.randomized.runner.iteration.seeds.source")).text
-        ]
     }
 }

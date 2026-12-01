@@ -106,6 +106,8 @@ public abstract class TestingConventionsCheckTask extends PrecommitTask {
 
         private static final String JUNIT3_TEST_METHOD_PREFIX = "test";
         private static final String PLAIN_RANDOMIZED_RUNNER = "com.carrotsearch.randomizedtesting.RandomizedRunner";
+        private static final String ES_RANDOMIZED_RUNNER = "org.elasticsearch.test.junit.runner.ESRandomizedRunner";
+        private static final String SUPPRESS_REPRODUCE_LINE = "org.apache.lucene.tests.util.LuceneTestCase$SuppressReproduceLine";
         private static final Predicate<Class<?>> isAbstractClass = clazz -> Modifier.isAbstract(clazz.getModifiers());
         private static final Predicate<Class<?>> isPublicClass = clazz -> Modifier.isPublic(clazz.getModifiers());
         private static final Predicate<Class<?>> isStaticClass = clazz -> Modifier.isStatic(clazz.getModifiers());
@@ -146,6 +148,7 @@ public abstract class TestingConventionsCheckTask extends PrecommitTask {
             if (getParameters().getAllowPlainRandomizedRunner().get() == false) {
                 assertNoPlainRandomizedRunner(allTestClassCandidates);
             }
+            assertLuceneReproduceLineSuppressed(allTestClassCandidates);
         }
 
         private void assertNoMissmatchingTest(List<? extends Class<?>> testClassesCandidate) {
@@ -300,6 +303,52 @@ public abstract class TestingConventionsCheckTask extends PrecommitTask {
                     problems
                 );
             }
+        }
+
+        /**
+         * {@code ESRandomizedRunner} adds a listener to every test class that prints how to reproduce a failure. The classes that extend
+         * {@code LuceneTestCase} would also have Lucene print its own, and would show two different commands, unless they are annotated
+         * with {@code @LuceneTestCase.SuppressReproduceLine}. {@code ESTestCase} and the other Elasticsearch base classes are, and the
+         * annotation is inherited, so this catches the classes that run with the runner on their own.
+         */
+        private void assertLuceneReproduceLineSuppressed(List<? extends Class<?>> testClassCandidates) {
+            var offendingClasses = testClassCandidates.stream()
+                .filter(testClassDefaultPredicate)
+                .filter(clazz -> ES_RANDOMIZED_RUNNER.equals(getRunnerName(clazz)))
+                .filter(TestingConventionsCheckWorkAction::seemsLikeATest)
+                .filter(clazz -> hasAnnotation(clazz, SUPPRESS_REPRODUCE_LINE) == false)
+                .toList();
+            if (offendingClasses.isEmpty() == false) {
+                ProblemReporter reporter = getProblems().getReporter();
+                List<Problem> problems = new ArrayList<>();
+                for (Class<?> clazz : offendingClasses) {
+                    problems.add(
+                        reporter.create(
+                            ElasticsearchBuildProblems.TESTING_CONVENTIONS.problemId(getProblems(), "Lucene reproduce line"),
+                            spec -> spec.contextualLabel(clazz.getName())
+                                .solution("Extend ESTestCase or annotate the class with @LuceneTestCase.SuppressReproduceLine")
+                        )
+                    );
+                }
+                throw reporter.throwing(
+                    new GradleException(
+                        "Following test classes run with ESRandomizedRunner, which prints how to reproduce a failure, and must be annotated "
+                            + "with @LuceneTestCase.SuppressReproduceLine to keep Lucene from printing it as well:\n\t"
+                            + offendingClasses.stream().map(c -> c.getName()).collect(Collectors.joining("\n\t"))
+                    ),
+                    problems
+                );
+            }
+        }
+
+        /** Whether the test class has the annotation, which may be inherited, looked up by name as it may not be on this classpath. */
+        private static boolean hasAnnotation(Class<?> clazz, String annotationName) {
+            for (var annotation : clazz.getAnnotations()) {
+                if (annotation.annotationType().getName().equals(annotationName)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         /**

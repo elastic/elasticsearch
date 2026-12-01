@@ -215,13 +215,13 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                     if (balancer.shouldContinue() == false) {
                         break;
                     }
-                    if (balancer.movesAreApplied()) {
+                    if (balancer.movesHaveBeenApplied()) {
                         continue;
                     }
                 }
                 final boolean balanced = balancer.balance();
                 shardBalanced |= balanced;
-                if (balanced && balancer.movesAreApplied() && balancer.shouldContinue()) {
+                if (balanced && balancer.movesHaveBeenApplied() && balancer.shouldContinue()) {
                     continue;
                 }
                 break;
@@ -238,7 +238,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                     allocation.routingNodes().getRelocatingShardCount()
                 );
             }
-            assert assertShardAssignmentChanges(allocation, shardAssigned, shardMoved, shardBalanced, balancer.movesAreApplied());
+            assert assertShardAssignmentChanges(allocation, shardAssigned, shardMoved, shardBalanced, balancer.movesHaveBeenApplied());
             // Node weights are calculated after each internal balancing round and saved to the RoutingNodes copy.
             collectAndRecordNodeWeightStats(balancer, balancingWeights, allocation);
         }
@@ -808,7 +808,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                             highIdx = sorter.validSortedCount() - 1;
 
                             assert allocation.isSimulating() == false
-                                || movesAreApplied()
+                                || movesHaveBeenApplied()
                                 || stopped == false
                                 || routingNodes.getRelocatingShardCount() == 1
                                 : "unexpected relocation shard count ["
@@ -819,7 +819,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                                     + allocation.isSimulating()
                                     + "]";
 
-                            if (routingNodes.getRelocatingShardCount() > 0 || movesAreApplied()) {
+                            if (routingNodes.getRelocatingShardCount() > 0 || movesHaveBeenApplied()) {
                                 shardBalanced = true;
                             }
                             if (shardBalanced && endsPassAfterChange()) {
@@ -907,8 +907,11 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             return indices;
         }
 
-        /** Whether the simulation applies the moves as they are made, so that the next decision can take account of them. */
-        boolean movesAreApplied() {
+        /**
+         * Whether the simulation has started a move in this call, so that the next decision can take account of it. This is false until
+         * the first change, so it only says whether the simulation applies moves as they are made once a change has been made.
+         */
+        boolean movesHaveBeenApplied() {
             return inlineMoves > 0;
         }
 
@@ -931,7 +934,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
          * pass can decide with its effect in place, or because the simulation has said to stop.
          */
         private boolean endsPassAfterChange() {
-            return movesAreApplied() || shouldContinue() == false;
+            return movesHaveBeenApplied() || shouldContinue() == false;
         }
 
         /**

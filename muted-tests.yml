@@ -583,9 +583,6 @@ tests:
   method: testFailedQueryMidScanIsMetered
   issue: https://github.com/elastic/elasticsearch/issues/166565
 - class: org.elasticsearch.search.heappressure.AggregationBitsetHeapPressureIT
-  method: testSignificantTermsBackgroundFilters
-  issue: https://github.com/elastic/elasticsearch/issues/166396
-- class: org.elasticsearch.search.heappressure.AggregationBitsetHeapPressureIT
   method: testTermsIncludeLists
   issue: https://github.com/elastic/elasticsearch/issues/166396
 - class: org.elasticsearch.join.heappressure.HasChildHeapPressureIT

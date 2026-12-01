@@ -25,8 +25,12 @@ import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.SparseFixedBitSet;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.IndexSettings;
@@ -44,10 +48,18 @@ import org.elasticsearch.index.mapper.TextFieldMapper;
 import org.elasticsearch.index.mapper.TextFieldMapper.TextFieldType;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
+import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
+import org.elasticsearch.lucene.search.cost.FixedBitSetCost;
+import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.aggregations.AggregationBuilder;
+import org.elasticsearch.search.aggregations.Aggregator;
 import org.elasticsearch.search.aggregations.AggregatorTestCase;
+import org.elasticsearch.search.aggregations.CardinalityUpperBound;
 import org.elasticsearch.search.aggregations.bucket.sampler.random.InternalRandomSampler;
 import org.elasticsearch.search.aggregations.bucket.sampler.random.RandomSamplerAggregationBuilder;
+import org.elasticsearch.search.aggregations.bucket.terms.SignificanceLookup.BackgroundFrequencyForBytes;
 import org.elasticsearch.search.aggregations.bucket.terms.SignificantTermsAggregatorFactory.ExecutionMode;
 import org.elasticsearch.search.aggregations.bucket.terms.heuristic.ChiSquare;
 import org.elasticsearch.search.aggregations.bucket.terms.heuristic.GND;
@@ -55,7 +67,9 @@ import org.elasticsearch.search.aggregations.bucket.terms.heuristic.JLHScore;
 import org.elasticsearch.search.aggregations.bucket.terms.heuristic.MutualInformation;
 import org.elasticsearch.search.aggregations.bucket.terms.heuristic.PercentageScore;
 import org.elasticsearch.search.aggregations.bucket.terms.heuristic.SignificanceHeuristic;
+import org.elasticsearch.search.aggregations.support.AggregationContext;
 import org.elasticsearch.search.aggregations.support.CoreValuesSourceType;
+import org.elasticsearch.search.aggregations.support.SamplingContext;
 import org.elasticsearch.search.aggregations.support.ValuesSourceType;
 
 import java.io.IOException;
@@ -68,8 +82,10 @@ import java.util.TreeSet;
 
 import static org.elasticsearch.search.aggregations.AggregationBuilders.significantTerms;
 import static org.elasticsearch.search.aggregations.bucket.terms.TermsAggregatorTests.doc;
+import static org.elasticsearch.test.InternalAggregationTestCase.DEFAULT_MAX_BUCKETS;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 
 public class SignificantTermsAggregatorTests extends AggregatorTestCase {
 
@@ -530,6 +546,203 @@ public class SignificantTermsAggregatorTests extends AggregatorTestCase {
                 assertEquals(((InternalMappedSignificantTerms) evenTerms).getSupersetSize(), 10);
                 assertEquals(((InternalMappedSignificantTerms) backgroundEvenTerms).getSubsetSize(), 5);
                 assertEquals(((InternalMappedSignificantTerms) backgroundEvenTerms).getSupersetSize(), 5);
+            }
+        }
+    }
+
+    /**
+     * With a background filter, the first frequency looked up keeps a bit set of the filter's matches per segment. It is charged to
+     * the request circuit breaker until the lookup of frequencies is closed.
+     */
+    public void testBackgroundFilterBitSetIsChargedUntilFrequenciesClose() throws IOException {
+        TextFieldType textFieldType = new TextFieldType("text", randomBoolean(), false);
+        HierarchyCircuitBreakerService breakerService = requestBreakerService("10mb");
+        CircuitBreaker breaker = breakerService.getBreaker(CircuitBreaker.REQUEST);
+        withMixedTextReader(reader -> {
+            long bitSetBytes = FixedBitSetCost.bytes(reader.maxDoc());
+            try (AggregationContext context = newAggregationContext(reader, breakerService, textFieldType)) {
+                // With one owning bucket the lookup itself allocates nothing, so the bit set is all that is charged.
+                boolean oneOwningBucket = randomBoolean();
+                long beforeLookup = breaker.getUsed();
+                BackgroundFrequencyForBytes frequencies = backgroundLookup(context, textFieldType, "odd").bytesLookup(
+                    context.bigArrays(),
+                    oneOwningBucket ? CardinalityUpperBound.ONE : CardinalityUpperBound.MANY
+                );
+                long beforeFrequencies = breaker.getUsed();
+
+                assertThat(frequencies.freq(new BytesRef("common")), equalTo(5L));
+                long charged = breaker.getUsed() - beforeFrequencies;
+                assertThat(charged, oneOwningBucket ? equalTo(bitSetBytes) : greaterThanOrEqualTo(bitSetBytes));
+                assertThat(frequencies.freq(new BytesRef("even")), equalTo(0L));
+                if (oneOwningBucket) {
+                    assertThat("the bit set is built once", breaker.getUsed() - beforeFrequencies, equalTo(bitSetBytes));
+                }
+
+                frequencies.close();
+                assertThat(breaker.getUsed(), equalTo(beforeLookup));
+                if (oneOwningBucket) {
+                    frequencies.close();
+                    assertThat("closing again releases nothing more", breaker.getUsed(), equalTo(beforeLookup));
+                }
+            }
+        });
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * A background filter that matches few documents keeps a sparse bit set. More than it takes is reserved while it is filled, and
+     * what stays charged until the lookup of frequencies is closed is what it took.
+     */
+    public void testSparseBackgroundFilterBitSetIsChargedWhatItTakes() throws IOException {
+        TextFieldType textFieldType = new TextFieldType("text", randomBoolean(), false);
+        HierarchyCircuitBreakerService breakerService = requestBreakerService("10mb");
+        CircuitBreaker breaker = breakerService.getBreaker(CircuitBreaker.REQUEST);
+        int docs = between(1024, 8192);
+        int rareDoc = between(0, docs - 1);
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, newIndexWriterConfig(new StandardAnalyzer()))) {
+            for (int i = 0; i < docs; i++) {
+                Document doc = new Document();
+                doc.add(new Field("text", i == rareDoc ? "common rare" : "common", TextFieldMapper.Defaults.FIELD_TYPE));
+                w.addDocument(doc);
+            }
+            w.forceMerge(1);
+            try (DirectoryReader reader = DirectoryReader.open(w)) {
+                assertEquals("test expects a single segment", 1, reader.leaves().size());
+                SparseFixedBitSet expected = new SparseFixedBitSet(reader.maxDoc());
+                expected.set(rareDoc);
+                try (AggregationContext context = newAggregationContext(reader, breakerService, textFieldType)) {
+                    long beforeLookup = breaker.getUsed();
+                    try (
+                        BackgroundFrequencyForBytes frequencies = backgroundLookup(context, textFieldType, "rare").bytesLookup(
+                            context.bigArrays(),
+                            CardinalityUpperBound.ONE
+                        )
+                    ) {
+                        assertThat(frequencies.freq(new BytesRef("common")), equalTo(1L));
+                        assertThat(breaker.getUsed() - beforeLookup, equalTo(expected.ramBytesUsed()));
+                    }
+                    assertThat(breaker.getUsed(), equalTo(beforeLookup));
+                }
+            }
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /** Without a background filter no bit set is kept, so looking up a frequency charges nothing. */
+    public void testNoBackgroundFilterChargesNothing() throws IOException {
+        TextFieldType textFieldType = new TextFieldType("text", randomBoolean(), false);
+        HierarchyCircuitBreakerService breakerService = requestBreakerService("10mb");
+        CircuitBreaker breaker = breakerService.getBreaker(CircuitBreaker.REQUEST);
+        withMixedTextReader(reader -> {
+            try (AggregationContext context = newAggregationContext(reader, breakerService, textFieldType)) {
+                long before = breaker.getUsed();
+                try (
+                    BackgroundFrequencyForBytes frequencies = backgroundLookup(context, textFieldType, null).bytesLookup(
+                        context.bigArrays(),
+                        CardinalityUpperBound.ONE
+                    )
+                ) {
+                    assertThat(frequencies.freq(new BytesRef("odd")), equalTo(5L));
+                    assertThat(breaker.getUsed(), equalTo(before));
+                }
+            }
+        });
+    }
+
+    /** A request breaker without room for the bit set rejects it under the label of the background filter and keeps nothing charged. */
+    public void testBackgroundFilterBitSetTripsBreaker() throws IOException {
+        TextFieldType textFieldType = new TextFieldType("text", randomBoolean(), false);
+        withMixedTextReader(reader -> {
+            HierarchyCircuitBreakerService breakerService = requestBreakerService((FixedBitSetCost.bytes(reader.maxDoc()) - 1) + "b");
+            CircuitBreaker breaker = breakerService.getBreaker(CircuitBreaker.REQUEST);
+            try (AggregationContext context = newAggregationContext(reader, breakerService, textFieldType)) {
+                try (
+                    BackgroundFrequencyForBytes frequencies = backgroundLookup(context, textFieldType, "odd").bytesLookup(
+                        context.bigArrays(),
+                        CardinalityUpperBound.ONE
+                    )
+                ) {
+                    CircuitBreakingException e = expectThrows(
+                        CircuitBreakingException.class,
+                        () -> frequencies.freq(new BytesRef("common"))
+                    );
+                    assertThat(e.getMessage(), containsString("[" + SignificanceLookup.BREAKER_LABEL + "]"));
+                    assertThat(breaker.getUsed(), equalTo(0L));
+                }
+            }
+            assertThat(breaker.getUsed(), equalTo(0L));
+        });
+    }
+
+    /** The aggregator closes its lookup of background frequencies, so the bit set's charge does not outlive it. */
+    public void testBackgroundFilterChargeIsReleasedWithAggregator() throws IOException {
+        TextFieldType textFieldType = new TextFieldType("text", randomBoolean(), false);
+        textFieldType.setFielddata(true);
+        HierarchyCircuitBreakerService breakerService = requestBreakerService("10mb");
+        CircuitBreaker breaker = breakerService.getBreaker(CircuitBreaker.REQUEST);
+        SignificantTermsAggregationBuilder agg = significantTerms("sig_text").field("text")
+            .executionHint(randomExecutionHint())
+            .backgroundFilter(QueryBuilders.termQuery("text", "odd"));
+        withMixedTextReader(reader -> {
+            try (AggregationContext context = newAggregationContext(reader, breakerService, textFieldType)) {
+                Aggregator aggregator = createAggregator(agg, context);
+                aggregator.preCollection();
+                context.searcher()
+                    .search(new TermQuery(new Term("text", "even")), singleThreadedCollectorManager(aggregator.asCollector()));
+                aggregator.postCollection();
+                SignificantTerms result = (SignificantTerms) aggregator.buildTopLevel();
+                assertFalse(result.getBuckets().isEmpty());
+                assertThat(breaker.getUsed(), greaterThanOrEqualTo(FixedBitSetCost.bytes(reader.maxDoc())));
+            }
+            assertThat(breaker.getUsed(), equalTo(0L));
+        });
+    }
+
+    private static SignificanceLookup backgroundLookup(AggregationContext context, MappedFieldType fieldType, String backgroundTerm)
+        throws IOException {
+        QueryBuilder backgroundFilter = backgroundTerm == null ? null : QueryBuilders.termQuery(fieldType.name(), backgroundTerm);
+        return new SignificanceLookup(context, SamplingContext.NONE, fieldType, DocValueFormat.RAW, backgroundFilter);
+    }
+
+    /** A context that charges the request breaker of {@code breakerService} directly, with nothing preallocated. */
+    private AggregationContext newAggregationContext(DirectoryReader reader, CircuitBreakerService breakerService, MappedFieldType type)
+        throws IOException {
+        return createAggregationContext(
+            reader,
+            createIndexSettings(),
+            Queries.ALL_DOCS_INSTANCE,
+            breakerService,
+            0,
+            DEFAULT_MAX_BUCKETS,
+            false,
+            false,
+            type
+        );
+    }
+
+    private static HierarchyCircuitBreakerService requestBreakerService(String requestLimit) {
+        Settings settings = Settings.builder()
+            .put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), requestLimit)
+            .put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false)
+            .build();
+        return new HierarchyCircuitBreakerService(
+            CircuitBreakerMetrics.NOOP,
+            settings,
+            List.of(),
+            new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        );
+    }
+
+    /** Runs {@code test} on a single segment of the documents of {@link #addMixedTextDocs}. */
+    private void withMixedTextReader(CheckedConsumer<DirectoryReader, IOException> test) throws IOException {
+        IndexWriterConfig indexWriterConfig = newIndexWriterConfig(new StandardAnalyzer());
+        indexWriterConfig.setMaxBufferedDocs(100);
+        indexWriterConfig.setRAMBufferSizeMB(100); // flush on open to have a single segment
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, indexWriterConfig)) {
+            addMixedTextDocs(w);
+            try (DirectoryReader reader = DirectoryReader.open(w)) {
+                assertEquals("test expects a single segment", 1, reader.leaves().size());
+                test.accept(reader);
             }
         }
     }

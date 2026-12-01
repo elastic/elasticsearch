@@ -72,6 +72,18 @@ public class AggregationBitsetHeapPressureIT extends SearchHeapPressureTestCase 
               "background_filter": {"range": {"n": {"gte": %d}}}}}""", i)))));
     }
 
+    /**
+     * The aggregations of {@link #testSignificantTermsBackgroundFilters} under one parent aggregation. At the top level each is released
+     * as soon as it is built, and its bit set with it, so that request holds one bit set at a time. Under a parent they are released
+     * together once all of them are built, so their bit sets add up to more than the heap, and the request circuit breaker, which is
+     * charged for them, must reject the request.
+     */
+    public void testSignificantTermsBackgroundFiltersUnderOneParent() throws IOException {
+        assertTripsOnlyWhenLarge(n -> search(INDEX, searchBody(underOneParent(aggs(n, i -> Strings.format("""
+            {"significant_terms": {"field": "tag", "size": 1, "min_doc_count": 1,
+              "background_filter": {"range": {"n": {"gte": %d}}}}}""", i))))), FEW_AGGS, AGGS, "significant-terms-background");
+    }
+
     /** Each aggregation includes one value of {@code k}, which has a distinct value per document. */
     public void testTermsIncludeLists() throws IOException {
         assertOnlyTripsOrSucceeds(n -> search(INDEX, searchBody(aggs(n, i -> Strings.format("""
@@ -88,6 +100,15 @@ public class AggregationBitsetHeapPressureIT extends SearchHeapPressureTestCase 
     }
 
     /**
+     * Control for {@link #testSignificantTermsBackgroundFiltersUnderOneParent}: the same aggregations under one parent without a
+     * background filter, which then keep no bit set, fit in the heap.
+     */
+    public void testSignificantTermsWithoutBackgroundFilterUnderOneParent() throws IOException {
+        assertSucceeds(search(INDEX, searchBody(underOneParent(aggs(AGGS, i -> """
+            {"significant_terms": {"field": "tag", "size": 1, "min_doc_count": 1}}""")))));
+    }
+
+    /**
      * Control for {@link #testTermsIncludeLists}: the same aggregations on {@code tag}, which has {@link #TAGS} values, so that their bit
      * sets are tiny, fit. Without {@code include} the aggregation would collect into arrays of one entry per value instead, which are
      * charged and trip the breaker for {@code k}, so the control keeps it.
@@ -99,6 +120,12 @@ public class AggregationBitsetHeapPressureIT extends SearchHeapPressureTestCase 
 
     private void assertOnlyTripsOrSucceeds(IntFunction<Request> request) throws IOException {
         assertTripsOnlyWhenLarge(request, FEW_AGGS, AGGS, null);
+    }
+
+    /** Makes {@code aggs} the sub-aggregations of one aggregation that has a single bucket of every document the query selects. */
+    private static String underOneParent(String aggs) {
+        return Strings.format("""
+            "all": {"filter": {"match_all": {}}, "aggs": {%s}}""", aggs);
     }
 
     private static String searchBody(String aggs) {

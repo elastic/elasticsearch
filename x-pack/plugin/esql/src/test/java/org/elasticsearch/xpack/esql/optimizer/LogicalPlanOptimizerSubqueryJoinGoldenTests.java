@@ -39,7 +39,8 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
     );
 
     /**
-     * The tests cover the versions where a data node can run a {@link HashJoin}.
+     * The first version where a data node can run a {@link HashJoin}. The tests cover the versions from here on, and
+     * {@link #testJoinBelowStatsRunsOnDataNodes} also covers the coordinator placement before it.
      */
     private static final String HASH_JOIN_ON_DATA_NODES = "esql_hash_join_on_data_nodes";
 
@@ -388,9 +389,12 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
     // -- physical planning --
 
     /**
-     * With no limit below the join, the left side stays on the data nodes and the join runs there, before the aggregation.
+     * With no limit below the join, the left side stays on the data nodes and the join runs there, before the aggregation. Before
+     * {@link #HASH_JOIN_ON_DATA_NODES} the join runs on the coordinator, over the left side's rows brought there by an exchange.
      */
     public void testJoinBelowStatsRunsOnDataNodes() {
-        builder(JOIN_LANGUAGES + "| STATS c = COUNT(*) BY language_name").stages(STAGES).since(HASH_JOIN_ON_DATA_NODES).run();
+        builder(JOIN_LANGUAGES + "| STATS c = COUNT(*) BY language_name").stages(STAGES)
+            .expectationChangesAt(HASH_JOIN_ON_DATA_NODES)
+            .run();
     }
 }

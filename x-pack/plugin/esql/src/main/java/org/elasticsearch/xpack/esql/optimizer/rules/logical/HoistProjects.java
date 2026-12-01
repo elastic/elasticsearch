@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
 import org.elasticsearch.xpack.esql.plan.logical.inference.InferencePlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
@@ -169,7 +170,22 @@ public final class HoistProjects extends OptimizerRules.OptimizerRule<LogicalPla
             return new Project(project.source(), updatedJoin.replaceLeft(project.child()), newProjections);
         }
 
-        List<Alias> renamesForEval = new ArrayList<>(aliasesForReplacedAttributesBuilder.build().values());
+        AttributeMap<Alias> aliasesForReplacedAttributes = aliasesForReplacedAttributesBuilder.build();
+        if (updatedJoin instanceof HashJoin) {
+            // Unlike a LOOKUP JOIN, a hash join keeps its left keys over the right columns of the same name (see HashJoin#output). A key
+            // renamed to a shadowed left attribute would then hide the right column, so the join reads it from the temporary copy too.
+            // The copy exists: the join's output has the key, so its projection above was renamed the same way.
+            AttributeMap.Builder<Expression> keyRenames = AttributeMap.builder();
+            for (Attribute key : updatedJoin.config().leftFields()) {
+                Alias renaming = aliasesForReplacedAttributes.get(key);
+                if (renaming != null) {
+                    keyRenames.put(key, renaming.toAttribute());
+                }
+            }
+            updatedJoin = PushDownUtils.resolveRenamesFromMap(updatedJoin, keyRenames.build());
+        }
+
+        List<Alias> renamesForEval = new ArrayList<>(aliasesForReplacedAttributes.values());
         Eval eval = new Eval(project.source(), project.child(), renamesForEval);
         // replaceLeft keeps the join's own class, such as a JOIN on a subquery.
         return new Project(project.source(), updatedJoin.replaceLeft(eval), finalProjections);

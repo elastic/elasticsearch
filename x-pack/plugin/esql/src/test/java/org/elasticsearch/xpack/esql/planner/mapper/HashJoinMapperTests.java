@@ -138,9 +138,9 @@ public class HashJoinMapperTests extends ESTestCase {
     }
 
     /**
-     * A join whose build side the session hasn't run yet stays on the coordinator: only a build side's result is sent.
+     * A join whose build side the session hasn't run yet can't be mapped: only a build side's result is sent.
      */
-    public void testHashJoinOverUnresolvedBuildSideExchangesTheLeftSide() {
+    public void testHashJoinOverUnresolvedBuildSideIsNotMapped() {
         HashJoin template = hashJoin(HashJoin.Kind.ESQL_LEFT_OUTER_JOIN);
         FieldAttribute indexKey = getFieldAttribute("k", DataType.LONG);
         HashJoin anywhere = withLeft(template, relation().withAttributes(List.of(indexKey)), List.of(indexKey), ExecuteLocation.ANY);

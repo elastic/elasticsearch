@@ -1132,6 +1132,42 @@ public class LocalLogicalPlanOptimizerTests extends AbstractLocalLogicalPlanOpti
         as(eval.child(), EsRelation.class);
     }
 
+    /**
+     * Two missing fields of the same type: the first becomes a null and the next an alias of it, so the key {@code k} becomes an alias
+     * of {@code a}, a name the subquery has too. The subquery's {@code a} must still reach the output.
+     */
+    public void testHashJoinKeyAliasedToSubqueryColumnName() {
+        var aLeft = getFieldAttribute("a", KEYWORD);
+        var keyLeft = getFieldAttribute("k", KEYWORD);
+        var intFieldLeft = getFieldAttribute("int");
+        var leftRelation = EsqlTestUtils.relation(IndexMode.STANDARD).withAttributes(List.of(aLeft, keyLeft, intFieldLeft));
+
+        var keyRight = new ReferenceAttribute(EMPTY, "key", KEYWORD);
+        var aRight = new ReferenceAttribute(EMPTY, "a", INTEGER);
+        var rightRelation = new LocalRelation(EMPTY, List.of(keyRight, aRight), EmptyLocalSupplier.EMPTY);
+
+        var join = new HashJoin(
+            EMPTY,
+            leftRelation,
+            rightRelation,
+            List.of(keyLeft),
+            List.of(keyRight),
+            List.of(aRight),
+            HashJoin.Kind.ESQL_LEFT_OUTER_JOIN,
+            ExecuteLocation.ANY
+        );
+        var project = new Project(EMPTY, join, List.of(keyLeft, intFieldLeft, aRight));
+
+        var localPlan = localPlan(project, statsForMissingField("a", "k"));
+
+        var projectOut = as(localPlan, Project.class);
+        var projectionsOut = projectOut.projections();
+        assertThat(Expressions.names(projectionsOut), contains("k", "int", "a"));
+        assertThat(projectionsOut.get(0).id(), is(keyLeft.id()));
+        assertThat(projectionsOut.get(2).id(), is(aRight.id()));
+        assertThat(projectionsOut.get(2).dataType(), is(INTEGER));
+    }
+
     public void testVectorFunctionsNotPushedDownWhenNotIndexed() {
         SimilarityFunctionTestCase testCase = SimilarityFunctionTestCase.random("dense_vector");
         String query = String.format(Locale.ROOT, """

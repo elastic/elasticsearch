@@ -78,6 +78,7 @@ public final class BindMapProjection {
             StructFieldEsField field = projected == null ? null : MapProjection.bind(map, projected);
             if (field == null
                 || (field.inStructs().keyed() && keys == false)
+                || map.readableBy(minimumVersion) == false
                 || NestedRowChecks.fromLookupIndex(input, read.origin().id())
                 || NestedRowChecks.aggregateBelow(input) != null
                 || underAnExpandedMap(input, field.inStructs().path())) {

@@ -43,6 +43,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Grok;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UriParts;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
@@ -107,6 +108,7 @@ public class PlanAnonymizerTests extends ESTestCase {
             map,
             false,
             false,
+            NestedExpand.VERSION,
             List.of()
         );
         String keyed = "secret_labels";
@@ -125,6 +127,7 @@ public class PlanAnonymizerTests extends ESTestCase {
             keyed,
             true,
             true,
+            MapType.VERSION,
             List.of()
         );
         EsRelation relation = new EsRelation(

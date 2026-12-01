@@ -574,7 +574,7 @@ public class AnalyzerMapTypeTests extends AnalyzerTestCase {
         consuming().minimumTransportVersion(older)
             .error(
                 "FROM nf | NESTED_EXPAND attrs",
-                containsString("NESTED_EXPAND requires all nodes to support map types to read [attrs]")
+                containsString("NESTED_EXPAND requires all nodes to support reading the structs of [attrs]")
             );
         assertThat(
             names(consuming().minimumTransportVersion(older).statement("FROM nf | NESTED_EXPAND items").output()),
@@ -619,6 +619,7 @@ public class AnalyzerMapTypeTests extends AnalyzerTestCase {
                 "m",
                 true,
                 true,
+                MapType.VERSION,
                 List.of()
             )
         );

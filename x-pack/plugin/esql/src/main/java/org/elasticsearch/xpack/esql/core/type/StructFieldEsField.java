@@ -48,7 +48,12 @@ public final class StructFieldEsField extends EsField {
         this(
             ((PlanStreamInput) in).readCachedString(),
             DataType.readFrom(in),
-            new InStructs(((PlanStreamInput) in).readCachedString(), ((PlanStreamInput) in).readCachedString(), in.readBoolean())
+            new InStructs(
+                ((PlanStreamInput) in).readCachedString(),
+                ((PlanStreamInput) in).readCachedString(),
+                in.readBoolean(),
+                in.readOptionalString()
+            )
         );
     }
 
@@ -60,6 +65,7 @@ public final class StructFieldEsField extends EsField {
         ((PlanStreamOutput) out).writeCachedString(inStructs.path());
         ((PlanStreamOutput) out).writeCachedString(inStructs.field());
         out.writeBoolean(inStructs.keyed());
+        out.writeOptionalString(inStructs.structKey());
     }
 
     @Override

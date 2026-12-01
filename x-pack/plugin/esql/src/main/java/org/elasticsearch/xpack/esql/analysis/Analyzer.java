@@ -1968,8 +1968,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // not (an aggregation or an earlier expansion dropped it), the base's checks below report why.
             MapEsField map = origin == null ? null : origin.field().map();
             if (map != null && root != null) {
-                if (map.type().key() != null && context.minimumVersion().supports(MapType.VERSION) == false) {
-                    throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support map types to read [" + name + "]");
+                // the column says which nodes read its structs where its storage keeps them
+                if (map.readableBy(context.minimumVersion()) == false) {
+                    throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support reading the structs of [" + name + "]");
                 }
                 return consumed(expandMap(expand, target, origin, map), name, context);
             }
@@ -2070,7 +2071,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 expanded.add(fieldAttribute(expand.source(), parentName, childName, field.field(), false));
                 paths.add(field.name());
             }
-            return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
+            return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths, map.type().key());
         }
 
         /**
@@ -4937,7 +4938,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 }
                 return expanded.size() == expand.expanded().size()
                     ? expand
-                    : new NestedExpand(expand.source(), expand.child(), null, expand.path(), expanded, paths);
+                    : new NestedExpand(expand.source(), expand.child(), null, expand.path(), expanded, paths, expand.key());
             });
         }
 

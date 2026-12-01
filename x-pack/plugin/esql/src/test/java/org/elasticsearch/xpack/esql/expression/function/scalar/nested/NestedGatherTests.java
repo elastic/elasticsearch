@@ -147,6 +147,43 @@ public class NestedGatherTests extends ESTestCase {
         assertThat(strings(gathered.get(1, 3)), containsInAnyOrder("k", "m", "l"));
     }
 
+    /** The reader goes by the role the planner gives each field, not by its place: the value first and the key second reads the same. */
+    public void testEntriesReadByRoleInEitherOrder() throws IOException {
+        String mapping = """
+            { "_doc": { "properties": { "attrs": { "type": "flattened" } } } }
+            """;
+        List<CheckedConsumer<XContentBuilder, IOException>> docs = List.of(
+            b -> b.startObject("attrs").field("host", "a").field("env", "prod").endObject()
+        );
+        Gathered keyFirst = gather(
+            mapping,
+            docs,
+            "attrs",
+            List.of(NestedScopeField.KEY, NestedScopeField.VALUE_FIELD),
+            List.of(DataType.KEYWORD, DataType.KEYWORD)
+        );
+        Gathered valueFirst = gather(
+            mapping,
+            docs,
+            "attrs",
+            List.of(NestedScopeField.VALUE_FIELD, NestedScopeField.KEY),
+            List.of(DataType.KEYWORD, DataType.KEYWORD)
+        );
+        assertThat(strings(keyFirst.get(0, 0)), containsInAnyOrder("env", "host"));
+        assertThat(strings(keyFirst.get(1, 0)), containsInAnyOrder("a", "prod"));
+        assertThat(strings(valueFirst.get(0, 0)), containsInAnyOrder("a", "prod"));
+        assertThat(strings(valueFirst.get(1, 0)), containsInAnyOrder("env", "host"));
+        Gathered expanded = expand(
+            mapping,
+            docs,
+            "attrs",
+            List.of(NestedScopeField.VALUE_FIELD, NestedScopeField.KEY),
+            List.of(DataType.KEYWORD, DataType.KEYWORD)
+        );
+        assertThat(strings(expanded.columns().get(1)), containsInAnyOrder("env", "host"));
+        assertThat(strings(expanded.columns().get(0)), containsInAnyOrder("a", "prod"));
+    }
+
     /** A root whose entries the reader cannot see gives null with a warning, never a silent empty answer. */
     public void testFlattenedWithoutDocValuesWarns() throws IOException {
         String mapping = """
@@ -295,7 +332,9 @@ public class NestedGatherTests extends ESTestCase {
                     types,
                     Collections.nCopies(fields.size(), (UnionTypeEsField) null),
                     PlannerSettings.DEFAULTS,
-                    EsqlTestUtils.TEST_CFG
+                    EsqlTestUtils.TEST_CFG,
+                    // the key the planner gives the read of a flattened column, from its map type; a nested read ignores it
+                    NestedScopeField.KEY
                 );
                 DriverContext driverContext = new DriverContext(bigArrays, blockFactory, null);
                 List<List<Object>> columns = new ArrayList<>();

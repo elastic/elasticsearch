@@ -316,8 +316,16 @@ public class EsField implements Writeable {
      * @param keyed {@code false}: the struct field {@code field} across the map's structs (child documents for a {@code nested} map,
      *              entries for a {@code flattened} one), not at any name on the row's document. {@code true}: the value under the
      *              name {@code field} of an open map, which the row's document holds at {@link #name()}, the map's keyed field
+     * @param structKey the field of the structs at {@code path} that is their key, or {@code null} when they have none: a shard
+     *                  that keeps them as a {@code flattened} field's entries reads that field as the entries' keys and the other
+     *                  as their values
      */
-    public record InStructs(String path, String field, boolean keyed) {
+    public record InStructs(String path, String field, boolean keyed, @Nullable String structKey) {
+        /** A read of structs without a key. */
+        public InStructs(String path, String field, boolean keyed) {
+            this(path, field, keyed, null);
+        }
+
         /** The name the projection has under the map's own name, {@code items.sku} or {@code attrs.color}. */
         public String name() {
             return path + "." + field;

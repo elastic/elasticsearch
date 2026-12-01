@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.esql.core.type.MapType;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedSingleTypeEsField;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 
 import java.io.IOException;
@@ -94,10 +95,50 @@ public class MapTypeTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, () -> new MapType(List.of(field("k", DataType.KEYWORD)), "k"));
     }
 
+    /**
+     * Which nodes can read a map's structs is the column's storage's fact, not the shape's: a keyed map whose structs are child
+     * documents is read wherever a nested map is, and a flattened map's entries only where every node reads them.
+     */
+    public void testReadableByFollowsTheStorage() {
+        TransportVersion older = TransportVersionUtils.getPreviousVersion(MapType.VERSION);
+        assertThat(older.supports(NestedExpand.VERSION), is(true));
+        MapEsField nested = new MapEsField(
+            leaf("items", DataType.NESTED),
+            declared(),
+            "items",
+            false,
+            false,
+            NestedExpand.VERSION,
+            List.of()
+        );
+        MapEsField keyedInChildDocuments = new MapEsField(
+            leaf("m", DataType.NESTED),
+            MapEsField.FLATTENED,
+            "m",
+            false,
+            false,
+            NestedExpand.VERSION,
+            List.of()
+        );
+        MapEsField flattened = new MapEsField(
+            leaf("attrs", DataType.FLATTENED),
+            MapEsField.FLATTENED,
+            "attrs",
+            true,
+            true,
+            MapType.VERSION,
+            List.of()
+        );
+        assertThat(nested.readableBy(older), is(true));
+        assertThat(keyedInChildDocuments.readableBy(older), is(true));
+        assertThat(flattened.readableBy(older), is(false));
+        assertThat(flattened.readableBy(TransportVersion.current()), is(true));
+    }
+
     /** The type is only the shape: two columns of the same shape at different paths have equal types. */
     public void testSameShapeSameType() {
-        MapEsField a = new MapEsField(leaf("a", DataType.NESTED), declared(), "a", false, false, List.of());
-        MapEsField b = new MapEsField(leaf("b", DataType.NESTED), declared(), "x.b", false, false, List.of());
+        MapEsField a = new MapEsField(leaf("a", DataType.NESTED), declared(), "a", false, false, NestedExpand.VERSION, List.of());
+        MapEsField b = new MapEsField(leaf("b", DataType.NESTED), declared(), "x.b", false, false, NestedExpand.VERSION, List.of());
         assertThat(a.type(), equalTo(b.type()));
         assertThat(a, not(equalTo(b)));
     }
@@ -123,14 +164,17 @@ public class MapTypeTests extends ESTestCase {
             List.of(
                 field("sku", DataType.KEYWORD),
                 field("v", DataType.UNSUPPORTED),
-                new MapType.Field("parts", new MapEsField(leaf("parts", DataType.NESTED), parts, "o.items.parts", false, false, List.of()))
+                new MapType.Field(
+                    "parts",
+                    new MapEsField(leaf("parts", DataType.NESTED), parts, "o.items.parts", false, false, NestedExpand.VERSION, List.of())
+                )
             ),
             null
         );
         List<MapEsField.Conflict> conflicts = List.of(new MapEsField.Conflict("sub", "its nested path differs"));
         for (EsField field : List.of(
-            new MapEsField(column, type, "o.items", false, false, conflicts),
-            new MapEsField(leaf("attrs", DataType.FLATTENED), MapEsField.FLATTENED, "attrs", true, true, List.of())
+            new MapEsField(column, type, "o.items", false, false, NestedExpand.VERSION, conflicts),
+            new MapEsField(leaf("attrs", DataType.FLATTENED), MapEsField.FLATTENED, "attrs", true, true, MapType.VERSION, List.of())
         )) {
             EsField read = copy(field, TransportVersion.current());
             assertThat(read.getClass(), equalTo(MapEsField.class));
@@ -145,7 +189,7 @@ public class MapTypeTests extends ESTestCase {
      */
     public void testGoesOnTheWireAsThePlainFieldToAnOlderNode() throws IOException {
         EsField column = leaf("attrs", DataType.FLATTENED);
-        MapEsField carrier = new MapEsField(column, MapEsField.FLATTENED, "attrs", true, true, List.of());
+        MapEsField carrier = new MapEsField(column, MapEsField.FLATTENED, "attrs", true, true, MapType.VERSION, List.of());
         EsField read = copy(carrier, TransportVersionUtils.getPreviousVersion(MapType.VERSION));
         assertThat(read.getClass(), equalTo(EsField.class));
         assertThat(read, equalTo(column));

@@ -210,8 +210,8 @@ public class MapTypeLimitsTests extends AnalyzerTestCase {
      */
     public void testAKeyNamedLikeAStructField() {
         LogicalPlan plan = ne2().statement("FROM nf | KEEP attrs._key, attrs._value");
-        assertThat(projection(plan, "attrs._key").inStructs(), equalTo(new EsField.InStructs("attrs", "_key", false)));
-        assertThat(projection(plan, "attrs._value").inStructs(), equalTo(new EsField.InStructs("attrs", "_value", false)));
+        assertThat(projection(plan, "attrs._key").inStructs(), equalTo(new EsField.InStructs("attrs", "_key", false, "_key")));
+        assertThat(projection(plan, "attrs._value").inStructs(), equalTo(new EsField.InStructs("attrs", "_value", false, "_key")));
         LogicalPlan byKey = ne2().statement("FROM nf | NESTED_EXPAND attrs | WHERE attrs._key == \"_key\" | KEEP attrs._value");
         assertThat(names(byKey.output()), contains("attrs._value"));
     }
@@ -348,6 +348,7 @@ public class MapTypeLimitsTests extends AnalyzerTestCase {
                 "m",
                 true,
                 true,
+                MapType.VERSION,
                 List.of()
             )
         );

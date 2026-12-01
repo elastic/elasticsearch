@@ -36,7 +36,6 @@ import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.MapEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.BlockLoaderWarnings;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
@@ -78,17 +77,27 @@ public final class NestedChildren implements Releasable {
         }
     }
 
+    /**
+     * The role a requested field plays in a struct kept as an entry of a {@code flattened} field: the entry's key, or its value
+     * under that key. {@code NONE} for a read whose planner named no key: such a field reads as nulls from entries.
+     */
+    public enum EntryRole {
+        KEY,
+        VALUE,
+        NONE
+    }
+
     /** {@code reader} is {@code null} when no child field is read, and the children are only counted. */
-    public record Factory(IndexedByShardId<Shard> shards, @Nullable ValuesSourceReaderOperator.Factory reader, List<String> paths) {
+    public record Factory(IndexedByShardId<Shard> shards, @Nullable ValuesSourceReaderOperator.Factory reader, List<EntryRole> roles) {
         public Factory(IndexedByShardId<Shard> shards, @Nullable ValuesSourceReaderOperator.Factory reader) {
             this(shards, reader, List.of());
         }
 
         public NestedChildren get(DriverContext context) {
             if (reader == null) {
-                return new NestedChildren(context, shards, null, 0, paths);
+                return new NestedChildren(context, shards, null, 0, roles);
             }
-            return new NestedChildren(context, shards, (ValuesSourceReaderOperator) reader.get(context), reader.fields().size(), paths);
+            return new NestedChildren(context, shards, (ValuesSourceReaderOperator) reader.get(context), reader.fields().size(), roles);
         }
     }
 
@@ -110,6 +119,27 @@ public final class NestedChildren implements Releasable {
         PlannerSettings settings,
         Configuration configuration
     ) {
+        return factory(shardContexts, path, paths, types, unionTypes, settings, configuration, null);
+    }
+
+    /**
+     * As {@link #factory(IndexedByShardId, String, List, List, List, PlannerSettings, Configuration)}, where the planner says which
+     * of {@code paths} is the key of the structs, from the column's map type, or {@code null} for structs without one. A shard that
+     * keeps the structs as a {@code flattened} field's entries reads that field as the entries' keys, and the other as their values.
+     */
+    public static Factory factory(
+        IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shardContexts,
+        String path,
+        List<String> paths,
+        List<DataType> types,
+        List<UnionTypeEsField> unionTypes,
+        PlannerSettings settings,
+        Configuration configuration,
+        @Nullable String key
+    ) {
+        List<EntryRole> roles = paths.stream()
+            .map(p -> key == null ? EntryRole.NONE : p.equals(key) ? EntryRole.KEY : EntryRole.VALUE)
+            .toList();
         List<String> fields = paths.stream().map(p -> path + "." + p).toList();
         IndexedByShardId<Shard> shards = shardContexts.map(shard -> {
             if (shard instanceof EsPhysicalOperationProviders.DefaultShardContext == false) {
@@ -131,7 +161,7 @@ public final class NestedChildren implements Releasable {
             );
         });
         if (fields.isEmpty()) {
-            return new Factory(shards, null, paths);
+            return new Factory(shards, null, roles);
         }
         List<ValuesSourceReaderOperator.FieldInfo> infos = new ArrayList<>(fields.size());
         for (int f = 0; f < fields.size(); f++) {
@@ -205,7 +235,7 @@ public final class NestedChildren implements Releasable {
                 settings.sourceReservationFactor(),
                 () -> 0
             ),
-            paths
+            roles
         );
     }
 
@@ -243,21 +273,21 @@ public final class NestedChildren implements Releasable {
     private final ValuesSourceReaderOperator reader;
     /** Block 0 of each loaded page is the parent positions and the child fields follow it. */
     private final int[] projection;
-    /** The struct fields read, relative to the collection, in page order. */
-    private final List<String> paths;
+    /** The role of each struct field read, in page order, where the structs are a flattened field's entries. */
+    private final List<EntryRole> roles;
 
     private NestedChildren(
         DriverContext context,
         IndexedByShardId<Shard> shards,
         @Nullable ValuesSourceReaderOperator reader,
         int fields,
-        List<String> paths
+        List<EntryRole> roles
     ) {
         this.context = context;
         this.shards = shards;
         this.reader = reader;
         this.projection = IntStream.range(1, 2 + fields).toArray();
-        this.paths = paths;
+        this.roles = roles;
     }
 
     /**
@@ -390,9 +420,9 @@ public final class NestedChildren implements Releasable {
     }
 
     /**
-     * Emits the structs of one parent whose collection is the entries of a {@code flattened} root: one struct per key, with
-     * {@code _key} the key and {@code _value} all its values. A null value is dropped, as a multivalue cannot hold one. A field
-     * the struct does not have reads as null.
+     * Emits the structs of one parent whose collection is the entries of a {@code flattened} root: one struct per key. Each
+     * requested field reads by the role the planner gave it ({@link EntryRole}): the key, or all the key's values. A null value is
+     * dropped, as a multivalue cannot hold one. A field with no role reads as null.
      */
     private void readEntries(Shard shard, int segment, int parent, int position, Consumer<Page> consumer) throws IOException {
         LeafReaderContext leaf = shard.reader().leaves().get(segment);
@@ -420,30 +450,29 @@ public final class NestedChildren implements Releasable {
         context.checkForEarlyTermination();
         BlockFactory blockFactory = context.blockFactory();
         int n = keys.size();
-        Block[] blocks = new Block[reader == null ? 1 : 1 + paths.size()];
+        Block[] blocks = new Block[reader == null ? 1 : 1 + roles.size()];
         boolean success = false;
         try {
             blocks[0] = blockFactory.newConstantIntBlockWith(position, n);
-            for (int f = 0; reader != null && f < paths.size(); f++) {
-                String field = paths.get(f);
+            for (int f = 0; reader != null && f < roles.size(); f++) {
+                EntryRole role = roles.get(f);
                 try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(n)) {
                     for (int i = 0; i < n; i++) {
-                        // the entries' struct is flattened's map type: its key, and the one other field, the value under it
-                        if (field.equals(MapEsField.FLATTENED.key())) {
-                            builder.appendBytesRef(new BytesRef(keys.get(i)));
-                        } else if (field.equals(MapEsField.valueOf(MapEsField.FLATTENED).name())) {
-                            List<String> present = values.get(i).stream().filter(Objects::nonNull).toList();
-                            if (present.isEmpty()) {
-                                builder.appendNull();
-                            } else if (present.size() == 1) {
-                                builder.appendBytesRef(new BytesRef(present.getFirst()));
-                            } else {
-                                builder.beginPositionEntry();
-                                present.forEach(v -> builder.appendBytesRef(new BytesRef(v)));
-                                builder.endPositionEntry();
+                        switch (role) {
+                            case KEY -> builder.appendBytesRef(new BytesRef(keys.get(i)));
+                            case VALUE -> {
+                                List<String> present = values.get(i).stream().filter(Objects::nonNull).toList();
+                                if (present.isEmpty()) {
+                                    builder.appendNull();
+                                } else if (present.size() == 1) {
+                                    builder.appendBytesRef(new BytesRef(present.getFirst()));
+                                } else {
+                                    builder.beginPositionEntry();
+                                    present.forEach(v -> builder.appendBytesRef(new BytesRef(v)));
+                                    builder.endPositionEntry();
+                                }
                             }
-                        } else {
-                            builder.appendNull();
+                            case NONE -> builder.appendNull();
                         }
                     }
                     blocks[1 + f] = builder.build();

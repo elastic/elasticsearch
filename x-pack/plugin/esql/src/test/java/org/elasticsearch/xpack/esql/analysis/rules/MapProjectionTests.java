@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.MapEsField;
 import org.elasticsearch.xpack.esql.core.type.MapType;
 import org.elasticsearch.xpack.esql.core.type.StructFieldEsField;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 
 import java.util.List;
 import java.util.Map;
@@ -43,16 +44,40 @@ public class MapProjectionTests extends ESTestCase {
 
     /** The binding, not the shape, says where a read's values are: the column's path, and for flattened the keyed field at a name. */
     public void testTheColumnBindsARead() {
-        MapEsField items = new MapEsField(leaf("items", DataType.NESTED), declared(), "o.items", false, false, List.of());
+        MapEsField items = new MapEsField(
+            leaf("items", DataType.NESTED),
+            declared(),
+            "o.items",
+            false,
+            false,
+            NestedExpand.VERSION,
+            List.of()
+        );
         assertThat(
             MapProjection.bind(items, MapProjection.of(declared(), "sku")).inStructs(),
             equalTo(new EsField.InStructs("o.items", "sku", false))
         );
-        MapEsField attrs = new MapEsField(leaf("attrs", DataType.FLATTENED), MapEsField.FLATTENED, "attrs", true, true, List.of());
+        MapEsField attrs = new MapEsField(
+            leaf("attrs", DataType.FLATTENED),
+            MapEsField.FLATTENED,
+            "attrs",
+            true,
+            true,
+            MapType.VERSION,
+            List.of()
+        );
         assertThat(bind(attrs, "color").inStructs(), equalTo(new EsField.InStructs("attrs", "color", true)));
-        assertThat(bind(attrs, "_key").inStructs(), equalTo(new EsField.InStructs("attrs", "_key", false)));
+        assertThat(bind(attrs, "_key").inStructs(), equalTo(new EsField.InStructs("attrs", "_key", false, "_key")));
         // the same keyed shape whose keys are not fields of the document (a Parquet MAP, say): no read by key yet
-        MapEsField parquetMap = new MapEsField(leaf("m", DataType.FLATTENED), MapEsField.FLATTENED, "m", false, false, List.of());
+        MapEsField parquetMap = new MapEsField(
+            leaf("m", DataType.FLATTENED),
+            MapEsField.FLATTENED,
+            "m",
+            false,
+            false,
+            NestedExpand.VERSION,
+            List.of()
+        );
         assertThat(bind(parquetMap, "color"), nullValue());
         // a name the indices disagree on is read by no projection
         MapEsField conflicted = new MapEsField(
@@ -61,6 +86,7 @@ public class MapProjectionTests extends ESTestCase {
             "items",
             false,
             false,
+            NestedExpand.VERSION,
             List.of(new MapEsField.Conflict("sku", "its nested path is [items] in [a] but [other] in [b]"))
         );
         assertThat(bind(conflicted, "sku"), nullValue());
@@ -92,7 +118,15 @@ public class MapProjectionTests extends ESTestCase {
      */
     public void testParquetListOfStructInsideListOfStruct() {
         MapType parts = new MapType(List.of(field("n", DataType.LONG)), null);
-        MapEsField partsColumn = new MapEsField(leaf("parts", DataType.NESTED), parts, "items.parts", false, false, List.of());
+        MapEsField partsColumn = new MapEsField(
+            leaf("parts", DataType.NESTED),
+            parts,
+            "items.parts",
+            false,
+            false,
+            NestedExpand.VERSION,
+            List.of()
+        );
         MapType items = new MapType(
             List.of(field("sku", DataType.KEYWORD), field("qty", DataType.LONG), new MapType.Field("parts", partsColumn)),
             null
@@ -104,7 +138,7 @@ public class MapProjectionTests extends ESTestCase {
         assertThat(MapProjection.of(items, "parts"), nullValue());
         assertThat(MapProjection.of(items, "parts.nope"), nullValue());
         // bound to a column: the read goes to the inner map's structs
-        MapEsField column = new MapEsField(leaf("items", DataType.NESTED), items, "items", false, false, List.of());
+        MapEsField column = new MapEsField(leaf("items", DataType.NESTED), items, "items", false, false, NestedExpand.VERSION, List.of());
         assertThat(bind(column, "parts.n").inStructs(), equalTo(new EsField.InStructs("items.parts", "n", false)));
     }
 

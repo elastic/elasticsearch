@@ -25,12 +25,17 @@ public final class MapProjection {
      * What a name reads under a map. {@code through} is the path of the map fields the name passes through to reach the field,
      * relative to the map and empty for one of its own fields ({@code parts} for {@code parts.n}); {@code field} is the field's
      * name in the map it is in; {@code byKey} is whether it is the other field of the struct whose key is {@code field}, rather
-     * than a field of that name.
+     * than a field of that name; {@code structKey} is the key field of the structs it is in, if they have one.
      */
-    public record Read(String through, String field, EsField leaf, boolean byKey) {
+    public record Read(String through, String field, EsField leaf, boolean byKey, @Nullable String structKey) {
+        /** A read of a field of structs without a key. */
+        public Read(String through, String field, EsField leaf, boolean byKey) {
+            this(through, field, leaf, byKey, null);
+        }
+
         /** The same read, reached from a map whose field {@code map} is the map this one is in. */
         private Read under(String map) {
-            return new Read(through.isEmpty() ? map : map + "." + through, field, leaf, byKey);
+            return new Read(through.isEmpty() ? map : map + "." + through, field, leaf, byKey, structKey);
         }
     }
 
@@ -46,7 +51,7 @@ public final class MapProjection {
         MapType.Field declared = type.field(name);
         if (declared != null) {
             MapEsField inner = declared.field().map();
-            return inner == null || inner.rendersAsValue() ? new Read("", name, declared.field(), false) : null;
+            return inner == null || inner.rendersAsValue() ? new Read("", name, declared.field(), false, type.key()) : null;
         }
         for (int dot = name.lastIndexOf('.'); dot > 0; dot = name.lastIndexOf('.', dot - 1)) {
             MapType.Field map = type.field(name.substring(0, dot));
@@ -77,6 +82,10 @@ public final class MapProjection {
             return null;
         }
         String in = read.through().isEmpty() ? map.path() : map.path() + "." + read.through();
-        return new StructFieldEsField(read.field(), read.leaf().getDataType(), new EsField.InStructs(in, read.field(), read.byKey()));
+        return new StructFieldEsField(
+            read.field(),
+            read.leaf().getDataType(),
+            new EsField.InStructs(in, read.field(), read.byKey(), read.structKey())
+        );
     }
 }

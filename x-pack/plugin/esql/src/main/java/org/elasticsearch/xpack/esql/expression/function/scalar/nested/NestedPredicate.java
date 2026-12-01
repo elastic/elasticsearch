@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.MapEsField;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlConfigurationFunction;
@@ -247,7 +248,9 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
             types,
             inputs.stream().map(EsPhysicalOperationProviders::findUnionTypes).toList(),
             toEvaluator.plannerSettings(),
-            configuration()
+            configuration(),
+            // NESTED_ANY still reads the private nested schema, whose open collections are flattened's: entries keyed by its key
+            MapEsField.FLATTENED.key()
         );
         int[] fieldChannels = new int[inputs.size()];
         for (int i = 0; i < fieldChannels.length; i++) {

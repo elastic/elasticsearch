@@ -62,6 +62,7 @@ import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.FieldSemantics;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeRegistry;
 import org.elasticsearch.xpack.esql.view.IndexViewOrigins;
 
@@ -822,7 +823,11 @@ public class IndexResolver {
                 String path = open.collection().path();
                 if (namespaceNode(nestedNamespace, path) == open.collection()) {
                     // flattened's values under its names are keyed fields of the row's document
-                    attachMapType(rootFields, path, column -> new MapEsField(column, open.type(), path, true, true, List.of()));
+                    attachMapType(
+                        rootFields,
+                        path,
+                        column -> new MapEsField(column, open.type(), path, true, true, MapType.VERSION, List.of())
+                    );
                 }
             }
         }
@@ -1323,7 +1328,7 @@ public class IndexResolver {
             }
             // a nested field's struct has no key, and the column no value of its own
             MapType type = new MapType(fields, null);
-            attachMapType(rootFields, path, c -> new MapEsField(c, type, path, false, false, conflicts));
+            attachMapType(rootFields, path, c -> new MapEsField(c, type, path, false, false, NestedExpand.VERSION, conflicts));
         }
     }
 

@@ -308,7 +308,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             types,
             fields.stream().map(EsPhysicalOperationProviders::findUnionTypes).toList(),
             plannerSettings,
-            configuration
+            configuration,
+            // the key of the map's structs, from the column's map type, which the field says
+            fields.getFirst().field().inStructs().structKey()
         );
         return new NestedGatherOperator.Factory(docChannel, children, path, types.stream().map(PlannerUtils::toElementType).toList());
     }

@@ -27,6 +27,7 @@ import java.util.Objects;
  *   <li>{@link #keyedNames}: whether the value under an open name is a field of the row's document at that name, as a
  *       {@code flattened} field's keyed values are, rather than read from the structs;</li>
  *   <li>{@link #rendersAsValue}: whether the column is also a value of the rows;</li>
+ *   <li>{@link #readableBy}: whether every node can read the map's structs where the column's storage keeps them;</li>
  *   <li>{@link #conflicts}: the names under the map whose nested path the indices disagree on, which no read of the map takes.</li>
  * </ul>
  * A plan goes to the data nodes as the coordinator made it, map type included, where every node reads it ({@link MapType#VERSION}),
@@ -64,9 +65,19 @@ public final class MapEsField extends EsField {
      * difference between kinds of map. It goes away with rendering a map by its shape.
      */
     private final boolean rendersAsValue;
+    /** The first transport version whose nodes read the map's structs from the column's storage (child documents, entries). */
+    private final TransportVersion readableFrom;
     private final List<Conflict> conflicts;
 
-    public MapEsField(EsField column, MapType mapType, String path, boolean keyedNames, boolean rendersAsValue, List<Conflict> conflicts) {
+    public MapEsField(
+        EsField column,
+        MapType mapType,
+        String path,
+        boolean keyedNames,
+        boolean rendersAsValue,
+        TransportVersion readableFrom,
+        List<Conflict> conflicts
+    ) {
         super(
             column.getName(),
             column.getDataType(),
@@ -81,6 +92,7 @@ public final class MapEsField extends EsField {
         this.path = Objects.requireNonNull(path);
         this.keyedNames = keyedNames;
         this.rendersAsValue = rendersAsValue;
+        this.readableFrom = Objects.requireNonNull(readableFrom);
         this.conflicts = conflicts.stream().sorted(Comparator.comparing(Conflict::name)).toList();
     }
 
@@ -95,6 +107,7 @@ public final class MapEsField extends EsField {
             in.readString(),
             in.readBoolean(),
             in.readBoolean(),
+            TransportVersion.readVersion(in),
             in.readCollectionAsList(MapEsField::readConflict)
         );
     }
@@ -113,6 +126,7 @@ public final class MapEsField extends EsField {
         out.writeString(path);
         out.writeBoolean(keyedNames);
         out.writeBoolean(rendersAsValue);
+        TransportVersion.writeVersion(readableFrom, out);
         out.writeCollection(conflicts, (o, c) -> {
             o.writeString(c.name());
             o.writeString(c.conflict());
@@ -156,6 +170,11 @@ public final class MapEsField extends EsField {
         return rendersAsValue;
     }
 
+    /** Whether nodes on {@code minimumVersion} or later can all read the map's structs where this column's storage keeps them. */
+    public boolean readableBy(TransportVersion minimumVersion) {
+        return minimumVersion.supports(readableFrom);
+    }
+
     public List<Conflict> conflicts() {
         return conflicts;
     }
@@ -190,12 +209,12 @@ public final class MapEsField extends EsField {
     public EsField withDataType(DataType esDataType) {
         return esDataType == getDataType()
             ? this
-            : new MapEsField(super.withDataType(esDataType), mapType, path, keyedNames, rendersAsValue, conflicts);
+            : new MapEsField(super.withDataType(esDataType), mapType, path, keyedNames, rendersAsValue, readableFrom, conflicts);
     }
 
     @Override
     public EsField withProperties(Map<String, EsField> newProperties) {
-        return new MapEsField(super.withProperties(newProperties), mapType, path, keyedNames, rendersAsValue, conflicts);
+        return new MapEsField(super.withProperties(newProperties), mapType, path, keyedNames, rendersAsValue, readableFrom, conflicts);
     }
 
     @Override
@@ -213,11 +232,12 @@ public final class MapEsField extends EsField {
             && path.equals(other.path)
             && keyedNames == other.keyedNames
             && rendersAsValue == other.rendersAsValue
+            && readableFrom.equals(other.readableFrom)
             && conflicts.equals(other.conflicts);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), mapType, path, keyedNames, rendersAsValue, conflicts);
+        return Objects.hash(super.hashCode(), mapType, path, keyedNames, rendersAsValue, readableFrom, conflicts);
     }
 }

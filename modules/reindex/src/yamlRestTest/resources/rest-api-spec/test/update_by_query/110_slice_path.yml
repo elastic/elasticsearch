@@ -91,6 +91,22 @@ setup:
         refresh: true
 
 ---
+"Update by query without a slice is rejected when it runs as parallel workers":
+  - do:
+      catch: /\[_slice\] is required when \[index.slice.enabled\] is true/
+      update_by_query:
+        index:   sliced
+        slices:  2
+        refresh: true
+
+  - do:
+      catch: /\[_slice\] is required when \[index.slice.enabled\] is true/
+      update_by_query:
+        index:   sliced
+        slices:  auto
+        refresh: true
+
+---
 "Update by query with a slice in the path matches nothing on a non-sliced index":
   - do:
       index:

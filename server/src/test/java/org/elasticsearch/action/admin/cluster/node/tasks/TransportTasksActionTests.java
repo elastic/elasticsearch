@@ -93,6 +93,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.containsString;
@@ -960,11 +961,17 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
         return breakerServices;
     }
 
-    private void respondWhen(BooleanSupplier ready, Runnable respond) {
+    private void respondWhen(BooleanSupplier ready, Runnable respond, Consumer<Exception> fail) {
+        respondWhen(ready, System.nanoTime() + TimeUnit.SECONDS.toNanos(10), respond, fail);
+    }
+
+    private void respondWhen(BooleanSupplier ready, long deadlineNanos, Runnable respond, Consumer<Exception> fail) {
         if (ready.getAsBoolean()) {
             respond.run();
+        } else if (System.nanoTime() - deadlineNanos > 0) {
+            fail.accept(new IllegalStateException("condition for the delayed reply was not met in time"));
         } else {
-            threadPool.schedule(() -> respondWhen(ready, respond), TimeValue.timeValueMillis(5), threadPool.generic());
+            threadPool.schedule(() -> respondWhen(ready, deadlineNanos, respond, fail), TimeValue.timeValueMillis(5), threadPool.generic());
         }
     }
 
@@ -994,7 +1001,11 @@ public class TransportTasksActionTests extends TaskManagerTestCase {
                     ActionListener<TestTaskResponse> listener
                 ) {
                     if (node == bigReplyNode) {
-                        respondWhen(bigReplyReady, () -> listener.onResponse(new TestTaskResponse("x".repeat(bigReplyLength))));
+                        respondWhen(
+                            bigReplyReady,
+                            () -> listener.onResponse(new TestTaskResponse("x".repeat(bigReplyLength))),
+                            listener::onFailure
+                        );
                     } else {
                         listener.onResponse(new TestTaskResponse("x".repeat(smallReplyLength)));
                     }

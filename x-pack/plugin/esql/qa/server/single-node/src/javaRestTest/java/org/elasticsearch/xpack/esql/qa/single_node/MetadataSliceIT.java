@@ -62,7 +62,7 @@ public class MetadataSliceIT extends ESRestTestCase {
         assertTrue(
             rejected.getMessage(),
             rejected.getMessage()
-                .contains("[_slice] is required when [index.slice.enabled] is true for search request targeting [" + index + "]")
+                .contains("[_slice] is required when [index.slice.enabled] is true for search request: at least one targeted index")
         );
 
         RestEsqlTestCase.RequestObjectBuilder builder = RestEsqlTestCase.requestObjectBuilder()

@@ -40,7 +40,7 @@ public class SliceSelectionCcsIT extends AbstractCrossClusterTestCase {
     private static final int ALL_DOCS = 9;
     private static final String ALL_SLICES = "_slice IN (\"acme\", \"globex\", \"initech\")";
     private static final String SLICE_REQUIRED = "[_slice] is required when [index.slice.enabled] is true "
-        + "for search request targeting [";
+        + "for search request: at least one targeted index is slice-enabled";
 
     @Override
     protected List<String> remoteClusterAlias() {

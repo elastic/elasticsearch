@@ -325,7 +325,7 @@ setup:
 
   # without a slice the mix is rejected as a whole, whether the sliced index is named or matched by a pattern
   - do:
-      catch: /\[_slice\] is required when \[index.slice.enabled\] is true for search request targeting \[plain_index,slice_index\]/
+      catch: '/\[_slice\] is required when \[index.slice.enabled\] is true for search request: at least one targeted index is slice-enabled/'
       search:
           index:  plain_index,slice_index
           body:   { query: { match_all: {} } }

@@ -124,7 +124,7 @@ public class SliceSelectionCpsIT extends AbstractEsqlIntegTestCase {
         assertThat(
             query,
             ExceptionsHelper.stackTrace(e),
-            containsString("[_slice] is required when [index.slice.enabled] is true for search request targeting [")
+            containsString("[_slice] is required when [index.slice.enabled] is true for search request: at least one targeted index")
         );
     }
 }

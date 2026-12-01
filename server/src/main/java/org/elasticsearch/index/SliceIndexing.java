@@ -344,14 +344,14 @@ public final class SliceIndexing {
             return requestedSlice;
         }
         if (anySliceEnabled) {
+            // The targets are not named: an expression can expand to many indices, and callers that validate before the search is
+            // authorized must not show the name of an index the user cannot read.
             throw new IllegalArgumentException(
                 "["
                     + FIELD_NAME
                     + "] is required when [index.slice.enabled] is true for "
                     + requestDescription
-                    + " targeting ["
-                    + target
-                    + "]"
+                    + ": at least one targeted index is slice-enabled"
             );
         }
         return routing;

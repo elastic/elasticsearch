@@ -63,7 +63,7 @@ public class SliceSelectionIT extends ESRestTestCase {
     private static final String ALL_SLICES = "_slice IN (\"near\", \"far\", \"other\")";
     private static final String SELECT_ALL_SLICES = "| WHERE " + ALL_SLICES + " ";
     private static final String SLICE_REQUIRED = "[_slice] is required when [index.slice.enabled] is true "
-        + "for search request targeting [";
+        + "for search request: at least one targeted index is slice-enabled";
 
     @ClassRule
     public static ElasticsearchCluster cluster = Clusters.testCluster(c -> c.feature(FeatureFlag.SLICE_INDEXING));
@@ -113,8 +113,8 @@ public class SliceSelectionIT extends ESRestTestCase {
         assertThat(count(FROM + "| WHERE _slice == \"unknown\" | STATS c = COUNT(*)"), equalTo(0));
         assertThat(count(FROM + SELECT_ALL_SLICES + "| STATS c = COUNT(*)"), equalTo(ALL_DOCS));
         // a query that selects no slice is rejected, instead of reading all of them
-        assertRejected(FROM + "| STATS c = COUNT(*)", INDEX);
-        assertRejected(FROM_SINGLE + "| STATS c = COUNT(*)", SINGLE_SHARD_INDEX);
+        assertRejected(FROM + "| STATS c = COUNT(*)");
+        assertRejected(FROM_SINGLE + "| STATS c = COUNT(*)");
 
         // slices that share a shard
         assertThat(count(FROM_SINGLE + "| WHERE _slice == \"far\" | STATS c = COUNT(*)"), equalTo(FAR_DOCS));
@@ -162,7 +162,7 @@ public class SliceSelectionIT extends ESRestTestCase {
         assertThat(values(groups), equalTo(List.of(List.of(FAR_DOCS, "far"))));
         assertThat(totalShards(groups), equalTo(totalShards(FROM + SELECT_ALL_SLICES + "| STATS c = COUNT(*)")));
         // without the selection below the STATS, the filter above it does not select the slices
-        assertRejected(FROM + "| STATS c = COUNT(*) BY _slice | WHERE _slice == \"far\"", INDEX);
+        assertRejected(FROM + "| STATS c = COUNT(*) BY _slice | WHERE _slice == \"far\"");
     }
 
     /**
@@ -212,7 +212,7 @@ public class SliceSelectionIT extends ESRestTestCase {
             for (boolean allowPartialResults : List.of(true, false)) {
                 ResponseException e = expectThrows(ResponseException.class, query, () -> query(query, allowPartialResults));
                 assertThat(query, e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
-                assertThat(query, e.getMessage(), containsString(SLICE_REQUIRED + INDEX + "]"));
+                assertThat(query, e.getMessage(), containsString(SLICE_REQUIRED));
             }
         }
     }
@@ -224,7 +224,7 @@ public class SliceSelectionIT extends ESRestTestCase {
      */
     public void testExactKnnNeedsNoSlices() throws IOException {
         String knn = "KNN(vector, " + queryVector() + ", {\"k\": 2})";
-        assertRejected(FROM + "| WHERE " + knn + " AND TO_LOWER(_slice) == \"far\" | KEEP _slice | LIMIT 100", INDEX);
+        assertRejected(FROM + "| WHERE " + knn + " AND TO_LOWER(_slice) == \"far\" | KEEP _slice | LIMIT 100");
 
         List<String> rows = slices(
             FROM + "| WHERE " + ALL_SLICES + " AND " + knn + " AND TO_LOWER(_slice) == \"far\" | KEEP _slice | LIMIT 100"
@@ -249,7 +249,7 @@ public class SliceSelectionIT extends ESRestTestCase {
             assertThat(commands, count(FROM + commands + "| STATS c = COUNT(*)"), equalTo(FAR_DOCS));
         }
         assertThat(count(FROM + "| WHERE _slice == \"far\" | STATS c = COUNT(*) WHERE " + match), equalTo(FAR_DOCS));
-        assertRejected("FROM tenants | WHERE " + match + " | STATS c = COUNT(*)", INDEX);
+        assertRejected("FROM tenants | WHERE " + match + " | STATS c = COUNT(*)");
         assertThat(count(FROM + "| WHERE " + ALL_SLICES + " AND " + match + " | STATS c = COUNT(*)"), equalTo(ALL_DOCS));
         assertThat(
             count(FROM + "| WHERE " + ALL_SLICES + " AND " + match + " AND _slice != \"near\" | STATS c = COUNT(*)"),
@@ -267,7 +267,7 @@ public class SliceSelectionIT extends ESRestTestCase {
 
         assertThat(count("FROM plain METADATA _slice | WHERE _slice == \"far\" | STATS c = COUNT(*)"), equalTo(0));
         assertThat(count("FROM tenants, plain METADATA _slice | WHERE _slice == \"far\" | STATS c = COUNT(*)"), equalTo(FAR_DOCS));
-        assertRejected("FROM tenants, plain METADATA _slice | STATS c = COUNT(*)", null);
+        assertRejected("FROM tenants, plain METADATA _slice | STATS c = COUNT(*)");
         assertThat(count("FROM tenants, plain METADATA _slice | WHERE " + ALL_SLICES + " | STATS c = COUNT(*)"), equalTo(ALL_DOCS));
         assertThat(
             count("FROM tenants, plain METADATA _slice | WHERE " + ALL_SLICES + " AND MATCH(name, \"far-1\") | STATS c = COUNT(*)"),
@@ -294,7 +294,7 @@ public class SliceSelectionIT extends ESRestTestCase {
         assertThat(totalShards("FROM tenants-alias " + far), equalTo(1));
         assertThat(count("FROM tenants-first " + far), equalTo(1));
         assertThat(totalShards("FROM tenants-first " + far), equalTo(1));
-        assertRejected("FROM tenants-alias METADATA _slice | STATS c = COUNT(*)", null);
+        assertRejected("FROM tenants-alias METADATA _slice | STATS c = COUNT(*)");
         assertThat(totalShards("FROM tenants-alias METADATA _slice | WHERE " + ALL_SLICES + " | STATS c = COUNT(*)"), lessThan(SHARDS + 1));
 
         String knn = "KNN(vector, " + queryVector() + ", {\"k\": 2})";
@@ -342,14 +342,12 @@ public class SliceSelectionIT extends ESRestTestCase {
     }
 
     /**
-     * Asserts that a query is rejected because it selects no slice of a slice-enabled index.
-     *
-     * @param index the index named by the error, or {@code null} to only check that slices are required
+     * Asserts that a query is rejected because it selects no slice of a slice-enabled index. The error names no index.
      */
-    private static void assertRejected(String query, String index) {
+    private static void assertRejected(String query) {
         ResponseException e = expectThrows(ResponseException.class, query, () -> query(query));
         assertThat(query, e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
-        assertThat(query, e.getMessage(), containsString(index == null ? SLICE_REQUIRED : SLICE_REQUIRED + index + "]"));
+        assertThat(query, e.getMessage(), containsString(SLICE_REQUIRED));
     }
 
     private static int count(String query) throws IOException {

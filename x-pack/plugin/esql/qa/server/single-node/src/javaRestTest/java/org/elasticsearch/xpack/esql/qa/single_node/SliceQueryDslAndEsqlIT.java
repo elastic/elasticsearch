@@ -54,7 +54,7 @@ public class SliceQueryDslAndEsqlIT extends ESRestTestCase {
     private static final int ALL_DOCS = 19;
 
     private static final String SLICE_REQUIRED = "[_slice] is required when [index.slice.enabled] is true "
-        + "for search request targeting [tenants]";
+        + "for search request: at least one targeted index is slice-enabled";
 
     /** The slices a request selects, as the search parameter and as the ES|QL condition. Every request selects some. */
     private static final List<List<String>> SELECTIONS = List.of(

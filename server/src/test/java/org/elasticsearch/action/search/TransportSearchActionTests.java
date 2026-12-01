@@ -178,6 +178,7 @@ import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
@@ -2641,7 +2642,8 @@ public class TransportSearchActionTests extends ESTestCase {
             )
         );
         assertThat(e.getMessage(), containsString("[_slice] is required when [index.slice.enabled] is true"));
-        assertThat(e.getMessage(), containsString("targeting [slice-enabled-index]"));
+        // the targets are not named: an expression can expand to indices the caller did not name
+        assertThat(e.getMessage(), not(containsString("slice-enabled-index")));
     }
 
     public void testValidateAndResolveSearchSliceRoutingRejectsRoutingWhenSliceEnabled() {

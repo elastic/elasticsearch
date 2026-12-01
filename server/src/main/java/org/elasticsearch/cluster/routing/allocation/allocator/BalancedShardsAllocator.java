@@ -238,7 +238,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                     allocation.routingNodes().getRelocatingShardCount()
                 );
             }
-            assert assertShardAssignmentChanges(allocation, shardAssigned, shardMoved, shardBalanced, balancer.inlineMoves() > 0);
+            assert assertShardAssignmentChanges(allocation, shardAssigned, shardMoved, shardBalanced, balancer.movesAreApplied());
             // Node weights are calculated after each internal balancing round and saved to the RoutingNodes copy.
             collectAndRecordNodeWeightStats(balancer, balancingWeights, allocation);
         }
@@ -819,7 +819,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                                     + allocation.isSimulating()
                                     + "]";
 
-                            if (routingNodes.getRelocatingShardCount() > 0 || inlineMoves > 0) {
+                            if (routingNodes.getRelocatingShardCount() > 0 || movesAreApplied()) {
                                 shardBalanced = true;
                             }
                             if (shardBalanced && endsPassAfterChange()) {
@@ -905,11 +905,6 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             }.sort(0, deltas.length);
 
             return indices;
-        }
-
-        /** The number of moves that a simulation started as soon as they were made, so are not in flight. */
-        int inlineMoves() {
-            return inlineMoves;
         }
 
         /** Whether the simulation applies the moves as they are made, so that the next decision can take account of them. */

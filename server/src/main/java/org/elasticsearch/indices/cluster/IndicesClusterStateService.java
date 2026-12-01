@@ -552,6 +552,8 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
 
         DiscoveryNode masterNode = state.nodes().getMasterNode();
 
+        // Collect fail shard resend actions here so we send them outside synchronized block
+        final List<Runnable> resendActions = new ArrayList<>();
         synchronized (pendingAllocationStates) {
             // Synchronized so the read-then-evict below is atomic with onRecoveryDone/onRecoveryFailure(ABORT)
             for (final var entry : pendingAllocationStates.entrySet()) {
@@ -566,11 +568,13 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                         ticket,
                         currentRouting,
                         state,
-                        masterNode
+                        masterNode,
+                        resendActions
                     );
                 }
             }
         }
+        resendActions.forEach(Runnable::run);
     }
 
     private void evictIfAttemptStale(
@@ -618,7 +622,8 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         PendingAllocationState.FailureReported ticket,
         @Nullable ShardRouting currentRouting,
         ClusterState state,
-        DiscoveryNode masterNode
+        DiscoveryNode masterNode,
+        List<Runnable> resendActions
     ) {
         assert Thread.holdsLock(this);
         assert Thread.holdsLock(pendingAllocationStates);
@@ -648,11 +653,13 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             //
             // TODO: remove this? Is resending shard failures the responsibility of shardStateAction?
             String message = "master " + masterNode + " has not removed previously failed shard. resending shard failure";
-            logger.trace("[{}] re-sending failed shard [{}], reason [{}]", key.shardId(), ticket.routing(), message);
             final Exception resendFailure = ticket.failureType() == ShardFailureType.RECOVERY_CANCELLED
                 ? new RecoveryCancelledException(key.shardId(), null, state.nodes().getLocalNode())
                 : null;
-            shardStateAction.localShardFailed(ticket.routing(), message, resendFailure, ActionListener.noop(), state);
+            resendActions.add(() -> {
+                logger.trace("[{}] re-sending failed shard [{}], reason [{}]", key.shardId(), ticket.routing(), message);
+                shardStateAction.localShardFailed(ticket.routing(), message, resendFailure, ActionListener.noop(), state);
+            });
         }
     }
 

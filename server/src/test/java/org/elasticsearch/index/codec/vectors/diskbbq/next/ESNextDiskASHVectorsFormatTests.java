@@ -708,6 +708,63 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
     }
 
     /**
+     * A merge of segments written with different projected dimensions, as after the configuration changes, ignores the
+     * matrices of the other shape, even of the input with the most vectors: it reuses or warm-starts from a matrix of the
+     * configured shape. Both inputs have a full sample, or neither does, at random, so that either selection is tested.
+     */
+    public void testMergeSkipsProjectionOfAnotherShape() throws IOException {
+        int dims = 64;
+        IvfSegmentConfig.AshConfig oldConfig = fixedFractionConfig(0.25f);
+        IvfSegmentConfig.AshConfig newConfig = fixedFractionConfig(0.5f);
+        int oldNDims = oldConfig.projectedDims(dims);
+        int newNDims = newConfig.projectedDims(dims);
+        assertThat(oldNDims, not(equalTo(newNDims)));
+        assertThat(newNDims, lessThan(dims));
+        int fullSample = newConfig.trainingFactor() * dims;
+        boolean fullSamples = random().nextBoolean();
+        // the input of the other shape has more vectors, so that it would be selected if its shape were not checked
+        int newShapeDocs = fullSamples ? randomIntBetween(fullSample, 2 * fullSample) : randomIntBetween(2 * newNDims, fullSample - 2);
+        int oldShapeDocs = fullSamples
+            ? newShapeDocs + randomIntBetween(1, fullSample)
+            : randomIntBetween(newShapeDocs + 1, fullSample - 1);
+        try (Directory dir = newDirectory()) {
+            try (IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashFormat(AshConfigResolver.fixed(oldConfig))))) {
+                writeSegments(w, dims, new int[] { oldShapeDocs });
+            }
+            try (IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashFormat(AshConfigResolver.fixed(newConfig))))) {
+                writeSegments(w, dims, new int[] { newShapeDocs });
+                List<AshProjectionMatrix> inputs = projectionMatrices(w);
+                assertThat(inputs, hasSize(2));
+                assertThat(inputs.get(0).nDims(), equalTo(oldNDims));
+                assertThat(inputs.get(1).nDims(), equalTo(newNDims));
+                for (AshProjectionMatrix input : inputs) {
+                    assertThat(input.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
+                    assertThat(input.trainingSampleSize() >= fullSample, is(fullSamples));
+                }
+
+                w.forceMerge(1);
+                List<AshProjectionMatrix> merged = projectionMatrices(w);
+                assertThat(merged, hasSize(1));
+                assertThat(merged.get(0).nDims(), equalTo(newNDims));
+                assertThat(merged.get(0).kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
+                assertThat(merged.get(0).id(), not(equalTo(inputs.get(0).id())));
+            }
+        }
+    }
+
+    /** The default configuration, but projecting to {@code projectedDimsFraction} of the dimensions. */
+    private static IvfSegmentConfig.AshConfig fixedFractionConfig(float projectedDimsFraction) {
+        return new IvfSegmentConfig.AshConfig(
+            projectedDimsFraction,
+            IvfSegmentConfig.AshConfig.DEFAULT_MAX_PROJECTED_DIMS,
+            IvfSegmentConfig.AshConfig.DEFAULT_BITS_PER_DIM,
+            IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM,
+            IvfSegmentConfig.AshConfig.DEFAULT_TRAINING_ITERATIONS,
+            IvfSegmentConfig.AshConfig.DEFAULT_TRAINING_FACTOR
+        );
+    }
+
+    /**
      * Without dimensionality reduction, but with Procrustes iterations, W is a learned rotation of the whole space. Any
      * rotation retains all the energy, so the fit check cannot tell whether one suits the merged vectors, and merges
      * warm-start rather than reuse a W: the rotation is fitted to the merged vectors, with a new id.

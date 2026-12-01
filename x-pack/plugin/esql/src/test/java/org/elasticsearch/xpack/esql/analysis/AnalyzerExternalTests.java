@@ -28,7 +28,6 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
-import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
@@ -797,107 +796,25 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /**
-     * A dataset's list of structures is not one of its columns, as an index's {@code nested} field is not. Where the build
-     * reads no nested columns no reader describes one (see {@code DataSourceModule}), and the list is an unsupported
-     * column, as on main.
+     * A dataset's list of structures stays one of its columns, an unsupported one, whether or not the build describes it as
+     * nested, the reader cannot read it, or its files disagree about it.
      */
-    public void testNestedColumnIsNotADatasetColumn() {
-        var output = externalLeafOutput(analyzeDataset(nestedDataset(null), S3_PATH, "FROM " + DATASET_NAME));
-        assertThat(output.stream().map(Attribute::name).toList(), equalTo(List.of("question")));
-    }
-
-    /**
-     * A dataset whose only column is a list of structures still has a column, as FROM over an index whose every field is
-     * hidden does.
-     */
-    public void testAllNestedDatasetKeepsAColumn() {
-        assumeNestedDatasets();
-        var output = externalLeafOutput(
-            analyzeDataset(
-                nestedDataset((String) null, List.of(referenceAttribute("answers", DataType.UNSUPPORTED))),
-                S3_PATH,
-                "FROM " + DATASET_NAME
-            )
-        );
-        assertThat(output, equalTo(Analyzer.NO_FIELDS));
-    }
-
-    /**
-     * Only the unsupported column a list of structures reads as, or one its files disagree about, is hidden: a column of the
-     * same name and another type, such as a partition column the path shadows, stays a column.
-     */
-    public void testColumnNamedLikeANestedColumnStaysAColumn() {
-        assumeNestedDatasets();
-        var output = externalLeafOutput(
-            analyzeDataset(
-                nestedDataset((String) null, List.of(referenceAttribute("question", KEYWORD), referenceAttribute("answers", KEYWORD))),
-                S3_PATH,
-                "FROM " + DATASET_NAME
-            )
-        );
-        assertThat(output.stream().map(Attribute::name).toList(), equalTo(List.of("question", "answers")));
-    }
-
-    /** A list of structures the reader cannot read is hidden as any nested column is, as an index's nested field is. */
-    public void testUnreadableNestedColumnIsHidden() {
-        assumeNestedDatasets();
-        TestAnalyzer dataset = nestedDataset(
-            new NestedColumns.NestedColumn("answers", Map.of("type", KEYWORD), null, "[answers] holds more than [2] fields"),
-            List.of(referenceAttribute("question", KEYWORD), referenceAttribute("answers", DataType.UNSUPPORTED))
-        );
-        var output = externalLeafOutput(analyzeDataset(dataset, S3_PATH, "FROM " + DATASET_NAME));
-        assertThat(output.stream().map(Attribute::name).toList(), equalTo(List.of("question")));
-    }
-
-    /** A list of structures whose files disagree is hidden, as an index's nested field is. */
-    public void testConflictedNestedColumnIsHidden() {
-        assumeNestedDatasets();
+    public void testNestedColumnStaysADatasetColumn() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
         String conflict = "[answers] is a list of structures in [f1.parquet] but not in [f2.parquet]";
-        var output = externalLeafOutput(analyzeDataset(nestedDataset(conflict), S3_PATH, "FROM " + DATASET_NAME));
-        assertThat(output.stream().map(Attribute::name).toList(), equalTo(List.of("question")));
-    }
-
-    /**
-     * A list of structures in one file and a plain column in another merge, under {@code union_by_name}, to a column that is not
-     * unsupported; the column is still the nested one the files disagree about, so it is hidden.
-     */
-    public void testConflictedNestedColumnOfAnotherTypeIsHidden() {
-        assumeNestedDatasets();
-        String conflict = "[answers] is a list of structures in [f1.parquet] but not in [f2.parquet]";
-        List<Attribute> schema = List.of(referenceAttribute("question", KEYWORD), referenceAttribute("answers", KEYWORD));
-        var output = externalLeafOutput(analyzeDataset(nestedDataset(conflict, schema), S3_PATH, "FROM " + DATASET_NAME));
-        assertThat(output.stream().map(Attribute::name).toList(), equalTo(List.of("question")));
-    }
-
-    /**
-     * A partition key that shares the name of a list of structures the files disagree about shadows it, as it shadows any
-     * column: the partition column is a column of its own, whatever the nested column's conflict says.
-     */
-    public void testPartitionColumnNamedLikeAConflictedNestedColumnStaysAColumn() {
-        assumeNestedDatasets();
-        String conflict = "[answers] is a list of structures in [f1.parquet] but not in [f2.parquet]";
-        TestAnalyzer dataset = nestedDatasetWith(
-            List.of(new NestedColumns.NestedColumn("answers", Map.of("type", KEYWORD, "ttl", LONG), conflict)),
-            List.of(referenceAttribute("question", KEYWORD), referenceAttribute("answers", INTEGER)),
-            Map.of(SourceStatisticsSerializer.PARTITION_COLUMNS_KEY, List.of("answers"))
-        );
-        var output = externalLeafOutput(analyzeDataset(dataset, S3_PATH, "FROM " + DATASET_NAME));
-        assertThat(output.stream().map(Attribute::name).toList(), equalTo(List.of("question", "answers")));
-    }
-
-    /** A hidden list of structures is no column a query can name, so NESTED_EXPAND over it is told it does not exist. */
-    public void testNestedExpandOverAHiddenColumnIsUnknown() {
-        assumeNestedDatasets();
-        datasetError(
+        List<TestAnalyzer> datasets = List.of(
             nestedDataset(null),
-            S3_PATH,
-            "FROM " + DATASET_NAME + " | NESTED_EXPAND answers",
-            containsString("Unknown column [answers]")
+            nestedDataset(conflict),
+            nestedDataset(
+                new NestedColumns.NestedColumn("answers", Map.of("type", KEYWORD), null, "[answers] holds more than [2] fields"),
+                List.of(referenceAttribute("question", KEYWORD), referenceAttribute("answers", DataType.UNSUPPORTED))
+            )
         );
-    }
-
-    private static void assumeNestedDatasets() {
-        assumeTrue("NESTED_EXPAND over datasets is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        for (TestAnalyzer dataset : datasets) {
+            var output = externalLeafOutput(analyzeDataset(dataset, S3_PATH, "FROM " + DATASET_NAME));
+            assertThat(output.stream().map(Attribute::name).toList(), equalTo(List.of("question", "answers")));
+            assertThat(output.get(1).dataType(), equalTo(DataType.UNSUPPORTED));
+        }
     }
 
     /**
@@ -923,16 +840,7 @@ public class AnalyzerExternalTests extends ESTestCase {
 
     /** A dataset with the file columns {@code schema} and the nested columns {@code columns}. */
     private static TestAnalyzer nestedDatasetWith(List<NestedColumns.NestedColumn> columns, List<Attribute> schema) {
-        return nestedDatasetWith(columns, schema, Map.of());
-    }
-
-    /** As {@link #nestedDatasetWith(List, List)}, with the further source metadata {@code extra}. */
-    private static TestAnalyzer nestedDatasetWith(
-        List<NestedColumns.NestedColumn> columns,
-        List<Attribute> schema,
-        Map<String, Object> extra
-    ) {
-        Map<String, Object> metadata = NestedColumns.of(columns).writeTo(extra);
+        Map<String, Object> metadata = NestedColumns.of(columns).writeTo(null);
         var source = new ExternalSourceResolution.ResolvedSource(new ExternalSourceMetadata() {
             @Override
             public String location() {

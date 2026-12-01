@@ -9689,7 +9689,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
 
     /**
      * The path a list of structures is described under is the name of the unsupported column it reads as, top-level and
-     * inside a structure alike: the dataset hides the column by that name.
+     * inside a structure alike.
      */
     public void testDescribedPathsAreTheColumnNames() throws Exception {
         MessageType schema = MessageTypeParser.parseMessageType("""

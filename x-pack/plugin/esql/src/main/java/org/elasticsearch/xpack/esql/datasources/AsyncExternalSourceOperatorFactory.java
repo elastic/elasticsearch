@@ -1452,11 +1452,6 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         return result;
     }
 
-    /** Whether the reader is asked for every column of {@link #queryDataSchema}; a {@code null} projection reads them all. */
-    private boolean projectionCoversQuery(@Nullable List<String> perFileCols) {
-        return perFileCols == null || new HashSet<>(perFileCols).containsAll(queryDataSchema.names());
-    }
-
     private CloseableIterator<Page> adaptSchema(
         CloseableIterator<Page> pages,
         ColumnMapping mapping,
@@ -1470,15 +1465,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         // all data columns deferred to _rowPosition): nothing to reshape, and the full-width mapping
         // would trip SchemaAdaptingIterator's size-vs-width guard. Treat it like identity and pass the
         // pages through (deferred extraction is handled in wrapWithEncoderIfNeeded).
-        if (queryDataSchema.isEmpty()) {
-            return pages;
-        }
-        // No mapping is attached when the file is the query's only shape (one file, FFW, STRICT): its pages already have
-        // the query's columns, unless perFileQueryProjection left out a column the file does not have. Then the reader
-        // emits a narrower page than the operator's layout, and the adapter must null-fill the column as it does under UBN.
-        // The placeholder column of a relation with no columns of its own (Analyzer.NO_FIELDS, as a dataset whose every
-        // column is nested reads) is such a column: no file has it.
-        if (mapping == null && projectionCoversQuery(perFileCols)) {
+        if (mapping == null || queryDataSchema.isEmpty()) {
             return pages;
         }
         // Name-driven realign: the mapping that arrived may still be unified-width, file-natural,

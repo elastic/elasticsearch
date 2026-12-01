@@ -35,7 +35,6 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
@@ -110,7 +109,6 @@ import java.util.function.Supplier;
 import java.util.zip.GZIPOutputStream;
 
 import static org.hamcrest.Matchers.contains;
-import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -1205,65 +1203,6 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         }
         driverContext.finish();
         assertThat(driverContext.warnings(), contains(SkipWarnings.absentColumnMessage("city")));
-        Releasables.close(driverContext.getSnapshot());
-    }
-
-    /**
-     * A split of the only file, with no mapping, whose relation reads {@link Analyzer#NO_FIELDS}: the shape of a dataset whose
-     * every column is a list of structures, which the dataset hides as an index hides a {@code nested} field. The placeholder
-     * is in no file's schema, so {@code perFileQueryProjection} narrows the reader's projection to nothing and the reader
-     * emits a page of positions only. The operator's layout has the placeholder's channel, so the adapter must null-fill it,
-     * one null per row, with no absent-column warning.
-     */
-    public void testNoFieldsRelationOverSingleFileSplitNullFillsThePlaceholder() throws Exception {
-        StoragePath path = StoragePath.of("s3://bucket/data/only_nested.parquet");
-        List<Attribute> readSchema = List.of(ref("outer", DataType.UNSUPPORTED));
-        List<ExternalSplit> splits = List.of(
-            FileSplit.withReadSchema("test", path, 0, 100, "parquet", Map.of(), Map.of(), null, readSchema)
-        );
-        List<List<String>> projections = new ArrayList<>();
-        FormatReader formatReader = new SinglePageReader(() -> new Page(2)) {
-            @Override
-            public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
-                projections.add(context.projectedColumns());
-                return super.read(object, context);
-            }
-        };
-        DriverContext driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TEST_BLOCK_FACTORY, null);
-
-        AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
-            new StubMultiFileStorageProvider(),
-            formatReader,
-            path,
-            Analyzer.NO_FIELDS,
-            100,
-            10,
-            (Runnable r) -> r.run()
-        ).sliceQueue(new ExternalSliceQueue(new ArrayList<>(splits))).build();
-
-        SourceOperator operator = factory.get(driverContext);
-        List<Page> pages = new ArrayList<>();
-        try {
-            while (operator.isFinished() == false) {
-                Page page = operator.getOutput();
-                if (page != null) {
-                    pages.add(page);
-                }
-            }
-            assertEquals("the placeholder is no column of the file", List.of(List.of()), projections);
-            assertEquals("one page produced", 1, pages.size());
-            Page page = pages.get(0);
-            assertEquals("the page has the placeholder's channel", 1, page.getBlockCount());
-            assertEquals(2, page.getPositionCount());
-            assertTrue("one null per row", page.getBlock(0).areAllValuesNull());
-        } finally {
-            for (Page p : pages) {
-                p.releaseBlocks();
-            }
-            operator.close();
-        }
-        driverContext.finish();
-        assertThat(driverContext.warnings(), empty());
         Releasables.close(driverContext.getSnapshot());
     }
 

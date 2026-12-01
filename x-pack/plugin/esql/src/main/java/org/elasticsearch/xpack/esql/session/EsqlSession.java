@@ -219,7 +219,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static java.util.stream.Collectors.toSet;
-import static org.elasticsearch.xpack.esql.session.SessionUtils.checkPagesBelowSize;
+import static org.elasticsearch.xpack.esql.session.SessionUtils.fromPagesBelowSize;
 
 /**
  * Combines all components necessary for the coordinating node to plan and execute an ESQL query,
@@ -1795,29 +1795,28 @@ public class EsqlSession {
      * Turns a sub-plan's result into a {@link LocalRelation}, building its blocks with {@code factory}.
      */
     private LocalRelation resultToPlan(Source planSource, Result result, BlockFactory factory) {
-        List<Page> pages = result.pages();
-        long size = checkPagesBelowSize(
-            pages,
+        List<Attribute> schema = result.schema();
+        Block[] blocks = fromPagesBelowSize(
+            schema,
+            result.pages(),
+            factory,
             plannerSettings.intermediateLocalRelationMaxSize(),
             actual -> "sub-plan execution results too large ["
                 + ByteSizeValue.ofBytes(actual)
                 + "] > "
                 + plannerSettings.intermediateLocalRelationMaxSize()
         );
+        Page page = blocks.length == 0 ? new Page(0) : new Page(blocks);
         if (LOGGER.isDebugEnabled()) {
             LOGGER.debug(
                 "Sub-plan results for [{}]: [{}] rows, [{}] of the [{}] allowed by [{}]",
                 planSource,
-                pages.stream().mapToLong(Page::getPositionCount).sum(),
-                ByteSizeValue.ofBytes(size),
+                page.getPositionCount(),
+                ByteSizeValue.ofBytes(page.ramBytesUsedByBlocks()),
                 plannerSettings.intermediateLocalRelationMaxSize(),
                 PlannerSettings.INTERMEDIATE_LOCAL_RELATION_MAX_SIZE.getKey()
             );
         }
-        List<Attribute> schema = result.schema();
-
-        Block[] blocks = SessionUtils.fromPages(schema, pages, factory);
-        Page page = blocks.length == 0 ? new Page(0) : new Page(blocks);
         // Plans sent to this node's data-node handler are not serialized, so concurrently planned branches can share
         // this page, and building a hash join table from it changes its ref counts.
         page.allowPassingToDifferentDriver();

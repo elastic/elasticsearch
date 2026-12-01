@@ -169,7 +169,7 @@ public class LocalMapper {
     private PhysicalPlan mapBinary(BinaryPlan binary) {
         if (binary instanceof HashJoin hashJoin) {
             if (map(binary.right()) instanceof LocalSourceExec localData) {
-                return MapperUtils.mapHashJoin(hashJoin, map(binary.left()), localData);
+                return MapperUtils.mapHashJoinUnprojected(hashJoin, map(binary.left()), localData);
             }
             throw new EsqlIllegalArgumentException("Unsupported right plan for hash join [" + binary.right().nodeName() + "]");
         }

@@ -440,9 +440,19 @@ public class MapperUtils {
 
     /**
      * Maps {@code hashJoin}, whose build side is the data in {@code right}, over {@code left}, the probe side mapped where the join
-     * runs.
+     * runs, and projects the result to the join's output.
      */
     static PhysicalPlan mapHashJoin(HashJoin hashJoin, PhysicalPlan left, LocalSourceExec right) {
+        return new ProjectExec(hashJoin.source(), mapHashJoinUnprojected(hashJoin, left, right), hashJoin.output());
+    }
+
+    /**
+     * Maps {@code hashJoin} like {@link #mapHashJoin}, without the projection to the join's output, so its output also has the join
+     * marker. A data node maps it this way: there a projection would reference every column of the probe side, which would make
+     * {@code InsertFieldExtraction} load all of them. As for a {@code LOOKUP JOIN}, the plan above reads only the columns it needs, and
+     * the projection {@code ProjectAwayColumns} adds to the fragment fixes the columns sent back.
+     */
+    static PhysicalPlan mapHashJoinUnprojected(HashJoin hashJoin, PhysicalPlan left, LocalSourceExec right) {
         ReferenceAttribute marker = Mapper.newJoinMarker(hashJoin.source());
         List<Attribute> addedFields = new ArrayList<>(hashJoin.addedFields());
         addedFields.add(marker);
@@ -463,7 +473,7 @@ public class MapperUtils {
             // `UNIQUE` tells operator to throw on duplicate matches
             join = new DistinctByExec(hashJoin.source(), join, marker, true);
         }
-        return new ProjectExec(hashJoin.source(), join, hashJoin.output());
+        return join;
     }
 
     static PhysicalPlan unsupported(LogicalPlan p) {

@@ -154,9 +154,8 @@ public class HashJoinMapperTests extends ESTestCase {
         FieldAttribute indexKey = getFieldAttribute("k", DataType.LONG);
         HashJoin hashJoin = withLeft(template, relation().withAttributes(List.of(indexKey)), List.of(indexKey), ExecuteLocation.ANY);
 
-        ProjectExec project = as(LocalMapper.INSTANCE.map(hashJoin), ProjectExec.class);
-        assertThat(project.projections(), equalTo(hashJoin.output()));
-        FilterExec matched = as(project.child(), FilterExec.class);
+        // No projection to the join's output, which would make the data node load every column of the index.
+        FilterExec matched = as(LocalMapper.INSTANCE.map(hashJoin), FilterExec.class);
         HashJoinExec join = as(matched.child(), HashJoinExec.class);
         assertThat(join.repeatedKeys(), equalTo(true));
         as(join.left(), EsSourceExec.class);

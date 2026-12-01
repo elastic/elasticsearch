@@ -330,8 +330,8 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
                     case UPDATED -> {
                         IndexRequest indexRequest = result.action();
                         // we fetch it from the index request so we don't generate the bytes twice, its already done in the index request
-                        // The callback keeps only the bytes and their type, because the parsed map can be much larger than the bytes and
-                        // would otherwise stay reachable until the bulk completes.
+                        // Capture only the bytes and content type. The parsed map is much larger than the bytes and must not be reachable
+                        // from the bulk callback.
                         final BytesReference indexSourceBytes = indexRequest.source();
                         final XContentType indexSourceContentType = indexRequest.getContentType();
                         client.bulk(
@@ -452,7 +452,8 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
     }
 
     /**
-     * Whether the response returns a filtered {@code _source}, which is the only case where the updated source map is read.
+     * Whether the response returns a filtered {@code _source}, which is the only case where the updated source map is read. This mirrors
+     * the condition in {@link UpdateHelper#extractGetResult}, so keep the two in step.
      */
     private static boolean returnsFilteredSource(UpdateRequest request) {
         return request.fetchSource() != null && request.fetchSource().fetchSource() && request.fetchSource().filter() != null;

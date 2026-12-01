@@ -58,6 +58,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.get.GetResult;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.shard.IllegalIndexShardStateException;
@@ -613,6 +614,27 @@ public class TransportUpdateActionTests extends ESTestCase {
     }
 
     /**
+     * An unfiltered {@code _source: true} reads no map either. A delete has no bytes to return, so the get result carries no source.
+     */
+    public void testDeleteWithUnfilteredSourceDoesNotRetainTheMap() throws Exception {
+        final XContentType contentType = randomContentType();
+        final SampleDocument document = new SampleDocument();
+        final ReachabilityChecker reachabilityChecker = new ReachabilityChecker();
+        final InFlightUpdate update = startUpdate(
+            updateRequest().fetchSource(true),
+            () -> deletedResult(document, contentType, reachabilityChecker)
+        );
+
+        final InFlightBulk bulk = update.awaitBulk();
+        reachabilityChecker.ensureUnreachable();
+        completeBulk(bulk, DocWriteRequest.OpType.DELETE, new DeleteResponse(SHARD_ID, "1", 0, 1, 2, true));
+
+        final GetResult getResult = update.awaitResponse().getGetResult();
+        assertNotNull(getResult);
+        assertNull(getResult.internalSourceRef());
+    }
+
+    /**
      * A delete that asks for a filtered {@code _source} has no other copy of the document, because the bulk delete carries no source,
      * so the map stays reachable until the response is built and is released straight afterwards.
      */
@@ -754,12 +776,17 @@ public class TransportUpdateActionTests extends ESTestCase {
         @SuppressWarnings("unchecked")
         final RequestHandlerRegistry<UpdateRequest> shardHandler = (RequestHandlerRegistry<UpdateRequest>) transportService
             .getRequestHandler(action.shardActionName);
-        shardHandler.processMessageReceived(request, new TestTransportChannel(inFlight.response));
+        // A failure before the bulk starts would otherwise only show up as a timeout in awaitBulk. Completing a PlainActionFuture twice is
+        // ignored, so a failure after the bulk has started leaves bulkStarted as it was.
+        shardHandler.processMessageReceived(request, new TestTransportChannel(ActionListener.wrap(inFlight.response::onResponse, e -> {
+            inFlight.bulkStarted.onFailure(e);
+            inFlight.response.onFailure(e);
+        })));
         return inFlight;
     }
 
     private static void completeBulk(InFlightBulk bulk, DocWriteRequest.OpType opType, DocWriteResponse itemResponse) {
-        // Taking the listener out of the holder means the test doesn't keep it, and what it captured, alive after it completes.
+        // Clear the holder's reference so the test doesn't keep the listener, and the map it could reach, alive.
         bulk.takeListener().onResponse(new BulkResponse(new BulkItemResponse[] { BulkItemResponse.success(0, opType, itemResponse) }, 0));
     }
 

@@ -14,6 +14,7 @@ import org.apache.lucene.index.SortedSetDocValues;
 import org.apache.lucene.tests.util.automaton.AutomatonTestUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.LongBitSet;
+import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.RegExp;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -580,8 +581,9 @@ public class IncludeExcludeTests extends ESTestCase {
      */
     public void testAnAutomatonAStepHandsBackIsHeldOnce() {
         String chain = "x{5000}";
-        long chainBytes = new CircuitBreakingRegExp(chain, RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT, 0).toAutomaton(BREAKER, "test")
-            .ramBytesUsed();
+        Automaton chainNfa = new CircuitBreakingRegExp(chain, RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT, 0).toAutomaton(BREAKER, "test");
+        assertTrue(chainNfa.isDeterministic());
+        long chainBytes = chainNfa.ramBytesUsed();
         for (IncludeExclude inexcl : List.of(new IncludeExclude("a.*", chain, null, null), new IncludeExclude(chain, "#", null, null))) {
             List<Long> reserved = new ArrayList<>();
             CircuitBreaker recording = new NoopCircuitBreaker("test") {

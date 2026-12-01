@@ -186,7 +186,8 @@ public class ReproduceInfoPrinter extends RunListener {
                 "tests.configure_test_clusters_with_one_processor",
                 "tests.bwc.main.version",
                 "tests.bwc.refspec.main",
-                "tests.vectorsize"
+                "tests.vectorsize",
+                "tests.covering.strength"
             );
             if (System.getProperty("tests.jvm.argline") != null && System.getProperty("tests.jvm.argline").isEmpty() == false) {
                 appendOpt("tests.jvm.argline", "\"" + System.getProperty("tests.jvm.argline") + "\"");

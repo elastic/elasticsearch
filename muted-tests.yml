@@ -817,3 +817,22 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/156415
+- class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
+  method: "testBatchPathParityUnmappedEmptyObjectSibling {*root_dynamic=strict,*subobject_dynamic=none,*}"
+  issue: https://github.com/elastic/elasticsearch/issues/167379
+- class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
+  method: "testBatchPathParityUnmappedEmptyObjectSibling {*root_dynamic=strict,*subobject_dynamic=absent,*}"
+  issue: https://github.com/elastic/elasticsearch/issues/167379
+- class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
+  method: "testBatchPathParityUnmappedEmptyObjectSibling {*subobject_dynamic=strict,*}"
+  issue: https://github.com/elastic/elasticsearch/issues/167379
+# The two ip entries below have no public issue here: the batch path does not yet support ip fields that index points.
+- class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
+  method: "testBatchPathParitySingle {*type=ip,*field.index=true,*}"
+  issue: ""
+- class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
+  method: "testBatchPathParitySingle {*type=ip,*field.index=absent,*index.index_disabled_by_default=false,*}"
+  issue: ""
+- class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
+  method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*field.on_failure=ignore,*index.on_failure=fail*}"
+  issue: https://github.com/elastic/elasticsearch/issues/167980

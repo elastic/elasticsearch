@@ -17,12 +17,15 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.CountingBreaker;
 import org.junit.Before;
 
 import java.util.ArrayList;
@@ -146,10 +149,303 @@ public class BlockChunksTests extends ESTestCase {
             assertEquals(expected.size(), result.getPositionCount());
             assertTrue(result.areAllValuesNull());
             for (Block c : snapshot) {
-                assertTrue("all-null input chunk must be released", c.isReleased());
+                assertTrue("all-null input chunk must be released", c == result || c.isReleased());
             }
         } finally {
             result.close();
+        }
+    }
+
+    /**
+     * A single chunk is handed back as is: nothing is copied and ownership moves to the caller.
+     */
+    public void testSingleChunkIsReturnedAsIs() {
+        List<Object[]> expected = new ArrayList<>();
+        Block only = randomBoolean()
+            ? nullChunk(between(1, 4), expected)
+            : valueChunk(ElementType.BYTES_REF, between(1, 4), true, expected);
+        Block result = BlockChunks.concat(List.of(only), blockFactory);
+        try {
+            assertSame(only, result);
+            assertFalse(result.isReleased());
+        } finally {
+            result.close();
+        }
+    }
+
+    /**
+     * Ordinal chunks over one dictionary vector (one column chunk's batches) and all-null runs,
+     * dense over the dictionary, merge into an ordinal block over that same vector. The chunks are
+     * released and the merged block holds the only remaining dictionary ref; only the merged
+     * ordinals are charged to the breaker.
+     */
+    public void testSharedDictionaryChunksStayOrdinal() {
+        CountingBreaker breaker = new CountingBreaker();
+        BlockFactory counting = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        BytesRefVector dictionary = dictionary("a", "b", "c");
+        List<Object[]> expected = new ArrayList<>();
+        List<Block> chunks = new ArrayList<>();
+        chunks.add(ordinalChunk(dictionary, expected, 2, 0, 1, 0, 2, 1));
+        chunks.add(nullChunk(2, expected));
+        chunks.add(ordinalChunk(dictionary, expected, 1, 0, 2, 2, 1));
+        dictionary.decRef();
+        Block[] snapshot = chunks.toArray(Block[]::new);
+        Block result = BlockChunks.concat(chunks, counting);
+        try {
+            OrdinalBytesRefBlock ordinal = ((BytesRefBlock) result).asOrdinals();
+            assertNotNull("dense shared-dictionary chunks must stay ordinal", ordinal);
+            assertSame(dictionary, ordinal.getDictionaryVector());
+            assertEquals("only the merged ordinals are charged", ordinal.getOrdinalsBlock().ramBytesUsed(), breaker.getUsed());
+            assertValues(result, expected);
+            for (Block c : snapshot) {
+                assertTrue("input chunk must be released after concat", c.isReleased());
+            }
+            assertFalse("the merged block keeps the dictionary alive", dictionary.isReleased());
+        } finally {
+            result.close();
+        }
+        assertTrue("the merged block held the last dictionary ref", dictionary.isReleased());
+        assertEquals(0, breaker.getUsed());
+    }
+
+    /**
+     * Random ordinal chunks over one dictionary, with nulls, multivalued positions and whole
+     * all-null runs, merge to the same values in order. A trailing ten-row chunk keeps the merge
+     * dense over the (at most four entry) dictionary.
+     */
+    public void testSharedDictionaryRandom() {
+        int dictSize = between(1, 4);
+        String[] terms = new String[dictSize];
+        for (int i = 0; i < dictSize; i++) {
+            terms[i] = "term-" + i;
+        }
+        BytesRefVector dictionary = dictionary(terms);
+        List<List<BytesRef>> expected = new ArrayList<>();
+        List<Block> chunks = new ArrayList<>();
+        int extraChunks = between(0, 5);
+        for (int c = 0; c < extraChunks; c++) {
+            int positions = between(0, 8);
+            if (randomBoolean()) {
+                chunks.add(blockFactory.newConstantNullBlock(positions));
+                for (int p = 0; p < positions; p++) {
+                    expected.add(null);
+                }
+            } else {
+                chunks.add(randomOrdinalChunk(dictionary, terms, positions, expected));
+            }
+        }
+        chunks.add(randomOrdinalChunk(dictionary, terms, 10, expected));
+        dictionary.decRef();
+        Block result = BlockChunks.concat(chunks, blockFactory);
+        try {
+            OrdinalBytesRefBlock ordinal = ((BytesRefBlock) result).asOrdinals();
+            assertNotNull(ordinal);
+            assertSame(dictionary, ordinal.getDictionaryVector());
+            assertEquals(expected, valuesOf(ordinal));
+        } finally {
+            result.close();
+        }
+        assertTrue(dictionary.isReleased());
+    }
+
+    /**
+     * The multivalue ordering survives when every ordinal chunk agrees on it and degrades to
+     * {@link Block.MvOrdering#UNORDERED} otherwise.
+     */
+    public void testSharedDictionaryMvOrdering() {
+        BytesRefVector dictionary = dictionary("a", "b", "c");
+        boolean agree = randomBoolean();
+        List<Block> chunks = new ArrayList<>();
+        chunks.add(sortedMultivalueChunk(dictionary, Block.MvOrdering.DEDUPLICATED_AND_SORTED_ASCENDING));
+        // Null positions count toward density: 12 positions over 3 entries keeps the merge ordinal.
+        chunks.add(blockFactory.newConstantNullBlock(8));
+        chunks.add(
+            sortedMultivalueChunk(dictionary, agree ? Block.MvOrdering.DEDUPLICATED_AND_SORTED_ASCENDING : Block.MvOrdering.UNORDERED)
+        );
+        dictionary.decRef();
+        Block result = BlockChunks.concat(chunks, blockFactory);
+        try {
+            assertNotNull(((BytesRefBlock) result).asOrdinals());
+            Block.MvOrdering expected = agree ? Block.MvOrdering.DEDUPLICATED_AND_SORTED_ASCENDING : Block.MvOrdering.UNORDERED;
+            assertEquals(expected, result.mvOrdering());
+        } finally {
+            result.close();
+        }
+        assertTrue(dictionary.isReleased());
+    }
+
+    /**
+     * A merge that would be sparse over a large dictionary is copied, so a small page does not
+     * carry the whole chunk dictionary to consumers that do per-entry work. This trips the second
+     * density clause: at least ten positions, but fewer than twice the dictionary size.
+     */
+    public void testSparseSharedDictionaryChunksAreCopied() {
+        BytesRefVector dictionary = dictionary("a", "b", "c", "d", "e", "f", "g", "h");
+        List<Object[]> expected = new ArrayList<>();
+        List<Block> chunks = new ArrayList<>();
+        chunks.add(ordinalChunk(dictionary, expected, 0, 1, 2, 3, 4, 5));
+        chunks.add(ordinalChunk(dictionary, expected, 6, 7, 0, 1, 2, 3));
+        dictionary.decRef();
+        Block result = BlockChunks.concat(chunks, blockFactory);
+        try {
+            assertNull("12 positions over 8 entries is not dense: copy", ((BytesRefBlock) result).asOrdinals());
+            assertValues(result, expected);
+        } finally {
+            result.close();
+        }
+        assertTrue(dictionary.isReleased());
+    }
+
+    /**
+     * Fallback: chunks over different dictionary instances (even with equal contents), or mixed
+     * with a non-ordinal keyword chunk (a PLAIN page or a constant run), are copied value by value
+     * into a regular block. The chunks are dense, so only the shape forces the copy.
+     */
+    public void testChunksWithoutSharedDictionaryAreCopied() {
+        BytesRefVector first = dictionary("a", "b");
+        BytesRefVector second = null;
+        List<Object[]> expected = new ArrayList<>();
+        List<Block> chunks = new ArrayList<>();
+        chunks.add(ordinalChunk(first, expected, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0));
+        switch (between(0, 2)) {
+            case 0 -> {
+                second = dictionary("a", "b");
+                chunks.add(ordinalChunk(second, expected, 0, 1));
+                second.decRef();
+            }
+            case 1 -> chunks.add(valueChunk(ElementType.BYTES_REF, between(1, 3), false, expected));
+            case 2 -> {
+                chunks.add(blockFactory.newConstantBytesRefBlockWith(new BytesRef("a"), 2));
+                expected.add(new Object[] { new BytesRef("a") });
+                expected.add(new Object[] { new BytesRef("a") });
+            }
+            default -> throw new AssertionError("unexpected case");
+        }
+        first.decRef();
+        Block result = BlockChunks.concat(chunks, blockFactory);
+        try {
+            assertNull("no shared dictionary: values are copied", ((BytesRefBlock) result).asOrdinals());
+            assertValues(result, expected);
+        } finally {
+            result.close();
+        }
+        assertTrue(first.isReleased());
+        assertTrue(second == null || second.isReleased());
+    }
+
+    /**
+     * Ordinal-path failure contract: a breaker trip while building the merged ordinals must leave
+     * every chunk, and the dictionary refs they hold, to the caller.
+     */
+    public void testSharedDictionaryBreakerTripLeavesChunksForCaller() {
+        BytesRefVector dictionary = dictionary("a", "b");
+        List<Object[]> ignored = new ArrayList<>();
+        Block a = ordinalChunk(dictionary, ignored, 0, 1, 0, 1, 0, 1);
+        Block b = ordinalChunk(dictionary, ignored, 1, 0, 1, 0, 1, 0);
+        dictionary.decRef();
+        BlockFactory tripping = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
+            .breaker(new LimitedBreaker("test", ByteSizeValue.ofBytes(0)))
+            .build();
+        expectThrows(CircuitBreakingException.class, () -> BlockChunks.concat(List.of(a, b), tripping));
+        assertFalse("chunk must be left open when the ordinal merge trips", a.isReleased());
+        assertFalse("chunk must be left open when the ordinal merge trips", b.isReleased());
+        Releasables.closeExpectNoException(a, b);
+        assertTrue("no dictionary ref may leak from the failed merge", dictionary.isReleased());
+    }
+
+    private BytesRefVector dictionary(String... terms) {
+        try (BytesRefVector.Builder builder = blockFactory.newBytesRefVectorBuilder(terms.length)) {
+            for (String term : terms) {
+                builder.appendBytesRef(new BytesRef(term));
+            }
+            return builder.build();
+        }
+    }
+
+    /** Builds an ordinal chunk over {@code dictionary}, taking its own dictionary ref. */
+    private Block ordinalChunk(BytesRefVector dictionary, List<Object[]> expected, int... ordinals) {
+        BytesRef scratch = new BytesRef();
+        for (int ord : ordinals) {
+            expected.add(new Object[] { BytesRef.deepCopyOf(dictionary.getBytesRef(ord, scratch)) });
+        }
+        IntBlock ordinalsBlock = blockFactory.newIntArrayVector(ordinals, ordinals.length).asBlock();
+        dictionary.incRef();
+        return new OrdinalBytesRefBlock(ordinalsBlock, dictionary);
+    }
+
+    private Block randomOrdinalChunk(BytesRefVector dictionary, String[] terms, int positions, List<List<BytesRef>> expected) {
+        IntBlock ordinals;
+        try (IntBlock.Builder builder = blockFactory.newIntBlockBuilder(positions)) {
+            for (int p = 0; p < positions; p++) {
+                int valueCount = between(0, 3);
+                if (valueCount == 0) {
+                    builder.appendNull();
+                    expected.add(null);
+                    continue;
+                }
+                List<BytesRef> values = new ArrayList<>(valueCount);
+                if (valueCount > 1) {
+                    builder.beginPositionEntry();
+                }
+                for (int v = 0; v < valueCount; v++) {
+                    int ord = between(0, terms.length - 1);
+                    builder.appendInt(ord);
+                    values.add(new BytesRef(terms[ord]));
+                }
+                if (valueCount > 1) {
+                    builder.endPositionEntry();
+                }
+                expected.add(values);
+            }
+            ordinals = builder.build();
+        }
+        dictionary.incRef();
+        return new OrdinalBytesRefBlock(ordinals, dictionary);
+    }
+
+    /** Two positions, {@code [a, c]} and {@code [b]}, over {@code dictionary} with the given ordering. */
+    private Block sortedMultivalueChunk(BytesRefVector dictionary, Block.MvOrdering ordering) {
+        IntBlock ordinals;
+        try (IntBlock.Builder builder = blockFactory.newIntBlockBuilder(3)) {
+            builder.beginPositionEntry();
+            builder.appendInt(0);
+            builder.appendInt(2);
+            builder.endPositionEntry();
+            builder.appendInt(1);
+            ordinals = builder.mvOrdering(ordering).build();
+        }
+        dictionary.incRef();
+        return new OrdinalBytesRefBlock(ordinals, dictionary);
+    }
+
+    private static List<List<BytesRef>> valuesOf(BytesRefBlock block) {
+        List<List<BytesRef>> values = new ArrayList<>(block.getPositionCount());
+        BytesRef scratch = new BytesRef();
+        for (int p = 0; p < block.getPositionCount(); p++) {
+            if (block.isNull(p)) {
+                values.add(null);
+                continue;
+            }
+            int first = block.getFirstValueIndex(p);
+            List<BytesRef> position = new ArrayList<>(block.getValueCount(p));
+            for (int i = first; i < first + block.getValueCount(p); i++) {
+                position.add(BytesRef.deepCopyOf(block.getBytesRef(i, scratch)));
+            }
+            values.add(position);
+        }
+        return values;
+    }
+
+    private static void assertValues(Block result, List<Object[]> expected) {
+        assertEquals(expected.size(), result.getPositionCount());
+        for (int i = 0; i < expected.size(); i++) {
+            Object[] cell = expected.get(i);
+            if (cell == null) {
+                assertTrue("position " + i + " should be null", result.isNull(i));
+            } else {
+                assertFalse("position " + i + " should be non-null", result.isNull(i));
+                assertValueEquals(ElementType.BYTES_REF, result, i, cell[0]);
+            }
         }
     }
 
@@ -168,7 +464,7 @@ public class BlockChunksTests extends ESTestCase {
                 assertValueEquals(type, result, i, cell[0]);
             }
             for (Block c : snapshot) {
-                assertTrue("input chunk must be released after concat", c.isReleased());
+                assertTrue("input chunk must be released after concat", c == result || c.isReleased());
             }
         } finally {
             result.close();

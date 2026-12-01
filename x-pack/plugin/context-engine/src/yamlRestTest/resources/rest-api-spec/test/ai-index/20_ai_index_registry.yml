@@ -1,0 +1,283 @@
+---
+teardown:
+  - do:
+      context_engine.delete_ai_index:
+        id: customer_support
+        space: default
+        ignore: 404
+  - do:
+      context_engine.delete_ai_index:
+        id: customer_support
+        space: marketing
+        ignore: 404
+  - do:
+      context_engine.delete_ai_index:
+        id: billing
+        space: default
+        ignore: 404
+
+---
+"Put, get, update and delete an AI index":
+  - do:
+      context_engine.put_ai_index:
+        id: customer_support
+        space: default
+        body:
+          managed: false
+          dest: { type: data_stream, value: ai-index-ds-customer-support }
+          automations:
+            - { type: workflow, value: 8f1c2d3e-4b5a-6c7d-8e9f-0a1b2c3d4e5f }
+          sources:
+            - { type: esql, value: "FROM support-cases | LIMIT 100" }
+          traces:
+            - { type: index, value: traces-support }
+  - match: { result: created }
+
+  - do:
+      context_engine.get_ai_index:
+        id: customer_support
+        space: default
+  - match: { id: customer_support }
+  - match: { space: default }
+  - match: { managed: false }
+  - match: { dest: { type: data_stream, value: ai-index-ds-customer-support } }
+  - match: { automations: [ { type: workflow, value: 8f1c2d3e-4b5a-6c7d-8e9f-0a1b2c3d4e5f } ] }
+  - match: { sources: [ { type: esql, value: "FROM support-cases | LIMIT 100" } ] }
+  - match: { traces: [ { type: index, value: traces-support } ] }
+  - is_false: description
+  - is_false: feedback_analysis
+  - is_false: dreaming
+  - set: { date_created: date_created }
+  - match: { date_modified: $date_created }
+
+  - do:
+      context_engine.put_ai_index:
+        id: customer_support
+        space: default
+        body:
+          description: Knowledge for the support team
+          managed: false
+          memory_enabled: true
+          dest: { type: data_stream, value: ai-index-ds-customer-support }
+          automations: [ ]
+          sources: [ ]
+          traces: [ ]
+          feedback_analysis:
+            enabled: true
+            agent_id: support-agent
+            schedule: { interval: 1d }
+            signal_time_range: { type: relative, from: now-30d }
+            signal_filter: "signal.type: thumbs_down"
+            allowed_actions: [ create_ki, update_ki ]
+          dreaming:
+            enabled: true
+            entities: { types: [ { name: customer } ] }
+  - match: { result: updated }
+
+  - do:
+      context_engine.get_ai_index:
+        id: customer_support
+        space: default
+  - match: { description: Knowledge for the support team }
+  - match: { memory_enabled: true }
+  - match: { automations: [ ] }
+  - match: { feedback_analysis.enabled: true }
+  - match: { feedback_analysis.agent_id: support-agent }
+  - match: { feedback_analysis.schedule.interval: 1d }
+  - match: { feedback_analysis.signal_time_range: { type: relative, from: now-30d } }
+  - match: { feedback_analysis.signal_filter: "signal.type: thumbs_down" }
+  - match: { feedback_analysis.allowed_actions: [ create_ki, update_ki ] }
+  - match: { dreaming: { enabled: true, entities: { types: [ { name: customer } ] } } }
+  - match: { date_created: $date_created }
+
+  - do:
+      context_engine.delete_ai_index:
+        id: customer_support
+        space: default
+  - match: { acknowledged: true }
+
+  - do:
+      catch: missing
+      context_engine.get_ai_index:
+        id: customer_support
+        space: default
+
+---
+"Get and delete of a missing AI index return 404":
+  - do:
+      catch: missing
+      context_engine.get_ai_index:
+        id: does_not_exist
+        space: default
+  - match: { error.type: resource_not_found_exception }
+
+  - do:
+      catch: missing
+      context_engine.delete_ai_index:
+        id: does_not_exist
+        space: default
+
+---
+"An AI index id is unique within a space":
+  - do:
+      context_engine.put_ai_index:
+        id: customer_support
+        space: default
+        body:
+          managed: false
+          dest: { type: index, value: ai-index-idx-default }
+          automations: [ ]
+          sources: [ ]
+          traces: [ ]
+  - match: { result: created }
+
+  - do:
+      context_engine.put_ai_index:
+        id: customer_support
+        space: marketing
+        body:
+          managed: true
+          dest: { type: index, value: ai-index-idx-marketing }
+          automations: [ ]
+          sources: [ ]
+          traces: [ ]
+  - match: { result: created }
+
+  - do:
+      context_engine.put_ai_index:
+        id: billing
+        space: default
+        body:
+          managed: false
+          dest: { type: index, value: ai-index-idx-billing }
+          automations: [ ]
+          sources: [ ]
+          traces: [ ]
+  - match: { result: created }
+
+  - do:
+      context_engine.list_ai_indices:
+        space: default
+  - match: { count: 2 }
+  - length: { results: 2 }
+  - match: { results.0.id: billing }
+  - match: { results.0.space: default }
+  - match: { results.1.id: customer_support }
+  - match: { results.1.dest.value: ai-index-idx-default }
+
+  - do:
+      context_engine.list_ai_indices:
+        space: marketing
+  - match: { count: 1 }
+  - match: { results.0.id: customer_support }
+  - match: { results.0.managed: true }
+  - match: { results.0.dest.value: ai-index-idx-marketing }
+
+  - do:
+      context_engine.list_ai_indices:
+        space: empty
+  - match: { count: 0 }
+  - match: { results: [ ] }
+
+  - do:
+      context_engine.delete_ai_index:
+        id: customer_support
+        space: marketing
+  - match: { acknowledged: true }
+
+  - do:
+      context_engine.get_ai_index:
+        id: customer_support
+        space: default
+  - match: { dest.value: ai-index-idx-default }
+
+---
+"Put with create fails when the AI index exists":
+  - do:
+      context_engine.put_ai_index:
+        id: customer_support
+        space: default
+        create: true
+        body:
+          managed: false
+          dest: { type: index, value: ai-index-idx-a }
+          automations: [ ]
+          sources: [ ]
+          traces: [ ]
+  - match: { result: created }
+
+  - do:
+      catch: conflict
+      context_engine.put_ai_index:
+        id: customer_support
+        space: default
+        create: true
+        body:
+          managed: false
+          dest: { type: index, value: ai-index-idx-b }
+          automations: [ ]
+          sources: [ ]
+          traces: [ ]
+
+  - do:
+      context_engine.get_ai_index:
+        id: customer_support
+        space: default
+  - match: { dest.value: ai-index-idx-a }
+
+---
+"Put rejects a record that is not well formed":
+  - do:
+      catch: bad_request
+      context_engine.put_ai_index:
+        id: customer_support
+        space: default
+        body:
+          managed: false
+          automations: [ ]
+          sources: [ ]
+          traces: [ ]
+
+  - do:
+      catch: bad_request
+      context_engine.put_ai_index:
+        id: customer_support
+        space: default
+        body:
+          managed: false
+          dest: { type: index, value: ai-index-idx-a }
+          automations: [ ]
+          sources: [ ]
+          traces: [ ]
+          unknown_field: true
+
+  - do:
+      catch: bad_request
+      context_engine.put_ai_index:
+        id: customer_support
+        space: default
+        body:
+          managed: false
+          dest: { type: index, value: "" }
+          automations: [ ]
+          sources: [ ]
+          traces: [ ]
+  - match: { error.reason: "Validation Failed: 1: [dest.value] cannot be empty;" }
+
+---
+"The registry is not readable as an index":
+  - do:
+      context_engine.put_ai_index:
+        id: customer_support
+        space: default
+        body:
+          managed: false
+          dest: { type: index, value: ai-index-idx-a }
+          automations: [ ]
+          sources: [ ]
+          traces: [ ]
+
+  - do:
+      indices.exists:
+        index: .contextengine-ai-indices
+  - is_false: ''

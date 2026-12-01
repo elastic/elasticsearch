@@ -69,6 +69,7 @@ public final class XPackUsageFeatureAction {
     public static final ActionType<XPackUsageFeatureResponse> LOGGING = xpackUsageFeatureAction(XPackField.LOGGING);
     public static final ActionType<XPackUsageFeatureResponse> VECTORDB_DOCUMENT = xpackUsageFeatureAction(XPackField.VECTORDB_DOCUMENT);
     public static final ActionType<XPackUsageFeatureResponse> COLUMNAR = xpackUsageFeatureAction(XPackField.COLUMNAR);
+    public static final ActionType<XPackUsageFeatureResponse> CONTEXT_ENGINE = xpackUsageFeatureAction(XPackField.CONTEXT_ENGINE);
     public static final ActionType<XPackUsageFeatureResponse> VECTORDB_COLUMNAR = xpackUsageFeatureAction(XPackField.VECTORDB_COLUMNAR);
 
     static final List<ActionType<XPackUsageFeatureResponse>> ALL = List.of(
@@ -107,7 +108,8 @@ public final class XPackUsageFeatureAction {
         LOGGING,
         VECTORDB_DOCUMENT,
         COLUMNAR,
-        VECTORDB_COLUMNAR
+        VECTORDB_COLUMNAR,
+        CONTEXT_ENGINE
     );
 
     public static ActionType<XPackUsageFeatureResponse> xpackUsageFeatureAction(String suffix) {

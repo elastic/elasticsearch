@@ -34,7 +34,6 @@ public class KibanaPluginTests extends ESTestCase {
                 ".reporting-*",
                 ".chat-*",
                 KibanaPlugin.CONTEXT_ENGINE_SYSTEM_INDEX_PATTERN,
-                ".contextengine-*",
                 KibanaPlugin.WORKFLOWS_SYSTEM_INDEX_PATTERN,
                 ".apm-agent-configuration*",
                 ".apm-custom-link*"
@@ -68,7 +67,8 @@ public class KibanaPluginTests extends ESTestCase {
     }
 
     public void testContextEngineSystemIndexDescriptorStillCoversOtherContextEngineIndices() {
-        assertTrue(KibanaPlugin.CONTEXT_ENGINE_INDEX_DESCRIPTOR.matchesIndexPattern(".context-engine-ai-indices"));
+        assertFalse(KibanaPlugin.CONTEXT_ENGINE_INDEX_DESCRIPTOR.matchesIndexPattern(".context-engine-ai-indices"));
+        assertFalse(KibanaPlugin.CONTEXT_ENGINE_INDEX_DESCRIPTOR.matchesIndexPattern(".context-engine-ai-indices-1"));
         assertTrue(KibanaPlugin.CONTEXT_ENGINE_INDEX_DESCRIPTOR.matchesIndexPattern(".context-engine-improvements"));
         assertFalse(KibanaPlugin.CONTEXT_ENGINE_INDEX_DESCRIPTOR.matchesIndexPattern(".context-engine-session-memory"));
         assertFalse(KibanaPlugin.CONTEXT_ENGINE_INDEX_DESCRIPTOR.matchesIndexPattern(".context-engine-session-events"));

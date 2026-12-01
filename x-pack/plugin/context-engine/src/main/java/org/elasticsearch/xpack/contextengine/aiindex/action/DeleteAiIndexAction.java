@@ -1,0 +1,80 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.contextengine.aiindex.action;
+
+import org.elasticsearch.action.ActionRequestValidationException;
+import org.elasticsearch.action.ActionType;
+import org.elasticsearch.action.UntypedActionRequest;
+import org.elasticsearch.action.support.master.AcknowledgedResponse;
+import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.xpack.contextengine.aiindex.AiIndex;
+
+import java.io.IOException;
+import java.util.Objects;
+
+/**
+ * Deletes a record from the AI index registry.
+ */
+public class DeleteAiIndexAction {
+
+    public static final String NAME = "cluster:admin/xpack/context_engine/ai_index/delete";
+    public static final ActionType<AcknowledgedResponse> INSTANCE = new ActionType<>(NAME);
+
+    private DeleteAiIndexAction() {/* no instances */}
+
+    public static class Request extends UntypedActionRequest {
+
+        private final String id;
+        private final String space;
+
+        public Request(StreamInput in) throws IOException {
+            super(in);
+            this.id = in.readString();
+            this.space = in.readOptionalString();
+        }
+
+        public Request(String id, String space) {
+            this.id = id;
+            this.space = space;
+        }
+
+        @Override
+        public ActionRequestValidationException validate() {
+            return AiIndex.validateIdentity(id, space, null);
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            super.writeTo(out);
+            out.writeString(id);
+            out.writeOptionalString(space);
+        }
+
+        public String id() {
+            return id;
+        }
+
+        public String space() {
+            return space;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (o == null || getClass() != o.getClass()) return false;
+            Request request = (Request) o;
+            return Objects.equals(id, request.id) && Objects.equals(space, request.space);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(id, space);
+        }
+    }
+}

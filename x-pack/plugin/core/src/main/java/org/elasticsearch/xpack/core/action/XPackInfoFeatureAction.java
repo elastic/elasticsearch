@@ -51,6 +51,7 @@ public class XPackInfoFeatureAction {
     public static final ActionType<XPackInfoFeatureResponse> LOGSDB_COLUMNAR = xpackInfoFeatureAction(XPackField.LOGSDB_COLUMNAR);
     public static final ActionType<XPackInfoFeatureResponse> GPU_VECTOR_INDEXING = xpackInfoFeatureAction(XPackField.GPU_VECTOR_INDEXING);
     public static final ActionType<XPackInfoFeatureResponse> COLUMNAR = xpackInfoFeatureAction(XPackField.COLUMNAR);
+    public static final ActionType<XPackInfoFeatureResponse> CONTEXT_ENGINE = xpackInfoFeatureAction(XPackField.CONTEXT_ENGINE);
 
     public static final List<ActionType<XPackInfoFeatureResponse>> ALL = List.of(
         SECURITY,
@@ -81,7 +82,8 @@ public class XPackInfoFeatureAction {
         LOGSDB,
         LOGSDB_COLUMNAR,
         GPU_VECTOR_INDEXING,
-        COLUMNAR
+        COLUMNAR,
+        CONTEXT_ENGINE
     );
 
     public static ActionType<XPackInfoFeatureResponse> xpackInfoFeatureAction(String suffix) {

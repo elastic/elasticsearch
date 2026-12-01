@@ -412,8 +412,8 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         return preFlushStep;
     }
 
-    /// Sends the "prewarm" request to the target and completes {@code l} once it settles (success, failure, or timeout) with the
-    /// pre-flush duration. Prewarming is purely best-effort: its own outcome never fails {@code l}, only a metric records it.
+    /// Sends the "prewarm" request to the target and completes `l` once it settles (success, failure, or timeout) with the
+    /// pre-flush duration. Prewarming is purely best-effort: its own outcome never fails `l`, only a metric records it.
     private void prewarmBestEffort(
         Client parentClient,
         StatelessPrimaryRelocationAction.Request request,
@@ -472,7 +472,6 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         // Do not wait on flush durability as we will wait at the stateless commit service level for the upload
         final long beforeFinalFlush = threadPool.relativeTimeInMillis();
 
-        final var shardId = indexShard.shardId();
         final boolean hasRecentIdLookup = engine.hasRecentIdLookup(idLookupRecencyThreshold);
         final FlushOutcome flushOutcome = finalFlushOrHollow(indexShard, engine);
         logShardStats("flush after acquiring primary context completed", indexShard, flushOutcome.engine());
@@ -576,7 +575,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         }), recoveryExecutor, threadContext);
     }
 
-    /// The outcome of {@link #finalFlushOrHollow}: the (possibly new, if the shard was hollowed) engine, whether it ended up
+    /// The outcome of [#finalFlushOrHollow]: the (possibly new, if the shard was hollowed) engine, whether it ended up
     /// hollow, and the generation to mark as relocating from.
     private record FlushOutcome(Engine engine, boolean relocatedAsHollow, long lastFlushedGeneration) {}
 
@@ -745,7 +744,11 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
                 new TransportStatelessPrimaryRelocationHandoffAction.Request(
                     request.recoveryId(),
                     request.shardId(),
-                    new ReplicationTracker.PrimaryContext(primaryContext.clusterStateVersion(), localCheckpoints, primaryContext.getRoutingTable()),
+                    new ReplicationTracker.PrimaryContext(
+                        primaryContext.clusterStateVersion(),
+                        localCheckpoints,
+                        primaryContext.getRoutingTable()
+                    ),
                     retentionLeases,
                     statelessCommitService.getSearchNodesPerCommit(indexShard.shardId()),
                     new BlobFileWithLength(latestBccBlob, blobLength),

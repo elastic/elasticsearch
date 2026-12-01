@@ -103,6 +103,7 @@ import java.util.NavigableMap;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentSkipListMap;
@@ -414,8 +415,8 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     private final ThreadPool threadPool;
     private final ThrottledTaskRunner uploadTranslogTaskRunner;
     private final InstrumentedThrottledTaskRunner<ActionListener<Releasable>> uploadTaskRunner;
-    private final Map<ShardId, PrimaryTermAndGeneration> lastRequestedCommitUploads = Assertions.ENABLED
-        ? ConcurrentCollections.newConcurrentMap()
+    private final Map<Directory, PrimaryTermAndGeneration> lastRequestedCommitUploads = Assertions.ENABLED
+        ? Collections.synchronizedMap(new WeakHashMap<>())
         : null;
     private final ConcurrentLinkedQueue<String> translogBlobsToDelete = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<StaleCompoundCommit> commitBlobsToDelete = new ConcurrentLinkedQueue<>();
@@ -924,8 +925,9 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     }
 
     /**
-     * Uploads a batched compound commit to the object store. The uploads run in the order they are requested, so the commits of a shard
-     * are expected to be requested in generation order.
+     * Uploads a batched compound commit to the object store. Queued uploads are dequeued in FIFO order, but the runner executes several
+     * uploads concurrently so this does not order uploads across shards, nor the completion of uploads. The caller must request the
+     * commits of a shard in generation order and wait for earlier uploads of the shard to complete before the next one can proceed.
      */
     public void uploadBatchedCompoundCommitFile(
         long primaryTerm,
@@ -934,7 +936,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         VirtualBatchedCompoundCommit pendingCommit,
         ActionListener<BccUploadObjectStoreTiming> listener
     ) {
-        assert assertRequestedInGenerationOrder(pendingCommit);
+        assert assertRequestedInGenerationOrder(directory, pendingCommit);
         enqueueTask(
             listener,
             uploadTaskRunner::enqueueTask,
@@ -947,9 +949,13 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         );
     }
 
-    private boolean assertRequestedInGenerationOrder(VirtualBatchedCompoundCommit commit) {
+    /**
+     * Tracked per directory, which lives as long as one shard allocation, so that a new allocation of the same shard on this node (e.g. a
+     * retried relocation) is not compared with the commits requested by an abandoned one, and entries do not outlive the shard.
+     */
+    private boolean assertRequestedInGenerationOrder(Directory directory, VirtualBatchedCompoundCommit commit) {
         final var requested = commit.getPrimaryTermAndGeneration();
-        final var previous = lastRequestedCommitUploads.put(commit.getShardId(), requested);
+        final var previous = lastRequestedCommitUploads.put(BlobStoreCacheDirectory.unwrapDirectory(directory), requested);
         assert previous == null || previous.primaryTerm() != requested.primaryTerm() || previous.generation() <= requested.generation()
             : commit.getShardId() + " upload of commit " + requested + " requested after the upload of " + previous;
         return true;

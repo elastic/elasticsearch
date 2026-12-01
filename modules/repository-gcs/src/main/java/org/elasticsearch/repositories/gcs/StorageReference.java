@@ -11,10 +11,12 @@ package org.elasticsearch.repositories.gcs;
 
 import org.elasticsearch.core.Releasable;
 
+import java.io.Closeable;
+
 /// Holds a reference to storage client implementation so that underlying connections are only closed after all ongoing requests
 /// are finished.
 /// See [RefCountedStorage].
-public class StorageReference implements AutoCloseable {
+public class StorageReference implements Closeable {
     private final MeteredStorage storage;
     private final Releasable reference;
 

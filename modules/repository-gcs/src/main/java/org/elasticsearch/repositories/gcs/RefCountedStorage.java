@@ -14,22 +14,24 @@ import com.google.api.client.http.HttpTransport;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.core.AbstractRefCounted;
+import org.elasticsearch.core.Releasable;
 
-import java.io.Closeable;
 import java.io.IOException;
 
-public class RefCountedStorage implements Closeable {
+public class RefCountedStorage implements Releasable {
     private static final Logger logger = LogManager.getLogger(RefCountedStorage.class);
 
     private final MeteredStorage storage;
     private final AbstractRefCounted refCounted;
 
     public RefCountedStorage(HttpTransport storageHttpTransport, MeteredStorage storage) {
+        logger.error("CREATE");
         this.storage = storage;
         this.refCounted = new AbstractRefCounted() {
             @Override
             protected void closeInternal() {
                 try {
+                    logger.error("CLOSE");
                     storageHttpTransport.shutdown();
                 } catch (IOException e) {
                     // Not much we can do about this.
@@ -49,7 +51,7 @@ public class RefCountedStorage implements Closeable {
     }
 
     @Override
-    public void close() throws IOException {
+    public void close() {
         refCounted.decRef();
     }
 }

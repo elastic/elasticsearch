@@ -49,8 +49,8 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.set.Sets;
-import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.TimeValue;
 
@@ -309,7 +309,7 @@ public class GoogleCloudStorageService {
         }
         if (gcsClientSettings.getCredential() == null) {
             try {
-                storageOptionsBuilder.setCredentials(GoogleCredentials.getApplicationDefault());
+                storageOptionsBuilder.setCredentials(GoogleCredentials.getApplicationDefault(httpTransportOptions.getHttpTransportFactory()));
             } catch (Exception e) {
                 logger.warn("failed to load Application Default Credentials", e);
             }
@@ -452,7 +452,10 @@ public class GoogleCloudStorageService {
                 if (projectSecrets == null
                     || projectSecrets.getSettingNames().stream().noneMatch(key -> key.startsWith(GCS_SETTING_PREFIX))) {
                     // Most likely there won't be any existing client, but attempt to remove it anyway just in case
-                    perProjectClientsHolders.remove(project.id());
+                    var removed = perProjectClientsHolders.remove(project.id());
+                    if (removed != null) {
+                        removed.close();
+                    }
                     continue;
                 }
 
@@ -492,13 +495,17 @@ public class GoogleCloudStorageService {
             // Updated projects
             for (var projectId : updatedPerProjectClients.keySet()) {
                 assert ProjectId.DEFAULT.equals(projectId) == false;
+                var removed = perProjectClientsHolders.remove(projectId);
+                if (removed != null) {
+                    removed.close();
+                }
                 perProjectClientsHolders.put(projectId, updatedPerProjectClients.get(projectId));
             }
             // Removed projects
             for (var projectId : perProjectClientsHolders.keySet()) {
                 if (currentProjects.containsKey(projectId) == false) {
                     assert ProjectId.DEFAULT.equals(projectId) == false;
-                    perProjectClientsHolders.remove(projectId);
+                    perProjectClientsHolders.remove(projectId).close();
                 }
             }
         }
@@ -562,7 +569,7 @@ public class GoogleCloudStorageService {
         }
     }
 
-    abstract class ClientsHolder {
+    abstract class ClientsHolder implements Releasable {
 
         /**
          * Dictionary of client instances. Client instances are built lazily from the
@@ -636,20 +643,28 @@ public class GoogleCloudStorageService {
         }
 
         synchronized void closeRepositoryClients(String repositoryName) {
-            final RefCountedStorage removed = clientCache.get(repositoryName);
-            // TODO rework
-            clientCache = clientCache.entrySet()
-                .stream()
-                .filter(entry -> entry.getKey().equals(repositoryName) == false)
-                .collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, Map.Entry::getValue));
-            // Release the pooled connections of the client, the repository is closed. Clients dropped on settings reload are
-            // deliberately not closed since callers may still be using them; their connection pools are reclaimed by GC.
-            IOUtils.closeWhileHandlingException(removed);
+            var updatedCache = new HashMap<String, RefCountedStorage>();
+            for (var entry : clientCache.entrySet()) {
+                if (entry.getKey().equals(repositoryName)) {
+                    entry.getValue().close();
+                } else {
+                    updatedCache.put(entry.getKey(), entry.getValue());
+                }
+            }
+
+            clientCache = updatedCache;
         }
 
         // package private for tests
         final boolean hasCachedClientForRepository(String repositoryName) {
             return clientCache.containsKey(repositoryName);
+        }
+
+        @Override
+        public synchronized void close() {
+            for (var entry : clientCache.entrySet()) {
+                entry.getValue().close();
+            }
         }
     }
 
@@ -670,8 +685,13 @@ public class GoogleCloudStorageService {
          * @param clientsSettings the new settings used for building clients for subsequent requests
          */
         synchronized void refreshAndClearCache(Map<String, GoogleCloudStorageClientSettings> clientsSettings) {
+            var current = this.clientCache;
             this.clientCache = emptyMap();
             this.clientSettings = Maps.ofEntries(clientsSettings.entrySet());
+
+            for (var refCountedStorage : current.values()) {
+                refCountedStorage.close();
+            }
         }
     }
 

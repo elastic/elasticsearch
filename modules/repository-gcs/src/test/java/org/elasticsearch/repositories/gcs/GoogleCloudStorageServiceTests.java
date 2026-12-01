@@ -34,6 +34,7 @@ import org.elasticsearch.common.settings.MockSecureSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
+import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.TimeValue;
@@ -116,24 +117,26 @@ public class GoogleCloudStorageServiceTests extends ESTestCase {
         assertSettingDeprecationsAndWarnings(
             new Setting<?>[] { GoogleCloudStorageClientSettings.APPLICATION_NAME_SETTING.getConcreteSettingForNamespace(clientName) }
         );
-        final var storage = service.client(projectIdForClusterClient(), clientName, "repo", statsCollector);
-        assertThat(storage.getOptions().getApplicationName(), Matchers.containsString(applicationName));
-        assertThat(storage.getOptions().getHost(), Matchers.is(endpoint));
-        assertThat(storage.getOptions().getProjectId(), Matchers.is(projectIdName));
-        assertThat(storage.getOptions().getTransportOptions(), Matchers.instanceOf(HttpTransportOptions.class));
-        assertThat(storage.getOptions().getRetrySettings().getMaxAttempts(), equalTo(maxRetries + 1));
-        assertThat(
-            ((HttpTransportOptions) storage.getOptions().getTransportOptions()).getConnectTimeout(),
-            Matchers.is(GoogleCloudStorageService.toTimeout(connectTimeValue))
-        );
-        assertThat(
-            ((HttpTransportOptions) storage.getOptions().getTransportOptions()).getReadTimeout(),
-            Matchers.is(GoogleCloudStorageService.toTimeout(readTimeValue))
-        );
-        final HttpTransport transport = ((HttpTransportOptions) storage.getOptions().getTransportOptions()).getHttpTransportFactory()
-            .create();
-        assertThat(transport, instanceOf(Apache5HttpTransport.class));
-        assertThat(proxy.get().toString(), equalTo("HTTP @ /192.168.52.15:8080"));
+        try (var clientRef = service.client(projectIdForClusterClient(), clientName, "repo", statsCollector)) {
+            final var storage = clientRef.storage();
+            assertThat(storage.getOptions().getApplicationName(), Matchers.containsString(applicationName));
+            assertThat(storage.getOptions().getHost(), Matchers.is(endpoint));
+            assertThat(storage.getOptions().getProjectId(), Matchers.is(projectIdName));
+            assertThat(storage.getOptions().getTransportOptions(), Matchers.instanceOf(HttpTransportOptions.class));
+            assertThat(storage.getOptions().getRetrySettings().getMaxAttempts(), equalTo(maxRetries + 1));
+            assertThat(
+                ((HttpTransportOptions) storage.getOptions().getTransportOptions()).getConnectTimeout(),
+                Matchers.is(GoogleCloudStorageService.toTimeout(connectTimeValue))
+            );
+            assertThat(
+                ((HttpTransportOptions) storage.getOptions().getTransportOptions()).getReadTimeout(),
+                Matchers.is(GoogleCloudStorageService.toTimeout(readTimeValue))
+            );
+            final HttpTransport transport = ((HttpTransportOptions) storage.getOptions().getTransportOptions()).getHttpTransportFactory()
+                .create();
+            assertThat(transport, instanceOf(Apache5HttpTransport.class));
+            assertThat(proxy.get().toString(), equalTo("HTTP @ /192.168.52.15:8080"));
+        }
     }
 
     /**
@@ -181,11 +184,11 @@ public class GoogleCloudStorageServiceTests extends ESTestCase {
                 TestProjectResolvers.DEFAULT_PROJECT_ONLY
             );
             service.refreshAndClearCache(GoogleCloudStorageClientSettings.load(settings));
-            final var storage = service.client(projectIdForClusterClient(), clientName, "repo", new GcsRepositoryStatsCollector());
-            final var credentials = (ServiceAccountCredentials) storage.getOptions().getCredentials();
-            assertEquals("proxy_access_token", credentials.refreshAccessToken().getTokenValue());
-            assertEquals("POST http://oauth2.googleapis.com/oauth2/token HTTP/1.1", tokenRequestLine.get());
-            storage.close();
+            try (var clientRef = service.client(projectIdForClusterClient(), clientName, "repo", new GcsRepositoryStatsCollector())) {
+                final var credentials = (ServiceAccountCredentials) clientRef.storage().getOptions().getCredentials();
+                assertEquals("proxy_access_token", credentials.refreshAccessToken().getTokenValue());
+                assertEquals("POST http://oauth2.googleapis.com/oauth2/token HTTP/1.1", tokenRequestLine.get());
+            }
         }
     }
 
@@ -275,9 +278,9 @@ public class GoogleCloudStorageServiceTests extends ESTestCase {
             final GoogleCloudStorageService storageService = plugin.storageService.get();
             var statsCollector = new GcsRepositoryStatsCollector();
             final var client11 = storageService.client(projectIdForClusterClient(), "gcs1", "repo1", statsCollector);
-            assertThat(client11.getOptions().getProjectId(), equalTo("project_gcs11"));
+            assertThat(client11.storage().getOptions().getProjectId(), equalTo("project_gcs11"));
             final var client12 = storageService.client(projectIdForClusterClient(), "gcs2", "repo2", statsCollector);
-            assertThat(client12.getOptions().getProjectId(), equalTo("project_gcs12"));
+            assertThat(client12.storage().getOptions().getProjectId(), equalTo("project_gcs12"));
             // client 3 is missing
             final IllegalArgumentException e1 = expectThrows(
                 IllegalArgumentException.class,
@@ -287,12 +290,12 @@ public class GoogleCloudStorageServiceTests extends ESTestCase {
             // update client settings
             plugin.reload(settings2);
             // old client 1 not changed
-            assertThat(client11.getOptions().getProjectId(), equalTo("project_gcs11"));
+            assertThat(client11.storage().getOptions().getProjectId(), equalTo("project_gcs11"));
             // new client 1 is changed
             final var client21 = storageService.client(projectIdForClusterClient(), "gcs1", "repo1", statsCollector);
-            assertThat(client21.getOptions().getProjectId(), equalTo("project_gcs21"));
+            assertThat(client21.storage().getOptions().getProjectId(), equalTo("project_gcs21"));
             // old client 2 not changed
-            assertThat(client12.getOptions().getProjectId(), equalTo("project_gcs12"));
+            assertThat(client12.storage().getOptions().getProjectId(), equalTo("project_gcs12"));
             // new client2 is gone
             final IllegalArgumentException e2 = expectThrows(
                 IllegalArgumentException.class,
@@ -301,7 +304,9 @@ public class GoogleCloudStorageServiceTests extends ESTestCase {
             assertThat(e2.getMessage(), containsString("Unknown client name [gcs2]."));
             // client 3 emerged
             final var client23 = storageService.client(projectIdForClusterClient(), "gcs3", "repo3", statsCollector);
-            assertThat(client23.getOptions().getProjectId(), equalTo("project_gcs23"));
+            assertThat(client23.storage().getOptions().getProjectId(), equalTo("project_gcs23"));
+
+            IOUtils.close(client11, client12, client21, client23);
         }
     }
 
@@ -318,27 +323,27 @@ public class GoogleCloudStorageServiceTests extends ESTestCase {
             plugin.createComponents(pluginServices);
             final GoogleCloudStorageService storageService = plugin.storageService.get();
 
-            final MeteredStorage repo1Client = storageService.client(
+            final StorageReference repo1Client = storageService.client(
                 projectIdForClusterClient(),
                 "gcs1",
                 "repo1",
                 new GcsRepositoryStatsCollector()
             );
-            final MeteredStorage repo2Client = storageService.client(
+            final StorageReference repo2Client = storageService.client(
                 projectIdForClusterClient(),
                 "gcs1",
                 "repo2",
                 new GcsRepositoryStatsCollector()
             );
-            final MeteredStorage repo1ClientSecondInstance = storageService.client(
+            final StorageReference repo1ClientSecondInstance = storageService.client(
                 projectIdForClusterClient(),
                 "gcs1",
                 "repo1",
                 new GcsRepositoryStatsCollector()
             );
 
-            assertNotSame(repo1Client, repo2Client);
-            assertSame(repo1Client, repo1ClientSecondInstance);
+            assertNotSame(repo1Client.storage(), repo2Client.storage());
+            assertSame(repo1Client.storage(), repo1ClientSecondInstance.storage());
         }
     }
 

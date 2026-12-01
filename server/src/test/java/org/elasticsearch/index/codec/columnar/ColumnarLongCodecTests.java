@@ -20,6 +20,7 @@ import org.apache.lucene.search.NonPruningSortField;
 import org.apache.lucene.search.Pruning;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.SortedNumericSortField;
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.elasticsearch.action.admin.indices.segments.IndicesSegmentResponse;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.search.SearchRequestBuilder;
@@ -101,6 +102,7 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
  * same documents into an index with the setting on and one with it off, which keeps the field on {@code SORTED_NUMERIC}
  * doc values, and require searches against the two to agree.
  */
+@LuceneTestCase.SuppressCodecs("*") // DocValuesSkippers has an instanceof NumericColumnSource check
 public class ColumnarLongCodecTests extends ESSingleNodeTestCase {
 
     private static final String WITH_CODEC = "columnar-long";

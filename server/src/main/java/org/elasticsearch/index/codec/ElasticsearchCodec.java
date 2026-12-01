@@ -148,6 +148,9 @@ public abstract class ElasticsearchCodec extends FilterCodec {
         return type.cast(format);
     }
 
+    /**
+     * Sets a wrapper to change the formats returned by this codec. This is aimed at tests only.
+     */
     public void setWrapper(FormatWrapper wrapper) {
         this.wrapper = Objects.requireNonNullElseGet(wrapper, FormatWrapper::new);
     }

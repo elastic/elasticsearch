@@ -43,6 +43,9 @@ public class CodecService implements CodecProvider {
     // use volatile to establish a memory barrier, not for concurrency
     private static volatile ElasticsearchCodec.FormatWrapper wrapper;
 
+    /**
+     * Sets a wrapper for Elasticsearch codecs created by this service. This is aimed at tests only.
+     */
     public static void setCodecWrapper(ElasticsearchCodec.FormatWrapper wrapper) {
         CodecService.wrapper = wrapper;
     }

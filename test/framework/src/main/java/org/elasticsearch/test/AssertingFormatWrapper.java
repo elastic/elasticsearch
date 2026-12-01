@@ -10,7 +10,6 @@
 package org.elasticsearch.test;
 
 import org.apache.lucene.codecs.DocValuesFormat;
-import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.codecs.LiveDocsFormat;
 import org.apache.lucene.codecs.NormsFormat;
 import org.apache.lucene.codecs.PointsFormat;
@@ -18,7 +17,6 @@ import org.apache.lucene.codecs.PostingsFormat;
 import org.apache.lucene.codecs.StoredFieldsFormat;
 import org.apache.lucene.codecs.TermVectorsFormat;
 import org.apache.lucene.tests.codecs.asserting.AssertingDocValuesFormat;
-import org.apache.lucene.tests.codecs.asserting.AssertingKnnVectorsFormat;
 import org.apache.lucene.tests.codecs.asserting.AssertingLiveDocsFormat;
 import org.apache.lucene.tests.codecs.asserting.AssertingNormsFormat;
 import org.apache.lucene.tests.codecs.asserting.AssertingPointsFormat;
@@ -36,9 +34,10 @@ class AssertingFormatWrapper extends ElasticsearchCodec.FormatWrapper {
         return new AssertingDocValuesFormat(format);
     }
 
+    /* There are lucene bugs in this wrapper
     public KnnVectorsFormat wrap(KnnVectorsFormat format) {
         return new AssertingKnnVectorsFormat(format);
-    }
+    }*/
 
     public StoredFieldsFormat wrap(StoredFieldsFormat format) {
         return new AssertingStoredFieldsFormat(format);

@@ -40,6 +40,15 @@ public class QueryPragmasTests extends ESTestCase {
         assertThat(pragmas.timeSeriesTargetChunkRows(clusterDefault), equalTo(clusterDefault));
     }
 
+    public void testSourcePassIsOffUnlessTheQuerySetsIt() {
+        assertThat(new QueryPragmas(Settings.EMPTY).sourcePass(), equalTo(false));
+        assertThat(new QueryPragmas(Settings.builder().put("source_pass", true).build()).sourcePass(), equalTo(true));
+    }
+
+    public void testSourcePassIsValidPragmaName() {
+        assertThat(QueryPragmas.VALID_PRAGMA_NAMES, hasItem(QueryPragmas.SOURCE_PASS.getKey()));
+    }
+
     public void testMaxBranchCountPerMergeIsValidPragmaName() {
         assertThat(QueryPragmas.VALID_PRAGMA_NAMES, hasItem(QueryPragmas.MAX_BRANCH_COUNT_PER_MERGE.getKey()));
     }

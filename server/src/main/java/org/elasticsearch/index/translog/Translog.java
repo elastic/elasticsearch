@@ -48,6 +48,7 @@ import org.elasticsearch.index.shard.IndexShardComponent;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.lookup.Source;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.zstd.Zstd;
 
 import java.io.Closeable;
 import java.io.EOFException;
@@ -143,6 +144,11 @@ public class Translog extends AbstractIndexShardComponent implements IndexShardC
     private final Consumer<LongsRef> persistedSequenceNumbersConsumer;
     private final OperationListener operationListener;
     private final TranslogOperationAsserter operationAsserter;
+    // zstd level for batch payloads; 0 stores them raw. Batch records exist only with batch indexing on.
+    private final int batchCompressionLevel = Integer.getInteger("es.translog.batch_compression_level", 1);
+    private static final int MIN_COMPRESSED_BATCH_BYTES = 64 * 1024;
+    // The writer and the operation listener copy the payload before add() returns, so one scratch per thread suffices.
+    private static final ThreadLocal<byte[]> COMPRESSION_SCRATCH = new ThreadLocal<>();
 
     /**
      * Creates a new Translog instance. This method will create a new transaction log unless the given {@link TranslogGeneration} is
@@ -676,9 +682,15 @@ public class Translog extends AbstractIndexShardComponent implements IndexShardC
      **/
     public Location add(final IndexOperationBatch.TranslogRecord batch) throws IOException {
         try (RecyclerBytesStreamOutput out = new RecyclerBytesStreamOutput(bigArrays.bytesRefRecycler())) {
-            writeBatchHeaderWithSize(out, batch);
+            final BytesReference compressed = maybeCompress(batch.batchData());
+            if (compressed == null) {
+                writeBatchHeaderWithSize(out, batch);
+            } else {
+                writeCompressedBatchHeaderWithSize(out, batch, compressed.length());
+            }
             final BytesReference header = out.bytes();
-            Serialized serialized = Serialized.create(header, ReleasableBytesReference.unwrap(batch.batchData()), new CRC32());
+            final BytesReference payload = compressed == null ? ReleasableBytesReference.unwrap(batch.batchData()) : compressed;
+            Serialized serialized = Serialized.create(header, payload, new CRC32());
 
             readLock.lock();
             try {
@@ -2017,18 +2029,63 @@ public class Translog extends AbstractIndexShardComponent implements IndexShardC
      */
     public static void writeBatchHeaderWithSize(RecyclerBytesStreamOutput out, IndexOperationBatch.TranslogRecord batch)
         throws IOException {
+        writeBatchHeaderWithSize(out, batch, -1);
+    }
+
+    /** Like {@link #writeBatchHeaderWithSize}, for a payload the caller stores zstd-compressed to {@code compressedLength} bytes. */
+    static void writeCompressedBatchHeaderWithSize(
+        RecyclerBytesStreamOutput out,
+        IndexOperationBatch.TranslogRecord batch,
+        int compressedLength
+    ) throws IOException {
+        writeBatchHeaderWithSize(out, batch, compressedLength);
+    }
+
+    private static void writeBatchHeaderWithSize(
+        RecyclerBytesStreamOutput out,
+        IndexOperationBatch.TranslogRecord batch,
+        int compressedLength
+    ) throws IOException {
         final long start = out.position();
         out.skip(Integer.BYTES);
         out.writeByte(Translog.Record.Type.BATCH.id());
 
         // Write the batch metadata header
-        batch.writeHeader(out);
+        final int payloadLength;
+        if (compressedLength < 0) {
+            batch.writeHeader(out);
+            payloadLength = batch.batchData().length();
+        } else {
+            batch.writeCompressedHeader(out, compressedLength);
+            payloadLength = compressedLength;
+        }
         final long end = out.position();
-        // total operation size on disk = (bytes after the size int) + batchData bytes + 4-byte trailing checksum
-        final int operationSize = Math.toIntExact(end - Integer.BYTES - start) + batch.batchData().length() + Integer.BYTES;
+        // total operation size on disk = (bytes after the size int) + stored payload bytes + 4-byte trailing checksum
+        final int operationSize = Math.toIntExact(end - Integer.BYTES - start) + payloadLength + Integer.BYTES;
         out.seek(start);
         out.writeInt(operationSize);
         out.seek(end);
+    }
+
+    /**
+     * Returns the zstd-compressed payload when compression is on, the payload is large enough, and it shrinks;
+     * otherwise null. The result borrows a per-thread scratch buffer, valid until this thread's next call.
+     */
+    @Nullable
+    private BytesReference maybeCompress(BytesReference payload) {
+        if (batchCompressionLevel == 0 || payload.length() < MIN_COMPRESSED_BATCH_BYTES) {
+            return null;
+        }
+        final Zstd zstd = Zstd.instance();
+        final BytesRef src = payload.toBytesRef();
+        final int bound = zstd.compressBound(src.length);
+        byte[] scratch = COMPRESSION_SCRATCH.get();
+        if (scratch == null || scratch.length < bound) {
+            scratch = new byte[bound];
+            COMPRESSION_SCRATCH.set(scratch);
+        }
+        final int length = zstd.compress(scratch, 0, scratch.length, src.bytes, src.offset, src.length, batchCompressionLevel);
+        return length < src.length ? new BytesArray(scratch, 0, length) : null;
     }
 
     /**

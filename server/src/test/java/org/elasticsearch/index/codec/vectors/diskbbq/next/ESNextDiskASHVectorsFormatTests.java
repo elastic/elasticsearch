@@ -667,6 +667,85 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
         }
     }
 
+    /**
+     * A segment whose vectors are all deleted, kept in the merge by a document without a vector, does not decide the
+     * merged segment's W, even with a full-sample matrix. Here the other input has too few vectors to learn W, so the
+     * merged segment, with as few, uses the seeded projection; reusing the deleted vectors' W would keep it unchecked, as
+     * too few vectors are left to check its fit.
+     */
+    public void testMergeIgnoresProjectionOfSegmentWithoutLiveVectors() throws IOException {
+        int dims = 64;
+        // the configuration of ashTestFormat
+        IvfSegmentConfig.AshConfig config = IvfSegmentConfig.AshConfig.defaults();
+        int fullSample = config.trainingFactor() * dims;
+        int nDims = config.projectedDims(dims);
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashTestFormat()))) {
+            int deletedDocs = randomIntBetween(fullSample, 2 * fullSample);
+            float[] planted = VectorTestUtils.plantedSubspace(random(), dims, 8);
+            for (float[] vector : VectorTestUtils.plantedVectors(random(), dims, 8, deletedDocs, planted)) {
+                Document doc = new Document();
+                doc.add(new StringField("deleted", "true", Field.Store.NO));
+                doc.add(new KnnFloatVectorField("f", vector, VectorSimilarityFunction.EUCLIDEAN));
+                w.addDocument(doc);
+            }
+            w.addDocument(new Document());
+            w.commit();
+            // fewer than twice as many vectors as projected dimensions, so the seeded projection
+            writeSegments(w, dims, new int[] { randomIntBetween(1, 2 * nDims - 1) });
+            List<AshProjectionMatrix> inputs = projectionMatrices(w);
+            assertThat(inputs, hasSize(2));
+            assertThat("learned from a full sample", inputs.get(0).trainingSampleSize(), greaterThanOrEqualTo(fullSample));
+            assertThat(inputs.get(1).kind(), equalTo(AshProjectionMatrix.Kind.SEEDED));
+            w.deleteDocuments(new Term("deleted", "true"));
+            w.commit();
+
+            w.forceMerge(1);
+            List<AshProjectionMatrix> merged = projectionMatrices(w);
+            assertThat(merged, hasSize(1));
+            assertThat(merged.get(0).id(), not(equalTo(inputs.get(0).id())));
+            assertThat(merged.get(0).kind(), equalTo(AshProjectionMatrix.Kind.SEEDED));
+        }
+    }
+
+    /**
+     * Without dimensionality reduction, but with Procrustes iterations, W is a learned rotation of the whole space. Any
+     * rotation retains all the energy, so the fit check cannot tell whether one suits the merged vectors, and merges
+     * warm-start rather than reuse a W: the rotation is fitted to the merged vectors, with a new id.
+     */
+    public void testMergeWithoutDimensionalityReductionDoesNotReuseProjection() throws IOException {
+        int dims = 64;
+        IvfSegmentConfig.AshConfig config = new IvfSegmentConfig.AshConfig(
+            1.0f,
+            Integer.MAX_VALUE,
+            IvfSegmentConfig.AshConfig.DEFAULT_BITS_PER_DIM,
+            IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM,
+            randomIntBetween(1, 3),
+            IvfSegmentConfig.AshConfig.DEFAULT_TRAINING_FACTOR
+        );
+        assertThat(config.projectedDims(dims), equalTo(dims));
+        assertThat(ESNextDiskASHVectorsWriter.inheritsProjection(config, dims), is(true));
+        int fullSample = config.trainingFactor() * dims;
+        int[] docsPerSegment = new int[] { randomIntBetween(fullSample, 2 * fullSample), randomIntBetween(fullSample, 2 * fullSample) };
+        try (
+            Directory dir = newDirectory();
+            IndexWriter w = new IndexWriter(dir, segmentPerCommitConfig(ashFormat(AshConfigResolver.fixed(config))))
+        ) {
+            writeSegments(w, dims, docsPerSegment);
+            List<AshProjectionMatrix> inputs = projectionMatrices(w);
+            assertThat(inputs, hasSize(2));
+            for (AshProjectionMatrix input : inputs) {
+                assertThat(input.kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
+                assertThat("learned from a full sample", input.trainingSampleSize(), greaterThanOrEqualTo(fullSample));
+            }
+
+            w.forceMerge(1);
+            List<AshProjectionMatrix> merged = projectionMatrices(w);
+            assertThat(merged, hasSize(1));
+            assertThat(merged.get(0).id(), not(in(inputs.stream().map(AshProjectionMatrix::id).toList())));
+            assertThat(merged.get(0).kind(), equalTo(AshProjectionMatrix.Kind.LEARNED));
+        }
+    }
+
     /** A writer configuration that writes a segment per commit, and merges only when forced to. */
     private static IndexWriterConfig segmentPerCommitConfig(KnnVectorsFormat format) {
         IndexWriterConfig iwc = newIndexWriterConfig();

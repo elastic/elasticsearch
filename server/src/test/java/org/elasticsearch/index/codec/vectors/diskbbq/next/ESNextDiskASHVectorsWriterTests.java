@@ -24,8 +24,8 @@ import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
 /**
- * Unit tests for the merge-time projection-matrix selection rules
- * ({@link ESNextDiskASHVectorsWriter#selectShareableCandidate} and
+ * Unit tests for the merge-time projection-matrix selection rules ({@link ESNextDiskASHVectorsWriter#inheritable},
+ * {@link ESNextDiskASHVectorsWriter#selectShareableCandidate} and
  * {@link ESNextDiskASHVectorsWriter#selectInheritanceCandidate}). They decide which input segment's matrix is reused
  * as-is, or else inherited (warm-started), in the merged segment.
  */
@@ -50,55 +50,28 @@ public class ESNextDiskASHVectorsWriterTests extends ESTestCase {
         return new AshProjectionMatrix.Header(originalDim, nDims, AshProjectionMatrix.Kind.SEEDED, UUID.randomUUID(), 0);
     }
 
-    /** The id of the projection matrix the selection inherits, or {@code null} if none. */
-    private static UUID selected(
-        int expectedDim,
-        int expectedProjectedDims,
-        List<ESNextDiskASHVectorsWriter.InheritanceCandidate> candidates
-    ) {
-        var selected = ESNextDiskASHVectorsWriter.selectInheritanceCandidate(expectedDim, expectedProjectedDims, candidates);
-        return selected == null ? null : selected.header().id();
+    public void testInheritableOnlyForLearnedMatricesOfTheExpectedShape() {
+        assertThat(ESNextDiskASHVectorsWriter.inheritable(learnedHeader(4, 2, learnedSample(2)), 4, 2), is(true));
+        // a seeded matrix is a random rotation, which a merge should not carry into the merged segment
+        assertThat(ESNextDiskASHVectorsWriter.inheritable(seededHeader(4, 2), 4, 2), is(false));
+        assertThat("dimension mismatch", ESNextDiskASHVectorsWriter.inheritable(learnedHeader(8, 2, learnedSample(2)), 4, 2), is(false));
+        assertThat(
+            "projected dimension mismatch",
+            ESNextDiskASHVectorsWriter.inheritable(learnedHeader(4, 3, learnedSample(3)), 4, 2),
+            is(false)
+        );
     }
 
     public void testReturnsNullWhenNoCandidates() {
-        assertThat(selected(4, 2, List.of()), nullValue());
+        assertThat(ESNextDiskASHVectorsWriter.selectInheritanceCandidate(List.of()), nullValue());
     }
 
     public void testPrefersLargestLearnedSegment() {
-        AshProjectionMatrix.Header small = learnedHeader(4, 2, learnedSample(2));
-        AshProjectionMatrix.Header large = learnedHeader(4, 2, learnedSample(2));
-        var candidates = List.of(candidate(small, 10), candidate(large, 100));
-        assertThat(selected(4, 2, candidates), equalTo(large.id()));
-    }
-
-    public void testSkipsSeededProjections() {
-        AshProjectionMatrix.Header largeSeeded = seededHeader(4, 2);
-        AshProjectionMatrix.Header smallLearned = learnedHeader(4, 2, learnedSample(2));
-        var candidates = List.of(
-            // The seeded one is bigger but must be skipped so a random projection is not inherited.
-            candidate(largeSeeded, 1000),
-            candidate(smallLearned, 10)
-        );
-        assertThat(selected(4, 2, candidates), equalTo(smallLearned.id()));
-    }
-
-    public void testReturnsNullWhenAllSeeded() {
-        var candidates = List.of(candidate(seededHeader(4, 2), 10), candidate(seededHeader(4, 2), 20));
-        assertThat(selected(4, 2, candidates), nullValue());
-    }
-
-    public void testSkipsDimensionMismatch() {
-        AshProjectionMatrix.Header wrongDim = learnedHeader(8, 2, learnedSample(2));
-        AshProjectionMatrix.Header rightDim = learnedHeader(4, 2, learnedSample(2));
-        var candidates = List.of(candidate(wrongDim, 1000), candidate(rightDim, 10));
-        assertThat(selected(4, 2, candidates), equalTo(rightDim.id()));
-    }
-
-    public void testSkipsProjectedDimensionMismatch() {
-        AshProjectionMatrix.Header wrongProjectedDims = learnedHeader(4, 3, learnedSample(3));
-        AshProjectionMatrix.Header rightProjectedDims = learnedHeader(4, 2, learnedSample(2));
-        var candidates = List.of(candidate(wrongProjectedDims, 1000), candidate(rightProjectedDims, 10));
-        assertThat(selected(4, 2, candidates), equalTo(rightProjectedDims.id()));
+        var small = candidate(learnedHeader(4, 2, learnedSample(2)), 10);
+        var large = candidate(learnedHeader(4, 2, learnedSample(2)), 100);
+        var candidates = new ArrayList<>(List.of(small, large));
+        Collections.shuffle(candidates, random());
+        assertThat(ESNextDiskASHVectorsWriter.selectInheritanceCandidate(candidates), sameInstance(large));
     }
 
     public void testInheritsProjectionOnlyWhenThereIsSomethingToInherit() {
@@ -116,16 +89,11 @@ public class ESNextDiskASHVectorsWriterTests extends ESTestCase {
         assertThat(ESNextDiskASHVectorsWriter.inheritsProjection(halfProjection, dims), is(true));
     }
 
-    public void testReturnsNullWhenAllDimensionMismatch() {
-        var candidates = List.of(candidate(learnedHeader(8, 2, learnedSample(2)), 10));
-        assertThat(selected(4, 2, candidates), nullValue());
-    }
-
     private static ESNextDiskASHVectorsWriter.InheritanceCandidate selectShareable(
         int requiredSampleSize,
         List<ESNextDiskASHVectorsWriter.InheritanceCandidate> candidates
     ) {
-        return ESNextDiskASHVectorsWriter.selectShareableCandidate(4, 2, requiredSampleSize, candidates);
+        return ESNextDiskASHVectorsWriter.selectShareableCandidate(requiredSampleSize, candidates);
     }
 
     public void testShareableSelectionReturnsNullWhenNoCandidates() {
@@ -157,17 +125,12 @@ public class ESNextDiskASHVectorsWriterTests extends ESTestCase {
         assertThat(selectShareable(100, List.of(second, first)), sameInstance(second));
     }
 
-    public void testShareableSelectionSkipsPartialSamplesSeededAndMismatchedShapes() {
-        var ineligible = List.of(
-            candidate(learnedHeader(4, 2, 99), 10),
-            candidate(seededHeader(4, 2), 10),
-            candidate(learnedHeader(8, 2, 100), 10),
-            candidate(learnedHeader(4, 3, 100), 10)
-        );
+    public void testShareableSelectionSkipsPartialSamples() {
+        var ineligible = List.of(candidate(learnedHeader(4, 2, 99), 10), candidate(learnedHeader(4, 2, randomIntBetween(4, 99)), 10));
         assertThat(selectShareable(100, ineligible), nullValue());
 
         // more vectors than all the ineligible inputs together
-        var eligible = candidate(learnedHeader(4, 2, 100), 41);
+        var eligible = candidate(learnedHeader(4, 2, 100), 21);
         var candidates = new ArrayList<>(ineligible);
         candidates.add(eligible);
         Collections.shuffle(candidates, random());

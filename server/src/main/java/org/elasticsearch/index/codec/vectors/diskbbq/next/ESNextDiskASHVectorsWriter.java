@@ -208,7 +208,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         IvfSegmentConfig ivfSegmentConfig
     ) throws IOException {
         // Start from the projection matrix of one of the segments being merged rather than learning W from scratch:
-        // reused as-is if it fits the merged vectors, or refined, see mergeProjectionSource.
+        // reused as-is if it fits the merged vectors, or warm-started from, see mergeProjectionSource.
         final AshPostingsListWriter.ProjectionSource projectionSource = mergeProjectionSource(fieldInfo, mergeState);
         return buildAndWriteAshPostingsLists(
             fieldInfo,
@@ -229,13 +229,18 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
      * Returns where the merged segment's projection matrix comes from: the matrix of one of the segments being merged,
      * or else training W from scratch. In order of preference:
      * <ul>
-     *     <li>a matrix learned from a full sample, reused as-is if it fits the merged vectors about as well as refining it
-     *     would, so that the merged segment shares W with the other segments that still use it, and otherwise replaced by
-     *     a W learned from the merged vectors, see {@link #selectShareableCandidate};</li>
+     *     <li>with dimensionality reduction, a matrix learned from a full sample, reused as-is if it fits the merged
+     *     vectors about as well as refining it would, so that the merged segment shares W with the other segments that
+     *     still use it, and otherwise replaced by a W learned from the merged vectors, see
+     *     {@link #selectShareableCandidate};</li>
      *     <li>otherwise a learned matrix to warm-start from, see {@link #selectInheritanceCandidate}.</li>
      * </ul>
-     * Any reader that is not an {@link ESNextDiskASHVectorsReader} (or has no matrix for the field) is skipped. Only the
-     * selected segment's matrix is read.
+     * Without dimensionality reduction, W is a rotation of the whole space, which retains all the energy whatever the data,
+     * so the fit check cannot tell whether it suits the merged vectors; merges always warm-start then, which fits the
+     * rotation to them.
+     * <p>
+     * Only the input segments with a matrix that can be inherited and with live vectors are considered, see
+     * {@link #inheritanceCandidates}, and only the selected segment's matrix is read.
      */
     private AshPostingsListWriter.ProjectionSource mergeProjectionSource(FieldInfo fieldInfo, MergeState mergeState) throws IOException {
         int originalDim = fieldInfo.getVectorDimension();
@@ -244,20 +249,28 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             return new AshPostingsListWriter.ProjectionSource.Train();
         }
         int nDims = config.projectedDims(originalDim);
-        List<InheritanceCandidate> candidates = inheritanceCandidates(fieldInfo, mergeState);
-        InheritanceCandidate shareable = selectShareableCandidate(originalDim, nDims, config.trainingFactor() * originalDim, candidates);
-        if (shareable != null) {
-            return new AshPostingsListWriter.ProjectionSource.ReuseIfFits(shareable.read());
+        List<InheritanceCandidate> candidates = inheritanceCandidates(fieldInfo, mergeState, nDims);
+        if (nDims < originalDim) {
+            InheritanceCandidate shareable = selectShareableCandidate(config.trainingFactor() * originalDim, candidates);
+            if (shareable != null) {
+                return new AshPostingsListWriter.ProjectionSource.ReuseIfFits(shareable.read());
+            }
         }
-        InheritanceCandidate warmStart = selectInheritanceCandidate(originalDim, nDims, candidates);
+        InheritanceCandidate warmStart = selectInheritanceCandidate(candidates);
         if (warmStart != null) {
             return new AshPostingsListWriter.ProjectionSource.WarmStart(warmStart.read());
         }
         return new AshPostingsListWriter.ProjectionSource.Train();
     }
 
-    /** Returns an {@link InheritanceCandidate} for each segment being merged with an ASH projection matrix for the field. */
-    private static List<InheritanceCandidate> inheritanceCandidates(FieldInfo fieldInfo, MergeState mergeState) throws IOException {
+    /**
+     * Returns an {@link InheritanceCandidate} for each segment being merged whose ASH projection matrix for the field can be
+     * inherited, see {@link #inheritable}, and that has live vectors for the field: a segment whose vectors are all
+     * deleted does not decide the merged segment's W. Readers that are not {@link ESNextDiskASHVectorsReader}s are
+     * skipped.
+     */
+    private static List<InheritanceCandidate> inheritanceCandidates(FieldInfo fieldInfo, MergeState mergeState, int nDims)
+        throws IOException {
         List<InheritanceCandidate> candidates = new ArrayList<>();
         for (int i = 0; i < mergeState.knnVectorsReaders.length; i++) {
             KnnVectorsReader reader = mergeState.knnVectorsReaders[i];
@@ -271,12 +284,15 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             FieldInfo inputFieldInfo = mergeState.fieldInfos[i].fieldInfo(fieldInfo.name);
             if (reader instanceof ESNextDiskASHVectorsReader ashReader && inputFieldInfo != null) {
                 AshProjectionMatrix.Header header = ashReader.getProjectionMatrixHeader(inputFieldInfo);
-                if (header == null) {
+                // filtered before counting live vectors, which takes a pass over the segment's vectors if it has deletes
+                if (header == null || inheritable(header, fieldInfo.getVectorDimension(), nDims) == false) {
                     continue;
                 }
                 // the input's live vectors, so that a W is preferred by the vectors that still use it, not by deleted ones
                 long size = CalibrationUtils.liveVectorCount(fieldInfo, mergeState, i);
-                candidates.add(new InheritanceCandidate(header, size, ashReader, inputFieldInfo));
+                if (size > 0) {
+                    candidates.add(new InheritanceCandidate(header, size, ashReader, inputFieldInfo));
+                }
             }
         }
         return candidates;
@@ -306,29 +322,41 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
     }
 
     /**
+     * Returns whether a merge can inherit, reuse or warm-start from, an input segment's projection matrix with the given
+     * header: a learned matrix that projects {@code expectedDim} dimensions to {@code expectedProjectedDims}. A seeded
+     * matrix, as transient flush segments have, is a random rotation, which a merge should not carry into the merged
+     * segment.
+     * <p>
+     * A shape mismatch is a valid situation rather than an error: the projected dimensions follow from the vector
+     * dimension and the configuration, and segments written with another configuration can meet in a merge, such
+     * as segments from snapshot builds before projected dimensions were derived from the vector dimension, or from a
+     * fixed {@link IvfSegmentConfig.AshConfig}. Such a merge trains a new projection instead.
+     */
+    static boolean inheritable(AshProjectionMatrix.Header header, int expectedDim, int expectedProjectedDims) {
+        return header.kind() == AshProjectionMatrix.Kind.LEARNED && header.hasShape(expectedDim, expectedProjectedDims);
+    }
+
+    /**
      * Selects the input segment whose projection matrix a merge reuses as-is, or {@code null} if none qualifies: a matrix
-     * of the expected shape, learned from at least {@code requiredSampleSize} vectors, as many as the merge would sample
-     * to learn W itself (see {@link AshProjectionMatrix.Header#learnedFromAtLeast}). Candidates with the same id hold the
-     * same W, so the matrix used by the most live vectors among the segments being merged, summed over the candidates
-     * sharing its id, is selected; ties go to the matrix that comes first among the candidates. Whether the merge then
-     * keeps it depends on how well it fits the merged vectors, which only the merge can tell, see
+     * learned from at least {@code requiredSampleSize} vectors, as many as the merge would sample to learn W itself (see
+     * {@link AshProjectionMatrix.Header#learnedFromAtLeast}). Candidates with the same id hold the same W, so the matrix
+     * used by the most live vectors among the segments being merged, summed over the candidates sharing its id, is
+     * selected; ties go to the matrix that comes first among the candidates. Whether the merge then keeps it depends on
+     * how well it fits the merged vectors, which only the merge can tell, see
      * {@link AshPostingsListWriter.ProjectionSource.ReuseIfFits}.
      * <p>
      * {@code requiredSampleSize} follows from the merge training factor, while a flushed segment's sample follows from the
      * flush training factor. Both default to the same value; were the merge factor configured above the flush factor,
      * flushed segments' matrices would never qualify.
+     *
+     * @param candidates the {@link #inheritanceCandidates}
      */
-    static InheritanceCandidate selectShareableCandidate(
-        int expectedDim,
-        int expectedProjectedDims,
-        int requiredSampleSize,
-        List<InheritanceCandidate> candidates
-    ) {
+    static InheritanceCandidate selectShareableCandidate(int requiredSampleSize, List<InheritanceCandidate> candidates) {
         record SharedMatrix(InheritanceCandidate first, long vectors) {}
         Map<UUID, SharedMatrix> byId = new LinkedHashMap<>();
         for (InheritanceCandidate candidate : candidates) {
             AshProjectionMatrix.Header header = candidate.header();
-            if (header.hasShape(expectedDim, expectedProjectedDims) && header.learnedFromAtLeast(requiredSampleSize)) {
+            if (header.learnedFromAtLeast(requiredSampleSize)) {
                 byId.merge(
                     header.id(),
                     new SharedMatrix(candidate, candidate.size()),
@@ -346,28 +374,15 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
     }
 
     /**
-     * Selects the input segment whose projection matrix to inherit at merge from the given candidates, or {@code null}
-     * if none is suitable. Prefers the candidate from the segment with the most vectors so W is seeded
-     * from the best-trained source. Skips random (non-learned) projections from transient flush segments
-     * — inheriting a random rotation would carry it into the merged segment — and skips matrices whose
-     * shape does not match {@code expectedDim} and {@code expectedProjectedDims}.
-     * <p>
-     * A shape mismatch is a valid situation rather than an error: the projected dimensions follow from the vector
-     * dimension and the configuration, and segments written with another configuration can meet in a merge, such
-     * as segments from snapshot builds before projected dimensions were derived from the vector dimension, or from a
-     * fixed {@link IvfSegmentConfig.AshConfig}. Such a merge trains a new projection instead.
+     * Selects the input segment whose projection matrix to warm-start from at merge, or {@code null} if there are no
+     * candidates. Prefers the candidate from the segment with the most live vectors so W is seeded from the best-trained
+     * source.
+     *
+     * @param candidates the {@link #inheritanceCandidates}
      */
-    static InheritanceCandidate selectInheritanceCandidate(
-        int expectedDim,
-        int expectedProjectedDims,
-        List<InheritanceCandidate> candidates
-    ) {
+    static InheritanceCandidate selectInheritanceCandidate(List<InheritanceCandidate> candidates) {
         InheritanceCandidate best = null;
         for (InheritanceCandidate candidate : candidates) {
-            AshProjectionMatrix.Header header = candidate.header();
-            if (header.kind() != AshProjectionMatrix.Kind.LEARNED || header.hasShape(expectedDim, expectedProjectedDims) == false) {
-                continue;
-            }
             if (best == null || candidate.size() > best.size()) {
                 best = candidate;
             }

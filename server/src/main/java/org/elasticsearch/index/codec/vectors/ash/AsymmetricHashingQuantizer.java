@@ -390,7 +390,7 @@ public final class AsymmetricHashingQuantizer {
             return unchangedProjection(candidate);
         }
         int nDims = nDims(originalDim);
-        double candidateEnergy = AshUtils.retainedEnergy(refinement.secondMoment(), candidate.wT(), originalDim, nDims, executor);
+        double candidateEnergy = refinement.inheritedEnergy();
         double refinedEnergy = AshUtils.retainedEnergy(refinement.secondMoment(), refinement.refinedT(), originalDim, nDims, executor);
         boolean fits = candidateEnergy >= (1 - tolerance) * refinedEnergy;
         logger.debug(
@@ -407,10 +407,10 @@ public final class AsymmetricHashingQuantizer {
     }
 
     /**
-     * The second-moment matrix of a segment's training sample, and the subspace refined against it from an inherited
-     * matrix's.
+     * The second-moment matrix of a segment's training sample, the subspace refined against it from an inherited matrix's,
+     * and the energy of the matrix that the inherited subspace retains.
      */
-    private record Refinement(float[] secondMoment, float[] refinedT, int trainingSize) {}
+    private record Refinement(float[] secondMoment, float[] refinedT, double inheritedEnergy, int trainingSize) {}
 
     /**
      * Refines {@code inherited}'s subspace against the second-moment matrix of the segment's training sample, or returns
@@ -444,8 +444,8 @@ public final class AsymmetricHashingQuantizer {
             return null;
         }
         // refineSubspace overwrites its starting basis, and the inherited matrix stays in use by its segment
-        float[] refinedT = AshUtils.refineSubspace(secondMoment, originalDim, nDims, inherited.wT().clone(), refineIterations, executor);
-        return new Refinement(secondMoment, refinedT, trainingSize);
+        var refined = AshUtils.refineSubspace(secondMoment, originalDim, nDims, inherited.wT().clone(), refineIterations, executor);
+        return new Refinement(secondMoment, refined.basisT(), refined.startingEnergy(), trainingSize);
     }
 
     /** The warm-started projection: the refined subspace, rotated, as a new matrix. */

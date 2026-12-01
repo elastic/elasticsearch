@@ -305,7 +305,7 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
         float[] start = AshUtils.randomGaussians(random(), k * n);
         AshUtils.orthonormalizeRows(start, n, k, executor());
 
-        float[] refined = AshUtils.refineSubspace(c, n, k, start, 1, executor());
+        float[] refined = AshUtils.refineSubspace(c, n, k, start, 1, executor()).basisT();
 
         assertOrthonormalRows(refined, k, n, 1e-4f);
     }
@@ -848,6 +848,9 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             }
         }
         assertThat(AshUtils.retainedEnergy(secondMoment, basisT, n, k, executor()), closeTo(expected, 1e-3 * expected));
+        // refining reports the energy of the basis it starts from, before refining it
+        var refined = AshUtils.refineSubspace(secondMoment, n, k, basisT.clone(), randomIntBetween(1, 4), executor());
+        assertThat(refined.startingEnergy(), closeTo(expected, 1e-3 * expected));
     }
 
     public void testReuseIfFitsKeepsAProjectionOfTheSameDistribution() throws IOException {

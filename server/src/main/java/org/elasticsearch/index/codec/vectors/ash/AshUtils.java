@@ -239,8 +239,17 @@ final class AshUtils {
     public static float[] dominantSubspace(float[] c, int n, int k, long seed, TaskExecutor executor) {
         float[] bT = randomGaussians(new Random(seed), n * k);
         orthonormalizeRows(bT, n, k, executor);
-        return refineSubspace(c, n, k, bT, MAX_MULTIPLIES, executor);
+        return refineSubspace(c, n, k, bT, MAX_MULTIPLIES, executor).basisT();
     }
+
+    /**
+     * The result of {@link #refineSubspace}: the refined basis, and the energy {@code tr(B^T C B)} that the starting basis
+     * retains, which the first multiplication gives for free, for callers that compare the two.
+     *
+     * @param basisT         the refined basis, row-major {@code (k x n)}, one orthonormal vector per row
+     * @param startingEnergy the energy the starting basis retains, not normalized by {@code tr(C)}
+     */
+    public record RefinedSubspace(float[] basisT, double startingEnergy) {}
 
     /**
      * Subspace (block power) iteration: {@code B <- orth(C^s B)}. All k vectors advance at once, so the cost is
@@ -259,21 +268,25 @@ final class AshUtils {
      * @param n             the matrix dimension
      * @param k             the size of the subspace
      * @param bT            the starting orthonormal basis, row-major {@code (k x n)}. Overwritten with the result
-     * @param maxMultiplies the most multiplications by {@code c} to perform
-     * @return {@code bT}, refined, and orthonormal; or {@code bT} as it was given if the matrix has no energy
+     * @param maxMultiplies the most multiplications by {@code c} to perform, at least one
+     * @return {@code bT}, refined, and orthonormal, or as it was given if the matrix has no energy; and the energy that
+     *         {@code bT} as given retains
      */
-    public static float[] refineSubspace(float[] c, int n, int k, float[] bT, int maxMultiplies, TaskExecutor executor) {
+    public static RefinedSubspace refineSubspace(float[] c, int n, int k, float[] bT, int maxMultiplies, TaskExecutor executor) {
         assert c.length == n * n;
         assert bT.length == n * k;
+        assert maxMultiplies > 0 : "the starting energy comes from the first multiplication";
         double trace = 0;
         for (int i = 0; i < n; i++) {
             trace += c[i * n + i];
         }
         if (trace <= 0) {
-            return bT; // the matrix is zero, so every subspace captures the same (no) energy and there is nothing to refine
+            // the matrix is zero, so every subspace captures the same (no) energy and there is nothing to refine
+            return new RefinedSubspace(bT, 0);
         }
         float[] b = new float[n * k];
         float[] cb = new float[n * k];
+        double startingEnergy = Double.NaN;
         double previousEnergy = Double.NEGATIVE_INFINITY;
         int multiplies = 0;
         while (multiplies < maxMultiplies) {
@@ -281,7 +294,11 @@ final class AshUtils {
             ESVectorUtil.matrixMultiply(c, b, n, n, k, cb, executor);   // C @ B (n x k)
             multiplies++;
 
-            double energy = capturedEnergy(b, cb, n, k) / trace;
+            double captured = capturedEnergy(b, cb, n, k);
+            if (multiplies == 1) {
+                startingEnergy = captured;
+            }
+            double energy = captured / trace;
             if (energy - previousEnergy < ENERGY_GAIN_TOLERANCE) {
                 break; // bT is orthonormal, and the last cycle did not improve it enough to matter
             }
@@ -297,7 +314,7 @@ final class AshUtils {
             ESVectorUtil.transposeMatrix(cb, n, k, bT);
             orthonormalizeRows(bT, n, k, executor);
         }
-        return bT;
+        return new RefinedSubspace(bT, startingEnergy);
     }
 
     /**

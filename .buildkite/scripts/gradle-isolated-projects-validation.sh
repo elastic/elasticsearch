@@ -9,10 +9,11 @@ readonly WORKSPACE_DIR="${WORKSPACE:-$REPO_ROOT}"
 # Lower this baseline as isolated-projects issues are fixed. The target is zero.
 # Gradle 9.9 reports these problems under the "Gradle:Isolated Projects:" problem
 # group; older Gradle versions used "validation:configuration-cache:". Both prefixes
-# are matched below so the count keeps working across versions. Measured 493
-# violations on Gradle 9.9; the ceiling adds headroom for CI-specific setups (extra
-# init scripts, agents, environment) that can surface a few more.
-readonly DEFAULT_MAX_ISOLATED_PROJECTS_VIOLATIONS=550
+# are matched below so the count keeps working across versions. Measured 1238
+# violations on the 9.4 branch with Gradle 9.9 (main has more fixes applied); the
+# ceiling adds headroom for CI-specific setups (extra init scripts, agents,
+# environment) that can surface a few more.
+readonly DEFAULT_MAX_ISOLATED_PROJECTS_VIOLATIONS=1300
 readonly MAX_ISOLATED_PROJECTS_VIOLATIONS="${GRADLE_ISOLATED_PROJECTS_MAX_VIOLATIONS:-$DEFAULT_MAX_ISOLATED_PROJECTS_VIOLATIONS}"
 readonly REPORT_ARTIFACT_PATH="build/problems-status.json"
 readonly REPORT_FILE="$WORKSPACE_DIR/$REPORT_ARTIFACT_PATH"

@@ -130,19 +130,7 @@ public class GzipPageInflaterTests extends ESTestCase {
         byte[] gz = concat(gzip(data), headerOnly);
         // No GZIPInputStream oracle: JDK 21 and JDK 25 disagree on this input (see class Javadoc).
         assertArrayEquals(data, inflateViaFastPath(gz, data.length));
-
-        byte[] oversized = new byte[data.length + between(1, 32)];
-        Arrays.fill(oversized, (byte) 0x5A);
-        Inflater inflater = new Inflater(true);
-        try {
-            GzipPageInflater.inflate(inflater, BytesInput.from(gz), oversized, data.length);
-        } finally {
-            inflater.end();
-        }
-        assertArrayEquals(data, Arrays.copyOf(oversized, data.length));
-        for (int i = data.length; i < oversized.length; i++) {
-            assertEquals((byte) 0x5A, oversized[i]);
-        }
+        assertInflatesIntoOversizedDest(gz, data);
     }
 
     public void testPartialHeaderSuffixAfterCompleteMemberIsEos() throws IOException {
@@ -260,18 +248,22 @@ public class GzipPageInflaterTests extends ESTestCase {
         byte[] viaFast = inflateViaFastPath(gz, destLen);
         assertArrayEquals(viaStream, viaFast);
         if (destLen > 0) {
-            byte[] oversized = new byte[destLen + between(1, 32)];
-            Arrays.fill(oversized, (byte) 0x5A);
-            Inflater inflater = new Inflater(true);
-            try {
-                GzipPageInflater.inflate(inflater, BytesInput.from(gz), oversized, destLen);
-            } finally {
-                inflater.end();
-            }
-            assertArrayEquals(viaStream, Arrays.copyOf(oversized, destLen));
-            for (int i = destLen; i < oversized.length; i++) {
-                assertEquals((byte) 0x5A, oversized[i]);
-            }
+            assertInflatesIntoOversizedDest(gz, viaStream);
+        }
+    }
+
+    private void assertInflatesIntoOversizedDest(byte[] gz, byte[] expected) throws IOException {
+        byte[] oversized = new byte[expected.length + between(1, 32)];
+        Arrays.fill(oversized, (byte) 0x5A);
+        Inflater inflater = new Inflater(true);
+        try {
+            GzipPageInflater.inflate(inflater, BytesInput.from(gz), oversized, expected.length);
+        } finally {
+            inflater.end();
+        }
+        assertArrayEquals(expected, Arrays.copyOf(oversized, expected.length));
+        for (int i = expected.length; i < oversized.length; i++) {
+            assertEquals((byte) 0x5A, oversized[i]);
         }
     }
 

@@ -26,9 +26,9 @@ import org.elasticsearch.action.datastreams.DeleteDataStreamAction;
 import org.elasticsearch.action.datastreams.UpdateDataStreamSettingsAction;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.search.SearchRequestBuilder;
+import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.cluster.metadata.ComponentTemplate;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
-import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.settings.Settings;
@@ -159,9 +159,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
     }
 
     private SearchRequestBuilder searchSlice(String target, String slice) {
-        SearchRequestBuilder search = prepareSearch(target);
-        search.request().searchSlice(slice);
-        return search;
+        return searchSliceOn(slice, target);
     }
 
     private SearchRequestBuilder searchSliceOn(String slice, String... targets) {
@@ -170,7 +168,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         return search;
     }
 
-    private static Set<String> values(org.elasticsearch.action.search.SearchResponse response) {
+    private static Set<String> values(SearchResponse response) {
         Set<String> values = new HashSet<>();
         for (SearchHit hit : response.getHits().getHits()) {
             values.add((String) hit.getSourceAsMap().get("value"));
@@ -196,7 +194,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         assertThat(a.getResult(), equalTo(DocWriteResponse.Result.CREATED));
         assertThat(b.getResult(), equalTo(DocWriteResponse.Result.CREATED));
         assertThat("responses report the plain id", a.getId(), equalTo("1"));
-        assertThat(a.getIndex(), equalTo(DataStream.getDefaultBackingIndexName("slice-ds", 1)));
+        assertThat(a.getIndex(), equalTo(getDataStreamBackingIndexNames("slice-ds").get(0)));
         refresh("slice-ds");
 
         assertResponse(searchSlice("slice-ds", "a"), response -> {
@@ -273,7 +271,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         client().index(createRequest("slice-ds", "b", null, "gen1-b")).actionGet();
         rollover("slice-ds");
         DocWriteResponse gen2 = client().index(createRequest("slice-ds", "a", null, "gen2-a")).actionGet();
-        assertThat(gen2.getIndex(), equalTo(DataStream.getDefaultBackingIndexName("slice-ds", 2)));
+        assertThat(gen2.getIndex(), equalTo(getDataStreamBackingIndexNames("slice-ds").get(1)));
         client().index(createRequest("slice-ds", "c", null, "gen2-c")).actionGet();
         refresh("slice-ds");
 
@@ -291,7 +289,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         putTemplate("slice-ds*", true, true);
         createDataStream("slice-ds");
 
-        Exception e = expectThrows(Exception.class, () -> putTemplate("slice-ds*", false, true));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> putTemplate("slice-ds*", false, true));
         assertThat(ExceptionsHelper.stackTrace(e), containsString("composable template [slice-template]"));
         assertThat(ExceptionsHelper.stackTrace(e), containsString("would change [index.slice.enabled] to [false] for data streams"));
         assertThat(ExceptionsHelper.stackTrace(e), containsString("slice-ds"));
@@ -308,12 +306,15 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         putTemplate("winner", "slice-ds*", 200L, true, true, Settings.EMPTY);
         createDataStream("slice-ds");
 
-        Exception update = expectThrows(Exception.class, () -> putTemplate("winner", "other-ds*", 200L, true, true, Settings.EMPTY));
+        IllegalArgumentException update = expectThrows(
+            IllegalArgumentException.class,
+            () -> putTemplate("winner", "other-ds*", 200L, true, true, Settings.EMPTY)
+        );
         assertThat(ExceptionsHelper.stackTrace(update), containsString("composable template [winner]"));
         assertThat(ExceptionsHelper.stackTrace(update), containsString("would change [index.slice.enabled] to [false]"));
 
-        Exception delete = expectThrows(
-            Exception.class,
+        IllegalArgumentException delete = expectThrows(
+            IllegalArgumentException.class,
             client().execute(
                 TransportDeleteComposableIndexTemplateAction.TYPE,
                 new TransportDeleteComposableIndexTemplateAction.Request("winner")
@@ -349,7 +350,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         assertAcked(client().execute(TransportPutComposableIndexTemplateAction.TYPE, request).actionGet());
         createDataStream("slice-ds");
 
-        Exception e = expectThrows(Exception.class, () -> putComponentTemplate("slice-component", false));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> putComponentTemplate("slice-component", false));
         assertThat(ExceptionsHelper.stackTrace(e), containsString("component template [slice-component]"));
         assertThat(ExceptionsHelper.stackTrace(e), containsString("would change [index.slice.enabled] to [false] for data streams"));
     }
@@ -372,8 +373,8 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         assertAcked(client().execute(TransportPutComposableIndexTemplateAction.TYPE, request).actionGet());
         createDataStream("slice-ds");
 
-        Exception e = expectThrows(
-            Exception.class,
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
             client().execute(
                 TransportDeleteComponentTemplateAction.TYPE,
                 new TransportDeleteComponentTemplateAction.Request("slice-component")
@@ -464,15 +465,10 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         rollover("slice-ds");
         client().index(createRequest("slice-ds", "a", null, "gen2-a")).actionGet();
         refresh("slice-ds");
+        List<String> backingIndices = getDataStreamBackingIndexNames("slice-ds");
 
-        assertResponse(
-            searchSlice(DataStream.getDefaultBackingIndexName("slice-ds", 1), "a"),
-            r -> assertThat(values(r), equalTo(Set.of("gen1-a")))
-        );
-        assertResponse(
-            searchSlice(DataStream.getDefaultBackingIndexName("slice-ds", 2), "a"),
-            r -> assertThat(values(r), equalTo(Set.of("gen2-a")))
-        );
+        assertResponse(searchSlice(backingIndices.get(0), "a"), r -> assertThat(values(r), equalTo(Set.of("gen1-a"))));
+        assertResponse(searchSlice(backingIndices.get(1), "a"), r -> assertThat(values(r), equalTo(Set.of("gen2-a"))));
     }
 
     /**

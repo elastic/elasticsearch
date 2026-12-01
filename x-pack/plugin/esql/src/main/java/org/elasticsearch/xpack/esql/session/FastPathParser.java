@@ -103,6 +103,16 @@ public final class FastPathParser {
             return fields;
         }
 
+        /** Whether the WHERE of the query has a predicate on {@code field}. */
+        public boolean filtersOn(String field) {
+            if (where == null) {
+                return false;
+            }
+            Set<String> fields = new LinkedHashSet<>();
+            collect(where, fields);
+            return fields.contains(field);
+        }
+
         private static void collect(Cond cond, Set<String> into) {
             switch (cond) {
                 case Cmp c -> into.add(c.field());

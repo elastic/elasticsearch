@@ -788,6 +788,12 @@ public class EsqlSession {
             fallback.run();
             return;
         }
+        if (fastQuery.filtersOn(MetadataAttribute.TIMESTAMP_FIELD)) {
+            // The full pipeline resolves the indices of such a query with the time range of the filter, which can leave indices
+            // and the fields only they map out of the result, and reports the range (see QueryTimeRangeExtractor).
+            fallback.run();
+            return;
+        }
         Integer limit = fastQuery.limit();
         if (limit == null) {
             limit = analyzerSettings.resultTruncationDefaultSize();
@@ -927,6 +933,9 @@ public class EsqlSession {
         profile.setUnmappedResolution(UnmappedResolution.DEFAULT);
         request.setResolvedSettings(resolved);
         gatherFastPathTelemetry(fastQuery, physicalPlan, resolved);
+        // A fast path query reads one index pattern with FROM. Its requested time range stays unset: the request has no
+        // filter and the query none on @timestamp.
+        planTelemetry.sourceCommand(QuerySourceCommand.FROM);
         // Registers the local cluster the way the full pipeline does before field caps (the parser rejects remote patterns).
         EsqlCCSUtils.initCrossClusterState(
             indicesExpressionGrouper,

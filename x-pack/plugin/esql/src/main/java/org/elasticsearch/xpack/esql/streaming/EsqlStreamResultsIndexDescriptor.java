@@ -47,6 +47,7 @@ public final class EsqlStreamResultsIndexDescriptor {
     public static final String STREAM_WARNINGS = "stream_warnings";
     public static final String STREAM_COLUMNS = "stream_columns";
     public static final String STREAM_TASK = "stream_task";
+    public static final String STREAM_ZONE_ID = "stream_zone_id";
     public static final String STREAM_EXPIRATION_TIME_FIELD = "stream_expiration_time";
     public static final String STREAM_STATUS = "stream_status";
     public static final String STREAM_TOTAL_PAGES = "stream_pages";
@@ -61,7 +62,7 @@ public final class EsqlStreamResultsIndexDescriptor {
     public static final String PAGE_TRANSPORT_VERSION_FIELD = "transport_version";
     public static final String PAGE_FIELD = "page";
 
-    private static final int MAPPINGS_VERSION = 0;
+    private static final int MAPPINGS_VERSION = 1;
 
     /**
      * Spreads the writes of concurrent results over nodes.
@@ -118,6 +119,11 @@ public final class EsqlStreamResultsIndexDescriptor {
                 .endObject()
                 .startObject(STREAM_TASK)
                 .field("type", "keyword")
+                .field("multi_value", false)
+                .endObject()
+                .startObject(STREAM_ZONE_ID)
+                .field("type", "keyword")
+                .field("index", false)
                 .field("multi_value", false)
                 .endObject()
                 .startObject(STREAM_EXPIRATION_TIME_FIELD)

@@ -56,7 +56,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
@@ -180,8 +179,8 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
      * </ul>
      */
     private final Map<ShardId, ShardMemoryMetrics> shardMemoryMetrics = new ConcurrentHashMap<>();
-    private final AtomicReference<IndexingOperationsMemoryRequirements> indexingOperationsHeapMemoryRequirementsRef =
-        new AtomicReference<>();
+    private final ExpiringLongValue indexingOperationsHeapMemoryRequirements = new ExpiringLongValue();
+    private final ExpiringLongValue largestIndexingOperation = new ExpiringLongValue();
 
     private final LongSupplier relativeTimeInNanosSupplier;
     private volatile boolean indexingOperationsMemoryMetricsEnabled;
@@ -354,13 +353,14 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
         if (indexingOperationsMemoryMetricsEnabled == false) {
             return 0;
         }
-        var indexingHeapMemoryRequirements = indexingOperationsHeapMemoryRequirementsRef.get();
-        if (indexingHeapMemoryRequirements == null || indexingHeapMemoryRequirements.validUntil() < relativeTimeInNanos()) {
-            // Try to clear the memory once the results are stale
-            indexingOperationsHeapMemoryRequirementsRef.compareAndSet(indexingHeapMemoryRequirements, null);
+        return indexingOperationsHeapMemoryRequirements.valueIfValid(relativeTimeInNanos(), 0L);
+    }
+
+    public long largestRecentIndexingOpSize() {
+        if (indexingOperationsMemoryMetricsEnabled == false) {
             return 0;
         }
-        return indexingHeapMemoryRequirements.minimumRequiredHeapInBytes();
+        return largestIndexingOperation.valueIfValid(relativeTimeInNanos(), 0L);
     }
 
     public long mergeMemoryEstimation() {
@@ -462,17 +462,10 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
 
     public void updateIndexingOperationsHeapMemoryRequirements(long indexingHeapMemoryRequirements) {
         long nowInNanos = relativeTimeInNanosSupplier.getAsLong();
-        indexingOperationsHeapMemoryRequirementsRef.accumulateAndGet(
-            new IndexingOperationsMemoryRequirements(
-                indexingHeapMemoryRequirements,
-                nowInNanos + indexingOperationsMemoryMetricsValidityDuration.nanos()
-            ),
-            (existing, proposed) -> {
-                if (existing == null || existing.validUntil() < nowInNanos) {
-                    return proposed;
-                }
-                return existing.compareTo(proposed) >= 0 ? existing : proposed;
-            }
+        indexingOperationsHeapMemoryRequirements.update(
+            indexingHeapMemoryRequirements,
+            nowInNanos,
+            indexingOperationsMemoryMetricsValidityDuration.nanos()
         );
     }
 
@@ -494,6 +487,15 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
     }
 
     /**
+     * Record the largest raw indexing operation size published by a data node. The maximum is kept until
+     * {@link #INDEXING_OPERATIONS_MEMORY_REQUIREMENTS_VALIDITY_SETTING} elapses
+     */
+    public void updateLargestIndexingOperationSize(long operationSizeInBytes) {
+        long nowInNanos = relativeTimeInNanosSupplier.getAsLong();
+        largestIndexingOperation.update(operationSizeInBytes, nowInNanos, indexingOperationsMemoryMetricsValidityDuration.nanos());
+    }
+
+    /**
      * Update our map of {@link ShardMemoryMetrics} to represent the new cluster state. This includes:
      *
      * <ul>
@@ -512,7 +514,8 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
     public void clusterChanged(ClusterChangedEvent event) {
         if (event.localNodeMaster() == false || event.state().blocks().hasGlobalBlock(GatewayService.STATE_NOT_RECOVERED_BLOCK)) {
             shardMemoryMetrics.clear();
-            indexingOperationsHeapMemoryRequirementsRef.set(null);
+            indexingOperationsHeapMemoryRequirements.clear();
+            largestIndexingOperation.clear();
             maxShardMergeMemoryEstimatePerNode.clear();
             initialized = false;
             // Set the cluster state to unknown so we don't ignore valid updates that arrive during our next promotion
@@ -642,11 +645,11 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
      * or {@code null} if they are expired or not set.
      */
     public IndexingOperationsMemoryRequirements getValidIndexingOperationsHeapMemoryRequirements() {
-        var reqs = indexingOperationsHeapMemoryRequirementsRef.get();
-        if (reqs == null || reqs.validUntil() < relativeTimeInNanos()) {
+        var sample = indexingOperationsHeapMemoryRequirements.sampleIfValid(relativeTimeInNanos());
+        if (sample == null) {
             return null;
         }
-        return reqs;
+        return new IndexingOperationsMemoryRequirements(sample.value(), sample.validUntil());
     }
 
     /**

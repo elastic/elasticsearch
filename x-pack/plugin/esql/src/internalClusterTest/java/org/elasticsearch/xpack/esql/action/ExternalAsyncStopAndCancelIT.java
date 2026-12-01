@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.apache.lucene.util.Constants;
 import org.elasticsearch.Build;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
@@ -14,6 +15,8 @@ import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksReque
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.TransportCancelTasksAction;
 import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksResponse;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.compute.operator.DriverStatus;
+import org.elasticsearch.compute.operator.DriverTaskRunner;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.plugins.ExtensiblePlugin;
 import org.elasticsearch.plugins.Plugin;
@@ -60,6 +63,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.singleValue;
 import static org.elasticsearch.xpack.esql.action.EsqlAsyncTestUtils.deleteAsyncId;
 import static org.elasticsearch.xpack.esql.action.EsqlAsyncTestUtils.startAsyncQueryWithPragmas;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.EXTERNAL_COMMAND;
@@ -714,6 +719,8 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
 
             TaskId esqlTaskId = findEsqlTask(marker);
             assertThat("the EsqlQueryAction task must be cancellable while the source is still trickling", esqlTaskId, notNullValue());
+            // Driver time is published at status updates, and a cancelled driver loses the time since its last one.
+            assertBusy(() -> assertThat(publishedDriverNanos(esqlTaskId), greaterThan(0L)), 30, TimeUnit.SECONDS);
 
             // setWaitForCompletion(true): cancel does not return until the task is dead. That gives us a deterministic
             // ordering — when cancel returns, the queryFuture has already failed (or is about to fail) with the cancel
@@ -743,7 +750,9 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
             );
             assertThat("the cancelled query is metered once, as cancelled", meteredOutcomes, equalTo(List.of(Outcome.CANCELLED)));
             assertThat(lastMeteredMetrics.get(QueryMetricsListener.PLANNING_NANOS), greaterThan(0L));
-            assertThat(lastMeteredMetrics.get(QueryMetricsListener.PLANNING_CPU_NANOS), greaterThan(0L));
+            if (Constants.WINDOWS == false) { // thread CPU time advances in ~15.6 ms ticks on Windows
+                assertThat(lastMeteredMetrics.get(QueryMetricsListener.PLANNING_CPU_NANOS), greaterThan(0L));
+            }
             assertThat(
                 "what the source read before the cancellation is reported",
                 lastMeteredMetrics.get(QueryMetricsListener.READ_NANOS),
@@ -930,6 +939,19 @@ public class ExternalAsyncStopAndCancelIT extends AbstractEsqlIntegTestCase {
             Thread.sleep(50);
         }
         return null;
+    }
+
+    /** The driver time that the one driver of {@code queryTask} has published so far. */
+    private long publishedDriverNanos(TaskId queryTask) {
+        List<TaskInfo> drivers = client().admin()
+            .cluster()
+            .prepareListTasks()
+            .setActions(DriverTaskRunner.ACTION_NAME)
+            .setTargetParentTaskId(queryTask)
+            .setDetailed(true)
+            .get()
+            .getTasks();
+        return as(singleValue("the driver tasks of the query", drivers).status(), DriverStatus.class).driverNanos();
     }
 
     /** Returns true if the cluster's task registry currently lists the given task id. Used by the async tests to

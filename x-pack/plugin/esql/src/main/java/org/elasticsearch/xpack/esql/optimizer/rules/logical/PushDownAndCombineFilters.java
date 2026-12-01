@@ -38,6 +38,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 
 import java.util.ArrayList;
@@ -183,9 +184,9 @@ public final class PushDownAndCombineFilters extends OptimizerRules.Parameterize
 
     private static LogicalPlan pushDownPastJoin(Filter filter, Join join, FoldContext foldCtx) {
         LogicalPlan plan = filter;
-        // pushdown only through LEFT joins
+        // pushdown only through LEFT joins and INNER joins on a subquery
         // TODO: generalize this for other join types
-        if (join.config().type() == JoinTypes.LEFT) {
+        if (join.config().type() == JoinTypes.LEFT || (join instanceof SubqueryJoin && join.config().type() == JoinTypes.INNER)) {
             LogicalPlan left = join.left();
             LogicalPlan right = join.right();
             var conjunctions = Predicates.splitAnd(filter.condition());

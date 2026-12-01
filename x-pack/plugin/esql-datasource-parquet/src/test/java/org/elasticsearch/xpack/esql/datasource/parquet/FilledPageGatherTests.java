@@ -435,6 +435,35 @@ public class FilledPageGatherTests extends ESTestCase {
         assertTrue(dictionary.isReleased());
     }
 
+    /** A single ordinal run sparse over its dictionary is copied, not handed over with the dictionary. */
+    public void testSingleSparseOrdinalRunIsCopied() {
+        String[] entries = new String[64];
+        for (int i = 0; i < entries.length; i++) {
+            entries[i] = "v" + i;
+        }
+        BytesRefVector dictionary = dictionary(entries);
+        Block run = ordinals(dictionary, 5, 9, 11);
+        Block result = FilledPageGather.gatherColumn(List.of(runsWindow(run)), 0, 3, blockFactory);
+        assertNull(((BytesRefBlock) result).asOrdinals());
+        assertStrings(result, "v5", "v9", "v11");
+        assertTrue(run.isReleased());
+        assertTrue(dictionary.isReleased());
+        result.close();
+    }
+
+    /** The density gate counts non-null values: dense by positions, sparse by values, so values are copied. */
+    public void testNullPositionsDoNotCountTowardsDensity() {
+        BytesRefVector dictionary = dictionary("a", "b", "c", "d", "e", "f");
+        dictionary.incRef();
+        Block[] runs = { ordinals(dictionary, 0, 1, 2), blockFactory.newConstantNullBlock(6), ordinals(dictionary, 3, 4, 5) };
+        Block result = FilledPageGather.gatherColumn(List.of(runsWindow(runs)), 0, 12, blockFactory);
+        assertNull("6 values over 6 entries is sparse", ((BytesRefBlock) result).asOrdinals());
+        assertThat(result.getPositionCount(), equalTo(12));
+        assertTrue(result.isNull(3) && result.isNull(8));
+        result.close();
+        assertTrue(dictionary.isReleased());
+    }
+
     /** A breaker trip leaves runs with their window; closing it releases each run once. */
     public void testBreakerTripLeavesRunsWithWindow() {
         Block[] runs = { strings("a"), strings("b", "c") };

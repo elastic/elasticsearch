@@ -161,7 +161,7 @@ final class FilledPageGather {
      * One block of a column to take survivors from: its first {@code count} positions, or
      * {@code block[positions[0, count)]} when {@code positions} is non-null.
      */
-    private record Piece(Block block, @Nullable int[] positions, int count) {}
+    private record Piece(Block block, @Nullable int[] positions, int count, boolean fromRuns) {}
 
     /** The pieces of column {@code col} in page order. */
     private static List<Piece> pieces(List<Window> windows, int col) {
@@ -170,10 +170,10 @@ final class FilledPageGather {
             Block[] runs = window.runs(col);
             if (runs != null) {
                 for (Block run : runs) {
-                    pieces.add(new Piece(run, null, run.getPositionCount()));
+                    pieces.add(new Piece(run, null, run.getPositionCount(), true));
                 }
             } else {
-                pieces.add(new Piece(window.blocks[col], window.positionsFor(col), window.rows));
+                pieces.add(new Piece(window.blocks[col], window.positionsFor(col), window.rows, false));
             }
         }
         return pieces;
@@ -189,7 +189,7 @@ final class FilledPageGather {
         assert windows.isEmpty() == false : "gather requires at least one window";
         List<Piece> pieces = pieces(windows, col);
         assert sumCounts(pieces) == totalRows : "pieces hold " + sumCounts(pieces) + " rows, page " + totalRows;
-        if (pieces.size() == 1) {
+        if (pieces.size() == 1 && sparseOrdinalRun(pieces.get(0)) == false) {
             // One piece: hand the block over, or compact it once. filterBlock closes the source on
             // success only, matching this method's contract.
             Piece piece = pieces.get(0);
@@ -221,6 +221,15 @@ final class FilledPageGather {
             window.releaseColumn(col);
         }
         return result;
+    }
+
+    /**
+     * True for a sparse-decode run that is ordinal but sparse over its dictionary. Such a run (a
+     * contiguous survivor range read with {@code readBatch}) never went through a density gate, so
+     * it is copied rather than handed over and does not keep a large dictionary alive.
+     */
+    private static boolean sparseOrdinalRun(Piece piece) {
+        return piece.fromRuns && piece.block instanceof OrdinalBytesRefBlock ordinal && ordinal.isDense() == false;
     }
 
     /** Clears column {@code col} of a window whose only block was handed to the result. */
@@ -303,7 +312,7 @@ final class FilledPageGather {
                 return null;
             }
         }
-        if (dictionary == null || OrdinalBytesRefBlock.isDense(totalRows, dictionary.getPositionCount()) == false) {
+        if (dictionary == null || OrdinalBytesRefBlock.isDense(nonNullValues(pieces), dictionary.getPositionCount()) == false) {
             return null;
         }
         IntBlock ordinals;
@@ -329,6 +338,26 @@ final class FilledPageGather {
         // Nothing below can throw, so the dictionary ref is handed to the result as soon as it is taken.
         dictionary.incRef();
         return new OrdinalBytesRefBlock(ordinals, dictionary);
+    }
+
+    /**
+     * The values (not positions) the pieces contribute: the density gate counts what a consumer's
+     * dictionary fast path would visit, so null positions do not count, matching
+     * {@link OrdinalBytesRefBlock#isDense()}.
+     */
+    private static long nonNullValues(List<Piece> pieces) {
+        long values = 0;
+        for (Piece piece : pieces) {
+            Block block = piece.block;
+            if (piece.positions == null && piece.count == block.getPositionCount()) {
+                values += block.getTotalValueCount();
+            } else {
+                for (int i = 0; i < piece.count; i++) {
+                    values += block.getValueCount(piece.positions == null ? i : piece.positions[i]);
+                }
+            }
+        }
+        return values;
     }
 
     /** True when every ordinal is the same; built vectors never report {@code isConstant()} themselves. */

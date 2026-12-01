@@ -4232,16 +4232,12 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     /**
-     * Stores the result of {@link PageColumnReader#readSparseRuns} for column {@code col}: a single
-     * block goes to {@code blocks[col]}, several runs to {@code runs[col]} (allocating {@code runs}
-     * on first use). Returns {@code runs}.
+     * Stores the result of {@link PageColumnReader#readSparseRuns} for column {@code col} in
+     * {@code runs[col]}, even a single block, so {@link FilledPageGather} knows it came from a sparse
+     * decode and applies the density gate to it. Allocates {@code runs} on first use and returns it.
      */
     @Nullable
     private static Block[][] holdSparseRuns(Block[] blocks, @Nullable Block[][] runs, int col, Block[] colRuns) {
-        if (colRuns.length == 1) {
-            blocks[col] = colRuns[0];
-            return runs;
-        }
         Block[][] held = runs == null ? new Block[blocks.length][] : runs;
         held[col] = colRuns;
         return held;
@@ -4495,8 +4491,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * source width to evaluate the filter) are not compacted here: the window keeps them with the
      * survivor positions and {@link FilledPageGather} copies the survivors once, at page build.
      * Projection columns with a page reader are always kept as the runs of their sparse decode
-     * ({@link PageColumnReader#readSparseRuns}) for the same reason. LIST columns, predicate or projection (no page reader), are still compacted on arrival: they
-     * can be arbitrarily wide per row, which the row-based hold cap does not bound.
+     * ({@link PageColumnReader#readSparseRuns}) for the same reason. Known cost: a run block is held
+     * per run (one per survivor under a filter whose survivors are never adjacent) until the page is
+     * built; that is bounded by the page's rows and charged to the breaker. LIST columns, predicate
+     * or projection (no page reader), are still compacted on arrival: they can be arbitrarily wide
+     * per row, which the row-based hold cap does not bound.
      */
     private FilledPageGather.Window nextWithLateMaterialization(
         int rowsToRead,

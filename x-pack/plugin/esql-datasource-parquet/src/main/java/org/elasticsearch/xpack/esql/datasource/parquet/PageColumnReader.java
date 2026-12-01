@@ -469,10 +469,10 @@ final class PageColumnReader implements Releasable {
             if (chunks.size() == 1) {
                 joined = chunks.get(0);
             } else {
-                // decodeRuns asserts the chunks hold exactly survivorCount rows. BlockChunks.concat resolves the element type from the
-                // first non-NULL chunk (so a
-                // null-leading run cannot poison a ConstantNullBlock builder) and closes the chunks on
-                // success; on a throw the catch below releases them.
+                // decodeRuns asserts the chunks hold exactly survivorCount rows. BlockChunks.concat
+                // resolves the element type from the first non-NULL chunk (so a null-leading run cannot
+                // poison a ConstantNullBlock builder) and closes the chunks on success; on a throw the
+                // catch below releases them.
                 joined = BlockChunks.concat(chunks, blockFactory);
             }
             // The list owns nothing from here: concat closed what it consumed, the single-chunk arm
@@ -511,7 +511,8 @@ final class PageColumnReader implements Releasable {
      * survivors of several windows into one page ({@link FilledPageGather}) would copy them twice.
      * Dictionary-encoded keyword runs stay {@link OrdinalBytesRefBlock}s over the column chunk's
      * shared dictionary, one-row runs included, and are left ungated: whether a page stays ordinal
-     * is decided on the finished page, not per run.
+     * is decided on the finished page, not per run. Runs read from PLAIN pages (past a dictionary
+     * fallback) are plain blocks, so a page mixing them with ordinal runs is copied value by value.
      *
      * <p>Returns a single block (the {@link #readBatchSparse} result) when there are no gaps to skip
      * or the column needs a declared-type cast; casting per run, often one row each, would cost more

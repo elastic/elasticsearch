@@ -29,11 +29,12 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher.FileTimestampResolver;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReader;
-import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
-import org.elasticsearch.xpack.stateless.commits.BlobFile;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
+import org.elasticsearch.xpack.stateless.commits.Blob;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
 import org.elasticsearch.xpack.stateless.commits.InternalFilesReplicatedRanges;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
+import org.elasticsearch.xpack.stateless.commits.TimestampFieldValueRange;
 import org.elasticsearch.xpack.stateless.engine.NewCommitNotification;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectoryMetrics;
@@ -183,10 +184,10 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
     }
 
     public void testComputeTimestampPerBlobAttributesInternalAndReferencedFiles() {
-        final BlobFile referencedBlobA = blobFile(1);
-        final BlobFile referencedBlobB = blobFile(2);
-        final BlobFile referencedBlobC = blobFile(3);
-        final BlobFile internalBlob = blobFile(4);
+        final BccBlob referencedBlobA = blobFile(1);
+        final BccBlob referencedBlobB = blobFile(2);
+        final BccBlob referencedBlobC = blobFile(3);
+        final BccBlob internalBlob = blobFile(4);
 
         final Map<String, BlobLocation> commitFiles = new HashMap<>();
         commitFiles.put("internal_1", new BlobLocation(internalBlob, 0, 10));
@@ -198,15 +199,15 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
         // Somehow the directory is missing timestamp for this file
         commitFiles.put("referenced_c", new BlobLocation(referencedBlobC, 0, 10));
 
-        final var notificationRange = new StatelessCompoundCommit.TimestampFieldValueRange(1000L, 3000L); // midpoint 2000
+        final var notificationRange = new TimestampFieldValueRange(1000L, 3000L); // midpoint 2000
         final StatelessCompoundCommit commit = compoundCommit(4, commitFiles, Set.of("internal_1", "internal_2"), notificationRange);
 
         final Map<String, Long> resolvedTimestamps = Map.of("referenced_a", 500L, "referenced_b1", 1500L, "referenced_b2", 2500L);
         final FileTimestampResolver resolver = fileName -> resolvedTimestamps.getOrDefault(fileName, UNKNOWN_TIMESTAMP);
 
-        final Map<BlobFile, Long> timestampPerBlob = SearchCommitPrefetcher.computeTimestampPerBlob(
+        final Map<Blob, Long> timestampPerBlob = SearchCommitPrefetcher.computeTimestampPerBlob(
             commit,
-            Set.of(internalBlob, referencedBlobA, referencedBlobB, referencedBlobC),
+            blob -> true, // every blob referenced by the commit is prefetched
             resolver,
             x -> x
         );
@@ -226,7 +227,7 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
     }
 
     public void testComputeTimestampPerBlobBehaviourWhenNotificationTimestampUnknown() {
-        final BlobFile referencedBlob = blobFile(1);
+        final BccBlob referencedBlob = blobFile(1);
         final Map<String, BlobLocation> commitFiles = new HashMap<>();
         // No internal files: the whole commit has no timestamp range, and the referenced file is unknown too.
         commitFiles.put("referenced", new BlobLocation(referencedBlob, 0, 10));
@@ -234,9 +235,9 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
         final StatelessCompoundCommit commit = compoundCommit(4, commitFiles, Set.of(), null);
         final FileTimestampResolver resolver = fileName -> UNKNOWN_TIMESTAMP;
 
-        final Map<BlobFile, Long> timestampPerBlob = SearchCommitPrefetcher.computeTimestampPerBlob(
+        final Map<Blob, Long> timestampPerBlob = SearchCommitPrefetcher.computeTimestampPerBlob(
             commit,
-            Set.of(referencedBlob),
+            referencedBlob::equals,
             resolver,
             x -> x
         );
@@ -247,9 +248,9 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
         );
 
         final long resolvedTimestamp = randomNonNegativeLong();
-        final Map<BlobFile, Long> resolvedTimestampPerBlob = SearchCommitPrefetcher.computeTimestampPerBlob(
+        final Map<Blob, Long> resolvedTimestampPerBlob = SearchCommitPrefetcher.computeTimestampPerBlob(
             commit,
-            Set.of(referencedBlob),
+            referencedBlob::equals,
             resolver,
             ignored -> resolvedTimestamp
         );
@@ -262,11 +263,11 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
 
     public void testPrefetchPropagatesPerCcTimestamp() throws Exception {
         long generation = 4L;
-        final BlobFile internalBlob = blobFile(generation);
+        final BccBlob internalBlob = blobFile(generation);
         final Map<String, BlobLocation> commitFiles = new HashMap<>();
         commitFiles.put("internal_1", new BlobLocation(internalBlob, 0, 10));
         commitFiles.put("internal_2", new BlobLocation(internalBlob, 10, 10));
-        final var notificationRange = new StatelessCompoundCommit.TimestampFieldValueRange(1000L, 3000L); // midpoint 2000
+        final var notificationRange = new TimestampFieldValueRange(1000L, 3000L); // midpoint 2000
         final StatelessCompoundCommit commit = compoundCommit(
             generation,
             commitFiles,
@@ -334,6 +335,7 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
                     Executor fetchExecutor,
                     boolean force,
                     long timestampMillis,
+                    boolean awaitPendingFill,
                     ActionListener<Boolean> listener
                 ) {
                     // Capture the timestamp the prefetcher passes per region instead of populating a real region.
@@ -410,7 +412,7 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
         }
     }
 
-    private Map<BlobFile, ByteRange> computeRangesToPrefetch(
+    private Map<BccBlob, ByteRange> computeRangesToPrefetch(
         SearchCommitPrefetcher.BCCPreFetchedOffset bccPreFetchedOffset,
         long maxBCCGenerationToPrefetch,
         BlobLocation... blobLocations
@@ -423,7 +425,7 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
         long generation,
         Map<String, BlobLocation> commitFiles,
         Set<String> internalFiles,
-        StatelessCompoundCommit.TimestampFieldValueRange timestampRange
+        TimestampFieldValueRange timestampRange
     ) {
         return new StatelessCompoundCommit(
             new ShardId("index", "_na_", 0),
@@ -444,8 +446,8 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
         return new BlobLocation(blobFile(generation), offset, length);
     }
 
-    private BlobFile blobFile(long generation) {
-        return new BlobFile(BatchedCompoundCommit.blobNameFromGeneration(generation), termAndGen(1, generation));
+    private BccBlob blobFile(long generation) {
+        return new BccBlob(BccBlob.blobNameFromGeneration(generation), termAndGen(1, generation));
     }
 
     private static PrimaryTermAndGeneration termAndGen(long term, long generation) {

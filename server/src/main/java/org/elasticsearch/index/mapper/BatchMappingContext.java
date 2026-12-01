@@ -289,6 +289,17 @@ public final class BatchMappingContext implements Releasable {
     }
 
     /**
+     * Returns the normalized size metered for document {@code doc} on the primary, or
+     * {@link org.elasticsearch.plugins.internal.XContentMeteringParserDecorator#UNKNOWN_SIZE} if the batch was not
+     * metered. Lets a metadata mapper persist the metered size as a column: the columnar counterpart of adding a field to
+     * {@link ParsedDocument#rootDoc()} from {@code DocumentSizeReporter#onParsingCompleted}, which has no
+     * {@link LuceneDocument} to add to on this path.
+     */
+    public long normalizedSize(int doc) {
+        return batch.normalizedSize(doc);
+    }
+
+    /**
      * Sets the synthetic {@code _id} and uid for document {@code doc}. Called by the time-series
      * columnar {@code _id} mapper during {@code postColumnarParse}.
      */
@@ -362,11 +373,25 @@ public final class BatchMappingContext implements Releasable {
      * drained by {@link IgnoredFieldMapper#postColumnarParse}.
      */
     public void addIgnoredFieldColumnar(int doc, String field) {
+        addIgnoredFieldColumnar(doc, new BytesRef(field));
+    }
+
+    /** As {@link #addIgnoredFieldColumnar(int, String)}, for a caller that encodes the name once; it is kept, so it must not change. */
+    void addIgnoredFieldColumnar(int doc, BytesRef field) {
         assert frozen == false;
         if (ignoredFields == null) {
             ignoredFields = new DeduplicatingStringColumnAccumulator(batch.docCount());
         }
-        ignoredFields.record(doc, new BytesRef(field));
+        ignoredFields.record(doc, field);
+    }
+
+    /**
+     * Returns a helper that applies {@code ignore_malformed} to {@code mapper}'s field as its row path does; a mapper that records
+     * offsets is not handled, so its batch falls back to the row path. {@code storeMalformed} is whether that row path stores malformed
+     * values for synthetic source, which the batch must match.
+     */
+    public BatchMalformedValues malformedValues(FieldMapper mapper, boolean storeMalformed) {
+        return new BatchMalformedValues(this, mapper, storeMalformed);
     }
 
     /**

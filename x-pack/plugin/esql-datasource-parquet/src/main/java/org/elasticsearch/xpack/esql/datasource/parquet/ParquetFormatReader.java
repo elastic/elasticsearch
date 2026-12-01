@@ -1366,8 +1366,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
 
     /**
      * The file's lists of structs, as the record its source metadata carries under {@link NestedColumns#KEY}; an empty
-     * map for a file with none. The element walk is charged to the breaker and capped as the column walk is, because one
-     * list's element can be as wide as a file.
+     * map for a file with none. Each field visited inside an element is charged to the breaker by its dotted path, as the
+     * column walk charges a column, and a list whose element holds more than the field cap is recorded as unreadable.
      */
     private Map<String, Object> describeNestedColumns(MessageType parquetSchema) {
         try (SchemaBudget budget = new SchemaBudget(blockFactory.breaker())) {

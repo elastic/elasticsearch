@@ -67,7 +67,7 @@ public class NestedColumnsTests extends ESTestCase {
         assertThat(read.get("_sample.rows"), equalTo(3));
     }
 
-    /** No key is written for no columns, so a source without any looks as it did before. */
+    /** No key is written for no columns, so a source without any carries no record. */
     public void testNoneWritesNoKey() {
         assertThat(NestedColumns.NONE.writeTo(Map.of("a", 1)), not(hasKey(NestedColumns.KEY)));
         assertThat(NestedColumns.read(Map.of("a", 1)), equalTo(NestedColumns.NONE));

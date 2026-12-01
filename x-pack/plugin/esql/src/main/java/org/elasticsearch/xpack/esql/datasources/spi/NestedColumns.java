@@ -59,10 +59,6 @@ public record NestedColumns(Map<String, NestedColumn> columns) {
         return new NestedColumns(byPath);
     }
 
-    public boolean isEmpty() {
-        return columns.isEmpty();
-    }
-
     @Nullable
     public NestedColumn get(String path) {
         return columns.get(path);

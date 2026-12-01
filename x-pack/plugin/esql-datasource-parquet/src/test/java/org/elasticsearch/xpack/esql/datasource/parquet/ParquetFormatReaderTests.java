@@ -9424,7 +9424,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             """);
         List<String> visited = new ArrayList<>();
         ParquetCollections.describe(schema, visited::add, Integer.MAX_VALUE);
-        assertThat(visited, equalTo(List.of("a", "tags")));
+        assertThat(visited, equalTo(List.of("items.a", "items.tags")));
     }
 
     /**
@@ -9432,7 +9432,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
      * logical type a column can have that has an ES|QL type.
      */
     public void testElementFieldsAreTypedAsTheirColumns() {
-        List<Type> all = everyColumnType("");
+        List<Type> all = everyColumnType();
         List<Type> fields = all.stream()
             .filter(field -> ParquetFormatReader.convertParquetTypeToEsql(field) != DataType.UNSUPPORTED)
             .toList();
@@ -9476,9 +9476,10 @@ public class ParquetFormatReaderTests extends ESTestCase {
 
     /** A list of structs is described down to the depth the column walk flattens structs to, and not below it. */
     public void testListBelowTheFlatteningDepthIsNotDescribed() {
+        // The list sits one level below its structs: at depth 64 it is described, at 65 it is not
         for (int structs : new int[] {
             ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH - 1,
-            ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH + 1 }) {
+            ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH }) {
             Type inner = Types.optionalGroup()
                 .as(LogicalTypeAnnotation.listType())
                 .addField(
@@ -9502,6 +9503,126 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 assertThat(described, equalTo(List.of()));
             }
         }
+    }
+
+    /** A field inside an element is charged by its dotted path, the name the record keeps, as a column is. */
+    public void testElementFieldsAreChargedByTheirDottedPath() {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message t {
+              optional group items (LIST) { repeated group list { optional group element {
+                optional group geo { optional double lat; }
+                optional int64 n;
+              } } }
+            }
+            """);
+        List<String> visited = new ArrayList<>();
+        ParquetCollections.describe(schema, visited::add, Integer.MAX_VALUE);
+        assertThat(visited, equalTo(List.of("items.geo", "items.geo.lat", "items.n")));
+    }
+
+    /** A map in Parquet's older layout, a repeated MAP_KEY_VALUE group, inside an element is a map, not a list. */
+    public void testLegacyMapInsideAnElementIsUnreadable() {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message t {
+              optional group items (LIST) { repeated group list { optional group element {
+                optional binary name (UTF8);
+                repeated group labels (MAP_KEY_VALUE) { required binary key (UTF8); optional binary value (UTF8); }
+              } } }
+            }
+            """);
+        assertThat(
+            ParquetCollections.describe(schema).getFirst().unreadable(),
+            equalTo("[items] holds a map at [items.labels] inside its elements, which cannot be read")
+        );
+    }
+
+    /** A field inside an element whose own name holds a dot is not offered, and the rest of the element still is. */
+    public void testDottedFieldInsideAnElementIsLeftOut() {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message t {
+              optional group items (LIST) { repeated group list { optional group element {
+                optional int64 a.b;
+                optional int64 c;
+              } } }
+            }
+            """);
+        assertThat(
+            ParquetCollections.describe(schema),
+            equalTo(List.of(new ParquetCollections.Collection("items", List.of(new ParquetCollections.Leaf("c", DataType.LONG)), null)))
+        );
+    }
+
+    /** A list inside a variant's shredded value is part of the variant, an unsupported column, and is not described. */
+    public void testListInsideAVariantIsNotDescribed() {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message t {
+              optional group v (VARIANT(1)) {
+                required binary metadata;
+                optional binary value;
+                optional group typed_value (LIST) { repeated group list { optional group element { optional int64 a; } } }
+              }
+            }
+            """);
+        assertThat(ParquetCollections.describe(schema), equalTo(List.of()));
+    }
+
+    /**
+     * A list in Parquet's older two-level layouts, whose repeated group is itself the element, is described with that
+     * group's fields, as the column walk reads it.
+     */
+    public void testTwoLevelListLayoutsAreDescribed() {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message t {
+              optional group a (LIST) { repeated group array { optional binary x (UTF8); optional int64 y; } }
+              optional group b (LIST) { repeated group b_tuple { optional binary x (UTF8); optional int64 y; } }
+            }
+            """);
+        List<ParquetCollections.Leaf> leaves = List.of(
+            new ParquetCollections.Leaf("x", DataType.KEYWORD),
+            new ParquetCollections.Leaf("y", DataType.LONG)
+        );
+        assertThat(
+            ParquetCollections.describe(schema),
+            equalTo(List.of(new ParquetCollections.Collection("a", leaves, null), new ParquetCollections.Collection("b", leaves, null)))
+        );
+    }
+
+    /** A list whose dotted path is also the name of a top-level column is not described: the path would name that column. */
+    public void testListNamedLikeADottedColumnIsNotDescribed() {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message t {
+              optional int64 a.b;
+              optional group a {
+                optional group b (LIST) { repeated group list { optional group element { optional int64 x; } } }
+                optional group c (LIST) { repeated group list { optional group element { optional int64 y; } } }
+              }
+            }
+            """);
+        assertThat(ParquetCollections.describe(schema).stream().map(ParquetCollections.Collection::path).toList(), equalTo(List.of("a.c")));
+    }
+
+    /** Structs nested inside an element deeper than the column walk flattens make the list unreadable. */
+    public void testStructsNestedTooDeepInsideAnElementAreUnreadable() {
+        Type inner = Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("leaf");
+        for (int i = ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH; i >= 1; i--) {
+            inner = Types.optionalGroup().addField(inner).named("s" + i);
+        }
+        MessageType schema = Types.buildMessage()
+            .addField(
+                Types.optionalGroup()
+                    .as(LogicalTypeAnnotation.listType())
+                    .addField(Types.repeatedGroup().addField(Types.optionalGroup().addField(inner).named("element")).named("list"))
+                    .named("items")
+            )
+            .named("t");
+        assertThat(
+            ParquetCollections.describe(schema).getFirst().unreadable(),
+            equalTo(
+                "[items] holds structs nested more than ["
+                    + ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH
+                    + "] levels deep inside its elements, which cannot be read"
+            )
+        );
     }
 
     /** Only a list whose element is a structure is described: a list of lists or of maps is not a list of structures. */
@@ -9594,80 +9715,82 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * A collection is named by its dotted path, so a list of structures whose own name holds a dot is not described,
-     * and stays an unsupported column; a struct {@code my} holding a list {@code items} beside it is one collection.
+     * A list is named by its dotted path, so a list of structs whose own name holds a dot is not described and stays an
+     * unsupported column; a struct {@code your} holding a list {@code items} beside it is described as {@code your.items}.
      */
     public void testDottedCollectionNameIsNotDescribed() {
         MessageType dotted = MessageTypeParser.parseMessageType("""
             message t {
               optional group my.items (LIST) { repeated group list { optional group element { optional int64 a; } } }
-              optional group my {
+              optional group your {
                 optional group items (LIST) { repeated group list { optional group element { optional int64 b; } } }
               }
             }
             """);
         assertThat(
             ParquetCollections.describe(dotted),
-            equalTo(List.of(new ParquetCollections.Collection("my.items", List.of(new ParquetCollections.Leaf("b", DataType.LONG)), null)))
+            equalTo(
+                List.of(new ParquetCollections.Collection("your.items", List.of(new ParquetCollections.Leaf("b", DataType.LONG)), null))
+            )
         );
     }
 
-    /** One optional field per physical and logical type a column can have, each named {@code prefix} plus a short name. */
-    static List<Type> everyColumnType(String prefix) {
+    /** One optional field per physical and logical type a column can have, each with a short name. */
+    static List<Type> everyColumnType() {
         return List.of(
-            Types.optional(PrimitiveType.PrimitiveTypeName.BOOLEAN).named(prefix + "bool"),
-            Types.optional(PrimitiveType.PrimitiveTypeName.INT32).named(prefix + "i32"),
-            Types.optional(PrimitiveType.PrimitiveTypeName.INT32).as(LogicalTypeAnnotation.intType(8, false)).named(prefix + "u8"),
-            Types.optional(PrimitiveType.PrimitiveTypeName.INT32).as(LogicalTypeAnnotation.intType(32, false)).named(prefix + "u32"),
-            Types.optional(PrimitiveType.PrimitiveTypeName.INT32).as(LogicalTypeAnnotation.dateType()).named(prefix + "date"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.BOOLEAN).named("bool"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.INT32).named("i32"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.INT32).as(LogicalTypeAnnotation.intType(8, false)).named("u8"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.INT32).as(LogicalTypeAnnotation.intType(32, false)).named("u32"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.INT32).as(LogicalTypeAnnotation.dateType()).named("date"),
             Types.optional(PrimitiveType.PrimitiveTypeName.INT32)
                 .as(LogicalTypeAnnotation.timeType(true, LogicalTypeAnnotation.TimeUnit.MILLIS))
-                .named(prefix + "time_ms"),
-            Types.optional(PrimitiveType.PrimitiveTypeName.INT32).as(LogicalTypeAnnotation.decimalType(2, 9)).named(prefix + "dec32"),
-            Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named(prefix + "i64"),
-            Types.optional(PrimitiveType.PrimitiveTypeName.INT64).as(LogicalTypeAnnotation.intType(64, false)).named(prefix + "u64"),
+                .named("time_ms"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.INT32).as(LogicalTypeAnnotation.decimalType(2, 9)).named("dec32"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("i64"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.INT64).as(LogicalTypeAnnotation.intType(64, false)).named("u64"),
             Types.optional(PrimitiveType.PrimitiveTypeName.INT64)
                 .as(LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.MILLIS))
-                .named(prefix + "ts_ms"),
+                .named("ts_ms"),
             Types.optional(PrimitiveType.PrimitiveTypeName.INT64)
                 .as(LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.MICROS))
-                .named(prefix + "ts_us"),
+                .named("ts_us"),
             Types.optional(PrimitiveType.PrimitiveTypeName.INT64)
                 .as(LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.NANOS))
-                .named(prefix + "ts_ns"),
+                .named("ts_ns"),
             Types.optional(PrimitiveType.PrimitiveTypeName.INT64)
                 .as(LogicalTypeAnnotation.timeType(true, LogicalTypeAnnotation.TimeUnit.MICROS))
-                .named(prefix + "time_us"),
+                .named("time_us"),
             Types.optional(PrimitiveType.PrimitiveTypeName.INT64)
                 .as(LogicalTypeAnnotation.timeType(true, LogicalTypeAnnotation.TimeUnit.NANOS))
-                .named(prefix + "time_ns"),
-            Types.optional(PrimitiveType.PrimitiveTypeName.INT64).as(LogicalTypeAnnotation.decimalType(3, 18)).named(prefix + "dec64"),
-            Types.optional(PrimitiveType.PrimitiveTypeName.INT96).named(prefix + "i96"),
-            Types.optional(PrimitiveType.PrimitiveTypeName.FLOAT).named(prefix + "f32"),
-            Types.optional(PrimitiveType.PrimitiveTypeName.DOUBLE).named(prefix + "f64"),
-            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named(prefix + "str"),
-            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).named(prefix + "raw"),
-            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.enumType()).named(prefix + "enum"),
-            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.jsonType()).named(prefix + "json"),
-            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.bsonType()).named(prefix + "bson"),
-            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.decimalType(4, 20)).named(prefix + "dec_bin"),
+                .named("time_ns"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.INT64).as(LogicalTypeAnnotation.decimalType(3, 18)).named("dec64"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.INT96).named("i96"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.FLOAT).named("f32"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.DOUBLE).named("f64"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("str"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).named("raw"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.enumType()).named("enum"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.jsonType()).named("json"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.bsonType()).named("bson"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.decimalType(4, 20)).named("dec_bin"),
             Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY)
                 .length(16)
                 .as(LogicalTypeAnnotation.uuidType())
-                .named(prefix + "uuid"),
+                .named("uuid"),
             Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY)
                 .length(2)
                 .as(LogicalTypeAnnotation.float16Type())
-                .named(prefix + "f16"),
+                .named("f16"),
             Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY)
                 .length(12)
                 .as(LogicalTypeAnnotation.IntervalLogicalTypeAnnotation.getInstance())
-                .named(prefix + "interval"),
-            Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY).length(8).named(prefix + "fixed"),
+                .named("interval"),
+            Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY).length(8).named("fixed"),
             Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY)
                 .length(9)
                 .as(LogicalTypeAnnotation.decimalType(2, 20))
-                .named(prefix + "dec_fixed")
+                .named("dec_fixed")
         );
     }
 
@@ -9711,7 +9834,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         List<ParquetCollections.Collection> described = ParquetCollections.describe(schema, visited::add, 2);
         assertThat(described.getFirst().unreadable(), equalTo("[items] holds more than [2] fields in each element, which cannot be read"));
         assertThat(described.getFirst().leaves(), equalTo(List.of()));
-        assertThat(visited, equalTo(List.of("a", "b", "c")));
+        assertThat(visited, equalTo(List.of("items.a", "items.b", "items.c")));
         assertThat(ParquetCollections.describe(schema, name -> {}, 3).getFirst().unreadable(), equalTo(null));
     }
 
@@ -9802,10 +9925,12 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertTrue("the element walk must be charged", charged.get());
         assertEquals(0, roomy.getUsed());
 
+        // Refuse the second charge, so the first is reserved when the walk fails and must still be released
+        AtomicInteger charges = new AtomicInteger();
         LimitedBreaker refusing = new LimitedBreaker("test", ByteSizeValue.ofMb(64)) {
             @Override
             public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
-                if (ParquetFormatReader.SchemaBudget.LABEL.equals(label)) {
+                if (ParquetFormatReader.SchemaBudget.LABEL.equals(label) && charges.incrementAndGet() == 2) {
                     throw new CircuitBreakingException("refused [" + label + "]", CircuitBreaker.Durability.TRANSIENT);
                 }
                 super.addEstimateBytesAndMaybeBreak(bytes, label);
@@ -9815,6 +9940,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             .withDeclaredProvenanceBinding(true);
         tight.clearFooterCachesForTests();
         expectThrows(CircuitBreakingException.class, () -> tight.metadata(createStorageObject(data)));
+        assertEquals(2, charges.get());
         assertEquals(0, refusing.getUsed());
     }
 

@@ -15,7 +15,9 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -58,15 +60,25 @@ final class ParquetCollections {
      */
     static List<Collection> describe(MessageType schema, Consumer<String> charge, int maxLeaves) {
         List<Collection> out = new ArrayList<>();
-        Walk walk = new Walk(charge, maxLeaves);
+        // A top-level field whose own name holds a dot is a column of that name, which a list's dotted path must not share
+        Set<String> dottedColumns = new HashSet<>();
+        for (Type field : schema.getFields()) {
+            if (field.getName().indexOf('.') >= 0) {
+                dottedColumns.add(field.getName());
+            }
+        }
+        Walk walk = new Walk(charge, maxLeaves, dottedColumns);
         for (Type field : schema.getFields()) {
             describe(field, field.getName(), 1, out, walk);
         }
         return out;
     }
 
-    /** What every element walk shares: the charge for each field visited and the cap on the fields of one element. */
-    private record Walk(Consumer<String> charge, int maxLeaves) {}
+    /**
+     * What every walk shares: the charge for each field visited inside an element, the cap on the fields of one element,
+     * and the top-level columns whose own names hold a dot.
+     */
+    private record Walk(Consumer<String> charge, int maxLeaves, Set<String> dottedColumns) {}
 
     private static void describe(Type field, String path, int depth, List<Collection> out, Walk walk) {
         // Past the flattening depth the column walk emits one unsupported column and names nothing below it. A list is
@@ -78,7 +90,9 @@ final class ParquetCollections {
         GroupType group = field.asGroupType();
         GroupType element = element(group);
         if (element != null) {
-            out.add(collection(path, element, walk));
+            if (walk.dottedColumns().contains(path) == false) {
+                out.add(collection(path, element, depth, walk));
+            }
             return;
         }
         // A repeated group with no annotation is a list in Parquet's older layout, not a struct: the elements of a list
@@ -107,10 +121,10 @@ final class ParquetCollections {
         return elementType.asGroupType();
     }
 
-    private static Collection collection(String path, GroupType element, Walk walk) {
+    private static Collection collection(String path, GroupType element, int depth, Walk walk) {
         List<Leaf> leaves = new ArrayList<>();
         String[] unreadable = new String[1];
-        leaves(element, "", path, leaves, unreadable, walk);
+        leaves(element, "", path, depth + 1, leaves, unreadable, walk);
         if (unreadable[0] != null) {
             return new Collection(path, List.of(), unreadable[0]);
         }
@@ -121,15 +135,25 @@ final class ParquetCollections {
     /**
      * Adds the element's fields to {@code out}, or sets {@code unreadable} and stops at the first field that cannot be
      * read. A plain value is one field, typed as the same field is as a column
-     * ({@link ParquetFormatReader#convertParquetTypeToEsql}); a struct's fields are further fields of the same element.
-     * A list in either layout, a map, and a field with no type each make the whole list unreadable.
+     * ({@link ParquetFormatReader#convertParquetTypeToEsql}); a struct's fields are further fields of the same element,
+     * down to the depth the column walk flattens structs to. A list in either layout, a map, and a field with no type
+     * each make the whole list unreadable. Each field is charged by its dotted path, the name the record keeps.
      */
-    private static void leaves(GroupType group, String prefix, String path, List<Leaf> out, String[] unreadable, Walk walk) {
+    private static void leaves(GroupType group, String prefix, String path, int depth, List<Leaf> out, String[] unreadable, Walk walk) {
+        if (depth > ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH) {
+            unreadable[0] = "["
+                + path
+                + "] holds structs nested more than ["
+                + ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH
+                + "] levels deep inside its elements, which cannot be read";
+            return;
+        }
         for (Type child : group.getFields()) {
             if (unreadable[0] != null) {
                 return;
             }
-            walk.charge().accept(child.getName());
+            String name = prefix + child.getName();
+            walk.charge().accept(path + "." + name);
             if (out.size() >= walk.maxLeaves()) {
                 unreadable[0] = "[" + path + "] holds more than [" + walk.maxLeaves() + "] fields in each element, which cannot be read";
                 return;
@@ -139,30 +163,36 @@ final class ParquetCollections {
                 // resolve to another field, or to none; it is not offered
                 continue;
             }
-            String name = prefix + child.getName();
-            String at = "[" + path + "." + name + "]";
             LogicalTypeAnnotation logical = child.getLogicalTypeAnnotation();
             if (logical instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation
                 || logical instanceof LogicalTypeAnnotation.MapKeyValueTypeAnnotation) {
-                unreadable[0] = "[" + path + "] holds a map at " + at + " inside its elements, which cannot be read";
+                unreadable[0] = "[" + path + "] holds a map at [" + path + "." + name + "] inside its elements, which cannot be read";
                 return;
             }
             // A repeated field with no annotation is a list in Parquet's older layout, of values or of structs
             if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation || child.isRepetition(Type.Repetition.REPEATED)) {
-                unreadable[0] = "[" + path + "] holds a list at " + at + " inside its elements; only one level of nesting is supported";
+                unreadable[0] = "["
+                    + path
+                    + "] holds a list at ["
+                    + path
+                    + "."
+                    + name
+                    + "] inside its elements; only one level of nesting is supported";
                 return;
             }
             if (child.isPrimitive() == false && logical instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation == false) {
-                leaves(child.asGroupType(), name + ".", path, out, unreadable, walk);
+                leaves(child.asGroupType(), name + ".", path, depth + 1, out, unreadable, walk);
                 continue;
             }
             DataType type = child.isPrimitive() ? ParquetFormatReader.convertParquetTypeToEsql(child) : DataType.UNSUPPORTED;
             if (type == DataType.UNSUPPORTED) {
                 unreadable[0] = "["
                     + path
-                    + "] holds a field of an unsupported type at "
-                    + at
-                    + " inside its elements, which cannot be read";
+                    + "] holds a field of an unsupported type at ["
+                    + path
+                    + "."
+                    + name
+                    + "] inside its elements, which cannot be read";
                 return;
             }
             out.add(new Leaf(name, type));

@@ -521,47 +521,19 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
                 relocationSourceMetricsBuilder.recordSecondFlushDuration(secondFlushDuration.millis());
                 relocationSourceMetricsBuilder.recordHandoffDuration(handOffDuration.millis());
 
-                boolean aboveThreshold = relocationDuration.getMillis() >= slowRelocationWarningThreshold.getMillis();
-                if (aboveThreshold || logger.isDebugEnabled()) {
-                    final var indexingStats = indexShard.indexingStats().getTotal();
-                    final boolean shuttingDown = isShuttingDown();
-                    final var fields = new HashMap<String, Object>();
-                    fields.put("elasticsearch.primary.relocation.shard", request.shardId().toString());
-                    fields.put("elasticsearch.primary.relocation.target_allocation_id", request.targetAllocationId());
-                    fields.put("elasticsearch.primary.relocation.source_node", clusterService.localNode().getName());
-                    fields.put("elasticsearch.primary.relocation.target_node", request.targetNode().getName());
-                    fields.put("elasticsearch.primary.relocation.shutting_down", shuttingDown);
-                    fields.put("elasticsearch.primary.relocation.hollow", flushOutcome.relocatedAsHollow());
-                    fields.put("elasticsearch.primary.relocation.duration", relocationDuration.millis());
-                    fields.put("elasticsearch.primary.relocation.initial_flush_duration", initialFlushDuration.millis());
-                    fields.put("elasticsearch.primary.relocation.acquire_permits_duration", acquirePermitsDuration.millis());
-                    fields.put("elasticsearch.primary.relocation.second_flush_duration", secondFlushDuration.millis());
-                    fields.put("elasticsearch.primary.relocation.handoff_duration", handOffDuration.millis());
-                    fields.put("elasticsearch.primary.relocation.has_recent_id_lookup", hasRecentIdLookup);
-                    fields.put("elasticsearch.primary.write_load", indexingStats.getWriteLoad());
-                    fields.put("elasticsearch.primary.recent_write_load", indexingStats.getRecentWriteLoad());
-                    fields.put("elasticsearch.primary.peak_write_load", indexingStats.getPeakWriteLoad());
-                    if (latestBccBlobLength.get() >= 0) {
-                        fields.put("elasticsearch.primary.relocation.bcc_blob_length_in_bytes", latestBccBlobLength.get());
-                        fields.put("elasticsearch.primary.relocation.other_blobs_count", otherBlobFilesCount.get());
-                    }
-                    final var message = new ESLogMessage(
-                        "[{}] primary shard relocation took [{}] (shutting down={}, has recent id lookup={}) "
-                            + "(including [{}] to flush, [{}] to acquire permits, [{}] to flush again and [{}] to handoff context) "
-                            + "which is {} the warn threshold of [{}]",
-                        request.shardId(),
-                        relocationDuration,
-                        shuttingDown,
-                        hasRecentIdLookup,
-                        initialFlushDuration,
-                        acquirePermitsDuration,
-                        secondFlushDuration,
-                        handOffDuration,
-                        aboveThreshold ? "above" : "below",
-                        slowRelocationWarningThreshold
-                    ).withFields(fields);
-                    logger.log(Level.INFO, message);
-                }
+                maybeLogSlowRelocation(
+                    request,
+                    indexShard,
+                    relocationDuration,
+                    initialFlushDuration,
+                    acquirePermitsDuration,
+                    secondFlushDuration,
+                    handOffDuration,
+                    hasRecentIdLookup,
+                    flushOutcome.relocatedAsHollow(),
+                    latestBccBlobLength.get(),
+                    otherBlobFilesCount.get()
+                );
 
                 try {
                     handoffCompleteListener.onResponse(null);
@@ -699,6 +671,65 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
             ? hollowEngine.getHollowCommitMetadata().generation()
             : engine.getLastCommittedSegmentInfos().getGeneration();
         return new FlushOutcome(engine, relocatedAsHollow, lastFlushedGeneration);
+    }
+
+    /// Logs a structured, slow-relocation-threshold-gated summary of a completed handoff. Pure diagnostics: never affects
+    /// control flow, hence the long but flat parameter list of already-computed values.
+    private void maybeLogSlowRelocation(
+        StatelessPrimaryRelocationAction.Request request,
+        IndexShard indexShard,
+        TimeValue relocationDuration,
+        TimeValue initialFlushDuration,
+        TimeValue acquirePermitsDuration,
+        TimeValue secondFlushDuration,
+        TimeValue handOffDuration,
+        boolean hasRecentIdLookup,
+        boolean relocatedAsHollow,
+        long latestBccBlobLength,
+        long otherBlobFilesCount
+    ) {
+        boolean aboveThreshold = relocationDuration.getMillis() >= slowRelocationWarningThreshold.getMillis();
+        if (aboveThreshold == false && logger.isDebugEnabled() == false) {
+            return;
+        }
+        final var indexingStats = indexShard.indexingStats().getTotal();
+        final boolean shuttingDown = isShuttingDown();
+        final var fields = new HashMap<String, Object>();
+        fields.put("elasticsearch.primary.relocation.shard", request.shardId().toString());
+        fields.put("elasticsearch.primary.relocation.target_allocation_id", request.targetAllocationId());
+        fields.put("elasticsearch.primary.relocation.source_node", clusterService.localNode().getName());
+        fields.put("elasticsearch.primary.relocation.target_node", request.targetNode().getName());
+        fields.put("elasticsearch.primary.relocation.shutting_down", shuttingDown);
+        fields.put("elasticsearch.primary.relocation.hollow", relocatedAsHollow);
+        fields.put("elasticsearch.primary.relocation.duration", relocationDuration.millis());
+        fields.put("elasticsearch.primary.relocation.initial_flush_duration", initialFlushDuration.millis());
+        fields.put("elasticsearch.primary.relocation.acquire_permits_duration", acquirePermitsDuration.millis());
+        fields.put("elasticsearch.primary.relocation.second_flush_duration", secondFlushDuration.millis());
+        fields.put("elasticsearch.primary.relocation.handoff_duration", handOffDuration.millis());
+        fields.put("elasticsearch.primary.relocation.has_recent_id_lookup", hasRecentIdLookup);
+        fields.put("elasticsearch.primary.write_load", indexingStats.getWriteLoad());
+        fields.put("elasticsearch.primary.recent_write_load", indexingStats.getRecentWriteLoad());
+        fields.put("elasticsearch.primary.peak_write_load", indexingStats.getPeakWriteLoad());
+        if (latestBccBlobLength >= 0) {
+            fields.put("elasticsearch.primary.relocation.bcc_blob_length_in_bytes", latestBccBlobLength);
+            fields.put("elasticsearch.primary.relocation.other_blobs_count", otherBlobFilesCount);
+        }
+        final var message = new ESLogMessage(
+            "[{}] primary shard relocation took [{}] (shutting down={}, has recent id lookup={}) "
+                + "(including [{}] to flush, [{}] to acquire permits, [{}] to flush again and [{}] to handoff context) "
+                + "which is {} the warn threshold of [{}]",
+            request.shardId(),
+            relocationDuration,
+            shuttingDown,
+            hasRecentIdLookup,
+            initialFlushDuration,
+            acquirePermitsDuration,
+            secondFlushDuration,
+            handOffDuration,
+            aboveThreshold ? "above" : "below",
+            slowRelocationWarningThreshold
+        ).withFields(fields);
+        logger.log(Level.INFO, message);
     }
 
     /**

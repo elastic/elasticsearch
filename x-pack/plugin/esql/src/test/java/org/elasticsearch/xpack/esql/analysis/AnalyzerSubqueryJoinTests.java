@@ -126,6 +126,18 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
     }
 
     /**
+     * As in LOOKUP JOIN, only the left key may be {@code null} typed.
+     */
+    public void testNullTypedSubqueryKeyIsRejected() {
+        for (String join : List.of("LEFT OUTER", "INNER")) {
+            analyzer().error(
+                "ROW k = 1 | " + join + " JOIN (ROW k = null, v = 2) ON k",
+                containsString("JOIN subquery left field [k] of type [INTEGER] is incompatible with right field [k] of type [NULL]")
+            );
+        }
+    }
+
+    /**
      * The second key is checked as well as the first.
      */
     public void testIncompatibleSecondKey() {

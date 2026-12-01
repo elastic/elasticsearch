@@ -1,4 +1,4 @@
-// LEFT OUTER JOIN on a subquery. The subquery runs first, on its own, and the coordinator joins its result with the left side.
+// LEFT OUTER JOIN and INNER JOIN on a subquery. The subquery runs first, on its own, and the coordinator joins its result with the left side.
 
 leftOuterJoinSubqueryPreservesRepeatedMatches
 required_capability: join_on_subquery
@@ -643,4 +643,249 @@ c:long | language_name:keyword
 1      | German
 2      | null
 2      | null
+;
+
+innerJoinSubqueryDropsUnmatchedRows
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+
+FROM employees
+| WHERE emp_no <= 10005
+| EVAL language_code = languages
+| INNER JOIN (FROM languages_lookup) ON language_code
+| KEEP emp_no, language_code, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_code:integer | language_name:keyword
+10001          | 2                     | French
+10003          | 4                     | German
+10005          | 1                     | English
+;
+
+innerJoinSubqueryPreservesRepeatedMatches
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+
+FROM employees
+| WHERE emp_no == 10091 OR emp_no == 10092
+| EVAL language_code = emp_no % 10
+| INNER JOIN (
+    FROM languages_lookup_non_unique_key
+    | WHERE language_code == 2
+    | KEEP language_code, language_name
+  ) ON language_code
+| KEEP emp_no, language_code, language_name
+| SORT language_name
+;
+
+emp_no:integer | language_code:integer | language_name:keyword
+10092          | 2                     | German
+10092          | 2                     | German
+10092          | 2                     | German
+10092          | 2                     | German
+;
+
+innerJoinSubqueryWithShadowing
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+
+ROW left = "left", language_code = [1, 99], language_name = "unknown", right = "right"
+| MV_EXPAND language_code
+| INNER JOIN (FROM languages_lookup | WHERE language_code < 3) ON language_code
+| SORT language_code
+;
+
+left:keyword | language_code:integer | right:keyword | language_name:keyword
+left         | 1                     | right         | English
+;
+
+innerJoinSubqueryThenStats
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+
+FROM employees
+| EVAL language_code = languages
+| INNER JOIN (FROM languages_lookup) ON language_code
+| STATS c = COUNT(*) BY language_name
+| SORT language_name
+;
+
+c:long | language_name:keyword
+15     | English
+19     | French
+18     | German
+17     | Spanish
+;
+
+innerJoinSubqueryLimitAfterJoinCountsMatchedRows
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+// The LIMIT applies to the rows the join returns, so it must not be copied to the left side, where it could keep only rows that
+// match nothing.
+
+FROM employees
+| WHERE emp_no <= 10010
+| EVAL language_code = languages
+| INNER JOIN (FROM languages_lookup | WHERE language_code == 4) ON language_code
+| LIMIT 3
+| KEEP emp_no, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_name:keyword
+10003          | German
+10007          | German
+10010          | German
+;
+
+innerJoinSubqueryWithoutRowsReturnsNothing
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+
+FROM employees
+| EVAL language_code = languages
+| INNER JOIN (FROM languages_lookup | WHERE language_code > 100) ON language_code
+| STATS c = COUNT(*)
+;
+
+c:long
+0
+;
+
+innerJoinSubqueryOnNullKeyReturnsNothing
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+
+FROM languages_lookup
+| EVAL language_code = null::integer
+| INNER JOIN (FROM languages_lookup | EVAL other_name = language_name) ON language_code
+| STATS c = COUNT(*)
+;
+
+c:long
+0
+;
+
+innerJoinSubqueryOnNullTypedKey
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+
+ROW key = null
+| MV_EXPAND key
+| INNER JOIN (ROW key = 1, v = "one") ON key
+;
+
+key:null | v:keyword
+;
+
+innerJoinSubqueryMultivaluedKeyMatchesNothing
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+
+ROW key = [1, 2]
+| INNER JOIN (ROW key = 1, v = "one") ON key
+;
+warning:Line 2:3: evaluation of [INNER JOIN (ROW key = 1, v = \"one\") ON key] failed, treating result as null. Only first 20 failures recorded.
+warning:Line 2:3: java.lang.IllegalArgumentException: JOIN encountered multi-value
+
+key:integer | v:keyword
+;
+
+innerJoinSubqueryOnLongAndDoubleKeys
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+
+FROM employees
+| WHERE emp_no <= 10005
+| EVAL language_code = TO_LONG(languages)
+| INNER JOIN (FROM languages_lookup | EVAL language_code = TO_DOUBLE(language_code)) ON language_code
+| KEEP emp_no, language_code, language_name
+| SORT emp_no
+;
+
+emp_no:integer | language_code:long | language_name:keyword
+10001          | 2                  | French
+10003          | 4                  | German
+10005          | 1                  | English
+;
+
+innerJoinSubqueryThenSearchOnLeftField
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+required_capability: match_function
+// A search on a left field is pushed below the join, to the data nodes.
+
+FROM employees
+| EVAL language_code = languages
+| INNER JOIN (FROM languages_lookup) ON language_code
+| WHERE MATCH(first_name, "Georgi")
+| KEEP emp_no, first_name, language_name
+;
+
+emp_no:integer | first_name:keyword | language_name:keyword
+10001          | Georgi             | French
+;
+
+innerJoinSubqueryAfterSort
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+// The LIMIT applies to the rows the join returns, so the left rows without a match don't count toward it.
+
+FROM employees
+| WHERE emp_no <= 10015
+| EVAL language_code = languages
+| SORT emp_no DESC
+| INNER JOIN (FROM languages_lookup) ON language_code
+| KEEP emp_no, language_code, language_name
+| LIMIT 3
+;
+
+emp_no:integer | language_code:integer | language_name:keyword
+10013          | 1                     | English
+10010          | 4                     | German
+10009          | 1                     | English
+;
+
+innerJoinSubqueryAfterSortOnShadowedColumn
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+// The SORT reads the left language_name, which the subquery's language_name replaces.
+
+FROM employees
+| WHERE emp_no <= 10010
+| EVAL language_code = languages, language_name = first_name
+| SORT language_name
+| INNER JOIN (FROM languages_lookup) ON language_code
+| KEEP emp_no, language_name
+| LIMIT 3
+;
+
+emp_no:integer | language_name:keyword
+10006          | Spanish
+10010          | German
+10001          | French
+;
+
+innerJoinSubqueryInsideLeftOuterJoinSubquery
+required_capability: join_on_subquery
+required_capability: inner_join_on_subquery
+
+FROM employees
+| WHERE emp_no <= 10005
+| EVAL language_code = languages
+| LEFT OUTER JOIN (
+    FROM languages_lookup
+    | INNER JOIN (ROW language_code = [1, 2], tag = "picked" | MV_EXPAND language_code) ON language_code
+  ) ON language_code
+| KEEP emp_no, language_name, tag
+| SORT emp_no
+;
+
+emp_no:integer | language_name:keyword | tag:keyword
+10001          | French                | picked
+10002          | null                  | null
+10003          | null                  | null
+10004          | null                  | null
+10005          | English               | picked
 ;

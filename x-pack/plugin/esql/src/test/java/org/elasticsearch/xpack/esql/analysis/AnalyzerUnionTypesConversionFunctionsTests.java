@@ -122,13 +122,6 @@ public class AnalyzerUnionTypesConversionFunctionsTests extends ESTestCase {
         "the output type is the input type, so the union of different types is a type conflict"
     );
 
-    /** The conversion functions with optional arguments that aren't used on unions, and why. */
-    private static final Map<String, String> OPTIONAL_ARGUMENTS_NOT_ON_UNIONS = Map.of(
-        "to_text",
-        "its analyzer option is rejected on any index-mapped field, as it would re-analyze the values row by row, "
-            + "so it never applies to a union"
-    );
-
     @Override
     protected List<String> filteredWarnings() {
         return withDefaultLimitWarning(super.filteredWarnings());
@@ -200,7 +193,7 @@ public class AnalyzerUnionTypesConversionFunctionsTests extends ESTestCase {
 
     /**
      * The conversion functions with other arguments, optional or required, need them in {@link #WITH_OTHER_ARGUMENTS}, so that a new
-     * one is tested with them, unless there is a reason why they can't be used on a union.
+     * one is tested with them.
      */
     public void testConversionFunctionsWithOtherArgumentsAreTestedWithThem() {
         Set<String> tested = new TreeSet<>();
@@ -213,14 +206,7 @@ public class AnalyzerUnionTypesConversionFunctionsTests extends ESTestCase {
                 withOtherArguments.add(definition.name());
             }
         }
-        Set<String> expected = new TreeSet<>(tested);
-        expected.addAll(OPTIONAL_ARGUMENTS_NOT_ON_UNIONS.keySet());
-        assertThat(
-            "conversion functions with other arguments should be in WITH_OTHER_ARGUMENTS, "
-                + "or in OPTIONAL_ARGUMENTS_NOT_ON_UNIONS with a reason",
-            withOtherArguments,
-            equalTo(expected)
-        );
+        assertThat("conversion functions with other arguments should be in WITH_OTHER_ARGUMENTS", withOtherArguments, equalTo(tested));
     }
 
     private void assertUnionResolves(

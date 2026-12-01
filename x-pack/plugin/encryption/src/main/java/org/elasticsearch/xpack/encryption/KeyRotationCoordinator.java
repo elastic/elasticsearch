@@ -321,7 +321,7 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
         if (metadata == null) {
             if (activePasswordId != null
                 && featureService.clusterHasFeature(state, ProjectEncryptionKeyService.PROJECT_ENCRYPTION_KEY_FEATURE)) {
-                scheduleInstall(activePasswordId, state);
+                installWhenEveryNodeCanPersist(activePasswordId, state);
             }
             return;
         }
@@ -500,18 +500,6 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
     @Nullable
     ProjectEncryptionKeyMetadata getCurrentMetadata(ClusterState state) {
         return projectResolver.getProjectState(state).metadata().custom(ProjectEncryptionKeyMetadata.TYPE);
-    }
-
-    private void scheduleInstall(String passwordId, ClusterState state) {
-        if (ProjectEncryptionKeyPasswordSettings.hasPassword(settingsSupplier.get(), passwordId) == false) {
-            logger.warn(
-                "project encryption key install skipped: secure setting [{}{}] is not configured",
-                ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX,
-                passwordId
-            );
-            return;
-        }
-        installWhenEveryNodeCanPersist(passwordId, state);
     }
 
     /**

@@ -1881,7 +1881,7 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertThat(SchemaReconciliation.reconcileStrict(f1, metadata).nestedColumns(), equalTo(NestedColumns.NONE));
     }
 
-    /** A file without the column contributes no elements and no conflict. */
+    /** A file without the column contributes no elements and does not fail the dataset. */
     public void testNestedUnionKeepsColumnAbsentFromAFile() {
         StoragePath f1 = path("s3://b/f1.parquet");
         StoragePath f2 = path("s3://b/f2.parquet");
@@ -1895,54 +1895,93 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertThat(nestedUnion(metadata, new ArrayList<>()), equalTo(NestedColumns.of(List.of(answers))));
     }
 
-    /** A column that is a list of structures in one file and a scalar or a structure in another cannot be read as nested. */
-    public void testNestedUnionConflictsWithAnotherShape() {
+    /** A column that is a list of structures in one file and a scalar or a structure in another fails the dataset. */
+    public void testNestedUnionRejectsAnotherShape() {
         StoragePath f1 = path("s3://b/f1.parquet");
         StoragePath f2 = path("s3://b/f2.parquet");
         NestedColumns.NestedColumn answers = new NestedColumns.NestedColumn("answers", Map.of("type", DataType.KEYWORD), null);
         for (Attribute other : List.of(attr("answers", DataType.KEYWORD), attr("answers.type", DataType.KEYWORD))) {
             Map<StoragePath, SourceMetadata> metadata = orderedMap(f1, nestedMeta(answers), f2, meta(List.of(other)));
-            NestedColumns.NestedColumn merged = nestedUnion(metadata, new ArrayList<>()).get("answers");
-            assertThat(merged.conflict(), equalTo("[answers] is a list of structures in [f1.parquet] but not in [f2.parquet]"));
-            assertThat(merged.unreadable(), equalTo(null));
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> nestedUnion(metadata, new ArrayList<>()));
+            assertEquals("[answers] is a list of structures in [f1.parquet] but not in [f2.parquet]", e.getMessage());
         }
     }
 
-    /**
-     * A collection inside the element in one file, and a structure's fields at that path in another: the files disagree on
-     * the inner one's nested path, so the outer one cannot be read, with the message an index gives for that.
-     */
-    public void testNestedUnionConflictsOnAnInnerCollectionThatIsAStructureElsewhere() {
+    /** A list inside the elements in one file, and a structure's fields at that path in another, fails the dataset. */
+    public void testNestedUnionRejectsAnInnerListThatIsAStructureElsewhere() {
         StoragePath f1 = path("s3://b/f1.parquet");
         StoragePath f2 = path("s3://b/f2.parquet");
-        NestedColumns.NestedColumn items = new NestedColumns.NestedColumn("items", Map.of("qty", DataType.LONG), null);
-        NestedColumns.NestedColumn discounts = new NestedColumns.NestedColumn("items.discounts", Map.of("code", DataType.KEYWORD), null);
-        SourceMetadata nestedInside = new SimpleSourceMetadata(
+        SourceMetadata nestedInside = nestedMeta(
             List.of(attr("items", DataType.UNSUPPORTED)),
-            "parquet",
-            "s3://b/f1",
-            null,
-            null,
-            NestedColumns.of(List.of(items, discounts)).writeTo(null),
-            null
+            new NestedColumns.NestedColumn("items", Map.of("qty", DataType.LONG), null),
+            new NestedColumns.NestedColumn("items.discounts", Map.of("code", DataType.KEYWORD), null)
         );
         SourceMetadata structInside = nestedMeta(
             new NestedColumns.NestedColumn("items", Map.of("qty", DataType.LONG, "discounts.code", DataType.KEYWORD), null)
         );
-        Map<StoragePath, SourceMetadata> metadata = orderedMap(f1, nestedInside, f2, structInside);
-        NestedColumns merged = nestedUnion(metadata, new ArrayList<>());
-        assertThat(
-            merged.get("items").conflict(),
-            equalTo("its nested path is [items.discounts] in [f1.parquet] but [items] in [f2.parquet]")
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> nestedUnion(orderedMap(f1, nestedInside, f2, structInside), new ArrayList<>())
         );
-        assertThat(merged.get("items.discounts").conflict(), equalTo(null));
+        assertEquals("[items.discounts] is a list of structures in [f1.parquet] but a structure in [f2.parquet]", e.getMessage());
 
         // Positive control: both files nest it the same way
-        Map<StoragePath, SourceMetadata> agreeing = orderedMap(f1, nestedInside, f2, nestedInside);
-        assertThat(nestedUnion(agreeing, new ArrayList<>()).get("items").conflict(), equalTo(null));
+        NestedColumns agreeing = nestedUnion(orderedMap(f1, nestedInside, f2, nestedInside), new ArrayList<>());
+        assertThat(agreeing.get("items.discounts").leaves(), equalTo(Map.of("code", DataType.KEYWORD)));
     }
 
-    /** A shape one file's reader cannot read stays unreadable whatever the other files say, and is no conflict. */
+    /**
+     * A structure {@code a} holding a list {@code b} in one file, and a list {@code a} holding the list {@code b} in another,
+     * fails the dataset whichever file is listed first.
+     */
+    public void testNestedUnionRejectsAnOuterListThatIsAStructureElsewhere() {
+        StoragePath f = path("s3://b/f.parquet");
+        StoragePath g = path("s3://b/g.parquet");
+        NestedColumns.NestedColumn innerList = new NestedColumns.NestedColumn("a.b", Map.of("x", DataType.KEYWORD), null);
+        SourceMetadata structOuter = nestedMeta(List.of(attr("a.b", DataType.UNSUPPORTED)), innerList);
+        SourceMetadata listOuter = nestedMeta(
+            List.of(attr("a", DataType.UNSUPPORTED)),
+            new NestedColumns.NestedColumn("a", Map.of("c", DataType.KEYWORD), null),
+            innerList
+        );
+        for (Map<StoragePath, SourceMetadata> metadata : List.of(
+            orderedMap(f, structOuter, g, listOuter),
+            orderedMap(g, listOuter, f, structOuter)
+        )) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> nestedUnion(metadata, new ArrayList<>()));
+            assertEquals("[a] is a list of structures in [g.parquet] but not in [f.parquet]", e.getMessage());
+        }
+    }
+
+    /**
+     * A field of the elements that one file cannot read as a column, such as a map, and another reads as a value, fails the
+     * dataset rather than reading the structure as a string; two values of different types still merge, as for a column.
+     */
+    public void testNestedUnionRejectsAStructureFieldThatIsAValueElsewhere() {
+        StoragePath f1 = path("s3://b/f1.parquet");
+        StoragePath f2 = path("s3://b/f2.parquet");
+        SourceMetadata map = nestedMeta(new NestedColumns.NestedColumn("answers", Map.of("meta", DataType.UNSUPPORTED), null));
+        SourceMetadata value = nestedMeta(new NestedColumns.NestedColumn("answers", Map.of("meta", DataType.LONG), null));
+        for (boolean mapFirst : new boolean[] { true, false }) {
+            Map<StoragePath, SourceMetadata> metadata = mapFirst ? orderedMap(f1, map, f2, value) : orderedMap(f1, value, f2, map);
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> nestedUnion(metadata, new ArrayList<>()));
+            assertEquals(
+                "nested field [answers.meta] is [unsupported] in ["
+                    + (mapFirst ? "f1" : "f2")
+                    + ".parquet] but a supported type in ["
+                    + (mapFirst ? "f2" : "f1")
+                    + ".parquet]",
+                e.getMessage()
+            );
+        }
+
+        // Positive control: two values of different types merge to keyword
+        SourceMetadata text = nestedMeta(new NestedColumns.NestedColumn("answers", Map.of("meta", DataType.KEYWORD), null));
+        NestedColumns merged = nestedUnion(orderedMap(f1, value, f2, text), new ArrayList<>());
+        assertThat(merged.get("answers").leaves(), equalTo(Map.of("meta", DataType.KEYWORD)));
+    }
+
+    /** A shape one file's reader cannot read stays unreadable whatever the other files say. */
     public void testNestedUnionKeepsUnreadable() {
         StoragePath f1 = path("s3://b/f1.parquet");
         StoragePath f2 = path("s3://b/f2.parquet");
@@ -1950,11 +1989,10 @@ public class SchemaReconciliationTests extends ESTestCase {
             f1,
             nestedMeta(new NestedColumns.NestedColumn("answers", Map.of("type", DataType.KEYWORD), null)),
             f2,
-            nestedMeta(new NestedColumns.NestedColumn("answers", Map.of("type", DataType.KEYWORD), null, "cannot be read yet"))
+            nestedMeta(new NestedColumns.NestedColumn("answers", Map.of("type", DataType.KEYWORD), "cannot be read yet"))
         );
         NestedColumns.NestedColumn merged = nestedUnion(metadata, new ArrayList<>()).get("answers");
         assertThat(merged.unreadable(), equalTo("cannot be read yet"));
-        assertThat(merged.conflict(), equalTo(null));
     }
 
     /** Strict refuses files whose nested columns differ, naming only the first field that differs. */
@@ -1983,6 +2021,19 @@ public class SchemaReconciliationTests extends ESTestCase {
         NestedColumns.NestedColumn answers = new NestedColumns.NestedColumn("answers", Map.of("ttl", DataType.LONG), null);
         Map<StoragePath, SourceMetadata> metadata = orderedMap(f1, nestedMeta(answers), f2, nestedMeta(answers));
         assertThat(SchemaReconciliation.reconcileStrict(f1, metadata).nestedColumns(), equalTo(NestedColumns.of(List.of(answers))));
+    }
+
+    /** A file with the columns {@code schema} and the nested columns {@code nested}. */
+    private static SourceMetadata nestedMeta(List<Attribute> schema, NestedColumns.NestedColumn... nested) {
+        return new SimpleSourceMetadata(
+            schema,
+            "parquet",
+            "s3://b/nested",
+            null,
+            null,
+            NestedColumns.of(List.of(nested)).writeTo(null),
+            null
+        );
     }
 
     /** A file whose nested column is {@code column}, the unsupported column it reads as, then {@code columns}. */

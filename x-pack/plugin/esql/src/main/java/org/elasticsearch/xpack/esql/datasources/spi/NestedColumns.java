@@ -29,7 +29,6 @@ public record NestedColumns(Map<String, NestedColumn> columns) {
     public static final String KEY = "_nested.columns";
 
     private static final String LEAVES = "leaves";
-    private static final String CONFLICT = "conflict";
     private static final String UNREADABLE = "unreadable";
 
     public static final NestedColumns NONE = new NestedColumns(Map.of());
@@ -39,26 +38,15 @@ public record NestedColumns(Map<String, NestedColumn> columns) {
     }
 
     /**
-     * One nested column. Either reason is raised at a {@code NESTED_EXPAND} of it, as its nested scope's conflict.
+     * One nested column.
      *
      * @param path       dotted path, as the query names it
      * @param leaves     each element's fields, by name relative to {@code path}, with their types, sorted by name
-     * @param conflict   why the dataset's files disagree about the column, or {@code null} when they agree
      * @param unreadable why the reader cannot read the column's shape one element at a time, or {@code null} when it can
      */
-    public record NestedColumn(String path, Map<String, DataType> leaves, @Nullable String conflict, @Nullable String unreadable) {
+    public record NestedColumn(String path, Map<String, DataType> leaves, @Nullable String unreadable) {
         public NestedColumn {
             leaves = new TreeMap<>(leaves);
-        }
-
-        /** A column with no reason it cannot be read, or one whose files disagree. */
-        public NestedColumn(String path, Map<String, DataType> leaves, @Nullable String conflict) {
-            this(path, leaves, conflict, null);
-        }
-
-        /** Whether a query can read the column one element at a time. */
-        public boolean readable() {
-            return conflict == null && unreadable == null;
         }
     }
 
@@ -102,10 +90,7 @@ public record NestedColumns(Map<String, NestedColumn> columns) {
                 }
                 leaves.put(asString(leaf.getKey(), path), type);
             }
-            columns.put(
-                path,
-                new NestedColumn(path, leaves, optionalString(encoded.get(CONFLICT), path), optionalString(encoded.get(UNREADABLE), path))
-            );
+            columns.put(path, new NestedColumn(path, leaves, optionalString(encoded.get(UNREADABLE), path)));
         }
         return new NestedColumns(columns);
     }
@@ -157,9 +142,6 @@ public record NestedColumns(Map<String, NestedColumn> columns) {
             column.leaves().forEach((name, type) -> leaves.put(name, type.typeName()));
             Map<String, Object> encoded = new HashMap<>();
             encoded.put(LEAVES, leaves);
-            if (column.conflict() != null) {
-                encoded.put(CONFLICT, column.conflict());
-            }
             if (column.unreadable() != null) {
                 encoded.put(UNREADABLE, column.unreadable());
             }

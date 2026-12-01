@@ -44,8 +44,8 @@ public class NestedColumnsTests extends ESTestCase {
                 ),
                 null
             ),
-            new NestedColumns.NestedColumn("hops", Map.of("host", DataType.KEYWORD), null, "[hops.links] cannot be read yet"),
-            new NestedColumns.NestedColumn("spans", Map.of("id", DataType.INTEGER), "[spans] is a list of structures in [a] but not in [b]")
+            new NestedColumns.NestedColumn("hops", Map.of("host", DataType.KEYWORD), "[hops.links] cannot be read yet"),
+            new NestedColumns.NestedColumn("spans", Map.of("id", DataType.INTEGER), null)
         )
     );
 
@@ -80,7 +80,7 @@ public class NestedColumnsTests extends ESTestCase {
             Map.of("answers", Map.of()),
             Map.of("answers", Map.of("leaves", Map.of("ttl", 3))),
             Map.of("answers", Map.of("leaves", Map.of("ttl", "no_such_type"))),
-            Map.of("answers", Map.of("leaves", Map.of(), "conflict", 1))
+            Map.of("answers", Map.of("leaves", Map.of(), "unreadable", 1))
         );
         for (Object record : malformed) {
             IllegalArgumentException e = expectThrows(

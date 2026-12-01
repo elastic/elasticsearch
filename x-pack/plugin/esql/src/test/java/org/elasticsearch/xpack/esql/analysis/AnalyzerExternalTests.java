@@ -797,19 +797,11 @@ public class AnalyzerExternalTests extends ESTestCase {
 
     /**
      * A dataset's list of structures stays one of its columns, an unsupported one, whether or not the build describes it as
-     * nested, the reader cannot read it, or its files disagree about it.
+     * nested and whether or not the reader can read it.
      */
     public void testNestedColumnStaysADatasetColumn() {
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
-        String conflict = "[answers] is a list of structures in [f1.parquet] but not in [f2.parquet]";
-        List<TestAnalyzer> datasets = List.of(
-            nestedDataset(null),
-            nestedDataset(conflict),
-            nestedDataset(
-                new NestedColumns.NestedColumn("answers", Map.of("type", KEYWORD), null, "[answers] holds more than [2] fields"),
-                List.of(referenceAttribute("question", KEYWORD), referenceAttribute("answers", DataType.UNSUPPORTED))
-            )
-        );
+        List<TestAnalyzer> datasets = List.of(nestedDataset(null), nestedDataset("[answers] holds more than [2] fields"));
         for (TestAnalyzer dataset : datasets) {
             var output = externalLeafOutput(analyzeDataset(dataset, S3_PATH, "FROM " + DATASET_NAME));
             assertThat(output.stream().map(Attribute::name).toList(), equalTo(List.of("question", "answers")));
@@ -819,18 +811,18 @@ public class AnalyzerExternalTests extends ESTestCase {
 
     /**
      * A dataset with {@code question} and a list of structures {@code answers} whose elements hold {@code type} and
-     * {@code ttl}, as schema discovery describes it; {@code conflict} is the reason the list cannot be read, or {@code null}.
+     * {@code ttl}, as schema discovery describes it; {@code unreadable} is the reason the list cannot be read, or {@code null}.
      */
-    private static TestAnalyzer nestedDataset(String conflict) {
+    private static TestAnalyzer nestedDataset(String unreadable) {
         return nestedDataset(
-            conflict,
+            unreadable,
             List.of(referenceAttribute("question", KEYWORD), referenceAttribute("answers", DataType.UNSUPPORTED))
         );
     }
 
     /** As {@link #nestedDataset(String)}, with the file columns {@code schema}. */
-    private static TestAnalyzer nestedDataset(String conflict, List<Attribute> schema) {
-        return nestedDataset(new NestedColumns.NestedColumn("answers", Map.of("type", KEYWORD, "ttl", LONG), conflict), schema);
+    private static TestAnalyzer nestedDataset(String unreadable, List<Attribute> schema) {
+        return nestedDataset(new NestedColumns.NestedColumn("answers", Map.of("type", KEYWORD, "ttl", LONG), unreadable), schema);
     }
 
     /** A dataset with the file columns {@code schema} and the one nested column {@code column}. */

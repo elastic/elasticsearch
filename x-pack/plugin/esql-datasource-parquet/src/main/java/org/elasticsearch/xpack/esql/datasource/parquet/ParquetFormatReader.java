@@ -1439,8 +1439,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             for (ParquetCollections.Leaf leaf : collection.leaves()) {
                 leaves.put(leaf.name(), leaf.type());
             }
-            // A shape the reader cannot read is no disagreement between files: one file says it alone
-            columns.add(new NestedColumns.NestedColumn(collection.path(), leaves, null, collection.unsupported()));
+            columns.add(new NestedColumns.NestedColumn(collection.path(), leaves, collection.unsupported()));
         }
         return NestedColumns.of(columns);
     }

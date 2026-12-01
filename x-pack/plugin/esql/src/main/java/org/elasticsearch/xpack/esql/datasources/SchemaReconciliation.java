@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.WidenedColumn;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -35,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -437,82 +439,98 @@ public final class SchemaReconciliation {
      * The nested columns of a {@code union_by_name} dataset. A column nested in some files and absent from the others is
      * nested, with no elements in the files that lack it. Its fields are the union of each file's, a field's type merged as a
      * column's is ({@link #widenToCommonOrKeyword}) and recorded in {@code merge}, keyed by the field's dotted path, so a
-     * change of type warns as a column's does. A column nested in one file and, in another, a column of another
-     * type or a structure's fields carries a conflict, so a query reading it as nested is told why rather than reading half
-     * the files. A column one file's reader cannot read is unreadable, whatever the others say.
+     * change of type warns as a column's does. A column one file's reader cannot read is unreadable, whatever the others say.
+     *
+     * @throws IllegalArgumentException where the files disagree on a structure, which no merge reads as a string: a column
+     *                                  that is a list of structures in one file and not in another, a list inside the
+     *                                  elements at different paths, or a field that holds a structure in one file and a value
+     *                                  in another
      */
     private static NestedColumns reconcileNestedUnionByName(Map<StoragePath, SourceMetadata> fileMetadata, Merge merge) {
         if (anyNested(fileMetadata) == false) {
             return NestedColumns.NONE;
         }
         FileLabels label = new FileLabels(fileMetadata.keySet());
-        Map<String, Map<String, DataType>> leaves = new LinkedHashMap<>();
+        Map<String, Map<String, DataType>> leaves = new TreeMap<>();
         Map<String, String> unreadable = new HashMap<>();
-        Map<String, String> conflicts = new HashMap<>();
         Map<String, StoragePath> nestedIn = new HashMap<>();
         Map<StoragePath, NestedColumns> byFile = new LinkedHashMap<>();
         for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
             NestedColumns file = entry.getValue().nestedColumns();
             byFile.put(entry.getKey(), file);
-            for (NestedColumns.NestedColumn column : file.columns().values()) {
+            // In path order, so which disagreement is reported does not depend on the order of a file's record
+            for (NestedColumns.NestedColumn column : new TreeMap<>(file.columns()).values()) {
                 nestedIn.putIfAbsent(column.path(), entry.getKey());
                 if (column.unreadable() != null) {
                     unreadable.putIfAbsent(column.path(), column.unreadable());
                 }
                 Map<String, DataType> merged = leaves.computeIfAbsent(column.path(), p -> new HashMap<>());
-                column.leaves().forEach((name, type) -> {
-                    String key = column.path() + "." + name;
+                for (Map.Entry<String, DataType> leaf : column.leaves().entrySet()) {
+                    String key = column.path() + "." + leaf.getKey();
+                    DataType type = leaf.getValue();
                     merge.contributions().computeIfAbsent(key, ColumnContributions::new).add(entry.getKey(), type);
                     MergeEntry existing = merge.unified().get(key);
                     if (existing == null) {
                         merge.unified().put(key, new MergeEntry(type, true, entry.getKey()));
                     } else if (existing.type != type) {
+                        if (existing.type == DataType.UNSUPPORTED || type == DataType.UNSUPPORTED) {
+                            // An unsupported field never widens, so the file that first had the field had it as it is now
+                            boolean unsupportedHere = type == DataType.UNSUPPORTED;
+                            throw new IllegalArgumentException(
+                                "nested field ["
+                                    + key
+                                    + "] is [unsupported] in ["
+                                    + label.apply(unsupportedHere ? entry.getKey() : existing.firstSeenIn)
+                                    + "] but a supported type in ["
+                                    + label.apply(unsupportedHere ? existing.firstSeenIn : entry.getKey())
+                                    + "]"
+                            );
+                        }
                         existing.type = widenToCommonOrKeyword(existing.type, type);
                     }
-                    merged.put(name, merge.unified().get(key).type);
-                });
+                    merged.put(leaf.getKey(), merge.unified().get(key).type);
+                }
             }
         }
         for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
             NestedColumns file = byFile.get(entry.getKey());
             for (Attribute attribute : entry.getValue().schema()) {
-                String path = nestedPathOf(attribute.name(), leaves.keySet());
-                if (path != null && file.get(path) == null) {
-                    conflicts.putIfAbsent(
-                        path,
-                        "["
-                            + path
-                            + "] is a list of structures in ["
-                            + label.apply(nestedIn.get(path))
-                            + "] but not in ["
-                            + label.apply(entry.getKey())
-                            + "]"
-                    );
+                // Every nested path the column is, or is a field of a structure at: the file must describe each as nested
+                for (String path : leaves.keySet()) {
+                    if ((attribute.name().equals(path) || attribute.name().startsWith(path + ".")) && file.get(path) == null) {
+                        throw new IllegalArgumentException(
+                            "["
+                                + path
+                                + "] is a list of structures in ["
+                                + label.apply(nestedIn.get(path))
+                                + "] but not in ["
+                                + label.apply(entry.getKey())
+                                + "]"
+                        );
+                    }
                 }
             }
         }
-        // A collection inside another's element in one file, and fields of a structure there in another: the files disagree
-        // on the inner one's nested path, so the outer one cannot be read, as an index's cannot
+        // A list inside another's elements in one file, and fields of a structure there in another
         for (Map.Entry<StoragePath, NestedColumns> entry : byFile.entrySet()) {
             NestedColumns file = entry.getValue();
-            for (NestedColumns.NestedColumn outer : file.columns().values()) {
+            for (NestedColumns.NestedColumn outer : new TreeMap<>(file.columns()).values()) {
                 for (String leaf : outer.leaves().keySet()) {
                     String field = outer.path() + "." + leaf;
+                    // The shortest inner path that another file nests the field under and this one does not
                     String inner = leaves.keySet()
                         .stream()
                         .filter(path -> path.startsWith(outer.path() + ".") && (field.equals(path) || field.startsWith(path + ".")))
-                        .findFirst()
+                        .filter(path -> file.get(path) == null)
+                        .min(Comparator.naturalOrder())
                         .orElse(null);
-                    if (inner != null && file.get(inner) == null) {
-                        conflicts.putIfAbsent(
-                            outer.path(),
-                            "its nested path is ["
+                    if (inner != null) {
+                        throw new IllegalArgumentException(
+                            "["
                                 + inner
-                                + "] in ["
+                                + "] is a list of structures in ["
                                 + label.apply(nestedIn.get(inner))
-                                + "] but ["
-                                + outer.path()
-                                + "] in ["
+                                + "] but a structure in ["
                                 + label.apply(entry.getKey())
                                 + "]"
                         );
@@ -521,21 +539,8 @@ public final class SchemaReconciliation {
             }
         }
         List<NestedColumns.NestedColumn> columns = new ArrayList<>(leaves.size());
-        leaves.forEach(
-            (path, fields) -> columns.add(new NestedColumns.NestedColumn(path, fields, conflicts.get(path), unreadable.get(path)))
-        );
+        leaves.forEach((path, fields) -> columns.add(new NestedColumns.NestedColumn(path, fields, unreadable.get(path))));
         return NestedColumns.of(columns);
-    }
-
-    /** The nested path {@code column} is, or a field of a structure at, or {@code null}. */
-    @Nullable
-    private static String nestedPathOf(String column, Set<String> paths) {
-        for (String path : paths) {
-            if (column.equals(path) || column.startsWith(path + ".")) {
-                return path;
-            }
-        }
-        return null;
     }
 
     private static void validateStrictMatch(

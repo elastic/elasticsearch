@@ -14,6 +14,7 @@ import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.Pruning;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.TopFieldDocs;
+import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.DocValueFormat;
@@ -42,10 +43,11 @@ class BottomSortValuesCollector {
         this.topNSize = topNSize;
         this.comparators = new FieldComparator<?>[sortFields.length];
         this.reverseMuls = new int[sortFields.length];
-        this.sortFields = sortFields;
+        this.sortFields = new SortField[sortFields.length];
         for (int i = 0; i < sortFields.length; i++) {
-            comparators[i] = sortFields[i].getComparator(1, Pruning.NONE);
-            reverseMuls[i] = sortFields[i].getReverse() ? -1 : 1;
+            this.sortFields[i] = Lucene.rewriteMergeSortField(sortFields[i]);
+            comparators[i] = this.sortFields[i].getComparator(1, Pruning.NONE);
+            reverseMuls[i] = this.sortFields[i].getReverse() ? -1 : 1;
         }
     }
 
@@ -93,7 +95,8 @@ class BottomSortValuesCollector {
      */
     private boolean validateShardSortFields(SortField[] shardSortFields) {
         for (int i = 0; i < shardSortFields.length; i++) {
-            if (shardSortFields[i].equals(sortFields[i]) == false) {
+            // in-process results carry per-shard comparator sources that never compare equal, so compare the wire form
+            if (Lucene.rewriteMergeSortField(shardSortFields[i]).equals(sortFields[i]) == false) {
                 // ignore shards response that would make the sort incompatible
                 // (e.g.: mixing keyword/numeric or long/double).
                 // TODO: we should fail the entire request because the topdocs

@@ -484,9 +484,7 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
                 if (position == null) {
                     positions.put(attr.name(), output.size());
                     output.add(attr);
-                } else if (hasTypeConflict(attr) && hasTypeConflict(output.get(position)) == false) {
-                    // Every branch has this column as UNSUPPORTED. Keep a union type over a plain unsupported type, so the merged
-                    // column is not mistaken for one that is always null.
+                } else if (replacesUnsupported(attr, output.get(position))) {
                     output.set(position, attr);
                 }
             }
@@ -495,11 +493,19 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
     }
 
     /**
-     * Whether {@code attr} is a union type: a field with different types across the indices or subqueries it is read from.
+     * Whether {@code attr} should be the merged column in place of {@code kept}. Every branch has this column as UNSUPPORTED, and a
+     * column that is not always null, such as a union type, wins over one that is, so the merged column is not mistaken for one.
      */
-    private static boolean hasTypeConflict(Attribute attr) {
+    private static boolean replacesUnsupported(Attribute attr, Attribute kept) {
+        return kept.dataType() == DataType.UNSUPPORTED && isUnsupportedWithValues(kept) == false && isUnsupportedWithValues(attr);
+    }
+
+    private static boolean isUnsupportedWithValues(Attribute attr) {
+        if (attr.dataType() != DataType.UNSUPPORTED) {
+            return false;
+        }
         if (attr instanceof UnsupportedAttribute ua) {
-            return ua.originalTypes().size() > 1;
+            return ua.isAlwaysNull() == false;
         }
         return attr instanceof FieldAttribute fa && fa.hasTypeConflicts();
     }

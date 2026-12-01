@@ -65,9 +65,9 @@ Every column in scope is part of the comparison, so `DEDUP` reads every column o
 :::{include} ../../generated/x-pack-esql/syntax/dedup-unsupported-types.md
 :::
 
-Every column in scope is checked as if it were listed in `LIMIT 1 BY`. A column that `LIMIT 1 BY` rejects makes `DEDUP` fail with the same error, with one exception: a column of an `unsupported` type is always `null`, so it cannot tell rows apart, and `DEDUP` ignores it.
+Every column in scope is checked as if it were listed in `LIMIT 1 BY`. A column that `LIMIT 1 BY` rejects makes `DEDUP` fail, with one exception: a column of an `unsupported` type is always `null`, so it cannot tell rows apart, and `DEDUP` ignores it.
 
-A field mapped to incompatible types across the indices or subqueries a query reads (a union type) is not ignored. For example, if `emp_no` is `integer` in one index and `long` in another, `FROM employees, employees_incompatible | KEEP emp_no | DEDUP` fails, as `LIMIT 1 BY emp_no` does. Convert the field to a single type before `DEDUP`, as in `EVAL emp_no = emp_no::long | DEDUP`, or drop it.
+A field mapped to incompatible types across the indices or subqueries a query reads (a union type) is not ignored. For example, if `emp_no` is `integer` in one index and `long` in another, `FROM employees, employees_incompatible | KEEP emp_no | DEDUP` fails with the same error as `LIMIT 1 BY emp_no`. Convert the field to a single type before `DEDUP`, as in `EVAL emp_no = emp_no::long | DEDUP`, or drop it.
 
 Full-text searches on indexed fields (such as `MATCH` or `KQL`) can't appear after `DEDUP` in the same pipeline.
 

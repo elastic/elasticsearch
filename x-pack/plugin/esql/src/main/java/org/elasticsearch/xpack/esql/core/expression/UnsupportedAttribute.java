@@ -191,4 +191,18 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
     public List<String> originalTypes() {
         return field().getOriginalTypes();
     }
+
+    /**
+     * Whether the column is {@code null} in every row: its type is unsupported, or every type merged into it from the subqueries of a
+     * {@code FROM} is unsupported or {@code null}. A column that is unusable because of a conflict or a restriction, such as a field
+     * mapped to different types across indices, carries a custom message and is not always null.
+     */
+    public boolean isAlwaysNull() {
+        if (hasCustomMessage == false) {
+            return true;
+        }
+        List<String> types = originalTypes();
+        return types.isEmpty() == false
+            && types.stream().allMatch(type -> type.equals(DataType.UNSUPPORTED.typeName()) || type.equals(DataType.NULL.typeName()));
+    }
 }

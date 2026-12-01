@@ -76,18 +76,19 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
     /**
      * The columns DEDUP compares, each checked as if it were listed in {@code LIMIT 1 BY}. Synthetic attributes
      * (e.g. union-type conversions pushed into UnionAll branches) are dropped before the final output, so the user
-     * never dedups on them. A column of an unsupported type is always null, so it cannot tell rows apart and is
-     * ignored. A union-type column, one with different types across the indices or subqueries it is read from, is
-     * also an {@link UnsupportedAttribute}, but it has values, so it is a key and fails verification like it does in
-     * {@code LIMIT 1 BY}. The {@code _unmapped_fields} column that {@code LOAD_ALL} adds is a key like any other:
-     * rows that differ only in unmapped fields are different rows. {@code _doc} is internal and implicitly dropped.
+     * never dedups on them. A column that is always null, such as one of an unsupported type, cannot tell rows apart
+     * and is ignored. Any other {@link UnsupportedAttribute}, such as a union-type column (one with different types
+     * across the indices or subqueries it is read from) or a time-series role conflict, is a key and fails
+     * verification like it does in {@code LIMIT 1 BY}. The {@code _unmapped_fields} column that {@code LOAD_ALL}
+     * adds is a key like any other: rows that differ only in unmapped fields are different rows. {@code _doc} is
+     * internal and implicitly dropped.
      */
     private static boolean isDedupKey(Attribute attr) {
         if (attr.dataType() == DataType.DOC_DATA_TYPE || attr.synthetic()) {
             return false;
         }
         if (attr instanceof UnsupportedAttribute ua) {
-            return ua.originalTypes().size() > 1;
+            return ua.isAlwaysNull() == false;
         }
         return true;
     }

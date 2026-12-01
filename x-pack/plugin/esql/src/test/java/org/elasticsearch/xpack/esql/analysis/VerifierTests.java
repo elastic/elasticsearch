@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.DataTypeConverter;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
@@ -5644,6 +5645,29 @@ public class VerifierTests extends AnalyzerTestCase {
     public void testDedupIgnoresUnsupportedColumn() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
         dedupUnionTypesAnalyzer().query("FROM test* | KEEP unsupported, name | DEDUP");
+    }
+
+    public void testDedupRejectsTimeSeriesRoleConflictLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        Map<String, EsField> mapping = Map.of(
+            "role_conflict",
+            new InvalidMappedTsField(
+                "role_conflict",
+                "Cannot use field [role_conflict], it is a dimension in [test1] and a metric in [test2]"
+            )
+        );
+        TestAnalyzer analyzer = analyzer().addIndex("test*", IndexResolution.valid(EsIndexGenerator.esIndex("test*", mapping)))
+            .stripErrorPrefix(true);
+        assertDedupRejectsLikeLimitBy(analyzer, "FROM test* | KEEP role_conflict", "role_conflict");
+    }
+
+    public void testDedupIgnoresColumnOfUnsupportedAndNullSubqueries() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        TestAnalyzer analyzer = unsupportedInEverySubqueryAnalyzer();
+        String query = "FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name)";
+        analyzer.error(query + " | LIMIT 1 BY x", containsString("conflicting data types in subqueries: [unsupported, null]"));
+        analyzer.query(query + " | DEDUP");
     }
 
     /**

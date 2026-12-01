@@ -13,12 +13,39 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.expression.AbstractNamedExpressionSerializationTests;
 
+import java.util.List;
+
 import static org.elasticsearch.xpack.esql.type.EsFieldTestUtils.randomUnsupportedEsField;
+import static org.hamcrest.Matchers.is;
 
 public class UnsupportedAttributeTests extends AbstractNamedExpressionSerializationTests<UnsupportedAttribute> {
     @Override
     protected UnsupportedAttribute createTestInstance() {
         return randomUnsupportedAttribute();
+    }
+
+    public void testUnsupportedTypeIsAlwaysNull() {
+        assertThat(attribute(null, "ip_range").isAlwaysNull(), is(true));
+    }
+
+    public void testUnionTypeIsNotAlwaysNull() {
+        assertThat(attribute("Cannot use field [x] due to ambiguities", "integer", "long").isAlwaysNull(), is(false));
+    }
+
+    public void testUnionOfUnsupportedAndNullIsAlwaysNull() {
+        assertThat(attribute("Column [x] has conflicting data types in subqueries", "unsupported", "null").isAlwaysNull(), is(true));
+    }
+
+    public void testUnionOfUnsupportedAndSupportedTypeIsNotAlwaysNull() {
+        assertThat(attribute("Column [x] has conflicting data types in subqueries", "unsupported", "keyword").isAlwaysNull(), is(false));
+    }
+
+    public void testConflictWithoutTypesIsNotAlwaysNull() {
+        assertThat(attribute("role conflict").isAlwaysNull(), is(false));
+    }
+
+    private static UnsupportedAttribute attribute(String customMessage, String... originalTypes) {
+        return new UnsupportedAttribute(Source.EMPTY, "x", new UnsupportedEsField("x", List.of(originalTypes)), customMessage);
     }
 
     public static UnsupportedAttribute randomUnsupportedAttribute() {

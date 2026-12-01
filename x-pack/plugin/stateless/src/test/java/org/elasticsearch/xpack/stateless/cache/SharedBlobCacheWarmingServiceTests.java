@@ -141,6 +141,7 @@ import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -1254,6 +1255,457 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 task.onResponse(() -> {});
             }
             safeGet(future);
+        }
+    }
+
+    /**
+     * The offline warming of a blob is one task of the whole range of the blob, that is ordered by its start so always at offset 0.
+     * When {@link SharedBlobCacheWarmingService#ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING} is enabled it is split by cache region, so
+     * that each task is ordered by its own offset in the blob. The tasks of a blob are created lazily: only
+     * {@link SharedBlobCacheWarmingService#WARM_BYTE_RANGE_PER_FILE_CONCURRENCY_SETTING} of them exist at a time, and the next one is
+     * created when one is done.
+     */
+    public void testOfflineWarmingOfBlobIsSplitByRegionOnlyWhenOrderingByBlobOffset() throws Exception {
+        final long regionSize = SharedBytes.PAGE_SIZE * 4L;
+        final int perFileConcurrency = 2;
+        // a blob of 6 regions with a last region that is not whole, a blob of 3 regions, and a blob that is less than a region
+        final var endOffsets = List.of(5 * regionSize + regionSize / 2, 3 * regionSize, regionSize / 2);
+        final var regionsOfBlobs = List.of(6, 3, 1);
+        final int numBlobs = endOffsets.size();
+
+        for (final boolean orderByBlobOffset : new boolean[] { false, true }) {
+            final var warming = warmBlobsWithOfflineWarming(
+                OfflineWarmingScenario.WARMED,
+                orderByBlobOffset,
+                perFileConcurrency,
+                regionSize,
+                endOffsets
+            );
+            assertThat(warming.failure(), nullValue());
+
+            // the tasks that exist before any is done: one for each blob, or at most the concurrency for each blob
+            assertThat(warming.initialTasks(), equalTo(orderByBlobOffset ? 2L + 2L + 1L : 3L));
+
+            // The BCC blob metrics count blobs, not the tasks that warm them
+            assertThat(warming.enqueuedBlobsAtStart(), equalTo((long) numBlobs));
+            assertThat(warming.blobsStillCountedAtEnd(), equalTo(0L));
+            assertThat(warming.doneBlobs(), equalTo((long) numBlobs));
+
+            final var tasksByBlob = new HashMap<String, List<SharedBlobCacheWarmingService.AbstractWarmer.WarmBlobByteRangeTask>>();
+            for (final var task : warming.tasks()) {
+                tasksByBlob.computeIfAbsent(task.bccBlob.blobName(), blobName -> new ArrayList<>()).add(task);
+            }
+            assertThat(tasksByBlob.keySet(), hasSize(numBlobs));
+
+            for (int i = 0; i < numBlobs; i++) {
+                final long endOffset = endOffsets.get(i);
+                final var tasks = tasksByBlob.get(BccBlob.blobNameFromGeneration(i + 1L));
+                if (orderByBlobOffset == false) {
+                    assertThat(tasks, hasSize(1));
+                    assertThat(tasks.getFirst().byteRangeToWarm, equalTo(ByteRange.of(0, endOffset)));
+                    assertThat(tasks.getFirst().orderingBlobOffset(), equalTo(0L));
+                } else {
+                    // the tasks are contiguous from the start of the blob to the end of the range to warm, one per region
+                    final var ranges = tasks.stream()
+                        .map(task -> task.byteRangeToWarm)
+                        .sorted(Comparator.comparingLong(ByteRange::start))
+                        .toList();
+                    assertThat(ranges, hasSize(regionsOfBlobs.get(i)));
+                    long expectedStart = 0;
+                    for (final var range : ranges) {
+                        assertThat(range.start(), equalTo(expectedStart));
+                        assertThat(range.start() / regionSize, equalTo((range.end() - 1) / regionSize));
+                        expectedStart = range.end();
+                    }
+                    assertThat(expectedStart, equalTo(endOffset));
+                    for (final var task : tasks) {
+                        assertThat(task.orderingBlobOffset(), equalTo(task.byteRangeToWarm.start()));
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * The warming of a blob stops at the first task that fails, and when it is cancelled: the tasks of the blob that were not created yet
+     * never are. The BCC blob metrics still count the blobs, and the ones that were enqueued, and running, are not left counted.
+     */
+    public void testOfflineWarmingOfBlobStopsWhenCancelledOrFailsAndMetricsAreBalanced() throws Exception {
+        final long regionSize = SharedBytes.PAGE_SIZE * 4L;
+        final int perFileConcurrency = 2;
+        // more regions than the tasks created at once, so there are tasks that are not created at the start
+        final var endOffsets = List.of(4 * regionSize, 3 * regionSize + regionSize / 2);
+
+        for (final var scenario : List.of(OfflineWarmingScenario.CANCELLED, OfflineWarmingScenario.SCHEDULING_FAILS)) {
+            final var warming = warmBlobsWithOfflineWarming(scenario, true, perFileConcurrency, regionSize, endOffsets);
+
+            assertThat(scenario.toString(), (long) warming.tasks().size(), equalTo(warming.initialTasks()));
+            assertThat(scenario.toString(), warming.enqueuedBlobsAtStart(), equalTo(2L));
+            assertThat(scenario.toString(), warming.blobsStillCountedAtEnd(), equalTo(0L));
+            assertThat(scenario.toString(), warming.doneBlobs(), equalTo(2L));
+            if (scenario == OfflineWarmingScenario.CANCELLED) {
+                assertThat(warming.failure(), nullValue());
+            } else {
+                // the warming of the blob completes, with the failure, and does not hang
+                assertThat(warming.failure(), notNullValue());
+            }
+        }
+    }
+
+    /**
+     * The byte range warming tasks of an offline warming that was run to the end: {@code initialTasks} is how many existed before any of
+     * them was run, and {@code tasks} are all of them, in the order they were run. The BCC blob metrics are the blobs enqueued before any
+     * task was run, the blobs that are still enqueued or running after the warming was done, and the blobs that are done.
+     */
+    private record OfflineWarming(
+        long initialTasks,
+        List<SharedBlobCacheWarmingService.AbstractWarmer.WarmBlobByteRangeTask> tasks,
+        long enqueuedBlobsAtStart,
+        long blobsStillCountedAtEnd,
+        long doneBlobs,
+        Exception failure
+    ) {}
+
+    /** How the offline warming of the blobs ends, see {@link #warmBlobsWithOfflineWarming}. */
+    private enum OfflineWarmingScenario {
+        /** The blobs are warmed. */
+        WARMED,
+        /** The store is closed before the first task runs, so the warming is cancelled. */
+        CANCELLED,
+        /** A task that is not the first of its blob cannot be scheduled. */
+        SCHEDULING_FAILS
+    }
+
+    /**
+     * Warms the blobs {@code 1..endOffsets.size()}, to the end offsets, running the byte range warming tasks as they are created. The tasks
+     * are captured instead of scheduled so that the test is the one that runs them, one at a time, and reads from a synthetic blob store.
+     */
+    private OfflineWarming warmBlobsWithOfflineWarming(
+        OfflineWarmingScenario scenario,
+        boolean orderByBlobOffset,
+        int perFileConcurrency,
+        long regionSize,
+        List<Long> endOffsets
+    ) throws Exception {
+        final long primaryTerm = 1;
+        final var capturedTasks = new LinkedBlockingQueue<AbstractWarmingTask>();
+        final var recordingMeterRegistry = new RecordingMeterRegistry();
+        try (
+            var fakeNode = new FakeStatelessNode(
+                this::newEnvironment,
+                this::newNodeEnvironment,
+                xContentRegistry(),
+                primaryTerm,
+                TestProjectResolvers.DEFAULT_PROJECT_ONLY,
+                recordingMeterRegistry
+            ) {
+                @Override
+                protected Settings nodeSettings() {
+                    return Settings.builder()
+                        .put(super.nodeSettings())
+                        .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(2))
+                        .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSize))
+                        .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSize))
+                        .put(SharedBlobCacheWarmingService.ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING.getKey(), orderByBlobOffset)
+                        .put(SharedBlobCacheWarmingService.WARM_BYTE_RANGE_PER_FILE_CONCURRENCY_SETTING.getKey(), perFileConcurrency)
+                        .build();
+                }
+
+                @Override
+                protected SharedBlobCacheWarmingService createSharedBlobCacheWarmingService(
+                    StatelessSharedBlobCacheService cacheService,
+                    ThreadPool threadPool,
+                    TelemetryProvider telemetryProvider,
+                    ClusterSettings clusterSettings,
+                    WarmingRatioProvider warmingRatioProvider,
+                    SearchRecoveryTimeoutCalculationService searchRecoveryTimeoutCalculationService
+                ) {
+                    return new SharedBlobCacheWarmingService(
+                        cacheService,
+                        threadPool,
+                        telemetryProvider(recordingMeterRegistry),
+                        clusterSettings,
+                        searchRecoveryTimeoutCalculationService
+                    ) {
+                        @Override
+                        protected void scheduleWarmingTask(AbstractWarmingTask task) {
+                            if (scenario == OfflineWarmingScenario.SCHEDULING_FAILS
+                                && task instanceof SharedBlobCacheWarmingService.AbstractWarmer.WarmBlobByteRangeTask rangeTask
+                                && rangeTask.byteRangeToWarm.start() > 0) {
+                                throw new IllegalStateException("simulated failure to schedule " + rangeTask);
+                            }
+                            capturedTasks.add(task);
+                        }
+                    };
+                }
+
+                @Override
+                protected CacheBlobReaderService createCacheBlobReaderService(StatelessSharedBlobCacheService cacheService) {
+                    // Always use the object-store reader so warming proceeds through the blob container.
+                    return new CacheBlobReaderService(
+                        nodeSettings,
+                        cacheService,
+                        client,
+                        threadPool,
+                        TestUtils.unmeteredFillCacheMemoryPressure(nodeSettings, threadPool)
+                    ) {
+                        @Override
+                        public CacheBlobReader getCacheBlobReader(
+                            ShardId shardId,
+                            LongFunction<BlobContainer> blobContainer,
+                            Blob blob,
+                            MutableObjectStoreUploadTracker objectStoreUploadTracker,
+                            LongConsumer totalBytesReadFromObjectStore,
+                            LongConsumer totalBytesReadFromIndexing,
+                            BlobCacheMetrics.CachePopulationReason cachePopulationReason,
+                            Executor objectStoreFetchExecutor,
+                            String fileName,
+                            boolean speculativeFill
+                        ) {
+                            return new ObjectStoreCacheBlobReader(
+                                blobContainer.apply(blob.primaryTerm()),
+                                blob.blobName(),
+                                cacheService.getRangeSize(),
+                                objectStoreFetchExecutor
+                            );
+                        }
+                    };
+                }
+
+                @Override
+                public BlobContainer wrapBlobContainer(BlobPath path, BlobContainer innerContainer) {
+                    return new FilterBlobContainer(FakeStatelessNode.syntheticBytesContainer(innerContainer)) {
+                        @Override
+                        protected BlobContainer wrapChild(BlobContainer child) {
+                            return child;
+                        }
+                    };
+                }
+            }
+        ) {
+            final var indexShard = mock(IndexShard.class);
+            when(indexShard.store()).thenReturn(fakeNode.searchStore);
+            when(indexShard.shardId()).thenReturn(fakeNode.shardId);
+
+            final var warmTargets = new HashMap<BccBlob, SharedBlobCacheWarmingService.WarmTarget>();
+            for (int i = 0; i < endOffsets.size(); i++) {
+                final long generation = i + 1L;
+                warmTargets.put(
+                    new BccBlob(BccBlob.blobNameFromGeneration(generation), new PrimaryTermAndGeneration(primaryTerm, generation)),
+                    SharedBlobCacheWarmingService.WarmTarget.withUnknownTimestamp(endOffsets.get(i), 10 * regionSize)
+                );
+            }
+            final PlainActionFuture<Void> warmListener = new PlainActionFuture<>();
+            fakeNode.warmingService.warmBlobOffsets(indexShard, fakeNode.searchDirectory, warmTargets, warmListener);
+
+            // The first tasks are created before warmBlobOffsets returns, the others when one of them is done.
+            final long initialTasks = capturedTasks.size();
+            final long enqueuedBlobsAtStart = measurementsTotal(
+                recordingMeterRegistry,
+                InstrumentType.LONG_UP_DOWN_COUNTER,
+                SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_ENQUEUED_CURRENT_METRIC
+            );
+            if (scenario == OfflineWarmingScenario.CANCELLED) {
+                // the tasks skip their reads when they are run
+                fakeNode.searchStore.close();
+            }
+            final var tasks = new ArrayList<SharedBlobCacheWarmingService.AbstractWarmer.WarmBlobByteRangeTask>();
+            final long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            while (warmListener.isDone() == false) {
+                assertThat("the warming is not done in time", System.nanoTime() < deadlineNanos, is(true));
+                final var task = capturedTasks.poll(10, TimeUnit.MILLISECONDS);
+                if (task != null) {
+                    tasks.add((SharedBlobCacheWarmingService.AbstractWarmer.WarmBlobByteRangeTask) task);
+                    task.onResponse(() -> {});
+                }
+            }
+            Exception failure = null;
+            try {
+                warmListener.actionGet();
+            } catch (Exception e) {
+                failure = e;
+            }
+            return new OfflineWarming(
+                initialTasks,
+                tasks,
+                enqueuedBlobsAtStart,
+                measurementsTotal(
+                    recordingMeterRegistry,
+                    InstrumentType.LONG_UP_DOWN_COUNTER,
+                    SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_ENQUEUED_CURRENT_METRIC
+                ) + measurementsTotal(
+                    recordingMeterRegistry,
+                    InstrumentType.LONG_UP_DOWN_COUNTER,
+                    SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_RUNNING_CURRENT_METRIC
+                ),
+                measurementsTotal(
+                    recordingMeterRegistry,
+                    InstrumentType.LONG_COUNTER,
+                    SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_DONE_TOTAL_METRIC
+                ),
+                failure
+            );
+        }
+    }
+
+    /**
+     * The tasks of a search shard recovery are only ordered by their offset in their blob when
+     * {@link SharedBlobCacheWarmingService#ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING} is enabled, which it is not by default. Otherwise
+     * all the tasks have the same offset, and so keep the order they were created in. The tasks of the other warmings always do.
+     */
+    public void testWarmingTasksAreOrderedByBlobOffsetOnlyWhenSettingIsEnabled() throws Exception {
+        final long regionSize = SharedBytes.PAGE_SIZE * 4L;
+
+        final var tasksWhenEnabled = warmingTasksOfCommitInRegion(true, false, SEARCH, regionSize, 3);
+        assertThat("expect at least one warming task to be enqueued", tasksWhenEnabled.isEmpty(), is(false));
+        for (final var task : tasksWhenEnabled) {
+            // the files of the commit are in the region 3 of the blob or after it, and the tasks warm whole regions
+            assertThat(task.orderingBlobOffset(), greaterThanOrEqualTo(3 * regionSize));
+            assertThat(task.orderingBlobOffset() % regionSize, equalTo(0L));
+        }
+
+        final var tasksWhenDisabled = warmingTasksOfCommitInRegion(false, false, SEARCH, regionSize, 3);
+        assertThat("expect at least one warming task to be enqueued", tasksWhenDisabled.isEmpty(), is(false));
+        for (final var task : tasksWhenDisabled) {
+            assertThat(task.orderingBlobOffset(), equalTo(0L));
+        }
+    }
+
+    public void testWarmingTasksOfOtherWarmingsThanSearchShardRecoveryAreNeverOrderedByBlobOffset() throws Exception {
+        final long regionSize = SharedBytes.PAGE_SIZE * 4L;
+        final var type = randomFrom(Type.INDEXING_EARLY, Type.INDEXING, Type.HOLLOWING, Type.UNHOLLOWING);
+
+        final var tasks = warmingTasksOfCommitInRegion(true, false, type, regionSize, 3);
+        assertThat("expect at least one warming task to be enqueued", tasks.isEmpty(), is(false));
+        for (final var task : tasks) {
+            assertThat(type.toString(), task.orderingBlobOffset(), equalTo(0L));
+        }
+    }
+
+    /**
+     * The value of the setting is read when a task is created, so the order of the tasks does not change when the setting changes while
+     * they are queued: the queue orders a task when it is inserted, so the key of a queued task must not change.
+     */
+    public void testWarmingTasksKeepTheirOrderWhenTheSettingChangesAfterTheyAreCreated() throws Exception {
+        final long regionSize = SharedBytes.PAGE_SIZE * 4L;
+
+        // created while the setting is disabled, then enabled: they are still not ordered by their offset
+        final var tasksCreatedWhenDisabled = warmingTasksOfCommitInRegion(false, true, SEARCH, regionSize, 3);
+        assertThat("expect at least one warming task to be enqueued", tasksCreatedWhenDisabled.isEmpty(), is(false));
+        for (final var task : tasksCreatedWhenDisabled) {
+            assertThat(task.orderingBlobOffset(), equalTo(0L));
+        }
+
+        // created while the setting is enabled, then disabled: they are still ordered by their offset
+        final var tasksCreatedWhenEnabled = warmingTasksOfCommitInRegion(true, true, SEARCH, regionSize, 3);
+        assertThat("expect at least one warming task to be enqueued", tasksCreatedWhenEnabled.isEmpty(), is(false));
+        for (final var task : tasksCreatedWhenEnabled) {
+            assertThat(task.orderingBlobOffset(), greaterThanOrEqualTo(3 * regionSize));
+        }
+    }
+
+    /**
+     * Warms a commit whose files are in the region {@code region} of its blob, and returns the warming tasks, that are captured instead
+     * of run. When {@code changeSettingAfterTasksAreCreated} is true, the setting is changed to the opposite value after the tasks are
+     * created.
+     */
+    private List<AbstractWarmingTask> warmingTasksOfCommitInRegion(
+        boolean orderByBlobOffset,
+        boolean changeSettingAfterTasksAreCreated,
+        Type type,
+        long regionSize,
+        int region
+    ) throws Exception {
+        final long primaryTerm = randomLongBetween(1, 10);
+        final var capturedTasks = new ArrayList<AbstractWarmingTask>();
+        try (var node = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm) {
+            @Override
+            protected Settings nodeSettings() {
+                return Settings.builder()
+                    .put(super.nodeSettings())
+                    .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(2))
+                    .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSize))
+                    .put(SharedBlobCacheWarmingService.ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING.getKey(), orderByBlobOffset)
+                    // disable offline warming: FakeStatelessNode has no BCC blob data, so
+                    // readReferencedCompoundCommitsUsingCache would hang the async chain
+                    .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_PREFETCH_COMMITS_ENABLED_SETTING.getKey(), false)
+                    .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), false)
+                    .build();
+            }
+
+            @Override
+            protected SharedBlobCacheWarmingService createSharedBlobCacheWarmingService(
+                StatelessSharedBlobCacheService cacheService,
+                ThreadPool threadPool,
+                TelemetryProvider telemetryProvider,
+                ClusterSettings clusterSettings,
+                WarmingRatioProvider warmingRatioProvider,
+                SearchRecoveryTimeoutCalculationService searchRecoveryTimeoutCalculationService
+            ) {
+                return new SharedBlobCacheWarmingService(
+                    cacheService,
+                    threadPool,
+                    telemetryProvider,
+                    clusterSettings,
+                    searchRecoveryTimeoutCalculationService
+                ) {
+                    @Override
+                    protected void scheduleWarmingTask(AbstractWarmingTask task) {
+                        capturedTasks.add(task);
+                    }
+                };
+            }
+        }) {
+            final long generation = randomLongBetween(3, 42);
+            final var blobFile = new BccBlob(
+                BccBlob.blobNameFromGeneration(generation),
+                new PrimaryTermAndGeneration(primaryTerm, generation)
+            );
+            // A commit with a handful of files; no real blob data needed, the tasks are intercepted before they run
+            final var commit = TestUtils.getCommitWithInternalFilesReplicatedRanges(
+                node.shardId,
+                blobFile,
+                node.node.getEphemeralId(),
+                Math.toIntExact(region * regionSize),
+                regionSize
+            );
+
+            final var indexShard = mock(IndexShard.class);
+            when(indexShard.store()).thenReturn(node.searchStore);
+            when(indexShard.shardId()).thenReturn(node.shardId);
+            when(indexShard.state()).thenReturn(IndexShardState.RECOVERING);
+            when(indexShard.routingEntry()).thenReturn(
+                TestShardRouting.newShardRouting(node.shardId, node.node.getId(), true, ShardRoutingState.INITIALIZING)
+            );
+
+            final PlainActionFuture<Void> future = new PlainActionFuture<>();
+            node.warmingService.warmCache(
+                type,
+                indexShard,
+                commit,
+                node.searchDirectory,
+                mock(WarmingRatioProvider.class),
+                null,
+                false,
+                future
+            );
+
+            if (changeSettingAfterTasksAreCreated) {
+                node.clusterSettings.applySettings(
+                    Settings.builder()
+                        .put(node.nodeSettings)
+                        .put(SharedBlobCacheWarmingService.ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING.getKey(), orderByBlobOffset == false)
+                        .build()
+                );
+            }
+
+            // Closing the store makes the tasks skip their reads when drained, which completes the warming listener.
+            node.searchStore.close();
+            for (var task : capturedTasks) {
+                task.onResponse(() -> {});
+            }
+            safeGet(future);
+            return capturedTasks;
         }
     }
 
@@ -3100,6 +3552,33 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         );
     }
 
+    /**
+     * A warming that has just started has its tasks at the start of its blobs. They must go before the tasks that are deeper in the blobs
+     * of a warming that was created earlier, but never before the tasks of a higher priority type, and tasks at the same blob offset
+     * keep the FIFO order.
+     */
+    public void testAbstractWarmingTaskComparisonByBlobOffset() {
+        final var type = randomFrom(Type.SEARCH, Type.INDEXING_MERGE);
+        final var queue = new PriorityQueue<MyTask>();
+
+        // created first, but deep in its blob
+        final var olderDeep = new MyTask(type, 1, 4096);
+        // created later, at the start of its blob
+        final var newerStart = new MyTask(type, 2, 0);
+        // same blob offset as newerStart, created later, so it goes after it
+        final var newestStart = new MyTask(type, 3, 0);
+        final var middle = new MyTask(type, 4, 1024);
+        // a higher priority type goes first whatever its blob offset
+        final var highPriorityDeep = new MyTask(Type.INDEXING, 5, Long.MAX_VALUE);
+
+        queue.addAll(shuffledList(List.of(olderDeep, newerStart, newestStart, middle, highPriorityDeep)));
+
+        assertThat(
+            Stream.generate(queue::poll).takeWhile(Objects::nonNull).toList(),
+            equalTo(List.of(highPriorityDeep, newerStart, newestStart, middle, olderDeep))
+        );
+    }
+
     public void testPrioritizationOfWarmingTasks() throws IOException {
         var primaryTerm = 1;
         try (var fakeNode = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm) {
@@ -3824,8 +4303,20 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     }
 
     private class MyTask extends AbstractWarmingTask {
+        private final long blobOffset;
+
         MyTask(Type type, long position) {
+            this(type, position, 0L);
+        }
+
+        MyTask(Type type, long position, long blobOffset) {
             super(type, position);
+            this.blobOffset = blobOffset;
+        }
+
+        @Override
+        long orderingBlobOffset() {
+            return blobOffset;
         }
 
         @Override

@@ -41,34 +41,50 @@ public class UnsignedLongColumnarOrderContractTests extends AbstractColumnarOrde
     }
 
     public void testUnsignedLongOrderKeptDocument() throws IOException {
-        assertOrderKept(unsignedLongInBothHalves(), IndexingStrategy.DOCUMENT);
+        assertOrderKept(UnsignedLongColumnarNullContractTests.unsignedLong(), IndexingStrategy.DOCUMENT);
     }
 
     public void testUnsignedLongOrderKeptBatch() throws IOException {
-        assertOrderKept(unsignedLongInBothHalves(), IndexingStrategy.BATCH);
+        assertOrderKept(UnsignedLongColumnarNullContractTests.unsignedLong(), IndexingStrategy.BATCH);
     }
 
     public void testUnsignedLongDuplicatesKeptDocument() throws IOException {
-        assertDuplicatesKept(unsignedLongInBothHalves(), IndexingStrategy.DOCUMENT);
+        assertDuplicatesKept(UnsignedLongColumnarNullContractTests.unsignedLong(), IndexingStrategy.DOCUMENT);
     }
 
     public void testUnsignedLongDuplicatesKeptBatch() throws IOException {
-        assertDuplicatesKept(unsignedLongInBothHalves(), IndexingStrategy.BATCH);
+        assertDuplicatesKept(UnsignedLongColumnarNullContractTests.unsignedLong(), IndexingStrategy.BATCH);
     }
 
     public void testUnsignedLongSequenceKeptDocument() throws IOException {
-        assertSequenceKept(unsignedLongInBothHalves(), IndexingStrategy.DOCUMENT);
+        assertSequenceKept(UnsignedLongColumnarNullContractTests.unsignedLong(), IndexingStrategy.DOCUMENT);
     }
 
     public void testUnsignedLongSequenceKeptAroundNullsDocument() throws IOException {
-        assertSequenceKeptAroundNulls(unsignedLongInBothHalves(), IndexingStrategy.DOCUMENT);
+        assertSequenceKeptAroundNulls(UnsignedLongColumnarNullContractTests.unsignedLong(), IndexingStrategy.DOCUMENT);
     }
 
     public void testUnsignedLongSequenceKeptBatch() throws IOException {
-        assertSequenceKept(unsignedLongInBothHalves(), IndexingStrategy.BATCH);
+        assertSequenceKept(UnsignedLongColumnarNullContractTests.unsignedLong(), IndexingStrategy.BATCH);
     }
 
     public void testUnsignedLongSequenceKeptAroundNullsBatch() throws IOException {
-        assertSequenceKeptAroundNulls(unsignedLongInBothHalves(), IndexingStrategy.BATCH);
+        assertSequenceKeptAroundNulls(UnsignedLongColumnarNullContractTests.unsignedLong(), IndexingStrategy.BATCH);
+    }
+
+    public void testUnsignedLongBothHalvesDuplicatesKeptDocument() throws IOException {
+        assertDuplicatesKept(unsignedLongInBothHalves(), IndexingStrategy.DOCUMENT);
+    }
+
+    public void testUnsignedLongBothHalvesDuplicatesKeptBatch() throws IOException {
+        assertDuplicatesKept(unsignedLongInBothHalves(), IndexingStrategy.BATCH);
+    }
+
+    public void testUnsignedLongBothHalvesSequenceKeptDocument() throws IOException {
+        assertSequenceKept(unsignedLongInBothHalves(), IndexingStrategy.DOCUMENT);
+    }
+
+    public void testUnsignedLongBothHalvesSequenceKeptBatch() throws IOException {
+        assertSequenceKept(unsignedLongInBothHalves(), IndexingStrategy.BATCH);
     }
 }

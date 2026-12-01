@@ -132,11 +132,12 @@ resolve to a literal are accepted; column references are not.
     case-insensitively. Defaults to `none`.
 
 `max_analyzed_offset`
-:   (Optional) Maximum number of characters to analyze per field value. Accepts a
+:   (Optional) Maximum number of characters to analyze per field in each row. The
+    values of a multivalued field count toward the same limit, in order. Accepts a
     positive integer, or `-1` to leave the limit unset. Defaults to `-1`.
-    `HIGHLIGHT` analyzes at most 1 million characters per field value regardless of
-    this setting, and the index's `index.highlight.max_analyzed_offset` setting does
-    not apply. Text beyond the effective offset is not highlighted.
+    `HIGHLIGHT` analyzes at most 1 million characters per field in each row
+    regardless of this setting, and the index's `index.highlight.max_analyzed_offset`
+    setting does not apply. Text beyond the effective offset is not highlighted.
 
 ## Description
 
@@ -160,6 +161,7 @@ For multivalued fields, each value is highlighted independently:
 * Phrase queries and fragment boundaries do not cross values.
 * When a field produces multiple fragments, the output column contains a multivalued list of snippets.
 * Multivalued `keyword` fields loaded from doc values are sorted and deduplicated before highlighting, which can result in a different snippet order compared to the `_search` API.
+* All values of a field share one analysis limit (`max_analyzed_offset`, at most 1 million characters), counted in order, so matches in later values can fall past the limit and go unhighlighted.
 
 ### Reuse a query from WHERE [esql-highlight-implicit-query]
 
@@ -301,7 +303,7 @@ Learn more about using [ES|QL for search use cases](docs-content://solutions/sea
 * `HIGHLIGHT` ignores [`search_analyzer`](/reference/elasticsearch/mapping-reference/search-analyzer.md) and [`search_quote_analyzer`](/reference/elasticsearch/mapping-reference/analyzer.md#search-quote-analyzer) settings. Because query terms are analyzed with the field's index analyzer, fields configured with separate search analyzers might produce unexpected highlights. To analyze query terms with a different analyzer, specify the `analyzer` option on the full-text search function.
 * On `keyword` fields, `HIGHLIGHT` tokenizes text using the `standard` analyzer and breaks it into snippets like a `text` field, rather than treating the value as a single atomic term.
 * On `semantic_text` fields, `HIGHLIGHT` only performs lexical matching against the underlying text. Pure semantic vector matches that lack literal term overlap are not highlighted.
-* Fields are analyzed up to a maximum of 1 million characters. Text beyond this limit is not analyzed or highlighted.
+* Each field is analyzed up to a maximum of 1 million characters per row, with all values of a multivalued field counting together. Text beyond this limit is not analyzed or highlighted.
 * `HIGHLIGHT` cannot automatically reuse a `WHERE` query across commands that aggregate, summarize, or join rows, such as `STATS`, `LOOKUP JOIN`, or `FORK`. In those queries, specify the query directly on `HIGHLIGHT`.
 * If you drop a field targeted by the reused `WHERE` query before `HIGHLIGHT`, the implicit query can no longer highlight that field. If no other reusable fields remain, provide an explicit query and `ON` clause using columns that are still in scope.
 

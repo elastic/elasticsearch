@@ -180,6 +180,13 @@ final class PageColumnReader implements Releasable {
      */
     private long pendingPrejumped;
 
+    /**
+     * Set only while {@link #readSparseRuns} decodes its runs: a dictionary-encoded keyword run stays
+     * an {@link OrdinalBytesRefBlock} even when all its values are the same (which a one-row run
+     * always is), so the runs of a page can be gathered into one ordinal block.
+     */
+    private boolean keepOrdinalRuns;
+
     PageColumnReader(PageReader pageReader, ColumnDescriptor descriptor, ColumnInfo info, RowRanges rowRanges) {
         this(pageReader, descriptor, info, rowRanges, null, null);
     }
@@ -454,48 +461,16 @@ final class PageColumnReader implements Releasable {
         // policy the same value fails, after the whole batch has decoded rather than at its own run.
         DataType declared = info.esqlType();
         DataType fileType = info.fileEsqlType();
-        boolean coerceOnce = DeclaredTypeCoercions.needsBlockCast(fileType, declared, info.dateFormatter() != null);
+        boolean coerceOnce = needsBlockCast();
 
-        List<Block> chunks = new ArrayList<>();
-        int cursor = 0;
-        int runStart = 0;
-
+        List<Block> chunks = decodeRuns(sourceRows, blockFactory, survivorPositions, survivorCount, coerceOnce);
         Block joined;
         try {
-            while (runStart < survivorCount) {
-                int pos = survivorPositions[runStart];
-                int gap = pos - cursor;
-                if (gap > 0) {
-                    skipRows(gap);
-                    cursor += gap;
-                }
-
-                // Find the end of the contiguous run
-                int runEnd = runStart + 1;
-                while (runEnd < survivorCount && survivorPositions[runEnd] == survivorPositions[runEnd - 1] + 1) {
-                    runEnd++;
-                }
-                int runLength = runEnd - runStart;
-
-                chunks.add(coerceOnce ? decodeBatchAs(fileType, runLength, blockFactory) : readBatch(runLength, blockFactory));
-                cursor += runLength;
-                runStart = runEnd;
-            }
-
-            // Skip any trailing rows after the last survivor
-            int trailing = sourceRows - cursor;
-            if (trailing > 0) {
-                skipRows(trailing);
-            }
-
             if (chunks.size() == 1) {
                 joined = chunks.get(0);
             } else {
-                // Exact-count guard: the sparse loop must have decoded exactly survivorCount rows across
-                // the chunks. This caught a real page-skip miscount and stays local to this path because
-                // the gather path in ParquetColumnExtractor has no such fixed 1:1 relationship.
-                assert sumPositions(chunks) == survivorCount : "chunk total " + sumPositions(chunks) + " != expected " + survivorCount;
-                // BlockChunks.concat resolves the element type from the first non-NULL chunk (so a
+                // decodeRuns asserts the chunks hold exactly survivorCount rows. BlockChunks.concat resolves the element type from the
+                // first non-NULL chunk (so a
                 // null-leading run cannot poison a ConstantNullBlock builder) and closes the chunks on
                 // success; on a throw the catch below releases them.
                 joined = BlockChunks.concat(chunks, blockFactory);
@@ -528,6 +503,93 @@ final class PageColumnReader implements Releasable {
         } finally {
             joined.close();
         }
+    }
+
+    /**
+     * Reads the same rows as {@link #readBatchSparse} but hands back the decoded runs, in survivor
+     * order, instead of joining them. Joining copies every survivor, so a caller that gathers the
+     * survivors of several windows into one page ({@link FilledPageGather}) would copy them twice.
+     * Dictionary-encoded keyword runs stay {@link OrdinalBytesRefBlock}s over the column chunk's
+     * shared dictionary, one-row runs included, and are left ungated: whether a page stays ordinal
+     * is decided on the finished page, not per run.
+     *
+     * <p>Returns a single block (the {@link #readBatchSparse} result) when there are no gaps to skip
+     * or the column needs a declared-type cast; casting per run, often one row each, would cost more
+     * than the copy the join makes. The caller owns every returned block; on a throw everything
+     * decoded so far has been released.
+     */
+    Block[] readSparseRuns(int sourceRows, BlockFactory blockFactory, int[] survivorPositions, int survivorCount) {
+        if (survivorCount == 0
+            || survivorCount == sourceRows
+            || survivorPositions[survivorCount - 1] - survivorPositions[0] == survivorCount - 1
+            || needsBlockCast()) {
+            return new Block[] { readBatchSparse(sourceRows, blockFactory, survivorPositions, survivorCount) };
+        }
+        keepOrdinalRuns = true;
+        try {
+            return decodeRuns(sourceRows, blockFactory, survivorPositions, survivorCount, false).toArray(Block[]::new);
+        } finally {
+            keepOrdinalRuns = false;
+        }
+    }
+
+    private boolean needsBlockCast() {
+        return DeclaredTypeCoercions.needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null);
+    }
+
+    /**
+     * Decodes each run of contiguous survivors into its own block, skipping the rows between them
+     * and after the last one, so the reader ends {@code sourceRows} past where it started. With
+     * {@code atFileType} the runs are decoded at the file's type, uncast. On a throw every block
+     * decoded so far is released.
+     */
+    private List<Block> decodeRuns(
+        int sourceRows,
+        BlockFactory blockFactory,
+        int[] survivorPositions,
+        int survivorCount,
+        boolean atFileType
+    ) {
+        DataType fileType = info.fileEsqlType();
+        List<Block> chunks = new ArrayList<>();
+        int cursor = 0;
+        int runStart = 0;
+        try {
+            while (runStart < survivorCount) {
+                int pos = survivorPositions[runStart];
+                int gap = pos - cursor;
+                if (gap > 0) {
+                    skipRows(gap);
+                    cursor += gap;
+                }
+
+                // Find the end of the contiguous run
+                int runEnd = runStart + 1;
+                while (runEnd < survivorCount && survivorPositions[runEnd] == survivorPositions[runEnd - 1] + 1) {
+                    runEnd++;
+                }
+                int runLength = runEnd - runStart;
+
+                chunks.add(atFileType ? decodeBatchAs(fileType, runLength, blockFactory) : readBatch(runLength, blockFactory));
+                cursor += runLength;
+                runStart = runEnd;
+            }
+
+            // Skip any trailing rows after the last survivor
+            int trailing = sourceRows - cursor;
+            if (trailing > 0) {
+                skipRows(trailing);
+            }
+        } catch (RuntimeException e) {
+            for (Block chunk : chunks) {
+                ParquetReadFailures.closePreservingCause(e, chunk);
+            }
+            throw e;
+        }
+        // Exact-count guard: the loop must have decoded exactly survivorCount rows. This caught a
+        // real page-skip miscount.
+        assert sumPositions(chunks) == survivorCount : "chunk total " + sumPositions(chunks) + " != expected " + survivorCount;
+        return chunks;
     }
 
     private static int sumPositions(List<Block> chunks) {
@@ -1861,7 +1923,7 @@ final class PageColumnReader implements Releasable {
         }
         BytesRef[] dict = sanitizedKeywordDict();
         // Non-null, all-equal indices: emit a constant block to skip the ordinal indirection.
-        if (nulls == null || nulls.isEmpty()) {
+        if (keepOrdinalRuns == false && (nulls == null || nulls.isEmpty())) {
             int constantOrdinal = detectConstantOrdinal(ordinals, produced);
             if (constantOrdinal >= 0) {
                 return blockFactory.newConstantBytesRefBlockWith(dict[constantOrdinal], produced);

@@ -388,6 +388,80 @@ public class FilledPageGatherTests extends ESTestCase {
         Releasables.closeExpectNoException(ids, names);
     }
 
+    /** Runs of a sparse decode are gathered in one pass alongside a full-width window. */
+    public void testRunsGatheredInOnePass() {
+        Block full = strings("a", "b", "c", "d");
+        Block[] runs = { strings("e"), strings("f", "g"), strings("h") };
+        List<FilledPageGather.Window> windows = List.of(uncompacted(full, 2, 0, 3), runsWindow(runs));
+        blockFactory.bytesRefBuilders = 0;
+        Block result = FilledPageGather.gatherColumn(windows, 0, 6, blockFactory);
+        assertThat("one gather pass", blockFactory.bytesRefBuilders, equalTo(1));
+        assertStrings(result, "a", "d", "e", "f", "g", "h");
+        assertTrue(full.isReleased());
+        for (Block run : runs) {
+            assertTrue(run.isReleased());
+        }
+        result.close();
+    }
+
+    /** One window of ordinal runs over one dictionary: dense, so only ordinals are copied. */
+    public void testSingleWindowOfOrdinalRunsStaysOrdinalWhenDense() {
+        BytesRefVector dictionary = dictionary("x", "y");
+        dictionary.incRef();
+        dictionary.incRef();
+        Block[] runs = { ordinals(dictionary, 0, 1, 1, 0, 1), ordinals(dictionary, 1), ordinals(dictionary, 0, 0, 1, 1) };
+        blockFactory.bytesRefBuilders = 0;
+        Block result = FilledPageGather.gatherColumn(List.of(runsWindow(runs)), 0, 10, blockFactory);
+        assertNotNull(((BytesRefBlock) result).asOrdinals());
+        assertThat(blockFactory.bytesRefBuilders, equalTo(0));
+        assertStrings(result, "x", "y", "y", "x", "y", "y", "x", "x", "y", "y");
+        result.close();
+        assertTrue(dictionary.isReleased());
+    }
+
+    /** One window of ordinal runs sparse over a large dictionary must not keep it: values are copied. */
+    public void testSingleWindowOfOrdinalRunsCopiedWhenSparse() {
+        String[] entries = new String[64];
+        for (int i = 0; i < entries.length; i++) {
+            entries[i] = "v" + i;
+        }
+        BytesRefVector dictionary = dictionary(entries);
+        dictionary.incRef();
+        Block[] runs = { ordinals(dictionary, 7), ordinals(dictionary, 42, 3) };
+        Block result = FilledPageGather.gatherColumn(List.of(runsWindow(runs)), 0, 3, blockFactory);
+        assertNull(((BytesRefBlock) result).asOrdinals());
+        assertStrings(result, "v7", "v42", "v3");
+        result.close();
+        assertTrue(dictionary.isReleased());
+    }
+
+    /** A breaker trip leaves runs with their window; closing it releases each run once. */
+    public void testBreakerTripLeavesRunsWithWindow() {
+        Block[] runs = { strings("a"), strings("b", "c") };
+        FilledPageGather.Window window = runsWindow(runs);
+        List<FilledPageGather.Window> windows = List.of(window, FilledPageGather.Window.compacted(new Block[] { strings("d") }, 1));
+        BlockFactory tripping = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
+            .breaker(new LimitedBreaker("tripping", ByteSizeValue.ofBytes(0)))
+            .build();
+        expectThrows(CircuitBreakingException.class, () -> FilledPageGather.gatherColumn(windows, 0, 4, tripping));
+        for (Block run : runs) {
+            assertFalse(run.isReleased());
+        }
+        Releasables.closeExpectNoException(windows);
+        for (Block run : runs) {
+            assertTrue(run.isReleased());
+        }
+        Releasables.closeExpectNoException(windows);
+    }
+
+    private static FilledPageGather.Window runsWindow(Block... runs) {
+        int rows = 0;
+        for (Block run : runs) {
+            rows += run.getPositionCount();
+        }
+        return FilledPageGather.Window.of(new Block[1], new Block[][] { runs }, rows, null, null);
+    }
+
     private FilledPageGather.Window uncompacted(Block block, int rows, int... positions) {
         return FilledPageGather.Window.withUncompacted(new Block[] { block }, rows, positions, new boolean[] { true });
     }

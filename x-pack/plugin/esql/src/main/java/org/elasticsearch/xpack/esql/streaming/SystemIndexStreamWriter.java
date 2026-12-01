@@ -25,7 +25,6 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.escf.EscfBatchBuilder;
 import org.elasticsearch.escf.EscfRowBuffer;
 import org.elasticsearch.rest.RestStatus;
-import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
@@ -39,6 +38,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -113,19 +113,19 @@ public class SystemIndexStreamWriter implements StoredStreamWriter {
 
     @Override
     public String createStarted(
-        TaskId taskId,
+        StreamId streamId,
         Instant expiration,
         ZoneId zoneId,
         List<ColumnInfo> columns,
         Map<String, String> headers,
         List<String> warnings
     ) {
-        var streamId = StreamId.newStreamId(taskId).encoded();
+        var encodedStreamId = Objects.requireNonNull(streamId, "a stored stream needs an id").encoded();
         synchronized (this) {
-            started = StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings);
+            started = StreamMetadata.started(encodedStreamId, streamId.taskId(), expiration, zoneId, columns, headers, warnings);
             producer.add(new MetadataRow(started), true);
         }
-        return streamId;
+        return encodedStreamId;
     }
 
     @Override

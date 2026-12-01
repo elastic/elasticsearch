@@ -28,12 +28,14 @@ import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.sort.SortOrder;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.security.authc.Authentication;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
 import org.elasticsearch.xpack.core.security.authc.support.AuthenticationContextSerializer;
 import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
+import org.elasticsearch.xpack.esql.streaming.StreamId;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -44,10 +46,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.index.query.QueryBuilders.termQuery;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_OFFSET_FIELD;
@@ -179,6 +183,82 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
         assertBusy(() -> assertThat(getMetadataDocument(streamId).get(STREAM_STATUS), equalTo("COMPLETE")));
         assertThat(parseJson((String) getMetadataDocument(streamId).get(STREAM_HEADERS)), equalTo(Map.of()));
+    }
+
+    /**
+     * The task of a stream query holds the id of its stream and the security headers of the user who started it, as the task of
+     * an async query holds its execution id and its origin headers. The id the task holds is the one the response returns and the
+     * one the stream is stored under.
+     * <p>
+     * The task is looked at when the stream starts, while the query still runs.
+     */
+    public void testTaskHoldsTheStreamIdAndTheOwner() throws Exception {
+        int docCount = indexDocs();
+        Authentication owner = Authentication.newRealmAuthentication(
+            new User("owner", "role"),
+            new Authentication.RealmRef("realm", "file", "node")
+        );
+        // The security plugin is not loaded in this cluster, so the authentication is put into the request as it would do it.
+        Client asOwner = client().filterWithHeader(Map.of(AuthenticationField.AUTHENTICATION_KEY, owner.encode()));
+
+        for (String query : List.of(
+            "FROM " + SOURCE_INDEX + " | LIMIT " + docCount,
+            "FROM " + SOURCE_INDEX + " | WHERE value < 0",
+            "ROW a = 1"
+        )) {
+            AtomicReference<StreamId> idOfStartedStream = new AtomicReference<>();
+            AtomicReference<Task> taskAtStart = new AtomicReference<>();
+            List<String> lines = StreamQueryTestUtils.executeStreamRequestOverRest(
+                asOwner,
+                client(),
+                internalCluster().getInstance(EscfBulkService.class),
+                internalCluster().getInstance(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST),
+                EsqlQueryRequest.syncEsqlQueryRequest(query),
+                unlimited(StreamOptions.Store.ALL),
+                started -> {
+                    idOfStartedStream.set(started.streamId());
+                    taskAtStart.set(StreamQueryTestUtils.taskOfStream(internalCluster(), started.streamId()));
+                }
+            );
+
+            EsqlStreamQueryRequestTask task = as(taskAtStart.get(), EsqlStreamQueryRequestTask.class);
+            assertThat(query, task.getAction(), equalTo(EsqlStreamQueryAction.NAME));
+            assertThat("the stream is started with the id of the task", task.streamId(), equalTo(idOfStartedStream.get()));
+            assertThat("the id names the task that holds it", task.streamId().taskId().getId(), equalTo(task.getId()));
+
+            String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
+            assertThat("the response returns the id of the task", streamId, equalTo(task.streamId().encoded()));
+            assertBusy(() -> assertThat(getMetadataDocument(streamId).get(STREAM_STATUS), equalTo("COMPLETE")));
+
+            assertThat(query, task.originHeaders().keySet(), equalTo(Set.of(AuthenticationField.AUTHENTICATION_KEY)));
+            assertThat(
+                query,
+                AuthenticationContextSerializer.decode(task.originHeaders().get(AuthenticationField.AUTHENTICATION_KEY)),
+                equalTo(owner)
+            );
+            assertThat(
+                "the task holds the owner that is stored",
+                task.originHeaders(),
+                equalTo(parseJson((String) getMetadataDocument(streamId).get(STREAM_HEADERS)))
+            );
+        }
+    }
+
+    /** The task of a request without an authentication, as with security off, has an owner that is empty, not missing. */
+    public void testTaskWithoutAnOwner() throws Exception {
+        AtomicReference<Task> taskAtStart = new AtomicReference<>();
+        StreamQueryTestUtils.executeStreamRequestOverRest(
+            client(),
+            client(),
+            internalCluster().getInstance(EscfBulkService.class),
+            internalCluster().getInstance(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST),
+            EsqlQueryRequest.syncEsqlQueryRequest("ROW a = 1"),
+            unlimited(randomFrom(StreamOptions.Store.values())),
+            started -> taskAtStart.set(StreamQueryTestUtils.taskOfStream(internalCluster(), started.streamId()))
+        );
+
+        EsqlStreamQueryRequestTask task = as(taskAtStart.get(), EsqlStreamQueryRequestTask.class);
+        assertThat(task.originHeaders(), equalTo(Map.of()));
     }
 
     public void testStoreOverflow() throws Exception {

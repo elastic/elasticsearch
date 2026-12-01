@@ -78,7 +78,7 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
         List<String> warnings = List.of(randomAlphaOfLengthBetween(5, 30));
         ZoneId zoneId = randomZone();
 
-        String streamId = writer.createStarted(taskId, expiration, zoneId, columns, headers, warnings);
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
         var capacity = new CountDownLatch(1);
         writer.onCapacity(capacity::countDown);
         safeAwait(capacity);
@@ -112,7 +112,7 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
         List<String> warnings = List.of(randomAlphaOfLengthBetween(5, 30));
         ZoneId zoneId = randomZone();
 
-        String streamId = writer.createStarted(taskId, expiration, zoneId, columns, headers, warnings);
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
         awaitCapacity(writer);
         writer.markComplete(false, 10, 0, 0);
         awaitCapacity(writer);
@@ -140,7 +140,7 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
         List<String> warnings = List.of(randomAlphaOfLengthBetween(5, 30));
         ZoneId zoneId = randomZone();
 
-        String streamId = writer.createStarted(taskId, expiration, zoneId, columns, headers, warnings);
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
         writer.markCanceled();
         awaitCapacity(writer);
 
@@ -164,7 +164,14 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
     public void testFailedItemFailsTheWriter() {
         PlainActionFuture<Exception> failure = new PlainActionFuture<>();
         var writer = newWriter(client(), TransportVersion.current(), failure::onResponse);
-        writer.createStarted(new TaskId(randomIdentifier(), randomNonNegativeLong()), null, randomZone(), List.of(), Map.of(), List.of());
+        writer.createStarted(
+            StreamId.newStreamId(new TaskId(randomIdentifier(), randomNonNegativeLong())),
+            null,
+            randomZone(),
+            List.of(),
+            Map.of(),
+            List.of()
+        );
         try (Page page = new Page(TestBlockFactory.getNonBreakingInstance().newConstantIntBlockWith(1, 3))) {
             writer.appendPage(1, 0, page);
             writer.appendPage(1, 0, page); // storing the same page twice is causing a conflict on non-metadata document
@@ -187,7 +194,14 @@ public class SystemIndexStreamWriterIT extends AbstractEsqlIntegTestCase {
         };
         PlainActionFuture<Exception> failure = new PlainActionFuture<>();
         var writer = newWriter(failingClient, TransportVersion.current(), failure::onResponse);
-        writer.createStarted(new TaskId(randomIdentifier(), randomNonNegativeLong()), null, randomZone(), List.of(), Map.of(), List.of());
+        writer.createStarted(
+            StreamId.newStreamId(new TaskId(randomIdentifier(), randomNonNegativeLong())),
+            null,
+            randomZone(),
+            List.of(),
+            Map.of(),
+            List.of()
+        );
 
         assertThat(safeGet(failure), instanceOf(RuntimeException.class));
         awaitCapacity(writer);

@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.streaming;
 
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 
 import java.time.Instant;
@@ -25,9 +24,13 @@ import java.util.Map;
  */
 public interface StoredStreamWriter {
 
-    /** Registers the new stream by its id. */
+    /**
+     * Registers the new stream under its id, which is the id the task of the query holds.
+     *
+     * @return the encoded id, which is the key of the stream
+     */
     String createStarted(
-        TaskId taskId,
+        StreamId streamId,
         @Nullable Instant expiration,
         ZoneId zoneId,
         List<ColumnInfo> columns,

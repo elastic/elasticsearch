@@ -19,9 +19,13 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.rest.AbstractRestChannel;
 import org.elasticsearch.rest.ChunkedRestResponseBodyPart;
 import org.elasticsearch.rest.RestResponse;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.InternalTestCluster;
 import org.elasticsearch.test.rest.FakeRestRequest;
 import org.elasticsearch.transport.BytesRefRecycler;
+import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xpack.esql.streaming.StreamId;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -30,6 +34,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 /**
  * Shared helpers for integration tests that exercise streaming ES|QL execution
@@ -55,6 +60,25 @@ public final class StreamQueryTestUtils {
         EsqlQueryRequest queryRequest,
         StreamOptions options
     ) throws IOException {
+        return executeStreamRequestOverRest(queryClient, storeClient, bulks, breaker, queryRequest, options, started -> {});
+    }
+
+    /**
+     * As {@link #executeStreamRequestOverRest(Client, Client, EscfBulkService, CircuitBreaker, EsqlQueryRequest, StreamOptions)},
+     * and tells the test when the stream starts.
+     *
+     * @param onStreamStarted called with the stream when the query starts it, before the response listener gets it. The query is
+     *                        still running then, so its task can be looked at.
+     */
+    static List<String> executeStreamRequestOverRest(
+        Client queryClient,
+        Client storeClient,
+        EscfBulkService bulks,
+        CircuitBreaker breaker,
+        EsqlQueryRequest queryRequest,
+        StreamOptions options,
+        Consumer<EsqlStreamQueryAction.ResultStream> onStreamStarted
+    ) throws IOException {
         PlainActionFuture<RestResponse> responseFuture = new PlainActionFuture<>();
         var channel = new AbstractRestChannel(new FakeRestRequest(), true) {
             @Override
@@ -73,12 +97,28 @@ public final class StreamQueryTestUtils {
         );
         queryClient.execute(
             EsqlStreamQueryAction.INSTANCE,
-            new EsqlStreamQueryRequest(queryRequest, listener.resultStreamListener(), false, listener::setPreHeaderFailureFooter),
+            new EsqlStreamQueryRequest(queryRequest, listener.resultStreamListener().delegateFailure((delegate, resultStream) -> {
+                onStreamStarted.accept(resultStream);
+                delegate.onResponse(resultStream);
+            }), false, listener::setPreHeaderFailureFooter),
             listener
         );
         try (RestResponse response = ESTestCase.safeGet(responseFuture)) {
             return drain(response);
         }
+    }
+
+    /**
+     * The task that runs the query of this stream, on the node the stream id names, or {@code null} if that node has no such task.
+     * The task of a query is gone when the query ended.
+     */
+    static Task taskOfStream(InternalTestCluster cluster, StreamId streamId) {
+        for (TransportService transportService : cluster.getInstances(TransportService.class)) {
+            if (transportService.getLocalNode().getId().equals(streamId.taskId().getNodeId())) {
+                return transportService.getTaskManager().getTask(streamId.taskId().getId());
+            }
+        }
+        return null;
     }
 
     /** The lines of a chunked NDJSON response. */

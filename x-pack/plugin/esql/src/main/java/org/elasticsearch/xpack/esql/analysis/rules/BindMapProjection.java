@@ -33,7 +33,8 @@ import java.util.Set;
  * PROTOTYPE (map type, pragma {@code map_type}). Binds a name under a {@code map} column, {@code items.sku} or {@code attrs._key}, to a
  * field of the relation: a {@link FieldAttribute} whose {@link StructFieldEsField} says which map and which struct field it reads.
  * Field extraction loads it like any other field, on the data node, after a {@code LIMIT} or {@code TopN}, once per map for all its
- * fields. The same rule for every kind: it asks the projection rule what the name reads from the column's map type ({@link MapProjection}), never which
+ * fields. The same rule for every kind: it asks the projection rule what the name reads from the column's map type ({@link
+ * MapProjection}), never which
  * kind the map is.
  * <ul>
  *   <li>The map is found through the column's id ({@link NestedReference#mapRead}), so {@code RENAME items AS o | KEEP o.sku} reads

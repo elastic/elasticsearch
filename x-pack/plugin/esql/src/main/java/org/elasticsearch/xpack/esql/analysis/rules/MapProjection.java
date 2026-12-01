@@ -41,7 +41,8 @@ public final class MapProjection {
 
     /**
      * What {@code name} reads from a map of type {@code type}. In order: the struct's field of that name, unless it is a map column
-     * that does not render as a value ({@link MapEsField#rendersAsValue}); then a field under a struct field that is a map ({@code parts.n}: all the {@code n} across all the
+     * that does not render as a value ({@link MapEsField#rendersAsValue}); then a field under a struct field that is a map ({@code
+     * parts.n}: all the {@code n} across all the
      * {@code parts} of all the structs); then, for a struct with a key whose type is a string, the other field of the struct whose
      * key is {@code name}. {@code null} for anything else: a name in a query is a string, so it identifies a struct only by a string
      * key.

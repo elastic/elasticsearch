@@ -1378,7 +1378,8 @@ public class IndexResolver {
     }
 
     /**
-     * Makes the column of {@code rootFields} at {@code path} the map column {@code map} builds from it. The plain field ordinary resolution makes of a
+     * Makes the column of {@code rootFields} at {@code path} the map column {@code map} builds from it. The plain field ordinary
+     * resolution makes of a
      * map is wrapped; so is the field inside the wrapper of a field some indices do not map. Any other field is a bug.
      */
     private static void attachMapType(Map<String, EsField> rootFields, String path, Function<EsField, MapEsField> map) {

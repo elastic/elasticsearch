@@ -37,6 +37,7 @@ import org.junit.Before;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -127,8 +128,8 @@ public class MapTypeShardPushdownTests extends MapperServiceTestCase {
     /** N3: a sort on the distance to a struct field's point is not pushed as a geo-distance sort on its name. */
     public void testGeoDistanceSortIsNotPushed() {
         String distance = "EVAL d = ST_DISTANCE(%s, TO_GEOPOINT(\"POINT(1 2)\")) | SORT d | LIMIT 5 | KEEP id, d";
-        assertThat(sorts(plan("FROM nf | " + distance.formatted("loc"))), not(empty()));
-        assertThat(sorts(plan("FROM nf | " + distance.formatted("items.loc"))), empty());
+        assertThat(sorts(plan("FROM nf | " + String.format(Locale.ROOT, distance, "loc"))), not(empty()));
+        assertThat(sorts(plan("FROM nf | " + String.format(Locale.ROOT, distance, "items.loc"))), empty());
     }
 
     public void testSortIsNotPushed() {

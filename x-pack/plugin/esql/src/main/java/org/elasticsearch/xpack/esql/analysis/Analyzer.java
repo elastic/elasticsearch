@@ -2042,7 +2042,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          * Binds {@code NESTED_EXPAND} of the map column {@code origin} by its map type: the struct's columns are the type's
          * {@link MapType#fields}, named under the name the command reads; a map the indices disagree on under it is refused.
          * A map under a map expands like any other (its structs are the children of the row's document at its path). A field of the
-         * struct that is itself a map column not rendered as a value is not a column of the expansion: the expanded rows keep the row's document,
+         * struct that is itself a map column not rendered as a value is not a column of the expansion: the expanded rows keep the row's
+         * document,
          * not the struct's, so nothing could read that inner map per struct.
          */
         private static NestedExpand expandMap(NestedExpand expand, NamedExpression target, FieldAttribute origin, MapEsField map) {

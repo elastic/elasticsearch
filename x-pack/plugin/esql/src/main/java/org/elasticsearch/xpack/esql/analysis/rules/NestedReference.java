@@ -251,7 +251,8 @@ public final class NestedReference {
     /**
      * The ids of the columns of {@code plan} that project the {@code map} at {@code path}, whatever their names: a struct field or a
      * keyed read of an open map, as the field says ({@link EsField#inStructs}), and every {@code RENAME} of one. A copy an
-     * {@code EVAL} makes is a column of its own, as a copy of the map is. Another copy of the map, or a column whose name merely starts with the path, is not one.
+     * {@code EVAL} makes is a column of its own, as a copy of the map is. Another copy of the map, or a column whose name merely starts
+     * with the path, is not one.
      * PROTOTYPE (map type): what {@code NESTED_EXPAND} consumes beyond the names under the map's current name.
      */
     public static Set<NameId> projectionsOf(LogicalPlan plan, String path) {

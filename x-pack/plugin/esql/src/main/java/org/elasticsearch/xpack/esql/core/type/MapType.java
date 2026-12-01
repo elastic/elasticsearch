@@ -24,7 +24,8 @@ import java.util.function.UnaryOperator;
  * PROTOTYPE (map type, pragma {@code map_type}). The type of a column whose value is a list of structs. It only describes: the
  * struct's fields, and optionally which of them is the struct's key (the field that identifies one struct in the row's list). A
  * {@code nested} field is a map with fields and no key; a {@code flattened} field is
- * one whose struct is a key and one other field. A field may itself be a map ({@code items.parts}), so the type nests. What a name or a command reads from a map is
+ * one whose struct is a key and one other field. A field may itself be a map ({@code items.parts}), so the type nests. What a name or a
+ * command reads from a map is
  * the operations' to decide (expansion, {@code MapProjection}); how a column is bound to its mapping is the column's
  * ({@link MapEsField}).
  * <p>
@@ -144,7 +145,8 @@ public final class MapType {
 
     /**
      * The shape: the struct's fields with their types, a field that is a map with its own shape, then in parentheses each fact that
-     * the key of a struct with one, {@code (key <field>)}. A {@code nested} {@code items} prints {@code map<parts: map<n: long>, sku: keyword>}; a
+     * the key of a struct with one, {@code (key <field>)}. A {@code nested} {@code items} prints {@code map<parts: map<n: long>, sku:
+     * keyword>}; a
      * {@code flattened} {@code attrs} prints {@code map<_key: keyword, _value: keyword> (key _key)}.
      */
     @Override

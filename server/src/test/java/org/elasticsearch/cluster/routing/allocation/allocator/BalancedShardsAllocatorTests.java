@@ -36,6 +36,8 @@ import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.routing.TestShardRouting;
 import org.elasticsearch.cluster.routing.allocation.AllocateUnassignedDecision;
 import org.elasticsearch.cluster.routing.allocation.RoutingAllocation;
+import org.elasticsearch.cluster.routing.allocation.ShardAllocationDecision;
+import org.elasticsearch.cluster.routing.allocation.SimulatedShardStarter;
 import org.elasticsearch.cluster.routing.allocation.TestRoutingAllocationFactory;
 import org.elasticsearch.cluster.routing.allocation.WriteLoadForecaster;
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDecider;
@@ -826,12 +828,31 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
         Arrays.stream(modelNodes).forEach(modelNode -> assertThat(modelNode.diskUsageInBytes(), equalTo(0.0)));
     }
 
+    /**
+     * An allocator that stops at its first change, as it does when a simulation does not start the shards it initializes, so that each
+     * call makes at most one assignment, move or rebalance.
+     */
+    static ShardsAllocator stoppingAfterFirstChange(ShardsAllocator delegate) {
+        return new ShardsAllocator() {
+            @Override
+            public void allocate(RoutingAllocation allocation) {
+                allocation.setSimulatedShardStarter(SimulatedShardStarter.stopsAfterFirstChange());
+                delegate.allocate(allocation);
+            }
+
+            @Override
+            public ShardAllocationDecision explainShardAllocation(ShardRouting shard, RoutingAllocation allocation) {
+                return delegate.explainShardAllocation(shard, allocation);
+            }
+        };
+    }
+
     public void testReturnEarlyOnShardAssignmentChanges() {
         var shardWriteLoads = new HashMap<ShardId, Double>();
         var allocationService = new MockAllocationService(
             prefixAllocationDeciders(),
             new TestGatewayAllocator(),
-            new BalancedShardsAllocator(BalancerSettings.DEFAULT, TEST_WRITE_LOAD_FORECASTER),
+            stoppingAfterFirstChange(new BalancedShardsAllocator(BalancerSettings.DEFAULT, TEST_WRITE_LOAD_FORECASTER)),
             () -> ClusterInfo.builder().shardWriteLoads(shardWriteLoads).build(),
             SNAPSHOT_INFO_SERVICE_WITH_NO_SHARD_SIZES,
             TestShardRoutingRoleStrategies.DEFAULT_ROLE_ONLY
@@ -1279,7 +1300,7 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
         final var allocationService = new MockAllocationService(
             new AllocationDeciders(List.of(decider)),
             new TestGatewayAllocator(),
-            new BalancedShardsAllocator(BalancerSettings.DEFAULT, TEST_WRITE_LOAD_FORECASTER),
+            stoppingAfterFirstChange(new BalancedShardsAllocator(BalancerSettings.DEFAULT, TEST_WRITE_LOAD_FORECASTER)),
             EmptyClusterInfoService.INSTANCE,
             SNAPSHOT_INFO_SERVICE_WITH_NO_SHARD_SIZES,
             TestShardRoutingRoleStrategies.DEFAULT_ROLE_ONLY

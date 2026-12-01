@@ -34,6 +34,7 @@ import org.elasticsearch.cluster.routing.allocation.MoveDecision;
 import org.elasticsearch.cluster.routing.allocation.NodeAllocationResult;
 import org.elasticsearch.cluster.routing.allocation.RoutingAllocation;
 import org.elasticsearch.cluster.routing.allocation.ShardAllocationDecision;
+import org.elasticsearch.cluster.routing.allocation.SimulatedShardStarter;
 import org.elasticsearch.cluster.routing.allocation.WriteLoadForecaster;
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDeciders;
 import org.elasticsearch.cluster.routing.allocation.decider.Decision;
@@ -171,12 +172,6 @@ public class BalancedShardsAllocator implements ShardsAllocator {
 
     @Override
     public void allocate(RoutingAllocation allocation) {
-        assert allocation.isSimulating() == false || balancerSettings.completeEarlyOnShardAssignmentChange()
-            : "inconsistent states: isSimulating ["
-                + allocation.isSimulating()
-                + "] vs completeEarlyOnShardAssignmentChange ["
-                + balancerSettings.completeEarlyOnShardAssignmentChange()
-                + "]";
         if (allocation.metadata().hasAnyIndices()) {
             // must not use licensed features when just starting up
             writeLoadForecaster.refreshLicense();
@@ -197,7 +192,6 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             writeLoadForecaster,
             allocation,
             balancingWeights,
-            balancerSettings.completeEarlyOnShardAssignmentChange(),
             logInvalidWeights,
             balancedShardsAllocatorMetrics
         );
@@ -205,16 +199,33 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         boolean shardAssigned = false, shardMoved = false, shardBalanced = false;
         try {
             shardAssigned = balancer.allocateUnassigned();
-            if (shardAssigned && balancerSettings.completeEarlyOnShardAssignmentChange()) {
+            if (shardAssigned && balancer.shouldContinue() == false) {
                 return;
             }
 
-            shardMoved = balancer.moveShards();
-            if (shardMoved && balancerSettings.completeEarlyOnShardAssignmentChange()) {
-                return;
+            // Moves that are already applied, because the simulation started the shards, let the next pass decide with their effect
+            // in place, so each pass makes the changes of the highest-priority kind that has any and the next one starts again from the
+            // top: moves of shards that cannot remain, then one move of a not-preferred shard, then one rebalancing move. This goes on
+            // until nothing more can be changed or the simulation says to stop. Otherwise there is a single pass, which a simulation
+            // that leaves the shards in flight ends at its first change.
+            while (true) {
+                final boolean moved = balancer.moveShards();
+                shardMoved |= moved;
+                if (moved) {
+                    if (balancer.shouldContinue() == false) {
+                        break;
+                    }
+                    if (balancer.movesAreApplied()) {
+                        continue;
+                    }
+                }
+                final boolean balanced = balancer.balance();
+                shardBalanced |= balanced;
+                if (balanced && balancer.movesAreApplied() && balancer.shouldContinue()) {
+                    continue;
+                }
+                break;
             }
-
-            shardBalanced = balancer.balance();
         } finally {
             if (logger.isDebugEnabled()) {
                 logger.debug(
@@ -227,7 +238,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                     allocation.routingNodes().getRelocatingShardCount()
                 );
             }
-            assert assertShardAssignmentChanges(allocation, shardAssigned, shardMoved, shardBalanced);
+            assert assertShardAssignmentChanges(allocation, shardAssigned, shardMoved, shardBalanced, balancer.inlineMoves() > 0);
             // Node weights are calculated after each internal balancing round and saved to the RoutingNodes copy.
             collectAndRecordNodeWeightStats(balancer, balancingWeights, allocation);
         }
@@ -237,16 +248,18 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         RoutingAllocation allocation,
         boolean shardAssigned,
         boolean shardMoved,
-        boolean shardBalanced
+        boolean shardBalanced,
+        boolean movesStartedInline
     ) {
         if (allocation.isSimulating() == false) {
             return true;
         }
-        assert shardAssigned == false || allocation.routingNodes().hasInactiveShards()
+        assert shardAssigned == false || allocation.routingNodes().hasInactiveShards() || movesStartedInline
             : "expect initializing shard, but got " + allocation.routingNodes();
 
-        assert (shardMoved == false && shardBalanced == false) || allocation.routingNodes().getRelocatingShardCount() > 0
-            : "expect relocating shard, but got " + allocation.routingNodes();
+        assert (shardMoved == false && shardBalanced == false)
+            || allocation.routingNodes().getRelocatingShardCount() > 0
+            || movesStartedInline : "expect relocating shard, but got " + allocation.routingNodes();
         return true;
     }
 
@@ -277,7 +290,6 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             writeLoadForecaster,
             allocation,
             balancingWeightsFactory.create(),
-            balancerSettings.completeEarlyOnShardAssignmentChange(),
             logInvalidWeights,
             balancedShardsAllocatorMetrics
         );
@@ -309,7 +321,6 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             writeLoadForecaster,
             allocation,
             balancingWeightsFactory.create(),
-            balancerSettings.completeEarlyOnShardAssignmentChange(),
             logInvalidWeights,
             balancedShardsAllocatorMetrics
         );
@@ -365,7 +376,16 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         private final Map<String, ModelNode> nodes;
         private final BalancingWeights balancingWeights;
         private final NodeSorters nodeSorters;
-        private final boolean completeEarlyOnShardAssignmentChange;
+        private int inlineMoves = 0;
+        /**
+         * Told of every shard the allocator assigns or relocates, and asked whether to stop making changes. A simulation may start each
+         * shard as soon as it is initialized, otherwise a change is left in flight until the allocator returns, so no decision can
+         * follow a change in the same pass.
+         */
+        private final SimulatedShardStarter shardStarter;
+        private boolean changedSinceShouldContinueWasAsked = false;
+        /** Set once the simulation has said that the allocator should make no more changes. */
+        private boolean stopped = false;
         private final FrequencyCappedAction logInvalidWeights;
         private final BalancedShardsAllocatorMetrics balancedShardsAllocatorMetrics;
 
@@ -373,7 +393,6 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             WriteLoadForecaster writeLoadForecaster,
             RoutingAllocation allocation,
             BalancingWeights balancingWeights,
-            boolean completeEarlyOnShardAssignmentChange,
             FrequencyCappedAction logInvalidWeights,
             BalancedShardsAllocatorMetrics balancedShardsAllocatorMetrics
         ) {
@@ -389,7 +408,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             nodes = Collections.unmodifiableMap(buildModelFromAssigned(balancingWeights.diskUsageIgnored()));
             this.nodeSorters = balancingWeights.createNodeSorters(nodesArray(), this);
             this.balancingWeights = balancingWeights;
-            this.completeEarlyOnShardAssignmentChange = completeEarlyOnShardAssignmentChange;
+            this.shardStarter = allocation.simulatedShardStarter();
             this.logInvalidWeights = logInvalidWeights;
             this.balancedShardsAllocatorMetrics = balancedShardsAllocatorMetrics;
         }
@@ -513,7 +532,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                 }
                 shardBalanced |= balanceByWeights(nodeSorter);
                 // TODO: We could choose to account shardBalanced separately for each partition since they do not overlap.
-                if (shardBalanced && completeEarlyOnShardAssignmentChange) {
+                if (shardBalanced && endsPassAfterChange()) {
                     return true;
                 }
             }
@@ -788,21 +807,22 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                             lowIdx = 0;
                             highIdx = sorter.validSortedCount() - 1;
 
-                            assert allocation.isSimulating() == false || routingNodes.getRelocatingShardCount() == 1
+                            assert allocation.isSimulating() == false
+                                || movesAreApplied()
+                                || stopped == false
+                                || routingNodes.getRelocatingShardCount() == 1
                                 : "unexpected relocation shard count ["
                                     + routingNodes.getRelocatingShardCount()
                                     + "] when balancing index ["
                                     + index
                                     + "], isSimulating=["
                                     + allocation.isSimulating()
-                                    + "], earlyReturn=["
-                                    + completeEarlyOnShardAssignmentChange
                                     + "]";
 
-                            if (routingNodes.getRelocatingShardCount() > 0) {
+                            if (routingNodes.getRelocatingShardCount() > 0 || inlineMoves > 0) {
                                 shardBalanced = true;
                             }
-                            if (completeEarlyOnShardAssignmentChange && shardBalanced) {
+                            if (shardBalanced && endsPassAfterChange()) {
                                 return true;
                             }
                             continue;
@@ -887,6 +907,52 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             return indices;
         }
 
+        /** The number of moves that a simulation started as soon as they were made, so are not in flight. */
+        int inlineMoves() {
+            return inlineMoves;
+        }
+
+        /** Whether the simulation applies the moves as they are made, so that the next decision can take account of them. */
+        boolean movesAreApplied() {
+            return inlineMoves > 0;
+        }
+
+        /**
+         * Whether the allocator should go on making changes. The simulation is asked once after each change, so it can never stop the
+         * allocator before it has made one, and once it has said no the answer stays no.
+         */
+        boolean shouldContinue() {
+            if (changedSinceShouldContinueWasAsked) {
+                changedSinceShouldContinueWasAsked = false;
+                if (shardStarter.shouldContinue() == false) {
+                    stopped = true;
+                }
+            }
+            return stopped == false;
+        }
+
+        /**
+         * Whether the pass the allocator is in should end now that it has made a change: because the simulation applied it, so the next
+         * pass can decide with its effect in place, or because the simulation has said to stop.
+         */
+        private boolean endsPassAfterChange() {
+            return movesAreApplied() || shouldContinue() == false;
+        }
+
+        /**
+         * Tells the simulation of a shard the allocator has just initialized, as a new copy or as the target of a relocation.
+         *
+         * @return the shard started by the simulation, or {@code initializingShard} if it was left in flight
+         */
+        private ShardRouting shardMoved(ShardRouting initializingShard) {
+            changedSinceShouldContinueWasAsked = true;
+            final ShardRouting started = shardStarter.shardMoved(initializingShard);
+            if (started != initializingShard) {
+                inlineMoves++;
+            }
+            return started;
+        }
+
         /**
          * Move started shards that cannot be allocated to a node anymore, or are in a non-preferred allocation
          *
@@ -898,11 +964,12 @@ public class BalancedShardsAllocator implements ShardsAllocator {
          * {@link ShardRoutingState#INITIALIZING}.
          */
         public boolean moveShards() {
-            final var shardMoved = new AtomicBoolean(false);
             final var bestNonPreferredShardMovementsTracker = new BestShardMovementsTracker();
 
-            iterateNodesAndMoveCannotRemain(shardMoved, bestNonPreferredShardMovementsTracker);
-            if (shardMoved.get() && completeEarlyOnShardAssignmentChange) {
+            final boolean shardMoved = iterateNodesAndMoveCannotRemain(bestNonPreferredShardMovementsTracker);
+            if (shardMoved && endsPassAfterChange()) {
+                // Either the moves are applied, so the caller can make another pass that decides with their effect in place, or the
+                // allocator has been told to stop. Not-preferred shards are only moved once a pass moves nothing.
                 return true;
             }
 
@@ -910,7 +977,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             for (var storedShardMovement : bestNonPreferredShardMovementsTracker.getBestShardMovements()) {
                 final var shardRouting = storedShardMovement.shardRouting();
                 final var index = projectIndex(shardRouting);
-                final var moveDecision = refreshDecisionIfRequired(index, storedShardMovement, shardMoved.get());
+                final var moveDecision = refreshDecisionIfRequired(index, storedShardMovement, shardMoved);
                 if (moveDecision.isDecisionTaken() && moveDecision.cannotRemainAndCanMove()) {
                     if (notPreferredLogger.isDebugEnabled()) {
                         notPreferredLogger.debug(
@@ -922,14 +989,16 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                         );
                     }
                     executeMove(shardRouting, index, moveDecision, MoveType.NOT_PREFERRED);
-                    // Return after a single move so that the change can be simulated before further moves are made.
+                    // Return after a single move. Without inline starts that lets the change be simulated before further moves are made,
+                    // and with them the next pass begins again from the shards that cannot remain, because this move may have freed a place
+                    // that one of them needs before another not-preferred move takes it.
                     return true;
                 } else {
                     logger.trace("[{}][{}] can no longer move (not-preferred)", shardRouting.index(), shardRouting.id());
                 }
             }
 
-            return shardMoved.get();
+            return shardMoved;
         }
 
         /// Iterate over all the nodes and move any shards where `canRemain` returns `NO`, and accumulate the best
@@ -938,12 +1007,10 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         /// Executes in two passes, the first pass will execute moves where `canAllocate` returns `YES`, the
         /// second pass will move any remaining shards where `canAllocate` returns `NOT_PREFERRED`.
         ///
-        /// @param shardMoved An atomic boolean that is set to true if a move was made
         /// @param bestNonPreferredShardMovementsTracker The tracker of best canRemain:not-preferred shard movements
-        private void iterateNodesAndMoveCannotRemain(
-            AtomicBoolean shardMoved,
-            BestShardMovementsTracker bestNonPreferredShardMovementsTracker
-        ) {
+        /// @return Whether a move was made
+        private boolean iterateNodesAndMoveCannotRemain(BestShardMovementsTracker bestNonPreferredShardMovementsTracker) {
+            final var shardMoved = new AtomicBoolean(false);
             // Iterate over the started shards interleaving between nodes, and check if they can remain. The goal of this iteration order is
             // to achieve a fairer movement of shards from the nodes that are offloading the shards.
 
@@ -954,8 +1021,10 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                 bestNonPreferredShardMovementsTracker,
                 CanAllocateDecisions.YES_ONLY
             );
-            if (shardMoved.get() && completeEarlyOnShardAssignmentChange) {
-                return;
+            if (shardMoved.get() && endsPassAfterChange()) {
+                // The deferred moves were decided before these moves were made, so a new pass has to decide them again: a shard that
+                // now has a YES target must move there, not to a NOT_PREFERRED one.
+                return true;
             }
 
             // If we deferred any canRemain: NO, canAllocate: NOT_PREFERRED movements, execute them now.
@@ -968,6 +1037,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                 );
                 assert secondPassNodesWithUnmadeMoves.isEmpty() : "We shouldn't be deferring any moves on this pass";
             }
+            return shardMoved.get();
         }
 
         /// Moves will be performed if they have a `canAllocate` decision that matches the specified [CanAllocateDecisions].
@@ -1026,15 +1096,14 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                         || canAllocateDecisions == CanAllocateDecisions.YES_OR_NOT_PREFERRED) {
                             executeMove(shardRouting, index, moveDecision, MoveType.CANNOT_REMAIN);
                             shardMoved.set(true);
+                            if (shouldContinue() == false) {
+                                break;
+                            }
                         } else {
                             nodeIdsWithNotPreferredMoves.add(shardRouting.currentNodeId());
                         }
                 } else if (moveDecision.isDecisionTaken() && moveDecision.cannotRemain()) {
                     logger.trace("[{}][{}] can't move: [{}]", shardRouting.index(), shardRouting.id(), moveDecision);
-                }
-
-                if (shardMoved.get() && completeEarlyOnShardAssignmentChange) {
-                    break;
                 }
             }
             return nodeIdsWithNotPreferredMoves;
@@ -1139,6 +1208,11 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             );
             final ShardRouting shard = relocatingShards.v2();
             targetNode.addShard(projectIndex(shard), shard);
+            final ShardRouting started = shardMoved(shard);
+            if (started != shard) {
+                // later lookups in the model must match the started routing, not the initializing one
+                targetNode.replaceShard(projectIndex(shard), shard, started);
+            }
             if (logger.isTraceEnabled()) {
                 logger.trace("Moved shard [{}] to node [{}]", shardRouting, targetNode.getRoutingNode());
             }
@@ -1457,6 +1531,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
 
                         final long shardSize = getExpectedShardSize(shard, ShardRouting.UNAVAILABLE_EXPECTED_SHARD_SIZE, allocation);
                         shard = routingNodes.initializeShard(shard, minNode.getNodeId(), null, shardSize, allocation.changes());
+                        shard = shardMoved(shard);
                         shardAssignmentChanged = true;
                         minNode.addShard(index, shard);
                         if (shard.primary() == false) {
@@ -1706,20 +1781,23 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                         maxNode.getNodeId(),
                         minNode.getNodeId()
                     );
-                    minNode.addShard(
-                        projectIndex(shard),
-                        canAllocateOrRebalance == Type.YES
-                            /* only allocate on the cluster if we are not throttled */
-                            ? routingNodes.relocateShard(
-                                shard,
-                                minNode.getNodeId(),
-                                shardSize,
-                                MoveReason.REBALANCE,
-                                allocation.changes(),
-                                RecoveryPriority.RELOCATE_REBALANCING
-                            ).v1()
-                            : shard.relocate(minNode.getNodeId(), shardSize, RecoveryPriority.RELOCATE_REBALANCING)
-                    );
+                    final ShardRouting modelShard;
+                    if (canAllocateOrRebalance == Type.YES) {
+                        /* only allocate on the cluster if we are not throttled */
+                        final var relocation = routingNodes.relocateShard(
+                            shard,
+                            minNode.getNodeId(),
+                            shardSize,
+                            MoveReason.REBALANCE,
+                            allocation.changes(),
+                            RecoveryPriority.RELOCATE_REBALANCING
+                        );
+                        final ShardRouting started = shardMoved(relocation.v2());
+                        modelShard = started != relocation.v2() ? started : relocation.v1();
+                    } else {
+                        modelShard = shard.relocate(minNode.getNodeId(), shardSize, RecoveryPriority.RELOCATE_REBALANCING);
+                    }
+                    minNode.addShard(projectIndex(shard), modelShard);
                     return true;
                 }
             }
@@ -1844,6 +1922,12 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             numShards++;
         }
 
+        /** Swaps the routing of a shard that has changed state but not node, so the totals are left alone. */
+        public void replaceShard(ProjectIndex projectIndex, ShardRouting oldShard, ShardRouting newShard) {
+            projectIndex.assertMatch(newShard);
+            indices.get(projectIndex).replaceShard(oldShard, newShard);
+        }
+
         public void removeShard(ProjectIndex projectIndex, ShardRouting shard) {
             ModelIndex index = indices.get(projectIndex);
             if (index != null) {
@@ -1918,6 +2002,11 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             highestPrimary = -1;
             assert shards.contains(shard) == false : "Shard already allocated on current node: " + shard;
             shards.add(shard);
+        }
+
+        public void replaceShard(ShardRouting oldShard, ShardRouting newShard) {
+            removeShard(oldShard);
+            addShard(newShard);
         }
 
         public boolean containsShard(ShardRouting shard) {

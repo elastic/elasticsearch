@@ -35,6 +35,7 @@ final class MutableRoutingAllocation extends RoutingAllocation {
     private final boolean isSimulating;
     private boolean isReconciling;
     private boolean ignoreDisable;
+    private SimulatedShardStarter simulatedShardStarter = SimulatedShardStarter.NEVER_STOPS;
 
     /**
      * Creates a new {@link RoutingAllocation}
@@ -115,6 +116,16 @@ final class MutableRoutingAllocation extends RoutingAllocation {
             currentNanoTime,
             preserveDecisionLabels
         );
+    }
+
+    @Override
+    public void setSimulatedShardStarter(SimulatedShardStarter simulatedShardStarter) {
+        this.simulatedShardStarter = simulatedShardStarter;
+    }
+
+    @Override
+    public SimulatedShardStarter simulatedShardStarter() {
+        return simulatedShardStarter;
     }
 
     @Override

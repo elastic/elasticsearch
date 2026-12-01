@@ -2555,15 +2555,11 @@ public class LocalExecutionPlanner {
             externalSource.splits(),
             externalSource.config()
         );
-        if (filterPushed && splitCount > 1) {
-            instanceCount = fullScanDriverCount(splitCount, context.queryPragmas().taskConcurrency(context.settings()));
-        }
-        instanceCount = capInstanceCountByCoveringSplits(
-            instanceCount,
-            scanBoundingLimit,
-            externalSource.splits(),
-            externalSource.config()
-        );
+        // Without a filter the ramp start is already the final count; with one the scan is unbounded, so the covering-split
+        // cap (scanBoundingLimit is NO_LIMIT) is a no-op and every driver starts.
+        instanceCount = filterPushed && splitCount > 1
+            ? fullScanDriverCount(splitCount, context.queryPragmas().taskConcurrency(context.settings()))
+            : filteredLimitRampStart;
         int effectiveBufferSize = externalSourceBufferSize(scanBoundingLimit, instanceCount, pageSize);
         // Hive-style partition column names from the serialized PARTITION_COLUMNS_KEY stamp via the
         // node-safe accessor, not the fileList: on a data node the resolved FileList is not serialized

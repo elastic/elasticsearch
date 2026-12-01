@@ -21,7 +21,7 @@ import org.elasticsearch.index.IndexVersions;
 public enum GeometryDocValueFormat {
     /** Triangle tree with inline coordinate deltas. Cannot reconstruct the original geometry, except for points. */
     LEGACY,
-    /** Vertex lookup table, a triangle tree of vertex ordinals and connectivity, which can reconstruct the original geometry. */
+    /** Vertex lookup table, a triangle tree of vertex ordinals and connectivity, which can reconstruct the indexed geometry. */
     V2;
 
     /** The layout of the doc-values written by a shape field mapper in an index created on the given version. */

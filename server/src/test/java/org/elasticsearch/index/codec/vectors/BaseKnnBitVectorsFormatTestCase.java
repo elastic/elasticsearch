@@ -28,12 +28,15 @@ import org.apache.lucene.search.SortField;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.BaseIndexFileFormatTestCase;
 import org.elasticsearch.common.logging.LogConfigurator;
+import org.elasticsearch.test.junit.runner.ESRandomizedRunner;
+import org.junit.runner.RunWith;
 
 import java.io.IOException;
 
 import static org.apache.lucene.search.DocIdSetIterator.NO_MORE_DOCS;
 
-abstract class BaseKnnBitVectorsFormatTestCase extends BaseIndexFileFormatTestCase {
+@RunWith(ESRandomizedRunner.class)
+public abstract class BaseKnnBitVectorsFormatTestCase extends BaseIndexFileFormatTestCase {
 
     static {
         LogConfigurator.configureESLogging(); // native access requires logging to be initialized

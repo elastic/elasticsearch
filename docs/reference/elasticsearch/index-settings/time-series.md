@@ -41,9 +41,11 @@ $$$index-time-series-temporality-field$$$
 $$$index-look-ahead-time$$$
 
 `index.look_ahead_time`
-:   (Static, [time units](/reference/elasticsearch/rest-apis/api-conventions.md#time-units)) Interval used to calculate the `index.time_series.end_time` for a TSDS’s write index. Defaults to `30m` (30 minutes). Accepts `1m` (one minute) to `2h` (two hours). Only indices with an `index.mode` of `time_series` support this setting. For more information, refer to [Look-ahead time](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md#tsds-look-ahead-time). Additionally this setting can not be less than `time_series.poll_interval` cluster setting.
+:   (Static, [time units](/reference/elasticsearch/rest-apis/api-conventions.md#time-units)) Interval used to calculate the `index.time_series.end_time` for a TSDS’s write index. Defaults to `4m` (4 minutes). Accepts `1m` (one minute) to `2h` (two hours). Only indices with an `index.mode` of `time_series` support this setting. For more information, refer to [Look-ahead time](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md#tsds-look-ahead-time). Additionally, this setting can not be less than `time_series.poll_interval` cluster setting.
 
 ::::{note}
+In previous releases, `look_ahead_time` had higher default value (30 minutes up to {applies_to}`stack: ga 9.5`, 9 minutes up to {applies_to}`stack: ga 9.6`).
+
 Increasing the `look_ahead_time` will also increase the amount of time {{ilm-cap}} waits before being able to proceed with executing the actions that expect the index to not receive any writes anymore. For more information, refer to [Time-bound indices](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md#time-bound-indices).
 ::::
 

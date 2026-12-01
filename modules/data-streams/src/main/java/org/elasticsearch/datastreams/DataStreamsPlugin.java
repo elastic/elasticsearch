@@ -108,7 +108,7 @@ import static org.elasticsearch.cluster.metadata.DataStreamLifecycle.DATA_STREAM
 
 public class DataStreamsPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin, HealthPlugin {
 
-    public static final int TIME_SERIES_POLL_INTERVAL_DEFAULT = 3;
+    public static final int TIME_SERIES_POLL_INTERVAL_DEFAULT = 2;
     public static final Setting<TimeValue> TIME_SERIES_POLL_INTERVAL = Setting.timeSetting(
         "time_series.poll_interval",
         TimeValue.timeValueMinutes(TIME_SERIES_POLL_INTERVAL_DEFAULT),
@@ -119,7 +119,7 @@ public class DataStreamsPlugin extends Plugin implements ActionPlugin, Extensibl
     );
 
     private static final TimeValue MAX_LOOK_AHEAD_TIME = TimeValue.timeValueHours(2);
-    public static final int LOOK_AHEAD_TIME_DEFAULT = 9;
+    public static final int LOOK_AHEAD_TIME_DEFAULT = 4;
     public static final Setting<TimeValue> LOOK_AHEAD_TIME = Setting.timeSetting(
         "index.look_ahead_time",
         TimeValue.timeValueMinutes(LOOK_AHEAD_TIME_DEFAULT),

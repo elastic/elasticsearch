@@ -58,7 +58,7 @@ import java.util.List;
  * Checks that the {@code Verifier} makes on the other operands (an aggregate function in a {@code WHERE}, for example) don't
  * see the condition once it is {@code true}: a query can be valid because a parameter is "Any" and not otherwise.
  */
-public class ReplaceAnyParams extends ParameterizedAnalyzerRule<LogicalPlan, AnalyzerContext> {
+public class ReplaceAnyParams extends ParameterizedAnalyzerRule<Filter, AnalyzerContext> {
 
     static final String UNDER_NOT = "under a NOT or a !=, as it would match nothing instead of everything";
 
@@ -82,11 +82,9 @@ public class ReplaceAnyParams extends ParameterizedAnalyzerRule<LogicalPlan, Ana
     }
 
     @Override
-    protected LogicalPlan rule(LogicalPlan plan, AnalyzerContext context) {
-        return plan.transformUp(Filter.class, filter -> {
-            Expression condition = inFilter(filter.condition(), false, context.configuration());
-            return condition == filter.condition() ? filter : filter.with(condition);
-        });
+    protected LogicalPlan rule(Filter filter, AnalyzerContext context) {
+        Expression condition = inFilter(filter.condition(), false, context.configuration());
+        return condition == filter.condition() ? filter : filter.with(condition);
     }
 
     /**

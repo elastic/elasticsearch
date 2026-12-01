@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.plan.logical.join;
 
-import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -96,17 +95,6 @@ public class HashJoinTests extends ESTestCase {
         HashJoin rebuilt = as(HashJoin.newMainPlan(repeated, tuple, localRelation(List.of(rightKey, value))), HashJoin.class);
         assertThat(rebuilt.kind(), is(HashJoin.Kind.ESQL_LEFT_OUTER_JOIN));
         assertThat(rebuilt.repeatedKeys(), is(true));
-    }
-
-    public void testNotSerialized() {
-        HashJoin hashJoin = hashJoin(
-            getFieldAttribute("k", DataType.LONG),
-            getFieldAttribute("k", DataType.LONG),
-            null,
-            HashJoin.Kind.PROMQL_MANY_TO_ONE
-        );
-        expectThrows(UnsupportedOperationException.class, () -> hashJoin.writeTo((StreamOutput) null));
-        expectThrows(UnsupportedOperationException.class, hashJoin::getWriteableName);
     }
 
     public void testFirstSubPlanFindsHashJoinRight() {

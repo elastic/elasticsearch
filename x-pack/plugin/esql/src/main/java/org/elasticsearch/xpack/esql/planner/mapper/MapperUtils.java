@@ -11,6 +11,8 @@ import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
@@ -47,11 +49,14 @@ import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.show.ShowInfo;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.ChangePointExec;
 import org.elasticsearch.xpack.esql.plan.physical.DissectExec;
+import org.elasticsearch.xpack.esql.plan.physical.DistinctByExec;
 import org.elasticsearch.xpack.esql.plan.physical.EnrichExec;
 import org.elasticsearch.xpack.esql.plan.physical.EqlSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
@@ -59,6 +64,7 @@ import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.FuseScoreEvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.GrokExec;
+import org.elasticsearch.xpack.esql.plan.physical.HashJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.HighlightExec;
 import org.elasticsearch.xpack.esql.plan.physical.InsertEmptyBucketsExec;
 import org.elasticsearch.xpack.esql.plan.physical.IntoExec;
@@ -86,6 +92,7 @@ import org.elasticsearch.xpack.esql.plan.physical.inference.DenseVectorExec;
 import org.elasticsearch.xpack.esql.plan.physical.inference.RerankExec;
 import org.elasticsearch.xpack.esql.planner.AbstractPhysicalOperationProviders;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -429,6 +436,34 @@ public class MapperUtils {
             into.output(),
             IntoExec.Mode.WRITE
         );
+    }
+
+    /**
+     * Maps {@code hashJoin}, whose build side is the data in {@code right}, over {@code left}, the probe side mapped where the join
+     * runs.
+     */
+    static PhysicalPlan mapHashJoin(HashJoin hashJoin, PhysicalPlan left, LocalSourceExec right) {
+        ReferenceAttribute marker = Mapper.newJoinMarker(hashJoin.source());
+        List<Attribute> addedFields = new ArrayList<>(hashJoin.addedFields());
+        addedFields.add(marker);
+        PhysicalPlan join = new HashJoinExec(
+            hashJoin.source(),
+            left,
+            right,
+            hashJoin.leftFields(),
+            hashJoin.rightFields(),
+            addedFields,
+            hashJoin.repeatedKeys()
+        );
+        // `INNER` tells operator to filter out non-matched outputs
+        if (hashJoin.config().type() == JoinTypes.INNER) {
+            join = new FilterExec(hashJoin.source(), join, new IsNotNull(hashJoin.source(), marker));
+        }
+        if (hashJoin.unique()) {
+            // `UNIQUE` tells operator to throw on duplicate matches
+            join = new DistinctByExec(hashJoin.source(), join, marker, true);
+        }
+        return new ProjectExec(hashJoin.source(), join, hashJoin.output());
     }
 
     static PhysicalPlan unsupported(LogicalPlan p) {

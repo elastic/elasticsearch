@@ -30,6 +30,11 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
 
     private static final EnumSet<Stage> STAGES = EnumSet.of(Stage.ANALYSIS, Stage.LOGICAL_OPTIMIZATION);
 
+    /**
+     * Below this version a data node can't run a {@link HashJoin}, so the hash join is placed on the coordinator.
+     */
+    private static final String HASH_JOIN_ON_DATA_NODES = "esql_hash_join_on_data_nodes";
+
     private static final String JOIN_LANGUAGES = """
         FROM employees
         | EVAL language_code = languages
@@ -56,15 +61,15 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * The left key is the left side's attribute and the right key the subquery's.
      */
     public void testResolvesKeysOnEachSide() {
-        runGoldenTest(JOIN_LANGUAGES, STAGES);
+        builder(JOIN_LANGUAGES).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     public void testResolvesMultipleKeysPairwise() {
-        runGoldenTest("""
+        builder("""
             FROM employees
             | EVAL language_code = languages, language_name = first_name
             | LEFT OUTER JOIN (FROM languages) ON language_code, language_name
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
@@ -72,38 +77,38 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * {@code _doc}, so the analyzer pins its output.
      */
     public void testPinsSubqueryOutput() {
-        runGoldenTest("""
+        builder("""
             FROM employees
             | EVAL language_code = languages
             | LEFT OUTER JOIN (FROM languages | WHERE language_code > 1) ON language_code
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
      * {@code INLINE STATS} holds an {@code Aggregate}, but the subquery's columns pass through it, so its output is pinned as well.
      */
     public void testPinsInlineStatsSubqueryOutput() {
-        runGoldenTest("""
+        builder("""
             FROM employees
             | EVAL language_code = languages
             | LEFT OUTER JOIN (FROM languages | INLINE STATS c = COUNT(*) BY language_code) ON language_code
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     public void testDoesNotPinSubqueryWithItsOwnKeep() {
-        runGoldenTest("""
+        builder("""
             FROM employees
             | EVAL language_code = languages
             | LEFT OUTER JOIN (FROM languages | KEEP language_code, language_name) ON language_code
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     public void testDoesNotPinSubqueryWithItsOwnStats() {
-        runGoldenTest("""
+        builder("""
             FROM employees
             | EVAL language_code = languages
             | LEFT OUTER JOIN (FROM languages | STATS c = COUNT(*) BY language_code) ON language_code
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
@@ -111,23 +116,23 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * keeps the left side's attribute, and a subquery column shadows a left column of the same name.
      */
     public void testSubqueryColumnsAreReferences() {
-        runGoldenTest("""
+        builder("""
             FROM employees
             | EVAL language_code = languages, language_name = first_name
             | KEEP emp_no, language_code, language_name
             | LEFT OUTER JOIN (FROM languages) ON language_code
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     public void testNestedJoin() {
-        runGoldenTest("""
+        builder("""
             FROM employees
             | EVAL language_code = languages
             | LEFT OUTER JOIN (
                 FROM languages
                 | LEFT OUTER JOIN (FROM languages | EVAL x = 1 | KEEP language_code, x) ON language_code
               ) ON language_code
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     // -- logical optimization --
@@ -138,11 +143,11 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * projections, so the next pass would push it again.
      */
     public void testFilterOnSubqueryColumnStaysAboveJoin() {
-        runGoldenTest(JOIN_LANGUAGES + "| WHERE language_name == \"English\"", STAGES);
+        builder(JOIN_LANGUAGES + "| WHERE language_name == \"English\"").stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     public void testFilterOnLeftColumnIsPushedBelowJoin() {
-        runGoldenTest(JOIN_LANGUAGES + "| WHERE emp_no > 10", STAGES);
+        builder(JOIN_LANGUAGES + "| WHERE emp_no > 10").stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
@@ -150,25 +155,25 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * above the join. Folding {@code flag} to {@code true} would turn the filter into {@code false} and drop every row.
      */
     public void testSubqueryConstantIsNotFoldedAboveJoin() {
-        runGoldenTest("""
+        builder("""
             FROM employees
             | EVAL language_code = languages
             | LEFT OUTER JOIN (FROM languages | EVAL flag = true) ON language_code
             | WHERE flag IS NULL
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
      * For the same reason, a sort on such a column is kept: the rows without a match sort apart from the others.
      */
     public void testSortOnSubqueryConstantIsKept() {
-        runGoldenTest("""
+        builder("""
             FROM employees
             | EVAL language_code = languages
             | LEFT OUTER JOIN (FROM languages | EVAL flag = true) ON language_code
             | SORT flag
             | LIMIT 10
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
@@ -176,18 +181,18 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * {@code b = a + 1} is folded.
      */
     public void testSubqueryConstantsFoldInsideSubquery() {
-        runGoldenTest("""
+        builder("""
             FROM employees
             | EVAL language_code = languages
             | LEFT OUTER JOIN (ROW language_code = 1, a = 1, b = a + 1) ON language_code
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
      * A {@code LIMIT} after the join is copied to the left side only: limiting the subquery would drop matches.
      */
     public void testLimitIsNotPushedIntoSubquery() {
-        runGoldenTest(JOIN_LANGUAGES + "| LIMIT 10", STAGES);
+        builder(JOIN_LANGUAGES + "| LIMIT 10").stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
@@ -195,13 +200,13 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * rebuilt join must still be a {@link SubqueryJoin}, not a plain {@link Join}.
      */
     public void testProjectMovedPastJoinKeepsSubqueryJoin() {
-        runGoldenTest("""
+        builder("""
             FROM employees
             | EVAL language_code = languages
             | RENAME first_name AS name
             | LEFT OUTER JOIN (FROM languages | EVAL first_name = language_name | KEEP language_code, first_name) ON language_code
             | KEEP emp_no, name, first_name
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
@@ -209,22 +214,22 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * unbounded sort.
      */
     public void testUnboundedSortInSubqueryIsDropped() {
-        runGoldenTest("""
+        builder("""
             FROM employees
             | EVAL language_code = languages
             | LEFT OUTER JOIN (FROM languages | SORT language_name) ON language_code
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
      * A {@code SORT} with a {@code LIMIT} decides which rows the subquery returns, so it stays.
      */
     public void testSortWithLimitInSubqueryIsKept() {
-        runGoldenTest("""
+        builder("""
             FROM employees
             | EVAL language_code = languages
             | LEFT OUTER JOIN (FROM languages | SORT language_name | LIMIT 2) ON language_code
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
@@ -232,12 +237,12 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * optimization, so a column that nothing reads after the join is pruned instead of rejected.
      */
     public void testPayloadTypeWithoutLookupIsPruned() {
-        runGoldenTest("""
+        builder("""
             FROM employees
             | EVAL language_code = languages
             | LEFT OUTER JOIN (ROW language_code = 1, m = TO_AGGREGATE_METRIC_DOUBLE(1)) ON language_code
             | DROP m
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
@@ -259,11 +264,11 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * {@code integer}, to the subquery's {@code long}. The cast key is only for the join, which keeps the left side's own.
      */
     public void testCastsLeftKeyToCommonType() {
-        runGoldenTest("""
+        builder("""
             FROM employees
             | EVAL language_code = languages
             | LEFT OUTER JOIN (FROM languages | EVAL language_code = TO_LONG(language_code)) ON language_code
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
@@ -271,11 +276,11 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * doesn't have it.
      */
     public void testCastsSubqueryKeyToCommonType() {
-        runGoldenTest("""
+        builder("""
             FROM employees
             | EVAL language_code = TO_DOUBLE(languages)
             | LEFT OUTER JOIN (FROM languages) ON language_code
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
@@ -284,12 +289,12 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * in the hash join, whose own output would keep the key.
      */
     public void testLeftKeyNamedLikeSubqueryColumnGetsItsOwnColumn() {
-        runGoldenTest("""
+        builder("""
             FROM employees
             | EVAL language_code = languages
             | LEFT OUTER JOIN (FROM languages | EVAL languages = language_name) ON language_code
             | KEEP emp_no, languages
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
@@ -297,7 +302,7 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * named after the key's position.
      */
     public void testKeysOverTheSameFieldGetTheirOwnColumns() {
-        runGoldenTest("""
+        builder("""
             FROM employees
             | EVAL a = languages, b = languages
             | LEFT OUTER JOIN (
@@ -306,47 +311,47 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
                 | KEEP a, b, language_name
               ) ON a, b
             | KEEP emp_no, language_name
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
-     * The join runs on the coordinator, so its left side only sends the columns that are read after it, and the keys.
+     * The join's left side only produces the columns that are read after it, and the keys.
      */
     public void testLeftSideSendsOnlyColumnsReadAfterJoin() {
-        runGoldenTest(JOIN_LANGUAGES + "| KEEP emp_no, language_name", STAGES);
+        builder(JOIN_LANGUAGES + "| KEEP emp_no, language_name").stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
      * When nothing reads a column after the join, it keeps one, so that its pages still count their rows.
      */
     public void testJoinKeepsOneColumnWhenNoneIsRead() {
-        runGoldenTest(JOIN_LANGUAGES + "| STATS c = COUNT(*)", STAGES);
+        builder(JOIN_LANGUAGES + "| STATS c = COUNT(*)").stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
      * The same when the left key is cast: the column kept is the key, not the cast that the hash join reads.
      */
     public void testJoinKeepsCastKeyWhenNoneIsRead() {
-        runGoldenTest("""
+        builder("""
             FROM employees
             | EVAL language_code = languages
             | LEFT OUTER JOIN (FROM languages | EVAL language_code = TO_LONG(language_code)) ON language_code
             | STATS c = COUNT(*)
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
      * A full-text function on a left column is pushed below the join, to the data nodes.
      */
     public void testFullTextFunctionOnLeftColumnIsPushedBelowJoin() {
-        runGoldenTest(JOIN_LANGUAGES + "| WHERE MATCH(first_name, \"Anna\")", STAGES);
+        builder(JOIN_LANGUAGES + "| WHERE MATCH(first_name, \"Anna\")").stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
      * A branch of a {@code UNION ALL} lines up with the others by position, so the join in it keeps the columns the branch returns.
      */
     public void testJoinInUnionAllBranchKeepsBranchColumns() {
-        runGoldenTest("""
+        builder("""
             FROM (
                 FROM employees
                 | EVAL language_code = languages
@@ -358,7 +363,7 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
                 | KEEP emp_no, language_name
               )
             | KEEP emp_no
-            """, STAGES);
+            """).stages(STAGES).expectationChangesAt(HASH_JOIN_ON_DATA_NODES).run();
     }
 
     /**
@@ -366,6 +371,8 @@ public class LogicalPlanOptimizerSubqueryJoinGoldenTests extends GoldenTestCase 
      * lists every column of its input, but doesn't read them: it is replaced with the input itself.
      */
     public void testJoinBelowInlineStatsSendsOnlyColumnsReadAfterIt() {
-        runGoldenTest(JOIN_LANGUAGES + "| INLINE STATS c = COUNT(*) BY language_name | KEEP emp_no, c", STAGES);
+        builder(JOIN_LANGUAGES + "| INLINE STATS c = COUNT(*) BY language_name | KEEP emp_no, c").stages(STAGES)
+            .expectationChangesAt(HASH_JOIN_ON_DATA_NODES)
+            .run();
     }
 }

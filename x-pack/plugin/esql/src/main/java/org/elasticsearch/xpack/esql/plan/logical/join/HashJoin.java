@@ -7,9 +7,13 @@
 
 package org.elasticsearch.xpack.esql.plan.logical.join;
 
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
+import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -23,7 +27,9 @@ import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -70,12 +76,23 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.VERSION;
 import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutputAttributes;
 
 /**
- * Coordinator hash join over a local build side (maps to {@code HashJoinExec}).
+ * A hash join whose build (right) side runs first, as a sub-plan, and is then replaced by its result (maps to {@code HashJoinExec}).
  * <p>
  * The {@link Kind} says which command the join runs, and with it the join type and how the build side's keys match.
  * {@link JoinTypes#INNER} drops unmatched probe rows; {@link JoinTypes#LEFT} keeps them.
+ * <p>
+ * {@link #executesOn()} says where it runs. PromQL's joins run on the coordinator: a one-to-one match fails on a build row that two
+ * probe rows match, which only the coordinator, seeing every probe row, can check. An ES|QL join may run next to the left side's
+ * rows, on the data nodes, which is why it is serialized: the data nodes get it with its build side's result, as a
+ * {@link LocalRelation}, in the plan fragment they run.
  */
 public class HashJoin extends Join implements SortPreserving {
+    public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(LogicalPlan.class, "HashJoin", HashJoin::new);
+
+    /**
+     * Nodes that can run a {@link HashJoin} sent to them in a plan fragment.
+     */
+    public static final TransportVersion ESQL_HASH_JOIN_ON_DATA_NODES = TransportVersion.fromName("esql_hash_join_on_data_nodes");
 
     /**
      * The command a hash join runs.
@@ -113,6 +130,9 @@ public class HashJoin extends Join implements SortPreserving {
     private final Kind kind;
     private volatile List<Attribute> lazyOutput;
 
+    /**
+     * A join that runs on the coordinator.
+     */
     public HashJoin(
         Source source,
         LogicalPlan left,
@@ -122,19 +142,65 @@ public class HashJoin extends Join implements SortPreserving {
         List<Attribute> addedFields,
         Kind kind
     ) {
-        super(source, left, right, kind.joinType, leftFields, rightFields, null, ExecuteLocation.COORDINATOR);
+        this(source, left, right, leftFields, rightFields, addedFields, kind, ExecuteLocation.COORDINATOR);
+    }
+
+    public HashJoin(
+        Source source,
+        LogicalPlan left,
+        LogicalPlan right,
+        List<Attribute> leftFields,
+        List<Attribute> rightFields,
+        List<Attribute> addedFields,
+        Kind kind,
+        ExecuteLocation location
+    ) {
+        super(source, left, right, kind.joinType, leftFields, rightFields, null, location);
         this.addedFields = addedFields;
         this.kind = kind;
     }
 
+    private HashJoin(StreamInput in) throws IOException {
+        this(new Join(in), in.readNamedWriteableCollectionAsList(Attribute.class), in.readEnum(Kind.class));
+    }
+
+    private HashJoin(Join join, List<Attribute> addedFields, Kind kind) {
+        this(
+            join.source(),
+            join.left(),
+            join.right(),
+            join.config().leftFields(),
+            join.config().rightFields(),
+            addedFields,
+            kind,
+            // Only the data nodes that run it get it.
+            ExecuteLocation.ANY
+        );
+    }
+
+    /**
+     * Sends the join to the data nodes, once the session has replaced its build side with the result. The planner keeps the join
+     * on the coordinator unless every node can read it (see {@link #ESQL_HASH_JOIN_ON_DATA_NODES}), so these checks only guard it.
+     */
     @Override
     public void writeTo(StreamOutput out) throws IOException {
-        throw new UnsupportedOperationException("not serialized");
+        if (executesOn() == ExecuteLocation.COORDINATOR) {
+            throw new IllegalStateException("a hash join that runs on the coordinator is not sent to other nodes");
+        }
+        if (right() instanceof LocalRelation == false) {
+            throw new IllegalStateException("a hash join is only sent to other nodes once its right side is replaced by its result");
+        }
+        if (out.getTransportVersion().supports(ESQL_HASH_JOIN_ON_DATA_NODES) == false) {
+            throw new IllegalStateException("a hash join can't be sent to a node on transport version [" + out.getTransportVersion() + "]");
+        }
+        super.writeTo(out);
+        out.writeNamedWriteableCollection(addedFields);
+        out.writeEnum(kind);
     }
 
     @Override
     public String getWriteableName() {
-        throw new UnsupportedOperationException("not serialized");
+        return ENTRY.name;
     }
 
     public List<Attribute> leftFields() {
@@ -203,9 +269,26 @@ public class HashJoin extends Join implements SortPreserving {
         return lazyOutput;
     }
 
+    /**
+     * The join's output, in its own order, with each column taken from {@code left} or {@code right} when they define it. A rule
+     * that replaces the join with its left side and nulls for the right columns (see {@code PruneLeftJoinOnNullMatchingField}) passes
+     * aliases for the right columns, which must stay aliases: the second and later right columns of a type point at the first one's
+     * null.
+     */
     @Override
     public List<NamedExpression> computeOutputExpressions(List<? extends NamedExpression> left, List<? extends NamedExpression> right) {
-        return new ArrayList<>(output());
+        Map<NameId, NamedExpression> byId = new HashMap<>(left.size() + right.size());
+        for (NamedExpression column : left) {
+            byId.put(column.id(), column);
+        }
+        for (NamedExpression column : right) {
+            byId.put(column.id(), column);
+        }
+        List<NamedExpression> output = new ArrayList<>(output().size());
+        for (Attribute attribute : output()) {
+            output.add(byId.getOrDefault(attribute.id(), attribute));
+        }
+        return output;
     }
 
     @Override
@@ -251,12 +334,12 @@ public class HashJoin extends Join implements SortPreserving {
 
     @Override
     public HashJoin replaceChildren(LogicalPlan left, LogicalPlan right) {
-        return new HashJoin(source(), left, right, leftFields(), rightFields(), addedFields, kind);
+        return new HashJoin(source(), left, right, leftFields(), rightFields(), addedFields, kind, executesOn());
     }
 
     @Override
     protected NodeInfo<Join> info() {
-        return NodeInfo.create(this, HashJoin::new, left(), right(), leftFields(), rightFields(), addedFields, kind);
+        return NodeInfo.create(this, HashJoin::new, left(), right(), leftFields(), rightFields(), addedFields, kind, executesOn());
     }
 
     @Override

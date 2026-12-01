@@ -18,7 +18,6 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.grouping.GroupingFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
-import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TemporaryNameGenerator;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
@@ -50,9 +49,8 @@ import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
-import org.elasticsearch.xpack.esql.plan.physical.DistinctByExec;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
-import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.HashJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.IntoExec;
@@ -63,7 +61,6 @@ import org.elasticsearch.xpack.esql.plan.physical.LookupJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.MetricsInfoExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
-import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNByExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
 import org.elasticsearch.xpack.esql.plan.physical.TsInfoExec;
@@ -277,32 +274,16 @@ public class Mapper {
         if (bp instanceof HashJoin hashJoin) {
             PhysicalPlan left = mapInner(bp.left());
             if (left instanceof FragmentExec) {
+                if (hashJoin.executesOn() != ExecuteLocation.COORDINATOR && bp.right() instanceof LocalRelation) {
+                    // The join runs next to the left side's rows, with its build side's data sent along in the fragment.
+                    return new FragmentExec(bp);
+                }
                 // The join runs on the coordinator: bring the left side's rows here, as for a coordinator LOOKUP JOIN.
                 left = new ExchangeExec(left.source(), left);
             }
             PhysicalPlan right = mapInner(bp.right());
             if (right instanceof LocalSourceExec localData) {
-                var marker = newJoinMarker(hashJoin.source());
-                List<Attribute> addedFields = new ArrayList<>(hashJoin.addedFields());
-                addedFields.add(marker);
-                PhysicalPlan join = new HashJoinExec(
-                    hashJoin.source(),
-                    left,
-                    localData,
-                    hashJoin.leftFields(),
-                    hashJoin.rightFields(),
-                    addedFields,
-                    hashJoin.repeatedKeys()
-                );
-                // `INNER` tells operator to filter out non-matched outputs
-                if (hashJoin.config().type() == JoinTypes.INNER) {
-                    join = new FilterExec(hashJoin.source(), join, new IsNotNull(hashJoin.source(), marker));
-                }
-                if (hashJoin.unique()) {
-                    // `UNIQUE` tells operator to throw on duplicate matches
-                    join = new DistinctByExec(hashJoin.source(), join, marker, true);
-                }
-                return new ProjectExec(hashJoin.source(), join, hashJoin.output());
+                return MapperUtils.mapHashJoin(hashJoin, left, localData);
             }
             return MapperUtils.unsupported(bp);
         }

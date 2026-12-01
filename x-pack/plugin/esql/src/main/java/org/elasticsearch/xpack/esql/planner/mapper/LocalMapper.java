@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
@@ -166,6 +167,12 @@ public class LocalMapper {
     }
 
     private PhysicalPlan mapBinary(BinaryPlan binary) {
+        if (binary instanceof HashJoin hashJoin) {
+            if (map(binary.right()) instanceof LocalSourceExec localData) {
+                return MapperUtils.mapHashJoin(hashJoin, map(binary.left()), localData);
+            }
+            throw new EsqlIllegalArgumentException("Unsupported right plan for hash join [" + binary.right().nodeName() + "]");
+        }
         // special handling for inlinejoin - join + subquery which has to be executed first (async) and replaced by its result
         if (binary instanceof Join join) {
             JoinConfig config = join.config();

@@ -11,6 +11,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -18,11 +19,13 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.plan.physical.DistinctByExec;
+import org.elasticsearch.xpack.esql.plan.physical.EsSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
@@ -108,8 +111,8 @@ public class HashJoinMapperTests extends ESTestCase {
     }
 
     /**
-     * The join runs on the coordinator, so a left side that reads an index comes through an exchange, as for a coordinator
-     * {@code LOOKUP JOIN}. PromQL never needs one: its left side is always an aggregation.
+     * A join that runs on the coordinator gets a left side that reads an index through an exchange, as a coordinator
+     * {@code LOOKUP JOIN} does. PromQL never needs one: its left side is always an aggregation.
      */
     public void testHashJoinOverIndexExchangesTheLeftSide() {
         HashJoin template = hashJoin(HashJoin.Kind.PROMQL_MANY_TO_ONE, new long[] { 10, 10 }, new long[] { 100, 200 });
@@ -124,6 +127,42 @@ public class HashJoinMapperTests extends ESTestCase {
         as(join.joinData(), LocalSourceExec.class);
     }
 
+    public void testHashJoinOverIndexRunsOnDataNodes() {
+        HashJoin template = hashJoin(HashJoin.Kind.ESQL_INNER_JOIN, new long[] { 10, 10 }, new long[] { 100, 200 });
+        FieldAttribute indexKey = getFieldAttribute("k", DataType.LONG);
+        EsRelation index = relation().withAttributes(List.of(indexKey));
+        HashJoin hashJoin = withLeft(template, index, List.of(indexKey), ExecuteLocation.ANY);
+
+        FragmentExec fragment = as(map(hashJoin), FragmentExec.class);
+        assertThat(fragment.fragment(), sameInstance(hashJoin));
+    }
+
+    /**
+     * A join whose build side the session hasn't run yet stays on the coordinator: only a build side's result is sent.
+     */
+    public void testHashJoinOverUnresolvedBuildSideExchangesTheLeftSide() {
+        HashJoin template = hashJoin(HashJoin.Kind.ESQL_LEFT_OUTER_JOIN);
+        FieldAttribute indexKey = getFieldAttribute("k", DataType.LONG);
+        HashJoin anywhere = withLeft(template, relation().withAttributes(List.of(indexKey)), List.of(indexKey), ExecuteLocation.ANY);
+        HashJoin hashJoin = anywhere.replaceChildren(anywhere.left(), relation().withAttributes(template.right().output()));
+
+        expectThrows(EsqlIllegalArgumentException.class, () -> map(hashJoin));
+    }
+
+    public void testLocalMapperMapsHashJoinOverIndex() {
+        HashJoin template = hashJoin(HashJoin.Kind.ESQL_INNER_JOIN, new long[] { 10, 10 }, new long[] { 100, 200 });
+        FieldAttribute indexKey = getFieldAttribute("k", DataType.LONG);
+        HashJoin hashJoin = withLeft(template, relation().withAttributes(List.of(indexKey)), List.of(indexKey), ExecuteLocation.ANY);
+
+        ProjectExec project = as(LocalMapper.INSTANCE.map(hashJoin), ProjectExec.class);
+        assertThat(project.projections(), equalTo(hashJoin.output()));
+        FilterExec matched = as(project.child(), FilterExec.class);
+        HashJoinExec join = as(matched.child(), HashJoinExec.class);
+        assertThat(join.repeatedKeys(), equalTo(true));
+        as(join.left(), EsSourceExec.class);
+        assertThat(as(join.joinData(), LocalSourceExec.class).output(), equalTo(template.right().output()));
+    }
+
     private static PhysicalPlan map(HashJoin hashJoin) {
         return new Mapper().map(new Versioned<>(hashJoin, TransportVersion.current()));
     }
@@ -132,6 +171,15 @@ public class HashJoinMapperTests extends ESTestCase {
      * {@code template} as an ES|QL {@code LEFT OUTER JOIN}, which repeats keys, with the given left side.
      */
     private static HashJoin withLeft(HashJoin template, LogicalPlan left, List<Attribute> leftFields) {
+        return withLeft(template, left, leftFields, ExecuteLocation.COORDINATOR);
+    }
+
+    /**
+     * {@code template} as an ES|QL join of its kind, or a {@code LEFT OUTER JOIN} for a PromQL kind, with the given left side and
+     * location.
+     */
+    private static HashJoin withLeft(HashJoin template, LogicalPlan left, List<Attribute> leftFields, ExecuteLocation location) {
+        HashJoin.Kind kind = template.kind() == HashJoin.Kind.ESQL_INNER_JOIN ? template.kind() : HashJoin.Kind.ESQL_LEFT_OUTER_JOIN;
         return new HashJoin(
             Source.EMPTY,
             left,
@@ -139,7 +187,8 @@ public class HashJoinMapperTests extends ESTestCase {
             leftFields,
             template.rightFields(),
             template.addedFields(),
-            HashJoin.Kind.ESQL_LEFT_OUTER_JOIN
+            kind,
+            location
         );
     }
 

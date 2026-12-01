@@ -1561,7 +1561,8 @@ public class EsqlSession {
             if (subPlans != null) {
                 AtomicReference<Page> localRelationPage = new AtomicReference<>();
                 subPlanAndCallback = new SubPlanAndCallback(subPlans.subPlan(), result -> {
-                    LocalRelation resultWrapper = resultToPlan(subPlans.subPlan().source(), result);
+                    // The join may run on the data nodes, so its build side's data is sent along with it.
+                    LocalRelation resultWrapper = resultToPlan(subPlans.subPlan().source(), result, sendableBlockFactory());
                     localRelationPage.set(resultWrapper.supplier().get());
                     subPlansResults.add(resultWrapper);
                     return HashJoin.newMainPlan(mainPlan, subPlans, resultWrapper);
@@ -1787,6 +1788,13 @@ public class EsqlSession {
     }
 
     private LocalRelation resultToPlan(Source planSource, Result result) {
+        return resultToPlan(planSource, result, blockFactory);
+    }
+
+    /**
+     * Turns a sub-plan's result into a {@link LocalRelation}, building its blocks with {@code factory}.
+     */
+    private LocalRelation resultToPlan(Source planSource, Result result, BlockFactory factory) {
         List<Page> pages = result.pages();
         long size = checkPagesBelowSize(
             pages,
@@ -1808,12 +1816,26 @@ public class EsqlSession {
         }
         List<Attribute> schema = result.schema();
 
-        Block[] blocks = SessionUtils.fromPages(schema, pages, blockFactory);
+        Block[] blocks = SessionUtils.fromPages(schema, pages, factory);
         Page page = blocks.length == 0 ? new Page(0) : new Page(blocks);
         // Plans sent to this node's data-node handler are not serialized, so concurrently planned branches can share
         // this page, and building a hash join table from it changes its ref counts.
         page.allowPassingToDifferentDriver();
         return new LocalRelation(planSource, schema, LocalSupplier.of(page));
+    }
+
+    /**
+     * A factory for blocks sent to other nodes in a plan: it never builds blocks backed by big arrays, which a plan read from the wire
+     * can't hold, since nothing closes them (see {@code PlanStreamInput#readCachedBlock}).
+     */
+    private BlockFactory sendableBlockFactory() {
+        BlockFactory parent = blockFactory.parent();
+        return BlockFactory.builder(parent.bigArrays())
+            .breaker(parent.breaker())
+            .maxPrimitiveArraySize(Integer.MAX_VALUE)
+            .bytesRefRamOverestimateThreshold(parent.bytesRefRamOverestimateThreshold())
+            .bytesRefRamOverestimateFactor(parent.bytesRefRamOverestimateFactor())
+            .build();
     }
 
     /**

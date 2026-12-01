@@ -77,6 +77,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
@@ -1081,6 +1082,54 @@ public class LocalLogicalPlanOptimizerTests extends AbstractLocalLogicalPlanOpti
         assertThat(field1Eval.value(), is(nullValue()));
         assertThat(field1Eval.dataType(), is(INTEGER));
         var source = as(eval.child(), EsRelation.class);
+    }
+
+    /**
+     * The same pruning on a data node, for the {@link HashJoin} a JOIN on a subquery becomes there. The right side is the subquery's
+     * result, and its second column of a type must still come out as an alias of the first one's null:
+     * {@snippet lang="text":
+     * Project[[key{r}#2, int{f}#3, field1{r}#7, field1{r}#7 AS field2#8]]
+     * \_Eval[[null[KEYWORD] AS key#2, null[INTEGER] AS field1#7]]
+     *   \_EsRelation[JLfQlKmn][key{f}#2, int{f}#3]
+     * }
+     */
+    public void testPruneLeftHashJoinOnNullMatchingFieldKeepsEveryRightColumn() {
+        var keyLeft = getFieldAttribute("key", KEYWORD);
+        var intFieldLeft = getFieldAttribute("int");
+        var leftRelation = EsqlTestUtils.relation(IndexMode.STANDARD).withAttributes(List.of(keyLeft, intFieldLeft));
+
+        var keyRight = new ReferenceAttribute(EMPTY, "key", KEYWORD);
+        var fieldRight1 = new ReferenceAttribute(EMPTY, "field1", INTEGER);
+        var fieldRight2 = new ReferenceAttribute(EMPTY, "field2", INTEGER);
+        var rightRelation = new LocalRelation(EMPTY, List.of(keyRight, fieldRight1, fieldRight2), EmptyLocalSupplier.EMPTY);
+
+        var join = new HashJoin(
+            EMPTY,
+            leftRelation,
+            rightRelation,
+            List.of(keyLeft),
+            List.of(keyRight),
+            List.of(fieldRight1, fieldRight2),
+            HashJoin.Kind.ESQL_LEFT_OUTER_JOIN,
+            ExecuteLocation.ANY
+        );
+        var project = new Project(EMPTY, join, List.of(keyLeft, intFieldLeft, fieldRight1, fieldRight2));
+
+        var localPlan = localPlan(project, statsForMissingField("key"));
+
+        var projectOut = as(localPlan, Project.class);
+        var projectionsOut = projectOut.projections();
+        assertThat(Expressions.names(projectionsOut), contains("key", "int", "field1", "field2"));
+        assertThat(projectionsOut.get(2).id(), is(fieldRight1.id()));
+        var aliasField2 = as(projectionsOut.get(3), Alias.class);
+        assertThat(aliasField2.id(), is(fieldRight2.id()));
+
+        var eval = as(projectOut.child(), Eval.class);
+        assertThat(Expressions.names(eval.fields()), contains("key", "field1"));
+        var field1Eval = as(Alias.unwrap(eval.fields().get(1)), Literal.class);
+        assertThat(field1Eval.value(), is(nullValue()));
+        assertThat(field1Eval.dataType(), is(INTEGER));
+        as(eval.child(), EsRelation.class);
     }
 
     public void testVectorFunctionsNotPushedDownWhenNotIndexed() {

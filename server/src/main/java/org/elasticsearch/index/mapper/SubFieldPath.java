@@ -33,8 +33,9 @@ public final class SubFieldPath {
     private String joined;
 
     /**
-     * @param segments the source field names below the owner, outermost first. A source name that spans the owner's path contributes
-     *                 the part below it, so for an owner at {@code h}, {@code {"h.zero":{"count":1}}} has the segments {@code [zero, count]}.
+     * @param segments the source field names below the owner, outermost first. A source name that spans the owner's path
+     *                 contributes the part below it, so for an owner at {@code h}, {@code {"h.zero":{"count":1}}} has the
+     *                 segments {@code [zero, count]}.
      */
     public SubFieldPath(List<String> segments) {
         this.segments = List.copyOf(segments);

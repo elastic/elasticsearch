@@ -82,9 +82,8 @@ public class RelocationOtherNodeShutdownTimeoutsTests extends ESTestCase {
         }
     }
 
-    /// The warming cap does not free a slot: once the deadline of a shutting-down node has passed, its relocations may still be queued
-    /// for the slots of the target, so only the short grace-elapsed timeout is left, instead of getting the renewable plain timeout. When all the recoveries fit in
-    /// the slots, nobody is queued, and the plain timeout stays.
+    /// After a shutting-down node's deadline has passed its relocations may still be queued for the target's slots (the warming cap does
+    /// not free one), so only the short grace-elapsed timeout applies, unless all the recoveries fit in the slots.
     public void testStopsWaitingOnceThePassedDeadlineRelocationsAreStillQueued() {
         try (var threadPool = new FakeTimeThreadPool(getTestName(), randomNonNegativeLong() / 2)) {
             final var timeouts = newRelocationOtherNodeShutdownTimeouts(threadPool, slotSharingSettings());

@@ -755,3 +755,8 @@ tests:
   - :x-pack:plugin:yamlRestTest
   method: test {yaml=terms_enum/10_basic/Test security}
   issue: https://github.com/elastic/elasticsearch/issues/167988
+- class: org.elasticsearch.xpack.esql.CsvIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:prometheus-k8s-delta.delta_all_value_types_promql}
+  issue: https://github.com/elastic/elasticsearch/issues/167961

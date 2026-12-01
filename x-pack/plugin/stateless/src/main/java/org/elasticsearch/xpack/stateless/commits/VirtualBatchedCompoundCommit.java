@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.stateless.commits;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.index.IndexFileNames;
+import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.store.IOContext;
@@ -868,7 +869,14 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
 
     @Override
     public InputStream openStream(long offset, long length) {
-        return getFrozenInputStreamForUpload(offset, length);
+        if (tryIncRef() == false) {
+            throw new AlreadyClosedException("cannot open a part of [" + bccBlob + "], the commit is closed");
+        }
+        try {
+            return getFrozenInputStreamForUpload(offset, length);
+        } finally {
+            decRef();
+        }
     }
 
     @Override

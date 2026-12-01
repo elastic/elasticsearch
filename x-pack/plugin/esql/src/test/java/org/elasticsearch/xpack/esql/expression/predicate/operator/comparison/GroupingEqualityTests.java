@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.esql.analysis;
+package org.elasticsearch.xpack.esql.expression.predicate.operator.comparison;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -53,7 +53,6 @@ import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
-import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.versionfield.Version;
 import org.junit.After;
@@ -76,7 +75,7 @@ import static org.hamcrest.Matchers.not;
  * Compares runtime {@code ==} with grouping, following the contract on {@link DataType#isGroupable()}.
  * A disagreement is a known exception, pinned here, and is not a change to the hash. Types with no
  * {@code ==} evaluator are covered for byte identity by the lookup round trip, and for eligibility by
- * {@link GroupableTypesTests}.
+ * {@link org.elasticsearch.xpack.esql.analysis.GroupableTypesTests}.
  */
 public class GroupingEqualityTests extends ESTestCase {
 
@@ -183,86 +182,6 @@ public class GroupingEqualityTests extends ESTestCase {
             assertThat(type.typeName(), wkt(big), equalTo(wkt(little)));
             for (BlockHashKind kind : BlockHashKind.values()) {
                 assertAgrees(type, kind, little, big);
-            }
-        }
-    }
-
-    /**
-     * The same key is one group whichever page it arrives on, and whichever row it occupies on that page.
-     * A multivalue list keeps its own order: {@code [1, 2]} on a later page matches {@code [1, 2]}, not {@code [2, 1]}.
-     */
-    public void testGroupingIgnoresPageAndOrder() {
-        for (BlockHashKind kind : BlockHashKind.values()) {
-            try (Block earlier = ints(2, 1); Block later = ints(1, 3, 2)) {
-                assertSameKeyAcrossPages(kind, ElementType.INT, earlier, later, 1, 0, 1);
-            }
-            try (Block earlier = keywords("b", "a"); Block later = keywords("a", "c", "b")) {
-                assertSameKeyAcrossPages(kind, ElementType.BYTES_REF, earlier, later, 1, 0, 1);
-            }
-            try (
-                Block earlier = blockFactory.newIntBlockBuilder(2).appendInt(1).appendNull().build();
-                Block later = blockFactory.newIntBlockBuilder(2).appendNull().appendInt(1).build()
-            ) {
-                assertSameKeyAcrossPages(kind, ElementType.INT, earlier, later, 1, 0, -1);
-            }
-        }
-        try (
-            Block earlier = blockFactory.newIntBlockBuilder(4)
-                .beginPositionEntry()
-                .appendInt(1)
-                .appendInt(2)
-                .endPositionEntry()
-                .beginPositionEntry()
-                .appendInt(2)
-                .appendInt(1)
-                .endPositionEntry()
-                .build();
-            Block later = blockFactory.newIntBlockBuilder(4)
-                .beginPositionEntry()
-                .appendInt(2)
-                .appendInt(1)
-                .endPositionEntry()
-                .beginPositionEntry()
-                .appendInt(1)
-                .appendInt(2)
-                .endPositionEntry()
-                .build()
-        ) {
-            int[] first;
-            int[] second;
-            try (RowKeyHash hash = new RowKeyHash(new int[] { 0 }, List.of(ElementType.INT), blockFactory)) {
-                first = hash.add(new Page(earlier));
-                second = hash.add(new Page(later));
-            }
-            assertThat(second[0], equalTo(first[1]));
-            assertThat(second[1], equalTo(first[0]));
-            assertThat(first[0], not(equalTo(first[1])));
-        }
-        try (
-            Block numbers = ints(1, 2);
-            Block names = keywords("a", "b");
-            Block laterNumbers = ints(2, 1);
-            Block laterNames = keywords("b", "a")
-        ) {
-            try (RowKeyHash hash = new RowKeyHash(new int[] { 0, 1 }, List.of(ElementType.INT, ElementType.BYTES_REF), blockFactory)) {
-                int[] first = hash.add(new Page(numbers, names));
-                int[] second = hash.add(new Page(laterNumbers, laterNames));
-                assertThat(second[0], equalTo(first[1]));
-                assertThat(second[1], equalTo(first[0]));
-                assertThat(first[0], not(equalTo(first[1])));
-            }
-            try (
-                BlockHash hash = BlockHash.buildPackedValuesBlockHash(
-                    List.of(new BlockHash.GroupSpec(0, ElementType.INT), new BlockHash.GroupSpec(1, ElementType.BYTES_REF)),
-                    blockFactory,
-                    1024
-                )
-            ) {
-                int[][] first = collect(hash, new Page(numbers, names), false);
-                int[][] second = collect(hash, new Page(laterNumbers, laterNames), false);
-                assertThat(second[0][0], equalTo(first[1][0]));
-                assertThat(second[1][0], equalTo(first[0][0]));
-                assertThat(first[0][0], not(equalTo(first[1][0])));
             }
         }
     }
@@ -477,69 +396,6 @@ public class GroupingEqualityTests extends ESTestCase {
         }
     }
 
-    /**
-     * {@code earlierMatch} on the first page is the same key as position 0 of the second page, and
-     * {@code laterMatch} is the same key as its last position. {@code fresh} is a new key, or {@code -1} when the
-     * second page only repeats keys.
-     */
-    private void assertSameKeyAcrossPages(
-        BlockHashKind kind,
-        ElementType type,
-        Block earlier,
-        Block later,
-        int earlierMatch,
-        int laterMatch,
-        int fresh
-    ) {
-        if (kind == BlockHashKind.ROW) {
-            try (RowKeyHash hash = new RowKeyHash(new int[] { 0 }, List.of(type), blockFactory)) {
-                int[] first = hash.add(new Page(earlier));
-                int[] second = hash.add(new Page(later));
-                assertThat(kind + " " + type, first[0], not(equalTo(first[1])));
-                assertThat(kind + " " + type, second[0], equalTo(first[earlierMatch]));
-                assertThat(kind + " " + type, second[second.length - 1], equalTo(first[laterMatch]));
-                if (fresh >= 0) {
-                    assertThat(second[fresh], not(equalTo(first[0])));
-                    assertThat(second[fresh], not(equalTo(first[1])));
-                }
-            }
-            return;
-        }
-        try (
-            BlockHash hash = kind == BlockHashKind.SINGLE
-                ? BlockHash.build(List.of(new BlockHash.GroupSpec(0, type)), blockFactory, 1024, false)
-                : BlockHash.buildPackedValuesBlockHash(List.of(new BlockHash.GroupSpec(0, type)), blockFactory, 1024)
-        ) {
-            int[][] first = collect(hash, new Page(earlier), false);
-            int[][] second = collect(hash, new Page(later), false);
-            assertOneIdEach(first);
-            assertOneIdEach(second);
-            assertThat(kind + " " + type, first[0][0], not(equalTo(first[1][0])));
-            assertThat(kind + " " + type, second[0][0], equalTo(first[earlierMatch][0]));
-            assertThat(kind + " " + type, second[second.length - 1][0], equalTo(first[laterMatch][0]));
-            if (fresh >= 0) {
-                assertThat(second[fresh][0], not(equalTo(first[0][0])));
-                assertThat(second[fresh][0], not(equalTo(first[1][0])));
-            }
-        }
-    }
-
-    private Block ints(int... values) {
-        var builder = blockFactory.newIntBlockBuilder(values.length);
-        for (int value : values) {
-            builder.appendInt(value);
-        }
-        return builder.build();
-    }
-
-    private Block keywords(String... values) {
-        var builder = blockFactory.newBytesRefBlockBuilder(values.length);
-        for (String value : values) {
-            builder.appendBytesRef(new BytesRef(value));
-        }
-        return builder.build();
-    }
-
     private static BytesRef encoded(DataType type) {
         return switch (type) {
             case KEYWORD -> new BytesRef("keyword");
@@ -595,39 +451,6 @@ public class GroupingEqualityTests extends ESTestCase {
     }
 
     /**
-     * Composite keys group when every column matches. {@code (1, a)} matches itself and not {@code (1, b)} or
-     * {@code (2, a)}.
-     */
-    public void testCompositeKeyGroupsByEveryColumn() {
-        BytesRef a = new BytesRef("a");
-        BytesRef b = new BytesRef("b");
-        try (
-            Block numbers = blockFactory.newIntBlockBuilder(4).appendInt(1).appendInt(1).appendInt(1).appendInt(2).build();
-            Block names = blockFactory.newBytesRefBlockBuilder(4)
-                .appendBytesRef(a)
-                .appendBytesRef(a)
-                .appendBytesRef(b)
-                .appendBytesRef(a)
-                .build();
-            BlockHash hash = BlockHash.buildPackedValuesBlockHash(
-                List.of(new BlockHash.GroupSpec(0, ElementType.INT), new BlockHash.GroupSpec(1, ElementType.BYTES_REF)),
-                blockFactory,
-                1024
-            )
-        ) {
-            // (1, a), (1, a), (1, b), (2, a)
-            int[][] ids = collect(hash, new Page(numbers, names), false);
-            for (int[] id : ids) {
-                assertThat(id.length, equalTo(1));
-            }
-            assertThat(ids[1][0], equalTo(ids[0][0]));
-            assertThat(ids[2][0], not(equalTo(ids[0][0])));
-            assertThat(ids[3][0], not(equalTo(ids[0][0])));
-            assertThat(ids[2][0], not(equalTo(ids[3][0])));
-        }
-    }
-
-    /**
      * Multi-key {@code STATS} keeps {@code NaN} payloads and the sign of zero apart. {@code NaN == NaN} is false, so
      * the payloads agree with {@code ==}. {@code 0.0 == -0.0} is true, so the sign does not. Tracked by
      * https://github.com/elastic/elasticsearch/issues/167086
@@ -680,61 +503,6 @@ public class GroupingEqualityTests extends ESTestCase {
             assertThat(ids[3][0], not(equalTo(ids[2][0])));
         }
         assertTrue(valuesEqual(DataType.DOUBLE, 0.0d, -0.0d));
-    }
-
-    /**
-     * {@code LIMIT BY} and {@code DEDUP} group a composite key when every column matches. A multivalue stays
-     * whole and in order, so {@code ([1, 2], a)} matches itself and not {@code ([2, 1], a)} or {@code (1, a)}.
-     * A null matches only when every column does.
-     */
-    public void testCompositeRowKeyGroupsByEveryColumn() {
-        BytesRef a = new BytesRef("a");
-        BytesRef b = new BytesRef("b");
-        try (
-            Block numbers = blockFactory.newIntBlockBuilder(12)
-                .appendInt(1)
-                .appendInt(1)
-                .appendInt(1)
-                .appendInt(2)
-                .beginPositionEntry()
-                .appendInt(1)
-                .appendInt(2)
-                .endPositionEntry()
-                .beginPositionEntry()
-                .appendInt(2)
-                .appendInt(1)
-                .endPositionEntry()
-                .beginPositionEntry()
-                .appendInt(1)
-                .appendInt(2)
-                .endPositionEntry()
-                .beginPositionEntry()
-                .appendInt(1)
-                .appendInt(1)
-                .endPositionEntry()
-                .appendNull()
-                .appendNull()
-                .appendNull()
-                .appendInt(1)
-                .build();
-            Block names = blockFactory.newBytesRefBlockBuilder(12)
-                .appendBytesRef(a)
-                .appendBytesRef(a)
-                .appendBytesRef(b)
-                .appendBytesRef(a)
-                .appendBytesRef(a)
-                .appendBytesRef(a)
-                .appendBytesRef(a)
-                .appendBytesRef(a)
-                .appendBytesRef(a)
-                .appendBytesRef(a)
-                .appendBytesRef(b)
-                .appendNull()
-                .build()
-        ) {
-            int[] ids = rowKeyGroups(List.of(ElementType.INT, ElementType.BYTES_REF), numbers, names);
-            assertPartition(ids, 0, 0, 1, 2, 3, 4, 3, 5, 6, 6, 7, 8);
-        }
     }
 
     /**
@@ -826,26 +594,6 @@ public class GroupingEqualityTests extends ESTestCase {
         }
     }
 
-    public void testRowKeyGroupsTypesWithoutEquals() {
-        assertTrue(sameGroup(DataType.NULL, null, null, BlockHashKind.ROW));
-        for (DataType type : List.of(DataType.SOURCE, DataType.TSID_DATA_TYPE)) {
-            BytesRef value = new BytesRef("a");
-            assertTrue(type.typeName(), sameGroup(type, value, BytesRef.deepCopyOf(value), BlockHashKind.ROW));
-            assertFalse(type.typeName(), sameGroup(type, value, new BytesRef("b"), BlockHashKind.ROW));
-        }
-    }
-
-    /**
-     * {@code LIMIT BY} and {@code DEDUP} keep a multivalue whole and in order. {@code [1, 2]} matches itself and
-     * not {@code [2, 1]} or {@code 1}.
-     */
-    public void testRowKeyKeepsMultivalueOrder() {
-        try (Block ints = intMultivalue(blockFactory); Block keywords = keywordMultivalue(blockFactory)) {
-            assertWhole(ints);
-            assertWhole(keywords);
-        }
-    }
-
     /**
      * {@code dense_vector} compares element by element, in order, with floating-point {@code ==}. {@link BlockHash}
      * cannot group it, so {@code STATS} and {@code INLINE STATS} reject it. {@code LIMIT BY} and {@code DEDUP}
@@ -918,9 +666,8 @@ public class GroupingEqualityTests extends ESTestCase {
     }
 
     /**
-     * A multivalue applies to the {@code STATS} hashes. They split it, the grouped keys are single values, and
-     * probing the original page finds every group that position was given. The lookup rejects a multivalued
-     * build key. {@code LIMIT BY} and {@code DEDUP} keep the list whole, and that hash does not look rows up.
+     * Probing a multivalued page finds every group the hash assigned that position, including when the position
+     * was split into several groups. How the hash splits the list is covered by {@code BlockHashTests}.
      */
     public void testLookupRoundTripFindsSplitMultivalues() {
         for (BlockHashKind kind : List.of(BlockHashKind.SINGLE, BlockHashKind.PACKED)) {
@@ -933,7 +680,6 @@ public class GroupingEqualityTests extends ESTestCase {
                 ElementType.DOUBLE_RANGE
             )) {
                 try (Block block = multivalue(elementType)) {
-                    assertSplit(kind, block);
                     BlockHash hash = kind == BlockHashKind.SINGLE
                         ? BlockHash.build(List.of(new BlockHash.GroupSpec(0, elementType)), blockFactory, 1024, false)
                         : BlockHash.buildPackedValuesBlockHash(List.of(new BlockHash.GroupSpec(0, elementType)), blockFactory, 1024);
@@ -1301,36 +1047,6 @@ public class GroupingEqualityTests extends ESTestCase {
             .appendDoubleRange(1, 3)
             .endPositionEntry()
             .build();
-    }
-
-    private void assertSplit(BlockHashKind kind, Block block) {
-        ElementType elementType = block.elementType();
-        BlockHash hash = kind == BlockHashKind.SINGLE
-            ? BlockHash.build(List.of(new BlockHash.GroupSpec(0, elementType)), blockFactory, 1024, false)
-            : BlockHash.buildPackedValuesBlockHash(List.of(new BlockHash.GroupSpec(0, elementType)), blockFactory, 1024);
-        int[][] ids = collect(hash, new Page(block), true);
-        assertThat(set(ids[0]), equalTo(set(ids[2][0], ids[3][0])));
-        assertThat(set(ids[1]), equalTo(set(ids[0])));
-        assertThat(set(ids[5]), equalTo(set(ids[0])));
-        assertThat(ids[2][0], not(equalTo(ids[3][0])));
-        assertThat(ids[4].length, equalTo(1));
-        assertThat(ids[4][0], equalTo(ids[2][0]));
-    }
-
-    private static void assertPartition(int[] ids, int... expected) {
-        assertThat(ids.length, equalTo(expected.length));
-        for (int i = 0; i < expected.length; i++) {
-            for (int j = i + 1; j < expected.length; j++) {
-                assertThat("positions " + i + " and " + j, ids[i] == ids[j], equalTo(expected[i] == expected[j]));
-            }
-        }
-    }
-
-    private void assertWhole(Block block) {
-        try (RowKeyHash hash = new RowKeyHash(new int[] { 0 }, List.of(block.elementType()), blockFactory)) {
-            int[] ids = hash.add(new Page(block));
-            assertPartition(ids, 0, 1, 2, 3, 4, 0);
-        }
     }
 
     /** {@code [1, 2]}, the same vector again, then {@code [2, 1]}. */

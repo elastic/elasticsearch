@@ -40,7 +40,8 @@ import static org.hamcrest.Matchers.containsString;
  * Enforces that which types can be a grouping key is decided by {@link DataType#isGroupable} alone: for every
  * data type, the verifier outcome of STATS BY, INLINE STATS BY, LIMIT BY and DEDUP must match the property, and
  * the compute engine must be able to build a grouping for every groupable type, so the property can never claim
- * comparability the engine cannot deliver. Whether two values land in one group is {@link GroupingEqualityTests}.
+ * comparability the engine cannot deliver. Whether two values land in one group is
+ * {@link org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GroupingEqualityTests}.
  */
 public class GroupableTypesTests extends AnalyzerTestCase {
 

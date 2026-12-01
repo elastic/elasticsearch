@@ -54,6 +54,10 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
 
         final String node1Name = randomIdentifier();
         final String node2Name = randomValueOtherThan(node1Name, ESTestCase::randomIdentifier);
+        final String primaryNodeName = randomValueOtherThan(
+            node1Name,
+            () -> randomValueOtherThan(node2Name, ESTestCase::randomIdentifier)
+        );
         final SearchCopyDemand node1SearchCopyDemand = randomSearchcopyDemand();
         final SearchCopyDemand node2SearchCopyDemand = randomSearchcopyDemand();
 
@@ -71,18 +75,26 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             searchCopyDemands,
             Map.of(node1Name, nodeSearchCapacity),
             indexMetadata,
-            buildPrimary(indexMetadata, 0, randomValueOtherThan(node1Name, ESTestCase::randomIdentifier)),
-            buildSearchCopy(indexMetadata, 0, node1Name, STARTED)
+            buildPrimary(indexMetadata, 0, primaryNodeName),
+            buildSearchCopy(indexMetadata, 0, node1Name, STARTED),
+            buildSearchCopy(indexMetadata, 0, node2Name, STARTED)
         );
 
-        // Assert that when we have search demand on multiple nodes, the calculator is using the one from the node we're on
+        // Each node is charged the demand it reported. Only node1 has a capacity, so only node1 has a utilization.
         final NodeSearchLoadCalculator.NodeLoad node1NodeLoad = nodeSearchLoads.nodeLoads().get(node1Name);
         assertThat(node1NodeLoad.cpuCharge(), equalTo(node1SearchCopyDemand.cpuDemand()));
         assertThat(node1NodeLoad.threadCharge(), equalTo(node1SearchCopyDemand.threadDemand()));
+        assertThat(node1NodeLoad.utilCpu(), equalTo(node1SearchCopyDemand.cpuDemand() / nodeSearchCapacity.nodeCompute()));
+        assertThat(node1NodeLoad.utilThreads(), equalTo(node1SearchCopyDemand.threadDemand() / nodeSearchCapacity.threadBudget()));
 
         final NodeSearchLoadCalculator.NodeLoad node2NodeLoad = nodeSearchLoads.nodeLoads().get(node2Name);
         assertThat(node2NodeLoad.cpuCharge(), equalTo(node2SearchCopyDemand.cpuDemand()));
         assertThat(node2NodeLoad.threadCharge(), equalTo(node2SearchCopyDemand.threadDemand()));
+        assertThat(node2NodeLoad.utilCpu(), nullValue());
+        assertThat(node2NodeLoad.utilThreads(), nullValue());
+
+        // The index-tier copy is not a search copy, so that node is left out
+        assertThat(nodeSearchLoads.nodeLoads(), not(hasKey(primaryNodeName)));
 
         // However, the average load should factor in all search shards
         final NodeSearchLoadCalculator.PerReplicaDemand perReplicaDemand = nodeSearchLoads.perReplicaDemands().get(shardId);
@@ -90,207 +102,223 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         assertThat(perReplicaDemand.threads(), equalTo((node1SearchCopyDemand.threadDemand() + node2SearchCopyDemand.threadDemand()) / numberOfReplicas));
     }
 
-    // A search copy with no measurement of its own is charged an equal slice of that shard's recorded demand.
-    // The slice is those measurements added together, divided by the replica count.
-    public void testCopyWithoutMeasurementUsesDemandDividedByReplicas() {
-        final int replicas = randomIntBetween(1, 6);
-        final IndexMetadata index = buildIndexMetadata(1, replicas);
-        final String searchNode = randomIdentifier();
-        final String firstMeasuredNode = randomValueOtherThan(searchNode, ESTestCase::randomIdentifier);
-        final String secondMeasuredNode = randomValueOtherThan(
-            searchNode,
-            () -> randomValueOtherThan(firstMeasuredNode, ESTestCase::randomIdentifier)
+    /**
+     * Tests when the node holding a search copy has not reported demand, but other nodes have reported demand for that shard.
+     * The calculator should charge the node the average of the reported demand.
+     */
+    public void testSearchCopyWithoutReportedDemand() {
+        final int numberOfReplicas = randomIntBetween(1, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
+
+        final String hostingNodeName = randomIdentifier();
+        final String node1Name = randomValueOtherThan(hostingNodeName, ESTestCase::randomIdentifier);
+        final String node2Name = randomValueOtherThan(hostingNodeName, () -> randomValueOtherThan(node1Name, ESTestCase::randomIdentifier));
+
+        final SearchCopyDemand node1SearchCopyDemand = randomSearchcopyDemand();
+        final SearchCopyDemand node2SearchCopyDemand = randomSearchcopyDemand();
+        final NodeSearchCapacity hostingNodeSearchCapacity = randomNodeSearchCapacity();
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+        final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands = Map.of(
+            new ClusterInfo.NodeAndShard(node1Name, shardId),
+            node1SearchCopyDemand,
+            new ClusterInfo.NodeAndShard(node2Name, shardId),
+            node2SearchCopyDemand
         );
-        final SearchCopyDemand first = randomSearchcopyDemand();
-        final SearchCopyDemand second = randomSearchcopyDemand();
-        final ShardId shardId = new ShardId(index.getIndex(), 0);
-        final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> demands = Map.of(
-            new ClusterInfo.NodeAndShard(firstMeasuredNode, shardId),
-            first,
-            new ClusterInfo.NodeAndShard(secondMeasuredNode, shardId),
-            second
+        final double averageCpu = (node1SearchCopyDemand.cpuDemand() + node2SearchCopyDemand.cpuDemand()) / numberOfReplicas;
+        final double averageThreads = (node1SearchCopyDemand.threadDemand() + node2SearchCopyDemand.threadDemand()) / numberOfReplicas;
+
+        final NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads = calculate(
+            numberOfReplicas,
+            searchCopyDemands,
+            Map.of(hostingNodeName, hostingNodeSearchCapacity),
+            indexMetadata,
+            buildPrimary(indexMetadata, 0, randomValueOtherThan(hostingNodeName, ESTestCase::randomIdentifier)),
+            buildSearchCopy(indexMetadata, 0, hostingNodeName, STARTED),
+            buildSearchCopy(indexMetadata, 0, node1Name, STARTED),
+            buildSearchCopy(indexMetadata, 0, node2Name, STARTED)
         );
 
-        final NodeSearchLoadCalculator.NodeSearchLoads loads = calculate(
-            replicas,
-            demands,
-            Map.of(searchNode, randomNodeSearchCapacity()),
-            index,
-            buildPrimary(index, 0, randomValueOtherThan(searchNode, ESTestCase::randomIdentifier)),
-            buildSearchCopy(index, 0, searchNode, STARTED)
-        );
+        // The hosting node has no measurement of its own, so it is charged the average, then divided by its capacity
+        final NodeSearchLoadCalculator.NodeLoad hostingNodeLoad = nodeSearchLoads.nodeLoads().get(hostingNodeName);
+        assertThat(hostingNodeLoad.cpuCharge(), equalTo(averageCpu));
+        assertThat(hostingNodeLoad.threadCharge(), equalTo(averageThreads));
+        assertThat(hostingNodeLoad.utilCpu(), equalTo(averageCpu / hostingNodeSearchCapacity.nodeCompute()));
+        assertThat(hostingNodeLoad.utilThreads(), equalTo(averageThreads / hostingNodeSearchCapacity.threadBudget()));
 
-        final NodeSearchLoadCalculator.NodeLoad nodeLoad = loads.nodeLoads().get(searchNode);
-        assertThat(nodeLoad.cpuCharge(), equalTo((first.cpuDemand() + second.cpuDemand()) / replicas));
-        assertThat(nodeLoad.threadCharge(), equalTo((first.threadDemand() + second.threadDemand()) / replicas));
+        // The nodes that reported demand host started copies, so each is charged its own demand
+        final NodeSearchLoadCalculator.NodeLoad node1NodeLoad = nodeSearchLoads.nodeLoads().get(node1Name);
+        assertThat(node1NodeLoad.cpuCharge(), equalTo(node1SearchCopyDemand.cpuDemand()));
+        assertThat(node1NodeLoad.threadCharge(), equalTo(node1SearchCopyDemand.threadDemand()));
+        assertThat(node1NodeLoad.utilCpu(), nullValue());
+        assertThat(node1NodeLoad.utilThreads(), nullValue());
+
+        final NodeSearchLoadCalculator.NodeLoad node2NodeLoad = nodeSearchLoads.nodeLoads().get(node2Name);
+        assertThat(node2NodeLoad.cpuCharge(), equalTo(node2SearchCopyDemand.cpuDemand()));
+        assertThat(node2NodeLoad.threadCharge(), equalTo(node2SearchCopyDemand.threadDemand()));
+        assertThat(node2NodeLoad.utilCpu(), nullValue());
+        assertThat(node2NodeLoad.utilThreads(), nullValue());
     }
 
-    // A shard with no recorded demand contributes nothing: the per-replica figure and the node's charge are both zero.
-    public void testShardWithNoDemandEntriesIsChargedZero() {
-        final int replicas = randomIntBetween(1, 6);
-        final IndexMetadata index = buildIndexMetadata(1, replicas);
-        final String searchNode = randomIdentifier();
-        final ShardId shardId = new ShardId(index.getIndex(), 0);
+    /**
+     * Tests when no node has reported search demand for a shard. The calculator should return zero load and zero average
+     */
+    public void testNoReportedSearchCopyDemandOnAnyNodes() {
+        final int numberOfReplicas = randomIntBetween(1, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
+        final String nodeName = randomIdentifier();
+        final NodeSearchCapacity nodeSearchCapacity = randomNodeSearchCapacity();
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
 
-        final NodeSearchLoadCalculator.NodeSearchLoads loads = calculate(
-            replicas,
+        final NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads = calculate(
+            numberOfReplicas,
             Map.of(),
-            Map.of(searchNode, randomNodeSearchCapacity()),
-            index,
-            buildPrimary(index, 0, randomIdentifier()),
-            buildSearchCopy(index, 0, searchNode, STARTED)
+            Map.of(nodeName, nodeSearchCapacity),
+            indexMetadata,
+            buildPrimary(indexMetadata, 0, randomIdentifier()),
+            buildSearchCopy(indexMetadata, 0, nodeName, STARTED)
         );
 
-        assertThat(loads.perReplicaDemands().get(shardId).cpu(), equalTo(0d));
-        assertThat(loads.perReplicaDemands().get(shardId).threads(), equalTo(0d));
-        assertThat(loads.nodeLoads().get(searchNode).cpuCharge(), equalTo(0d));
-        assertThat(loads.nodeLoads().get(searchNode).threadCharge(), equalTo(0d));
+        // Nothing was reported, so the average and the node's charge are zero
+        final NodeSearchLoadCalculator.PerReplicaDemand perReplicaDemand = nodeSearchLoads.perReplicaDemands().get(shardId);
+        assertThat(perReplicaDemand.cpu(), equalTo(0d));
+        assertThat(perReplicaDemand.threads(), equalTo(0d));
+
+        final NodeSearchLoadCalculator.NodeLoad nodeLoad = nodeSearchLoads.nodeLoads().get(nodeName);
+        assertThat(nodeLoad.cpuCharge(), equalTo(0d));
+        assertThat(nodeLoad.threadCharge(), equalTo(0d));
+        assertThat(nodeLoad.utilCpu(), equalTo(0d / nodeSearchCapacity.nodeCompute()));
+        assertThat(nodeLoad.utilThreads(), equalTo(0d / nodeSearchCapacity.threadBudget()));
     }
 
-    // An index configured with no replicas does not divide recorded demand into a charge.
-    // The node holding the search copy, and the per-replica figure, are both zero.
-    public void testZeroReplicaCountChargesZero() {
-        final IndexMetadata index = buildIndexMetadata(1, 0);
-        final String searchNode = randomIdentifier();
-        final ShardId shardId = new ShardId(index.getIndex(), 0);
-        final SearchCopyDemand demand = randomSearchcopyDemand();
+    /**
+     * Tests a cluster where there is a search copy and no replicas, where one node has not reported a search demand. Since there are
+     * no replicas, we expect the load for this other node to be 0
+     */
+    public void testSearchCopyDemandWithNoReplicas() {
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, 0);
+        final String hostingNodeName = randomIdentifier();
+        final String reportingNodeName = randomValueOtherThan(hostingNodeName, ESTestCase::randomIdentifier);
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+        final SearchCopyDemand reportedSearchCopyDemand = randomSearchcopyDemand();
+        final NodeSearchCapacity hostingNodeSearchCapacity = randomNodeSearchCapacity();
 
-        final NodeSearchLoadCalculator.NodeSearchLoads loads = calculate(
+        final NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads = calculate(
             0,
-            Map.of(new ClusterInfo.NodeAndShard(randomValueOtherThan(searchNode, ESTestCase::randomIdentifier), shardId), demand),
-            Map.of(searchNode, randomNodeSearchCapacity()),
-            index,
-            buildPrimary(index, 0, randomIdentifier()),
-            buildSearchCopy(index, 0, searchNode, STARTED)
+            Map.of(new ClusterInfo.NodeAndShard(reportingNodeName, shardId), reportedSearchCopyDemand),
+            Map.of(hostingNodeName, hostingNodeSearchCapacity),
+            indexMetadata,
+            buildPrimary(indexMetadata, 0, randomIdentifier()),
+            buildSearchCopy(indexMetadata, 0, hostingNodeName, STARTED),
+            buildSearchCopy(indexMetadata, 0, reportingNodeName, STARTED)
         );
 
-        assertThat(loads.perReplicaDemands().get(shardId).cpu(), equalTo(0d));
-        assertThat(loads.perReplicaDemands().get(shardId).threads(), equalTo(0d));
-        assertThat(loads.nodeLoads().get(searchNode).cpuCharge(), equalTo(0d));
-        assertThat(loads.nodeLoads().get(searchNode).threadCharge(), equalTo(0d));
+        // There are no replicas to divide by, so the unmeasured copy and the average stay zero
+        final NodeSearchLoadCalculator.PerReplicaDemand perReplicaDemand = nodeSearchLoads.perReplicaDemands().get(shardId);
+        assertThat(perReplicaDemand.cpu(), equalTo(0d));
+        assertThat(perReplicaDemand.threads(), equalTo(0d));
+
+        final NodeSearchLoadCalculator.NodeLoad hostingNodeLoad = nodeSearchLoads.nodeLoads().get(hostingNodeName);
+        assertThat(hostingNodeLoad.cpuCharge(), equalTo(0d));
+        assertThat(hostingNodeLoad.threadCharge(), equalTo(0d));
+        assertThat(hostingNodeLoad.utilCpu(), equalTo(0d / hostingNodeSearchCapacity.nodeCompute()));
+        assertThat(hostingNodeLoad.utilThreads(), equalTo(0d / hostingNodeSearchCapacity.threadBudget()));
+
+        // The reporting node hosts a started search copy, so it is charged the demand it reported. It has no capacity.
+        final NodeSearchLoadCalculator.NodeLoad reportingNodeLoad = nodeSearchLoads.nodeLoads().get(reportingNodeName);
+        assertThat(reportingNodeLoad.cpuCharge(), equalTo(reportedSearchCopyDemand.cpuDemand()));
+        assertThat(reportingNodeLoad.threadCharge(), equalTo(reportedSearchCopyDemand.threadDemand()));
+        assertThat(reportingNodeLoad.utilCpu(), nullValue());
+        assertThat(reportingNodeLoad.utilThreads(), nullValue());
     }
 
-    // A started search copy is charged, including one that is moving away from its current node.
-    // The copy still starting on the destination, and the index-tier copy, are left out.
-    public void testRelocatingSearchSourceIsChargedAndInitializingTargetAndIndexCopyAreNot() {
-        final int replicas = randomIntBetween(1, 6);
-        final IndexMetadata index = buildIndexMetadata(1, replicas);
-        final String indexNode = randomIdentifier();
-        final String sourceNode = randomValueOtherThan(indexNode, ESTestCase::randomIdentifier);
-        final String targetNode = randomValueOtherThan(sourceNode, () -> randomValueOtherThan(indexNode, ESTestCase::randomIdentifier));
-        final ShardId shardId = new ShardId(index.getIndex(), 0);
-        final SearchCopyDemand measured = randomSearchcopyDemand();
-        final ShardRouting relocating = buildSearchCopy(index, 0, sourceNode, STARTED).relocate(
-            targetNode,
+    /**
+     * Tests a search copy that is moving from one node to another. The node it is leaving should be charged the search load.
+     * The node it is moving to has not started the copy, so that node is left out.
+     */
+    public void testRelocatingSearchCopy() {
+        final int numberOfReplicas = randomIntBetween(1, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
+
+        final String sourceNodeName = randomIdentifier();
+        final String targetNodeName = randomValueOtherThan(sourceNodeName, ESTestCase::randomIdentifier);
+
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+        final SearchCopyDemand sourceSearchCopyDemand = randomSearchcopyDemand();
+        final ShardRouting relocatingSearchCopy = buildSearchCopy(indexMetadata, 0, sourceNodeName, STARTED).relocate(
+            targetNodeName,
             randomLongBetween(0, 1_000),
             RecoveryPriority.RELOCATION_CAN_REMAIN_NO
         );
-        final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> demands = Map.of(
-            new ClusterInfo.NodeAndShard(sourceNode, shardId),
-            measured,
-            new ClusterInfo.NodeAndShard(targetNode, shardId),
-            randomSearchcopyDemand(),
-            new ClusterInfo.NodeAndShard(indexNode, shardId),
+        final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands = Map.of(
+            new ClusterInfo.NodeAndShard(sourceNodeName, shardId),
+            sourceSearchCopyDemand,
+            new ClusterInfo.NodeAndShard(targetNodeName, shardId),
             randomSearchcopyDemand()
         );
 
-        final NodeSearchLoadCalculator.NodeSearchLoads loads = calculate(
-            replicas,
-            demands,
-            Map.of(sourceNode, randomNodeSearchCapacity(), targetNode, randomNodeSearchCapacity(), indexNode, randomNodeSearchCapacity()),
-            index,
-            buildPrimary(index, 0, indexNode),
-            relocating
+        final NodeSearchCapacity sourceNodeSearchCapacity = randomNodeSearchCapacity();
+        final NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads = calculate(
+            numberOfReplicas,
+            searchCopyDemands,
+            Map.of(sourceNodeName, sourceNodeSearchCapacity, targetNodeName, randomNodeSearchCapacity()),
+            indexMetadata,
+            buildPrimary(indexMetadata, 0, randomIdentifier()),
+            relocatingSearchCopy
         );
 
-        assertThat(loads.nodeLoads(), aMapWithSize(1));
-        assertThat(loads.nodeLoads().get(sourceNode).cpuCharge(), equalTo(measured.cpuDemand()));
-        assertThat(loads.nodeLoads().get(sourceNode).threadCharge(), equalTo(measured.threadDemand()));
-        assertThat(loads.nodeLoads(), not(hasKey(targetNode)));
-        assertThat(loads.nodeLoads(), not(hasKey(indexNode)));
+        // The node the search copy is leaving keeps the demand it reported, divided by its capacity
+        assertThat(nodeSearchLoads.nodeLoads(), aMapWithSize(1));
+        final NodeSearchLoadCalculator.NodeLoad sourceNodeLoad = nodeSearchLoads.nodeLoads().get(sourceNodeName);
+        assertThat(sourceNodeLoad.cpuCharge(), equalTo(sourceSearchCopyDemand.cpuDemand()));
+        assertThat(sourceNodeLoad.threadCharge(), equalTo(sourceSearchCopyDemand.threadDemand()));
+        assertThat(sourceNodeLoad.utilCpu(), equalTo(sourceSearchCopyDemand.cpuDemand() / sourceNodeSearchCapacity.nodeCompute()));
+        assertThat(
+            sourceNodeLoad.utilThreads(),
+            equalTo(sourceSearchCopyDemand.threadDemand() / sourceNodeSearchCapacity.threadBudget())
+        );
+
+        // The destination has not started the copy
+        assertThat(nodeSearchLoads.nodeLoads(), not(hasKey(targetNodeName)));
     }
 
-    // CPU demand and thread demand are added separately when one node holds more than one search copy.
-    public void testCpuAndThreadsSumIndependently() {
-        final int replicas = randomIntBetween(1, 6);
-        final IndexMetadata index = buildIndexMetadata(2, replicas);
-        final String searchNode = randomIdentifier();
-        final String indexNode = randomValueOtherThan(searchNode, ESTestCase::randomIdentifier);
-        final ShardId firstShard = new ShardId(index.getIndex(), 0);
-        final ShardId secondShard = new ShardId(index.getIndex(), 1);
-        final SearchCopyDemand first = randomSearchcopyDemand();
-        final SearchCopyDemand second = randomSearchcopyDemand();
-        final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> demands = Map.of(
-            new ClusterInfo.NodeAndShard(searchNode, firstShard),
-            first,
-            new ClusterInfo.NodeAndShard(searchNode, secondShard),
-            second
+    /**
+     * Tests one node holding two search copies. CPU demand and thread demand are added separately across those copies.
+     */
+    public void testTwoSearchCopiesOnOneNode() {
+        final int numberOfReplicas = randomIntBetween(1, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(2, numberOfReplicas);
+        final String searchNodeName = randomIdentifier();
+        final ShardId firstShardId = new ShardId(indexMetadata.getIndex(), 0);
+        final ShardId secondShardId = new ShardId(indexMetadata.getIndex(), 1);
+        final SearchCopyDemand firstSearchCopyDemand = randomSearchcopyDemand();
+        final SearchCopyDemand secondSearchCopyDemand = randomSearchcopyDemand();
+        final NodeSearchCapacity searchNodeSearchCapacity = randomNodeSearchCapacity();
+        final double cpuCharge = firstSearchCopyDemand.cpuDemand() + secondSearchCopyDemand.cpuDemand();
+        final double threadCharge = firstSearchCopyDemand.threadDemand() + secondSearchCopyDemand.threadDemand();
+        final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands = Map.of(
+            new ClusterInfo.NodeAndShard(searchNodeName, firstShardId),
+            firstSearchCopyDemand,
+            new ClusterInfo.NodeAndShard(searchNodeName, secondShardId),
+            secondSearchCopyDemand
         );
 
-        final NodeSearchLoadCalculator.NodeSearchLoads loads = calculate(
-            replicas,
-            demands,
-            Map.of(searchNode, randomNodeSearchCapacity()),
-            index,
-            buildPrimary(index, 0, indexNode),
-            buildPrimary(index, 1, indexNode),
-            buildSearchCopy(index, 0, searchNode, STARTED),
-            buildSearchCopy(index, 1, searchNode, STARTED)
+        final NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads = calculate(
+            numberOfReplicas,
+            searchCopyDemands,
+            Map.of(searchNodeName, searchNodeSearchCapacity),
+            indexMetadata,
+            buildPrimary(indexMetadata, 0, randomIdentifier()),
+            buildPrimary(indexMetadata, 1, randomIdentifier()),
+            buildSearchCopy(indexMetadata, 0, searchNodeName, STARTED),
+            buildSearchCopy(indexMetadata, 1, searchNodeName, STARTED)
         );
 
-        final NodeSearchLoadCalculator.NodeLoad nodeLoad = loads.nodeLoads().get(searchNode);
-        assertThat(nodeLoad.cpuCharge(), equalTo(first.cpuDemand() + second.cpuDemand()));
-        assertThat(nodeLoad.threadCharge(), equalTo(first.threadDemand() + second.threadDemand()));
-    }
-
-    // Utilization is the node's charged demand divided by that node's CPU capacity and thread budget.
-    public void testUtilizationIsChargeOverCapacity() {
-        final int replicas = randomIntBetween(1, 6);
-        final IndexMetadata index = buildIndexMetadata(1, replicas);
-        final String searchNode = randomIdentifier();
-        final SearchCopyDemand measured = randomSearchcopyDemand();
-        final NodeSearchCapacity capacity = randomNodeSearchCapacity();
-        final ShardId shardId = new ShardId(index.getIndex(), 0);
-
-        final NodeSearchLoadCalculator.NodeLoad nodeLoad = calculate(
-            replicas,
-            Map.of(new ClusterInfo.NodeAndShard(searchNode, shardId), measured),
-            Map.of(searchNode, capacity),
-            index,
-            buildPrimary(index, 0, randomIdentifier()),
-            buildSearchCopy(index, 0, searchNode, STARTED)
-        ).nodeLoads().get(searchNode);
-
-        assertThat(nodeLoad.utilCpu(), equalTo(measured.cpuDemand() / capacity.nodeCompute()));
-        assertThat(nodeLoad.utilThreads(), equalTo(measured.threadDemand() / capacity.threadBudget()));
-    }
-
-    // A node with no capacity figure still has a charge, but no utilization.
-    // A node whose only search copy is still starting does not appear.
-    public void testNodeWithoutCapacityHasNoUtilizationAndInitializingSearchCopyIsOmitted() {
-        final int replicas = randomIntBetween(1, 6);
-        final IndexMetadata index = buildIndexMetadata(1, replicas);
-        final String chargedNode = randomIdentifier();
-        final String emptyNode = randomValueOtherThan(chargedNode, ESTestCase::randomIdentifier);
-        final SearchCopyDemand measured = randomSearchcopyDemand();
-        final ShardId shardId = new ShardId(index.getIndex(), 0);
-
-        final NodeSearchLoadCalculator.NodeSearchLoads loads = calculate(
-            replicas,
-            Map.of(new ClusterInfo.NodeAndShard(chargedNode, shardId), measured),
-            Map.of(),
-            index,
-            buildPrimary(index, 0, randomIdentifier()),
-            buildSearchCopy(index, 0, chargedNode, STARTED),
-            buildSearchCopy(index, 0, emptyNode, INITIALIZING)
-        );
-
-        final NodeSearchLoadCalculator.NodeLoad nodeLoad = loads.nodeLoads().get(chargedNode);
-        assertThat(nodeLoad.cpuCharge(), equalTo(measured.cpuDemand()));
-        assertThat(nodeLoad.threadCharge(), equalTo(measured.threadDemand()));
-        assertThat(nodeLoad.utilCpu(), nullValue());
-        assertThat(nodeLoad.utilThreads(), nullValue());
-        assertThat(loads.nodeLoads(), not(hasKey(emptyNode)));
+        // Each resource is the sum of that resource across the two copies, then divided by the node's capacity
+        final NodeSearchLoadCalculator.NodeLoad searchNodeLoad = nodeSearchLoads.nodeLoads().get(searchNodeName);
+        assertThat(searchNodeLoad.cpuCharge(), equalTo(cpuCharge));
+        assertThat(searchNodeLoad.threadCharge(), equalTo(threadCharge));
+        assertThat(searchNodeLoad.utilCpu(), equalTo(cpuCharge / searchNodeSearchCapacity.nodeCompute()));
+        assertThat(searchNodeLoad.utilThreads(), equalTo(threadCharge / searchNodeSearchCapacity.threadBudget()));
     }
 
     private static NodeSearchLoadCalculator.NodeSearchLoads calculate(

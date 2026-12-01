@@ -10,9 +10,14 @@ package org.elasticsearch.xpack.prometheus;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
+import org.elasticsearch.client.WarningsHandler;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.test.rest.ObjectPath;
+import org.elasticsearch.xpack.prometheus.proto.RemoteWrite;
 
 import java.io.IOException;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
 
@@ -20,6 +25,7 @@ import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
@@ -33,6 +39,8 @@ import static org.hamcrest.Matchers.nullValue;
  * Detailed plan-building and response-parsing logic is covered by unit tests.
  */
 public class PrometheusMetadataRestIT extends AbstractPrometheusRestIT {
+
+    private static final String METRICS_INFO_MAX_TIME_RANGE_SETTING = "esql.query.metrics_info_max_time_range";
 
     /**
      * Covers: HTTP envelope (status 200, JSON content type, status=="success"), prefix stripping,
@@ -284,6 +292,55 @@ public class PrometheusMetadataRestIT extends AbstractPrometheusRestIT {
         assertThat(prometheusScope.evaluate("status"), equalTo("success"));
         assertThat(defaultScope.evaluate("data." + MIXED_METRICS_PROMETHEUS_METRIC), notNullValue());
         assertThat(prometheusScope.evaluate("data." + MIXED_METRICS_PROMETHEUS_METRIC), notNullValue());
+    }
+
+    /**
+     * The endpoint reads metrics with {@code METRICS_INFO} over a fixed lookback of 24 hours, so the default limit of a day on
+     * the time range of that command leaves it alone. A lower limit shortens the lookback: metrics whose only samples are older
+     * than the limit are no longer returned, and the response says that the time range was narrowed.
+     */
+    public void testLowerTimeRangeLimitShortensLookback() throws Exception {
+        Instant now = Instant.now();
+        Instant threeHoursAgo = now.minus(3, ChronoUnit.HOURS);
+        // Start from a new backing index, whose time range is set below to include the older sample
+        wipeDefaultStream();
+        ingestTestData(
+            RemoteWrite.WriteRequest.newBuilder()
+                .addTimeseries(singleSampleSeries("lookback_older_metric", threeHoursAgo))
+                .addTimeseries(singleSampleSeries("lookback_recent_metric", now))
+                .build(),
+            threeHoursAgo
+        );
+
+        // Default limit: both metrics are in the lookback, and the request fails on a warning
+        ObjectPath op = ObjectPath.createFromResponse(client().performRequest(metadataRequest()));
+        assertThat(op.evaluate("data.lookback_recent_metric"), notNullValue());
+        assertThat(op.evaluate("data.lookback_older_metric"), notNullValue());
+
+        updateClusterSettings(Settings.builder().put(METRICS_INFO_MAX_TIME_RANGE_SETTING, "2h").build());
+        try {
+            Request request = metadataRequest();
+            request.setOptions(request.getOptions().toBuilder().setWarningsHandler(WarningsHandler.PERMISSIVE));
+            Response response = client().performRequest(request);
+
+            assertThat(response.getWarnings(), hasItem(containsString("METRICS_INFO and TS_INFO are limited to the most recent [2h]")));
+            op = ObjectPath.createFromResponse(response);
+            assertThat(op.evaluate("status"), equalTo("success"));
+            assertThat(op.evaluate("data.lookback_recent_metric"), notNullValue());
+            @SuppressWarnings("unchecked")
+            Map<String, Object> data = (Map<String, Object>) op.evaluate("data");
+            assertThat(data, not(hasKey("lookback_older_metric")));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(METRICS_INFO_MAX_TIME_RANGE_SETTING).build());
+        }
+    }
+
+    private static RemoteWrite.TimeSeries singleSampleSeries(String metricName, Instant at) {
+        return RemoteWrite.TimeSeries.newBuilder()
+            .addLabels(label("__name__", metricName))
+            .addLabels(label("job", "test"))
+            .addSamples(sample(1.0, at.toEpochMilli()))
+            .build();
     }
 
     private Request metadataRequest() {

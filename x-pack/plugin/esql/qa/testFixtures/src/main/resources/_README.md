@@ -205,9 +205,15 @@ that does not support it.
 
 Each CSV-SPEC test has to also assert all the expected warnings.
 
-Warnings can be specified as plain text or as a regular expression (but a single test cannot have a mix of both).
-Each warning has to be specified on a single row, between the query and the result, prefixed by `warning:` or `warningRegex:`.
+Warnings can be specified as plain text, prefixed by `warning:`, or as a regular expression, prefixed by `warningRegex:`.
+Each warning has to be specified on a single row, between the query and the result.
 If multiple warnings are defined, the order is not relevant.
+
+A `warning:` is required: the query has to return it. A `warningRegex:` is only allowed: it matches any returned warning,
+but the query doesn't have to return one. A test with only `warning:` lines has to return exactly those warnings, and a test
+with only `warningRegex:` lines may return any warnings that match one of them. A test can have both, to require some warnings
+and allow others, for example ones that don't have to do with what the test checks: the query has to return every `warning:`,
+and any other warning it returns has to match a `warningRegex:`.
 
 This is an example of how to test a query that returns two warnings:
 

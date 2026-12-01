@@ -306,6 +306,75 @@ public class CsvSpecReaderTests extends ESTestCase {
         assertFalse(parseWithParams("PROMQL index=?idx (avg(x))").hasPromqlIndexParam());
     }
 
+    // required warnings mixed with allowed ones
+
+    public void testRequiredAndAllowedWarningsCanBeMixedInEitherOrder() {
+        CsvTestCase testCase = parseWithWarnings(
+            "warning: Column [x] is missing",
+            "warningRegex:Line \\d+:\\d+: Column \\[y\\] is missing"
+        );
+        assertThat(testCase.assertWarnings(false), instanceOf(AssertWarnings.RequiredAndAllowed.class));
+
+        testCase = parseWithWarnings("warningRegex:Line \\d+:\\d+: Column \\[y\\] is missing", "warning: Column [x] is missing");
+        assertThat(testCase.assertWarnings(false), instanceOf(AssertWarnings.RequiredAndAllowed.class));
+    }
+
+    public void testRequiredAndAllowedWarningsAcceptTheRequiredOnes() {
+        AssertWarnings assertion = requiredAndAllowed().assertWarnings(false);
+        assertion.assertWarnings(List.of("Column [x] is missing"), null);
+        assertion.assertWarnings(List.of("Column [x] is missing", "Line 1:2: Column [y] is missing"), null);
+    }
+
+    public void testRequiredAndAllowedWarningsFailWhenARequiredOneIsMissing() {
+        AssertWarnings assertion = requiredAndAllowed().assertWarnings(false);
+        AssertionError e = expectThrows(AssertionError.class, () -> assertion.assertWarnings(List.of(), null));
+        assertThat(e.getMessage(), containsString("Missing warning: Column [x] is missing"));
+        // an allowed warning doesn't stand in for the required one
+        e = expectThrows(AssertionError.class, () -> assertion.assertWarnings(List.of("Line 1:2: Column [y] is missing"), null));
+        assertThat(e.getMessage(), containsString("Missing warning: Column [x] is missing"));
+    }
+
+    public void testRequiredAndAllowedWarningsFailOnAWarningThatIsNeitherRequiredNorAllowed() {
+        AssertWarnings assertion = requiredAndAllowed().assertWarnings(false);
+        AssertionError e = expectThrows(
+            AssertionError.class,
+            () -> assertion.assertWarnings(List.of("Column [x] is missing", "Something completely unexpected"), null)
+        );
+        assertThat(e.getMessage(), containsString("Unexpected warning: Something completely unexpected"));
+    }
+
+    /**
+     * A required warning is matched once: a second copy is an unexpected warning, as it is for a test with only required ones,
+     * unless the test deduplicates the warnings.
+     */
+    public void testRequiredAndAllowedWarningsDeduplicateOnRequest() {
+        List<String> duplicated = List.of("Column [x] is missing", "Column [x] is missing");
+        expectThrows(AssertionError.class, () -> requiredAndAllowed().assertWarnings(false).assertWarnings(duplicated, null));
+        requiredAndAllowed().assertWarnings(true).assertWarnings(duplicated, null);
+    }
+
+    public void testRequiredAndAllowedWarningsBecomeAllowedWhenMadeOptional() {
+        CsvTestCase testCase = requiredAndAllowed();
+        testCase.makeWarningsOptional();
+        assertThat(testCase.assertWarnings(false), instanceOf(AssertWarnings.AllowedRegexes.class));
+        testCase.assertWarnings(false).assertWarnings(List.of(), null);
+        testCase.assertWarnings(false).assertWarnings(List.of("Column [x] is missing", "Line 1:2: Column [y] is missing"), null);
+        expectThrows(AssertionError.class, () -> testCase.assertWarnings(false).assertWarnings(List.of("Something else"), null));
+    }
+
+    public void testRequiredAndAllowedWarningsAreAdjustedTogether() {
+        CsvTestCase testCase = parseWithWarnings(
+            "warning:Line 1:5: Column [x] is missing",
+            "warningRegex:Line 1:5: Column \\[y\\] is missing"
+        );
+        testCase.adjustExpectedWarnings(w -> w.replace("1:5", "1:9"));
+        testCase.assertWarnings(false).assertWarnings(List.of("Line 1:9: Column [x] is missing", "Line 1:9: Column [y] is missing"), null);
+    }
+
+    private static CsvTestCase requiredAndAllowed() {
+        return parseWithWarnings("warning: Column [x] is missing", "warningRegex:Line \\d+:\\d+: Column \\[y\\] is missing");
+    }
+
     // makeWarningsOptional() tests
 
     public void testMakeWarningsOptionalConvertsExactStringsToPatterns() {

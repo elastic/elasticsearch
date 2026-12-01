@@ -385,9 +385,6 @@ public final class CsvSpecReader {
             if (state.testCase == null) return null;
             String lower = line.toLowerCase(Locale.ROOT);
             if (lower.startsWith("warning:")) {
-                if (state.testCase.expectedWarningsRegex.isEmpty() == false) {
-                    throw new IllegalArgumentException("Cannot mix warnings and regex warnings in CSV SPEC files: [" + line + "]");
-                }
                 state.testCase.expectedWarnings.add(line.substring("warning:".length()).trim());
                 return Boolean.TRUE;
             }
@@ -401,9 +398,6 @@ public final class CsvSpecReader {
             if (state.testCase == null) return null;
             String lower = line.toLowerCase(Locale.ROOT);
             if (lower.startsWith("warningregex:")) {
-                if (state.testCase.expectedWarnings.isEmpty() == false) {
-                    throw new IllegalArgumentException("Cannot mix warnings and regex warnings in CSV SPEC files: [" + line + "]");
-                }
                 String regex = line.substring("warningregex:".length()).trim();
                 state.testCase.expectedWarningsRegexString.add(regex);
                 state.testCase.expectedWarningsRegex.add(warningRegexToPattern(regex));
@@ -777,6 +771,9 @@ public final class CsvSpecReader {
          *                         warnings and it isn't worth fixing them now.
          */
         public AssertWarnings assertWarnings(boolean deduplicateExact) {
+            if (expectedWarnings.isEmpty() == false && expectedWarningsRegex.isEmpty() == false) {
+                return new AssertWarnings.RequiredAndAllowed(expectedWarnings, expectedWarningsRegex, deduplicateExact);
+            }
             if (expectedWarnings.isEmpty() == false) {
                 return deduplicateExact
                     ? new AssertWarnings.DeduplicatedStrings(expectedWarnings)

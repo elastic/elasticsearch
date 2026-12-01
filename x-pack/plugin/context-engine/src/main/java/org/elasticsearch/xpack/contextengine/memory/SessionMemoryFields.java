@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.contextengine.memory;
 
 import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.xcontent.ParseField;
@@ -41,6 +42,18 @@ public final class SessionMemoryFields {
 
     static boolean isBlank(String value) {
         return Strings.hasText(value) == false;
+    }
+
+    static boolean isDate(String value) {
+        if (isBlank(value)) {
+            return false;
+        }
+        try {
+            DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.parseMillis(value);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /**

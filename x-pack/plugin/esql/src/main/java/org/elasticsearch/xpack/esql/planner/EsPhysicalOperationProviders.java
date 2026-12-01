@@ -12,6 +12,7 @@ import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.Weight;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -25,6 +26,8 @@ import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.pass.AndStage;
 import org.elasticsearch.compute.lucene.pass.DocColumns;
 import org.elasticsearch.compute.lucene.pass.ExpressionStage;
+import org.elasticsearch.compute.lucene.pass.NativeStage;
+import org.elasticsearch.compute.lucene.pass.OrStage;
 import org.elasticsearch.compute.lucene.pass.PassSource;
 import org.elasticsearch.compute.lucene.pass.PassStage;
 import org.elasticsearch.compute.lucene.pass.ReaderDocColumns;
@@ -48,6 +51,7 @@ import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
@@ -103,6 +107,7 @@ import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderE
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
@@ -123,6 +128,7 @@ import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeRegistry;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -131,6 +137,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
@@ -611,9 +618,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             List.of(new EsQueryExec.QueryBuilderAndTags(queryBuilder, List.of()))
         );
         Map<String, Operator.OperatorFactory> readers = new HashMap<>();
-        List<PassExpression> conjunctStages = new ArrayList<>();
+        List<StageFactory> conjunctStages = new ArrayList<>();
         for (Expression conjunct : conjuncts) {
-            conjunctStages.add(passExpression(conjunct, readers, nullsFiltered, context));
+            conjunctStages.add(stageFactory(ResidualNode.of(conjunct, LucenePushdownPredicates.DEFAULT), readers, nullsFiltered, context));
         }
         List<String> carriedNames = new ArrayList<>(carriedColumns.size());
         for (FieldAttribute attribute : carriedColumns) {
@@ -625,12 +632,79 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         return new PassSource((driverContext, shardIndex) -> {
             DocColumns reader = new ReaderDocColumns(driverContext, shardIndex, readers);
             PassStage[] stages = new PassStage[conjunctStages.size()];
-            for (int i = 0; i < stages.length; i++) {
-                PassExpression conjunct = conjunctStages.get(i);
-                stages[i] = new ExpressionStage(conjunct.evaluator().get(driverContext), conjunct.fields());
+            try {
+                for (int i = 0; i < stages.length; i++) {
+                    stages[i] = conjunctStages.get(i).build(driverContext, shardIndex);
+                }
+            } catch (RuntimeException e) {
+                Releasables.closeWhileHandlingException(stages);
+                Releasables.closeWhileHandlingException(reader);
+                throw e;
             }
             return new SourcePass(new AndStage(stages), reader, carriedNames, carriedTypes);
         }, SOURCE_PASS_WINDOW_SIZE, residual == null ? "no residual filter" : residual.toString());
+    }
+
+    /** Builds a stage of a pass for a driver and the shard whose docs it narrows. */
+    @FunctionalInterface
+    private interface StageFactory {
+        PassStage build(DriverContext driverContext, int shardIndex);
+    }
+
+    /**
+     * The stages of {@code node}. A native branch reads the weight of its query, which is built once for each shard and shared by the
+     * drivers; its scorers are built when the pass is prepared for a segment, inside the scope that releases what they charge.
+     */
+    private StageFactory stageFactory(
+        ResidualNode node,
+        Map<String, Operator.OperatorFactory> readers,
+        Set<String> nullsFiltered,
+        LocalExecutionPlannerContext context
+    ) {
+        return switch (node) {
+            case ResidualNode.Evaluated evaluated -> {
+                PassExpression expression = passExpression(evaluated.expression(), readers, nullsFiltered, context);
+                yield (driverContext, shardIndex) -> new ExpressionStage(expression.evaluator().get(driverContext), expression.fields());
+            }
+            case ResidualNode.Native nativeBranch -> {
+                Map<Integer, Weight> weights = new ConcurrentHashMap<>();
+                yield (driverContext, shardIndex) -> NativeStage.of(weights.computeIfAbsent(shardIndex, shard -> {
+                    ShardContext shardContext = shardContexts.get(shard);
+                    try {
+                        return NativeStage.weight(shardContext.searcher(), shardContext.toQuery(nativeBranch.query()));
+                    } catch (IOException e) {
+                        throw new UncheckedIOException(e);
+                    }
+                }));
+            }
+            case ResidualNode.Disjunction disjunction -> {
+                List<StageFactory> branches = disjunction.branches()
+                    .stream()
+                    .map(branch -> stageFactory(branch, readers, nullsFiltered, context))
+                    .toList();
+                yield (driverContext, shardIndex) -> new OrStage(buildAll(branches, driverContext, shardIndex));
+            }
+            case ResidualNode.Conjunction conjunction -> {
+                List<StageFactory> conjuncts = conjunction.conjuncts()
+                    .stream()
+                    .map(conjunct -> stageFactory(conjunct, readers, nullsFiltered, context))
+                    .toList();
+                yield (driverContext, shardIndex) -> new AndStage(buildAll(conjuncts, driverContext, shardIndex));
+            }
+        };
+    }
+
+    private static PassStage[] buildAll(List<StageFactory> factories, DriverContext driverContext, int shardIndex) {
+        PassStage[] stages = new PassStage[factories.size()];
+        try {
+            for (int i = 0; i < stages.length; i++) {
+                stages[i] = factories.get(i).build(driverContext, shardIndex);
+            }
+        } catch (RuntimeException e) {
+            Releasables.closeWhileHandlingException(stages);
+            throw e;
+        }
+        return stages;
     }
 
     /** Registers, once, the reader that loads {@code attribute} for a pass, and returns the name the pass asks for it by. */

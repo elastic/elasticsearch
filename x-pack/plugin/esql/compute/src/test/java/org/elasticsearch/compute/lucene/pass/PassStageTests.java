@@ -141,6 +141,67 @@ public class PassStageTests extends ComputeTestCase {
         assertThat(columns.loaded, is(empty()));
     }
 
+    public void testAnOrKeepsTheUnionOfItsBranches() throws IOException {
+        try (PassStage filter = new OrStage(index.category("a"), index.expensive(factory))) {
+            assertThat(passing(filter), equalTo(index.expected(doc -> index.category[doc].equals("a") || index.expensive(doc))));
+        }
+    }
+
+    public void testAnExpressionUnderAnOrOnlySeesWhatTheNativeBranchRejected() throws IOException {
+        try (PassStage filter = new OrStage(index.category("a"), index.expensive(factory))) {
+            passing(filter);
+        }
+        assertThat(columns.loaded.isEmpty(), is(false));
+        for (int doc : columns.loaded) {
+            assertThat(index.category[doc], equalTo("b"));
+        }
+    }
+
+    public void testAnAndInsideAnOrKeepsTheBranchesApart() throws IOException {
+        try (
+            PassStage filter = new OrStage(
+                new AndStage(index.category("a"), index.expensive(factory)),
+                new AndStage(
+                    index.category("b"),
+                    PassOperators.nativeStage(index.searcher, SortedNumericDocValuesField.newSlowRangeQuery("quantity", 1, 5))
+                )
+            )
+        ) {
+            assertThat(
+                passing(filter),
+                equalTo(
+                    index.expected(
+                        doc -> (index.category[doc].equals("a") && index.expensive(doc))
+                            || (index.category[doc].equals("b") && index.quantity[doc] <= 5)
+                    )
+                )
+            );
+        }
+    }
+
+    public void testAnOrOfNativeBranchesNeverLoadsAColumn() throws IOException {
+        try (PassStage filter = new OrStage(index.category("a"), index.category("b"))) {
+            assertThat(passing(filter), equalTo(index.expected(doc -> true)));
+        }
+        assertThat(columns.loaded, is(empty()));
+    }
+
+    public void testAnOrWhoseNativeBranchKeepsEverythingEvaluatesNothing() throws IOException {
+        try (PassStage filter = new OrStage(new AndStage(), index.expensive(factory))) {
+            assertThat(passing(filter), equalTo(index.expected(doc -> true)));
+        }
+        assertThat(columns.loaded, is(empty()));
+    }
+
+    public void testAnOrNestedInsideAnAndNarrowsWhatTheNextStageSees() throws IOException {
+        try (PassStage filter = new AndStage(new OrStage(index.category("a"), index.expensive(factory)), index.category("b"))) {
+            assertThat(
+                passing(filter),
+                equalTo(index.expected(doc -> (index.category[doc].equals("a") || index.expensive(doc)) && index.category[doc].equals("b")))
+            );
+        }
+    }
+
     private TreeSet<Integer> passing(PassStage filter) throws IOException {
         TreeSet<Integer> docs = new TreeSet<>();
         try (SourcePass pass = SourcePass.of(filter, columns)) {

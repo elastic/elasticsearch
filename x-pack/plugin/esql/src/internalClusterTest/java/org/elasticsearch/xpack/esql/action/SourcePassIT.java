@@ -236,6 +236,51 @@ public class SourcePassIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    public void testAMixedOrOfAKeywordAndAComparisonBetweenFields() {
+        sameRows("WHERE k == \"x\" OR a > b");
+    }
+
+    public void testAnOrOfSeveralBranches() {
+        sameRows("WHERE k == \"x\" OR k == \"y\" OR a > b");
+    }
+
+    public void testAnAndInsideAnOrBranch() {
+        sameRows("WHERE (k == \"x\" AND a > 10) OR a > b");
+    }
+
+    public void testAnOrOverAMultivaluedField() {
+        sameRows("WHERE k == \"zz\" OR mv > a");
+    }
+
+    public void testAnOrOverFieldsThatAreMissingInSomeDocs() {
+        sameRows("WHERE k == \"wwww\" OR a / b > 1");
+    }
+
+    public void testAnOrBesideAnotherConjunct() {
+        sameRows("WHERE (k == \"x\" OR a > b) AND LENGTH(k) > 0");
+    }
+
+    public void testAnOrWithALimit() {
+        String query = "FROM " + INDEX + " | WHERE k == \"x\" OR a > b | KEEP id | SORT id | LIMIT 7";
+        assertThat(rows(query, true), equalTo(rows(query, false)));
+    }
+
+    public void testAnOrBeforeAStatsCount() {
+        sameRows("WHERE k == \"x\" OR a > b | STATS c = COUNT(*)");
+    }
+
+    public void testANegatedOrIsUnchanged() {
+        sameRows("WHERE NOT (k == \"x\" OR a > b)");
+    }
+
+    public void testAnOrNeverRaisesAWarningTheSeparateFilterDoesNot() throws Exception {
+        for (String where : List.of("k == \"x\" OR a / b > 1", "k == \"y\" OR mv > a", "(k == \"x\" AND a > 100) OR 10 / a > 1")) {
+            String query = "FROM " + INDEX + " | WHERE " + where + " | STATS c = COUNT(*)";
+            assertThat(where, rows(query, true), equalTo(rows(query, false)));
+            assertThat(where, warnings(query, true), everyItem(is(in(warnings(query, false)))));
+        }
+    }
+
     public void testNoRowsPass() {
         sameRows("WHERE a > b AND a < b");
     }

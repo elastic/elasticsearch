@@ -336,11 +336,6 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
             return;
         }
 
-        // Wait for the current commit to be durably uploaded before acquiring permits so the upload queue drains first.
-        // If this takes longer than preFlushSlowUploadQueueThreshold set waitIfOnGoing=true so the accumulated BCC uploads
-        // in the queue are uploaded before we acquire the permits. NB the flush has force=false so may do nothing.
-        final var preFlushStep = new SubscribableListener<Engine.FlushResult>();
-
         logShardStats("flushing before acquiring all primary operation permits", indexShard, preFlushEngine);
 
         final var threadDumpListener = SlowRelocationLogger.slowShardOperationListener(
@@ -352,21 +347,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         );
 
         final long beforeInitialFlush = threadPool.relativeTimeInMillis();
-        if (preFlushEngine instanceof IndexEngine indexEngine) {
-            SubscribableListener.<Void>newForked(indexEngine::waitForCurrentCommitDurability).<Engine.FlushResult>andThen(
-                recoveryExecutor,
-                threadContext,
-                (l, unused) -> {
-                    assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.GENERIC);
-                    long elapsed = threadPool.relativeTimeInMillis() - beforeInitialFlush;
-                    boolean waitIfOngoing = elapsed >= preFlushSlowUploadQueueThreshold.millis();
-                    indexEngine.flush(false, waitIfOngoing, l);
-                }
-            ).addListener(preFlushStep);
-        } else {
-            // HollowIndexEngine (hollow shards) and NoOpEngine (closed indices) have nothing to flush or wait for.
-            preFlushStep.onResponse(Engine.FlushResult.FLUSH_REQUEST_PROCESSED_AND_NOT_PERFORMED);
-        }
+        final SubscribableListener<Engine.FlushResult> preFlushStep = flush(preFlushEngine, beforeInitialFlush);
 
         final RelocationSourceMetrics.Builder relocationSourceMetricsBuilder = new RelocationSourceMetrics.Builder();
         preFlushStep.<TimeValue>andThen((l, preFlushResult) -> {
@@ -427,6 +408,29 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
                 }
             }, listener0.map(unused -> new StartRelocationResponse(relocationSourceMetricsBuilder.build())));
         }), recoveryExecutor, threadContext);
+    }
+
+    private SubscribableListener<Engine.FlushResult> flush(Engine preFlushEngine, long beforeInitialFlush) {
+        // Wait for the current commit to be durably uploaded before acquiring permits so the upload queue drains first.
+        // If this takes longer than preFlushSlowUploadQueueThreshold set waitIfOnGoing=true so the accumulated BCC uploads
+        // in the queue are uploaded before we acquire the permits. NB the flush has force=false so may do nothing.
+        final var preFlushStep = new SubscribableListener<Engine.FlushResult>();
+        if (preFlushEngine instanceof IndexEngine indexEngine) {
+            SubscribableListener.<Void>newForked(indexEngine::waitForCurrentCommitDurability).<Engine.FlushResult>andThen(
+                recoveryExecutor,
+                threadContext,
+                (l, unused) -> {
+                    assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.GENERIC);
+                    long elapsed = threadPool.relativeTimeInMillis() - beforeInitialFlush;
+                    boolean waitIfOngoing = elapsed >= preFlushSlowUploadQueueThreshold.millis();
+                    indexEngine.flush(false, waitIfOngoing, l);
+                }
+            ).addListener(preFlushStep);
+        } else {
+            // HollowIndexEngine (hollow shards) and NoOpEngine (closed indices) have nothing to flush or wait for.
+            preFlushStep.onResponse(Engine.FlushResult.FLUSH_REQUEST_PROCESSED_AND_NOT_PERFORMED);
+        }
+        return preFlushStep;
     }
 
     private void handoffPrimaryContext(

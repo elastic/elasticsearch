@@ -77,6 +77,7 @@ import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BccUploadMetrics;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
+import org.elasticsearch.xpack.stateless.commits.BlobUploadSource;
 import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.StaleCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
@@ -415,7 +416,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     private final ThreadPool threadPool;
     private final ThrottledTaskRunner uploadTranslogTaskRunner;
     private final InstrumentedThrottledTaskRunner<ActionListener<Releasable>> uploadTaskRunner;
-    private final Map<Directory, PrimaryTermAndGeneration> lastRequestedCommitUploads = Assertions.ENABLED
+    private final Map<Directory, PrimaryTermAndGeneration> lastEnqueuedCommitUploads = Assertions.ENABLED
         ? Collections.synchronizedMap(new WeakHashMap<>())
         : null;
     private final ConcurrentLinkedQueue<String> translogBlobsToDelete = new ConcurrentLinkedQueue<>();
@@ -927,38 +928,69 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
 
     /**
      * Uploads a batched compound commit to the object store. Queued uploads are dequeued in FIFO order, but the runner executes several
-     * uploads concurrently so this does not order uploads across shards, nor the completion of uploads. The caller must request the
+     * uploads concurrently so this does not order uploads across shards, nor the completion of uploads. The caller must enqueue the
      * commits of a shard in generation order and wait for earlier uploads of the shard to complete before the next one can proceed.
+     *
+     * @param blobContainer the container of the shard for the primary term of the commit
      */
     public void uploadBatchedCompoundCommitFile(
-        long primaryTerm,
-        Directory directory,
-        long enqueuedAtNanos,
+        BlobContainer blobContainer,
         VirtualBatchedCompoundCommit pendingCommit,
-        ActionListener<BccUploadObjectStoreTiming> listener
+        ActionListener<UploadTiming> listener
     ) {
-        assert assertRequestedInGenerationOrder(directory, pendingCommit);
-        enqueueTask(
-            listener,
-            uploadTaskRunner::enqueueTask,
-            l -> new BatchedCommitFileUploadTask(
-                enqueuedAtNanos,
-                pendingCommit,
-                BlobStoreCacheDirectory.unwrapDirectory(directory).getBlobContainer(primaryTerm),
-                l
-            )
+        assert assertEnqueuedInGenerationOrder(pendingCommit);
+        uploadBlob(
+            blobContainer,
+            pendingCommit,
+            Map.of(BccUploadMetrics.BCC_SIZE_ATTRIBUTE_KEY, BccUploadMetrics.bccSizeBucket(pendingCommit.getTotalSizeInBytes())),
+            listener
         );
     }
 
     /**
      * Tracked per directory, which lives as long as one shard allocation, so that a new allocation of the same shard on this node (e.g. a
-     * retried relocation) is not compared with the commits requested by an abandoned one, and entries do not outlive the shard.
+     * retried relocation) is not compared with the commits enqueued by an abandoned one, and entries do not outlive the shard.
      */
-    private boolean assertRequestedInGenerationOrder(Directory directory, VirtualBatchedCompoundCommit commit) {
-        final var requested = commit.getPrimaryTermAndGeneration();
-        final var previous = lastRequestedCommitUploads.put(BlobStoreCacheDirectory.unwrapDirectory(directory), requested);
-        assert previous == null || previous.primaryTerm() != requested.primaryTerm() || previous.generation() <= requested.generation()
-            : commit.getShardId() + " upload of commit " + requested + " requested after the upload of " + previous;
+    private boolean assertEnqueuedInGenerationOrder(VirtualBatchedCompoundCommit commit) {
+        final var enqueued = commit.getPrimaryTermAndGeneration();
+        final var directory = commit.getPendingCompoundCommits().getFirst().getCommitReference().getDirectory();
+        final var previous = lastEnqueuedCommitUploads.put(BlobStoreCacheDirectory.unwrapDirectory(directory), enqueued);
+        assert previous == null || previous.primaryTerm() != enqueued.primaryTerm() || previous.generation() <= enqueued.generation()
+            : commit.getShardId() + " upload of commit " + enqueued + " enqueued after the upload of " + previous;
+        return true;
+    }
+
+    // package private for tests
+    /**
+     * Uploads a blob of any kind. Queued uploads are dequeued in FIFO order, but the runner executes several uploads concurrently, so
+     * callers must serialize dependent writes themselves.
+     *
+     * @param blobContainer  the container the blob is written to, which must be the one of the shard and of the primary term of the blob
+     * @param blobAttributes the attributes that describe the blob in the upload duration metric
+     */
+    void uploadBlob(
+        BlobContainer blobContainer,
+        BlobUploadSource blob,
+        Map<String, Object> blobAttributes,
+        ActionListener<UploadTiming> listener
+    ) {
+        assert assertContainerOfBlob(blobContainer, blob);
+        final long enqueuedAtNanos = threadPool.relativeTimeInNanos();
+        enqueueTask(
+            listener,
+            uploadTaskRunner::enqueueTask,
+            l -> new BlobUploadTask(enqueuedAtNanos, blobContainer, blob, blobAttributes, l)
+        );
+    }
+
+    private static boolean assertContainerOfBlob(BlobContainer blobContainer, BlobUploadSource blob) {
+        final var parts = blobContainer.path().parts();
+        final var shardId = blob.shardId();
+        assert parts.size() >= 3
+            && parts.get(parts.size() - 3).equals(shardId.getIndex().getUUID())
+            && parts.get(parts.size() - 2).equals(String.valueOf(shardId.id()))
+            && parts.get(parts.size() - 1).equals(String.valueOf(blob.blob().primaryTerm()))
+            : "container " + blobContainer.path() + " is not the one of " + blob.blob() + " of " + shardId;
         return true;
     }
 
@@ -1630,22 +1662,6 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     private record ReferencedFilesAndMaxBlobOffset(long maxBlobOffset, Set<String> files) {}
 
     /**
-     * Abstract class for commit and files upload tasks.
-     */
-    private abstract static class ObjectStoreTask extends AbstractRunnable {
-
-        protected final ShardId shardId;
-        protected final long generation;
-        protected final long timeInNanos;
-
-        ObjectStoreTask(ShardId shardId, long generation, long timeInNanos) {
-            this.shardId = Objects.requireNonNull(shardId);
-            this.generation = generation;
-            this.timeInNanos = timeInNanos;
-        }
-    }
-
-    /**
      * {@link TranslogFileUploadTask} uploads the compound translog file to the object store
      */
     private class TranslogFileUploadTask extends AbstractRunnable {
@@ -1707,7 +1723,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         }
     }
 
-    // The upload task wraps IOExceptions generated by reading the VBCC input stream in LocalIOException
+    // The upload task wraps IOExceptions generated by reading the stream of the blob in LocalIOException
     // so that they can be distinguished from IOExceptions produced by the blob store itself when uploading.
     // This way we can retry indefinitely on blob store exceptions but bound retries for local errors.
     public static class LocalIOException extends IOException {
@@ -1867,25 +1883,34 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         }
     }
 
-    private class BatchedCommitFileUploadTask extends ObjectStoreTask {
-        private final VirtualBatchedCompoundCommit virtualBatchedCompoundCommit;
+    /**
+     * Attribute of the upload duration histogram telling whether the attempt succeeded.
+     */
+    static final String UPLOAD_SUCCESS_ATTRIBUTE_KEY = "es_upload_success";
+
+    /**
+     * Uploads a {@link BlobUploadSource}, whatever its kind. The listener is completed successfully only if the upload did not fail, which
+     * is critical since completing the listener successfully for a failed write can lead to erroneously deleted files.
+     */
+    private class BlobUploadTask extends AbstractRunnable {
+        private final long enqueuedAtNanos;
         private final BlobContainer blobContainer;
-        private final ActionListener<BccUploadObjectStoreTiming> listener;
+        private final BlobUploadSource blob;
+        private final Map<String, Object> blobAttributes;
+        private final ActionListener<UploadTiming> listener;
         private final boolean isDebugEnabled;
 
-        BatchedCommitFileUploadTask(
-            long timeInNanos,
-            VirtualBatchedCompoundCommit virtualBatchedCompoundCommit,
+        BlobUploadTask(
+            long enqueuedAtNanos,
             BlobContainer blobContainer,
-            ActionListener<BccUploadObjectStoreTiming> listener
+            BlobUploadSource blob,
+            Map<String, Object> blobAttributes,
+            ActionListener<UploadTiming> listener
         ) {
-            super(
-                virtualBatchedCompoundCommit.getShardId(),
-                virtualBatchedCompoundCommit.getPrimaryTermAndGeneration().generation(),
-                timeInNanos
-            );
-            this.virtualBatchedCompoundCommit = Objects.requireNonNull(virtualBatchedCompoundCommit);
+            this.enqueuedAtNanos = enqueuedAtNanos;
             this.blobContainer = Objects.requireNonNull(blobContainer);
+            this.blob = Objects.requireNonNull(blob);
+            this.blobAttributes = Objects.requireNonNull(blobAttributes);
             this.listener = Objects.requireNonNull(listener);
             this.isDebugEnabled = logger.isDebugEnabled();
         }
@@ -1898,53 +1923,52 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         @Override
         protected void doRun() {
             boolean success = false;
-            final long objectStoreQueueWaitMs = TimeValue.nsecToMSec(threadPool.relativeTimeInNanos() - timeInNanos);
+            final long objectStoreQueueWaitMs = TimeValue.nsecToMSec(threadPool.relativeTimeInNanos() - enqueuedAtNanos);
             final long uploadIoStartMillis = threadPool.relativeTimeInMillis();
             try {
-                final long totalSizeInBytes = virtualBatchedCompoundCommit.getTotalSizeInBytes();
-                if (concurrentMultipartUploads == false || blobContainer.supportsConcurrentMultipartUploads() == false) {
-                    try (var vbccInputStream = virtualBatchedCompoundCommit.getFrozenInputStreamForUpload()) {
-                        blobContainer.writeBlobAtomic(
-                            OperationPurpose.INDICES,
-                            virtualBatchedCompoundCommit.getBlobName(),
-                            new LocalIOInputStream(vbccInputStream),
-                            totalSizeInBytes,
-                            false
-                        );
-                    }
-                } else {
-                    virtualBatchedCompoundCommit.mustIncRef();
-                    try {
+                final String blobName = blob.blob().blobName();
+                final long totalSizeInBytes = blob.length();
+                blob.mustIncRef();
+                try {
+                    if (concurrentMultipartUploads == false
+                        || blobContainer.supportsConcurrentMultipartUploads() == false
+                        || blob.supportsRangedStreams() == false) {
+                        try (var inputStream = blob.openStream()) {
+                            blobContainer.writeBlobAtomic(
+                                OperationPurpose.INDICES,
+                                blobName,
+                                new LocalIOInputStream(inputStream),
+                                totalSizeInBytes,
+                                false
+                            );
+                        }
+                    } else {
                         final Set<Long> recordedOffsets = ConcurrentHashMap.newKeySet();
                         final long uploadStartNanos = threadPool.relativeTimeInNanos();
-                        blobContainer.writeBlobAtomic(
-                            OperationPurpose.INDICES,
-                            virtualBatchedCompoundCommit.getBlobName(),
-                            totalSizeInBytes,
-                            (offset, length) -> {
+                        blobContainer.writeBlobAtomic(OperationPurpose.INDICES, blobName, totalSizeInBytes, (offset, length) -> {
 
-                                // The repository records the following metric before it starts uploading a part during a BCC-upload
-                                // attempt. Because Azure underlying retries might call the provider more than once we track the
-                                // `recordedOffsets` to avoid recording the metric during retries that would have tainted the metric
-                                // if we did (i.e., we could see long latency times but due to Azure retries and not due to queueing).
-                                // Note that a high-level retry to upload the BCC in `BatchedCompoundCommitUploadTask` will end up
-                                // recording again for the same part, but this applies across all CSPs.
-                                if (recordedOffsets.add(offset)) {
-                                    bccMultipartUploadPartStartLatencyHistogram.record(
-                                        TimeUnit.NANOSECONDS.toMillis(threadPool.relativeTimeInNanos() - uploadStartNanos),
-                                        Map.of("multipart", length < totalSizeInBytes)
-                                    );
-                                }
-
-                                final long partOpenedNanos = threadPool.relativeTimeInNanos();
-                                return new OnCloseLocalIOInputStream(
-                                    virtualBatchedCompoundCommit.getFrozenInputStreamForUpload(offset, length),
-                                    () -> bccMultipartUploadPartDurationHistogram.record(
-                                        TimeUnit.NANOSECONDS.toMillis(threadPool.relativeTimeInNanos() - partOpenedNanos),
-                                        Map.of("multipart", length < totalSizeInBytes)
-                                    )
+                            // The repository records the following metric before it starts uploading a part during an upload
+                            // attempt. Because Azure underlying retries might call the provider more than once we track the
+                            // `recordedOffsets` to avoid recording the metric during retries that would have tainted the metric
+                            // if we did (i.e., we could see long latency times but due to Azure retries and not due to queueing).
+                            // Note that a high-level retry of the upload will end up recording again for the same part, but this
+                            // applies across all CSPs.
+                            if (recordedOffsets.add(offset)) {
+                                bccMultipartUploadPartStartLatencyHistogram.record(
+                                    TimeUnit.NANOSECONDS.toMillis(threadPool.relativeTimeInNanos() - uploadStartNanos),
+                                    Map.of("multipart", length < totalSizeInBytes)
                                 );
-                            },
+                            }
+
+                            final long partOpenedNanos = threadPool.relativeTimeInNanos();
+                            return new OnCloseLocalIOInputStream(
+                                blob.openRangedStream(offset, length),
+                                () -> bccMultipartUploadPartDurationHistogram.record(
+                                    TimeUnit.NANOSECONDS.toMillis(threadPool.relativeTimeInNanos() - partOpenedNanos),
+                                    Map.of("multipart", length < totalSizeInBytes)
+                                )
+                            );
+                        },
                             false,
                             // Ensure that one large upload doesn't starve other uploads
                             new ThrottledTaskRunner(
@@ -1953,20 +1977,18 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
                                 threadPool.executor(StatelessThreadPools.SHARD_WRITE_THREAD_POOL)
                             ).asExecutor()
                         );
-                    } finally {
-                        virtualBatchedCompoundCommit.decRef();
                     }
+                } finally {
+                    blob.decRef();
                 }
                 if (isDebugEnabled) {
                     final long uploadIoMs = threadPool.relativeTimeInMillis() - uploadIoStartMillis;
                     logger.debug(
                         () -> format(
-                            "%s file %s of size [%s] bytes from batched compound commit [%s] uploaded in [%s] ms"
-                                + " (object store queue [%s] ms)",
-                            shardId,
-                            blobContainer.path().add(virtualBatchedCompoundCommit.getBlobName()),
+                            "%s blob %s of size [%s] bytes uploaded in [%s] ms (object store queue [%s] ms)",
+                            blob.shardId(),
+                            blobContainer.path().add(blobName),
                             totalSizeInBytes,
-                            generation,
                             uploadIoMs,
                             objectStoreQueueWaitMs
                         )
@@ -1981,17 +2003,11 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
                 onFailure(e);
             } finally {
                 final long uploadIoMs = threadPool.relativeTimeInMillis() - uploadIoStartMillis;
-                bccObjectStoreUploadDurationHistogram.record(
-                    uploadIoMs,
-                    Map.of(
-                        BccUploadMetrics.BCC_SIZE_ATTRIBUTE_KEY,
-                        BccUploadMetrics.bccSizeBucket(virtualBatchedCompoundCommit.getTotalSizeInBytes()),
-                        BccUploadMetrics.BCC_UPLOAD_SUCCESS_ATTRIBUTE_KEY,
-                        success
-                    )
-                );
+                final Map<String, Object> attributes = new HashMap<>(blobAttributes);
+                attributes.put(UPLOAD_SUCCESS_ATTRIBUTE_KEY, success);
+                bccObjectStoreUploadDurationHistogram.record(uploadIoMs, attributes);
                 if (success) {
-                    listener.onResponse(new BccUploadObjectStoreTiming(objectStoreQueueWaitMs, uploadIoMs));
+                    listener.onResponse(new UploadTiming(objectStoreQueueWaitMs, uploadIoMs));
                 }
             }
         }
@@ -2149,7 +2165,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     }
 
     /**
-     * Phase timings measured inside {@link ObjectStoreService} for a batched compound commit upload.
+     * Phase timings measured inside {@link ObjectStoreService} for one blob upload attempt.
      */
-    public record BccUploadObjectStoreTiming(long objectStoreQueueWaitMs, long uploadIoMs) {}
+    public record UploadTiming(long objectStoreQueueWaitMs, long uploadIoMs) {}
 }

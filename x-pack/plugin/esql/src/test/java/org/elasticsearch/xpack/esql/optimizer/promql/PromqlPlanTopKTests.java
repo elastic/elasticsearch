@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
@@ -17,7 +18,9 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
@@ -29,9 +32,9 @@ import org.junit.Before;
 
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
@@ -186,8 +189,26 @@ public class PromqlPlanTopKTests extends AbstractPromqlPlanOptimizerTests {
             assertThat(e.getMessage(), containsString("topk"));
             return;
         }
-        var topNBy = as(planPromql(query, false).collect(TopNBy.class).getFirst(), TopNBy.class);
-        assertThat(groupingNames(topNBy), equalTo(List.of("step", TranslationContext.mapOpen(Set.of("pod", "region")))));
+        LogicalPlan plan = planPromql(query, false);
+        var topNBy = as(plan.collect(TopNBy.class).getFirst(), TopNBy.class);
+        // the child's label container already leaves region out: the partition leaves pod out of it
+        assertThat(groupingNames(topNBy), equalTo(List.of("step", TranslationContext.SIGNATURE)));
+        assertThat(partitionLeavesOut(plan), equalTo(List.of("pod")));
+    }
+
+    /** The labels the partition key of the plan's {@code topk} leaves out of the label container it derives from. */
+    private static List<String> partitionLeavesOut(LogicalPlan plan) {
+        Alias partition = plan.collect(Eval.class)
+            .stream()
+            .flatMap(eval -> eval.fields().stream())
+            .filter(field -> field.name().equals(TranslationContext.SIGNATURE))
+            .findFirst()
+            .orElseThrow();
+        return as(partition.child(), TimeSeriesMetadataFilter.class).children()
+            .stream()
+            .skip(1)
+            .map(key -> BytesRefs.toString(key.fold(FoldContext.small())))
+            .toList();
     }
 
     /** A {@code without} reduction keeps its series, so it is an operand like any instant vector. */
@@ -210,7 +231,8 @@ public class PromqlPlanTopKTests extends AbstractPromqlPlanOptimizerTests {
         assumeTrue("topk without requires the label container functions", PromqlCommand.enableTsMetaFunctions(current));
         LogicalPlan plan = planPrometheusLayout("topk without (instance) (1, node_memory_MemTotal_bytes)", current);
         var topNBy = as(plan.collect(TopNBy.class).getFirst(), TopNBy.class);
-        assertThat(groupingNames(topNBy), equalTo(List.of("step", TranslationContext.mapOpen(Set.of(LabelMatcher.NAME, "instance")))));
+        assertThat(groupingNames(topNBy), equalTo(List.of("step", TranslationContext.SIGNATURE)));
+        assertThat(partitionLeavesOut(plan), containsInAnyOrder(LabelMatcher.NAME, "instance"));
         var series = as(plan, Project.class).projections()
             .stream()
             .filter(projection -> projection.name().equals(MetadataAttribute.TIMESERIES))

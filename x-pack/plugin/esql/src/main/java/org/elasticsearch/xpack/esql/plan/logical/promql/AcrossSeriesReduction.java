@@ -276,7 +276,7 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
             // The packing of every label but the listed ones, plus each label column the packing may not hold: one a
             // relabel derived. A label column the packing holds too adds nothing to the partition.
             Set<String> skip = partitioning.finestSkip();
-            NamedExpression packing = context.packing(table, skip);
+            NamedExpression packing = context.signature(table, skip);
             if (packing == null) {
                 throw new IllegalStateException("packing " + skip + " must be carried by the reduced table");
             }

@@ -34,8 +34,8 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
     }
 
     @Before
-    public void requiresSnapshot() {
-        assumeTrue("INTO is only enabled in snapshot builds", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
+    public void requiresIntoCommand() {
+        assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
     }
 
     public void testNoImplicitLimitAdded() {
@@ -46,9 +46,7 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
     }
 
     public void testDescribeAfterIntoIsRejected() {
-        assumeTrue("DESCRIBE is only enabled in snapshot builds", EsqlCapabilities.Cap.DESCRIBE_COMMAND.isEnabled());
         analyzer().error("ROW a = 1 | INTO dst | DESCRIBE", containsString("INTO must be the last command of the query"));
-        assertWarnings("No limit defined, adding default limit of [1000]");
     }
 
     public void testSyntheticAttributesStrippedFromChildOutput() {
@@ -66,6 +64,7 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         String error = "INTO must be the last command of the query";
         analyzer().stripErrorPrefix(true).error("ROW a = 1 | INTO dst | LIMIT 1", equalTo("1:13: " + error));
         analyzer().error("ROW a = 1 | FORK (INTO dst) (LIMIT 1)", containsString(error));
+        analyzer().error("ROW a = 1 | FORK (INTO dst WITH {\"keep_going\": true}) (LIMIT 1)", containsString(error));
     }
 
     public void testUnsupportedSources() {
@@ -95,7 +94,6 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
     }
 
     public void testUnsupportedSourcesBelowDescribeAreRejected() {
-        assumeTrue("DESCRIBE is only enabled in snapshot builds", EsqlCapabilities.Cap.DESCRIBE_COMMAND.isEnabled());
         String error = Into.UNSUPPORTED_SOURCE;
         analyzer().error("ROW a = 1 | FORK (WHERE true) (WHERE false) | DESCRIBE | INTO dst", containsString(error));
         analyzer().addK8s().error("TS k8s | DESCRIBE | INTO dst", containsString(error));
@@ -104,7 +102,6 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
     }
 
     public void testDescribeIsAnEligibleSource() {
-        assumeTrue("DESCRIBE is only enabled in snapshot builds", EsqlCapabilities.Cap.DESCRIBE_COMMAND.isEnabled());
         List<String> queries = List.of(
             "ROW a = 1 | DESCRIBE | INTO dst",
             "FROM employees | DESCRIBE | INTO dst",

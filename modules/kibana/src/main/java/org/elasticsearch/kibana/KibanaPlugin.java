@@ -99,12 +99,6 @@ public class KibanaPlugin extends Plugin implements SystemIndexPlugin {
     /** Substitution key for the stack version in each Context Engine data stream template. */
     public static final String CONTEXT_ENGINE_VERSION_VARIABLE = "kibana.context.engine.version";
 
-    /**
-     * Context Engine system indices, minus the session data streams, which a system index pattern must not overlap, and the
-     * AI index registry, which the context-engine plugin manages.
-     */
-    public static final String CONTEXT_ENGINE_SYSTEM_INDEX_PATTERN = ".context-engine-~(session-memory*|session-events*|ai-indices*)";
-
     private static final int CONTEXT_ENGINE_SESSION_EVENTS_MAPPINGS_VERSION = 1;
 
     /** Data stream registered in {@link #getSystemDataStreamDescriptors()}. */
@@ -179,14 +173,6 @@ public class KibanaPlugin extends Plugin implements SystemIndexPlugin {
         .setAllowsTemplates()
         .build();
 
-    public static final SystemIndexDescriptor CONTEXT_ENGINE_INDEX_DESCRIPTOR = SystemIndexDescriptor.builder()
-        .setIndexPattern(CONTEXT_ENGINE_SYSTEM_INDEX_PATTERN)
-        .setDescription("Context Engine system indices")
-        .setType(Type.EXTERNAL_UNMANAGED)
-        .setAllowedElasticProductOrigins(KIBANA_PRODUCT_ORIGIN)
-        .setAllowsTemplates()
-        .build();
-
     public static final SystemIndexDescriptor APM_AGENT_CONFIG_INDEX_DESCRIPTOR = SystemIndexDescriptor.builder()
         .setIndexPattern(".apm-agent-configuration*")
         .setDescription("system index for APM agent configuration")
@@ -215,7 +201,6 @@ public class KibanaPlugin extends Plugin implements SystemIndexPlugin {
             KIBANA_INDEX_DESCRIPTOR,
             REPORTING_INDEX_DESCRIPTOR,
             ONECHAT_INDEX_DESCRIPTOR,
-            CONTEXT_ENGINE_INDEX_DESCRIPTOR,
             WORKFLOWS_INDEX_DESCRIPTOR,
             APM_AGENT_CONFIG_INDEX_DESCRIPTOR,
             APM_CUSTOM_LINK_INDEX_DESCRIPTOR

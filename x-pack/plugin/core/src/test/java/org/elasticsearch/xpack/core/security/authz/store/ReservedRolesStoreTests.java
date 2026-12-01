@@ -1058,7 +1058,9 @@ public class ReservedRolesStoreTests extends ESTestCase {
             ".slo-observability." + randomAlphaOfLength(randomIntBetween(0, 13))
         ).forEach(index -> assertAllIndicesAccessAllowed(kibanaRole, index));
 
-        assertReadWriteAndManage(kibanaRole, ".context-engine-" + randomAlphaOfLength(randomIntBetween(0, 13)));
+        assertReadWriteAndManage(kibanaRole, ".context-engine-session-events" + randomAlphaOfLength(randomIntBetween(0, 13)));
+        assertReadWriteAndManage(kibanaRole, ".context-engine-session-memory" + randomAlphaOfLength(randomIntBetween(0, 13)));
+        assertNoAccessAllowed(kibanaRole, ".context-engine-ai-indices");
 
         // Alerting V2 views prefix: Kibana system user has create_view only
         Arrays.asList(ReservedRolesStore.ALERTING_V2_ALERT_VIEWS, ReservedRolesStore.ALERTING_V2_RULE_VIEWS).forEach(index -> {

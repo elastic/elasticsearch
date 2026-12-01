@@ -265,7 +265,7 @@ teardown:
   - match: { error.reason: "Validation Failed: 1: [dest.value] cannot be empty;" }
 
 ---
-"The registry is not readable as an index":
+"The legacy registry index is not created":
   - do:
       context_engine.put_ai_index:
         id: customer_support

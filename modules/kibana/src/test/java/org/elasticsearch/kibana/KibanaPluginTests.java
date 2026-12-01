@@ -33,7 +33,6 @@ public class KibanaPluginTests extends ESTestCase {
                 KibanaPlugin.KIBANA_SYSTEM_INDEX_PATTERN,
                 ".reporting-*",
                 ".chat-*",
-                KibanaPlugin.CONTEXT_ENGINE_SYSTEM_INDEX_PATTERN,
                 KibanaPlugin.WORKFLOWS_SYSTEM_INDEX_PATTERN,
                 ".apm-agent-configuration*",
                 ".apm-custom-link*"
@@ -64,14 +63,6 @@ public class KibanaPluginTests extends ESTestCase {
         assertFalse(indexDescriptors.stream().anyMatch(d -> d.matchesIndexPattern(".kibana-notifications")));
         assertFalse(indexDescriptors.stream().anyMatch(d -> d.matchesIndexPattern(".context-engine-session-events")));
         assertFalse(indexDescriptors.stream().anyMatch(d -> d.matchesIndexPattern(".context-engine-session-memory")));
-    }
-
-    public void testContextEngineSystemIndexDescriptorStillCoversOtherContextEngineIndices() {
-        assertFalse(KibanaPlugin.CONTEXT_ENGINE_INDEX_DESCRIPTOR.matchesIndexPattern(".context-engine-ai-indices"));
-        assertFalse(KibanaPlugin.CONTEXT_ENGINE_INDEX_DESCRIPTOR.matchesIndexPattern(".context-engine-ai-indices-1"));
-        assertTrue(KibanaPlugin.CONTEXT_ENGINE_INDEX_DESCRIPTOR.matchesIndexPattern(".context-engine-improvements"));
-        assertFalse(KibanaPlugin.CONTEXT_ENGINE_INDEX_DESCRIPTOR.matchesIndexPattern(".context-engine-session-memory"));
-        assertFalse(KibanaPlugin.CONTEXT_ENGINE_INDEX_DESCRIPTOR.matchesIndexPattern(".context-engine-session-events"));
     }
 
     /** Kibana writes these fields and nothing in Elasticsearch reads them, so only this test would catch a change that drops one. */

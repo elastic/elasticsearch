@@ -133,9 +133,9 @@ class KibanaOwnedReservedRoleDescriptors {
                     .privileges("all")
                     .allowRestrictedIndices(true)
                     .build(),
-                // Context Engine system indices defined in KibanaPlugin
+                // Context Engine session data streams defined in KibanaPlugin
                 RoleDescriptor.IndicesPrivileges.builder()
-                    .indices(".context-engine-*")
+                    .indices(".context-engine-session-events*", ".context-engine-session-memory*")
                     .privileges("read", "write", "manage")
                     .allowRestrictedIndices(true)
                     .build(),

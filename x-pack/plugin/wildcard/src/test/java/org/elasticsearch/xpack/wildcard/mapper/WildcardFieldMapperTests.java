@@ -54,11 +54,8 @@ import org.apache.lucene.util.IntsRef;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
-<<<<<<< HEAD
 import org.apache.lucene.util.automaton.ByteRunnable;
-=======
 import org.apache.lucene.util.automaton.FiniteStringsIterator;
->>>>>>> aa576674c5af7cf307ead7173cbfd14b93ac67c0
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.action.index.IndexRequest;
@@ -640,7 +637,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         List<Query> termSets = new ArrayList<>();
         ((BinaryDvConfirmedQuery) withinLimit).getApproximationQuery().visit(new QueryVisitor() {
             @Override
-            public void consumeTermsMatching(Query query, String field, Supplier<ByteRunAutomaton> automaton) {
+            public void consumeTermsMatching(Query query, String field, Supplier<ByteRunnable> automaton) {
                 termSets.add(query);
             }
 
@@ -792,7 +789,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             }
 
             @Override
-            public void consumeTermsMatching(Query q, String field, Supplier<ByteRunAutomaton> automaton) {
+            public void consumeTermsMatching(Query q, String field, Supplier<ByteRunnable> automaton) {
                 count[0]++;
             }
 

@@ -22,7 +22,7 @@ import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
-import org.apache.lucene.util.automaton.ByteRunAutomaton;
+import org.apache.lucene.util.automaton.ByteRunnable;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.benchmark.index.mapper.MapperServiceFactory;
@@ -249,7 +249,7 @@ public class WildcardCaseInsensitiveQueryBenchmark {
             }
 
             @Override
-            public void consumeTermsMatching(Query q, String field, Supplier<ByteRunAutomaton> automaton) {
+            public void consumeTermsMatching(Query q, String field, Supplier<ByteRunnable> automaton) {
                 if (q instanceof TermInSetQuery termInSet) {
                     count[0] += termInSet.getTermsCount();
                 }

@@ -236,21 +236,12 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             if (reader == null) {
                 continue;
             }
-<<<<<<< HEAD
             reader = reader.unwrapReaderForField(fieldInfo.name);
-            if (reader instanceof ESNextDiskASHVectorsReader ashReader && mergeState.fieldInfos[i].fieldInfo(fieldInfo.name) != null) {
-                AshProjectionMatrix matrix = ashReader.getProjectionMatrix(fieldInfo);
-                if (matrix == null) {
-=======
-            if (reader instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
-                reader = fieldsReader.getFieldReader(fieldInfo.name);
-            }
             // the input segment's own FieldInfo: its field numbers can differ from the merged segment's, e.g. with addIndexes
             FieldInfo inputFieldInfo = mergeState.fieldInfos[i].fieldInfo(fieldInfo.name);
             if (reader instanceof ESNextDiskASHVectorsReader ashReader && inputFieldInfo != null) {
                 AshProjectionMatrix.Header header = ashReader.getProjectionMatrixHeader(inputFieldInfo);
                 if (header == null) {
->>>>>>> aa576674c5af7cf307ead7173cbfd14b93ac67c0
                     continue;
                 }
                 int size = 0;

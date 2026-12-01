@@ -21,7 +21,6 @@ import org.apache.lucene.util.DocIdSetBuilder;
 import org.elasticsearch.lucene.search.cost.FixedBitSetCost;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.function.LongConsumer;
 
 /**
@@ -128,10 +127,6 @@ final class ExecutionBreakerWeight extends FilterWeight {
     private static Class<? extends DocIdSetIterator> intArrayIteratorClass() {
         final DocIdSetBuilder builder = new DocIdSetBuilder(1 << 7);
         builder.grow(1).add(0);
-        try {
-            return builder.build().iterator().getClass();
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        return builder.build().iterator().getClass();
     }
 }

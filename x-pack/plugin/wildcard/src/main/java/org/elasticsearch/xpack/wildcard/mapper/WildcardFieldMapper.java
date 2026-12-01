@@ -141,7 +141,7 @@ public class WildcardFieldMapper extends FieldMapper {
 
     // Lucene folds Unicode case for the deprecated ASCII flag too, so a query using it needs the same approximation
     @SuppressWarnings("deprecation")
-    private static final int CASE_INSENSITIVE_MATCH_FLAGS = RegExp.CASE_INSENSITIVE | RegExp.ASCII_CASE_INSENSITIVE;
+    private static final int CASE_INSENSITIVE_MATCH_FLAGS = RegExp.CASE_INSENSITIVE;
     private static final int WILDCARD_TERMS_EXPANSION_LIMIT = 16;
     public static final int NGRAM_SIZE = 3;
 

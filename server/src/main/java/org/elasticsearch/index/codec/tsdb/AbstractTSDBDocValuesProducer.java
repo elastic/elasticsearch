@@ -2157,9 +2157,6 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
     }
 
     @Override
-<<<<<<< HEAD
-    public DocValuesSkipper getSkipper(FieldInfo field) {
-=======
     public boolean visitDiskUsage(FieldInfo field, Visitor visitor) {
         final long metadataLength = switch (field.getDocValuesType()) {
             case NUMERIC -> {
@@ -2258,8 +2255,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
     }
 
     @Override
-    public DocValuesSkipper getSkipper(FieldInfo field) throws IOException {
->>>>>>> aa576674c5af7cf307ead7173cbfd14b93ac67c0
+    public DocValuesSkipper getSkipper(FieldInfo field) {
         final DocValuesSkipperEntry entry = skippers.get(field.number);
 
         return new DocValuesSkipper() {

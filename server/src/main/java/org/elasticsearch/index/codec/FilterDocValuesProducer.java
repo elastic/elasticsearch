@@ -63,18 +63,13 @@ public abstract class FilterDocValuesProducer extends DocValuesProducer implemen
     }
 
     @Override
-<<<<<<< HEAD
-    public void checkIntegrity(MergePolicy.OneMerge merge) throws IOException {
-        in.checkIntegrity(merge);
-=======
     public boolean visitDiskUsage(FieldInfo field, Visitor visitor) throws IOException {
         return in instanceof DocValuesDiskUsage diskUsage && diskUsage.visitDiskUsage(field, visitor);
     }
 
     @Override
-    public void checkIntegrity() throws IOException {
-        in.checkIntegrity();
->>>>>>> aa576674c5af7cf307ead7173cbfd14b93ac67c0
+    public void checkIntegrity(MergePolicy.OneMerge merge) throws IOException {
+        in.checkIntegrity(merge);
     }
 
     @Override

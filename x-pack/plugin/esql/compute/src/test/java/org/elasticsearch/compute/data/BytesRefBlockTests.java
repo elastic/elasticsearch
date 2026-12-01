@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.function.Supplier;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 
@@ -376,6 +377,17 @@ public class BytesRefBlockTests extends BlockTestCase<BytesRefBlock, BytesRefBlo
         expectThrows(CircuitBreakingException.class, () -> limited.newConstantBytesRefVector(cursor, 1));
         assertThat(cursor.remaining(), equalTo(data.length));
         assertThat(limited.breaker().getUsed(), equalTo(0L));
+    }
+
+    /**
+     * The array header plus a length this large does not fit in an {@code int}.
+     * The estimate must still be larger than the value.
+     */
+    public void testConstantVectorEstimateForHugeLength() {
+        int length = Integer.MAX_VALUE - between(0, 7);
+        // No length exceeds this threshold, so the overestimate factor is not applied.
+        long estimate = ConstantBytesRefVector.ramBytesEstimated(length, Long.MAX_VALUE, 1.0);
+        assertThat(estimate, greaterThan((long) length));
     }
 
     public void testAppendBytesReferenceThroughBlockLoader() {

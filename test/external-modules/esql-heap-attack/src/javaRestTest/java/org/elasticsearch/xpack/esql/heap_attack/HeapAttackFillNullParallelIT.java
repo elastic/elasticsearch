@@ -23,14 +23,20 @@ import org.elasticsearch.core.TimeValue;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.StringJoiner;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.common.xcontent.support.XContentMapValues.extractValue;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.nullValue;
 
 /**
  * Manual benchmark, run with {@code -Dtests.heap_attack.fillnull.parallel=true}: measures the memory footprint of several
@@ -39,10 +45,14 @@ import static org.elasticsearch.common.xcontent.support.XContentMapValues.extrac
  * across parallel queries and push a node over the edge at the proposed 1000-column cap.
  * <p>
  * For each concurrency K it runs a sustained burst: K threads issue the query back-to-back for a fixed window while a sampler
- * records the peak request-breaker size and peak heap across all nodes. The breaker peak is the memory the engine tracks; the
- * gap {@code heap_peak - breaker_peak} is a proxy for everything it does not, including the block-array copies. Comparing that
- * gap for {@code fillnull} against the {@code baseline} (same query without {@code FILLNULL}) isolates FILLNULL's untracked
- * footprint, since the JVM's steady-state heap and the tracked block data are common to both.
+ * records the heap and the request-breaker size of every node. The breaker is the memory the engine tracks; the gap
+ * {@code heap - breaker}, taken for one node in one sample, is a proxy for everything it does not, including the block-array
+ * copies. Its peak and median over the burst are reported. Comparing them for {@code fillnull} against the {@code baseline}
+ * (same query without {@code FILLNULL}) isolates FILLNULL's untracked footprint, since the JVM's steady-state heap and the
+ * tracked block data are common to both. The gap includes garbage that has not been collected yet, so it is an upper bound.
+ * <p>
+ * A burst fails when a query fails for a reason other than a tripped breaker, when no query completes, or when a node stops
+ * reporting, because its numbers would then not measure what they claim to.
  * <p>
  * A sustained burst is used rather than one shot because a single 1000-column query finishes in ~100ms, far quicker than any
  * node-stats sampler can reliably catch its peak; keeping K queries in flight for a few seconds gives a stable peak and models
@@ -92,16 +102,20 @@ public class HeapAttackFillNullParallelIT extends HeapAttackFillNullTestCase {
 
     /**
      * Runs {@code concurrency} threads issuing {@code body} back-to-back for {@code durationMillis}, under a node sampler, and
-     * logs one {@code FILLNULL_PARALLEL} line with the peak heap and breaker observed during the window.
+     * logs one {@code FILLNULL_PARALLEL} line with the heap and breaker observed during the window. The window starts when the
+     * workers are released, after the threads and the sampler are up.
      */
     private void burst(Shape shape, int fields, int docs, int concurrency, long durationMillis, String variant, String body)
         throws Exception {
         CountDownLatch ready = new CountDownLatch(concurrency);
         CountDownLatch start = new CountDownLatch(1);
         AtomicLong completed = new AtomicLong();
-        AtomicLong failed = new AtomicLong();
+        AtomicLong breakerTrips = new AtomicLong();
+        AtomicLong errors = new AtomicLong();
+        AtomicReference<Exception> firstError = new AtomicReference<>();
+        AtomicBoolean cancelled = new AtomicBoolean();
+        AtomicLong deadline = new AtomicLong();
         List<Thread> threads = new ArrayList<>(concurrency);
-        long deadline = System.nanoTime() + durationMillis * 1_000_000;
 
         for (int i = 0; i < concurrency; i++) {
             Thread thread = new Thread(() -> {
@@ -112,15 +126,22 @@ public class HeapAttackFillNullParallelIT extends HeapAttackFillNullTestCase {
                     Thread.currentThread().interrupt();
                     return;
                 }
-                while (System.nanoTime() < deadline) {
+                while (cancelled.get() == false && System.nanoTime() < deadline.get()) {
                     try {
                         performQuery(body);
                         completed.incrementAndGet();
                     } catch (ResponseException e) {
-                        // a tripped breaker is an expected outcome under load, not a harness error - count it and keep going
-                        failed.incrementAndGet();
+                        if (isBreakerTrip(e)) {
+                            // a tripped breaker is an expected outcome under load: count it and keep going
+                            breakerTrips.incrementAndGet();
+                        } else {
+                            errors.incrementAndGet();
+                            firstError.compareAndSet(null, e);
+                            logger.warn("parallel [{}] query failed", variant, e);
+                        }
                     } catch (IOException e) {
-                        failed.incrementAndGet();
+                        errors.incrementAndGet();
+                        firstError.compareAndSet(null, e);
                         logger.warn("parallel [{}] query io error", variant, e);
                     }
                 }
@@ -130,32 +151,65 @@ public class HeapAttackFillNullParallelIT extends HeapAttackFillNullTestCase {
         }
 
         Map<String, Object> metrics = new LinkedHashMap<>();
+        boolean released = false;
         try (Sampler sampler = new Sampler()) {
             ready.await();
             long wallStart = System.nanoTime();
+            deadline.set(wallStart + durationMillis * 1_000_000);
+            released = true;
             start.countDown();
             for (Thread thread : threads) {
                 thread.join();
             }
             long wallMillis = (System.nanoTime() - wallStart) / 1_000_000;
             sampler.stop();
-            long heapPeakMb = sampler.maxHeapBytes / (1024 * 1024);
-            long breakerPeakMb = sampler.maxBreakerBytes / (1024 * 1024);
             metrics.put("wall_ms", wallMillis);
             metrics.put("completed", completed.get());
-            metrics.put("failed", failed.get());
-            metrics.put("heap_peak_mb", heapPeakMb);
-            metrics.put("breaker_peak_mb", breakerPeakMb);
-            metrics.put("heap_minus_breaker_mb", heapPeakMb - breakerPeakMb);
+            metrics.put("breaker_trips", breakerTrips.get());
+            metrics.put("errors", errors.get());
+            metrics.put("heap_peak_mb", sampler.maxHeapBytes / (1024 * 1024));
+            metrics.put("breaker_peak_mb", sampler.maxBreakerBytes / (1024 * 1024));
+            metrics.put("heap_minus_breaker_peak_mb", sampler.maxResidualBytes / (1024 * 1024));
+            metrics.put("heap_minus_breaker_median_mb", sampler.medianResidualBytes() / (1024 * 1024));
             metrics.put("gc_ms", sampler.gcMillisAfter - sampler.gcMillisBefore);
+            metrics.put("incomplete_samples", sampler.incompleteSamples);
             if (sampler.failure != null) {
                 metrics.put("sampler_error", sampler.failure.getClass().getSimpleName());
+            }
+        } finally {
+            // Also when the sampler could not start: the workers that are waiting at the gate are released only to give up.
+            if (released == false) {
+                cancelled.set(true);
+                start.countDown();
+            }
+            for (Thread thread : threads) {
+                thread.join();
             }
         }
         StringJoiner line = new StringJoiner(" ");
         line.add("shape=" + shape).add("fields=" + fields).add("docs=" + docs).add("concurrency=" + concurrency).add("variant=" + variant);
         metrics.forEach((k, v) -> line.add(k + "=" + v));
         logger.info("FILLNULL_PARALLEL {}", line);
+
+        // The line is logged first, so the numbers stay visible, but a burst that did not measure what it claims fails the test.
+        if (errors.get() > 0) {
+            throw new AssertionError("[" + variant + "] a query failed for a reason other than the breaker", firstError.get());
+        }
+        assertThat("[" + variant + "] no query completed", completed.get(), greaterThan(0L));
+        assertThat("[" + variant + "] a node stopped reporting while the burst ran", metrics.get("incomplete_samples"), equalTo(0L));
+        assertThat("[" + variant + "] the sampler failed", metrics.get("sampler_error"), nullValue());
+    }
+
+    /** Whether the failure is the request breaker rejecting the query, which a burst under memory pressure is expected to see. */
+    private static boolean isBreakerTrip(ResponseException e) {
+        if (e.getResponse().getStatusLine().getStatusCode() != 429) {
+            return false;
+        }
+        try {
+            return EntityUtils.toString(e.getResponse().getEntity()).contains("circuit_breaking_exception");
+        } catch (IOException | RuntimeException ignored) {
+            return false;
+        }
     }
 
     /**
@@ -181,22 +235,30 @@ public class HeapAttackFillNullParallelIT extends HeapAttackFillNullTestCase {
         return value instanceof Number n ? n.longValue() : 0;
     }
 
-    /** Samples request-breaker and heap usage on every node while a burst runs; breakers expose no peak of their own. */
+    /**
+     * Samples request-breaker and heap usage on every node while a burst runs; breakers expose no peak of their own. The gap
+     * between the heap and the breaker is taken for one node in one sample, then maximized, so it cannot mix two nodes or two moments.
+     */
     private final class Sampler implements AutoCloseable {
         private static final String STATS = "/_nodes/stats/jvm,breaker";
-        private static final String STATS_FILTER =
-            "nodes.*.jvm.mem.heap_used_in_bytes,nodes.*.jvm.gc.collectors.*.collection_time_in_millis,"
-                + "nodes.*.breakers.request.estimated_size_in_bytes";
+        private static final String STATS_FILTER = "_nodes.total,_nodes.failed,"
+            + "nodes.*.jvm.mem.heap_used_in_bytes,nodes.*.jvm.gc.collectors.*.collection_time_in_millis,"
+            + "nodes.*.breakers.request.estimated_size_in_bytes";
 
         private final Thread thread;
         private volatile boolean stopped;
         private volatile long maxHeapBytes;
         private volatile long maxBreakerBytes;
+        private volatile long maxResidualBytes;
+        private volatile long incompleteSamples;
         private volatile Exception failure;
+        private final List<Long> residuals = Collections.synchronizedList(new ArrayList<>());
+        private final long expectedNodes;
         private final long gcMillisBefore;
         private long gcMillisAfter;
 
         Sampler() throws IOException {
+            expectedNodes = getClusterHosts().size();
             gcMillisBefore = sample();
             thread = new Thread(() -> {
                 while (stopped == false) {
@@ -219,17 +281,35 @@ public class HeapAttackFillNullParallelIT extends HeapAttackFillNullTestCase {
             gcMillisAfter = sample();
         }
 
+        long medianResidualBytes() {
+            List<Long> sorted;
+            synchronized (residuals) {
+                sorted = new ArrayList<>(residuals);
+            }
+            Collections.sort(sorted);
+            return sorted.isEmpty() ? 0 : sorted.get(sorted.size() / 2);
+        }
+
         /** Records one sample and returns the total GC time across all nodes and collectors. */
         @SuppressWarnings("unchecked")
         private synchronized long sample() throws IOException {
             Request request = new Request("GET", STATS);
             request.addParameter("filter_path", STATS_FILTER);
-            Map<String, Object> nodes = (Map<String, Object>) responseAsMap(adminClient().performRequest(request)).get("nodes");
+            Map<String, Object> response = responseAsMap(adminClient().performRequest(request));
+            Map<String, Object> nodes = (Map<String, Object>) response.get("nodes");
+            // A node that does not report, or that fails to answer the stats request, is the one under the most pressure.
+            if (nodes.size() != expectedNodes || number(extractValue(response, "_nodes", "failed")) > 0) {
+                incompleteSamples++;
+            }
             long gcMillis = 0;
             for (Object node : nodes.values()) {
                 Map<?, ?> stats = (Map<?, ?>) node;
-                maxHeapBytes = Math.max(maxHeapBytes, number(extractValue(stats, "jvm", "mem", "heap_used_in_bytes")));
-                maxBreakerBytes = Math.max(maxBreakerBytes, number(extractValue(stats, "breakers", "request", "estimated_size_in_bytes")));
+                long heap = number(extractValue(stats, "jvm", "mem", "heap_used_in_bytes"));
+                long breaker = number(extractValue(stats, "breakers", "request", "estimated_size_in_bytes"));
+                maxHeapBytes = Math.max(maxHeapBytes, heap);
+                maxBreakerBytes = Math.max(maxBreakerBytes, breaker);
+                maxResidualBytes = Math.max(maxResidualBytes, heap - breaker);
+                residuals.add(heap - breaker);
                 if (extractValue(stats, "jvm", "gc", "collectors") instanceof Map<?, ?> collectors) {
                     for (Object collector : collectors.values()) {
                         gcMillis += number(((Map<?, ?>) collector).get("collection_time_in_millis"));

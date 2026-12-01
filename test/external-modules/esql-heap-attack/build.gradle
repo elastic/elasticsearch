@@ -69,11 +69,18 @@ tasks.named('javaRestTest') {
   // inside the test JVM before pushing them into the in-memory S3 fixture.
   maxHeapSize = '4G'
   // HeapAttackFillNullSweepIT is a manual benchmark; excluding it avoids starting a cluster only to skip it.
-  if (providers.systemProperty('tests.heap_attack.fillnull.sweep').getOrElse('false') != 'true') {
+  def runsSweep = providers.systemProperty('tests.heap_attack.fillnull.sweep').getOrElse('false') == 'true'
+  if (runsSweep == false) {
     exclude '**/HeapAttackFillNullSweepIT.class'
   }
   // HeapAttackFillNullParallelIT is a manual benchmark; excluding it avoids starting a cluster only to skip it.
-  if (providers.systemProperty('tests.heap_attack.fillnull.parallel').getOrElse('false') != 'true') {
+  def runsParallel = providers.systemProperty('tests.heap_attack.fillnull.parallel').getOrElse('false') == 'true'
+  if (runsParallel == false) {
     exclude '**/HeapAttackFillNullParallelIT.class'
+  }
+  if (runsSweep || runsParallel) {
+    // A benchmark takes a fresh measurement of a live cluster, so a rerun with the same inputs must not reuse an earlier result.
+    outputs.upToDateWhen { false }
+    outputs.cacheIf { false }
   }
 }

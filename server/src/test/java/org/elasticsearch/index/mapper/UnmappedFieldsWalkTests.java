@@ -187,6 +187,23 @@ public class UnmappedFieldsWalkTests extends MapperServiceTestCase {
             {"rngx":6}"""));
     }
 
+    public void testScalarsAndArraysOfFieldsThatTakeObjects() throws IOException {
+        // A scalar is left out when the field it is the value of is mapped, also if the type of that field takes an object as its value,
+        // and so is an array of values or of objects. A dotted key below such a field is not an unmapped field either.
+        assertThat(walk("""
+            { "pt": "41.12,-71.34", "u": 1 }"""), equalTo("""
+            {"u":1}"""));
+        assertThat(walk("""
+            { "pt": [ -71.34, 41.12 ], "u": 1 }"""), equalTo("""
+            {"u":1}"""));
+        assertThat(walk("""
+            { "pt": [ { "lat": 1, "lon": 2 }, { "lat": 3, "lon": 4 } ], "u": 1 }"""), equalTo("""
+            {"u":1}"""));
+        assertThat(walk("""
+            { "rng": 5, "flat": "x", "flat.k": 6, "pt.lat": 7, "ptx": "y" }"""), equalTo("""
+            {"ptx":"y"}"""));
+    }
+
     public void testObjects() throws IOException {
         assertThat(walk("""
             { "obj": { "kw": "m", "other": 1, "deeper": { "kw": 2 } }, "obj.kw": "m2", "obj.x": 3 }"""), equalTo("""

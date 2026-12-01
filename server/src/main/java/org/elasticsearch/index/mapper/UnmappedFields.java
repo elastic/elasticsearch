@@ -315,6 +315,27 @@ public final class UnmappedFields {
     }
 
     /**
+     * Like {@link #skipped(String, String)} for a key found while walking a document, whose path and the token of whose value are
+     * known. This is called for every key of every row, so it reuses the path and spares the lookup of a plain scalar: it has nothing
+     * below it for a field that takes an object to skip, and the lookup of the type of the field, which a value that is read makes
+     * anyway, takes a mapped field out.
+     */
+    private boolean skipped(String prefix, String key, String path, XContentParser.Token token) {
+        assert prefix.isEmpty() || prefix.endsWith(".") : prefix;
+        boolean dotted = false;
+        for (int dot = key.indexOf('.'); dot > 0; dot = key.indexOf('.', dot + 1)) {
+            dotted = true;
+            if (skipped(prefix + key.substring(0, dot))) {
+                return true;
+            }
+        }
+        if (dotted == false && token.isValue()) {
+            return false;
+        }
+        return skipped(path);
+    }
+
+    /**
      * Which of the unmapped fields of a document to read, by path.
      */
     public interface Filter {
@@ -425,7 +446,7 @@ public final class UnmappedFields {
                 XContentParser.Token token = parser.nextToken();
                 String path = prefix.isEmpty() ? key : prefix + key;
                 int reads = reads(token, path);
-                if (reads == 0 || skipped(prefix, key)) {
+                if (reads == 0 || skipped(prefix, key, path, token)) {
                     parser.skipChildren();
                     continue;
                 }

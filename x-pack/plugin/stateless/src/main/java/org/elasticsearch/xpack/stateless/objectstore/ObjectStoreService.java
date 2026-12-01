@@ -976,7 +976,11 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
     ) {
         assert assertContainerOfBlob(blobContainer, blob);
         final long enqueuedAtNanos = threadPool.relativeTimeInNanos();
-        enqueueTask(listener, uploadTaskRunner::enqueueTask, l -> new UploadTask(enqueuedAtNanos, blobContainer, blob, blobAttributes, l));
+        enqueueTask(
+            listener,
+            uploadTaskRunner::enqueueTask,
+            l -> new BlobUploadTask(enqueuedAtNanos, blobContainer, blob, blobAttributes, l)
+        );
     }
 
     private static boolean assertContainerOfBlob(BlobContainer blobContainer, UploadableBlob blob) {
@@ -1888,7 +1892,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
      * Uploads an {@link UploadableBlob}, whatever its kind. The listener is completed successfully only if the upload did not fail, which
      * is critical since completing the listener successfully for a failed write can lead to erroneously deleted files.
      */
-    private class UploadTask extends AbstractRunnable {
+    private class BlobUploadTask extends AbstractRunnable {
         private final long enqueuedAtNanos;
         private final BlobContainer blobContainer;
         private final UploadableBlob blob;
@@ -1896,7 +1900,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         private final ActionListener<UploadTiming> listener;
         private final boolean isDebugEnabled;
 
-        UploadTask(
+        BlobUploadTask(
             long enqueuedAtNanos,
             BlobContainer blobContainer,
             UploadableBlob blob,

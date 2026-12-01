@@ -431,8 +431,7 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
      */
     public String randomlyNullify(String query) {
         return randomBoolean()
-            && testCase.expectedWarnings().isEmpty() // avoid shifting warnings positions in source query
-            && testCase.expectedWarningsRegex().isEmpty() // regexp might also contain line/position
+            && testCase.expectedWarningsHavePositions() == false // avoid shifting warnings positions in source query
             && query.startsWith("SET") == false // avoid conflicts with provided settings
             // a JOIN on a subquery only supports unmapped_fields="default"
             && testCase.requiredCapabilities.contains(JOIN_ON_SUBQUERY.capabilityName()) == false

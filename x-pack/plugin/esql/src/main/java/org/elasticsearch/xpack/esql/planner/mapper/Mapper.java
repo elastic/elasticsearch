@@ -103,6 +103,8 @@ public class Mapper {
     }
 
     public PhysicalPlan map(Versioned<LogicalPlan> versionedPlan) {
+        // Subplans are mapped here too, so this also catches one that never passed the check after analysis.
+        NestedExpand.rejectOverDatasets(versionedPlan.inner());
         // We ignore the version for now, but it's fine to use later for plans that work
         // differently from some version and up.
         return mapInner(versionedPlan.inner());

@@ -20,7 +20,8 @@ import java.util.function.Predicate;
  * as a nested field's objects are child documents of an index's. The schema keeps such a column as one
  * {@link DataType#UNSUPPORTED} attribute, which stays one of the dataset's columns; this says that it is nested and what each
  * element holds. It is found when the schema is discovered and travels in
- * {@link SourceMetadata#sourceMetadata()} under {@link #KEY}, which only this class reads or writes.
+ * {@link SourceMetadata#sourceMetadata()} under {@link #KEY}, which only this class reads or writes. The analyzer binds
+ * {@code NESTED_EXPAND} from it, one column per recorded field.
  *
  * @param columns by dotted path
  */

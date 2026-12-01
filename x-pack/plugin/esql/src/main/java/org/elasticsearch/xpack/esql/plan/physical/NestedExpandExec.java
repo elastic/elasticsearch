@@ -24,7 +24,8 @@ import java.util.Objects;
 import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutputAttributes;
 
 /**
- * Physical form of {@link NestedExpand}: appends one column per child field and repeats each parent once per object.
+ * Physical form of {@link NestedExpand}: appends one column per child field, in place of a dataset's list, and repeats each parent
+ * once per object.
  */
 public final class NestedExpandExec extends UnaryExec {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
@@ -89,7 +90,7 @@ public final class NestedExpandExec extends UnaryExec {
 
     @Override
     public List<Attribute> output() {
-        return mergeOutputAttributes(expanded, child().output());
+        return mergeOutputAttributes(expanded, NestedExpand.withoutReplaced(path, child().output()));
     }
 
     @Override

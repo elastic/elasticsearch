@@ -95,6 +95,7 @@ import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.ExternalMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedColumns;
 import org.elasticsearch.xpack.esql.eql.EqlPageConverter;
 import org.elasticsearch.xpack.esql.expression.NamedExpressions;
 import org.elasticsearch.xpack.esql.expression.Order;
@@ -1901,6 +1902,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (context.minimumVersion().supports(NestedExpand.VERSION) == false) {
                 throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support nested expansion");
             }
+            LogicalPlan overDataset = bindDatasetList(expand, childrenOutput);
+            if (overDataset != null) {
+                return overDataset;
+            }
             String name = target.name();
             String rootName = NestedScopeField.PREFIX + name;
             FieldAttribute root = null;
@@ -1965,6 +1970,71 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 paths.add(relative);
             }
             return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
+        }
+
+        /**
+         * Binds {@code NESTED_EXPAND} to a list of structures of the dataset the rows are read from, or returns {@code null} when
+         * the name is not one, which leaves the answer to the index path. The list stays one of the dataset's columns, so the
+         * command binds to that column as {@code MV_EXPAND} binds to its own, and the list must be in the command's input.
+         */
+        private static LogicalPlan bindDatasetList(NestedExpand expand, List<Attribute> childrenOutput) {
+            ExternalRelation dataset = NestedRowChecks.datasetBelow(expand.child());
+            if (dataset == null) {
+                return null;
+            }
+            NamedExpression target = expand.target();
+            String name = target.name();
+            NestedColumns.NestedColumn list = dataset.metadata().nestedColumns().get(name);
+            if (list == null) {
+                return null;
+            }
+            // A METADATA field of the list's name replaces the list in the relation's own output, so there is no list to bind
+            Set<NameId> own = new HashSet<>();
+            for (Attribute attribute : dataset.output()) {
+                if (attribute.name().equals(name) && attribute.dataType() == DataType.UNSUPPORTED) {
+                    own.add(attribute.id());
+                }
+            }
+            if (own.isEmpty()) {
+                return null;
+            }
+            List<Attribute> columns = childrenOutput.stream().filter(a -> a.synthetic() == false && a.name().equals(name)).toList();
+            if (columns.isEmpty()) {
+                return null;
+            }
+            checkNestedExpandReadsIndexRows(expand.child(), target);
+            // The id proves the column is this dataset's list, not that it comes from this relation: relations of one dataset share ids
+            if (columns.stream().anyMatch(column -> own.contains(column.id()) == false)) {
+                throw nestedExpandError(target, "NESTED_EXPAND cannot use [" + name + "]: a column of that name replaces it here");
+            }
+            if (list.unreadable() != null) {
+                throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + name + "]: " + list.unreadable());
+            }
+            if (list.leaves().isEmpty()) {
+                throw nestedExpandError(target, "nested column [" + name + "] has no fields that can be read");
+            }
+            List<Attribute> expanded = new ArrayList<>();
+            List<String> paths = new ArrayList<>();
+            for (Map.Entry<String, DataType> leaf : list.leaves().entrySet()) {
+                String childName = name + "." + leaf.getKey();
+                if (leaf.getValue() == DataType.UNSUPPORTED) {
+                    throw nestedExpandError(target, "NESTED_EXPAND cannot read [" + childName + "]: its type is not supported");
+                }
+                if (childrenOutput.stream().anyMatch(a -> a.synthetic() == false && a.name().equals(childName))) {
+                    throw nestedExpandError(target, "[" + childName + "] is both a column and a field of nested column [" + name + "]");
+                }
+                int lastDot = childName.lastIndexOf('.');
+                EsField field = new EsField(
+                    childName.substring(lastDot + 1),
+                    leaf.getValue(),
+                    Map.of(),
+                    false,
+                    EsField.TimeSeriesFieldType.NONE
+                );
+                expanded.add(fieldAttribute(expand.source(), childName.substring(0, lastDot), childName, field, false));
+                paths.add(leaf.getKey());
+            }
+            return new NestedExpand(expand.source(), expand.child(), null, name, expanded, paths);
         }
 
         private static boolean inNestedPath(String attributeName, String path) {

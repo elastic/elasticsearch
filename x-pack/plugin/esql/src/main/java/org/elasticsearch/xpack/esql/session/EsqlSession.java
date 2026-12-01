@@ -158,6 +158,7 @@ import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
@@ -780,6 +781,15 @@ public class EsqlSession {
                         EsqlPlugin.externalBlobStorePool()
                     );
                     assert planningCpu.isMeteringCurrentThread() : "analyzed-plan callback reached on an unmetered thread";
+
+                    // Before the analyze-only answer, so that validating a view's body warns about it as well. A throw here does
+                    // not reach the listener on its own.
+                    try {
+                        NestedExpand.rejectOverDatasets(analyzedPlan.inner());
+                    } catch (Exception e) {
+                        listener.onFailure(e);
+                        return;
+                    }
 
                     TransportVersion minimumVersion = analyzedPlan.minimumVersion();
                     analyzedOutput = analyzedPlan.inner().output();

@@ -7,18 +7,21 @@
 
 package org.elasticsearch.xpack.esql.analysis.rules;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 
 /**
- * Questions the commands that read a nested object's child documents, {@code NESTED_EXPAND} and {@code NESTED_ANY}, ask about
- * the plan below them. Child documents belong to a row of the index the query reads, so each question is about whether the rows
- * of the plan still are those.
+ * Questions the commands that read a row's nested children, {@code NESTED_EXPAND} and {@code NESTED_ANY}, ask about the plan below
+ * them. Those children are an index's nested documents or the elements of a dataset's list of structures, and they belong to a row
+ * of the source the query reads, so each question is about which source that is and whether the rows of the plan still are its.
  */
 public final class NestedRowChecks {
     private NestedRowChecks() {}
@@ -58,6 +61,27 @@ public final class NestedRowChecks {
             plan = plan instanceof Join join ? join.left() : plan.children().getFirst();
         }
         return null;
+    }
+
+    /**
+     * The dataset whose rows the rows of {@code input} still are, or {@code null}. A union's or a fork's rows are no one source's,
+     * and a join's are those of its left side.
+     */
+    @Nullable
+    public static ExternalRelation datasetBelow(LogicalPlan input) {
+        LogicalPlan plan = input;
+        while (true) {
+            if (plan instanceof ExternalRelation dataset) {
+                return dataset;
+            }
+            if (plan instanceof Join join) {
+                plan = join.left();
+            } else if (plan instanceof UnaryPlan unary) {
+                plan = unary.child();
+            } else {
+                return null;
+            }
+        }
     }
 
     private static boolean containsAttribute(LogicalPlan plan, NameId id) {

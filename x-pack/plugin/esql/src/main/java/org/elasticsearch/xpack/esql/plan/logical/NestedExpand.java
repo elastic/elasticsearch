@@ -12,12 +12,16 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.VerificationException;
+import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
+import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
@@ -30,9 +34,10 @@ import java.util.Objects;
 import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutputAttributes;
 
 /**
- * Turns each parent row into one row per object of a mapped nested field, repeating the parent columns. A parent
- * without objects keeps one row with null child columns, as {@code MV_EXPAND} does. The parser only knows the field
- * name; analysis binds the nested path and one column per child field.
+ * Turns each parent row into one row per object of a mapped nested field, or per element of a dataset's list of structures,
+ * repeating the parent columns. A parent without objects keeps one row with null child columns, as {@code MV_EXPAND} does. The
+ * parser only knows the field name; analysis binds the nested path and one column per child field, from the index mapping or from
+ * the dataset's {@code NestedColumns} record. A dataset's list is one of its columns, which the child columns replace.
  */
 public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPreserving {
     public static final TransportVersion VERSION = TransportVersion.fromName("esql_nested_expand");
@@ -155,7 +160,7 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
     public List<Attribute> output() {
         if (output == null) {
             List<Attribute> result = new ArrayList<>();
-            for (Attribute attribute : child().output()) {
+            for (Attribute attribute : withoutReplaced(path, child().output())) {
                 // The expanded collection's child fields leave the private nested schema as ordinary columns. Other
                 // collections keep theirs, so a later NESTED_EXPAND can expand them.
                 if (expandedScope(attribute) == false) {
@@ -165,6 +170,43 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
             output = mergeOutputAttributes(expanded, result);
         }
         return output;
+    }
+
+    /**
+     * {@code childOutput} without the column an expansion of {@code path} replaces: a dataset's list of structures is one of its
+     * columns, and the element columns stand in for it, as {@code MV_EXPAND}'s output stands in for its input. Every such column
+     * goes, as a relation may repeat a name. Only an {@code UNSUPPORTED} column is one: the index path can hold a visible column
+     * of that name too, which {@code unmapped_fields="nullify"} adds below a bound expansion, and it must stay. Analysis has
+     * checked that the {@code UNSUPPORTED} column of this name is the dataset's list.
+     */
+    public static List<Attribute> withoutReplaced(@Nullable String path, List<Attribute> childOutput) {
+        if (path == null) {
+            return childOutput;
+        }
+        List<Attribute> kept = new ArrayList<>(childOutput.size());
+        for (Attribute attribute : childOutput) {
+            if (attribute.synthetic() || attribute.dataType() != DataType.UNSUPPORTED || attribute.name().equals(path) == false) {
+                kept.add(attribute);
+            }
+        }
+        return kept.size() == childOutput.size() ? childOutput : kept;
+    }
+
+    /**
+     * Fails a plan that expands a dataset's list of structures, which analysis binds and nothing can run yet. It runs right after
+     * analysis: later, optimization may have dropped the command, and a subquery may have run already.
+     */
+    public static void rejectOverDatasets(LogicalPlan plan) {
+        plan.forEachDown(NestedExpand.class, expand -> {
+            if (expand.bound() && readsDatasetList(expand)) {
+                throw new VerificationException(List.of(Failure.fail(expand, "NESTED_EXPAND is not yet supported over datasets")));
+            }
+        });
+    }
+
+    private static boolean readsDatasetList(NestedExpand expand) {
+        ExternalRelation dataset = NestedRowChecks.datasetBelow(expand.child());
+        return dataset != null && dataset.metadata().nestedColumns().get(expand.path()) != null;
     }
 
     private boolean expandedScope(Attribute attribute) {

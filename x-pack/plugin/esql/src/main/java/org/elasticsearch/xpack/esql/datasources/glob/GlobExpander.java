@@ -3536,6 +3536,15 @@ public final class GlobExpander {
     }
 
     /**
+     * Whether the Hive value filter may bind any hinted column on {@code glob}: a walkable glob, or one with a bare
+     * {@code *} directory level, which matches {@code key=value} folders without naming their key. The filter and
+     * the listing-cache identity both ask this, so they agree on this shape.
+     */
+    private static boolean hiveValueFilterGlob(String glob) {
+        return walkableGlob(glob) || glob.startsWith("*/") || glob.contains("/*/");
+    }
+
+    /**
      * Whether {@code glob} names a Hive {@code key=} folder anywhere — a leading {@code key=*}, a later
      * {@code month=*}, or a globbed value such as {@code region=*-x}. Broader than {@link #walkableGlob}: the walk
      * still needs a leading {@code key=*} or {@code **}, but the flat value filter can bind any of these segments.
@@ -4168,7 +4177,8 @@ public final class GlobExpander {
      * Everything about a query that determines which files a {@code path} lists: the resolved
      * {@link PartitionConfig} (strategy AND path template), the effective (post-rewrite) glob pattern, the
      * {@code _file.*} metadata filters, the partition hints when the effective pattern is walk-eligible or a rewrite
-     * left the original pattern walk-eligible (see {@link PartitionPruningWalk}), the resolved
+     * left the original pattern walk-eligible (see {@link PartitionPruningWalk}; a bare {@code *} directory level
+     * counts, see {@link #hiveValueFilterGlob}), the resolved
      * {@link ExclusionConfig}, the resolved {@link FileOrderConfig}, and the {@link ListingExtents} the caller
      * asked for - a bounded ask and an unbounded one over the same pattern are different values, so they are
      * different addresses.
@@ -4224,7 +4234,8 @@ public final class GlobExpander {
                 // spellings such as 2.5 and narrow the detected type). A typed equality does not either: printing
                 // 6 would miss month=06, printing 6.0 would miss price=6.00, printing true would miss TRUE. A
                 // multi-value hint does not rewrite either. All of these change which files the listing keeps, so
-                // they join the identity: the walk's hints on a walkable pattern, every partition hint while
+                // they join the identity: the walk's hints on a walkable pattern, the Hive value filter's on a
+                // pattern with a bare * level ({@link #hiveValueFilterGlob}), every partition hint while
                 // {@link #templateValueFilter} holds (fixed-depth TEMPLATE walks; globstar TEMPLATE still only
                 // value-filters), the hints a rewritten walkable original may apply on retry, and the flat
                 // post-filter hints on any other pattern. Do not drop the templateValueFilter term: globstar
@@ -4290,8 +4301,9 @@ public final class GlobExpander {
 
     /**
      * Whether any glob of {@code effectivePattern} (the lone post-rewrite pattern, or a comma segment of it) has the
-     * shape and strategy the walk acts on. Ignores whether the walk would actually prune — the identity only needs
-     * to be at least as fine-grained as the listing decision it names.
+     * shape and strategy the walk, or the Hive value filter on a bare {@code *} level, acts on. Ignores whether
+     * either would actually prune — the identity only needs to be at least as fine-grained as the listing decision
+     * it names.
      */
     private static boolean walkShapeEligible(String effectivePattern, PartitionConfig partitionConfig) {
         if (walkableStrategy(partitionConfig) == false && templateValueFilter(partitionConfig) == false) {
@@ -4304,7 +4316,7 @@ public final class GlobExpander {
                 if (storagePath.isPattern() == false) {
                     continue;
                 }
-                if (walkableStrategy(partitionConfig) && walkableGlob(storagePath.globPart())) {
+                if (walkableStrategy(partitionConfig) && hiveValueFilterGlob(storagePath.globPart())) {
                     return true;
                 }
                 if (walkableTemplate(storagePath.patternPrefix(), storagePath.globPart(), partitionConfig)) {
@@ -4340,8 +4352,9 @@ public final class GlobExpander {
      * A string that identifies the listing a given set of hints produces for a given path: equal discriminators
      * guarantee equal listings, so it is safe to key the listing cache on it. See {@link ListingIdentity} for the
      * inputs and why they are exhaustive; hints that reach none of them leave the discriminator untouched, so an
-     * incidentally-filtered query still shares the un-filtered entry. On a walk-eligible pattern, and on a rewritten
-     * pattern whose original glob is walk-eligible, every non-{@code _file.*} hint joins the key — pre-resolution
+     * incidentally-filtered query still shares the un-filtered entry. On a walk-eligible pattern, on one with a bare
+     * {@code *} directory level under a Hive strategy, and on a rewritten pattern whose original glob is either,
+     * every non-{@code _file.*} hint joins the key — pre-resolution
      * nothing can tell a partition column from a data column, so over-inclusion (safe fragmentation) is the only
      * sound reading. The exclusion settings resolve from
      * {@code config} via {@link ExclusionConfig#fromConfig}. File order resolves via {@link FileOrderConfig#forListing}.
@@ -4937,9 +4950,9 @@ public final class GlobExpander {
 
     /**
      * Hints the flat listing applies after listObjects, without rewriting the glob. The listing-cache identity
-     * keys the same set on a pattern the walk does not already key: a filtered query must not share an unfiltered
-     * entry. Integer and boolean equalities join the closed-range and non-integral-equality set: they no longer
-     * splice {@code key=*}, and a non-walkable keyed glob has no walk to apply them.
+     * keys the same set on a pattern that does not already key every partition hint: a filtered query must not
+     * share an unfiltered entry. Integer and boolean equalities join the closed-range and non-integral-equality
+     * set: they no longer splice {@code key=*}, and a non-walkable keyed glob has no walk to apply them.
      */
     private static List<PartitionFilterHint> folderPostFilterHints(
         @Nullable List<PartitionFilterHint> hints,
@@ -5036,18 +5049,18 @@ public final class GlobExpander {
             PartitionConfig config,
             @Nullable FolderRangePredicate folderRange
         ) {
-            boolean walkableHive = walkableGlob(glob) && walkableStrategy(config);
-            boolean template = walkableHive == false && templateValueFilter(config);
+            boolean hiveAnyColumn = walkableStrategy(config) && hiveValueFilterGlob(glob);
+            boolean template = hiveAnyColumn == false && templateValueFilter(config);
             boolean matchHiveFolders;
             List<PartitionFilterHint> pruning;
-            if (walkableHive) {
+            if (hiveAnyColumn) {
                 matchHiveFolders = true;
                 pruning = partitionPruningHints(hints);
             } else if (template) {
                 matchHiveFolders = false;
                 pruning = partitionPruningHints(hints);
             } else if (walkableStrategy(config) && hiveKeyedGlob(glob)) {
-                // Non-walkable keyed glob (data/*/month=* or region=*-x/month=*). The walk is off, so the
+                // Keyed glob with no bare * level (region=*-x/month=*). The walk is off, so the
                 // in-loop filter uses the same hint set the post-filter and cache identity keep.
                 matchHiveFolders = true;
                 pruning = folderPostFilterHints(hints, config, glob);

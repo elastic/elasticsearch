@@ -727,6 +727,20 @@ public class ExternalHivePartitionPruningIT extends AbstractExternalDataSourceIT
     }
 
     /**
+     * A glob of bare {@code *} levels names no partition key, but the folders do. The listing must drop the files a
+     * partition filter excludes before they count: with {@code max_discovered_files} at two, counting all eight fails.
+     */
+    public void testBareStarGlobFiltersTheListingBeforeTheCap() throws Exception {
+        String dataset = registerTree("csv_bare_star", "csv", "/*/*/*/*.csv");
+        updateClusterSettings(Settings.builder().put("esql.external.max_discovered_files", 2));
+        try {
+            assertPrune(dataset, "WHERE year == 2025 AND month == 6", TOTAL_FILES, 2, idsWhere((y, m, d) -> y == 2025 && m == 6));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull("esql.external.max_discovered_files"));
+        }
+    }
+
+    /**
      * A branch that pins {@code year} with two spellings of one number still matches the {@code year=2025} folder, as
      * ES|QL compares them numerically. The branch must keep its value in the union, or the listing narrows to 2024 and
      * the 2025 rows are lost.
@@ -1218,12 +1232,19 @@ public class ExternalHivePartitionPruningIT extends AbstractExternalDataSourceIT
         return registerDataset(name, glob, settings);
     }
 
+    /** {@link #registerTree(String, String, String)} behind a recursive glob. */
+    private String registerTree(String name, String format) throws IOException {
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String globSuffix = "/**/*." + format;
+        return registerTree(name, format, globSuffix);
+    }
+
     /**
      * Registers the 8-file {@code year/month/day} Hive tree for the given format ({@code csv} or {@code parquet}),
-     * one single-row file per {@code (year, month, day)} triple, each row's {@code id} = {@link #idFor}. Returns the
-     * registered dataset name.
+     * one single-row file per {@code (year, month, day)} triple, each row's {@code id} = {@link #idFor}, behind
+     * {@code globSuffix} appended to the directory URI. Returns the registered dataset name.
      */
-    private String registerTree(String name, String format) throws IOException {
+    private String registerTree(String name, String format, String globSuffix) throws IOException {
         Path root = createTempDir().resolve(name);
         for (int year : YEARS) {
             for (int month : MONTHS) {
@@ -1232,9 +1253,7 @@ public class ExternalHivePartitionPruningIT extends AbstractExternalDataSourceIT
                 }
             }
         }
-        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
-        String glob = StoragePath.fileUri(root) + "/**/*." + format;
-        return registerDataset(name, glob, Map.of("partition_detection", "hive"));
+        return registerDataset(name, StoragePath.fileUri(root) + globSuffix, Map.of("partition_detection", "hive"));
     }
 
     /**

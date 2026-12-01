@@ -37,22 +37,25 @@ public class ClosedRangeTruncationTests extends ESTestCase {
 
     /**
      * Closed-range (value-filter) rejects do not consume {@code maxFiles}. Ten out-of-range years with
-     * bound 3 drain the whole listing and keep one schema anchor instead of a truncated empty set.
+     * bound 3 drain the whole listing and keep one schema anchor instead of a truncated empty set. A bare
+     * {@code *} level binds {@code year} the same way.
      */
     public void testClosedRangeOnTruncatedListingStaysTruncatedWhenEmpty() throws IOException {
-        FileList result = expandClosedRange("s3://bucket/data/year=*/*.parquet");
-        assertEquals(1, result.fileCount());
-        assertTrue(result.isInferenceAnchor());
-        assertFalse(result.isTruncated());
+        for (String glob : List.of("s3://bucket/data/year=*/*.parquet", "s3://bucket/data/*/*.parquet")) {
+            FileList result = expandClosedRange(glob);
+            assertEquals(1, result.fileCount());
+            assertTrue(result.isInferenceAnchor());
+            assertFalse(result.isTruncated());
+        }
     }
 
     /**
-     * A two-segment wildcard glob does not bind {@code year} in the drain, so the bound fills with
-     * out-of-range files. The closed-range post-filter then drops them. That empty result must stay
-     * truncated so {@code expand} retries instead of caching a complete miss.
+     * A glob with no bare {@code *} level and no {@code key=} segment does not bind {@code year} in the drain,
+     * so the bound fills with out-of-range files. The closed-range post-filter then drops them. That empty
+     * result must stay truncated so {@code expand} retries instead of caching a complete miss.
      */
     public void testClosedRangePostFilterOnTruncatedListingStaysEmpty() throws IOException {
-        FileList result = expandClosedRange("s3://bucket/data/*/*.parquet");
+        FileList result = expandClosedRange("s3://bucket/data/y*/*.parquet");
         assertEquals(0, result.fileCount());
         assertTrue(result.isTruncated());
     }

@@ -94,6 +94,10 @@ public class GlobExpanderTests extends ESTestCase {
 
     /** Detection disabled via the canonical setting. */
     private static final Map<String, Object> HIVE_OFF = Map.of(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "none");
+
+    /** Two bare {@code *} directory levels: matches {@link #wideHiveTree}'s {@code year=/month=} files, naming neither key. */
+    private static final String BARE_STAR_GLOB = "s3://bucket/data/*/*/*.parquet";
+
     private static final Map<String, Object> TEMPLATE_YEAR = Map.of(
         PartitionConfig.CONFIG_PARTITIONING_DETECTION,
         "template",
@@ -1444,7 +1448,7 @@ public class GlobExpanderTests extends ESTestCase {
      * still drops other months, so the hint must join the cache key. A data-column equality must not.
      */
     public void testListingCacheDiscriminatorReflectsIntegerEqualsOnNonWalkableKeyedGlob() {
-        String pattern = "s3://bucket/data/*/month=*/*.parquet";
+        String pattern = "s3://bucket/data/region=*-x/month=*/*.parquet";
         String unhinted = GlobExpander.listingCacheDiscriminator(pattern, null, HIVE_ON);
         var six = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 6));
         var seven = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 7));
@@ -1465,6 +1469,35 @@ public class GlobExpanderTests extends ESTestCase {
             "a hive key absent from the glob cannot narrow this listing",
             unhinted,
             GlobExpander.listingCacheDiscriminator(pattern, flagged, HIVE_ON)
+        );
+    }
+
+    /**
+     * A bare {@code *} level matches {@code key=value} folders without naming the key, so a hint on any column may
+     * narrow the listing and must join the cache key, in a comma list too. Without partition detection nothing narrows.
+     */
+    public void testListingCacheDiscriminatorReflectsHintsOnBareStarGlob() {
+        var six = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 6));
+        var seven = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 7));
+        var user = List.of(hint("user_id", PartitionFilterHintExtractor.Operator.EQUALS, 42));
+        String unhinted = GlobExpander.listingCacheDiscriminator(BARE_STAR_GLOB, null, HIVE_ON);
+        String sixKey = GlobExpander.listingCacheDiscriminator(BARE_STAR_GLOB, six, HIVE_ON);
+        String commaList = "s3://bucket/b/plain.parquet," + BARE_STAR_GLOB;
+
+        assertNotEquals(unhinted, sixKey);
+        assertNotEquals(sixKey, GlobExpander.listingCacheDiscriminator(BARE_STAR_GLOB, seven, HIVE_ON));
+        assertNotEquals(
+            "before the listing a data column cannot be told from a partition folder",
+            unhinted,
+            GlobExpander.listingCacheDiscriminator(BARE_STAR_GLOB, user, HIVE_ON)
+        );
+        assertNotEquals(
+            GlobExpander.listingCacheDiscriminator(commaList, null, HIVE_ON),
+            GlobExpander.listingCacheDiscriminator(commaList, six, HIVE_ON)
+        );
+        assertEquals(
+            GlobExpander.listingCacheDiscriminator(BARE_STAR_GLOB, null, HIVE_OFF),
+            GlobExpander.listingCacheDiscriminator(BARE_STAR_GLOB, six, HIVE_OFF)
         );
     }
 
@@ -2690,7 +2723,7 @@ public class GlobExpanderTests extends ESTestCase {
 
     /**
      * {@code region=*-x} is Hive-keyed but not walkable. Integer {@code month == 6} must still drop
-     * {@code month=07} rather than list every month.
+     * {@code month=07} rather than list every month, and before the cap of 1 counts it.
      */
     public void testNonWalkableGlobbedHiveValueIntegerEqualsKeepsPaddedMonth() throws IOException {
         PrefixAwareStubProvider provider = new PrefixAwareStubProvider(
@@ -2704,7 +2737,7 @@ public class GlobExpanderTests extends ESTestCase {
         );
         var hints = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 6));
 
-        FileList result = GlobExpander.expand("s3://bucket/data/region=*-x/month=*/*.parquet", provider, hints, HIVE_ON, MAX, MAX);
+        FileList result = GlobExpander.expand("s3://bucket/data/region=*-x/month=*/*.parquet", provider, hints, HIVE_ON, 1, MAX);
 
         assertEquals(List.of("s3://bucket/data/region=us-x/month=06/a.parquet"), paths(result));
     }
@@ -2748,6 +2781,52 @@ public class GlobExpanderTests extends ESTestCase {
             () -> GlobExpander.expand("s3://bucket/data/*/month=*/*.parquet", provider, hints, HIVE_ON, 2, MAX)
         );
         assertThat(e.getMessage(), containsString("discovered too many files"));
+    }
+
+    /**
+     * A glob of bare {@code *} levels names no partition key, but the folders do. {@code month == 2} keeps the two
+     * {@code month=02} files of four under a cap of 2, off one flat listing of the prefix.
+     */
+    public void testBareStarGlobIntegerEqualsKeepsMatchingFoldersUnderCap() throws IOException {
+        TreeStubProvider provider = new TreeStubProvider(wideHiveTree(2, 2, 1));
+        var hints = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 2));
+
+        FileList result = GlobExpander.expand(BARE_STAR_GLOB, provider, hints, HIVE_ON, 2, MAX);
+
+        assertEquals(
+            List.of("s3://bucket/data/year=2020/month=02/f0000.parquet", "s3://bucket/data/year=2021/month=02/f0000.parquet"),
+            paths(result)
+        );
+        assertEquals(List.of("s3://bucket/data/"), provider.listedPrefixes);
+        assertEquals("a bare * level does not walk", List.of(), provider.childListedPrefixes);
+    }
+
+    /** The matching partition itself over the cap still throws on a bare {@code *} glob. */
+    public void testBareStarGlobMatchingPartitionOverCapStillThrows() {
+        var hints = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 2));
+
+        var e = expectThrows(
+            IllegalArgumentException.class,
+            () -> GlobExpander.expand(BARE_STAR_GLOB, new TreeStubProvider(wideHiveTree(2, 2, 1)), hints, HIVE_ON, 1, MAX)
+        );
+        assertThat(e.getMessage(), containsString("discovered too many files"));
+    }
+
+    /** No folder matches {@code month == 5}: one inference anchor under a cap of 1, not a cap failure. */
+    public void testBareStarGlobAllPrunedKeepsInferenceAnchor() throws IOException {
+        var hints = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 5));
+        assertAllPrunedBothModes(wideHiveTree(2, 2, 1), BARE_STAR_GLOB, hints, 1);
+    }
+
+    /** A glob match with no {@code month=} folder makes {@code month} file data, so the filter may drop nothing. */
+    public void testBareStarGlobWithStrayKeepsFullListing() throws IOException {
+        List<StorageEntry> tree = new ArrayList<>(wideHiveTree(2, 2, 1));
+        tree.add(entry("s3://bucket/data/year=2020/misc/stray.parquet", 100));
+        var hints = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 2));
+
+        FileList result = GlobExpander.expand(BARE_STAR_GLOB, new TreeStubProvider(tree), hints, HIVE_ON, MAX, MAX);
+
+        assertEquals("a stray file means month is not a partition column", 5, result.fileCount());
     }
 
     /**
@@ -3654,7 +3733,8 @@ public class GlobExpanderTests extends ESTestCase {
             "s3://bucket/data/year=2025/",
             List.of(entry("s3://bucket/data/year=2025/b.parquet", 200), entry("s3://bucket/data/year=2025/.b.crc", 4))
         );
-        String pattern = "s3://bucket/data/year=*/*.parquet";
+        // The second glob names no key; its bare * level still binds the year= folders.
+        List<String> patterns = List.of("s3://bucket/data/year=*/*.parquet", "s3://bucket/data/*/*.parquet");
 
         List<List<PartitionFilterHintExtractor.PartitionFilterHint>> hintSets = List.of(
             List.of(),
@@ -3683,17 +3763,15 @@ public class GlobExpanderTests extends ESTestCase {
         }
 
         Map<String, List<String>> listingByDiscriminator = new HashMap<>();
-        for (var hints : hintSets) {
-            for (Map<String, Object> hive : configs) {
-                String discriminator = GlobExpander.listingCacheDiscriminator(pattern, hints, hive);
-                List<String> files = new ArrayList<>();
-                FileList expanded = GlobExpander.expand(pattern, new PrefixAwareStubProvider(tree), hints, hive, MAX, MAX);
-                for (int i = 0; i < expanded.fileCount(); i++) {
-                    files.add(expanded.path(i).toString());
-                }
-                List<String> previous = listingByDiscriminator.putIfAbsent(discriminator, files);
-                if (previous != null) {
-                    assertEquals("same discriminator must mean the same listing", previous, files);
+        for (String pattern : patterns) {
+            for (var hints : hintSets) {
+                for (Map<String, Object> hive : configs) {
+                    String discriminator = GlobExpander.listingCacheDiscriminator(pattern, hints, hive);
+                    List<String> files = paths(GlobExpander.expand(pattern, new PrefixAwareStubProvider(tree), hints, hive, MAX, MAX));
+                    List<String> previous = listingByDiscriminator.putIfAbsent(discriminator, files);
+                    if (previous != null) {
+                        assertEquals("same discriminator must mean the same listing", previous, files);
+                    }
                 }
             }
         }
@@ -7450,7 +7528,10 @@ public class GlobExpanderTests extends ESTestCase {
         assertEquals(List.of(), result.listingWarnings());
     }
 
-    /** Folder post-filters (closed ranges) apply to the fan-out's listing as they do to the flat one. */
+    /**
+     * Folder post-filters (closed ranges) apply to the fan-out's listing as they do to the flat one. The glob has no
+     * bare {@code *} level and no {@code key=} segment, so no value filter keeps it off the fan-out.
+     */
     public void testFanOutAppliesClosedRangeFolderFilters() throws Exception {
         List<StorageEntry> tree = wideHiveTree(6, 2, 2);
         var hints = List.of(
@@ -7458,12 +7539,30 @@ public class GlobExpanderTests extends ESTestCase {
             hint("year", PartitionFilterHintExtractor.Operator.LESS_THAN_OR_EQUAL, 2023)
         );
 
-        TreeStubProvider provider = assertAsyncMatchesSync("s3://bucket/data/*/*/*.parquet", tree, hints, MAX);
+        TreeStubProvider provider = assertAsyncMatchesSync("s3://bucket/data/y*/m*/*.parquet", tree, hints, MAX);
 
         assertThat("the fan-out must have drained more than one prefix", provider.listedPrefixes.size(), greaterThan(1));
-        FileList result = expandSync("s3://bucket/data/*/*/*.parquet", provider, hints, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
+        FileList result = expandSync("s3://bucket/data/y*/m*/*.parquet", provider, hints, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
         assertThat(result.fileCount(), greaterThan(0));
         assertTrue(paths(result).stream().allMatch(p -> p.contains("/year=2022/") || p.contains("/year=2023/")));
+    }
+
+    /**
+     * The folder drain applies no partition value filter, so a hinted bare {@code *} glob keeps the flat listing. An
+     * unhinted one still fans out.
+     */
+    public void testBareStarValueFilterKeepsTheFlatListingInsteadOfFanningOut() throws Exception {
+        List<StorageEntry> tree = wideHiveTree(4, 2, 2);
+        var hints = List.of(hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 2));
+
+        TreeStubProvider hinted = assertAsyncMatchesSync(BARE_STAR_GLOB, tree, hints, MAX);
+        assertEquals(List.of("s3://bucket/data/"), hinted.listedPrefixes);
+        FileList result = expandSync(BARE_STAR_GLOB, hinted, hints, HIVE_ON, MAX, MAX, MAX, MAX, 4, () -> false);
+        assertEquals(8, result.fileCount());
+        assertTrue("only month=02 may survive", paths(result).stream().allMatch(p -> p.contains("/month=02/")));
+
+        TreeStubProvider unhinted = assertAsyncMatchesSync(BARE_STAR_GLOB, tree, null, MAX);
+        assertThat("an unhinted glob still fans out", unhinted.listedPrefixes.size(), greaterThan(1));
     }
 
     /** {@code _file.modified} literals are parsed once into epoch millis before any file is tested, on the fan-out too. */

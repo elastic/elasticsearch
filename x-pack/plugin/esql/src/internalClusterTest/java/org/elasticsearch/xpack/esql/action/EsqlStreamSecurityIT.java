@@ -250,18 +250,22 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         indexDocs();
         for (String user : List.of(USER_1, USER_2)) {
             AtomicReference<Task> taskAtStart = new AtomicReference<>();
-            String streamId = storeStream(
-                Map.of("Authorization", basicAuthHeaderValue(user, PASSWORD)),
-                started -> taskAtStart.set(StreamQueryTestUtils.taskOfStream(internalCluster(), started.streamId()))
-            );
+            // The owner is read when the stream starts, before the client can have the stream id: the task must hold it by then.
+            AtomicReference<Map<String, String>> ownerAtStart = new AtomicReference<>();
+            String streamId = storeStream(Map.of("Authorization", basicAuthHeaderValue(user, PASSWORD)), started -> {
+                Task task = StreamQueryTestUtils.taskOfStream(internalCluster(), started.streamId());
+                taskAtStart.set(task);
+                ownerAtStart.set(StreamQueryTestUtils.ownerOfTask(task));
+            });
 
             EsqlStreamQueryRequestTask task = as(taskAtStart.get(), EsqlStreamQueryRequestTask.class);
             assertThat(task.streamId().encoded(), equalTo(streamId));
-            assertThat(task.originHeaders(), equalTo(storedHeaders(streamId)));
-            Authentication owner = AuthenticationContextSerializer.decode(task.originHeaders().get(AuthenticationField.AUTHENTICATION_KEY));
+            assertNotNull("the task must hold its owner when the stream starts", ownerAtStart.get());
+            assertThat(ownerAtStart.get(), equalTo(storedHeaders(streamId)));
+            Authentication owner = AuthenticationContextSerializer.decode(ownerAtStart.get().get(AuthenticationField.AUTHENTICATION_KEY));
             assertThat(owner.getEffectiveSubject().getUser().principal(), equalTo(user));
-            assertThat(hasAccess(authenticate(user), task.originHeaders()), equalTo(true));
-            assertThat(hasAccess(authenticate(user.equals(USER_1) ? USER_2 : USER_1), task.originHeaders()), equalTo(false));
+            assertThat(hasAccess(authenticate(user), ownerAtStart.get()), equalTo(true));
+            assertThat(hasAccess(authenticate(user.equals(USER_1) ? USER_2 : USER_1), ownerAtStart.get()), equalTo(false));
         }
     }
 

@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -121,6 +122,15 @@ public final class StreamQueryTestUtils {
             }
         }
         return null;
+    }
+
+    /**
+     * The owner this task holds right now, or {@code null} if it holds none or is not the task of a stream query. A test that
+     * looks at the owner when the stream starts calls this in the callback: the task object can be read later too, but then it
+     * no longer tells what the task held at that moment.
+     */
+    static Map<String, String> ownerOfTask(Task task) {
+        return task instanceof EsqlStreamQueryRequestTask streamTask ? streamTask.originHeaders() : null;
     }
 
     /** The lines of a chunked NDJSON response. */

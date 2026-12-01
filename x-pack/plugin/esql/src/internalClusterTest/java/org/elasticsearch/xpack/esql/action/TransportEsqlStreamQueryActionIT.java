@@ -208,6 +208,8 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         )) {
             AtomicReference<StreamId> idOfStartedStream = new AtomicReference<>();
             AtomicReference<Task> taskAtStart = new AtomicReference<>();
+            // The owner is read when the stream starts, before the client can have the stream id: the task must hold it by then.
+            AtomicReference<Map<String, String>> ownerAtStart = new AtomicReference<>();
             List<String> lines = StreamQueryTestUtils.executeStreamRequestOverRest(
                 asOwner,
                 client(),
@@ -217,7 +219,9 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
                 unlimited(StreamOptions.Store.ALL),
                 started -> {
                     idOfStartedStream.set(started.streamId());
-                    taskAtStart.set(StreamQueryTestUtils.taskOfStream(internalCluster(), started.streamId()));
+                    Task task = StreamQueryTestUtils.taskOfStream(internalCluster(), started.streamId());
+                    taskAtStart.set(task);
+                    ownerAtStart.set(StreamQueryTestUtils.ownerOfTask(task));
                 }
             );
 
@@ -230,15 +234,16 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             assertThat("the response returns the id of the task", streamId, equalTo(task.streamId().encoded()));
             assertBusy(() -> assertThat(getMetadataDocument(streamId).get(STREAM_STATUS), equalTo("COMPLETE")));
 
-            assertThat(query, task.originHeaders().keySet(), equalTo(Set.of(AuthenticationField.AUTHENTICATION_KEY)));
+            assertNotNull("the task must hold its owner when the stream starts", ownerAtStart.get());
+            assertThat(query, ownerAtStart.get().keySet(), equalTo(Set.of(AuthenticationField.AUTHENTICATION_KEY)));
             assertThat(
                 query,
-                AuthenticationContextSerializer.decode(task.originHeaders().get(AuthenticationField.AUTHENTICATION_KEY)),
+                AuthenticationContextSerializer.decode(ownerAtStart.get().get(AuthenticationField.AUTHENTICATION_KEY)),
                 equalTo(owner)
             );
             assertThat(
                 "the task holds the owner that is stored",
-                task.originHeaders(),
+                ownerAtStart.get(),
                 equalTo(parseJson((String) getMetadataDocument(streamId).get(STREAM_HEADERS)))
             );
         }
@@ -247,6 +252,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
     /** The task of a request without an authentication, as with security off, has an owner that is empty, not missing. */
     public void testTaskWithoutAnOwner() throws Exception {
         AtomicReference<Task> taskAtStart = new AtomicReference<>();
+        AtomicReference<Map<String, String>> ownerAtStart = new AtomicReference<>();
         StreamQueryTestUtils.executeStreamRequestOverRest(
             client(),
             client(),
@@ -254,11 +260,15 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             internalCluster().getInstance(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST),
             EsqlQueryRequest.syncEsqlQueryRequest("ROW a = 1"),
             unlimited(randomFrom(StreamOptions.Store.values())),
-            started -> taskAtStart.set(StreamQueryTestUtils.taskOfStream(internalCluster(), started.streamId()))
+            started -> {
+                Task task = StreamQueryTestUtils.taskOfStream(internalCluster(), started.streamId());
+                taskAtStart.set(task);
+                ownerAtStart.set(StreamQueryTestUtils.ownerOfTask(task));
+            }
         );
 
-        EsqlStreamQueryRequestTask task = as(taskAtStart.get(), EsqlStreamQueryRequestTask.class);
-        assertThat(task.originHeaders(), equalTo(Map.of()));
+        as(taskAtStart.get(), EsqlStreamQueryRequestTask.class);
+        assertThat("the owner is empty when the stream starts, not missing", ownerAtStart.get(), equalTo(Map.of()));
     }
 
     public void testStoreOverflow() throws Exception {

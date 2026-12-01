@@ -24,6 +24,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.fielddata.AbstractSortedSetDocValues;
+import org.elasticsearch.lucene.search.cost.LongBitSetCost;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.aggregations.bucket.terms.IncludeExclude;
 import org.elasticsearch.search.aggregations.bucket.terms.IncludeExclude.OrdinalsFilter;
@@ -196,7 +197,7 @@ public class IncludeExcludeTests extends ESTestCase {
     public void testAcceptedOrdinalsChargeTheBitSetTheyKeep() throws IOException {
         int valueCount = between(2, 100_000);
         SortedSetDocValues ords = termDictionary(valueCount);
-        long bitSetBytes = new LongBitSet(valueCount).ramBytesUsed();
+        long bitSetBytes = LongBitSetCost.bytes(valueCount);
         // The first and last values of the field, and one past it.
         SortedSet<BytesRef> values = new TreeSet<>(Set.of(term(0), term(valueCount - 1), term(valueCount)));
         for (IncludeExclude inexcl : List.of(
@@ -250,7 +251,7 @@ public class IncludeExcludeTests extends ESTestCase {
     public void testSecondBitSetOfValueListAndPatternIsReserved() throws IOException {
         int valueCount = 1_000_000;
         SortedSetDocValues ords = termDictionary(valueCount);
-        long bitSetBytes = new LongBitSet(valueCount).ramBytesUsed();
+        long bitSetBytes = LongBitSetCost.bytes(valueCount);
         IncludeExclude inexcl = new IncludeExclude(null, "t-0000002", new TreeSet<>(Set.of(term(1), term(2))), null);
 
         AcceptedOrdinalsBreaker refusing = new AcceptedOrdinalsBreaker(true);

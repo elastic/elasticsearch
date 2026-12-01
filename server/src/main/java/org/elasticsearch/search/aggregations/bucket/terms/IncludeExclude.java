@@ -17,7 +17,6 @@ import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.LongBitSet;
 import org.apache.lucene.util.NumericUtils;
-import org.apache.lucene.util.RamUsageEstimator;
 import org.apache.lucene.util.StringHelper;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
@@ -37,6 +36,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.lucene.search.cost.AutomatonQueryCostEstimator;
+import org.elasticsearch.lucene.search.cost.LongBitSetCost;
 import org.elasticsearch.lucene.util.automaton.CircuitBreakingOperations;
 import org.elasticsearch.lucene.util.automaton.CircuitBreakingRegExp;
 import org.elasticsearch.search.DocValueFormat;
@@ -265,15 +265,6 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
      */
     public static final String ACCEPTED_ORDINALS_LABEL = "terms-include-exclude";
 
-    private static final long LONG_BIT_SET_SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(LongBitSet.class);
-
-    /** What {@code new LongBitSet(numBits)} takes on the heap, known before it is allocated. */
-    private static long longBitSetBytes(long numBits) {
-        return LONG_BIT_SET_SHALLOW_SIZE + RamUsageEstimator.alignObjectSize(
-            (long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) Long.BYTES * LongBitSet.bits2words(numBits)
-        );
-    }
-
     public abstract static class OrdinalsFilter extends Filter {
         private final LongConsumer chargeRetained;
 
@@ -283,7 +274,7 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
 
         /** A set of one bit per global ordinal for the caller to keep, charged before it is allocated. */
         final LongBitSet newRetainedBitSet(long numBits) {
-            chargeRetained.accept(longBitSetBytes(numBits));
+            chargeRetained.accept(LongBitSetCost.bytes(numBits));
             return new LongBitSet(numBits);
         }
 
@@ -368,7 +359,7 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
                     setAutomatonOrdinals(globalOrdinals, acceptedGlobalOrdinals);
                 } else {
                     // This is temporary charge for the additional bit set, released in a `finally` once we're done with it.
-                    long bytes = longBitSetBytes(valueCount);
+                    long bytes = LongBitSetCost.bytes(valueCount);
                     breaker.addEstimateBytesAndMaybeBreak(bytes, ACCEPTED_ORDINALS_LABEL);
                     try {
                         LongBitSet automatonGlobalOrdinals = new LongBitSet(valueCount);

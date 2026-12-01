@@ -470,11 +470,6 @@ tests:
   - :x-pack:plugin:sql:qa:server:single-node:javaRestTest
   method: testNestedFieldsHierarchy
   issue: https://github.com/elastic/elasticsearch/issues/165099
-- class: org.elasticsearch.repositories.azure.AzureBlobContainerRetriesTests
-  tasks:
-  - :modules:repository-azure:test
-  method: testWriteLargeBlob
-  issue: https://github.com/elastic/elasticsearch/issues/163262
 - class: org.elasticsearch.xpack.esql.optimizer.LocalPhysicalPlanOptimizerTests
   tasks:
   - :x-pack:plugin:esql:test
@@ -809,3 +804,13 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/156415
+- class: org.elasticsearch.xpack.security.EnableSecurityOnBasicLicenseIT
+  tasks:
+  - :x-pack:plugin:security:qa:basic-enable-security:javaRestTest
+  method: testSecurityEnabledSetup
+  issue: https://github.com/elastic/elasticsearch/issues/168185
+- class: org.elasticsearch.xpack.esql.CsvFillNullIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:exponential_histogram.timeseriesAvgOverTimeWithInlineFilterGroupByAll}
+  issue: https://github.com/elastic/elasticsearch/issues/168201

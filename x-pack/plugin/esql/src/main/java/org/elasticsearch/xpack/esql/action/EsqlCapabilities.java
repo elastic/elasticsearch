@@ -700,6 +700,11 @@ public class EsqlCapabilities {
         SPATIAL_DISTANCE_PUSHDOWN_ENHANCEMENTS,
 
         /**
+         * Supports splitting time-series queries into {@code _tsid} ranges.
+         */
+        SPLIT_TIME_SERIES_QUERIES,
+
+        /**
          * Fix for a bug where {@code ST_DISTANCE} threw a {@code ClassCastException} when both its
          * {@code geo_point} or {@code cartesian_point} arguments were extracted from doc-values
          * simultaneously.
@@ -5119,6 +5124,14 @@ public class EsqlCapabilities {
          * <a href="https://github.com/elastic/elasticsearch/issues/165755">#165755</a>.
          */
         LOOKUP_JOIN_EXPRESSION_ON_UNMAPPED_LEFT_KEY,
+
+        /**
+         * Under {@code unmapped_fields="load"} or {@code "load_all"}, {@code STATS ... BY x = a, x = unmapped_field} resolves a reference
+         * to {@code x} in the aggregates to the last grouping of that name, as it does when every field is mapped. It resolved to the
+         * first one when the last was unmapped, and failed with "optimized incorrectly due to missing references". See
+         * <a href="https://github.com/elastic/elasticsearch/issues/165753">#165753</a>.
+         */
+        STATS_SHADOWED_GROUPING_RESOLVES_TO_THE_LAST_WITH_UNMAPPED_FIELDS,
 
         /**
          * The {@code unmapped_fields} setting is accepted in the request body, under {@code settings.unmapped_fields}, as well as

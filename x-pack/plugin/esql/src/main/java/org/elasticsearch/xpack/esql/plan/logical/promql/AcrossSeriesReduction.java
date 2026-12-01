@@ -137,7 +137,7 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
         boolean isLimitRatio = definition() == PromqlBuiltinFunctionDefinitions.LIMIT_RATIO;
         // A without partition is a packing of its own next to the series' one, derived from it after the per-series
         // aggregate, which takes the label container functions. limit_ratio samples series, not partitions.
-        if (grouping() == WITHOUT && isLimitRatio == false && context.containerFunctions() == false) {
+        if (grouping() == WITHOUT && isLimitRatio == false && context.enableTsMetaFunctions() == false) {
             throw new VerificationException("function [{}] is not yet supported with [{}]", functionName(), WITHOUT.name());
         }
 
@@ -147,7 +147,7 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
         // from the child nor materialized below.
         List<String> partitions = TranslationContext.mapFinite(groupings());
         if (grouping() == WITHOUT) {
-            partitions = context.withoutLabels(partitions);
+            partitions = context.withoutLabels(partitions, child());
         }
         TranslationSchema partitioning = grouping() == WITHOUT ? open(partitions) : finite(partitions);
         TranslationSchema childRequired = isLimitRatio

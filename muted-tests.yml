@@ -770,3 +770,8 @@ tests:
   - :x-pack:plugin:esql:test
   method: testGroupingAggregate {TestCase=<long alpha KEYWORDs>, <positive int>, asc, <long unicode TEXTs>}
   issue: https://github.com/elastic/elasticsearch/issues/168174
+- class: org.elasticsearch.xpack.esql.expression.function.aggregate.TopTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testGroupingAggregate {TestCase=<long alpha TEXTs>, <positive int>, asc, <long unicode KEYWORDs>}
+  issue: https://github.com/elastic/elasticsearch/issues/168176

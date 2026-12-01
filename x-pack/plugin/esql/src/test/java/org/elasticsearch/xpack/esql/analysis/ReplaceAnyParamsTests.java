@@ -11,9 +11,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
-import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
-import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.AnyParam;
@@ -22,7 +20,6 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equ
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.parser.QueryParams;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
-import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.junit.BeforeClass;
@@ -145,12 +142,29 @@ public class ReplaceAnyParamsTests extends ESTestCase {
         }
     }
 
-    public void testEveryPositionOfAnExpression() {
+    public void testEveryPositionOfAFilter() {
+        for (String query : List.of(
+            "FROM test | WHERE emp_no == ?x | WHERE languages IN (?x)",
+            "ROW a = 1 | WHERE a == ?x",
+            "FROM test | WHERE emp_no == ?x OR languages == ?x",
+            "FROM test | WHERE first_name IN (\"a\", ?x) AND (emp_no == ?x OR NOT languages > 1)",
+            "FROM test | EVAL y = salary | WHERE y == ?x"
+        )) {
+            assertNoMarkers(analyzer().query(query, anyParams()));
+        }
+    }
+
+    /**
+     * A condition is only replaced as a filter: anywhere else what is around it can turn "matches everything" into "matches
+     * nothing", so the marker stays and is reported. This includes the places where an expression can be that are not filters.
+     */
+    public void testConditionsThatAreNotFiltersAreReported() {
+        List<String> problems = new ArrayList<>();
         for (String query : List.of(
             "FROM test | EVAL y = emp_no == ?x",
             "FROM test | EVAL y = CASE(emp_no == ?x, 1, 2)",
-            "FROM test | EVAL y = CASE(emp_no == ?x, \"a\", \"b\") | WHERE y == \"a\"",
-            "FROM test | WHERE emp_no == ?x | WHERE languages IN (?x)",
+            "FROM test | EVAL y = emp_no == ?x | WHERE y",
+            "FROM test | WHERE CASE(emp_no == ?x, true, false)",
             "FROM test | SORT emp_no == ?x",
             "FROM test | STATS c = COUNT(*) WHERE emp_no == ?x",
             "FROM test | STATS c = COUNT(*) BY emp_no == ?x",
@@ -158,27 +172,18 @@ public class ReplaceAnyParamsTests extends ESTestCase {
             "FROM test | STATS c = COUNT(*) BY languages, emp_no == ?x",
             "FROM test | INLINE STATS c = COUNT(*) WHERE emp_no == ?x",
             "FROM test | INLINE STATS c = COUNT(*) BY emp_no == ?x",
-            "ROW a = 1 | WHERE a == ?x",
             "ROW a = 1 | EVAL b = a == ?x",
             "FROM test | LIMIT 5 BY emp_no == ?x",
-            "FROM test | WHERE emp_no == ?x OR languages == ?x",
-            "FROM test | WHERE first_name IN (\"a\", ?x) AND (emp_no == ?x OR NOT languages > 1)"
+            "FROM test | WHERE (emp_no == ?x) == true",
+            "FROM test | WHERE (languages > 1) == (emp_no == ?x)"
         )) {
-            assertNoMarkers(analyzer().query(query, anyParams()));
+            try {
+                analyzer().error(query, containsString(anyMessage("?x", "here")), anyParams());
+            } catch (AssertionError | RuntimeException e) {
+                problems.add(query + " -> " + e.getClass().getSimpleName() + ": " + e.getMessage());
+            }
         }
-    }
-
-    /**
-     * A key that is a condition is a general expression, not a field: it is a column with its own name that the commands after the
-     * {@code STATS} can use, and with "Any" it is {@code true} for every row, which is one group. It is not dropped as a key that
-     * is a parameter for a field ({@code BY ??g}) is, as that one stands for the field to group by, and "Any" is no group.
-     */
-    public void testAGroupingThatIsAConditionBecomesAConstantKey() {
-        LogicalPlan plan = analyzer().query("FROM test | STATS c = COUNT(*) BY emp_no == ?x", anyParams());
-        Aggregate aggregate = (Aggregate) plan.collect(Aggregate.class::isInstance).getFirst();
-        assertThat(aggregate.groupings().size(), equalTo(1));
-        Alias key = as(aggregate.groupings().getFirst(), Alias.class);
-        assertThat(key.child(), equalTo(trueLiteral(key.child())));
+        assertThat(String.join("\n", problems), problems, empty());
     }
 
     public void testStructures() {
@@ -196,7 +201,7 @@ public class ReplaceAnyParamsTests extends ESTestCase {
         StringBuilder query = new StringBuilder("FROM test");
         for (int i = 0; i < 40; i++) {
             query.append(" | WHERE emp_no == ?x");
-            query.append(" | EVAL y").append(i).append(" = languages IN (?x)");
+            query.append(" | WHERE languages IN (?x)");
         }
         assertNoMarkers(analyzer().query(query.toString(), anyParams()));
     }
@@ -256,7 +261,7 @@ public class ReplaceAnyParamsTests extends ESTestCase {
             containsString(anyMessage("?x", where)),
             params
         );
-        analyzer().error("FROM test | WHERE NOT CASE(emp_no == ?x, true, false)", containsString(anyMessage("?x", where)), params);
+
     }
 
     /** An unsupported use under a {@code NOT} says what's wrong with the use, not with the {@code NOT}. */
@@ -269,17 +274,11 @@ public class ReplaceAnyParamsTests extends ESTestCase {
         assertWhereIsTrue("FROM test | WHERE (NOT languages > 1) == ?x");
     }
 
-    /** The condition is inverted by something that can't be detected: documented, not handled. */
-    public void testIndirectInversionsMatchNothing() {
-        LogicalPlan plan = analyzer().query("FROM test | WHERE (emp_no == ?x) == false", anyParams());
-        assertNoMarkers(plan);
-        List<Filter> filters = new ArrayList<>();
-        plan.forEachDown(Filter.class, filters::add);
-        Equals equals = as(filters.getFirst().condition(), Equals.class);
-        assertThat(equals.left(), equalTo(trueLiteral(equals.left())));
-        assertThat(equals.right().fold(FoldContext.small()), equalTo(false));
+    /** A condition inverted by something else than a {@code NOT} or a {@code !=} is not a filter, so it is reported too. */
+    public void testIndirectInversionsAreReported() {
+        analyzer().error("FROM test | WHERE (emp_no == ?x) == false", containsString(anyMessage("?x", "here")), anyParams());
+        analyzer().error("FROM test | EVAL y = emp_no == ?x | WHERE NOT y", containsString(anyMessage("?x", "here")), anyParams());
     }
-
     // Type checks
 
     /** The condition has the error it has with any value: here, an {@code IN} with values of different types. */
@@ -375,12 +374,9 @@ public class ReplaceAnyParamsTests extends ESTestCase {
         assertWhereIsTrue("FROM test | WHERE ?x IN (" + millis + ", " + millis + ")");
     }
 
-    /**
-     * The condition that doesn't type check yet may do after the operands are cast, which can take a pass of the analyzer more:
-     * here, when the {@code IN} value is the result of a condition that is replaced first.
-     */
-    public void testConditionThatNeedsACastOfItsOperandsIsReplaced() {
-        assertWhereIsTrue("FROM test | WHERE (emp_no == ?x) IN (\"false\", ?x)");
+    /** A condition that is a value of another is not a filter either, even if the other condition would be replaced. */
+    public void testConditionAsAValueOfAnotherConditionIsReported() {
+        analyzer().error("FROM test | WHERE (emp_no == ?x) IN (\"false\", ?x)", containsString(anyMessage("?x", "here")), anyParams());
     }
 
     /** The analyzer compares an {@code aggregate_metric_double} by its default metric, but not if the other operand is a marker. */

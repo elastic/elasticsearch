@@ -376,8 +376,7 @@ public class BlobStoreIndexShardSnapshots implements Iterable<SnapshotFiles>, To
 
                 // all snapshots that list a file share the same `String` for its name, either the name of its `FileInfo`
                 // if the `files` array was parsed first, otherwise the one in `fallbackFileNames`
-                assert file == fileInfo.name() || file == fallbackFileNames.get(file)
-                    : "file name [" + file + "] not deduplicated";
+                assert file == fileInfo.name() || file == fallbackFileNames.get(file) : "file name [" + file + "] not deduplicated";
                 fileInfosBuilder.add(fileInfo);
             }
             snapshots.add(new SnapshotFiles(entry.v1(), Collections.unmodifiableList(fileInfosBuilder), historyUUIDs.get(entry.v1())));

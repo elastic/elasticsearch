@@ -112,7 +112,7 @@ public interface IndexAnalyzers extends Closeable {
 
     default void close() throws IOException {}
 
-    /** @return the references this instance holds on {@link AnalysisRegistry} cache entries, released by {@link #close}. */
+    /** For tests only. @return the references this instance holds on {@link AnalysisRegistry} cache entries, released by {@link #close}. */
     default int heldReferences() {
         return 0;
     }

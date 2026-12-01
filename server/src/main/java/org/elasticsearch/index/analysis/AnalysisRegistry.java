@@ -376,7 +376,7 @@ public final class AnalysisRegistry implements Closeable {
         return total;
     }
 
-    /** @return the references held on every cache entry, including detached ones. */
+    /** For tests only. @return the references held on every cache entry, including detached ones. */
     public long heldReferences() {
         long total = 0;
         for (Map<AnalyzerKey, CacheEntry> cache : List.of(analyzerCache, normalizerCache, whitespaceNormalizerCache)) {

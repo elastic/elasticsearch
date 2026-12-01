@@ -14,6 +14,7 @@ import org.elasticsearch.exponentialhistogram.ExponentialHistogram;
 import org.elasticsearch.exponentialhistogram.ExponentialHistogramXContent;
 import org.elasticsearch.exponentialhistogram.ZeroBucket;
 import org.elasticsearch.index.mapper.DocumentParsingException;
+import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -21,12 +22,16 @@ import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.ObjIntConsumer;
+import java.util.stream.Collectors;
 
 import static org.elasticsearch.common.xcontent.XContentParserUtils.ensureExpectedToken;
 
@@ -59,73 +64,63 @@ import static org.elasticsearch.common.xcontent.XContentParserUtils.ensureExpect
  */
 public class ExponentialHistogramParser {
 
-    private static final ParseField SCALE_FIELD = new ParseField(ExponentialHistogramXContent.SCALE_FIELD);
-    private static final ParseField SUM_FIELD = new ParseField(ExponentialHistogramXContent.SUM_FIELD);
-    private static final ParseField MIN_FIELD = new ParseField(ExponentialHistogramXContent.MIN_FIELD);
-    private static final ParseField MAX_FIELD = new ParseField(ExponentialHistogramXContent.MAX_FIELD);
-    private static final ParseField ZERO_FIELD = new ParseField(ExponentialHistogramXContent.ZERO_FIELD);
-    private static final ParseField ZERO_COUNT_FIELD = new ParseField(ExponentialHistogramXContent.ZERO_COUNT_FIELD);
-    private static final ParseField ZERO_THRESHOLD_FIELD = new ParseField(ExponentialHistogramXContent.ZERO_THRESHOLD_FIELD);
+    /**
+     * Every leaf of a histogram object that {@link #parse} accepts, one path segment per object. {@link #parse} takes no dotted
+     * field names, so neither does {@link #parseColumns}: {@code [zero, count]} is a sub-field, {@code [zero.count]} is not.
+     */
+    private enum SubField {
+        SCALE(ExponentialHistogramXContent.SCALE_FIELD),
+        SUM(ExponentialHistogramXContent.SUM_FIELD),
+        MIN(ExponentialHistogramXContent.MIN_FIELD),
+        MAX(ExponentialHistogramXContent.MAX_FIELD),
+        /** The sub-objects themselves, which only an empty sub-object has a leaf at. */
+        ZERO(ExponentialHistogramXContent.ZERO_FIELD),
+        POSITIVE(ExponentialHistogramXContent.POSITIVE_FIELD),
+        NEGATIVE(ExponentialHistogramXContent.NEGATIVE_FIELD),
+        ZERO_COUNT(ExponentialHistogramXContent.ZERO_FIELD, ExponentialHistogramXContent.ZERO_COUNT_FIELD),
+        ZERO_THRESHOLD(ExponentialHistogramXContent.ZERO_FIELD, ExponentialHistogramXContent.ZERO_THRESHOLD_FIELD),
+        POSITIVE_INDICES(ExponentialHistogramXContent.POSITIVE_FIELD, ExponentialHistogramXContent.BUCKET_INDICES_FIELD),
+        POSITIVE_COUNTS(ExponentialHistogramXContent.POSITIVE_FIELD, ExponentialHistogramXContent.BUCKET_COUNTS_FIELD),
+        NEGATIVE_INDICES(ExponentialHistogramXContent.NEGATIVE_FIELD, ExponentialHistogramXContent.BUCKET_INDICES_FIELD),
+        NEGATIVE_COUNTS(ExponentialHistogramXContent.NEGATIVE_FIELD, ExponentialHistogramXContent.BUCKET_COUNTS_FIELD);
 
-    private static final ParseField POSITIVE_FIELD = new ParseField(ExponentialHistogramXContent.POSITIVE_FIELD);
-    private static final ParseField NEGATIVE_FIELD = new ParseField(ExponentialHistogramXContent.NEGATIVE_FIELD);
-    private static final ParseField BUCKET_INDICES_FIELD = new ParseField(ExponentialHistogramXContent.BUCKET_INDICES_FIELD);
-    private static final ParseField BUCKET_COUNTS_FIELD = new ParseField(ExponentialHistogramXContent.BUCKET_COUNTS_FIELD);
+        private final SubFieldPath path;
+        /** The last segment of {@link #path}, the field name {@link #parse} matches within the enclosing object. */
+        private final ParseField parseField;
 
-    private static final Set<String> ROOT_FIELD_NAMES = Set.of(
-        SCALE_FIELD.getPreferredName(),
-        SUM_FIELD.getPreferredName(),
-        MIN_FIELD.getPreferredName(),
-        MAX_FIELD.getPreferredName(),
-        ZERO_FIELD.getPreferredName(),
-        POSITIVE_FIELD.getPreferredName(),
-        NEGATIVE_FIELD.getPreferredName()
-    );
+        SubField(String... segments) {
+            this.path = SubFieldPath.of(segments);
+            this.parseField = new ParseField(segments[segments.length - 1]);
+        }
 
-    /** The one relative key every histogram object needs, see {@link #parse}. */
-    public static final String SCALE_KEY = ExponentialHistogramXContent.SCALE_FIELD;
-    private static final String SUM_KEY = ExponentialHistogramXContent.SUM_FIELD;
-    private static final String MIN_KEY = ExponentialHistogramXContent.MIN_FIELD;
-    private static final String MAX_KEY = ExponentialHistogramXContent.MAX_FIELD;
-    /** The keys of the sub-objects themselves, which only an empty sub-object has a leaf at. */
-    private static final String ZERO_KEY = ExponentialHistogramXContent.ZERO_FIELD;
-    private static final String POSITIVE_KEY = ExponentialHistogramXContent.POSITIVE_FIELD;
-    private static final String NEGATIVE_KEY = ExponentialHistogramXContent.NEGATIVE_FIELD;
-    private static final String ZERO_COUNT_KEY = ExponentialHistogramXContent.ZERO_FIELD
-        + "."
-        + ExponentialHistogramXContent.ZERO_COUNT_FIELD;
-    private static final String ZERO_THRESHOLD_KEY = ExponentialHistogramXContent.ZERO_FIELD
-        + "."
-        + ExponentialHistogramXContent.ZERO_THRESHOLD_FIELD;
-    private static final String POSITIVE_INDICES_KEY = ExponentialHistogramXContent.POSITIVE_FIELD
-        + "."
-        + ExponentialHistogramXContent.BUCKET_INDICES_FIELD;
-    private static final String POSITIVE_COUNTS_KEY = ExponentialHistogramXContent.POSITIVE_FIELD
-        + "."
-        + ExponentialHistogramXContent.BUCKET_COUNTS_FIELD;
-    private static final String NEGATIVE_INDICES_KEY = ExponentialHistogramXContent.NEGATIVE_FIELD
-        + "."
-        + ExponentialHistogramXContent.BUCKET_INDICES_FIELD;
-    private static final String NEGATIVE_COUNTS_KEY = ExponentialHistogramXContent.NEGATIVE_FIELD
-        + "."
-        + ExponentialHistogramXContent.BUCKET_COUNTS_FIELD;
+        /** Whether this sub-field sits directly in the histogram object rather than in one of its sub-objects. */
+        boolean isRoot() {
+            return path.segments().size() == 1;
+        }
 
-    /** The relative keys {@link #parseColumns} reads: every leaf of a histogram object that {@link #parse} accepts. */
-    public static final Set<String> COLUMN_KEYS = Set.of(
-        SCALE_KEY,
-        SUM_KEY,
-        MIN_KEY,
-        MAX_KEY,
-        ZERO_KEY,
-        POSITIVE_KEY,
-        NEGATIVE_KEY,
-        ZERO_COUNT_KEY,
-        ZERO_THRESHOLD_KEY,
-        POSITIVE_INDICES_KEY,
-        POSITIVE_COUNTS_KEY,
-        NEGATIVE_INDICES_KEY,
-        NEGATIVE_COUNTS_KEY
-    );
+        boolean leafNameMatches(String fieldName) {
+            return fieldName.equals(parseField.getPreferredName());
+        }
+
+        /** How error messages name this sub-field. */
+        String key() {
+            return path.joined();
+        }
+    }
+
+    private static final Set<String> ROOT_FIELD_NAMES = Arrays.stream(SubField.values())
+        .filter(SubField::isRoot)
+        .map(subField -> subField.parseField.getPreferredName())
+        .collect(Collectors.toUnmodifiableSet());
+
+    private static final Map<SubFieldPath, SubField> SUB_FIELDS_BY_PATH = Arrays.stream(SubField.values())
+        .collect(Collectors.toUnmodifiableMap(subField -> subField.path, subField -> subField));
+
+    /** The sub-field paths {@link #parseColumns} reads. */
+    public static final Set<SubFieldPath> COLUMN_PATHS = SUB_FIELDS_BY_PATH.keySet();
+
+    /** The one sub-field every histogram object needs, see {@link #parse}. */
+    public static final SubFieldPath SCALE_PATH = SubField.SCALE.path;
 
     public static boolean isExponentialHistogramSubFieldName(String subFieldName) {
         return ROOT_FIELD_NAMES.contains(subFieldName);
@@ -181,7 +176,7 @@ public class ExponentialHistogramParser {
 
             ensureExpectedToken(XContentParser.Token.FIELD_NAME, token, parser);
             String fieldName = parser.currentName();
-            if (fieldName.equals(SCALE_FIELD.getPreferredName())) {
+            if (SubField.SCALE.leafNameMatches(fieldName)) {
                 token = parser.nextToken();
 
                 ensureExpectedToken(XContentParser.Token.VALUE_NUMBER, token, parser);
@@ -189,18 +184,30 @@ public class ExponentialHistogramParser {
                 if (scale > ExponentialHistogram.MAX_SCALE || scale < ExponentialHistogram.MIN_SCALE) {
                     throw new DocumentParsingException(parser.getTokenLocation(), scaleOutOfRangeMessage(mappedFieldName, scale));
                 }
-            } else if (fieldName.equals(SUM_FIELD.getPreferredName())) {
+            } else if (SubField.SUM.leafNameMatches(fieldName)) {
                 sum = parseDoubleAllowingInfinity(mappedFieldName, parser);
-            } else if (fieldName.equals(MIN_FIELD.getPreferredName())) {
+            } else if (SubField.MIN.leafNameMatches(fieldName)) {
                 min = parseDoubleAllowingInfinity(mappedFieldName, parser);
-            } else if (fieldName.equals(MAX_FIELD.getPreferredName())) {
+            } else if (SubField.MAX.leafNameMatches(fieldName)) {
                 max = parseDoubleAllowingInfinity(mappedFieldName, parser);
-            } else if (fieldName.equals(ZERO_FIELD.getPreferredName())) {
+            } else if (SubField.ZERO.leafNameMatches(fieldName)) {
                 zeroBucket = parseZeroBucket(mappedFieldName, parser);
-            } else if (fieldName.equals(POSITIVE_FIELD.getPreferredName())) {
-                positiveBuckets = readAndValidateBuckets(mappedFieldName, POSITIVE_FIELD.getPreferredName(), parser);
-            } else if (fieldName.equals(NEGATIVE_FIELD.getPreferredName())) {
-                negativeBuckets = readAndValidateBuckets(mappedFieldName, NEGATIVE_FIELD.getPreferredName(), parser);
+            } else if (SubField.POSITIVE.leafNameMatches(fieldName)) {
+                positiveBuckets = readAndValidateBuckets(
+                    mappedFieldName,
+                    SubField.POSITIVE,
+                    SubField.POSITIVE_INDICES,
+                    SubField.POSITIVE_COUNTS,
+                    parser
+                );
+            } else if (SubField.NEGATIVE.leafNameMatches(fieldName)) {
+                negativeBuckets = readAndValidateBuckets(
+                    mappedFieldName,
+                    SubField.NEGATIVE,
+                    SubField.NEGATIVE_INDICES,
+                    SubField.NEGATIVE_COUNTS,
+                    parser
+                );
             } else {
                 throw new DocumentParsingException(
                     parser.getTokenLocation(),
@@ -253,7 +260,7 @@ public class ExponentialHistogramParser {
         while (token != XContentParser.Token.END_OBJECT) {
             ensureExpectedToken(XContentParser.Token.FIELD_NAME, token, subParser);
             String fieldName = subParser.currentName();
-            if (fieldName.equals(ZERO_THRESHOLD_FIELD.getPreferredName())) {
+            if (SubField.ZERO_THRESHOLD.leafNameMatches(fieldName)) {
                 token = subParser.nextToken();
                 ensureExpectedToken(XContentParser.Token.VALUE_NUMBER, token, subParser);
                 zeroThreshold = subParser.doubleValue();
@@ -263,7 +270,7 @@ public class ExponentialHistogramParser {
                         invalidZeroThresholdMessage(mappedFieldName, zeroThreshold)
                     );
                 }
-            } else if (fieldName.equals(ZERO_COUNT_FIELD.getPreferredName())) {
+            } else if (SubField.ZERO_COUNT.leafNameMatches(fieldName)) {
                 token = subParser.nextToken();
                 ensureExpectedToken(XContentParser.Token.VALUE_NUMBER, token, subParser);
                 zeroCount = subParser.longValue();
@@ -281,10 +288,15 @@ public class ExponentialHistogramParser {
         return new ParsedZeroBucket(zeroCount, zeroThreshold);
     }
 
-    private static List<IndexWithCount> readAndValidateBuckets(String mappedFieldName, String containerFieldName, XContentParser parser)
-        throws IOException {
-        final String indicesKey = containerFieldName + "." + BUCKET_INDICES_FIELD.getPreferredName();
-        final String countsKey = containerFieldName + "." + BUCKET_COUNTS_FIELD.getPreferredName();
+    private static List<IndexWithCount> readAndValidateBuckets(
+        String mappedFieldName,
+        SubField container,
+        SubField indicesField,
+        SubField countsField,
+        XContentParser parser
+    ) throws IOException {
+        final String indicesKey = indicesField.key();
+        final String countsKey = countsField.key();
         XContentParser.Token token = parser.nextToken();
         ensureExpectedToken(XContentParser.Token.START_OBJECT, token, parser);
         token = parser.nextToken();
@@ -295,7 +307,7 @@ public class ExponentialHistogramParser {
         while (token != XContentParser.Token.END_OBJECT) {
             ensureExpectedToken(XContentParser.Token.FIELD_NAME, token, parser);
             String fieldName = parser.currentName();
-            if (fieldName.equals(BUCKET_INDICES_FIELD.getPreferredName())) {
+            if (indicesField.leafNameMatches(fieldName)) {
                 indices = new ArrayList<>();
                 token = parser.nextToken();
                 // should be an array
@@ -313,7 +325,7 @@ public class ExponentialHistogramParser {
                     indices.add(index);
                     token = parser.nextToken();
                 }
-            } else if (fieldName.equals(BUCKET_COUNTS_FIELD.getPreferredName())) {
+            } else if (countsField.leafNameMatches(fieldName)) {
                 counts = new ArrayList<>();
                 token = parser.nextToken();
                 // should be an array
@@ -337,7 +349,7 @@ public class ExponentialHistogramParser {
                     "error parsing field ["
                         + mappedFieldName
                         + "], with unknown parameter for "
-                        + containerFieldName
+                        + container.key()
                         + " sub-object ["
                         + fieldName
                         + "]"
@@ -369,7 +381,7 @@ public class ExponentialHistogramParser {
     }
 
     private static String missingScaleMessage(String mappedFieldName) {
-        return "error parsing field [" + mappedFieldName + "], expected field called [" + SCALE_KEY + "]";
+        return "error parsing field [" + mappedFieldName + "], expected field called [" + SubField.SCALE.key() + "]";
     }
 
     private static String scaleOutOfRangeMessage(String mappedFieldName, long scale) {
@@ -442,119 +454,66 @@ public class ExponentialHistogramParser {
      * {@link #parse} rejects a value, the message is the same; type errors are worded by {@link EscfNumbers} and the
      * array iterators.
      *
-     * <p>A batch with a key outside {@link #COLUMN_KEYS}, or whose histogram is spread over more than one object, falls
-     * back before reaching this, so the key checks here only guard against callers that skip those checks.
+     * <p>A batch with a path outside {@link #COLUMN_PATHS}, or whose histogram is spread over more than one object, falls
+     * back before reaching this, so the path checks here only guard against callers that skip those checks.
      *
      * @param mappedFieldName the name of the field being parsed, used for error messages
      */
     public static void parseColumns(
         String mappedFieldName,
         EscfColumn[] columns,
-        String[] relativeKeys,
+        SubFieldPath[] relativePaths,
         Function<String, ? extends RuntimeException> onUnsupported,
         ObjIntConsumer<ParsedExponentialHistogram> consumer
     ) {
-        assert columns.length == relativeKeys.length : columns.length + " columns vs " + relativeKeys.length + " keys";
-        EscfColumn scale = null;
-        EscfColumn sum = null;
-        EscfColumn min = null;
-        EscfColumn max = null;
-        EscfColumn zeroObject = null;
-        EscfColumn positiveObject = null;
-        EscfColumn negativeObject = null;
-        EscfColumn zeroCount = null;
-        EscfColumn zeroThreshold = null;
-        EscfColumn positiveIndices = null;
-        EscfColumn positiveCounts = null;
-        EscfColumn negativeIndices = null;
-        EscfColumn negativeCounts = null;
-        for (int k = 0; k < relativeKeys.length; k++) {
-            final String key = relativeKeys[k];
-            final EscfColumn column = columns[k];
-            switch (key) {
-                case SCALE_KEY -> {
-                    throwDuplicateExceptionIfNotNull(scale, key, onUnsupported);
-                    scale = column;
-                }
-                case SUM_KEY -> {
-                    throwDuplicateExceptionIfNotNull(sum, key, onUnsupported);
-                    sum = column;
-                }
-                case MIN_KEY -> {
-                    throwDuplicateExceptionIfNotNull(min, key, onUnsupported);
-                    min = column;
-                }
-                case MAX_KEY -> {
-                    throwDuplicateExceptionIfNotNull(max, key, onUnsupported);
-                    max = column;
-                }
-                case ZERO_KEY -> {
-                    throwDuplicateExceptionIfNotNull(zeroObject, key, onUnsupported);
-                    zeroObject = column;
-                }
-                case POSITIVE_KEY -> {
-                    throwDuplicateExceptionIfNotNull(positiveObject, key, onUnsupported);
-                    positiveObject = column;
-                }
-                case NEGATIVE_KEY -> {
-                    throwDuplicateExceptionIfNotNull(negativeObject, key, onUnsupported);
-                    negativeObject = column;
-                }
-                case ZERO_COUNT_KEY -> {
-                    throwDuplicateExceptionIfNotNull(zeroCount, key, onUnsupported);
-                    zeroCount = column;
-                }
-                case ZERO_THRESHOLD_KEY -> {
-                    throwDuplicateExceptionIfNotNull(zeroThreshold, key, onUnsupported);
-                    zeroThreshold = column;
-                }
-                case POSITIVE_INDICES_KEY -> {
-                    throwDuplicateExceptionIfNotNull(positiveIndices, key, onUnsupported);
-                    positiveIndices = column;
-                }
-                case POSITIVE_COUNTS_KEY -> {
-                    throwDuplicateExceptionIfNotNull(positiveCounts, key, onUnsupported);
-                    positiveCounts = column;
-                }
-                case NEGATIVE_INDICES_KEY -> {
-                    throwDuplicateExceptionIfNotNull(negativeIndices, key, onUnsupported);
-                    negativeIndices = column;
-                }
-                case NEGATIVE_COUNTS_KEY -> {
-                    throwDuplicateExceptionIfNotNull(negativeCounts, key, onUnsupported);
-                    negativeCounts = column;
-                }
-                default -> throw onUnsupported.apply("column group has unexpected relative key [" + key + "]");
+        assert columns.length == relativePaths.length : columns.length + " columns vs " + relativePaths.length + " paths";
+        final EnumMap<SubField, EscfColumn> columnsBySubField = new EnumMap<>(SubField.class);
+        for (int k = 0; k < relativePaths.length; k++) {
+            final SubField subField = SUB_FIELDS_BY_PATH.get(relativePaths[k]);
+            if (subField == null) {
+                throw onUnsupported.apply("column group has unexpected sub-field path " + relativePaths[k]);
+            }
+            if (columnsBySubField.put(subField, columns[k]) != null) {
+                throw onUnsupported.apply("column group has duplicate [" + subField.key() + "] key");
             }
         }
         if (columns.length == 0) {
             return;
         }
+        final EscfColumn scale = columnsBySubField.get(SubField.SCALE);
+        final EscfColumn sum = columnsBySubField.get(SubField.SUM);
+        final EscfColumn min = columnsBySubField.get(SubField.MIN);
+        final EscfColumn max = columnsBySubField.get(SubField.MAX);
+        final EscfColumn zeroObject = columnsBySubField.get(SubField.ZERO);
+        final EscfColumn positiveObject = columnsBySubField.get(SubField.POSITIVE);
+        final EscfColumn negativeObject = columnsBySubField.get(SubField.NEGATIVE);
+        final EscfColumn zeroCount = columnsBySubField.get(SubField.ZERO_COUNT);
+        final EscfColumn zeroThreshold = columnsBySubField.get(SubField.ZERO_THRESHOLD);
         final ColumnBuckets positive = new ColumnBuckets(
             mappedFieldName,
-            POSITIVE_INDICES_KEY,
-            positiveIndices,
-            POSITIVE_COUNTS_KEY,
-            positiveCounts,
+            SubField.POSITIVE_INDICES.key(),
+            columnsBySubField.get(SubField.POSITIVE_INDICES),
+            SubField.POSITIVE_COUNTS.key(),
+            columnsBySubField.get(SubField.POSITIVE_COUNTS),
             onUnsupported
         );
         final ColumnBuckets negative = new ColumnBuckets(
             mappedFieldName,
-            NEGATIVE_INDICES_KEY,
-            negativeIndices,
-            NEGATIVE_COUNTS_KEY,
-            negativeCounts,
+            SubField.NEGATIVE_INDICES.key(),
+            columnsBySubField.get(SubField.NEGATIVE_INDICES),
+            SubField.NEGATIVE_COUNTS.key(),
+            columnsBySubField.get(SubField.NEGATIVE_COUNTS),
             onUnsupported
         );
-        final Function<String, RuntimeException> scaleErrors = keyedErrorHandler(SCALE_KEY, onUnsupported);
-        final Function<String, RuntimeException> zeroThresholdErrors = keyedErrorHandler(ZERO_THRESHOLD_KEY, onUnsupported);
-        final Function<String, RuntimeException> zeroCountErrors = keyedErrorHandler(ZERO_COUNT_KEY, onUnsupported);
-        final Function<String, RuntimeException> sumErrors = keyedErrorHandler(SUM_KEY, onUnsupported);
-        final Function<String, RuntimeException> minErrors = keyedErrorHandler(MIN_KEY, onUnsupported);
-        final Function<String, RuntimeException> maxErrors = keyedErrorHandler(MAX_KEY, onUnsupported);
-        final Function<String, RuntimeException> zeroObjectErrors = keyedErrorHandler(ZERO_KEY, onUnsupported);
-        final Function<String, RuntimeException> positiveObjectErrors = keyedErrorHandler(POSITIVE_KEY, onUnsupported);
-        final Function<String, RuntimeException> negativeObjectErrors = keyedErrorHandler(NEGATIVE_KEY, onUnsupported);
+        final Function<String, RuntimeException> scaleErrors = keyedErrorHandler(SubField.SCALE.key(), onUnsupported);
+        final Function<String, RuntimeException> zeroThresholdErrors = keyedErrorHandler(SubField.ZERO_THRESHOLD.key(), onUnsupported);
+        final Function<String, RuntimeException> zeroCountErrors = keyedErrorHandler(SubField.ZERO_COUNT.key(), onUnsupported);
+        final Function<String, RuntimeException> sumErrors = keyedErrorHandler(SubField.SUM.key(), onUnsupported);
+        final Function<String, RuntimeException> minErrors = keyedErrorHandler(SubField.MIN.key(), onUnsupported);
+        final Function<String, RuntimeException> maxErrors = keyedErrorHandler(SubField.MAX.key(), onUnsupported);
+        final Function<String, RuntimeException> zeroObjectErrors = keyedErrorHandler(SubField.ZERO.key(), onUnsupported);
+        final Function<String, RuntimeException> positiveObjectErrors = keyedErrorHandler(SubField.POSITIVE.key(), onUnsupported);
+        final Function<String, RuntimeException> negativeObjectErrors = keyedErrorHandler(SubField.NEGATIVE.key(), onUnsupported);
         final int docCount = columns[0].docCount();
         for (int row = 0; row < docCount; row++) {
             if (isPresentInAny(columns, row) == false) {
@@ -595,16 +554,6 @@ public class ExponentialHistogramParser {
                 ),
                 row
             );
-        }
-    }
-
-    private static void throwDuplicateExceptionIfNotNull(
-        EscfColumn previous,
-        String key,
-        Function<String, ? extends RuntimeException> onUnsupported
-    ) {
-        if (previous != null) {
-            throw onUnsupported.apply("column group has duplicate [" + key + "] key");
         }
     }
 

@@ -1713,7 +1713,7 @@ public final class KeywordFieldMapper extends FieldMapper {
     }
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         final IndexMode mode = indexSettings.getMode();
         return (mode.isStrictColumnar() || mode.isTsdb())
             && supportsColumnarDocValues(mode)

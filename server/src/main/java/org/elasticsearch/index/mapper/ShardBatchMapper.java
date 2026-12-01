@@ -203,10 +203,12 @@ public final class ShardBatchMapper {
                 }
                 if (group instanceof ColumnGroupLookup.Owned owned) {
                     // Whether the group mapper supports columnar parse is checked once all of its keys are known, below.
+                    final ColumnGroupResolver.GroupLeaf groupLeaf = ColumnGroupResolver.locate(schema, leaf, owned.ownerPath());
                     if (owned.mapper().resolvesColumnGroup() == FieldMapper.ColumnGroup.SINGLE_OBJECT) {
-                        if (ColumnGroupResolver.isDirectlyInOwnerObject(schema, leaf, fullPath, owned.ownerPath()) == false) {
+                        final int ownerObject = groupLeaf.ownerObject();
+                        if (ownerObject < 0) {
                             logger.debug(
-                                "batch indexing disabled: leaf [{}] is not directly in an object at the [{}] group mapper's path [{}]",
+                                "batch indexing disabled: leaf [{}] is not in an object at the [{}] group mapper's path [{}]",
                                 fullPath,
                                 owned.mapper().typeName(),
                                 owned.ownerPath()
@@ -216,9 +218,8 @@ public final class ShardBatchMapper {
                         if (groupObjects == null) {
                             groupObjects = new HashMap<>();
                         }
-                        final int parent = schema.getLeafParent(leaf);
-                        final Integer groupObject = groupObjects.putIfAbsent(owned.ownerPath(), parent);
-                        if (groupObject != null && groupObject != parent) {
+                        final Integer groupObject = groupObjects.putIfAbsent(owned.ownerPath(), ownerObject);
+                        if (groupObject != null && groupObject != ownerObject) {
                             logger.debug(
                                 "batch indexing disabled: the [{}] group mapper at [{}] is spelled as more than one object in this batch",
                                 owned.mapper().typeName(),
@@ -230,7 +231,7 @@ public final class ShardBatchMapper {
                     if (groupBuilder == null) {
                         groupBuilder = new ColumnGroupResolver.Builder();
                     }
-                    groupBuilder.add(owned, leaf);
+                    groupBuilder.add(owned, leaf, groupLeaf.relativePath());
                     // leaf is owned by the group mapper; no individual column mapper
                     columnMappers[leaf] = null;
                     continue;
@@ -282,7 +283,11 @@ public final class ShardBatchMapper {
                     }
                     // The sink is keyed by the leaf's full dotted path, matching UnmappedSinkFieldMapper.absorb,
                     // which calls indexValueAtPath with context.path().pathAsText(name).
-                    groupBuilder.add(new ColumnGroupLookup.Owned(sink, FlattenedFieldMapper.UNMAPPED_SINK_NAME, fullPath), leaf);
+                    groupBuilder.add(
+                        new ColumnGroupLookup.Owned(sink, FlattenedFieldMapper.UNMAPPED_SINK_NAME),
+                        leaf,
+                        ColumnGroupResolver.locate(schema, leaf, "").relativePath()
+                    );
                     columnMappers[leaf] = null;
                     continue;
                 }
@@ -339,12 +344,12 @@ public final class ShardBatchMapper {
             final FieldMapper mapper = columnGroup.mapper();
             // The unmapped sink is not a group mapper of its own; unmappedSink already checked that it can absorb leaves.
             if (mapper.resolvesColumnGroup() != FieldMapper.ColumnGroup.NONE
-                && mapper.supportsColumnarParse(indexSettings, Set.copyOf(Arrays.asList(columnGroup.relativeKeys()))) == false) {
+                && mapper.supportsColumnarParse(indexSettings, Set.copyOf(Arrays.asList(columnGroup.relativePaths()))) == false) {
                 logger.debug(
-                    "columnar batch mapping disabled: group mapper at [{}] of type [{}] does not support columnar parsing of keys {}",
+                    "columnar batch mapping disabled: group mapper at [{}] of type [{}] does not support columnar parsing of paths {}",
                     mapper.fullPath(),
                     mapper.typeName(),
-                    columnGroup.relativeKeys()
+                    columnGroup.relativePaths()
                 );
                 return null;
             }
@@ -577,7 +582,7 @@ public final class ShardBatchMapper {
                     for (int i = 0; i < leafIndexes.length; i++) {
                         groupColumns[i] = escfChunk.column(leafIndexes[i]);
                     }
-                    group.mapper().mapColumnGroupBatch(context, groupColumns, group.relativeKeys());
+                    group.mapper().mapColumnGroupBatch(context, groupColumns, group.relativePaths());
                 }
                 // Enforce nullability=false for fields absent from the ESCF schema. Fields that
                 // are present in the schema but carry null/absent values are checked by

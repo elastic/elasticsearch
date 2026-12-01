@@ -283,12 +283,12 @@ public abstract class FieldMapper extends Mapper {
      *
      * @param indexSettings the settings of the index being mapped, for mappers whose columnar
      *                       support depends on index-level configuration
-     * @param relativeKeys   for a {@link #resolvesColumnGroup() group mapper}, the distinct relative keys of its leaves in one batch,
-     *                       as passed to {@link #mapColumnGroupBatch}, so that it can refuse keys its row parser would reject before
+     * @param relativePaths  for a {@link #resolvesColumnGroup() group mapper}, the distinct relative paths of its leaves in one batch,
+     *                       as passed to {@link #mapColumnGroupBatch}, so that it can refuse paths its row parser would reject before
      *                       any of the batch is mapped. Empty when only the mapping is checked, and always for other mappers.
      */
-    public final boolean supportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
-        assert relativeKeys.isEmpty() || resolvesColumnGroup() != ColumnGroup.NONE : "[" + fullPath() + "] is not a group mapper";
+    public final boolean supportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
+        assert relativePaths.isEmpty() || resolvesColumnGroup() != ColumnGroup.NONE : "[" + fullPath() + "] is not a group mapper";
         // Cross-cutting pre-conditions that apply to every mapper, mirroring how parse() handles script
         // enforcement and copyTo before delegating to parseCreateField().
         if (hasScript() || copyTo().copyToFields().isEmpty() == false) {
@@ -316,7 +316,7 @@ public abstract class FieldMapper extends Mapper {
                 return false;
             }
         }
-        if (doSupportsColumnarParse(indexSettings, relativeKeys) == false) {
+        if (doSupportsColumnarParse(indexSettings, relativePaths) == false) {
             return false;
         }
         if (resolvesColumnGroup() != ColumnGroup.NONE) {
@@ -338,12 +338,12 @@ public abstract class FieldMapper extends Mapper {
     /**
      * The mapper-specific part of {@link #supportsColumnarParse(IndexSettings, Set)}.
      *
-     * @param relativeKeys for a {@link #resolvesColumnGroup() group mapper}, the distinct relative keys of its leaves in one batch, or
-     *                     empty when only the mapping is checked; always empty for other mappers. Refusing a key here falls the batch
-     *                     back to the row path once, at resolution time, whereas a key rejected only in {@link #mapColumnGroupBatch}
-     *                     falls back per chunk, after other mappers have already mapped it.
+     * @param relativePaths for a {@link #resolvesColumnGroup() group mapper}, the distinct relative paths of its leaves in one batch,
+     *                      or empty when only the mapping is checked; always empty for other mappers. Refusing a path here falls the
+     *                      batch back to the row path once, at resolution time, whereas a path rejected only in
+     *                      {@link #mapColumnGroupBatch} falls back per chunk, after other mappers have already mapped it.
      */
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         return false;
     }
 
@@ -524,8 +524,9 @@ public abstract class FieldMapper extends Mapper {
         /** Not a group mapper: the mapper resolves the single leaf at its own path. */
         NONE,
         /**
-         * The row path parses exactly one object at this field's path, so the batch path only takes a group whose leaves all sit
-         * directly in one such object. A dotted key like {@code {"h.values":[1]}}, or the field split across two objects, falls back.
+         * The row path parses exactly one object at this field's path, so the batch path only takes a group whose leaves all come
+         * from one such object. A dotted key spanning the field's path like {@code {"h.values":[1]}}, or the field split across two
+         * objects, falls back. Below that object, the mapper decides which {@link SubFieldPath relative paths} it takes.
          */
         SINGLE_OBJECT,
         /** The mapper merges any number of objects at its path, with keys nested at any depth, as {@code flattened} does. */
@@ -539,10 +540,10 @@ public abstract class FieldMapper extends Mapper {
      *
      * @param ctx          the batch mapping context; receives output columns via {@code addColumn}
      * @param columns      the ESCF source columns owned by this mapper, in schema-leaf order
-     * @param relativeKeys {@code relativeKeys[i]} is {@code columns[i]}'s schema path with this field's path and the separating dot
-     *                     stripped — for {@code flattened} that is exactly the flattened key
+     * @param relativePaths {@code relativePaths[i]} is {@code columns[i]}'s path below this field, as the source spelled it — for
+     *                      {@code flattened}, {@link SubFieldPath#joined()} is exactly the flattened key
      */
-    public void mapColumnGroupBatch(BatchMappingContext ctx, EscfColumn[] columns, String[] relativeKeys) {
+    public void mapColumnGroupBatch(BatchMappingContext ctx, EscfColumn[] columns, SubFieldPath[] relativePaths) {
         throw new UnsupportedOperationException(
             "mapColumnGroupBatch not implemented for mapper [" + typeName() + "] on field [" + fullPath() + "]"
         );

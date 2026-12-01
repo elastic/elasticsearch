@@ -30,11 +30,12 @@ import java.util.List;
  * The row path does not treat the two alike, though: a mapper such as {@code histogram} parses one source object at its own
  * path, and only the second spelling has one. With subobjects enabled, {@code DotExpandingXContentParser} expands each dotted
  * key into a separate object; with subobjects disabled, {@code h.values} is a field name of its own. For a
- * {@link FieldMapper.ColumnGroup#SINGLE_OBJECT} mapper, callers therefore also check {@link #isDirectlyInOwnerObject} and
- * fall back when the group does not come from one object at the owner's path.
+ * {@link FieldMapper.ColumnGroup#SINGLE_OBJECT} mapper, callers therefore also {@link #locate} each leaf and fall back when the
+ * group does not come from one object at the owner's path. Below that object, the leaf's {@link SubFieldPath} keeps the source's
+ * field names, so that the mapper reads dotted names within its value the way its row parser does.
  *
- * <p>Two columns in one group can share a relative key ({@code {"flat":{"a.b":1}}} and {@code {"flat":{"a":{"b":2}}}}
- * both yield {@code a.b}), including within a single document. That is safe here because a group mapper receives all of
+ * <p>Two columns in one group can share a joined relative path ({@code {"flat":{"a.b":1}}} and {@code {"flat":{"a":{"b":2}}}}
+ * both join to {@code a.b}), including within a single document. That is safe here because a group mapper receives all of
  * its columns at once in {@link FieldMapper#mapColumnGroupBatch} and merges them into one output per document, exactly
  * as the row path does. Per-leaf columns get no such treatment — {@code ShardBatchMapper#resolveMappers} falls back when
  * two leaves bound to a per-leaf mapper share a full path.
@@ -52,11 +53,9 @@ public final class ColumnGroupResolver {
         /**
          * The nearest mapped ancestor is a group mapper, which owns this leaf.
          *
-         * @param ownerPath   the mapper's full dotted path, used as the group key in {@link Builder}
-         * @param relativeKey the leaf's path with {@code ownerPath + "."} stripped — for a
-         *                    {@link org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper} this is the flattened key
+         * @param ownerPath the mapper's full dotted path, used as the group key in {@link Builder}
          */
-        record Owned(FieldMapper mapper, String ownerPath, String relativeKey) implements ColumnGroupLookup {}
+        record Owned(FieldMapper mapper, String ownerPath) implements ColumnGroupLookup {}
 
         /**
          * The nearest mapped ancestor is a plain field mapper, i.e. the document nests values beneath a leaf field.
@@ -76,10 +75,10 @@ public final class ColumnGroupResolver {
      * slices — {@code EscfBatch#slice} rebuilds the column array positionally — so a resolution computed once per batch
      * is reused for every chunk.
      *
-     * @param leafIndexes  indexes into the batch's column array, in schema order
-     * @param relativeKeys the relative key for each leaf, parallel to {@code leafIndexes}
+     * @param leafIndexes   indexes into the batch's column array, in schema order
+     * @param relativePaths the relative path of each leaf, parallel to {@code leafIndexes}
      */
-    public record ColumnGroupResolution(FieldMapper mapper, int[] leafIndexes, String[] relativeKeys) {}
+    public record ColumnGroupResolution(FieldMapper mapper, int[] leafIndexes, SubFieldPath[] relativePaths) {}
 
     static final ColumnGroupResolution[] EMPTY = new ColumnGroupResolution[0];
 
@@ -96,7 +95,7 @@ public final class ColumnGroupResolver {
             final Mapper ancestor = lookup.getMapper(ancestorPath);
             if (ancestor instanceof FieldMapper fieldMapper) {
                 return fieldMapper.resolvesColumnGroup() != FieldMapper.ColumnGroup.NONE
-                    ? new ColumnGroupLookup.Owned(fieldMapper, ancestorPath, leafPath.substring(dot + 1))
+                    ? new ColumnGroupLookup.Owned(fieldMapper, ancestorPath)
                     : new ColumnGroupLookup.Conflict(fieldMapper, ancestorPath);
             }
             dot = leafPath.lastIndexOf('.', dot - 1);
@@ -105,18 +104,53 @@ public final class ColumnGroupResolver {
     }
 
     /**
-     * Whether {@code leaf} sits directly in an object at the group owner's path {@code ownerPath}. For an owner at {@code h},
-     * {@code {"h":{"values":[1]}}} does, but {@code {"h.values":[1]}} does not: its parent is the root. Dots above the owner
-     * are fine, so for an owner at {@code a.h} both {@code {"a.h":{"values":[1]}}} and {@code {"a":{"h":{"values":[1]}}}} do.
-     * The two are still different objects, which callers that need a single object must check themselves.
+     * Where a leaf sits below its group owner in the source, as found by {@link #locate}.
      *
-     * @param leafPath  the leaf's full path, {@link SourceSchema#getFullPath}
-     * @param ownerPath the group owner's full path, a dotted prefix of {@code leafPath}
+     * @param relativePath the leaf's path below the owner
+     * @param ownerObject  the schema object at the owner's path that the leaf is reached from, or {@code -1} if a source name spans
+     *                     the owner's path, so that there is no such object
      */
-    public static boolean isDirectlyInOwnerObject(SourceSchema schema, int leaf, String leafPath, String ownerPath) {
-        assert leafPath.startsWith(ownerPath + ".") : leafPath + " is not under " + ownerPath;
-        // The parent's full path is the prefix of leafPath before the leaf's own name.
-        return schema.getLeafParent(leaf) != 0 && leafPath.length() - schema.getLeafName(leaf).length() - 1 == ownerPath.length();
+    public record GroupLeaf(SubFieldPath relativePath, int ownerObject) {}
+
+    /**
+     * Locates {@code leaf} below the group owner at {@code ownerPath}. For an owner at {@code h}, {@code {"h":{"values":[1]}}} has the
+     * relative path {@code [values]} and {@code {"h":{"zero":{"count":1}}}} has {@code [zero, count]}, both from the object at
+     * {@code h}. {@code {"h.values":[1]}} has {@code [values]} too, but no object at {@code h}, as its parent is the root. Dots above
+     * the owner do not matter, so for an owner at {@code a.h} both {@code {"a.h":{"values":[1]}}} and {@code {"a":{"h":{"values":[1]}}}}
+     * have one. The two are still different objects, which callers that need a single object must check themselves.
+     *
+     * @param ownerPath the group owner's full path, a dotted prefix of the leaf's {@link SourceSchema#getFullPath}, or empty to locate
+     *                  the leaf below the root
+     */
+    public static GroupLeaf locate(SourceSchema schema, int leaf, String ownerPath) {
+        assert ownerPath.isEmpty() || schema.getFullPath(leaf).startsWith(ownerPath + ".")
+            : schema.getFullPath(leaf) + " is not under " + ownerPath;
+        // The length of the leaf's full path, summed from the names rather than built, as getFullPath would.
+        int leafPathLength = schema.getLeafName(leaf).length();
+        for (int object = schema.getLeafParent(leaf); object != 0; object = schema.getNonLeafParent(object)) {
+            leafPathLength += 1 + schema.getNonLeafName(object).length();
+        }
+        // Consume the relative path from its end, one schema name at a time.
+        int remaining = ownerPath.isEmpty() ? leafPathLength : leafPathLength - ownerPath.length() - 1;
+        final List<String> segments = new ArrayList<>();
+        String name = schema.getLeafName(leaf);
+        int object = schema.getLeafParent(leaf);
+        while (true) {
+            if (name.length() > remaining) {
+                segments.add(name.substring(name.length() - remaining));
+                return new GroupLeaf(new SubFieldPath(segments.reversed()), -1);
+            }
+            segments.add(name);
+            remaining -= name.length();
+            if (remaining == 0) {
+                return new GroupLeaf(new SubFieldPath(segments.reversed()), object);
+            }
+            assert object != 0 : "[" + schema.getFullPath(leaf) + "] ends at the root before reaching [" + ownerPath + "]";
+            // the dot between this name and its parent's
+            remaining--;
+            name = schema.getNonLeafName(object);
+            object = schema.getNonLeafParent(object);
+        }
     }
 
     /**
@@ -133,8 +167,8 @@ public final class ColumnGroupResolver {
          */
         private final LinkedHashMap<String, GroupEntry> groups = new LinkedHashMap<>();
 
-        public void add(ColumnGroupLookup.Owned owned, int leafIndex) {
-            groups.computeIfAbsent(owned.ownerPath(), k -> new GroupEntry(owned.mapper())).add(leafIndex, owned.relativeKey());
+        public void add(ColumnGroupLookup.Owned owned, int leafIndex, SubFieldPath relativePath) {
+            groups.computeIfAbsent(owned.ownerPath(), k -> new GroupEntry(owned.mapper())).add(leafIndex, relativePath);
         }
 
         public boolean isEmpty() {
@@ -148,7 +182,7 @@ public final class ColumnGroupResolver {
             final ColumnGroupResolution[] result = new ColumnGroupResolution[groups.size()];
             int i = 0;
             for (GroupEntry entry : groups.values()) {
-                result[i++] = new ColumnGroupResolution(entry.mapper, entry.leafIndexes(), entry.relativeKeys());
+                result[i++] = new ColumnGroupResolution(entry.mapper, entry.leafIndexes(), entry.relativePaths());
             }
             return result;
         }
@@ -156,15 +190,15 @@ public final class ColumnGroupResolver {
         private static final class GroupEntry {
             private final FieldMapper mapper;
             private final IntArrayList leafIndexList = new IntArrayList();
-            private final List<String> relativeKeyList = new ArrayList<>();
+            private final List<SubFieldPath> relativePathList = new ArrayList<>();
 
             GroupEntry(FieldMapper mapper) {
                 this.mapper = mapper;
             }
 
-            void add(int leafIndex, String relativeKey) {
+            void add(int leafIndex, SubFieldPath relativePath) {
                 leafIndexList.add(leafIndex);
-                relativeKeyList.add(relativeKey);
+                relativePathList.add(relativePath);
             }
 
             int[] leafIndexes() {
@@ -175,8 +209,8 @@ public final class ColumnGroupResolver {
                 return arr;
             }
 
-            String[] relativeKeys() {
-                return relativeKeyList.toArray(String[]::new);
+            SubFieldPath[] relativePaths() {
+                return relativePathList.toArray(SubFieldPath[]::new);
             }
         }
     }

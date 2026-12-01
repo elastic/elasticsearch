@@ -12,6 +12,7 @@ import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfDoubleArrayIterator;
 import org.elasticsearch.escf.EscfLongArrayIterator;
 import org.elasticsearch.index.mapper.DocumentParsingException;
+import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xpack.core.analytics.mapper.EncodedTDigest;
@@ -31,6 +32,15 @@ public class HistogramParser {
     private static final ParseField VALUES_FIELD = new ParseField("values");
 
     public static final Set<String> ROOT_FIELD_NAMES = Set.of(COUNTS_FIELD.getPreferredName(), VALUES_FIELD.getPreferredName());
+
+    private static final SubFieldPath VALUES_PATH = SubFieldPath.of(VALUES_FIELD.getPreferredName());
+    private static final SubFieldPath COUNTS_PATH = SubFieldPath.of(COUNTS_FIELD.getPreferredName());
+
+    /**
+     * The sub-field paths {@link #parseColumns} reads. {@link #parse} takes {@code values} and {@code counts} only as field names of
+     * the histogram's own object, so a nested or dotted spelling such as {@code [values, x]} or {@code [values.x]} is not among them.
+     */
+    public static final Set<SubFieldPath> COLUMN_PATHS = Set.of(VALUES_PATH, COUNTS_PATH);
 
     public static boolean isHistogramSubFieldName(String subFieldName) {
         return ROOT_FIELD_NAMES.contains(subFieldName);
@@ -154,8 +164,8 @@ public class HistogramParser {
      * order. Wherever {@link #parse} would fail, this throws what {@code onUnsupported} builds, so that the caller can
      * hand the batch to the row path instead.
      *
-     * <p>A batch whose keys are not exactly {@link #ROOT_FIELD_NAMES}, or whose histogram is spread over more than
-     * one object, falls back before reaching this, so the key checks here only guard against callers that skip
+     * <p>A batch whose paths are not exactly {@link #COLUMN_PATHS}, or whose histogram is spread over more than
+     * one object, falls back before reaching this, so the path checks here only guard against callers that skip
      * those checks.
      *
      * <p>{@code consumer} receives each document's centroids with its row; the iterator is reused, so it is only valid
@@ -163,27 +173,27 @@ public class HistogramParser {
      */
     public static void parseColumns(
         EscfColumn[] columns,
-        String[] relativeKeys,
+        SubFieldPath[] relativePaths,
         Function<String, ? extends RuntimeException> onUnsupported,
         ObjIntConsumer<EncodedTDigest.CentroidIterator> consumer
     ) {
-        assert columns.length == relativeKeys.length : columns.length + " columns vs " + relativeKeys.length + " keys";
+        assert columns.length == relativePaths.length : columns.length + " columns vs " + relativePaths.length + " paths";
         int valuesIdx = -1;
         int countsIdx = -1;
-        for (int k = 0; k < relativeKeys.length; k++) {
-            final String key = relativeKeys[k];
-            if (VALUES_FIELD.getPreferredName().equals(key)) {
+        for (int k = 0; k < relativePaths.length; k++) {
+            final SubFieldPath path = relativePaths[k];
+            if (VALUES_PATH.equals(path)) {
                 if (valuesIdx != -1) {
                     throw onUnsupported.apply("column group has duplicate [" + VALUES_FIELD + "] key");
                 }
                 valuesIdx = k;
-            } else if (COUNTS_FIELD.getPreferredName().equals(key)) {
+            } else if (COUNTS_PATH.equals(path)) {
                 if (countsIdx != -1) {
                     throw onUnsupported.apply("column group has duplicate [" + COUNTS_FIELD + "] key");
                 }
                 countsIdx = k;
             } else {
-                throw onUnsupported.apply("column group has unexpected relative key [" + key + "]");
+                throw onUnsupported.apply("column group has unexpected sub-field path " + path);
             }
         }
         if (valuesIdx == -1 || countsIdx == -1) {

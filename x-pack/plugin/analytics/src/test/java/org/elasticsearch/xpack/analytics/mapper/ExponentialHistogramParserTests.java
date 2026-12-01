@@ -20,7 +20,9 @@ import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.exponentialhistogram.ExponentialHistogram;
 import org.elasticsearch.exponentialhistogram.ExponentialHistogramTestUtils;
 import org.elasticsearch.exponentialhistogram.ExponentialHistogramXContent;
+import org.elasticsearch.index.mapper.ColumnGroupResolver;
 import org.elasticsearch.index.mapper.DocumentParsingException;
+import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.sourcebatch.SourceSchema;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.BytesRefRecycler;
@@ -224,8 +226,8 @@ public class ExponentialHistogramParserTests extends ESTestCase {
             "{}",
             DocumentParsingException.class,
             "expected field called [scale]",
-            // An empty object is a leaf at the field's own path, which has no relative key the parser could read.
-            "column group has unexpected relative key []"
+            // An empty object is a leaf at the field's own path, which has no sub-field path the parser could read.
+            "column group has unexpected sub-field path []"
         );
     }
 
@@ -351,7 +353,7 @@ public class ExponentialHistogramParserTests extends ESTestCase {
             "{\"scale\":0,\"zero\":{\"unknown_field\":123}}",
             DocumentParsingException.class,
             "with unknown parameter for zero sub-object [unknown_field]",
-            "column group has unexpected relative key [zero.unknown_field]"
+            "column group has unexpected sub-field path [zero, unknown_field]"
         );
     }
 
@@ -487,7 +489,7 @@ public class ExponentialHistogramParserTests extends ESTestCase {
             "{\"scale\":0,\"positive\":{\"unknown_field\":123}}",
             DocumentParsingException.class,
             "with unknown parameter for positive sub-object [unknown_field]",
-            "column group has unexpected relative key [positive.unknown_field]"
+            "column group has unexpected sub-field path [positive, unknown_field]"
         );
     }
 
@@ -496,7 +498,7 @@ public class ExponentialHistogramParserTests extends ESTestCase {
             "{\"scale\":0,\"negative\":{\"unknown_field\":123}}",
             DocumentParsingException.class,
             "with unknown parameter for negative sub-object [unknown_field]",
-            "column group has unexpected relative key [negative.unknown_field]"
+            "column group has unexpected sub-field path [negative, unknown_field]"
         );
     }
 
@@ -505,7 +507,32 @@ public class ExponentialHistogramParserTests extends ESTestCase {
             "{\"scale\":0,\"unknown_field\":123}",
             DocumentParsingException.class,
             "with unknown parameter [unknown_field]",
-            "column group has unexpected relative key [unknown_field]"
+            "column group has unexpected sub-field path [unknown_field]"
+        );
+    }
+
+    /**
+     * {@link ExponentialHistogramParser#parse} takes field names as they are, so a dotted name is unknown rather than a path into a
+     * sub-object. The columns path sees the dotted name as one segment and must reject it the same way.
+     */
+    public void testParseDottedSubFieldNames() {
+        assertParseFails(
+            "{\"scale\":0,\"zero.count\":1}",
+            DocumentParsingException.class,
+            "with unknown parameter [zero.count]",
+            "column group has unexpected sub-field path [zero.count]"
+        );
+        assertParseFails(
+            "{\"scale\":0,\"positive.indices\":[1],\"positive.counts\":[1]}",
+            DocumentParsingException.class,
+            "with unknown parameter [positive.indices]",
+            "column group has unexpected sub-field path [positive.indices]"
+        );
+        assertParseFails(
+            "{\"scale\":0,\"zero\":{\"count\":1},\"zero.threshold\":0.5}",
+            DocumentParsingException.class,
+            "with unknown parameter [zero.threshold]",
+            "column group has unexpected sub-field path [zero.threshold]"
         );
     }
 
@@ -558,7 +585,7 @@ public class ExponentialHistogramParserTests extends ESTestCase {
     }
 
     public void testDuplicateRelativeKey() throws IOException {
-        assumeTrue("relative keys only exist for columns", mode == Mode.COLUMNS);
+        assumeTrue("sub-field paths only exist for columns", mode == Mode.COLUMNS);
         try (EscfBatch batch = encode("{\"scale\":0}")) {
             final EscfColumn scale = batch.column(0);
             UnsupportedOperationException ex = expectThrows(
@@ -566,7 +593,7 @@ public class ExponentialHistogramParserTests extends ESTestCase {
                 () -> ExponentialHistogramParser.parseColumns(
                     TEST_FIELD_NAME,
                     new EscfColumn[] { scale, scale },
-                    new String[] { "scale", "scale" },
+                    new SubFieldPath[] { SubFieldPath.of("scale"), SubFieldPath.of("scale") },
                     UnsupportedOperationException::new,
                     (histogram, row) -> fail("parsed a histogram")
                 )
@@ -649,10 +676,10 @@ public class ExponentialHistogramParserTests extends ESTestCase {
         try (EscfBatch batch = encode(histograms)) {
             final SourceSchema schema = batch.schema();
             final EscfColumn[] columns = new EscfColumn[schema.leafCount()];
-            final String[] relativeKeys = new String[schema.leafCount()];
+            final SubFieldPath[] relativePaths = new SubFieldPath[schema.leafCount()];
             for (int leaf = 0; leaf < schema.leafCount(); leaf++) {
                 columns[leaf] = batch.column(leaf);
-                relativeKeys[leaf] = relativeKey(schema.getFullPath(leaf));
+                relativePaths[leaf] = relativePath(schema, leaf);
             }
             final List<ExponentialHistogramParser.ParsedExponentialHistogram> results = Arrays.asList(
                 new ExponentialHistogramParser.ParsedExponentialHistogram[histograms.length]
@@ -660,7 +687,7 @@ public class ExponentialHistogramParserTests extends ESTestCase {
             ExponentialHistogramParser.parseColumns(
                 TEST_FIELD_NAME,
                 columns,
-                relativeKeys,
+                relativePaths,
                 UnsupportedOperationException::new,
                 (histogram, row) -> {
                     assertThat("document [" + row + "] parsed twice", results.get(row), nullValue());
@@ -684,12 +711,14 @@ public class ExponentialHistogramParserTests extends ESTestCase {
         }
     }
 
-    /** The key of {@code path} relative to {@link #TEST_FIELD_NAME}, empty for a leaf at the field's own path. */
-    private static String relativeKey(String path) {
-        if (path.equals(TEST_FIELD_NAME)) {
-            return "";
+    /**
+     * The path of {@code leaf} below {@link #TEST_FIELD_NAME}, as {@code ShardBatchMapper} hands it to the mapper. A leaf at the field's
+     * own path is never part of a column group; it gets the path {@code [""]}, so that the parser's path check rejects it.
+     */
+    private static SubFieldPath relativePath(SourceSchema schema, int leaf) {
+        if (schema.getFullPath(leaf).equals(TEST_FIELD_NAME)) {
+            return SubFieldPath.of("");
         }
-        assert path.startsWith(TEST_FIELD_NAME + ".") : path;
-        return path.substring(TEST_FIELD_NAME.length() + 1);
+        return ColumnGroupResolver.locate(schema, leaf, TEST_FIELD_NAME).relativePath();
     }
 }

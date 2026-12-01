@@ -2115,7 +2115,7 @@ public final class TextFieldMapper extends FieldMapper {
     }
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         return fieldType().usesBinaryDocValues()
             && (fieldType().usesColumnarPayload()
                 || fieldType().usesArrayOrderBinaryDocValues()

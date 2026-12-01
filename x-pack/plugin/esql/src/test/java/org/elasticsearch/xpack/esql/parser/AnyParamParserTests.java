@@ -210,7 +210,7 @@ public class AnyParamParserTests extends ESTestCase {
         assertThat(before.getErrorMessage(), containsString("Error validating setting [unmapped_fields]"));
     }
 
-    /** A parameter nested in the value of a {@code SET}, in a map or in a list, is a plain value too, whatever the other {@code SET}s say. */
+    /** A parameter nested in the value of a {@code SET}, in a map or in a list, is a plain value too, whatever the other SETs say. */
     public void testNestedSetValueIsNotRecognizedWhateverTheOrderOfTheSettings() {
         for (String value : List.of("{\"rows\": ?x}", "[?x]", "[\"a\", ?x]")) {
             for (String reserved : List.of(ANY, "custom")) {

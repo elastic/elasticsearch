@@ -22,6 +22,7 @@ import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.ConstantNullBlock;
 import org.elasticsearch.compute.data.IntBlock;
+import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.OrdinalBytesRefVector;
 import org.elasticsearch.compute.data.Page;
@@ -324,6 +325,99 @@ public class DictionaryPredicateEvaluatorTests extends ComputeTestCase {
                     assertThat(result.getPositionCount(), equalTo(1000));
                 }
             }
+        }
+    }
+
+    /**
+     * A Parquet-shaped column chunk: one shared dictionary much larger than the page ({@code k > 2n},
+     * hash path) and every page referencing more than {@code n/2} entries. The density gate should be
+     * attempted once for the dictionary, not once per page, and results must still match per-row.
+     */
+    public void testSharedHighCardinalityDictionaryProbedOnce() {
+        BlockFactory factory = blockFactory();
+        DriverContext ctx = driverContext(factory);
+        int n = 100;
+        List<BytesRef> values = new ArrayList<>();
+        values.add(FOO);
+        for (int i = 1; i < 1000; i++) {
+            values.add(new BytesRef("u" + i));
+        }
+        int pages = between(3, 6);
+        try (var eval = evaluator(ctx, FOO).get(ctx); BytesRefVector dict = dictVector(factory, values)) {
+            DictionaryPredicateEvaluator dpe = (DictionaryPredicateEvaluator) eval;
+            for (int p = 0; p < pages; p++) {
+                try (Page page = sharedDictPage(factory, dict, n, p * n); BooleanBlock result = (BooleanBlock) eval.eval(page)) {
+                    assertThat(dpe.lastPath(), equalTo(Path.PER_ROW));
+                    assertPerRowEquals(page, result, FOO);
+                }
+            }
+            assertThat(dpe.densityProbes(), equalTo(1));
+
+            try (Page dense = ordinalsPage(factory, n, List.of(FOO, BAR), 2, false, false)) {
+                try (BooleanBlock result = (BooleanBlock) eval.eval(dense)) {
+                    assertThat("a different dictionary is probed again", dpe.lastPath(), equalTo(Path.DICTIONARY));
+                    assertPerRowEquals(dense, result, FOO);
+                }
+            }
+            assertThat(dpe.densityProbes(), equalTo(2));
+        }
+    }
+
+    /**
+     * Without stable dictionaries every page brings a new vector, so the identity memo never hits.
+     * After {@link DictionaryPredicateEvaluator#MAX_CONSECUTIVE_GIVE_UPS} give-ups only one page in
+     * {@link DictionaryPredicateEvaluator#PROBE_INTERVAL} is probed; a successful probe resets the backoff.
+     */
+    public void testConsecutiveGiveUpsThrottleProbes() {
+        BlockFactory factory = blockFactory();
+        DriverContext ctx = driverContext(factory);
+        int n = 20;
+        List<BytesRef> unique = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            unique.add(new BytesRef("v" + i));
+        }
+        unique.set(0, FOO);
+        try (var eval = evaluator(ctx, FOO).get(ctx)) {
+            DictionaryPredicateEvaluator dpe = (DictionaryPredicateEvaluator) eval;
+            for (int i = 0; i < DictionaryPredicateEvaluator.MAX_CONSECUTIVE_GIVE_UPS; i++) {
+                assertPath(eval, ordinalsPage(factory, n, unique, n, false, false), Path.PER_ROW);
+                assertThat(dpe.densityProbes(), equalTo(i + 1));
+            }
+            for (int i = 0; i < DictionaryPredicateEvaluator.PROBE_INTERVAL; i++) {
+                assertPath(eval, ordinalsPage(factory, n, List.of(FOO, BAR), 2, false, false), Path.PER_ROW);
+            }
+            assertThat(dpe.densityProbes(), equalTo(DictionaryPredicateEvaluator.MAX_CONSECUTIVE_GIVE_UPS));
+            assertPath(eval, ordinalsPage(factory, n, List.of(FOO, BAR), 2, false, false), Path.DICTIONARY);
+            assertPath(eval, ordinalsPage(factory, n, List.of(FOO, BAR), 2, false, false), Path.DICTIONARY);
+            assertThat(dpe.densityProbes(), equalTo(DictionaryPredicateEvaluator.MAX_CONSECUTIVE_GIVE_UPS + 2));
+        }
+    }
+
+    private static void assertPath(ExpressionEvaluator eval, Page page, Path expected) {
+        try (page; BooleanBlock result = (BooleanBlock) eval.eval(page)) {
+            assertThat(((DictionaryPredicateEvaluator) eval).lastPath(), equalTo(expected));
+            assertPerRowEquals(page, result, FOO);
+        }
+    }
+
+    /** One page over a shared dictionary, referencing {@code n} distinct ordinals starting at {@code offset}. */
+    private static Page sharedDictPage(BlockFactory factory, BytesRefVector dict, int n, int offset) {
+        try (var ob = factory.newIntVectorFixedBuilder(n)) {
+            for (int i = 0; i < n; i++) {
+                ob.appendInt((offset + i) % dict.getPositionCount());
+            }
+            IntVector ords = ob.build();
+            dict.incRef();
+            return new Page(new OrdinalBytesRefVector(ords, dict).asBlock());
+        }
+    }
+
+    private static BytesRefVector dictVector(BlockFactory factory, List<BytesRef> values) {
+        try (BytesRefVector.Builder db = factory.newBytesRefVectorBuilder(values.size())) {
+            for (BytesRef v : values) {
+                db.appendBytesRef(v);
+            }
+            return db.build();
         }
     }
 

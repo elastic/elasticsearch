@@ -40,8 +40,18 @@ import java.util.Collection;
  * {@link DictionaryPredicateEvaluator} so dictionary-encoded pages evaluate once
  * per distinct referenced ordinal.
  * <p>
+ * {@link EvalMapper#toEvaluator} calls {@link #maybeWrap} for every expression it maps, and
+ * {@code ToEvaluator#apply} re-enters it for children, so wrapping is not limited to the root.
+ * When the root does not qualify (for example {@code f == "a" AND g > 1}, or a {@code CASE}),
+ * each qualifying boolean subtree such as {@code f == "a"} or a {@code CASE} condition is wrapped
+ * on its own, with its own per-row and dictionary trees. This is intended: the subtree's string
+ * work still runs once per referenced dictionary entry when the enclosing expression reads other
+ * fields, and a constant subtree result lets an eager {@code CASE} evaluate one branch for the
+ * whole page. The cost is one extra evaluator tree per wrapped subtree.
+ * <p>
  * {@link EvalMapper#toEvaluatorContext(Layout, EvaluatorMapper.ToEvaluator)} skips this
- * hook so the wrapper is not applied twice on the inner tree.
+ * hook so the wrapper is not applied twice on the inner tree: a wrapped subtree never contains
+ * another wrapper.
  */
 public final class DictionaryEvaluation {
     private DictionaryEvaluation() {}

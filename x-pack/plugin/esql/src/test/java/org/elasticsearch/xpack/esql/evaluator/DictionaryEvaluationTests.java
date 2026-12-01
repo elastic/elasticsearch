@@ -9,11 +9,13 @@ package org.elasticsearch.xpack.esql.evaluator;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.IntBlock;
+import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.OrdinalBytesRefVector;
 import org.elasticsearch.compute.data.Page;
@@ -36,6 +38,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
+import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Concat;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.EndsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
@@ -50,6 +53,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.InsensitiveEquals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
@@ -65,6 +69,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 
 public class DictionaryEvaluationTests extends ESTestCase {
@@ -165,6 +170,77 @@ public class DictionaryEvaluationTests extends ESTestCase {
         assertThat(andFac.leftEval(), instanceOf(DictionaryPredicateEvaluator.Factory.class));
         assertThat(andFac.rightEval(), instanceOf(DictionaryPredicateEvaluator.Factory.class));
         assertThat(planned.toString(), containsString("Equals"));
+    }
+
+    /**
+     * Nested wrapping: {@code a == "foo" AND n > 1} reads two fields so the root is not wrapped, but
+     * {@link EvalMapper} re-enters {@link DictionaryEvaluation#maybeWrap} for the {@code AND} children,
+     * so the keyword leaf is wrapped on its own and takes the dictionary path.
+     */
+    public void testNestedLeafInMixedAndIsWrapped() {
+        FieldAttribute n = field("n", DataType.LONG);
+        Layout two = layout(a, n);
+        And exp = new And(
+            Source.EMPTY,
+            new Equals(Source.EMPTY, a, Literal.keyword(Source.EMPTY, "foo")),
+            new GreaterThan(Source.EMPTY, n, new Literal(Source.EMPTY, 1L, DataType.LONG))
+        );
+        ExpressionEvaluator.Factory planned = EvalMapper.toEvaluator(FoldContext.small(), exp, two);
+        assertThat(planned, instanceOf(BooleanLogicExpressionEvaluator.Factory.class));
+        BooleanLogicExpressionEvaluator.Factory andFac = (BooleanLogicExpressionEvaluator.Factory) planned;
+        assertThat(andFac.leftEval(), instanceOf(DictionaryPredicateEvaluator.Factory.class));
+        assertThat(andFac.rightEval(), not(instanceOf(DictionaryPredicateEvaluator.Factory.class)));
+
+        DriverContext ctx = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TestBlockFactory.getNonBreakingInstance(), null);
+        try (
+            ExpressionEvaluator wrapped = planned.get(ctx);
+            ExpressionEvaluator unwrapped = unwrapped(exp, two).get(ctx);
+            Page page = withLongColumn(ordinalsWithNulls(ctx.blockFactory(), 64, List.of(new BytesRef("foo"), new BytesRef("bar"))));
+            Block w = wrapped.eval(page);
+            Block u = unwrapped.eval(page)
+        ) {
+            DictionaryPredicateEvaluator leaf = (DictionaryPredicateEvaluator) ((BooleanLogicExpressionEvaluator) wrapped).leftEval();
+            assertThat(leaf.lastPath(), equalTo(DictionaryPredicateEvaluator.Path.DICTIONARY));
+            assertThat(w, equalTo(u));
+        }
+    }
+
+    /**
+     * Nested wrapping inside {@code CASE}: the condition {@code a == "foo"} is wrapped through
+     * {@code ToEvaluator#apply}. Results must match the unwrapped tree on ordinal pages, including
+     * a page where the condition is constant.
+     */
+    public void testCaseConditionOnOrdinalsMatchesUnwrapped() {
+        FieldAttribute n = field("n", DataType.LONG);
+        Layout two = layout(a, n);
+        Case exp = new Case(
+            Source.EMPTY,
+            new Equals(Source.EMPTY, a, Literal.keyword(Source.EMPTY, "foo")),
+            List.of(n, new Literal(Source.EMPTY, -1L, DataType.LONG))
+        );
+        DriverContext ctx = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TestBlockFactory.getNonBreakingInstance(), null);
+        BlockFactory factory = ctx.blockFactory();
+        try (
+            ExpressionEvaluator wrapped = EvalMapper.toEvaluator(FoldContext.small(), exp, two).get(ctx);
+            ExpressionEvaluator unwrapped = unwrapped(exp, two).get(ctx)
+        ) {
+            for (List<BytesRef> dict : List.of(
+                List.of(new BytesRef("foo"), new BytesRef("bar")),
+                List.of(new BytesRef("foo"), new BytesRef("foo")),
+                List.of(new BytesRef("bar"), new BytesRef("baz"))
+            )) {
+                try (
+                    Page page = withLongColumn(ordinalsNoNulls(factory, 64, dict));
+                    Block w = wrapped.eval(page);
+                    Block u = unwrapped.eval(page)
+                ) {
+                    assertThat(w, instanceOf(LongBlock.class));
+                    assertThat(dict.toString(), w, equalTo(u));
+                }
+            }
+        }
+        ctx.finish();
+        assertThat(ctx.warnings(), equalTo(List.of()));
     }
 
     public void testIsNullOrEqualsNullRowIsTrue() {
@@ -331,6 +407,24 @@ public class DictionaryEvaluationTests extends ESTestCase {
                 ctx.finish();
                 assertThat(exp + " warnings " + ctx.warnings(), ctx.warnings(), equalTo(List.of()));
             }
+        }
+    }
+
+    private ExpressionEvaluator.Factory unwrapped(Expression exp, Layout layout) {
+        return ((EvaluatorMapper) exp).toEvaluator(EvalMapper.toEvaluatorContext(layout, parent));
+    }
+
+    /** Appends a long column {@code n = position} to a one-column page. */
+    private static Page withLongColumn(Page page) {
+        int count = page.getPositionCount();
+        try (var nb = page.getBlock(0).blockFactory().newLongVectorFixedBuilder(count)) {
+            for (int i = 0; i < count; i++) {
+                nb.appendLong(i);
+            }
+            return page.appendBlock(nb.build().asBlock());
+        } catch (RuntimeException e) {
+            page.releaseBlocks();
+            throw e;
         }
     }
 

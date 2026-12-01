@@ -27,6 +27,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Releasables;
 
+import java.lang.ref.WeakReference;
 import java.util.Arrays;
 
 /**
@@ -44,13 +45,35 @@ import java.util.Arrays;
  * Collection is bounded by {@code n}, not dictionary size {@code k}: a Parquet row-group dict
  * with {@code k ≫ n} uses a hash map of at most {@code n/2} entries and aborts when unique
  * referenced ordinals exceed {@code n/2}. After the gate, {@code map} is an array load per row
- * ({@code int[k]} when {@code k ≤ 2n}, else remapped {@code int[n]}). Identity memo keyed by
- * {@code getDictionaryVector() == lastDict} is a follow-up after stable dictionary vectors
- * (esql-planning#2866).
+ * ({@code int[k]} when {@code k ≤ 2n}, else remapped {@code int[n]}).
+ * <p>
+ * Sources such as Parquet emit ordinal blocks without a density check, so a dictionary much
+ * larger than the page can fail the gate on every page. Two memos keep that from costing a
+ * collection pass per page:
+ * <ul>
+ *   <li>The last dictionary that failed the gate is remembered by identity. Parquet shares one
+ *       dictionary vector per column chunk (#167968), so later pages of the same chunk go straight
+ *       to {@code perRow}. The memo is a {@link WeakReference}: it never pins the vector's memory
+ *       and is only compared with {@code ==}, never dereferenced, so a released vector is safe.
+ *       While the referent is reachable no other live vector can be {@code ==} to it.</li>
+ *   <li>After {@link #MAX_CONSECUTIVE_GIVE_UPS} give-ups on distinct dictionaries in a row (sources
+ *       without stable dictionaries), only one page in {@link #PROBE_INTERVAL} is probed until a
+ *       probe succeeds.</li>
+ * </ul>
+ * The identity memo trades away the shortcut for pages of a high-cardinality chunk that happen
+ * to be locally dense. Caching per-entry results by dictionary identity across pages is a
+ * possible follow-up now that dictionaries are stable; it would have to {@code incRef} the
+ * dictionary it holds and account the cache on the breaker.
+ * <p>
+ * Instances are created per driver and are not thread-safe.
  */
 public final class DictionaryPredicateEvaluator implements ExpressionEvaluator {
     private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(DictionaryPredicateEvaluator.class);
     static final int MIN_POSITIONS = 10;
+    /** Consecutive density give-ups on distinct dictionaries before probing is throttled. */
+    static final int MAX_CONSECUTIVE_GIVE_UPS = 8;
+    /** Once throttled, pages skipped between density probes. */
+    static final int PROBE_INTERVAL = 32;
 
     /**
      * Which path the most recent {@link #eval} took. Test-only; not part of {@code toString}.
@@ -92,6 +115,11 @@ public final class DictionaryPredicateEvaluator implements ExpressionEvaluator {
     private final DriverContext driverContext;
     private Boolean nullResult;
     private boolean nullResultComputed;
+    /** Last dictionary that failed the density gate; compared by identity only. */
+    private WeakReference<BytesRefVector> gaveUpOn;
+    private int consecutiveGiveUps;
+    private int pagesUntilProbe;
+    private int densityProbes;
     Path lastPath;
 
     DictionaryPredicateEvaluator(
@@ -171,15 +199,22 @@ public final class DictionaryPredicateEvaluator implements ExpressionEvaluator {
             return null;
         }
         BytesRefVector dict = ordinals.getDictionaryVector();
+        if (skipDensityProbe(dict)) {
+            return null;
+        }
         int k = dict.getPositionCount();
         IntBlock ordsBlock = ordinals.getOrdinalsBlock();
         IntVector ordsVector = ordsBlock.asVector();
         boolean hasNullOrds = ordsVector == null && ordsBlock.mayHaveNulls();
 
+        densityProbes++;
         ReferencedOrds referenced = collectReferenced(n, k, ordsVector, ordsBlock);
         if (referenced == null) {
+            recordGiveUp(dict);
             return null;
         }
+        gaveUpOn = null;
+        consecutiveGiveUps = 0;
         int d = referenced.size();
         if (d == 0) {
             Boolean nr = nullResult();
@@ -227,6 +262,25 @@ public final class DictionaryPredicateEvaluator implements ExpressionEvaluator {
             if (charged) {
                 driverContext.breaker().addWithoutBreaking(-lookupBytes);
             }
+        }
+    }
+
+    private boolean skipDensityProbe(BytesRefVector dict) {
+        if (gaveUpOn != null && gaveUpOn.get() == dict) {
+            return true;
+        }
+        if (pagesUntilProbe > 0) {
+            pagesUntilProbe--;
+            return true;
+        }
+        return false;
+    }
+
+    private void recordGiveUp(BytesRefVector dict) {
+        gaveUpOn = new WeakReference<>(dict);
+        consecutiveGiveUps++;
+        if (consecutiveGiveUps >= MAX_CONSECUTIVE_GIVE_UPS) {
+            pagesUntilProbe = PROBE_INTERVAL;
         }
     }
 
@@ -558,6 +612,11 @@ public final class DictionaryPredicateEvaluator implements ExpressionEvaluator {
         return lastPath;
     }
 
+    /** Test-only: how many times referenced ordinals were collected for the density gate. */
+    int densityProbes() {
+        return densityProbes;
+    }
+
     @Override
     public long baseRamBytesUsed() {
         return BASE_RAM_BYTES_USED + perRow.baseRamBytesUsed() + dictionary.baseRamBytesUsed();
@@ -565,6 +624,7 @@ public final class DictionaryPredicateEvaluator implements ExpressionEvaluator {
 
     @Override
     public void close() {
+        gaveUpOn = null;
         Releasables.closeExpectNoException(perRow, dictionary);
     }
 

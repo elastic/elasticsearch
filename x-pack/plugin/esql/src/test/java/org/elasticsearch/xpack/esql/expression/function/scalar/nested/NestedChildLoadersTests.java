@@ -63,6 +63,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Predicate;
@@ -642,8 +643,21 @@ public class NestedChildLoadersTests extends ComputeTestCase {
         List<List<Object>> expanded = expandRows(factory);
         List<List<Object>> read = readRows(factory, rows -> false);
         Set<Object> parentsWithChildren = read.stream().map(row -> row.get(0)).collect(Collectors.toSet());
+        assertThat(parentsWithChildren, equalTo(parentsWithStoredChildren()));
         assertThat(expanded.stream().filter(row -> parentsWithChildren.contains(row.get(0))).toList(), equalTo(read));
         return expanded;
+    }
+
+    /** The positions of the parents with a doc stored before them since the previous parent, which is a child. */
+    private Set<Object> parentsWithStoredChildren() {
+        Set<Object> positions = new HashSet<>();
+        for (int i = 0; i < parentDocs.length; i++) {
+            int previous = i == 0 ? -1 : parentDocs[i - 1];
+            if (parentDocs[i] - previous > 1) {
+                positions.add(i);
+            }
+        }
+        return positions;
     }
 
     private List<List<Object>> expandRows(NestedChildren.Factory factory) {

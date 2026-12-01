@@ -59,6 +59,7 @@ import java.util.stream.IntStream;
 public final class NestedChildren implements Releasable {
     static final String BREAKER_LABEL = "nested_children";
 
+    /** Children {@link #read} gives its consumer in one page. */
     static final int PAGE_SIZE = 1024;
 
     private static final int MIN_BUFFER_ROWS = 16;

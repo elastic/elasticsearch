@@ -130,15 +130,7 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
     /** Children are counted even when the query kept none of their columns. */
     public void testEnumeratesChildrenWithoutColumns() {
         var context = driverContext();
-        NestedChildren.Factory children = NestedChildren.factory(
-            shards(),
-            "items",
-            List.of(),
-            List.of(),
-            List.of(),
-            PlannerSettings.DEFAULTS,
-            EsqlTestUtils.TEST_CFG
-        );
+        NestedChildren.Factory children = childrenWithoutColumns();
         int parents = 20;
         Page input = parents(context.blockFactory(), 0, parents);
         List<Page> results = new TestDriverRunner().builder(context)
@@ -352,7 +344,6 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
     }
 
     public void testCancellationIsCheckedWhileOneCallTakesManyRows() {
-        assumeTrue("the input needs more than 1024 rows", parentsPerSegment() * shardCount() >= 700);
         var context = driverContext();
         AtomicInteger checks = new AtomicInteger();
         context.initializeEarlyTerminationChecker(() -> {
@@ -465,7 +456,6 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
     }
 
     public void testBufferGrowthTrippingTheBreakerLeavesNothingReserved() {
-        assumeTrue("the input needs more rows than the breaker holds buffers for", parentsPerSegment() * shardCount() >= 700);
         var input = driverContext();
         Page page = parents(input.blockFactory(), 0, 700);
         DocVector docs = page.<DocBlock>getBlock(0).asVector();
@@ -483,7 +473,6 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
     }
 
     public void testBufferGrowthTrippingTheBreakerOnOutputReleasesTheInputPage() {
-        assumeTrue("the input needs more rows than the breaker holds buffers for", parentsPerSegment() * shardCount() >= 700);
         var input = driverContext();
         DriverContext context = limitedContext();
         Operator operator = factory(1_024).get(context);

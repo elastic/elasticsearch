@@ -246,11 +246,11 @@ setup:
   - do:
       esql.query:
         body:
-          query: 'FROM nested_expand | NESTED_EXPAND items | KEEP id, items.sku | LIMIT 3'
+          query: 'FROM nested_expand | WHERE id != "2" | NESTED_EXPAND items | KEEP id, items.sku | LIMIT 3 | STATS rows = COUNT(*), skus = COUNT_DISTINCT(items.sku)'
           pragma:
             page_size: 2
           accept_pragma_risks: true
-  - length: { values: 3 }
+  - match: { values: [ [ 3, 3 ] ] }
 
 ---
 "Objects of parents indexed by separate refreshes each come once when pages are smaller than the objects":

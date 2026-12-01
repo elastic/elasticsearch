@@ -409,7 +409,9 @@ public final class LuceneSliceQueue {
             preparation.leafSplitGuard(),
             preparation.minDocsPerSlice(),
             preparation.singleValueQueryWarnings(),
-            partitioningStrategies
+            partitioningStrategies,
+            // A driver prepares the shard inside its loop, and charges the time of its loop to the shards it reads.
+            false
         );
         // A contiguous block of positions per shard, so the next-slice affinity stays on the shard a driver is working on.
         return withPositionsFrom(totalSlices.getAndAdd(prepared.size()), prepared);
@@ -608,7 +610,8 @@ public final class LuceneSliceQueue {
                         leafSplitGuard,
                         minDocsPerSlice,
                         singleValueQueryWarnings,
-                        partitioningStrategies
+                        partitioningStrategies,
+                        true
                     )
                 )
             );
@@ -657,8 +660,9 @@ public final class LuceneSliceQueue {
 
     /**
      * Builds the slices of one shard: its queries, rewritten against the shard, their weights and the partitioning of the
-     * shard's leaves. Positions start at 0; see {@link #withPositionsFrom}. Records the shard's partitioning strategy and its
-     * search load. Empty for an empty shard or a query matching nothing.
+     * shard's leaves. Positions start at 0; see {@link #withPositionsFrom}. Records the shard's partitioning strategy and,
+     * with {@code chargeShard}, its search load: a caller that already charges the time it runs for passes {@code false}, or
+     * the shard would be charged twice. Empty for an empty shard or a query matching nothing.
      */
     private static List<LuceneSlice> sliceShard(
         ShardContext ctx,
@@ -671,13 +675,14 @@ public final class LuceneSliceQueue {
         LeafSplitGuard leafSplitGuard,
         int minDocsPerSlice,
         QueryWarnings singleValueQueryWarnings,
-        Map<String, PartitioningStrategy> partitioningStrategies
+        Map<String, PartitioningStrategy> partitioningStrategies,
+        boolean chargeShard
     ) {
         if (ctx.searcher().getIndexReader().maxDoc() == 0) {
             return List.of();
         }
         List<LuceneSlice> slices = new ArrayList<>();
-        long startShard = TaskLoadAttribution.startPart();
+        long startShard = chargeShard ? TaskLoadAttribution.startPart() : 0L;
         try {
             for (QueryAndTags queryAndExtra : queryFunction.apply(ctx)) {
                 var scoreMode = scoreModeFunction.apply(ctx);
@@ -746,11 +751,13 @@ public final class LuceneSliceQueue {
              * work is reflected in the shard's search load and contributes to the overall index
              * load attribution.
              */
-            long now = System.nanoTime();
-            TaskLoadAttribution.Target shardLoad = ctx.stats().searchLoadTarget();
-            // the load of the task counts it too, as it would if its pool charged it
-            QueryLoad.Charging running = QueryLoad.Charging.running();
-            TaskLoadAttribution.charge(running == null ? shardLoad : running.load().charging(shardLoad), now - startShard, now);
+            if (chargeShard) {
+                long now = System.nanoTime();
+                TaskLoadAttribution.Target shardLoad = ctx.stats().searchLoadTarget();
+                // the load of the task counts it too, as it would if its pool charged it
+                QueryLoad.Charging running = QueryLoad.Charging.running();
+                TaskLoadAttribution.charge(running == null ? shardLoad : running.load().charging(shardLoad), now - startShard, now);
+            }
         }
         return slices;
     }

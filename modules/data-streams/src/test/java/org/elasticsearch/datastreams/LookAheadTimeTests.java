@@ -81,33 +81,17 @@ public class LookAheadTimeTests extends ESSingleNodeTestCase {
     }
 
     public void testLookAheadTimeSettingLowerThanTimeSeriesPollIntervalSetting() {
-        {
-            var settings = Settings.builder()
-                .put(DataStreamsPlugin.LOOK_AHEAD_TIME.getKey(), "1m")
-                // default time_series.poll_interval is 3m
-                .build();
-            var e = expectThrows(IllegalArgumentException.class, () -> updateIndexSettings(settings));
-            assertThat(
-                e.getMessage(),
-                equalTo(
-                    "failed to parse value [1m] for setting [index.look_ahead_time], must be lower than setting "
-                        + "[time_series.poll_interval] which is [2m]"
-                )
-            );
-        }
-        {
-            var clusterSettings = Settings.builder().put(DataStreamsPlugin.TIME_SERIES_POLL_INTERVAL.getKey(), "3m").build();
-            updateClusterSettings(clusterSettings);
-            var indexSettings = Settings.builder().put(DataStreamsPlugin.LOOK_AHEAD_TIME.getKey(), "1m").build();
-            var e = expectThrows(IllegalArgumentException.class, () -> updateIndexSettings(indexSettings));
-            assertThat(
-                e.getMessage(),
-                equalTo(
-                    "failed to parse value [1m] for setting [index.look_ahead_time], must be lower than setting "
-                        + "[time_series.poll_interval] which is [3m]"
-                )
-            );
-        }
+        var clusterSettings = Settings.builder().put(DataStreamsPlugin.TIME_SERIES_POLL_INTERVAL.getKey(), "3m").build();
+        updateClusterSettings(clusterSettings);
+        var indexSettings = Settings.builder().put(DataStreamsPlugin.LOOK_AHEAD_TIME.getKey(), "1m").build();
+        var e = expectThrows(IllegalArgumentException.class, () -> updateIndexSettings(indexSettings));
+        assertThat(
+            e.getMessage(),
+            equalTo(
+                "failed to parse value [1m] for setting [index.look_ahead_time], must be lower than setting "
+                    + "[time_series.poll_interval] which is [3m]"
+            )
+        );
     }
 
     public void testLookAheadTimeSettingHigherThanTimeSeriesPollIntervalSetting() {

@@ -108,7 +108,7 @@ import static org.elasticsearch.cluster.metadata.DataStreamLifecycle.DATA_STREAM
 
 public class DataStreamsPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin, HealthPlugin {
 
-    public static final int TIME_SERIES_POLL_INTERVAL_DEFAULT = 2;
+    public static final int TIME_SERIES_POLL_INTERVAL_DEFAULT = 1;
     public static final Setting<TimeValue> TIME_SERIES_POLL_INTERVAL = Setting.timeSetting(
         "time_series.poll_interval",
         TimeValue.timeValueMinutes(TIME_SERIES_POLL_INTERVAL_DEFAULT),

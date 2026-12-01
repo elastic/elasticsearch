@@ -153,7 +153,7 @@ public class DownsampleActionSingleNodeTests extends ESSingleNodeTestCase {
     private static final int MAX_DIM_VALUES = 5;
     private static final long MAX_NUM_BUCKETS = 10;
     public static final TimeValue TIMEOUT = new TimeValue(1, TimeUnit.MINUTES);
-    private static final int DEFAULT_LOOK_AHEAD_TIME = 9;
+    private static final int DEFAULT_LOOK_AHEAD_TIME = 4;
 
     private String sourceIndex, downsampleIndex;
     private long startTime;

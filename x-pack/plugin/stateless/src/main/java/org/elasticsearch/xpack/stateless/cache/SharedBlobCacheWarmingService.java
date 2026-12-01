@@ -1865,10 +1865,14 @@ public class SharedBlobCacheWarmingService {
                 }
             }
 
-            /// Schedules the task of the next region, if there is one. The tasks of the blob can be done, and so call this, concurrently,
-            /// so the region is claimed atomically. A task that cannot be scheduled fails the warming of the blob as a task that fails
-            /// does, otherwise the warming of the blob would never complete.
+            /// Schedules the task of the next region, if there is one and no task has failed: the warming of the blob does not wait for
+            /// more tasks than the ones that are already scheduled once it has failed. The tasks of the blob can be done, and so call
+            /// this, concurrently, so the region is claimed atomically. A task that cannot be scheduled fails the warming of the blob as a
+            /// task that fails does, otherwise the warming of the blob would never complete.
             private void scheduleNextTask() {
+                if (failure.get() != null) {
+                    return;
+                }
                 final long rangeEnd = byteRangeToWarm.end();
                 final long start = nextStart.getAndUpdate(next -> next >= rangeEnd ? next : endOfTaskStartingAt(next));
                 if (start >= rangeEnd) {
@@ -1879,7 +1883,7 @@ public class SharedBlobCacheWarmingService {
                     @Override
                     public void onResponse(Void ignored) {
                         try {
-                            if (failure.get() == null && isCancelled() == false) {
+                            if (isCancelled() == false) {
                                 scheduleNextTask();
                             }
                         } finally {

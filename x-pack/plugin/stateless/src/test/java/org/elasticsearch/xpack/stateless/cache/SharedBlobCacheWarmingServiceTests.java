@@ -1332,13 +1332,17 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
      */
     public void testOfflineWarmingOfBlobStopsWhenCancelledOrFailsAndMetricsAreBalanced() throws Exception {
         final long regionSize = SharedBytes.PAGE_SIZE * 4L;
-        final int perFileConcurrency = 2;
-        // more regions than the tasks created at once, so there are tasks that are not created at the start
+        final int perFileConcurrency = 3;
+        // 4 regions for each blob: more than the tasks created at once, so there are tasks that are not created at the start
         final var endOffsets = List.of(4 * regionSize, 3 * regionSize + regionSize / 2);
 
         for (final var scenario : List.of(OfflineWarmingScenario.CANCELLED, OfflineWarmingScenario.SCHEDULING_FAILS)) {
             final var warming = warmBlobsWithOfflineWarming(scenario, true, perFileConcurrency, regionSize, endOffsets);
 
+            // Cancelled, the blobs have all the tasks they can have at once. When the second task of a blob cannot be scheduled, the third
+            // is not scheduled either, as the warming of the blob does not wait for more tasks once it has failed.
+            final long expectedInitialTasks = scenario == OfflineWarmingScenario.SCHEDULING_FAILS ? 2 : 2 * perFileConcurrency;
+            assertThat(scenario.toString(), warming.initialTasks(), equalTo(expectedInitialTasks));
             assertThat(scenario.toString(), (long) warming.tasks().size(), equalTo(warming.initialTasks()));
             assertThat(scenario.toString(), warming.enqueuedBlobsAtStart(), equalTo(2L));
             assertThat(scenario.toString(), warming.blobsStillCountedAtEnd(), equalTo(0L));
@@ -1372,7 +1376,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         WARMED,
         /** The store is closed before the first task runs, so the warming is cancelled. */
         CANCELLED,
-        /** A task that is not the first of its blob cannot be scheduled. */
+        /** The first task that is not the first of its blob cannot be scheduled, the next ones can. */
         SCHEDULING_FAILS
     }
 
@@ -1389,6 +1393,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     ) throws Exception {
         final long primaryTerm = 1;
         final var capturedTasks = new LinkedBlockingQueue<AbstractWarmingTask>();
+        final Set<String> blobsWithTaskThatCannotBeScheduled = ConcurrentHashMap.newKeySet();
         final var recordingMeterRegistry = new RecordingMeterRegistry();
         try (
             var fakeNode = new FakeStatelessNode(
@@ -1431,7 +1436,8 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                         protected void scheduleWarmingTask(AbstractWarmingTask task) {
                             if (scenario == OfflineWarmingScenario.SCHEDULING_FAILS
                                 && task instanceof SharedBlobCacheWarmingService.AbstractWarmer.WarmBlobByteRangeTask rangeTask
-                                && rangeTask.byteRangeToWarm.start() > 0) {
+                                && rangeTask.byteRangeToWarm.start() > 0
+                                && blobsWithTaskThatCannotBeScheduled.add(rangeTask.bccBlob.blobName())) {
                                 throw new IllegalStateException("simulated failure to schedule " + rangeTask);
                             }
                             capturedTasks.add(task);

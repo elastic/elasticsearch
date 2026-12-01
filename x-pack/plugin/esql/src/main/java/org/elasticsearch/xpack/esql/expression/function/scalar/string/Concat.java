@@ -57,7 +57,7 @@ public class Concat extends EsqlScalarFunction implements AnyNullIsNull {
         returnType = "keyword",
         briefSummary = "Concatenates two or more strings.",
         description = "Concatenates two or more strings.",
-        note = "The result can be at most 1MB long. For a longer one, `CONCAT` returns `null` and emits a warning.",
+        note = "If the result is longer than 1MB, `CONCAT` returns `null` and emits a warning.",
         examples = @Example(file = "eval", tag = "docsConcat")
     )
     public Concat(

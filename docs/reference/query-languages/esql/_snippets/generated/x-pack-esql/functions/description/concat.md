@@ -5,7 +5,7 @@
 Concatenates two or more strings.
 
 ::::{note}
-The result can be at most 1MB long. For a longer one, `CONCAT` returns `null` and emits a warning.
+If the result is longer than 1MB, `CONCAT` returns `null` and emits a warning.
 ::::
 
 

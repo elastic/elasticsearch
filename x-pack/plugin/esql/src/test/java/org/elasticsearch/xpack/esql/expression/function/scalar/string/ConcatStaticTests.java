@@ -83,7 +83,8 @@ public class ConcatStaticTests extends ESTestCase {
             var eval = AbstractScalarFunctionTestCase.evaluator(
                 new Concat(Source.EMPTY, field("first", DataType.KEYWORD), List.of(field("second", DataType.KEYWORD)))
             ).get(driverContext());
-            Block block = eval.eval(row(List.of(new BytesRef(first), new BytesRef(second))));
+            Page page = row(List.of(new BytesRef(first), new BytesRef(second)));
+            Block block = eval.eval(page);
         ) {
             return block.isNull(0) ? null : ((BytesRef) BlockUtils.toJavaObject(block, 0)).utf8ToString();
         }

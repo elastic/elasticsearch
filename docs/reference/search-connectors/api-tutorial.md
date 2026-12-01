@@ -401,7 +401,7 @@ docker rm <container_id>
 
 ## Next steps [es-connectors-tutorial-api-next-steps]
 
-Congratulations! You’ve successfully set up a self-managed connector using the connector APIs.
+Congratulations! You’ve successfully set up a self-managed content crawler using the connector APIs.
 
 Here are some next steps to explore:
 

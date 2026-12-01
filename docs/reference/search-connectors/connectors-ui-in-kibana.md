@@ -19,7 +19,7 @@ In the Kibana or Serverless UI, find **{{content-crawlers-app}}** using the [glo
 ::::{note}
 :applies_to: serverless: ga
 
-The Content crawlers UI doesn't include the **Documents**, **Mappings**, or **Sync rules** tabs. Use the [connector APIs]({{es-apis}}group/endpoint-connector) to manage sync rules.
+The content crawlers UI doesn't include the **Documents**, **Mappings**, or **Sync rules** tabs. Use the [connector APIs]({{es-apis}}group/endpoint-connector) to manage sync rules.
 ::::
 
 ::::{tip}

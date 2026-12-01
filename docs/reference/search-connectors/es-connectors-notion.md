@@ -4,7 +4,7 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-notion.html
 ---
 
-# Elastic Notion Content crawler reference [es-connectors-notion]
+# Elastic Notion content crawler reference [es-connectors-notion]
 
 :::{include} _snippets/content-crawlers-rename-note.md
 :::
@@ -165,7 +165,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Content crawler service using the following command:
+Run the Docker image with the content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::

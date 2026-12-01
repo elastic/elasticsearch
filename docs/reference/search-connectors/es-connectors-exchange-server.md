@@ -236,7 +236,7 @@ Note: You can change other default configurations by uncommenting specific setti
 
 
 ::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Content crawler service using the following command:
+Run the Docker image with the content crawler service using the following command:
 
 ```sh subs=true
 docker run \

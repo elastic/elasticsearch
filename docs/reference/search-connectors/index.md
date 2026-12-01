@@ -17,7 +17,7 @@ $$$es-connectors-native$$$
 
 
 :::{note}
-This page is about Content crawlers that synchronize third-party data into {{es}}. If you’re looking for Kibana connectors to integrate with services like generative AI model providers, refer to [Kibana Connectors](docs-content://deploy-manage/manage-connectors.md).
+This page is about content crawlers that synchronize third-party data into {{es}}. If you’re looking for Kibana connectors to integrate with services like generative AI model providers, refer to [Kibana Connectors](docs-content://deploy-manage/manage-connectors.md).
 :::
 
 A _content crawler_ is an Elastic integration that syncs data from an original data source to {{es}}. Use content crawlers to create searchable, read-only replicas of your data in {{es}}.

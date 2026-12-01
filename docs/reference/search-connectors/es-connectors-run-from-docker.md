@@ -9,14 +9,14 @@ mapped_pages:
 :::
 
 ::::{tip}
-Use our [Docker Compose quickstart](/reference/search-connectors/es-connectors-docker-compose-quickstart.md) to quickly get started with a full Elastic Stack deployment using Content crawlers.
+Use our [Docker Compose quickstart](/reference/search-connectors/es-connectors-docker-compose-quickstart.md) to quickly get started with a full Elastic Stack deployment using content crawlers.
 ::::
 
-Instead of running the Content crawlers Service from source, you can use the official Docker image to run the service in a container.
+Instead of running the content crawler service from source, you can use the official Docker image to run the service in a container.
 
 As a prerequisite, you need to have an Elasticsearch and Kibana instance running. From inside your Kibana UI, You will need to [follow the initial setup](/reference/search-connectors/es-connectors-run-from-source.md#es-connectors-run-from-source-setup-kibana) in the same manner as if you are running the service from source.
 
-When you are ready to run Content crawlers:
+When you are ready to run content crawlers:
 
 **Step 1: Download sample configuration file**
 
@@ -53,7 +53,7 @@ connectors:
 
 **Step 3: Run the Docker image**
 
-Run the Docker image with the Content crawler service using the following command:
+Run the Docker image with the content crawler service using the following command:
 
 ::::{tab-set}
 :::{tab-item} Latest

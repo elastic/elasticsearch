@@ -1,5 +1,5 @@
 ---
-navigation_title: "Build and customize connectors"
+navigation_title: "Build and customize content crawlers"
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-framework.html
 ---

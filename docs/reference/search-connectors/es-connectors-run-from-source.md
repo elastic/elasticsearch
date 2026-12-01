@@ -70,7 +70,7 @@ Follow these steps:
 
     You can configure multiple content crawlers in your `config.yml` file.
 
-    The Kibana UI enables you to create API keys that are scoped to a specific index/connector. If you don’t create an API key for a specific content crawler, the top-level `elasticsearch.api_key` or `elasticsearch.username:elasticsearch.password` value is used.
+    The Kibana UI enables you to create API keys that are scoped to a specific index/content crawler. If you don’t create an API key for a specific content crawler, the top-level `elasticsearch.api_key` or `elasticsearch.username:elasticsearch.password` value is used.
 
     If these top-level Elasticsearch credentials are not sufficiently privileged to write to individual content crawler indices, you’ll need to create these additional, scoped API keys.
 

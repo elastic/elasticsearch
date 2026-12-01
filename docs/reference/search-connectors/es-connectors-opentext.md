@@ -11,7 +11,7 @@ mapped_pages:
 
 
 ::::{warning}
-This content crawler is an **example content crawler** that serves as a building block for customizations and is subject to change. Its source code currently lives on a [feature branch](https://github.com/elastic/connectors/blob/opentext-connector-backup/connectors/sources/opentext_documentum.py) and is yet not part of the main Elastic Content crawlers codebase. The design and code is less mature than supported features and is being provided as-is with no warranties. This content crawler is not subject to the support SLA of supported features.
+This content crawler is an **example content crawler** that serves as a building block for customizations and is subject to change. Its source code currently lives on a [feature branch](https://github.com/elastic/connectors/blob/opentext-connector-backup/connectors/sources/opentext_documentum.py) and is yet not part of the main Elastic content crawlers codebase. The design and code is less mature than supported features and is being provided as-is with no warranties. This content crawler is not subject to the support SLA of supported features.
 
 ::::
 

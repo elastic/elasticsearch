@@ -27,7 +27,7 @@ There is currently no automatic failover or transfer of workload in case of fail
 
 There is currently no division/balancing of workload for a single sync job across multiple content crawler service deployments. Once a sync job is claimed by a content crawler service, it will run the job to completion - unless the content crawler service instance fails. In that case, another content crawler service instance will pick up the suspended job and restart it (from scratch).
 
-In 8.8.0+, the Content crawler service provides concurrency control when there are multiple content crawler services connected to the same Elasticsearch cluster, with the following expectations:
+In 8.8.0+, the content crawler service provides concurrency control when there are multiple content crawler services connected to the same Elasticsearch cluster, with the following expectations:
 
 * Multiple sync jobs can be scheduled for a given search index but only 1 sync job can be executed for a search index at any single time.
 * Each sync job can only be claimed by 1 content crawler service.
@@ -38,5 +38,5 @@ In 8.8.0+, the Content crawler service provides concurrency control when there a
 
 Horizontal scaling can work if there are multiple content crawler services running and are configured to allow concurrent syncs via their `service.max_concurrent_syncs` settings.
 
-Hypothetically, multiple Content crawler services would naturally load balance to some extent even though we do not currently have explicit load balancing functionality.
+Hypothetically, multiple content crawler services would naturally load balance to some extent even though we do not currently have explicit load balancing functionality.
 

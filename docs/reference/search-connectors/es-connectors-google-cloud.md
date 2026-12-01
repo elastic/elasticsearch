@@ -4,7 +4,7 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-google-cloud.html
 ---
 
-# Google Cloud Storage Content crawler [es-connectors-google-cloud]
+# Google Cloud Storage content crawler [es-connectors-google-cloud]
 
 :::{include} _snippets/content-crawlers-rename-note.md
 :::
@@ -95,7 +95,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Content crawler service using the following command:
+Run the Docker image with the content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::

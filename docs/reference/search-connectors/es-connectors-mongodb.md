@@ -265,7 +265,7 @@ The full host in this example will look like this:
 
 #### Docker image errors out for versions 8.12.0 and 8.12.1 [es-connectors-mongodb-known-issues-docker-image-fails]
 
-A bug introduced in **8.12.0** causes the Content crawlers docker image to error out if run using MongoDB as its source. The command line will output the error `cannot import name 'coroutine' from 'asyncio'`. *** This issue is fixed in versions *8.12.2** and **8.13.0**. ** This bug does not affect Elastic managed content crawlers.
+A bug introduced in **8.12.0** causes the content crawlers docker image to error out if run using MongoDB as its source. The command line will output the error `cannot import name 'coroutine' from 'asyncio'`. *** This issue is fixed in versions *8.12.2** and **8.13.0**. ** This bug does not affect Elastic managed content crawlers.
 
 #### UUIDs are not correctly deserialized, causing problems with ingesting documents into Elasticsearch
 
@@ -341,7 +341,7 @@ Note: You can change other default configurations by simply uncommenting specifi
 
 
 :::::{dropdown} Step 3: Run the Docker image
-Run the Docker image with the Content crawler service using the following command:
+Run the Docker image with the content crawler service using the following command:
 
 :::{include} _snippets/connectors-docker-run.md
 :::

@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168136
+summary: Esql/ds/hive glob prunning
+type: enhancement

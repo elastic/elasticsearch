@@ -789,7 +789,11 @@ public class EsqlSession {
             analyzerSettings.timeseriesResultTruncationDefaultSize(),
             resolved,
             viewResolution.viewQueries()
-        ).withFlattenedKeys(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG.isEnabled() && indexResolver.flattenedDataTypeEnabled());
+        ).withFlattenedKeys(
+            EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG.isEnabled()
+                && indexResolver.flattenedDataTypeEnabled()
+                && request.pragmas().flattenedKeys()
+        );
 
         // Pre-analysis pass over the uncompacted plan from ViewResolver: reshape user-written
         // Subquery/UnionAll structures into BranchPlan. ViewShadowRelation siblings and nested

@@ -293,6 +293,12 @@ public final class QueryPragmas implements Writeable {
      */
     public static final Setting<Boolean> FETCH_PHASE = Setting.boolSetting("fetch_phase", false);
 
+    /**
+     * Whether a name under a {@code flattened} field is a child of it. Turning it off gives one query the behavior from before
+     * children existed, so that a test can compare the two on the same data.
+     */
+    public static final Setting<Boolean> FLATTENED_KEYS = Setting.boolSetting("flattened_keys", true);
+
     public static final QueryPragmas EMPTY = new QueryPragmas(Settings.EMPTY);
 
     public static final List<String> VALID_PRAGMA_NAMES = Stream.of(
@@ -327,6 +333,7 @@ public final class QueryPragmas implements Writeable {
         TIME_SERIES_SINGLE_PASS,
         TIME_SERIES_REDUCE_PER_INDEX,
         FETCH_PHASE,
+        FLATTENED_KEYS,
         TIME_SERIES_SPLIT_TARGET_MEMORY,
         TIME_SERIES_MAX_SPLITS
     ).map(Setting::getKey).toList();
@@ -682,6 +689,10 @@ public final class QueryPragmas implements Writeable {
     @Nullable
     public Boolean fetchPhase() {
         return settings.hasValue(FETCH_PHASE.getKey()) ? FETCH_PHASE.get(settings) : null;
+    }
+
+    public boolean flattenedKeys() {
+        return FLATTENED_KEYS.get(settings);
     }
 
     public boolean isEmpty() {

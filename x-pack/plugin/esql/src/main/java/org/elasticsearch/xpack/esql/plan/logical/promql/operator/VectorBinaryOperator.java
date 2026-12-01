@@ -375,8 +375,6 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         return names;
     }
 
-    /** The join key column: the labels two series match on. */
-    private static final String SIGNATURE = "$prom_sig";
     /** The one side's labels, under a name of their own since the join merges its output by name. */
     private static final String ONE_LABELS = "$prom_one";
     /** The many side's labels, read before the join so its page holds only what the join reads. */
@@ -469,10 +467,10 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         Expression leftValue = probeRight ? build.value() : probe.value();
         Expression rightValue = probeRight ? probe.value() : build.value();
 
-        Alias probeSignature = new Alias(cmd.source(), SIGNATURE, signature(context, probeLabels));
+        Alias probeSignature = new Alias(cmd.source(), TranslationContext.SIGNATURE, signature(context, probeLabels));
         LogicalPlan probePlan = new Eval(cmd.source(), probe.plan(), List.of(probeSignature));
         Expression buildLabels = context.labels(build);
-        Alias buildSignature = new Alias(cmd.source(), SIGNATURE, signature(context, buildLabels));
+        Alias buildSignature = new Alias(cmd.source(), TranslationContext.SIGNATURE, signature(context, buildLabels));
         var buildColumns = new ArrayList<Alias>(List.of(buildSignature));
         List<Attribute> added = new ArrayList<>(List.of(build.valueColumn()));
         Attribute oneLabels = null;
@@ -900,14 +898,18 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         return e;
     }
 
-    /** Whether both operands' aggregates group by the same columns, so they fold into one. */
+    /**
+     * Whether both operands' aggregates group by the same columns, so they fold into one. Every label container is named
+     * {@code _timeseries}, whatever labels it leaves out, so the schemas tell two of them apart rather than the names.
+     */
     private static boolean sharesGrouping(IntermediateResult left, IntermediateResult right) {
         List<Aggregate> leftAggregates = left.plan().collect(Aggregate.class);
         List<Aggregate> rightAggregates = right.plan().collect(Aggregate.class);
         if (leftAggregates.isEmpty() || rightAggregates.isEmpty()) {
             return true;
         }
-        return groupingNames(leftAggregates.getFirst()).equals(groupingNames(rightAggregates.getFirst()))
+        return Objects.equals(left.schema().finestSkip(), right.schema().finestSkip())
+            && groupingNames(leftAggregates.getFirst()).equals(groupingNames(rightAggregates.getFirst()))
             && leftAggregates.getFirst().groupings().size() == rightAggregates.getFirst().groupings().size();
     }
 

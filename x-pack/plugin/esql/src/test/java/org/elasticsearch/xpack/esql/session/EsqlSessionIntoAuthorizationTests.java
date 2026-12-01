@@ -51,7 +51,6 @@ public class EsqlSessionIntoAuthorizationTests extends ESTestCase {
     private static final String DATE_MATH_RESOLVED = "logs-2026.01.01";
 
     private final List<String> asked = new ArrayList<>();
-    /** The destinations that the authorizer was told the write would create. */
     private final List<String> created = new ArrayList<>();
 
     @Before
@@ -156,22 +155,21 @@ public class EsqlSessionIntoAuthorizationTests extends ESTestCase {
         assertThat(created, empty());
     }
 
-    /** The bulk does not create a destination that the template forbids to auto create, so it is not found, as with no template. */
     public void testMissingDestinationThatATemplateForbidsToCreateIsNotFound() {
+        // The bulk would not create it, so it is not found, as with no template
         ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault())
             .put("a-template", ComposableIndexTemplate.builder().indexPatterns(List.of("logs-*")).allowAutoCreate(false).build())
             .build();
         ElasticsearchStatusException e = expectThrows(
             ElasticsearchStatusException.class,
+            equalTo("INTO destination [logs-ip] does not exist"),
             () -> authorize(grantingAuthorizer(), "ROW x = 1 | INTO logs-ip", true, project)
         );
         assertThat(e.status(), equalTo(RestStatus.NOT_FOUND));
-        assertThat(e.getMessage(), containsString("INTO destination [logs-ip] does not exist"));
         assertThat("the caller is authorized before being told", asked, contains("logs-ip"));
         assertThat("nothing is created, so the caller needs no privilege for it", created, empty());
     }
 
-    /** The template is matched against the name that the date math resolves to, which is also the name that is authorized. */
     public void testDateMathDestinationIsMatchedToATemplateByItsResolvedName() throws Exception {
         LogicalPlan authorized = authorize(
             grantingAuthorizer(),
@@ -184,7 +182,6 @@ public class EsqlSessionIntoAuthorizationTests extends ESTestCase {
         assertThat(authorized.collect(Into.class).getFirst().destination(), equalTo(DATE_MATH_RESOLVED));
     }
 
-    /** An EXPLAIN never writes, so it creates nothing and needs no privilege for it. */
     public void testExplainDoesNotAuthorizeTheCreation() throws Exception {
         authorize(grantingAuthorizer(), "ROW x = 1 | INTO logs-ip", false, projectWithTemplate("logs-*"));
 
@@ -192,7 +189,6 @@ public class EsqlSessionIntoAuthorizationTests extends ESTestCase {
         assertThat(created, empty());
     }
 
-    /** A view is not something a bulk creates or writes to, so a template that matches its name does not make it a destination. */
     public void testViewThatATemplateMatchesIsStillNotADestination() {
         ProjectMetadata project = ProjectMetadata.builder(projectWithTemplate("a-*"))
             .putCustom(ViewMetadata.TYPE, new ViewMetadata(Map.of("a-view", new View("a-view", "FROM existing"))))

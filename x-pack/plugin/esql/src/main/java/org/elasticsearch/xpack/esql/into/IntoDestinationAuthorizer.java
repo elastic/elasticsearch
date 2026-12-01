@@ -93,7 +93,7 @@ public interface IntoDestinationAuthorizer {
         request.indexPrivileges(RoleDescriptor.IndicesPrivileges.builder().indices(destination).privileges(creationPrivileges).build());
         request.applicationPrivileges(new RoleDescriptor.ApplicationResourcePrivileges[0]);
         client.execute(HasPrivilegesAction.INSTANCE, request, listener.delegateFailureAndWrap((l, response) -> {
-            // The response tells for each privilege, whereas a complete match would need the caller to have all of them
+            // isCompleteMatch needs every privilege that was asked for, and any one of them is enough here, so each one is looked at
             boolean mayCreate = response.getIndexPrivileges()
                 .stream()
                 .anyMatch(resource -> resource.getPrivileges().values().stream().anyMatch(Boolean::booleanValue));

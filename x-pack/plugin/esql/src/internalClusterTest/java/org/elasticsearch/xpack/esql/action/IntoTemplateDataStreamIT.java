@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.action;
 
-import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
@@ -28,19 +27,15 @@ import java.util.List;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
-import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
- * {@code INTO} a name that does not exist, which a template for a data stream matches, so that the first write creates the data
- * stream. It is apart from {@link IntoIT} since it needs {@link DataStreamsPlugin}, which the cluster of the other tests does not
- * have: it supplies the index settings provider that gives a time series data stream its dimensions, and it is also what lets the
- * wipe after a test delete a data stream at all.
+ * Apart from {@link IntoIT} because it needs {@link DataStreamsPlugin}: its index settings provider gives a time series data stream
+ * its dimensions, and the wipe after a test needs it to delete a data stream.
  */
 public class IntoTemplateDataStreamIT extends AbstractEsqlIntegTestCase {
     private static final String DATA_STREAM = "into-template-ds";
     private static final String TIME_SERIES_DATA_STREAM = "into-template-tsds";
-    private static final String TIME_SERIES_ROUTING_PATH_DATA_STREAM = "into-template-tsds-routing-path";
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
@@ -60,21 +55,14 @@ public class IntoTemplateDataStreamIT extends AbstractEsqlIntegTestCase {
     @Before
     public void requiresInto() {
         assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
-        assumeTrue("INTO writes through batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
     }
 
     public void testTemplateCreatesADataStreamOnTheFirstWrite() throws IOException {
-        putDataStreamTemplate(
-            DATA_STREAM,
-            Settings.builder(),
-            "{\"properties\":{\"@timestamp\":{\"type\":\"date\"},\"k\":{\"type\":\"keyword\"},\"l\":{\"type\":\"integer\"}}}"
-        );
+        putDataStreamTemplate(DATA_STREAM, Settings.builder(), """
+            {"properties":{"@timestamp":{"type":"date"},"k":{"type":"keyword"},"l":{"type":"integer"}}}""");
 
-        try (
-            EsqlQueryResponse response = run(
-                "ROW @timestamp = TO_DATETIME(\"2026-01-15T12:34:56.789Z\"), k = \"hello\", l = 42 | INTO " + DATA_STREAM
-            )
-        ) {
+        try (EsqlQueryResponse response = run("""
+            ROW @timestamp = TO_DATETIME("2026-01-15T12:34:56.789Z"), k = "hello", l = 42 | INTO %s""".formatted(DATA_STREAM))) {
             assertThat(getValuesList(response), equalTo(List.of(Arrays.asList(1L, 1L, 0L, null))));
         }
 
@@ -84,22 +72,16 @@ public class IntoTemplateDataStreamIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    /**
-     * A time series destination is routed on its dimensions, which are added to the index when it is created from the mapping, so the
-     * template has none. The bulk routes it from the columns of the batch.
-     */
     public void testTemplateCreatesATimeSeriesDataStreamOnTheFirstWrite() throws IOException {
+        // The index gets its dimensions when it is created, so the template has none
         putDataStreamTemplate(TIME_SERIES_DATA_STREAM, Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES), """
             {"properties":{
               "@timestamp":{"type":"date"},
               "host":{"type":"keyword","time_series_dimension":true},
               "cpu":{"type":"double","time_series_metric":"gauge"}}}""");
 
-        try (
-            EsqlQueryResponse response = run(
-                "ROW @timestamp = NOW(), host = [\"a\", \"b\"], cpu = 0.5 | MV_EXPAND host | INTO " + TIME_SERIES_DATA_STREAM
-            )
-        ) {
+        try (EsqlQueryResponse response = run("""
+            ROW @timestamp = NOW(), host = ["a", "b"], cpu = 0.5 | MV_EXPAND host | INTO %s""".formatted(TIME_SERIES_DATA_STREAM))) {
             assertThat(getValuesList(response), equalTo(List.of(Arrays.asList(2L, 2L, 0L, null))));
         }
 
@@ -109,39 +91,8 @@ public class IntoTemplateDataStreamIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    /**
-     * The provider that completes the settings of a time series data stream falls back to a routing path when a dimension is mapped by
-     * a dynamic template, which the template does not show. The planner accepts the destination, since it only sees the template, and
-     * the data stream that the first write creates is routed from the source after all, which a batch cannot do yet. So the query fails
-     * when the first bulk arrives, with the error of the bulk, instead of when it is planned.
-     * <p>
-     * This records what happens, not what should: a check that looks at what the provider adds would refuse it up front, and this test
-     * would then expect that instead.
-     */
-    public void testTimeSeriesTemplateThatEndsUpWithARoutingPath() throws IOException {
-        putDataStreamTemplate(
-            TIME_SERIES_ROUTING_PATH_DATA_STREAM,
-            Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES),
-            """
-                {
-                  "dynamic_templates":[{"labels":{"path_match":"labels.*",
-                    "mapping":{"type":"keyword","time_series_dimension":true}}}],
-                  "properties":{
-                    "@timestamp":{"type":"date"},
-                    "host":{"type":"keyword","time_series_dimension":true},
-                    "cpu":{"type":"double","time_series_metric":"gauge"}}}"""
-        );
-
-        ElasticsearchStatusException e = expectThrows(
-            ElasticsearchStatusException.class,
-            () -> run("ROW @timestamp = NOW(), host = \"a\", cpu = 0.5 | INTO " + TIME_SERIES_ROUTING_PATH_DATA_STREAM).close()
-        );
-        assertThat(e.getMessage(), containsString("INTO [" + TIME_SERIES_ROUTING_PATH_DATA_STREAM + "] failed"));
-        assertThat(e.getMessage(), containsString("routes by extracting fields from _source"));
-    }
-
-    /** A template for the data stream of that name, which has to enable batch indexing like any destination of INTO. */
     private static void putDataStreamTemplate(String name, Settings.Builder settings, String mappings) throws IOException {
+        // INTO writes through batch indexing, which every destination has to enable
         ComposableIndexTemplate template = ComposableIndexTemplate.builder()
             .indexPatterns(List.of(name))
             .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())

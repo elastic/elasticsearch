@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.Build;
+import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.compute.lucene.query.LuceneQueryEvaluator;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
@@ -5054,8 +5055,9 @@ public class EsqlCapabilities {
 
         /**
          * The {@code INTO} command, which writes a query's rows into an index and returns a summary row of total and created counts.
+         * It writes through batch indexing, so it needs that feature flag as well.
          */
-        INTO_COMMAND(Build.current().isSnapshot()),
+        INTO_COMMAND(Build.current().isSnapshot() && BatchIndexingEnabled.FEATURE_FLAG.isEnabled()),
 
         /**
          * Does the usage information for ESQL count datasource/dataset close and open operations
@@ -5071,14 +5073,6 @@ public class EsqlCapabilities {
          * behavior.
          */
         INTO_AUTHORIZES_DESTINATION(Build.current().isSnapshot()),
-
-        /**
-         * {@code INTO} writes to a destination that does not exist when a composable index template matches its name, which the first
-         * write creates, and the caller is also authorized to create it. A destination that no template matches is still a 404. The same
-         * capability covers time series indices and data streams that have dimensions now being accepted as destinations. Nodes without
-         * this answer 404 for a name that only a template matches, so a mixed cluster must not run tests of the new behavior.
-         */
-        INTO_TEMPLATE_DESTINATION(Build.current().isSnapshot()),
 
         /**
          * Support for {@code ROW} under {@code unmapped_fields="LOAD_ALL"}, alone or as a branch of a subquery next to an index. A

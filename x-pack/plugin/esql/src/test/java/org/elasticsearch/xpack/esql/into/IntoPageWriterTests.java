@@ -686,16 +686,12 @@ public class IntoPageWriterTests extends ComputeTestCase {
     public void testMissingNameMatchingTemplateWithDefaultPipelineIsNotEligible() {
         assertTemplateDestinationRejected(
             Settings.builder().put(IndexSettings.DEFAULT_PIPELINE.getKey(), "my-pipeline"),
-            "ingest pipelines"
+            "INTO [metrics-logs-123] does not support ingest pipelines"
         );
     }
 
-    /**
-     * A time series index that is created with dimensions, as it is from the dimensions in its mapping, is routed on them, which a batch
-     * does from its columns. The dimensions are a setting of the index that is added when it is created, so a template has none, and a
-     * template for such an index is no obstacle either.
-     */
     public void testMissingNameMatchingTimeSeriesTemplateIsEligible() {
+        // The dimensions are a setting that the index gets when it is created, so its template has none
         ComposableIndexTemplate template = ComposableIndexTemplate.builder()
             .indexPatterns(List.of("metrics-*"))
             .template(Template.builder().settings(Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES)))
@@ -715,10 +711,6 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertPreBuilt(ProjectMetadata.builder(randomProjectIdOrDefault()).put(index, true).build(), true);
     }
 
-    /**
-     * A time series index that only has a routing path is routed on the fields of the source, which a batch cannot do yet: the bulk
-     * has no batch routing for it. Refusing it here says so, instead of the write failing for every row.
-     */
     public void testTimeSeriesIndexWithOnlyARoutingPathIsNotEligible() {
         IndexMetadata index = IndexMetadata.builder("dest")
             .settings(
@@ -727,11 +719,11 @@ public class IntoPageWriterTests extends ComputeTestCase {
             )
             .build();
         ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).put(index, true).build();
-        ElasticsearchStatusException e = expectThrows(
+        expectThrows(
             ElasticsearchStatusException.class,
+            equalTo("INTO [dest] does not support indices that route from _source"),
             () -> IntoPageWriter.Factory.requireBatchDestination(true, project, "dest")
         );
-        assertThat(e.getMessage(), containsString("route from _source"));
     }
 
     public void testMissingNameMatchingTemplateWithOnlyARoutingPathIsNotEligible() {
@@ -739,18 +731,17 @@ public class IntoPageWriterTests extends ComputeTestCase {
             Settings.builder()
                 .put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES)
                 .put(IndexMetadata.INDEX_ROUTING_PATH.getKey(), "host"),
-            "route from _source"
+            "INTO [metrics-logs-123] does not support indices that route from _source"
         );
     }
 
-    /** The node re-checks the destination before it writes, and a template that still describes it must not read as a change. */
     public void testNodeAcceptsMissingNameMatchingEligibleTemplate() {
         ComposableIndexTemplate template = ComposableIndexTemplate.builder().indexPatterns(List.of("metrics-*")).build();
         ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).put("my-template", template).build();
         IntoPageWriter.Factory.requireBatchDestinationUnchanged(true, project, "metrics-logs-123");
     }
 
-    private static void assertTemplateDestinationRejected(Settings.Builder settings, String reason) {
+    private static void assertTemplateDestinationRejected(Settings.Builder settings, String message) {
         ComposableIndexTemplate template = ComposableIndexTemplate.builder()
             .indexPatterns(List.of("metrics-*"))
             .template(Template.builder().settings(settings))
@@ -758,10 +749,10 @@ public class IntoPageWriterTests extends ComputeTestCase {
         ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).put("my-template", template).build();
         ElasticsearchStatusException e = expectThrows(
             ElasticsearchStatusException.class,
+            equalTo(message),
             () -> IntoPageWriter.Factory.requireBatchDestination(true, project, "metrics-logs-123")
         );
         assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
-        assertThat(e.getMessage(), containsString(reason));
     }
 
     public void testMissingIndexWithNoTemplateIsEligible() {

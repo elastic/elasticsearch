@@ -26,6 +26,7 @@ import org.elasticsearch.test.cluster.LogType;
 import org.elasticsearch.test.cluster.local.distribution.DistributionType;
 import org.elasticsearch.test.cluster.util.resource.Resource;
 import org.elasticsearch.test.rest.ESRestTestCase;
+import org.elasticsearch.test.rest.ObjectPath;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.action.EsqlIntoDestinationAction;
@@ -297,10 +298,6 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
         assertThat(EntityUtils.toString(e.getResponse().getEntity()), containsString("no write index is defined for alias"));
     }
 
-    /**
-     * A destination that does not exist, and a template describes, is created by the first write, which takes the privilege to create
-     * it on top of the one to write to it. A caller who lacks it is denied before anything is read, and nothing is created.
-     */
     public void testTemplateDestinationNeedsThePrivilegeToCreateIt() throws IOException {
         putTemplate();
 
@@ -308,11 +305,18 @@ public class EsqlSecurityIntoIT extends ESRestTestCase {
             ResponseException.class,
             () -> intoDestination(CREATE_DOC_TEMPLATED_USER, "into-templated-denied")
         );
-        String body = EntityUtils.toString(denied.getResponse().getEntity());
-        assertThat(body, denied.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
-        assertThat(body, containsString("indices:admin/auto_create"));
-        assertThat(body, containsString("INTO creates the destination from an index template"));
-        assertThat(body, containsString(CREATE_DOC_TEMPLATED_USER));
+
+        assertThat(denied.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+        String reason = ObjectPath.createFromResponse(denied.getResponse()).evaluate("error.reason");
+        assertThat(
+            reason,
+            equalTo(
+                "action [indices:admin/auto_create] is unauthorized for user ["
+                    + CREATE_DOC_TEMPLATED_USER
+                    + "] on [into-templated-denied]: "
+                    + "INTO creates the destination from an index template, which needs the privilege to create an index"
+            )
+        );
         assertFalse("nothing was created", indexExists("into-templated-denied"));
     }
 

@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.core.security.action.user.HasPrivilegesAction;
 import org.elasticsearch.xpack.core.security.action.user.HasPrivilegesRequest;
 import org.elasticsearch.xpack.core.security.action.user.HasPrivilegesResponse;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationTestHelper;
+import org.elasticsearch.xpack.core.security.authz.RoleDescriptor.IndicesPrivileges;
 import org.elasticsearch.xpack.core.security.authz.permission.ResourcePrivileges;
 import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.esql.action.EsqlIntoDestinationAction;
@@ -39,7 +40,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import static org.hamcrest.Matchers.containsString;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.singleValue;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
@@ -87,7 +88,6 @@ public class IntoDestinationAuthorizerTests extends ESTestCase {
         }
     }
 
-    /** A destination that exists is only written to, so the privilege to create one is not asked for. */
     public void testWritingToAnExistingDestinationDoesNotAskForTheCreationPrivilege() throws Exception {
         RecordingClient client = new RecordingClient(threadPool, null);
         authenticateAs("alice");
@@ -104,12 +104,11 @@ public class IntoDestinationAuthorizerTests extends ESTestCase {
         assertThat(client.actions, equalTo(List.of(EsqlIntoDestinationAction.NAME, HasPrivilegesAction.NAME)));
         HasPrivilegesRequest request = (HasPrivilegesRequest) client.requests.get(1);
         assertThat(request.username(), equalTo("alice"));
-        assertThat(request.indexPrivileges().length, equalTo(1));
-        assertThat(request.indexPrivileges()[0].getIndices(), equalTo(new String[] { "dest" }));
-        assertThat(request.indexPrivileges()[0].getPrivileges(), equalTo(new String[] { "create_index", "auto_configure" }));
+        IndicesPrivileges privileges = singleValue(List.of(request.indexPrivileges()));
+        assertThat(privileges.getIndices(), equalTo(new String[] { "dest" }));
+        assertThat(privileges.getPrivileges(), equalTo(new String[] { "create_index", "auto_configure" }));
     }
 
-    /** Either privilege lets a bulk create the destination, and the response reports the other as missing. */
     public void testAutoConfigureAloneIsEnoughToCreateTheDestination() throws Exception {
         RecordingClient client = new RecordingClient(threadPool, null);
         client.grantedPrivilege = "auto_configure";
@@ -118,56 +117,45 @@ public class IntoDestinationAuthorizerTests extends ESTestCase {
         authorize(client, "dest", true).actionGet();
     }
 
-    /**
-     * The security filter answers on its own thread, and planning has to continue on the executor, which asserts it. That is so for the
-     * answer about the write, and for the one about creating the destination, which comes from a second request.
-     */
-    public void testEveryDecisionIsDeliveredOnTheExecutor() throws Exception {
+    public void testBothDecisionsAreDeliveredOnTheExecutorWhenTheCreationPrivilegeIsGranted() throws Exception {
         authenticateAs("alice");
-        // One scenario per run: the privilege to create is either granted, or the caller has none
-        String granted = randomBoolean() ? "create_index" : null;
         AtomicInteger deliveries = new AtomicInteger();
-        Executor counting = task -> {
-            deliveries.incrementAndGet();
-            task.run();
-        };
-        RecordingClient client = new RecordingClient(threadPool, null);
-        client.grantedPrivilege = granted;
 
-        PlainActionFuture<Void> future = new PlainActionFuture<>();
-        IntoDestinationAuthorizer.create(client, counting).authorize("dest", true, future);
-        if (granted == null) {
-            expectThrows(ExecutionException.class, future::get);
-        } else {
-            future.actionGet();
-        }
+        authorizeCountingDeliveries(new RecordingClient(threadPool, null), deliveries).actionGet();
 
         assertThat(deliveries.get(), equalTo(2));
     }
 
-    public void testCallerWithoutTheCreationPrivilegeIsDenied() throws Exception {
+    public void testBothDecisionsAreDeliveredOnTheExecutorWhenTheCreationPrivilegeIsMissing() throws Exception {
+        authenticateAs("alice");
+        AtomicInteger deliveries = new AtomicInteger();
         RecordingClient client = new RecordingClient(threadPool, null);
         client.grantedPrivilege = null;
-        authenticateAs("alice");
 
-        ExecutionException e = expectThrows(ExecutionException.class, authorize(client, "dest", true)::get);
-        assertThat(e.getCause(), instanceOf(ElasticsearchSecurityException.class));
-        assertThat(((ElasticsearchSecurityException) e.getCause()).status(), equalTo(RestStatus.FORBIDDEN));
-        assertThat(e.getCause().getMessage(), containsString("alice"));
+        ElasticsearchSecurityException e = expectThrows(
+            ElasticsearchSecurityException.class,
+            equalTo(
+                "action [indices:admin/auto_create] is unauthorized for user [alice] on [dest]: "
+                    + "INTO creates the destination from an index template, which needs the privilege to create an index"
+            ),
+            authorizeCountingDeliveries(client, deliveries)::actionGet
+        );
+
+        assertThat(e.status(), equalTo(RestStatus.FORBIDDEN));
+        assertThat(deliveries.get(), equalTo(2));
     }
 
-    /** The write has to be allowed first, so a caller who may not write learns nothing about whether the destination exists. */
     public void testCreationPrivilegeIsNotAskedForACallerWhoMayNotWrite() throws Exception {
         ElasticsearchSecurityException denial = new ElasticsearchSecurityException("denied", RestStatus.FORBIDDEN);
         RecordingClient client = new RecordingClient(threadPool, denial);
         authenticateAs("alice");
 
         ExecutionException e = expectThrows(ExecutionException.class, authorize(client, "dest", true)::get);
+        // A caller who may not write must not learn whether the destination exists, which asking about its creation would tell
         assertThat(e.getCause(), sameInstance(denial));
         assertThat(client.actions, equalTo(List.of(EsqlIntoDestinationAction.NAME)));
     }
 
-    /** Without security the request is not authenticated, and there is nobody to ask. */
     public void testCreationPrivilegeIsNotAskedForARequestWithoutAuthentication() {
         RecordingClient client = new RecordingClient(threadPool, null);
         authorize(client, "dest", true).actionGet();
@@ -189,13 +177,22 @@ public class IntoDestinationAuthorizerTests extends ESTestCase {
         return future;
     }
 
+    private static PlainActionFuture<Void> authorizeCountingDeliveries(RecordingClient client, AtomicInteger deliveries) {
+        Executor counting = task -> {
+            deliveries.incrementAndGet();
+            task.run();
+        };
+        PlainActionFuture<Void> future = new PlainActionFuture<>();
+        IntoDestinationAuthorizer.create(client, counting).authorize("dest", true, future);
+        return future;
+    }
+
     /** Records what is sent through it, and either answers it or fails it. A client is needed since the action runs on a node. */
     private static final class RecordingClient extends NoOpClient {
         final List<String> actions = new ArrayList<>();
         final List<ActionRequest> requests = new ArrayList<>();
         @Nullable
         private final Exception failure;
-        /** The one privilege to create that the caller has, or null if it has none. */
         @Nullable
         String grantedPrivilege = "create_index";
 
@@ -216,7 +213,7 @@ public class IntoDestinationAuthorizerTests extends ESTestCase {
                 listener.onFailure(failure);
             } else if (action == HasPrivilegesAction.INSTANCE) {
                 HasPrivilegesRequest has = (HasPrivilegesRequest) request;
-                @SuppressWarnings("unchecked") // the only response type of the action that was just matched
+                @SuppressWarnings("unchecked")
                 ActionListener<HasPrivilegesResponse> answer = (ActionListener<HasPrivilegesResponse>) listener;
                 // As the API answers: for each privilege that was asked, whether the caller has it, so a caller with one of them has
                 // a complete match for none of the requests that ask for both

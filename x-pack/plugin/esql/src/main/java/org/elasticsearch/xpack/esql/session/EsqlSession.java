@@ -3814,8 +3814,8 @@ public class EsqlSession {
      * <p>
      * A destination that does not exist is an error, unless a composable index template matches it and does not forbid auto creation: the
      * first bulk then creates it, and the caller is also authorized to create it. Only a caller who was authorized is told that it does
-     * not exist. {@code writes} is false for an {@code EXPLAIN}, which never writes, so it does not need the destination to exist,
-     * creates nothing, and is only authorized to write.
+     * not exist. These requirements apply only when {@code writes} is set; without it the destination does not need to exist, nothing is
+     * created, and the caller is only authorized to write.
      * <p>
      * Date math is resolved here, once, and the resolved name replaces the typed one in the plan. The authorization, the planning
      * checks and the writer, on whichever node it runs, then all see one name, instead of each resolving the expression again and

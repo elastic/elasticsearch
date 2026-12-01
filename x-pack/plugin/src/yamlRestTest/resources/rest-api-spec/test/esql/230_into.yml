@@ -72,14 +72,6 @@ teardown:
 
 ---
 "INTO a destination that an index template matches creates it from the template":
-  - requires:
-      test_runner_features: capabilities
-      capabilities:
-        - method: POST
-          path: /_query
-          parameters: []
-          capabilities: [into_template_destination]
-      reason: "older nodes answer 404 for a destination that only a template matches"
   # Replicas are left at their default, as for the existing destination. n is an integer, which a dynamic mapping of the row would not give.
   - do:
       indices.put_index_template:
@@ -127,14 +119,6 @@ teardown:
 
 ---
 "INTO a destination that an index template matches creates nothing when no row is written":
-  - requires:
-      test_runner_features: capabilities
-      capabilities:
-        - method: POST
-          path: /_query
-          parameters: []
-          capabilities: [into_template_destination]
-      reason: "older nodes answer 404 for a destination that only a template matches"
   - do:
       indices.put_index_template:
         name: into-template

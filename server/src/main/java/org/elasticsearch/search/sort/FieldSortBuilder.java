@@ -383,7 +383,8 @@ public final class FieldSortBuilder extends SortBuilder<FieldSortBuilder> {
     }
 
     public boolean canRewriteToMatchNone() {
-        return nestedSort == null && (missing == null || "_last".equals(missing));
+        // the sum of a document's values is not bounded by the shard's min and max indexed values
+        return nestedSort == null && sortMode != SortMode.SUM && (missing == null || "_last".equals(missing));
     }
 
     /**

@@ -400,6 +400,21 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
         );
     }
 
+    public void testMultipartUploadWithPlainAndGzipBodies() {
+        final var bucket = randomIdentifier();
+        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+
+        for (boolean gzip : new boolean[] { false, true }) {
+            final var blobName = randomIdentifier("blob_name_");
+            final var bytes = randomBytesReference(randomIntBetween(100, 5_000));
+            assertEquals(RestStatus.OK, executeMultipartUpload(handler, bucket, blobName, bytes, null, gzip).restStatus());
+
+            final var response = getBlobContents(handler, bucket, blobName, null, null);
+            assertEquals(RestStatus.OK, response.restStatus());
+            assertEquals(bytes, response.body());
+        }
+    }
+
     public void testIfGenerationMatch_MultipartUpload() {
         final var bucket = randomIdentifier();
         final var handler = new GoogleCloudStorageHttpHandler(bucket);
@@ -738,15 +753,30 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
         BytesReference bytes,
         Long ifGenerationMatch
     ) {
+        // The client gzips the body unless it is told not to, so the handler has to accept both
+        return executeMultipartUpload(handler, bucket, blobName, bytes, ifGenerationMatch, randomBoolean());
+    }
+
+    private static TestHttpResponse executeMultipartUpload(
+        GoogleCloudStorageHttpHandler handler,
+        String bucket,
+        String blobName,
+        BytesReference bytes,
+        Long ifGenerationMatch,
+        boolean gzip
+    ) {
         var headers = new Headers();
         // multipart upload is required to provide boundary header
         var boundary = newMultipartBoundary();
         headers.put("Content-Type", List.of("multipart/related; boundary=" + boundary));
+        if (gzip) {
+            headers.put("Content-Encoding", List.of("gzip"));
+        }
         return handleRequest(
             handler,
             "POST",
             "/upload/storage/v1/b/" + bucket + "/" + generateQueryString("uploadType", "multipart", "ifGenerationMatch", ifGenerationMatch),
-            createGzipCompressedMultipartUploadBody(bucket, blobName, bytes, boundary),
+            createMultipartUploadBody(bucket, blobName, bytes, boundary, gzip),
             headers
         );
     }
@@ -926,11 +956,12 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
         return "__END_OF_PART__" + randomUUID();
     }
 
-    private static BytesReference createGzipCompressedMultipartUploadBody(
+    private static BytesReference createMultipartUploadBody(
         String bucketName,
         String path,
         BytesReference content,
-        String boundary
+        String boundary,
+        boolean gzip
     ) {
         final String metadataString = Strings.format("{\"bucket\":\"%s\", \"name\":\"%s\"}", bucketName, path);
         final String headerStr = """
@@ -953,9 +984,13 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
 
             --$boundary--
             """.replace("\n", "\r\n").replace("$boundary", boundary));
+        final BytesReference body = CompositeBytesReference.of(header, content, footer);
+        if (gzip == false) {
+            return body;
+        }
         final ByteArrayOutputStream out = new ByteArrayOutputStream();
         try (GZIPOutputStream gzipOutputStream = new GZIPOutputStream(out)) {
-            gzipOutputStream.write(BytesReference.toBytes(CompositeBytesReference.of(header, content, footer)));
+            gzipOutputStream.write(BytesReference.toBytes(body));
         } catch (IOException e) {
             fail(e);
         }

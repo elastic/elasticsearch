@@ -18,6 +18,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.regex.Pattern;
+import java.util.zip.GZIPInputStream;
 
 public record MultipartUpload(
     String bucket,
@@ -32,10 +33,13 @@ public record MultipartUpload(
     static final Pattern METADATA_PATTERN = Pattern.compile("\"(bucket|name|generation|crc32c|md5Hash|storageClass)\":\"([^\"]*)\"");
 
     /**
-     * Reads HTTP content of MultipartUpload. First part is always json metadata, followed by binary parts.
+     * Reads HTTP content of MultipartUpload. First part is always json metadata, followed by binary parts. The body is
+     * decompressed only if the request has {@code Content-Encoding: gzip}, otherwise it is read as is.
      */
-    public static MultipartUpload parseBody(HttpExchange exchange, InputStream gzipInput) throws IOException {
-        final var reader = MultipartContent.Reader.readGzipStream(exchange, gzipInput);
+    public static MultipartUpload parseBody(HttpExchange exchange, InputStream body) throws IOException {
+        final var contentEncoding = exchange.getRequestHeaders().getFirst("Content-Encoding");
+        final var input = "gzip".equalsIgnoreCase(contentEncoding) ? new GZIPInputStream(body) : body;
+        final var reader = MultipartContent.Reader.readStream(MultipartContent.Reader.getBoundary(exchange), input);
 
         // read first body-part - blob metadata json
         final var firstPart = reader.next();

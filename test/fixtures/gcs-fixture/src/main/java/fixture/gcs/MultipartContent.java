@@ -24,7 +24,6 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.SequencedMap;
 import java.util.regex.Pattern;
-import java.util.zip.GZIPInputStream;
 
 /**
  * Multipart content
@@ -114,14 +113,6 @@ public class MultipartContent {
         Reader(byte[] delimiter, InputStream input) {
             this.input = input;
             this.delimiter = delimiter;
-        }
-
-        public static Reader readGzipStream(HttpExchange exchange, InputStream gzipInput) throws IOException {
-            return readGzipStream(getBoundary(exchange), gzipInput);
-        }
-
-        public static Reader readGzipStream(String boundary, InputStream gzipInput) throws IOException {
-            return readStream(boundary, new GZIPInputStream(gzipInput));
         }
 
         public static String getBoundary(HttpExchange exchange) {

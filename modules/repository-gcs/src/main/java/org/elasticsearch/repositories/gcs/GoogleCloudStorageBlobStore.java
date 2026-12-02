@@ -610,8 +610,10 @@ class GoogleCloudStorageBlobStore implements BlobStore {
 
     /**
      * Uploads a blob using the "multipart upload" method (a single
-     * 'multipart/related' request containing both data and metadata. The request is
-     * gziped), see:
+     * 'multipart/related' request containing both data and metadata). The client gzips the
+     * request body by default. We turn that off because blob contents are already
+     * compressed or incompressible, so gzip only costs CPU. GCS still verifies the CRC32C
+     * checksum that the client sends with the metadata. See:
      * https://cloud.google.com/storage/docs/json_api/v1/how-tos/multipart-upload
      * @param purpose the operation purpose
      * @param blobInfo the info for the blob to be uploaded
@@ -631,8 +633,8 @@ class GoogleCloudStorageBlobStore implements BlobStore {
         assert blobSize <= getLargeBlobThresholdInBytes() : "large blob uploads should use the resumable upload method";
         try {
             final Storage.BlobTargetOption[] targetOptions = failIfAlreadyExists
-                ? new Storage.BlobTargetOption[] { Storage.BlobTargetOption.doesNotExist() }
-                : new Storage.BlobTargetOption[0];
+                ? new Storage.BlobTargetOption[] { Storage.BlobTargetOption.doesNotExist(), Storage.BlobTargetOption.disableGzipContent() }
+                : new Storage.BlobTargetOption[] { Storage.BlobTargetOption.disableGzipContent() };
             client().meteredCreate(purpose, blobInfo, buffer, offset, blobSize, targetOptions);
         } catch (final StorageException se) {
             if (failIfAlreadyExists && se.getCode() == HTTP_PRECON_FAILED) {
@@ -882,7 +884,8 @@ class GoogleCloudStorageBlobStore implements BlobStore {
                     bytesRef.bytes,
                     bytesRef.offset,
                     bytesRef.length,
-                    Storage.BlobTargetOption.generationMatch()
+                    Storage.BlobTargetOption.generationMatch(),
+                    Storage.BlobTargetOption.disableGzipContent()
                 );
                 return OptionalBytesReference.of(expected);
             } catch (Exception e) {

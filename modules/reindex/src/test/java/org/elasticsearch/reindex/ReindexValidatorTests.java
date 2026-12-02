@@ -206,6 +206,20 @@ public class ReindexValidatorTests extends ESTestCase {
         assertNull(request.getSearchRequest().routing());
     }
 
+    /**
+     * Validation runs again for each worker of a parallel reindex, on a request that is already marked. The mark is not a slice,
+     * so a destination that requires routing stays allowed when no index has slices.
+     */
+    public void testValidationIsRepeatableOnAMarkedSource() {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        ReindexValidator validator = validatorWithProject(projectMetadataWithRoutingRequired(false, true));
+        ReindexRequest request = new ReindexRequest().setSourceIndices("other-cluster:source-index").setDestIndex("dest-index");
+
+        validator.initialValidation(request);
+        assertTrue(request.getSearchRequest().isRoutingFromSlice());
+        validator.initialValidation(request);
+    }
+
     public void testSourceSliceIsKeptWhenMarkingTheSource() {
         assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         ReindexValidator validator = validatorWithProject(projectMetadataWithSliceEnabledSourceAndDestination());

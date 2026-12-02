@@ -114,7 +114,9 @@ public class ReindexValidator {
         final String destinationIndex = destination.index();
         final boolean destinationSliceEnabled = isDestinationSliceEnabled(destination, destinationIndex, projectMetadata);
         final boolean destSliceProvided = destination.isRoutingFromSlice();
-        final boolean sourceSliceMode = request.getSearchRequest().isRoutingFromSlice();
+        // Whether the source names a slice. The mark of a source that reads every slice does not count: validation runs again for
+        // each worker of a parallel reindex, on a request that already carries it.
+        final boolean sourceSliceMode = request.getSearchRequest().searchSlice() != null;
 
         final SourceSlices sourceSlices = validateNoRequiredRoutingMixedWithSlices(
             request,

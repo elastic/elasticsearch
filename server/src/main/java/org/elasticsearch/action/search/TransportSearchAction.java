@@ -556,17 +556,19 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         final boolean allowPartialSearchResults = original.allowPartialSearchResults() != null
             ? original.allowPartialSearchResults()
             : searchService.defaultAllowPartialSearchResults();
+        // A compound retriever reads the slice for its inner searches from the point in time. It gets a copy with the slice of
+        // this request, so that the builder of the caller is left alone.
         final PointInTimeBuilder pointInTime = original.pointInTimeBuilder();
-        if (pointInTime != null && pointInTime.getSearchSlice() == null && original.searchSlice() != null) {
-            // A compound retriever reads the slice for its inner searches from the point in time, also when the caller opened it.
-            pointInTime.setSearchSlice(original.searchSlice());
-        }
+        final PointInTimeBuilder rewritePointInTime = pointInTime == null || original.searchSlice() == null
+            ? pointInTime
+            : new PointInTimeBuilder(pointInTime.getEncodedId()).setKeepAlive(pointInTime.getKeepAlive())
+                .setSearchSlice(original.searchSlice());
         final QueryRewriteContext rewriteContext = searchService.getRewriteContext(
             timeProvider::absoluteStartMillis,
             clusterState.getMinTransportVersion(),
             original.getLocalClusterAlias(),
             resolvedIndices,
-            original.pointInTimeBuilder(),
+            rewritePointInTime,
             shouldMinimizeRoundtrips(original),
             isExplain,
             isProfile,

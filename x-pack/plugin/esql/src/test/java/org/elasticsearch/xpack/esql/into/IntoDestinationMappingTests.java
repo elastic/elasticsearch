@@ -331,13 +331,31 @@ public class IntoDestinationMappingTests extends ESTestCase {
         assertThat(mapping.isInDisabledObject("top"), equalTo(false));
     }
 
-    public void testSourceEnabled() {
-        assertThat(IntoDestinationMapping.resolve(project(index("on", "{\"properties\": {}}")), "on").sourceEnabled(), equalTo(true));
-        assertThat(
-            IntoDestinationMapping.resolve(project(index("off", "{\"_source\": {\"enabled\": false}, \"properties\": {}}")), "off")
-                .sourceEnabled(),
-            equalTo(false)
+    public void testDynamicFlattenedIsAccepted() {
+        IntoDestinationMapping mapping = IntoDestinationMapping.resolve(project(index("flat", """
+            {"dynamic": "flattened", "properties": {"k": {"type": "keyword"}}}""")), "flat");
+
+        assertThat(mapping.dynamicFor("unknown"), equalTo(Dynamic.FLATTENED));
+        assertThat(mapping.field("k").type(), equalTo("keyword"));
+    }
+
+    // As when the index is created, only the properties and subobjects of the earlier object are kept, so its dynamic is dropped
+    public void testLaterComponentWithoutDynamicDropsTheEarlierObjectsDynamic() {
+        ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
+        builder.put("first", component("""
+            {"properties": {"o": {"dynamic": "strict", "properties": {"a": {"type": "keyword"}}}}}"""));
+        builder.put("second", component("""
+            {"properties": {"o": {"properties": {"b": {"type": "long"}}}}}"""));
+        builder.put(
+            "tmpl",
+            ComposableIndexTemplate.builder().indexPatterns(List.of("logs-*")).componentTemplates(List.of("first", "second")).build()
         );
+
+        IntoDestinationMapping mapping = IntoDestinationMapping.resolve(builder.build(), "logs-new");
+
+        assertThat(mapping.field("o.a").type(), equalTo("keyword"));
+        assertThat(mapping.field("o.b").type(), equalTo("long"));
+        assertThat(mapping.dynamicFor("o.extra"), equalTo(Dynamic.TRUE));
     }
 
     public void testDataStreamDueToRollOverResolvesThroughItsTemplate() {
@@ -369,6 +387,37 @@ public class IntoDestinationMappingTests extends ESTestCase {
         assertThat(mapping.dataStream(), equalTo(true));
         assertThat(mapping.field("fresh").type(), equalTo("long"));
         assertThat(mapping.field("old"), nullValue());
+    }
+
+    // The backing index that the rollover creates gets the mapping overrides of the data stream too
+    public void testDataStreamDueToRollOverAppliesItsOwnMappingOverrides() {
+        ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
+        IndexMetadata backing = IndexMetadata.builder(BACKING_INDEX)
+            .settings(settings(IndexVersion.current()).put(IndexMetadata.SETTING_INDEX_HIDDEN, true))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .putMapping("{\"properties\": {\"@timestamp\": {\"type\": \"date\"}}}")
+            .build();
+        builder.put(backing, false);
+        builder.put(
+            DataStream.builder(
+                "logs-ds",
+                DataStream.DataStreamIndices.backingIndicesBuilder(List.of(backing.getIndex())).setRolloverOnWrite(true).build()
+            ).setMappings(compressed("{\"properties\": {\"fresh\": {\"type\": \"keyword\"}, \"extra\": {\"type\": \"ip\"}}}")).build()
+        );
+        builder.put(
+            "ds-tmpl",
+            ComposableIndexTemplate.builder()
+                .indexPatterns(List.of("logs-*"))
+                .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
+                .template(Template.builder().mappings(compressed("{\"properties\": {\"fresh\": {\"type\": \"long\"}}}")))
+                .build()
+        );
+
+        IntoDestinationMapping mapping = IntoDestinationMapping.resolve(builder.build(), "logs-ds");
+
+        assertThat(mapping.field("fresh").type(), equalTo("keyword"));
+        assertThat(mapping.field("extra").type(), equalTo("ip"));
     }
 
     private static ProjectMetadata project(IndexMetadata.Builder index) {

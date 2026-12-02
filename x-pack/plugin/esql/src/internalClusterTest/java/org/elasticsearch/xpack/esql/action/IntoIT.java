@@ -710,7 +710,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         assertTrue("query timed out", latch.await(30, TimeUnit.SECONDS));
         assertNull(failure.get());
         List<String> values = warnings.get().stream().map(w -> HeaderWarning.extractWarningValueFromWarningHeader(w, false)).toList();
-        assertThat(values, hasItem("INTO column [extra] is not mapped in [" + loose + "] and will be stored in _source only"));
+        assertThat(values, hasItem("INTO column [extra] is not mapped in [" + loose + "] and will not be indexed"));
 
         assertSources(loose, List.of(Map.of("k", "x", "extra", 7)));
         Map<String, Object> properties = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, loose)

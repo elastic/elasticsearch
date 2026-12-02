@@ -225,7 +225,7 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
 
     public void testUnknownColumnIsAWarningUnderFalseDynamic() {
         analyzer().projectMetadata(projectWithDestinations()).query("ROW k = \"a\", nope = 1 | INTO loose");
-        assertWarnings("INTO column [nope] is not mapped in [loose] and will be stored in _source only");
+        assertWarnings("INTO column [nope] is not mapped in [loose] and will not be indexed");
     }
 
     public void testMissingDestinationWithoutTemplateIsNotChecked() {

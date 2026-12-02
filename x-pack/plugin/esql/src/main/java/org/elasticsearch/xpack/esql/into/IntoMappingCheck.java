@@ -33,7 +33,6 @@ import java.util.stream.Collectors;
 import static java.util.Map.entry;
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.dateTimeToString;
-import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.nanoTimeToString;
 
 /**
  * Checks the columns {@code INTO} writes against the destination's mapping while the query is planned, so that a query
@@ -114,7 +113,9 @@ public final class IntoMappingCheck {
         BINARY,
         COMPLETION,
         IP_RANGE,
-        /** Types that take only structured values, such as metrics, histograms and ranges, which nothing {@code INTO} sends fits. */
+        /** Types that parse an object, such as metrics, histograms and ranges, and so take a {@code SOURCE} column and nothing else. */
+        OBJECT_VALUED,
+        /** Types that no document can set, such as a field alias. */
         UNWRITABLE
     }
 
@@ -150,19 +151,19 @@ public final class IntoMappingCheck {
         entry("binary", Family.BINARY),
         entry("completion", Family.COMPLETION),
         entry("ip_range", Family.IP_RANGE),
-        entry("aggregate_metric_double", Family.UNWRITABLE),
-        entry("histogram", Family.UNWRITABLE),
-        entry("exponential_histogram", Family.UNWRITABLE),
-        entry("tdigest", Family.UNWRITABLE),
-        entry("date_range", Family.UNWRITABLE),
-        entry("long_range", Family.UNWRITABLE),
-        entry("integer_range", Family.UNWRITABLE),
-        entry("float_range", Family.UNWRITABLE),
-        entry("double_range", Family.UNWRITABLE),
+        entry("aggregate_metric_double", Family.OBJECT_VALUED),
+        entry("histogram", Family.OBJECT_VALUED),
+        entry("exponential_histogram", Family.OBJECT_VALUED),
+        entry("tdigest", Family.OBJECT_VALUED),
+        entry("date_range", Family.OBJECT_VALUED),
+        entry("long_range", Family.OBJECT_VALUED),
+        entry("integer_range", Family.OBJECT_VALUED),
+        entry("float_range", Family.OBJECT_VALUED),
+        entry("double_range", Family.OBJECT_VALUED),
         entry("alias", Family.UNWRITABLE),
-        entry("sparse_vector", Family.UNWRITABLE),
-        entry("rank_features", Family.UNWRITABLE),
-        entry("percolator", Family.UNWRITABLE)
+        entry("sparse_vector", Family.OBJECT_VALUED),
+        entry("rank_features", Family.OBJECT_VALUED),
+        entry("percolator", Family.OBJECT_VALUED)
     );
 
     /**
@@ -178,9 +179,8 @@ public final class IntoMappingCheck {
     /** A field name that ES|QL parses without quoting. */
     private static final Pattern PLAIN_IDENTIFIER = Pattern.compile("[A-Za-z_@][A-Za-z0-9_]*(\\.[A-Za-z_@][A-Za-z0-9_]*)*");
 
-    /** A fixed instant to render the way the writer renders dates, to try against a custom {@code format}. */
+    /** A fixed instant to render the way the writer renders a datetime, to try against a custom {@code format}. */
     private static final long SAMPLE_EPOCH_MILLIS = 1768480496789L;
-    private static final long SAMPLE_EPOCH_NANOS = SAMPLE_EPOCH_MILLIS * 1_000_000L + 123_456L;
 
     /**
      * Adds a failure to {@code failures} for each column of {@code into} that {@code mapping} rejects, and one warning for the
@@ -188,13 +188,19 @@ public final class IntoMappingCheck {
      */
     public static void check(Into into, IntoDestinationMapping mapping, Failures failures, Consumer<String> warnings) {
         boolean hasTimestamp = false;
+        boolean timestampIsNull = false;
         List<String> unindexed = new ArrayList<>();
         for (Attribute column : into.child().output()) {
-            hasTimestamp |= column.name().equals(DataStreamTimestampFieldMapper.DEFAULT_PATH);
+            if (column.name().equals(DataStreamTimestampFieldMapper.DEFAULT_PATH)) {
+                // The writer leaves out a column of nulls, so the destination would see no timestamp at all.
+                boolean nulls = column.dataType() == DataType.NULL || column.dataType() == DataType.UNSUPPORTED;
+                hasTimestamp |= nulls == false;
+                timestampIsNull |= nulls;
+            }
             checkColumn(into, column, mapping, failures, unindexed);
         }
         if (unindexed.isEmpty() == false) {
-            warnings.accept(unindexedWarning(into, mapping, unindexed));
+            warnings.accept(unindexedWarning(into, unindexed));
         }
         if (mapping.dataStream() && hasTimestamp == false) {
             // Failures are deduplicated by node, so this one is attached to a node of its own rather than to the command.
@@ -202,7 +208,7 @@ public final class IntoMappingCheck {
             failures.add(
                 fail(
                     timestamp,
-                    "INTO destination [{}] is a data stream and needs a [{}] column",
+                    "INTO destination [{}] is a data stream and needs a [{}] column" + (timestampIsNull ? " that is not null" : ""),
                     into.destination(),
                     DataStreamTimestampFieldMapper.DEFAULT_PATH
                 )
@@ -210,10 +216,9 @@ public final class IntoMappingCheck {
         }
     }
 
-    private static String unindexedWarning(Into into, IntoDestinationMapping mapping, List<String> columns) {
+    private static String unindexedWarning(Into into, List<String> columns) {
         String subject = columns.size() == 1 ? "column [" + columns.getFirst() + "] is" : "columns " + columns + " are";
-        String fate = mapping.sourceEnabled() ? "will be stored in _source only" : "will be dropped, as _source is disabled";
-        return "INTO " + subject + " not mapped in [" + into.destination() + "] and " + fate;
+        return "INTO " + subject + " not mapped in [" + into.destination() + "] and will not be indexed";
     }
 
     private static void checkColumn(
@@ -351,22 +356,20 @@ public final class IntoMappingCheck {
     }
 
     /**
-     * A date column is written formatted as ISO 8601, so a field with a custom {@code format} must be able to parse that.
-     * Other columns are strings whose value decides, which is left to the destination.
+     * A datetime column is written as ISO 8601 with three fractional digits, whatever the value, so a field with a custom
+     * {@code format} that cannot parse that rejects every value. A nanos column is written with as many fractional digits as the
+     * value needs, and the other columns are strings, so which values a format parses depends on the values, which is left to the
+     * destination.
      */
     private static void checkDateFormat(Into into, Attribute at, Attribute column, MappedField field, Failures failures) {
         Object format = field.params().get("format");
         if (format == null) {
             return;
         }
-        String sample;
-        if (column.dataType() == DataType.DATETIME) {
-            sample = dateTimeToString(SAMPLE_EPOCH_MILLIS);
-        } else if (column.dataType() == DataType.DATE_NANOS) {
-            sample = nanoTimeToString(SAMPLE_EPOCH_NANOS);
-        } else {
+        if (column.dataType() != DataType.DATETIME) {
             return;
         }
+        String sample = dateTimeToString(SAMPLE_EPOCH_MILLIS);
         try {
             DateFormatter.forPattern(format.toString()).parse(sample);
         } catch (IllegalArgumentException e) {
@@ -396,7 +399,7 @@ public final class IntoMappingCheck {
         if (millis == false && seconds == false) {
             return "";
         }
-        String asMillis = column.dataType() == DataType.DATE_NANOS ? "TO_LONG(TO_DATETIME(" + name + "))" : "TO_LONG(" + name + ")";
+        String asMillis = "TO_LONG(" + name + ")";
         return millis
             ? "; use " + asMillis + " to write it as epoch milliseconds"
             : "; use " + asMillis + " / 1000 to write it as epoch seconds";
@@ -413,16 +416,40 @@ public final class IntoMappingCheck {
                 )
             );
             case FALSE -> unindexed.add(name);
-            case TRUE, RUNTIME -> {
-                // The destination adds a mapping for the column on its first write.
+            case TRUE, RUNTIME, FLATTENED -> {
+                // The destination adds a mapping for the column on its first write, or stores it in its flattened field.
             }
         }
+    }
+
+    /**
+     * Whether a string can never become a number in {@code field}: a numeric field parses a string only when it coerces, unless
+     * it ignores the values that it cannot parse, which it then drops.
+     */
+    private static boolean neverParsesStrings(Family family, MappedField field) {
+        return switch (family) {
+            case LONG, INTEGER, SMALL_INTEGER, UNSIGNED_LONG, DOUBLE, FLOAT, HALF_FLOAT -> isFalse(field.params().get("coerce"))
+                && isTrue(field.params().get("ignore_malformed")) == false;
+            case KEYWORD, TEXT, CONSTANT_KEYWORD, BOOLEAN, DATE, DATE_NANOS, IP, VERSION, GEO_POINT, GEO_SHAPE, POINT, SHAPE, DENSE_VECTOR,
+                FLATTENED, BINARY, COMPLETION, IP_RANGE, OBJECT_VALUED, UNWRITABLE -> false;
+        };
+    }
+
+    private static boolean isFalse(Object setting) {
+        return Boolean.FALSE.equals(setting) || "false".equals(setting);
+    }
+
+    private static boolean isTrue(Object setting) {
+        return Boolean.TRUE.equals(setting) || "true".equals(setting);
     }
 
     /** The outcome of writing a column of {@code type} into {@code field}. {@code type} must be writable. */
     static Compatibility compatibility(DataType type, MappedField field) {
         IntoValueKind kind = IntoValueKind.of(type);
         Family family = FAMILIES.get(field.type());
+        if (family != null && kind == IntoValueKind.KEYWORD && neverParsesStrings(family, field)) {
+            return Compatibility.INCOMPATIBLE;
+        }
         if (family == null) {
             // A type this check does not know, such as a plugin's, may take any of the values, so the mapper decides.
             return Compatibility.RUNTIME;
@@ -500,7 +527,7 @@ public final class IntoMappingCheck {
             };
             // A geo_point also parses a geohash, and an array of numbers as [lon, lat] or [lon, lat, z].
             // Cartesian coordinates may be out of the latitude and longitude range.
-            case GEO_POINT -> kind == IntoValueKind.DENSE_VECTOR
+            case GEO_POINT -> isNumeric(kind)
                 ? Compatibility.RUNTIME
                 : stringTarget(
                     kind,
@@ -510,7 +537,7 @@ public final class IntoMappingCheck {
                 kind,
                 parsedFrom(type, Set.of(DataType.GEO_POINT, DataType.GEO_SHAPE), Set.of(DataType.CARTESIAN_POINT, DataType.CARTESIAN_SHAPE))
             );
-            case POINT -> kind == IntoValueKind.DENSE_VECTOR
+            case POINT -> isNumeric(kind)
                 ? Compatibility.RUNTIME
                 : stringTarget(kind, parsedFrom(type, Set.of(DataType.GEO_POINT, DataType.CARTESIAN_POINT), Set.of()));
             case SHAPE -> stringTarget(
@@ -521,10 +548,11 @@ public final class IntoMappingCheck {
                     Set.of()
                 )
             );
-            // The number of dimensions must match, and a string must be a base64 encoded vector.
+            // The number of dimensions must match, and a string must be a base64 encoded vector. A multi-valued numeric column is
+            // written as the array of numbers that the field reads.
             case DENSE_VECTOR -> switch (kind) {
-                case DENSE_VECTOR, KEYWORD -> Compatibility.RUNTIME;
-                case INT, LONG, UNSIGNED_LONG, DOUBLE, BOOLEAN, SOURCE, STRINGIFIED -> Compatibility.INCOMPATIBLE;
+                case INT, LONG, UNSIGNED_LONG, DOUBLE, DENSE_VECTOR, KEYWORD -> Compatibility.RUNTIME;
+                case BOOLEAN, SOURCE, STRINGIFIED -> Compatibility.INCOMPATIBLE;
             };
             case FLATTENED -> kind == IntoValueKind.SOURCE ? Compatibility.OK : Compatibility.INCOMPATIBLE;
             // A binary field without doc values or store keeps any value without parsing it; otherwise it must be base64.
@@ -535,7 +563,17 @@ public final class IntoMappingCheck {
             };
             // An ip_range parses a CIDR string.
             case IP_RANGE -> kind == IntoValueKind.KEYWORD ? Compatibility.RUNTIME : Compatibility.INCOMPATIBLE;
+            // The object of a SOURCE column is what these fields parse, and the members decide. Nothing else is an object.
+            case OBJECT_VALUED -> kind == IntoValueKind.SOURCE ? Compatibility.RUNTIME : Compatibility.INCOMPATIBLE;
             case UNWRITABLE -> Compatibility.INCOMPATIBLE;
+        };
+    }
+
+    /** Whether a column of {@code kind} is written as a number, or as an array of numbers when it is multi-valued. */
+    private static boolean isNumeric(IntoValueKind kind) {
+        return switch (kind) {
+            case INT, LONG, UNSIGNED_LONG, DOUBLE, DENSE_VECTOR -> true;
+            case BOOLEAN, KEYWORD, SOURCE, STRINGIFIED -> false;
         };
     }
 

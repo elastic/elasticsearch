@@ -100,8 +100,11 @@ public class IntoMappingCheckTests extends ESTestCase {
      * The {@code O}, {@code R} and {@code X} cells were checked against the real mappers by writing one row per pair. The
      * {@code L} cells are a policy, not a mapper outcome: the mapper accepts those values and the check rejects them only
      * because an explicit cast keeps the data, as for a {@code long} into a {@code double} field, which loses bits above 2^53,
-     * unlike a {@code long} into a {@code float} field, where ES|QL has no narrower type to cast to. The unwritable types
-     * are {@code X} for every column, and a type the check does not know is {@code R} for every column, leaving it to its mapper.
+     * unlike a {@code long} into a {@code float} field, where ES|QL has no narrower type to cast to. A type that parses
+     * an object, such as {@code aggregate_metric_double}, takes only a {@code SOURCE} column, as {@code R}. A field alias takes
+     * no column, so it is {@code X} for every column, and a type the check does not know is {@code R} for every column,
+     * leaving it to its mapper. A numeric column may be an array of coordinates or of vector elements, so it is {@code R} for
+     * a {@code dense_vector}, {@code geo_point} and {@code point} field.
      */
     private static final Map<String, String> TABLE = Map.ofEntries(
         // One letter per entry of COLUMNS, in the same order.
@@ -124,23 +127,23 @@ public class IntoMappingCheckTests extends ESTestCase {
         Map.entry("date_nanos", "R R R R R R X R O X X X X X X X X X R X X X R"),
         Map.entry("ip", "R R X X X X X X X O X X X X X X X X X X X X R"),
         Map.entry("version", "O O R R R R O O O O O O O O O O O O R O O X O"),
-        Map.entry("geo_point", "R R X X X X X X X X X O X R X O X O R X X X R"),
+        Map.entry("geo_point", "R R R R R R X X X X X O X R X O X O R X X X R"),
         Map.entry("geo_shape", "R R X X X X X X X X X O O R R X X X X X X X R"),
-        Map.entry("point", "R R X X X X X X X X X O X O X X X X R X X X R"),
+        Map.entry("point", "R R R R R R X X X X X O X O X X X X R X X X R"),
         Map.entry("shape", "R R X X X X X X X X X O O O O X X X X X X X R"),
-        Map.entry("dense_vector", "R R X X X X X X X X X X X X X X X X R X X X R"),
+        Map.entry("dense_vector", "R R R R R R X X X X X X X X X X X X R X X X R"),
         Map.entry("flattened", "X X X X X X X X X X X X X X X X X X X X X O X"),
         Map.entry("binary", "R R R R R R R R R R R R R R R R R R R R R X R"),
         Map.entry("completion", "O O X X X X X O O O O O O O O O O O X O O X O"),
         Map.entry("ip_range", "R R X X X X X X X X X X X X X X X X X X X X R"),
-        Map.entry("aggregate_metric_double", "X X X X X X X X X X X X X X X X X X X X X X X"),
-        Map.entry("histogram", "X X X X X X X X X X X X X X X X X X X X X X X"),
-        Map.entry("date_range", "X X X X X X X X X X X X X X X X X X X X X X X"),
-        Map.entry("long_range", "X X X X X X X X X X X X X X X X X X X X X X X"),
+        Map.entry("aggregate_metric_double", "X X X X X X X X X X X X X X X X X X X X X R X"),
+        Map.entry("histogram", "X X X X X X X X X X X X X X X X X X X X X R X"),
+        Map.entry("date_range", "X X X X X X X X X X X X X X X X X X X X X R X"),
+        Map.entry("long_range", "X X X X X X X X X X X X X X X X X X X X X R X"),
         Map.entry("alias", "X X X X X X X X X X X X X X X X X X X X X X X"),
-        Map.entry("sparse_vector", "X X X X X X X X X X X X X X X X X X X X X X X"),
-        Map.entry("rank_features", "X X X X X X X X X X X X X X X X X X X X X X X"),
-        Map.entry("percolator", "X X X X X X X X X X X X X X X X X X X X X X X"),
+        Map.entry("sparse_vector", "X X X X X X X X X X X X X X X X X X X X X R X"),
+        Map.entry("rank_features", "X X X X X X X X X X X X X X X X X X X X X R X"),
+        Map.entry("percolator", "X X X X X X X X X X X X X X X X X X X X X R X"),
         Map.entry("some_plugin_type", "R R R R R R R R R R R R R R R R R R R R R R R"),
         Map.entry("counted_keyword", "R R R R R R R R R R R R R R R R R R R R R R R"),
         Map.entry("token_count", "R R R R R R R R R R R R R R R R R R R R R R R")
@@ -261,18 +264,51 @@ public class IntoMappingCheckTests extends ESTestCase {
         assertThat(failures(epoch, column("d", DATETIME)), contains(endsWith("; use TO_LONG(d) to write it as epoch milliseconds")));
     }
 
-    public void testCustomDateFormat_withEpochMillisAndNanosColumn_hintsToLongOfDatetime() {
-        IntoDestinationMapping nanos = mapping("{\"properties\": {\"d\": {\"type\": \"date_nanos\", \"format\": \"epoch_millis\"}}}");
+    // A nanos column prints as many fractional digits as the value needs, so which values a format parses depends on the values
+    public void testCustomDateFormat_withNanosColumn_isLeftToTheDestination() {
+        IntoDestinationMapping millisOnly = mapping("""
+            {"properties": {"d": {"type": "date_nanos", "format": "uuuu-MM-dd'T'HH:mm:ss.SSSXXX"}}}""");
+        assertThat(failures(millisOnly, column("d", DATE_NANOS)), empty());
         assertThat(
-            failures(nanos, column("d", DATE_NANOS)),
-            contains(endsWith("; use TO_LONG(TO_DATETIME(d)) to write it as epoch milliseconds"))
+            failures(
+                mapping("{\"properties\": {\"d\": {\"type\": \"date_nanos\", \"format\": \"epoch_millis\"}}}"),
+                column("d", DATE_NANOS)
+            ),
+            empty()
         );
+    }
+
+    // A datetime column always prints three fractional digits, so a format that cannot parse them rejects every value
+    public void testCustomDateFormat_withMillisOnlyFormat_acceptsDatetimeColumn() {
+        IntoDestinationMapping millisOnly = mapping("""
+            {"properties": {"d": {"type": "date", "format": "uuuu-MM-dd'T'HH:mm:ss.SSSXXX"}}}""");
+        assertThat(failures(millisOnly, column("d", DATETIME)), empty());
     }
 
     public void testCustomDateFormat_withIsoNanosFormat_passes() {
         IntoDestinationMapping isoNanos = mapping("""
             {"properties": {"d": {"type": "date_nanos", "format": "strict_date_optional_time_nanos"}}}""");
         assertThat(failures(isoNanos, column("d", DATE_NANOS)), empty());
+    }
+
+    public void testKeywordIntoNumericFieldWithoutCoercionIsRejected() {
+        for (String type : List.of("long", "integer", "short", "double", "float", "half_float")) {
+            IntoDestinationMapping mapping = mapping("{\"properties\": {\"n\": {\"type\": \"" + type + "\", \"coerce\": false}}}");
+            assertThat(
+                type,
+                failures(mapping, column("n", KEYWORD)),
+                contains("INTO cannot write column [n] of type [keyword] to field [n] of type [" + type + "] in [dest]")
+            );
+        }
+    }
+
+    public void testKeywordIntoNumericFieldIsAllowedWithCoercionOrIgnoredMalformedValues() {
+        assertThat(failures(mapping("{\"properties\": {\"n\": {\"type\": \"long\"}}}"), column("n", KEYWORD)), empty());
+        assertThat(failures(mapping("{\"properties\": {\"n\": {\"type\": \"long\", \"coerce\": true}}}"), column("n", KEYWORD)), empty());
+        IntoDestinationMapping ignoring = mapping(
+            "{\"properties\": {\"n\": {\"type\": \"long\", \"coerce\": false, \"ignore_malformed\": true}}}"
+        );
+        assertThat(failures(ignoring, column("n", KEYWORD)), empty());
     }
 
     public void testMapperMetadataColumnsAreRejected() {
@@ -390,20 +426,34 @@ public class IntoMappingCheckTests extends ESTestCase {
         IntoDestinationMapping mapping = mapping("{\"dynamic\": false, \"properties\": {\"k\": {\"type\": \"keyword\"}}}");
         assertThat(
             warnings(mapping, column("a", LONG), column("k", KEYWORD)),
-            contains("INTO column [a] is not mapped in [dest] and will be stored in _source only")
+            contains("INTO column [a] is not mapped in [dest] and will not be indexed")
         );
         assertThat(
             warnings(mapping, column("a", LONG), column("b", LONG)),
-            contains("INTO columns [a, b] are not mapped in [dest] and will be stored in _source only")
+            contains("INTO columns [a, b] are not mapped in [dest] and will not be indexed")
         );
     }
 
-    public void testUnknownColumnUnderFalseDynamicWithoutSourceWarnsThatItIsDropped() {
+    // Whether a column that is not indexed can be read back from _source depends on more than the mapping, so the warning does not say
+    public void testUnknownColumnUnderFalseDynamicWithDisabledSourceWarnsTheSame() {
         IntoDestinationMapping mapping = mapping("""
             {"dynamic": false, "_source": {"enabled": false}, "properties": {}}""");
+        assertThat(warnings(mapping, column("a", LONG)), contains("INTO column [a] is not mapped in [dest] and will not be indexed"));
+    }
+
+    public void testUnknownColumnUnderFlattenedDynamicIsAllowed() {
+        IntoDestinationMapping mapping = mapping("""
+            {"dynamic": "flattened", "properties": {"k": {"type": "keyword"}}}""");
+        assertThat(failures(mapping, column("k", KEYWORD), column("unknown", LONG)), empty());
+        assertThat(warnings(mapping, column("unknown", LONG)), empty());
+    }
+
+    // The writer leaves out a column of nulls, so the destination would see no timestamp at all
+    public void testDataStreamRejectsATimestampColumnOfNulls() {
+        IntoDestinationMapping dataStream = dataStreamMapping("{\"properties\": {\"@timestamp\": {\"type\": \"date\"}}}");
         assertThat(
-            warnings(mapping, column("a", LONG)),
-            contains("INTO column [a] is not mapped in [dest] and will be dropped, as _source is disabled")
+            failures(dataStream, column("@timestamp", NULL)),
+            contains("INTO destination [dest] is a data stream and needs a [@timestamp] column that is not null")
         );
     }
 

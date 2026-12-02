@@ -11,7 +11,8 @@ products:
 
 # {{promql}} HTTP API [promql-http-api]
 
-{{prom}}-compatible clients, such as Grafana, use this API to query time series metrics stored in {{es}}.
+Use this API to query time series metrics stored in {{es}} from {{prom}}-compatible clients, such as Grafana.
+Clients connect to {{es}} directly, without sidecars or adapters.
 Calls run under the `/_prometheus/` prefix and follow the [{{prom}} HTTP API](https://prometheus.io/docs/prometheus/latest/querying/api/).
 {{esql}} queries run {{promql}} with the [`PROMQL` source command](/reference/query-languages/esql/commands/promql.md).
 
@@ -62,7 +63,7 @@ Responses use JSON. Successful calls return HTTP 200 with:
 
 The `data` object shape depends on the route (for example, `resultType` and `result` for [query]({{es-apis}}operation/operation-prometheus-query) and [query_range]({{es-apis}}operation/operation-prometheus-query-range)).
 
-When the `limit` is reached and the server detects truncation, the response might include a top-level `warnings` array (strings). The preview uses a fixed message such as `results truncated due to limit`.
+When the `limit` is reached and the server detects truncation, the response might include a top-level `warnings` array (strings). The warning is `results truncated due to limit`.
 
 Numeric sample values in query results are JSON strings (including `NaN`, `+Inf`, and `-Inf`), matching common {{prom}} JSON encoding.
 
@@ -85,7 +86,7 @@ Those responses typically use `errorType: timeout` or `execution` depending on t
 ## Related pages
 
 - [{{es}} {{prom}} APIs]({{es-apis}}group/endpoint-prometheus)
-- [{{es-serverless}} {{prom}} APIs]({{es-serverless-apis}}group/endpoint-prometheus).
+- [{{es-serverless}} {{prom}} APIs]({{es-serverless-apis}}group/endpoint-prometheus)
 - [{{prom}} remote write](docs-content://manage-data/data-store/data-streams/tsds-ingest-prometheus-remote-write.md)
 - [`PROMQL` command ({{esql}})](/reference/query-languages/esql/commands/promql.md)
 - [Use {{es}} as a {{prom}} data source in Grafana](promql-grafana.md)

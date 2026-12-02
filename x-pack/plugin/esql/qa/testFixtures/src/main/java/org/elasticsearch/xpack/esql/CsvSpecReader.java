@@ -46,6 +46,8 @@ public final class CsvSpecReader {
         return ctx;
     }
 
+    private static final Pattern LITERAL_POSITION = Pattern.compile("\\b\\d+:\\d+\\b");
+
     private static Pattern warningRegexToPattern(String regex) {
         return Pattern.compile(".*" + regex + ".*");
     }
@@ -766,6 +768,16 @@ public final class CsvSpecReader {
 
         public List<Pattern> expectedWarningsRegex() {
             return expectedWarningsRegex;
+        }
+
+        /**
+         * Whether an expected warning spells out a position in the query, like {@code Line 3:52}. Exact warnings do, and so does a
+         * regex with digits in a position. A regex like {@code Line \d+:\d+} or one without a position doesn't. Changing the query in
+         * a way that shifts positions, like prepending a {@code SET}, breaks a test whose warnings have positions.
+         */
+        public boolean expectedWarningsHavePositions() {
+            return expectedWarnings.isEmpty() == false
+                || expectedWarningsRegexString.stream().anyMatch(r -> LITERAL_POSITION.matcher(r).find());
         }
 
         /**

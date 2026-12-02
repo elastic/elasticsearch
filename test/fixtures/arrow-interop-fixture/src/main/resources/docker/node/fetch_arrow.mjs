@@ -14,7 +14,9 @@
 //
 // Besides, a column has "children" (name, type, nullable, metadata, and children, for each child field) if its type is nested, and
 // "rawValues" if it is a timestamp, or a list of timestamps, with a microsecond or nanosecond unit (the exact integers of that unit, which
-// "values" truncates).
+// "values" truncates), and "geojson" if it is of the geoarrow.wkb extension type, or a list of it: the geometries as wkx (here) or shapely
+// (in the Python client) parse the WKB, as GeoJSON geometries ({"type", "coordinates"}, or {"type", "geometries"}), to check that real WKB
+// libraries accept what Elasticsearch writes.
 // "nullCount" is the number of nulls that the stream declares, summed over the batches: it is the stream's claim, to be compared to
 // the nulls actually found in "values". The offsets and child lengths of each batch are also checked (apache-arrow doesn't validate
 // them), and the client fails if they aren't consistent. Unlike pyarrow, it doesn't check UTF-8.
@@ -24,15 +26,17 @@
 // - type names are pyarrow's, e.g. "int32", "string", "timestamp[ms]", "list<string>", "struct<a: int32>"
 //   (types we don't know are reported as "unknown:<native name>" so that they show up in tests);
 // - timestamps and dates are epoch milliseconds (sub-millisecond precision is truncated, the type name still
-//   carries the original unit);
+//   carries the original unit). apache-arrow throws for timestamps that don't fit in a JS number, so they are read from the raw integers;
 // - 64-bit integers outside of the JS safe integer range are strings (doubles always stay numbers);
 // - floating point values that are integers are printed without a decimal part (JS makes no difference between 1.0 and 1);
 // - decimal values are not normalized (they are reported as unknown by Elasticsearch anyway);
 // - binary values are {"base64": "..."};
 // - NaN and infinities are the strings "NaN", "Infinity" and "-Infinity".
+// - GeoJSON coordinates are numbers, normalized like floating point values;
 // - extension types are reported as their storage type, and the field metadata has "ARROW:extension:name" and "ARROW:extension:metadata" whether or
 //   not the library knows the extension.
 import { DateUnit, RecordBatchReader, TimeUnit, Type } from "apache-arrow";
+import wkx from "wkx";
 
 const TIME_UNITS = {
   [TimeUnit.SECOND]: "s",
@@ -109,9 +113,35 @@ function describeChild(field) {
   return description;
 }
 
-function hasRawValues(t) {
+/** The timestamp type of a timestamp or of a list of timestamps, or null for other types. */
+function timestampType(t) {
   const type = t.typeId === Type.List ? t.children[0].type : t;
-  return type.typeId === Type.Timestamp && (type.unit === TimeUnit.MICROSECOND || type.unit === TimeUnit.NANOSECOND);
+  return type.typeId === Type.Timestamp ? type : null;
+}
+
+function hasRawValues(t) {
+  const type = timestampType(t);
+  return type !== null && (type.unit === TimeUnit.MICROSECOND || type.unit === TimeUnit.NANOSECOND);
+}
+
+/**
+ * Converts the exact integer of a timestamp (or the integers of a list of timestamps) to epoch milliseconds, rounding towards negative
+ * infinity. The vector getters of apache-arrow throw for timestamps that don't fit in a JavaScript number, even though the Arrow data is
+ * valid, so timestamps are read from the raw integers.
+ */
+function toMillis(raw, unit) {
+  if (raw === null) {
+    return null;
+  }
+  if (Array.isArray(raw)) {
+    return raw.map((v) => toMillis(v, unit));
+  }
+  if (unit === TimeUnit.SECOND) {
+    return raw * 1000n;
+  }
+  const divisor = { [TimeUnit.MILLISECOND]: 1n, [TimeUnit.MICROSECOND]: 1000n, [TimeUnit.NANOSECOND]: 1000000n }[unit];
+  // BigInt division truncates towards zero
+  return raw % divisor < 0n ? raw / divisor - 1n : raw / divisor;
 }
 
 /** A function that returns the exact integer of the timestamp at an index of some data, as the vector getter loses the sub-millisecond part. */
@@ -129,7 +159,8 @@ function rawTimestamps(vector) {
     const isList = data.type.typeId === Type.List;
     const read = timestampReader(isList ? data.children[0] : data);
     for (let i = 0; i < data.length; i++, index++) {
-      if (vector.get(index) === null) {
+      // Not vector.get(), which throws for the timestamps that are too large
+      if (!vector.isValid(index)) {
         result.push(null);
       } else if (isList) {
         const values = [];
@@ -219,6 +250,25 @@ function toJson(_key, value) {
   return value;
 }
 
+/** Whether a field, or the elements of a list field, are GeoArrow WKB geometries. */
+function isWkb(field) {
+  if (fieldMetadata(field)["ARROW:extension:name"] === "geoarrow.wkb") {
+    return true;
+  }
+  return field.type.typeId === Type.List && isWkb(field.type.children[0]);
+}
+
+/** The geometries of values that are WKB (as Uint8Array), or lists of them, as parsed by wkx. */
+function geojson(values) {
+  if (values === null) {
+    return null;
+  }
+  if (Array.isArray(values)) {
+    return values.map(geojson);
+  }
+  return wkx.Geometry.parse(Buffer.from(values)).toGeoJSON();
+}
+
 function requestHeaders() {
   const headers = { "content-type": "application/json", accept: "application/vnd.apache.arrow.stream" };
   for (const line of (process.env.ARROW_HEADERS ?? "").split("\n")) {
@@ -257,13 +307,19 @@ async function main() {
     for (let i = 0; i < schema.fields.length; i++) {
       const vector = batch.getChildAt(i);
       validate(vector.data[0], schema.fields[i].name);
-      for (const v of vector) {
-        values[i].push(normalize(v, schema.fields[i].type));
+      const timestamps = timestampType(schema.fields[i].type);
+      if (timestamps !== null) {
+        const raw = rawTimestamps(vector);
+        values[i].push(...raw.map((v) => toMillis(v, timestamps.unit)));
+        if (hasRawValues(schema.fields[i].type)) {
+          rawValues[i].push(...raw);
+        }
+      } else {
+        for (const v of vector) {
+          values[i].push(normalize(v, schema.fields[i].type));
+        }
       }
       nullCounts[i] += vector.nullCount;
-      if (hasRawValues(schema.fields[i].type)) {
-        rawValues[i].push(...rawTimestamps(vector));
-      }
     }
     if (abortAfter > 0 && batches.length >= abortAfter) {
       aborted = true;
@@ -286,6 +342,9 @@ async function main() {
     }
     if (hasRawValues(field.type)) {
       column.rawValues = rawValues[i];
+    }
+    if (isWkb(field)) {
+      column.geojson = geojson(values[i]);
     }
     return column;
   });

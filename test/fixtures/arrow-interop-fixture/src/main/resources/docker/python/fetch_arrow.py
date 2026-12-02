@@ -15,7 +15,9 @@ client aborted, "aborted" is true and "batches" and "columns" only have what it 
 
 Besides, a column has "children" (name, type, nullable, metadata, and children, for each child field) if its type is nested, and
 "rawValues" if it is a timestamp, or a list of timestamps, with a microsecond or nanosecond unit (the exact integers of that unit, which
-"values" truncates).
+"values" truncates), and "geojson" if it is of the geoarrow.wkb extension type, or a list of it: the geometries as shapely (here) or wkx
+(in the Node.js client) parse the WKB, as GeoJSON geometries ({"type", "coordinates"}, or {"type", "geometries"}), to check that real WKB
+libraries accept what Elasticsearch writes.
 "nullCount" is the number of nulls that the stream declares, summed over the batches: it is the stream's claim, to be compared to
 the nulls actually found in "values". Each batch is also fully validated (offsets, UTF-8, child lengths), and the client fails if it isn't valid.
 
@@ -30,6 +32,7 @@ lets tests keep a single table of expected values. Keep both scripts in sync. Th
 - decimal values are not normalized (they are reported as unknown by Elasticsearch anyway);
 - binary values are {"base64": "..."};
 - NaN and infinities are the strings "NaN", "Infinity" and "-Infinity".
+- GeoJSON coordinates are numbers, normalized like floating point values;
 - extension types are reported as their storage type, and the field metadata has "ARROW:extension:name" and "ARROW:extension:metadata" whether or
   not the library knows the extension.
 """
@@ -45,6 +48,7 @@ import urllib.request
 
 import pyarrow as pa
 import pyarrow.ipc as ipc
+import shapely
 
 MAX_SAFE_INTEGER = 2**53 - 1
 
@@ -191,6 +195,33 @@ def convert(scalar):
     return str(value)  # decimals, times, ...
 
 
+def is_wkb(field):
+    """Whether a field, or the elements of a list field, are GeoArrow WKB geometries."""
+    if field_metadata(field).get("ARROW:extension:name") == "geoarrow.wkb":
+        return True
+    return pa.types.is_list(field.type) and is_wkb(field.type.value_field)
+
+
+def geojson_value(geometry):
+    """A shapely geometry interface (nested dicts, lists and tuples) as normalized GeoJSON."""
+    if isinstance(geometry, dict):
+        return {k: geojson_value(v) for k, v in geometry.items()}
+    if isinstance(geometry, (list, tuple)):
+        return [geojson_value(v) for v in geometry]
+    if isinstance(geometry, (int, float)):
+        return number(geometry)
+    return geometry
+
+
+def geojson(values):
+    """The geometries of normalized values that are {"base64": ...} WKB, or lists of them, as parsed by shapely."""
+    if values is None:
+        return None
+    if isinstance(values, list):
+        return [geojson(v) for v in values]
+    return geojson_value(shapely.from_wkb(base64.b64decode(values["base64"])).__geo_interface__)
+
+
 def request_headers():
     headers = {"content-type": "application/json", "accept": "application/vnd.apache.arrow.stream"}
     for line in os.environ.get("ARROW_HEADERS", "").splitlines():
@@ -258,6 +289,8 @@ def main():
             column["children"] = [describe_child(c) for c in children]
         if has_raw_values(field.type):
             column["rawValues"] = raw_values[i]
+        if is_wkb(field):
+            column["geojson"] = geojson(values[i])
         columns.append(column)
     output = {"contentType": content_type, "contentEncoding": content_encoding, "batches": batch_sizes, "columns": columns}
     if aborted:

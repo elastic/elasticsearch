@@ -119,6 +119,7 @@
     "children": [
       {"name": "$data$", "type": "binary", "nullable": false, "metadata": {"ARROW:extension:name": "geoarrow.wkb", "ARROW:extension:metadata": "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\"}", "elastic:type": "geo_point"}}
     ],
+    "geojson": [[{"type": "Point", "coordinates": [90, 45]}, {"type": "Point", "coordinates": [-90, -45]}], null, [{"type": "Point", "coordinates": [45, 22.5]}]],
     "values": [
       [{"base64": "AQEAAAAAAAAAAIBWQAAAAAAAgEZA"}, {"base64": "AQEAAAAAAAAAAIBWwAAAAAAAgEbA"}],
       null,
@@ -129,6 +130,7 @@
     "children": [
       {"name": "$data$", "type": "binary", "nullable": false, "metadata": {"ARROW:extension:name": "geoarrow.wkb", "ARROW:extension:metadata": "{\"crs\":\"OGC:CRS84\",\"crs_type\":\"authority_code\"}", "elastic:type": "geo_shape"}}
     ],
+    "geojson": [[{"type": "LineString", "coordinates": [[0, 0], [90, 45]]}, {"type": "Point", "coordinates": [45, 22.5]}], null, [{"type": "Point", "coordinates": [-45, -22.5]}]],
     "values": [
       [{"base64": "AQIAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgFZAAAAAAACARkA="}, {"base64": "AQEAAAAAAAAAAIBGQAAAAAAAgDZA"}],
       null,
@@ -139,6 +141,7 @@
     "children": [
       {"name": "$data$", "type": "binary", "nullable": false, "metadata": {"ARROW:extension:name": "geoarrow.wkb", "elastic:type": "cartesian_point"}}
     ],
+    "geojson": [[{"type": "Point", "coordinates": [1.5, 2.5]}, {"type": "Point", "coordinates": [-1.5, 0.5]}], null, [{"type": "Point", "coordinates": [0.5, 0.5]}]],
     "values": [
       [{"base64": "AQEAAAAAAAAAAAD4PwAAAAAAAARA"}, {"base64": "AQEAAAAAAAAAAAD4vwAAAAAAAOA/"}],
       null,
@@ -149,6 +152,7 @@
     "children": [
       {"name": "$data$", "type": "binary", "nullable": false, "metadata": {"ARROW:extension:name": "geoarrow.wkb", "elastic:type": "cartesian_shape"}}
     ],
+    "geojson": [[{"type": "LineString", "coordinates": [[0, 0], [1.5, 2.5]]}, {"type": "Point", "coordinates": [2.5, 1.5]}], null, [{"type": "Point", "coordinates": [3.5, -1.5]}]],
     "values": [
       [{"base64": "AQIAAAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPg/AAAAAAAABEA="}, {"base64": "AQEAAAAAAAAAAAAEQAAAAAAAAPg/"}],
       null,

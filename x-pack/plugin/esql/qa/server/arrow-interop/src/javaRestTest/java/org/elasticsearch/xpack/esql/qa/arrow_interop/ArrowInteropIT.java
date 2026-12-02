@@ -88,9 +88,10 @@ public class ArrowInteropIT extends ESRestTestCase {
     /**
      * Details that a client reports for some columns only. They are compared only for the columns whose expectations have them,
      * so that most scenarios don't need to repeat them: {@code children} are the fields of nested types, with their nullability and
-     * metadata, and {@code rawValues} are the exact integers of timestamps that are finer than milliseconds.
+     * metadata, {@code rawValues} are the exact integers of timestamps that are finer than milliseconds, and {@code geojson} are the
+     * geometries that WKB libraries parse from the geometry columns.
      */
-    private static final List<String> OPTIONAL_DETAILS = List.of("children", "rawValues");
+    private static final List<String> OPTIONAL_DETAILS = List.of("children", "rawValues", "geojson");
 
     /** The scenarios whose columns are all in the result of {@link #allTypesQuery}, in that order. */
     private static final List<String> ALL_TYPES_SCENARIOS = List.of(
@@ -257,7 +258,8 @@ public class ArrowInteropIT extends ESRestTestCase {
     /**
      * Geometries are WKB binary, tagged as GeoArrow through the field metadata (what Arrow calls an extension type, which
      * libraries that don't know it read as the underlying binary type). Only geographic types have a CRS.
-     * Coordinates are chosen so that they are exactly represented by the encoding of the geo types.
+     * Coordinates are chosen so that they are exactly represented by the encoding of the geo types. The clients also parse the WKB
+     * with a library of their own, which must find the geometries that were indexed.
      */
     public void testGeo() throws IOException {
         assertColumns("FROM arrow-interop | SORT i | KEEP gp, gs, cp, cs", "geo");
@@ -388,6 +390,20 @@ public class ArrowInteropIT extends ESRestTestCase {
             );
             assertEquals("Columns decoded by " + client.language(), expected, decodedColumns(result, expected, Set.of(), client));
         }
+    }
+
+    /**
+     * Values at the limits of their type, that clients may mishandle: integers that don't fit in a JavaScript number, floats that are
+     * widened to doubles, strings that are empty, or have characters outside of the Basic Multilingual Plane or a NUL, and addresses
+     * and versions that are not the ones of the usual examples. Dates at the limits of {@code date} and {@code date_nanos} are
+     * too large for the milliseconds of the clients, which print them as strings, and so the exact nanoseconds are checked.
+     * Geometries have a polygon with a hole, and a collection of several types, which are the layouts of WKB that are nested the deepest.
+     */
+    public void testEdgeValues() throws IOException {
+        indexResources("arrow-interop-edge", "edge_mapping.json", "edge_bulk.ndjson");
+        String query = "FROM arrow-interop-edge | SORT i | KEEP by, sh, inte, lng, fl, hf, sf, ul, t, dn, k, ip, v, gs, dv";
+        assertColumns(query, "edge_values");
+        assertColumns(query, expectedColumns("edge_values"), Set.of(), pageSize(1), List.of(1, 1, 1));
     }
 
     /** The schema is sent even if there are no rows. */

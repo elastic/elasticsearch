@@ -5,6 +5,10 @@ Runs the official Apache Arrow libraries of other languages, `pyarrow` (Python) 
 (`POST /_query?format=arrow`) can be fetched over HTTP and decoded by real-world clients, and not only by
 Arrow Java.
 
+Besides the Arrow libraries, the clients have a WKB library of their own language (`shapely` and `wkx`), that parses the
+geometries of the geographic columns, to check that what Elasticsearch writes is accepted by libraries that
+consumers of this data use.
+
 The fixture only fetches and decodes. It does not judge what it decoded: each client prints a JSON description
 of what it read, and the test that uses the fixture asserts on it. The expected values live in Java only.
 
@@ -127,6 +131,7 @@ a single table of expected values for all languages:
 | `columns[].metadata` | Custom metadata of the field (`{}` if none), as a string to string object. Includes `elastic:type`, the exact ES|QL type, and for extension types the `ARROW:extension:name` and `ARROW:extension:metadata` keys. |
 | `columns[].values`   | The values of the field for all rows of all batches, concatenated. A null is `null`. |
 | `columns[].children` | Only for nested types (lists and structs): the child fields, each with `name`, `type`, `nullable`, `metadata`, and its own `children` if it is nested. It shows what `type` doesn't: whether the children are nullable (the element of a list is not), and their metadata. The element of a list is named `$data$`. |
+| `columns[].geojson`  | Only for geometries (the `geoarrow.wkb` extension type, or a list of it): the geometries as parsed from the WKB by `shapely` or `wkx`, as GeoJSON geometries (`{"type", "coordinates"}`, or `{"type", "geometries"}` for collections), in the same nesting as `values` (a list for a list column, `null` for a null). Coordinates are numbers normalized like floating point values. |
 | `columns[].rawValues` | Only for timestamps, or lists of timestamps, of microsecond or nanosecond unit: the exact integers of that unit (as strings when outside of the safe integer range), as `values` is truncated to milliseconds. |
 
 Lists are JSON arrays, structs are JSON objects keyed by field name, and dictionary-encoded values are
@@ -147,7 +152,7 @@ The two libraries represent some things differently. To print the same JSON, the
 |---------|------|
 | Type names | Always [pyarrow's names](#type-names). |
 | Timestamps and dates | Epoch milliseconds (an integer), whatever the unit of the Arrow type (`date32` is converted from days). Sub-millisecond precision is rounded down to the millisecond. The type name still shows the original unit. |
-| Large integers | `int64` and `uint64` values outside of `-(2^53-1)..2^53-1`, which JavaScript can't represent exactly, are strings (e.g. `"1152921504606846976"`). Others are numbers. |
+| Large integers | `int64` and `uint64` values outside of `-(2^53-1)..2^53-1`, which JavaScript can't represent exactly, are strings (e.g. `"1152921504606846976"`). Others are numbers. This includes the epoch milliseconds of timestamps: `apache-arrow` throws when it reads one that is too large, so the Node.js client reads them from the raw integers. |
 | Floating point | Values that are whole numbers are printed without a decimal part (`1`, not `1.0`), as JavaScript doesn't distinguish them. `NaN`, `Infinity` and `-Infinity` are the strings `"NaN"`, `"Infinity"` and `"-Infinity"`, as JSON has no such numbers. |
 | Binary | `{ "base64": "..." }`, with standard base64 and padding. |
 | Decimals | Only the type name is normalized (`decimal128(p, s)`). Values are not, and ES|QL doesn't produce them. |

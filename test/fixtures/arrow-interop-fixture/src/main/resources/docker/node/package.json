@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "apache-arrow": "21.2.0"
+    "apache-arrow": "21.2.0",
+    "wkx": "0.5.0"
   }
 }

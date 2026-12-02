@@ -112,7 +112,6 @@ import java.util.stream.Stream;
 
 import static org.elasticsearch.ExceptionsHelper.unwrapCausesAndSuppressed;
 import static org.elasticsearch.action.support.ActionTestUtils.assertNoFailureListener;
-import static org.elasticsearch.test.hamcrest.OptionalMatchers.isPresent;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -535,11 +534,9 @@ public class SnapshotResiliencyTests extends ESTestCase {
             assertThat(getRepositoryData(repository).getSnapshotIds(), empty());
         } else {
             final Exception failure = safeAwaitFailure(deleteSnapshotListener);
-            assertThat(
-                "unexpected failure deleting snapshot: " + failure,
-                unwrapCausesAndSuppressed(failure, t -> t instanceof Exception e && MasterService.isPublishFailureException(e)),
-                isPresent()
-            );
+            if (unwrapCausesAndSuppressed(failure, t -> t instanceof Exception e && MasterService.isPublishFailureException(e)).isEmpty()) {
+                throw new AssertionError("unexpected failure deleting snapshot", failure);
+            }
         }
     }
 

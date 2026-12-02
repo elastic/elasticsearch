@@ -781,3 +781,8 @@ tests:
   - :x-pack:plugin:esql:test
   method: testEvaluateBlockWithoutNulls {TestCase=<int, 13 doubles> null in 0}
   issue: https://github.com/elastic/elasticsearch/issues/168315
+- class: org.elasticsearch.xpack.esql.expression.function.scalar.math.RoundToTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testEvaluate {TestCase=<double, 7 doubles> null in 4}
+  issue: https://github.com/elastic/elasticsearch/issues/168319

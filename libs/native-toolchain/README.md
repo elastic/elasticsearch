@@ -168,7 +168,7 @@ with the same rebuild, bump and push sequence.
    - `toolchainImage`: the newest tag in use (`git grep es-native-cross-toolchain:`), pinned by
      digest (`:<N>@sha256:<digest>`);
    - `forwardedEnvironment`, the environment variables the build reads (e.g. simdvec and simdjson forward
-     `CLANG_CXX`). Only listed variables reach the build, and those that are set are part of the hash
+     `CLANG_CXX`). In `docker` mode, only listed variables reach the build, and those that are set are part of the hash
      (see *Publish a library*);
    - `supportedPlatforms`, in step with the `unavailableOn` of the Java bindings;
    - the repository variables (`artifactRepositoryUrl`, `artifactName`, `publishCredentialEnvironmentVariable`),

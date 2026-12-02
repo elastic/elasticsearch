@@ -21,7 +21,9 @@
 # ../build.gradle; see libs/native-toolchain/README.md.
 
 HEADERS    = -I src/vec/headers/
-CXXFLAGS   = -std=c++17 -O3 -fpic -g -fstandalone-debug -DNDEBUG
+# -MMD -MP write a .d file next to each object, listing the project headers it includes (included at
+# the end of this file), so editing a header rebuilds the objects that use it.
+CXXFLAGS   = -std=c++17 -O3 -fpic -g -fstandalone-debug -DNDEBUG -MMD -MP
 
 # Per-architecture march flags
 MARCH_AARCH64_TIER1 = armv8.2-a+dotprod
@@ -224,3 +226,6 @@ $(OBJ_DARWIN) $(OBJ_LIN_ARM) $(OBJ_LIN_X64) $(OBJ_WIN_X64) $(OUT_DIR_AARCH64) $(
 
 clean:
 	rm -rf build/obj build/libs/vec/shared
+
+# Header dependencies written by -MMD. Included last so that none of their rules becomes the default goal.
+-include $(wildcard build/obj/*/*.d)

@@ -21,7 +21,7 @@ project:
 
 - apply the `elasticsearch.foreign-library` and `elasticsearch.foreign-api` Gradle plugins, and
   `requires org.elasticsearch.foreign;` in `module-info.java`;
-- annotate every abstract method with `@Function("exact_c_symbol")`;
+- annotate every abstract method with `@Function("exact_c_symbol")` (or `@StructFactory` for struct factories);
 - obtain the library with `LibraryProvider.lookupLibrary(FooLibrary.class)`.
 
 The processor supports, besides plain downcalls:
@@ -48,7 +48,8 @@ degrades there, and document it: `libs/simdvec` and `libs/simdjson` fall back to
 - Paths differ (`\` vs `/`, and `;` vs `:` as the path separator; `es.nativelibs.path` is split on
   `File.pathSeparator`), and so do library file names.
 - POSIX and Win32 APIs differ:
-  `@CaptureSystemError` reports `errno` or `GetLastError` depending on the platform.
+  `@CaptureSystemError` reports `errno` on POSIX or `GetLastError` on Windows, so it is only allowed
+  in a library that `unavailableOn` restricts to one of the two.
 
 ## Bounds checks
 
@@ -68,7 +69,10 @@ wraps a `protected abstract ..._raw` binding (see `SimdVecLibrary`): throw an ex
 always be checked in production, or `assert` for debug-only checks.
 
 `@RawAddress` passes a native segment as a raw address, avoiding the shared-session acquire/release on
-hot calls; the generated code keeps the segment reachable for the duration of the call.
+hot calls. The generated code keeps the segment reachable for the duration of the call.
+NOTE: that does not mean the annotation guarantees that the associated arena is kept open:
+it can't. If another thread closes a shared arena during the call, the native code reads or
+writes freed memory. It's on you to ensure this does not happen.
 
 ## Memory should be allocated on the Java side
 
@@ -78,7 +82,8 @@ or anything they call. Inputs, outputs and scratch space are `MemorySegment`s th
 an `Arena` and passes in, with their sizes as arguments.
 
 This is what makes the rest of the safety model work. Memory owned by an `Arena` has a lifetime the
-JVM enforces: a use after close fails in Java instead of corrupting native memory. Its extent is visible to
+JVM enforces: a use after close fails in Java instead of corrupting native memory (except with
+`@RawAddress`, see above). Its extent is visible to
 the bounds-check annotations, which can only check the segments they are given. And tests can back it
 with `GuardPageAllocator`, which cannot see memory native code allocated for itself.
 
@@ -121,4 +126,5 @@ Java, not with a native unit-test framework.
 Benchmarks are built with JMH on top the Java bindings, in the same project: apply the
 `elasticsearch.benchmark` plugin, put them in `src/benchmark/java`, and run
 `./gradlew :libs:<library>:benchmark`. The plugin adds JMH to the `benchmark` source set and passes the
-native library path to the forked JVMs.
+native library path to the forked JVMs as a JVM option. To add JVM options in `@Fork`, use
+`jvmArgsAppend` or `jvmArgsPrepend`: `jvmArgs` replaces the options, and the path with them.

@@ -16,18 +16,17 @@ import org.elasticsearch.tasks.Task;
 
 public class SearchCaptureContextBuilder extends QueryCaptureContextBuilder<SearchCaptureContext, SearchRequest, SearchResponse> {
     private final NamedWriteableRegistry namedWriteableRegistry;
-    // Starts as the request's own source and is replaced once the coordinator rewrite completes.
-    private volatile SearchSourceBuilder source;
+    // Set once the coordinator rewrite completes. The user's own source is read from the request.
+    private volatile SearchSourceBuilder rewrittenSource;
 
     public SearchCaptureContextBuilder(Task task, NamedWriteableRegistry namedWriteableRegistry, SearchRequest request) {
         super(task, request);
         this.namedWriteableRegistry = namedWriteableRegistry;
-        this.source = request.source();
     }
 
-    // Replace the request's source with a new one e.g after coordinator rewrite
-    void replaceSource(SearchSourceBuilder newSource) {
-        this.source = newSource;
+    // Retain the source after coordinator rewrite alongside, not instead of, the request's own source.
+    void setRewrittenSource(SearchSourceBuilder rewrittenSource) {
+        this.rewrittenSource = rewrittenSource;
     }
 
     @Override
@@ -35,11 +34,11 @@ public class SearchCaptureContextBuilder extends QueryCaptureContextBuilder<Sear
         // response's getTook() is actually in millis, so we get 0 if it took less than 1ms.
         // That's why we have to involve elapsed() here.
         long tookInNanos = Math.max(response.getTook().nanos(), elapsed());
-        return new SearchCaptureContext(task, namedWriteableRegistry, request, source, response, tookInNanos, null);
+        return new SearchCaptureContext(task, namedWriteableRegistry, request, rewrittenSource, response, tookInNanos, null);
     }
 
     @Override
     public SearchCaptureContext build(Exception e) {
-        return new SearchCaptureContext(task, namedWriteableRegistry, request, source, null, elapsed(), e);
+        return new SearchCaptureContext(task, namedWriteableRegistry, request, rewrittenSource, null, elapsed(), e);
     }
 }

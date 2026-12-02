@@ -30,9 +30,10 @@ class AssertingFormatWrapper extends ElasticsearchCodec.FormatWrapper {
         return new AssertingPostingsFormat(format);
     }
 
+    /* Requires merge to be wrapped - https://github.com/apache/lucene/pull/17099
     public DocValuesFormat wrap(DocValuesFormat format) {
         return new AssertingDocValuesFormat(format);
-    }
+    }*/
 
     /* There are lucene bugs in this wrapper - https://github.com/apache/lucene/pull/17099
     public KnnVectorsFormat wrap(KnnVectorsFormat format) {

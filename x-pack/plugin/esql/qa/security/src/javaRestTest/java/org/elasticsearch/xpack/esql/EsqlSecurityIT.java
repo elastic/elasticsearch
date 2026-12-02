@@ -37,6 +37,7 @@ import org.junit.BeforeClass;
 import org.junit.ClassRule;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -45,6 +46,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.test.ListMatcher.matchesList;
@@ -185,6 +188,7 @@ public class EsqlSecurityIT extends ESRestTestCase {
         .user("ds_dataset_create_read_metadata_datasource", "x-pack-test-password", "ds_dataset_create_read_metadata_datasource", false)
         .user("ds_dataset_read_metadata", "x-pack-test-password", "ds_dataset_read_metadata", false)
         .user("ds_dataset_delete", "x-pack-test-password", "ds_dataset_delete", false)
+        .user("ds_dataset_manage", "x-pack-test-password", "ds_dataset_manage", false)
         .user("ds_dataset_query_no_datasource", "x-pack-test-password", "ds_dataset_query_no_datasource", false)
         .user("ds_dataset_query_dls", "x-pack-test-password", "ds_dataset_query_dls", false)
         .user("ds_dataset_query_fls", "x-pack-test-password", "ds_dataset_query_fls", false)
@@ -715,6 +719,19 @@ public class EsqlSecurityIT extends ESRestTestCase {
         assertThat(error.getResponse().getStatusLine().getStatusCode(), equalTo(400));
     }
 
+    /**
+     * A named subquery that nothing references is analyzed as the user who runs the query, so it does not see an index that
+     * this user cannot read.
+     */
+    public void testUnauthorizedIndexInUnreferencedNamedSubquery() throws IOException {
+        ResponseException error = expectThrows(
+            ResponseException.class,
+            () -> runESQLCommand("user1", "LET unused = (FROM index-user2); ROW a = 1")
+        );
+        assertThat(error.getMessage(), containsString("Unknown index [index-user2]"));
+        assertThat(error.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+    }
+
     public void testInsufficientPrivilege() {
         ResponseException error = expectThrows(
             ResponseException.class,
@@ -1235,6 +1252,120 @@ public class EsqlSecurityIT extends ESRestTestCase {
                 )
                 .entry("values", List.of(Arrays.asList(10.0, null), Arrays.asList(20.0, null)))
         );
+    }
+
+    /**
+     * {@code FILLNULL ... ON *} sweeps up the columns the user can see, not the FLS-denied ones. fls_user is granted
+     * [value, partial] on {@code index} and denied {@code org}, so the fill touches only the visible columns and the denied
+     * field is neither revealed nor filled: it never appears as a column and its values never surface. See #163217.
+     */
+    public void testFieldLevelSecurityFillNullAllFieldsDoesNotRevealDeniedField() throws Exception {
+        assumeTrue("requires FILLNULL capability", hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.FILLNULL.capabilityName())));
+        // "redacted" cannot be applied to the double `value`, which FILLNULL leaves unchanged with a warning; `value` holds no nulls
+        // here anyway. The point is that `*` never reaches the denied `org`.
+        Response resp = runESQLCommand(
+            "fls_user",
+            "FROM index | FILLNULL \"redacted\" ON * | SORT value",
+            fillValueCouldNotBeAppliedTo("value")
+        );
+        assertOK(resp);
+        EsqlResult result = esqlResult(resp);
+        assertThat(result.columnNames(), containsInAnyOrder("value", "partial"));
+        assertThat(result.columnNames(), not(hasItem("org")));
+        // the visible columns hold no nulls, so the fill changes nothing, and no denied value ("sales"/"engineering") appears
+        assertThat(result.values("value"), equalTo(List.of(10.0, 20.0)));
+        // The fill must change only the nulls of `partial`: read it without FILLNULL and fill by hand. A mode that reads the granted
+        // field as null (see partialMayReadAsNull) has nulls there, and a field that holds a value must keep it.
+        EsqlResult unfilled = esqlResult(runESQLCommand("fls_user", "FROM index | SORT value"));
+        List<Object> before = unfilled.values("partial");
+        // Each value is the row's own or, where the mode reads the field as null, null. Never another field's value such as the denied org.
+        List<String> fixture = List.of("sales10.0", "engineering20.0");
+        assertThat(before, hasSize(fixture.size()));
+        for (int i = 0; i < fixture.size(); i++) {
+            Object value = before.get(i);
+            if (partialMayReadAsNull() && value == null) {
+                continue;
+            }
+            assertThat(value, equalTo(fixture.get(i)));
+        }
+        List<Object> expected = new ArrayList<>();
+        for (Object value : before) {
+            expected.add(value == null ? "redacted" : value);
+        }
+        assertThat(result.values("partial"), equalTo(expected));
+    }
+
+    /**
+     * Whether the granted text field {@code partial} may be read as null, in which case {@code FILLNULL "redacted" ON *} fills it. It
+     * holds no nulls otherwise, so the fill changes nothing.
+     */
+    protected boolean partialMayReadAsNull() {
+        return false;
+    }
+
+    /**
+     * Naming an FLS-denied field in {@code FILLNULL} does not bypass FLS. The denied {@code org} is invisible to the analyzer,
+     * so it is an unknown column, exactly as a direct reference to it would be. See #163217.
+     */
+    public void testFieldLevelSecurityFillNullOnDeniedFieldByNameIsUnknownColumn() throws Exception {
+        assumeTrue("requires FILLNULL capability", hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.FILLNULL.capabilityName())));
+        ResponseException e = expectThrows(
+            ResponseException.class,
+            () -> runESQLCommand("fls_user", "FROM index | FILLNULL \"redacted\" ON org")
+        );
+        assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+        assertThat(EntityUtils.toString(e.getResponse().getEntity()), containsString("Unknown column [org]"));
+    }
+
+    /**
+     * With {@code unmapped_fields="nullify"} an FLS-denied field becomes a NULL column that carries no data. Naming it in
+     * {@code FILLNULL} must not turn that column into a channel for the hidden values: the fill value is the user's own literal,
+     * never the denied data, and the real {@code org} values never surface. See #163217.
+     */
+    public void testFieldLevelSecurityFillNullOnNullifiedDeniedFieldLeaksNothing() throws Exception {
+        assumeTrue("requires FILLNULL capability", hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.FILLNULL.capabilityName())));
+        assumeTrue(
+            "Requires unmapped_fields=NULLIFY support",
+            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.OPTIONAL_FIELDS_NULLIFY_TECH_PREVIEW.capabilityName()))
+        );
+        // the denied org is a NULL column, so the fill cannot be applied to it: it is left unchanged (null) with a warning. The FILLNULL
+        // is the first reference to org, so that it is the one that resolves the denied field as a nullified column.
+        Response resp = runESQLCommand(
+            "fls_user",
+            "SET unmapped_fields=\"nullify\"; FROM index | FILLNULL \"redacted\" ON org | SORT value",
+            fillValueCouldNotBeAppliedTo("org")
+        );
+        assertOK(resp);
+        EsqlResult result = esqlResult(resp);
+        assertThat(result.columnNames(), containsInAnyOrder("value", "partial", "org"));
+        assertThat(result.values("value"), equalTo(List.of(10.0, 20.0)));
+        // the nullified column stays null, and is reported as such - the fill neither reveals nor substitutes the denied data
+        assertThat(result.values("org"), equalTo(Arrays.asList(null, null)));
+        assertThat(result.type("org"), equalTo("null"));
+    }
+
+    /**
+     * The {@code ON *} form under {@code unmapped_fields="nullify"}: a denied field kept as a NULL column is swept up by {@code *}
+     * like any other, but it still carries no denied data, so the fill cannot leak the hidden values. See #163217.
+     */
+    public void testFieldLevelSecurityFillNullAllFieldsOverNullifiedDeniedFieldLeaksNothing() throws Exception {
+        assumeTrue("requires FILLNULL capability", hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.FILLNULL.capabilityName())));
+        assumeTrue(
+            "Requires unmapped_fields=NULLIFY support",
+            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.OPTIONAL_FIELDS_NULLIFY_TECH_PREVIEW.capabilityName()))
+        );
+        // `*` sweeps up the nullified org, but the fill still cannot be applied to a NULL column, so it is left unchanged (null)
+        Response resp = runESQLCommand(
+            "fls_user",
+            "SET unmapped_fields=\"nullify\"; FROM index | KEEP value, org | FILLNULL \"redacted\" ON * | SORT value",
+            fillValueCouldNotBeAppliedTo("value", "org")
+        );
+        assertOK(resp);
+        EsqlResult result = esqlResult(resp);
+        assertThat(result.columnNames(), containsInAnyOrder("value", "org"));
+        assertThat(result.values("value"), equalTo(List.of(10.0, 20.0)));
+        assertThat(result.values("org"), equalTo(Arrays.asList(null, null)));
+        assertThat(result.type("org"), equalTo("null"));
     }
 
     /**
@@ -3603,11 +3734,22 @@ public class EsqlSecurityIT extends ESRestTestCase {
         return EsqlResult.of(entityAsMap(response));
     }
 
-    private record EsqlResult(List<String> columnNames, List<List<Object>> rows) {
+    private record EsqlResult(List<String> columnNames, List<String> columnTypes, List<List<Object>> rows) {
         @SuppressWarnings("unchecked")
         static EsqlResult of(Map<String, Object> respMap) {
             List<Map<String, Object>> columns = (List<Map<String, Object>>) respMap.get("columns");
-            return new EsqlResult(columns.stream().map(c -> (String) c.get("name")).toList(), (List<List<Object>>) respMap.get("values"));
+            return new EsqlResult(
+                columns.stream().map(c -> (String) c.get("name")).toList(),
+                columns.stream().map(c -> (String) c.get("type")).toList(),
+                (List<List<Object>>) respMap.get("values")
+            );
+        }
+
+        /** The type of one column by name. */
+        String type(String name) {
+            int idx = columnNames.indexOf(name);
+            assertThat("missing column [" + name + "] in " + columnNames, idx, greaterThanOrEqualTo(0));
+            return columnTypes.get(idx);
         }
 
         /** Values of one column by name, for the responses whose column order is not itself being asserted. */
@@ -3628,6 +3770,25 @@ public class EsqlSecurityIT extends ESRestTestCase {
             }
             return names;
         }
+    }
+
+    private static final Pattern FILL_UNCHANGED_FIELDS = Pattern.compile("unchanged: \\[(.*?)]");
+
+    /**
+     * Permits exactly one warning, the one {@code FILLNULL} emits when the fill value cannot be applied to target columns, and only
+     * when it names exactly these fields. Any other warning, none at all, or a different list of fields, which would show that
+     * the fill reached a column it should not or skipped one it should reach, still fails the request.
+     */
+    private static WarningsHandler fillValueCouldNotBeAppliedTo(String... fields) {
+        Set<String> expected = Set.of(fields);
+        return warnings -> {
+            if (warnings.size() != 1 || warnings.getFirst().contains("[FILLNULL] the fill value could not be applied") == false) {
+                return true;
+            }
+            Matcher named = FILL_UNCHANGED_FIELDS.matcher(warnings.getFirst());
+            return named.find() == false
+                || Arrays.stream(named.group(1).split(",")).map(String::trim).collect(Collectors.toSet()).equals(expected) == false;
+        };
     }
 
     protected Response runESQLCommand(String user, String command) throws IOException {
@@ -3852,6 +4013,67 @@ public class EsqlSecurityIT extends ESRestTestCase {
         assertOK(client().performRequest(delete));
     }
 
+    public void testCloseDataSourceRequiresManagePrivilege() throws IOException {
+        assumeTrue("data_sources REST API not supported by cluster", dataSourcesApiSupported());
+        ensureSecurityItDatasourcesForTests();
+        Request forbidden = new Request("POST", "/_query/data_source/" + SECURITY_IT_SHARED_DATASOURCE + "/_close");
+        setUser(forbidden, "ds_read_metadata_datasource");
+        ResponseException ex = expectThrows(ResponseException.class, () -> client().performRequest(forbidden));
+        assertThat(ex.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+        assertThat(ex.getMessage(), containsString("cluster:admin/esql/data_source/close"));
+
+        Request forbiddenEnable = new Request("POST", "/_query/data_source/" + SECURITY_IT_SHARED_DATASOURCE + "/_open");
+        setUser(forbiddenEnable, "ds_read_metadata_datasource");
+        ResponseException enableEx = expectThrows(ResponseException.class, () -> client().performRequest(forbiddenEnable));
+        assertThat(enableEx.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+        assertThat(enableEx.getMessage(), containsString("cluster:admin/esql/data_source/open"));
+
+        Request allowed = new Request("POST", "/_query/data_source/" + SECURITY_IT_SHARED_DATASOURCE + "/_close");
+        setUser(allowed, "ds_manage_datasource");
+        assertOK(client().performRequest(allowed));
+        Request reenable = new Request("POST", "/_query/data_source/" + SECURITY_IT_SHARED_DATASOURCE + "/_open");
+        setUser(reenable, "ds_manage_datasource");
+        assertOK(client().performRequest(reenable));
+    }
+
+    public void testCloseDatasetRequiresManageDatasetPrivilege() throws IOException {
+        assumeTrue("data_sources REST API not supported by cluster", dataSourcesApiSupported());
+        ensureSecurityItDatasourcesForTests();
+        final String datasetName = "security_it_ds_toggle_" + randomAlphaOfLength(6).toLowerCase(Locale.ROOT);
+        Request put = new Request("PUT", "/_query/dataset/" + datasetName);
+        XContentBuilder builder = JsonXContent.contentBuilder();
+        builder.startObject();
+        builder.field("data_source", SECURITY_IT_SHARED_DATASOURCE);
+        builder.field("resource", "s3://bucket/path/*.parquet");
+        builder.endObject();
+        put.setJsonEntity(Strings.toString(builder));
+        setUser(put, "test-admin");
+        assertOK(client().performRequest(put));
+        try {
+            Request forbidden = new Request("POST", "/_query/dataset/" + datasetName + "/_close");
+            setUser(forbidden, "ds_dataset_read_metadata");
+            ResponseException ex = expectThrows(ResponseException.class, () -> client().performRequest(forbidden));
+            assertThat(ex.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+
+            Request forbiddenEnable = new Request("POST", "/_query/dataset/" + datasetName + "/_open");
+            setUser(forbiddenEnable, "ds_dataset_read_metadata");
+            ResponseException enableEx = expectThrows(ResponseException.class, () -> client().performRequest(forbiddenEnable));
+            assertThat(enableEx.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+            assertThat(enableEx.getMessage(), containsString("indices:admin/esql/dataset/open"));
+
+            Request allowed = new Request("POST", "/_query/dataset/" + datasetName + "/_close");
+            setUser(allowed, "ds_dataset_manage");
+            assertOK(client().performRequest(allowed));
+            Request reenable = new Request("POST", "/_query/dataset/" + datasetName + "/_open");
+            setUser(reenable, "ds_dataset_manage");
+            assertOK(client().performRequest(reenable));
+        } finally {
+            Request delete = new Request("DELETE", "/_query/dataset/" + datasetName);
+            setUser(delete, "test-admin");
+            client().performRequest(delete);
+        }
+    }
+
     public void testPutDatasetForbiddenWithoutCreateDatasetPrivilege() throws IOException {
         assumeTrue("data_sources REST API not supported by cluster", dataSourcesApiSupported());
         ensureSecurityItDatasourcesForTests();
@@ -3977,6 +4199,138 @@ public class EsqlSecurityIT extends ESRestTestCase {
             setDestructiveRequiresName(null);
             deleteIndexQuietly(indexName);
         }
+    }
+
+    /**
+     * With {@code action.destructive_requires_name=true}, the production default, a wildcard close, open or delete of datasets is
+     * rejected before anything changes, as it is for indices. Security rewrites the request names to the datasets the caller may
+     * manage before the action runs, so this checks that the guard still sees the wildcard the caller sent, for a superuser and for
+     * a user who may only manage the datasets.
+     */
+    public void testWildcardDatasetToggleIsGuardedByDestructiveRequiresNameUnderSecurity() throws IOException {
+        assumeTrue("data_sources REST API not supported by cluster", dataSourcesApiSupported());
+        ensureSecurityItDatasourcesForTests();
+        final String datasetName = "security_it_ds_guard_" + randomAlphaOfLength(6).toLowerCase(Locale.ROOT);
+        Request put = new Request("PUT", "/_query/dataset/" + datasetName);
+        XContentBuilder body = JsonXContent.contentBuilder();
+        body.startObject();
+        body.field("data_source", SECURITY_IT_SHARED_DATASOURCE);
+        body.field("resource", "s3://bucket/guard/*.parquet");
+        body.endObject();
+        put.setJsonEntity(Strings.toString(body));
+        setUser(put, "test-admin");
+        assertOK(client().performRequest(put));
+        try {
+            setDestructiveRequiresName("true");
+            // Control: the same guard rejects a wildcard delete of indices under security, so the setting is in force
+            Request createControl = new Request("PUT", "/security_it_ds_guard_control_" + datasetName.substring(datasetName.length() - 6));
+            setUser(createControl, "test-admin");
+            assertOK(client().performRequest(createControl));
+            Request wildcardIndexDelete = new Request("DELETE", "/security_it_ds_guard_control_*");
+            setUser(wildcardIndexDelete, "test-admin");
+            ResponseException controlEx = expectThrows(ResponseException.class, () -> client().performRequest(wildcardIndexDelete));
+            assertThat(controlEx.getMessage(), containsString("Wildcard expressions or all indices are not allowed"));
+            deleteIndexQuietly("security_it_ds_guard_control_" + datasetName.substring(datasetName.length() - 6));
+            // Record every outcome first, so a failure shows all of the requests that got through, not only the first one
+            java.util.List<String> notRejected = new java.util.ArrayList<>();
+            for (String user : new String[] { "test-admin", "ds_dataset_manage" }) {
+                for (String request : new String[] {
+                    "POST /_query/dataset/security_it_ds_guard_*/_close",
+                    "POST /_query/dataset/security_it_ds_guard_*/_open",
+                    "DELETE /_query/dataset/security_it_ds_guard_*" }) {
+                    String[] parts = request.split(" ");
+                    Request wildcard = new Request(parts[0], parts[1]);
+                    setUser(wildcard, user);
+                    try {
+                        client().performRequest(wildcard);
+                        notRejected.add(user + " " + request + " -> accepted");
+                    } catch (ResponseException ex) {
+                        int status = ex.getResponse().getStatusLine().getStatusCode();
+                        boolean guarded = status == HttpStatus.SC_BAD_REQUEST
+                            && ex.getMessage().contains("Wildcard expressions or all indices are not allowed");
+                        if (guarded == false) {
+                            notRejected.add(user + " " + request + " -> " + status + " " + ex.getMessage().replace('\n', ' '));
+                        }
+                    }
+                    // Put the dataset back, named, whatever the request did to it
+                    Request restore = new Request("PUT", "/_query/dataset/" + datasetName);
+                    XContentBuilder restoreBody = JsonXContent.contentBuilder();
+                    restoreBody.startObject();
+                    restoreBody.field("data_source", SECURITY_IT_SHARED_DATASOURCE);
+                    restoreBody.field("resource", "s3://bucket/guard/*.parquet");
+                    restoreBody.endObject();
+                    restore.setJsonEntity(Strings.toString(restoreBody));
+                    setUser(restore, "test-admin");
+                    assertOK(client().performRequest(restore));
+                    Request reopen = new Request("POST", "/_query/dataset/" + datasetName + "/_open");
+                    setUser(reopen, "test-admin");
+                    assertOK(client().performRequest(reopen));
+                }
+            }
+            assertThat("wildcard requests that the guard did not reject", notRejected, org.hamcrest.Matchers.empty());
+            // Nothing was closed or deleted: the dataset is still there, and open
+            Request get = new Request("GET", "/_query/dataset/" + datasetName);
+            setUser(get, "test-admin");
+            Response response = client().performRequest(get);
+            assertOK(response);
+            assertThat(EntityUtils.toString(response.getEntity()), containsString("\"state\":\"open\""));
+        } finally {
+            setDestructiveRequiresName(null);
+            Request delete = new Request("DELETE", "/_query/dataset/" + datasetName);
+            setUser(delete, "test-admin");
+            client().performRequest(delete);
+        }
+    }
+
+    /**
+     * With the destructive guard off, {@code _all} closes and opens the datasets the caller may manage, as {@code *} does, instead of
+     * being refused as the name of a dataset that does not exist. Security expands {@code _all} before the action runs.
+     */
+    public void testAllTargetClosesAndOpensDatasetsUnderSecurity() throws IOException {
+        assumeTrue("data_sources REST API not supported by cluster", dataSourcesApiSupported());
+        ensureSecurityItDatasourcesForTests();
+        final String datasetName = "security_it_ds_all_" + randomAlphaOfLength(6).toLowerCase(Locale.ROOT);
+        Request put = new Request("PUT", "/_query/dataset/" + datasetName);
+        XContentBuilder body = JsonXContent.contentBuilder();
+        body.startObject();
+        body.field("data_source", SECURITY_IT_SHARED_DATASOURCE);
+        body.field("resource", "s3://bucket/all/*.parquet");
+        body.endObject();
+        put.setJsonEntity(Strings.toString(body));
+        setUser(put, "test-admin");
+        assertOK(client().performRequest(put));
+        try {
+            setDestructiveRequiresName("false");
+            Request close = new Request("POST", "/_query/dataset/_all/_close");
+            setUser(close, "ds_dataset_manage");
+            assertOK(client().performRequest(close));
+            assertThat(stateOf(datasetName), equalTo("closed"));
+
+            Request open = new Request("POST", "/_query/dataset/_all/_open");
+            setUser(open, "ds_dataset_manage");
+            assertOK(client().performRequest(open));
+            assertThat(stateOf(datasetName), equalTo("open"));
+        } finally {
+            Request reopen = new Request("POST", "/_query/dataset/_all/_open");
+            setUser(reopen, "ds_dataset_manage");
+            try {
+                client().performRequest(reopen);
+            } catch (ResponseException ignored) {
+                // the datasets are reopened, or the call itself is what failed above
+            }
+            setDestructiveRequiresName(null);
+            Request delete = new Request("DELETE", "/_query/dataset/" + datasetName);
+            setUser(delete, "test-admin");
+            client().performRequest(delete);
+        }
+    }
+
+    /** The {@code state} of a dataset, as the administrator sees it. */
+    private String stateOf(String datasetName) throws IOException {
+        Request get = new Request("GET", "/_query/dataset/" + datasetName);
+        setUser(get, "test-admin");
+        String json = EntityUtils.toString(client().performRequest(get).getEntity());
+        return json.contains("\"state\":\"closed\"") ? "closed" : json.contains("\"state\":\"open\"") ? "open" : json;
     }
 
     private void setDestructiveRequiresName(String value) throws IOException {

@@ -13,7 +13,6 @@ import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.Term;
-import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.BulkScorer;
 import org.apache.lucene.search.CollectionStatistics;
 import org.apache.lucene.search.CollectionTerminatedException;
@@ -22,11 +21,9 @@ import org.apache.lucene.search.CollectorManager;
 import org.apache.lucene.search.ConjunctionUtils;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.DocIdSetIterator;
-import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.LeafCollector;
 import org.apache.lucene.search.MatchNoDocsQuery;
-import org.apache.lucene.search.PointRangeQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryCache;
 import org.apache.lucene.search.QueryCachingPolicy;
@@ -40,7 +37,6 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.lucene.search.BitsIterator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
-import org.elasticsearch.lucene.search.CostlyMultiTermQueries;
 import org.elasticsearch.search.dfs.AggregatedDfs;
 import org.elasticsearch.search.profile.Timer;
 import org.elasticsearch.search.profile.query.ProfileWeight;
@@ -57,6 +53,7 @@ import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executor;
+import java.util.function.LongConsumer;
 import java.util.stream.Collectors;
 
 /**
@@ -213,6 +210,31 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     @Nullable
     public static CircuitBreaker circuitBreakerOrNull(IndexSearcher searcher) {
         return searcher instanceof ContextIndexSearcher cis ? cis.executionAccounting.breaker() : null;
+    }
+
+    /**
+     * Charges the request circuit breaker of {@code searcher} for the execution memory a weight's scorers allocate on a leaf, released
+     * when the leaf is done (see {@link #chargeLeaf}). Charges nothing when {@code searcher} is not a {@link ContextIndexSearcher} or
+     * has no breaker configured. Meant to be called from {@code Query#createWeight} by a query that learns what it allocates only while
+     * scoring. Every wrapper passes the searcher on to its child's {@code createWeight}, so this reaches the query however it is
+     * wrapped, which the charges this searcher applies itself do not.
+     */
+    public static LeafCharger getLeafCharger(IndexSearcher searcher) {
+        if (searcher instanceof ContextIndexSearcher cis && cis.executionAccounting.breaker() != null) {
+            // Created before any leaf is entered, so that each leaf is released when it is done rather than on close.
+            cis.executionAccounting.ensureCreated();
+            return cis::chargeLeaf;
+        }
+        return LeafCharger.NONE;
+    }
+
+    /** Charges execution memory to a leaf; see {@link #getLeafCharger}. */
+    @FunctionalInterface
+    public interface LeafCharger {
+        LeafCharger NONE = (ctx, bytes, label) -> {};
+
+        /** Reserves {@code bytes} more for {@code ctx} under {@code label}. May trip the breaker, in which case nothing is reserved. */
+        void charge(LeafReaderContext ctx, long bytes, String label);
     }
 
     /**
@@ -384,17 +406,12 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
         if (executionAccounting.breaker() == null) {
             return weight;
         }
-        PointRangeQuery pointRangeQuery = pointRangeQueryOrNull(query);
-        if (pointRangeQuery != null) {
-            executionAccounting.ensureCreated();
-            return new PointRangeBreakerWeight(this, weight, pointRangeQuery, query instanceof IndexOrDocValuesQuery);
+        final ExecutionCharge charge = ExecutionCharge.forQuery(query);
+        if (charge == null) {
+            return weight;
         }
-        Query multiTermQuery = multiTermQueryOrNull(unwrapBoost(query));
-        if (multiTermQuery != null) {
-            executionAccounting.ensureCreated();
-            return new MultiTermBreakerWeight(this, weight, multiTermQuery, unwrapBoost(query) instanceof IndexOrDocValuesQuery);
-        }
-        return weight;
+        executionAccounting.ensureCreated();
+        return new ExecutionBreakerWeight(this, weight, charge);
     }
 
     /**
@@ -409,38 +426,20 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
         executionAccounting.charge(ctx, bytes, label);
     }
 
+    /**
+     * Like {@link #chargeLeaf}, for a caller that learns later how much of the reservation it keeps.
+     *
+     * @return settles the reservation once the caller knows what it keeps: given the bytes actually retained, releases what was
+     *         charged beyond them. Never raises the charge. Call at most once. {@code null} when nothing was charged.
+     */
+    @Nullable
+    LongConsumer reserveLeaf(LeafReaderContext ctx, long bytes, String label) {
+        return executionAccounting.reserve(ctx, bytes, label);
+    }
+
     /** Test-only */
     boolean hasLeafExecutionAccounting() {
         return executionAccounting.hasLeafAccounting();
-    }
-
-    private static PointRangeQuery pointRangeQueryOrNull(Query query) {
-        if (query instanceof PointRangeQuery prq) {
-            return prq;
-        }
-        if (query instanceof IndexOrDocValuesQuery iodvq && iodvq.getIndexQuery() instanceof PointRangeQuery prq) {
-            return prq;
-        }
-        return null;
-    }
-
-    @Nullable
-    private static Query multiTermQueryOrNull(Query query) {
-        if (query instanceof IndexOrDocValuesQuery iodvq) {
-            query = iodvq.getIndexQuery();
-        }
-        return CostlyMultiTermQueries.isCostlyMultiTermQuery(query) ? query : null;
-    }
-
-    /**
-     * Unwraps {@link BoostQuery} only. {@link ConstantScoreQuery#createWeight} recurses through this override, so its child is
-     * already wrapped once; unwrapping it here too would double-charge.
-     */
-    private static Query unwrapBoost(Query query) {
-        while (query instanceof BoostQuery boostQuery) {
-            query = boostQuery.getQuery();
-        }
-        return query;
     }
 
     /**

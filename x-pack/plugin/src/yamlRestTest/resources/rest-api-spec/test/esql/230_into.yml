@@ -1,0 +1,150 @@
+---
+setup:
+  - requires:
+      test_runner_features: capabilities
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [into_command, into_authorizes_destination]
+      reason: "INTO is only available in snapshot builds, and older nodes create a missing destination instead of failing"
+  # Test clusters randomly turn this kill switch off, and INTO only writes through batch indexing. It is dynamic, so the test sets it
+  # instead of every suite that runs this file having to configure its cluster.
+  - do:
+      cluster.put_settings:
+        body:
+          persistent:
+            indices.batch_indexing: true
+  # INTO never creates its destination, so it must exist. The mapping is explicit so that the rows are searchable right away.
+  # The replicas are left at their default: a stateless index with no replicas has no search shard, so it cannot be queried at all.
+  - do:
+      indices.create:
+        index: into-dest
+        body:
+          settings:
+            number_of_shards: 2
+          mappings:
+            properties:
+              k:
+                type: keyword
+              n:
+                type: long
+
+---
+teardown:
+  - do:
+      cluster.put_settings:
+        body:
+          persistent:
+            indices.batch_indexing: null
+
+---
+"INTO writes the rows of a query to an existing index":
+  - requires:
+      test_runner_features: capabilities
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [into_collisions]
+      reason: "Older nodes do not know the collisions option, or the columns of the summary that it adds"
+  - do:
+      esql.query:
+        body:
+          query: 'ROW k = ["a", "b", "c"], n = 1 | MV_EXPAND k | INTO into-dest'
+  - match: { columns.0.name: total }
+  - match: { columns.1.name: created }
+  - match: { columns.2.name: updated }
+  - match: { columns.3.name: version_conflicts }
+  - match: { columns.4.name: failures }
+  - match: { columns.5.name: failure_details }
+  - match: { values.0: [3, 3, 0, 0, 0, null] }
+
+  - do:
+      esql.query:
+        body:
+          query: 'FROM into-dest | SORT k | KEEP k, n | LIMIT 10'
+  - match: { values: [["a", 1], ["b", 1], ["c", 1]] }
+
+---
+"INTO with collisions keep leaves an existing document and counts the conflict":
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [into_collisions]
+      reason: "Older nodes do not know the collisions option, or the columns of the summary that it adds"
+  - do:
+      index:
+        index: into-dest
+        id: a
+        refresh: true
+        body: { k: "old", n: 1 }
+
+  # A column named _id sets the id of each document, and a query that names a column with a leading _ gets a warning
+  - do:
+      allowed_warnings:
+        - "Line 1:41: Column name [_id] starts with [_], which is reserved for internal columns"
+      esql.query:
+        body:
+          query: 'ROW k = ["a", "b"] | MV_EXPAND k | EVAL _id = k, n = 2 | INTO into-dest WITH {"collisions": "keep"}'
+  # total, created, updated, version_conflicts, failures, failure_details
+  - match: { columns.2.name: updated }
+  - match: { columns.3.name: version_conflicts }
+  - match: { values.0: [2, 1, 0, 1, 0, null] }
+
+  - do:
+      esql.query:
+        body:
+          query: 'FROM into-dest METADATA _id | SORT _id | KEEP _id, k, n | LIMIT 10'
+  - match: { values: [["a", "old", 1], ["b", "b", 2]] }
+
+---
+"INTO with collisions replace overwrites an existing document and counts the update":
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [into_collisions]
+      reason: "Older nodes do not know the collisions option, or the columns of the summary that it adds"
+  - do:
+      index:
+        index: into-dest
+        id: a
+        refresh: true
+        body: { k: "old", n: 1 }
+
+  # A column named _id sets the id of each document, and a query that names a column with a leading _ gets a warning
+  - do:
+      allowed_warnings:
+        - "Line 1:41: Column name [_id] starts with [_], which is reserved for internal columns"
+      esql.query:
+        body:
+          query: 'ROW k = ["a", "b"] | MV_EXPAND k | EVAL _id = k, n = 2 | INTO into-dest WITH {"collisions": "replace"}'
+  - match: { columns.2.name: updated }
+  - match: { columns.3.name: version_conflicts }
+  - match: { values.0: [2, 1, 1, 0, 0, null] }
+
+  - do:
+      esql.query:
+        body:
+          query: 'FROM into-dest METADATA _id | SORT _id | KEEP _id, k, n | LIMIT 10'
+  - match: { values: [["a", "a", 2], ["b", "b", 2]] }
+
+---
+"INTO a destination that does not exist is an error, and does not create it":
+  - do:
+      catch: missing
+      esql.query:
+        body:
+          query: 'ROW k = "a" | INTO into-missing'
+  - match: { error.reason: "INTO destination [into-missing] does not exist" }
+
+  - do:
+      catch: missing
+      indices.get:
+        index: into-missing

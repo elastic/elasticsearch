@@ -1189,9 +1189,11 @@ public class WildcardFieldMapper extends FieldMapper {
                         postPrefixTokens.add(token);
                     }
                     // Take every 3rd ngram so they are all disjoint. Our calculation for min_should_match
-                    // number relies on there being no overlaps
+                    // number relies on each edit breaking at most one of them. A transposition changes two adjacent characters, which
+                    // could be in two ngrams that follow each other, so with transpositions we take every 4th ngram. That leaves a
+                    // character between the ngrams, so no two adjacent characters are in different ones.
                     tokenNumber++;
-                    if (tokenNumber == 3) {
+                    if (tokenNumber == (transpositions ? NGRAM_SIZE + 1 : NGRAM_SIZE)) {
                         tokenNumber = 0;
                     }
                 }

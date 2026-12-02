@@ -824,6 +824,43 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         });
     }
 
+    /**
+     * A transposition changes two adjacent characters, so it can break two of the disjoint ngrams that the approximation of a
+     * fuzzy query requires, when the characters are the last of one ngram and the first of the next.
+     */
+    public void testFuzzyTranspositionAcrossNgramBoundary() throws IOException {
+        withIndex(List.of("acgeik", "acegik", "xxxxxx"), randomBoolean(), (searcher, wc) -> {
+            MappedFieldType kw = keywordFieldType.fieldType();
+            assertSameHits(
+                searcher,
+                kw.fuzzyQuery("acegik", Fuzziness.ONE, 0, 50, true, MOCK_CONTEXT),
+                wc.fuzzyQuery("acegik", Fuzziness.ONE, 0, 50, true, MOCK_CONTEXT)
+            );
+        });
+    }
+
+    public void testFuzzySearchResultsVersusKeywordField() throws IOException {
+        List<Integer> alphabet = List.of((int) 'a', (int) 'b', (int) 'c', (int) 'd');
+        List<String> values = new ArrayList<>();
+        for (int i = 0; i < 200; i++) {
+            values.add(randomString(alphabet, between(1, 12)));
+        }
+        withIndex(values, randomBoolean(), (searcher, wc) -> {
+            MappedFieldType kw = keywordFieldType.fieldType();
+            for (int i = 0; i < 100; i++) {
+                String text = randomFrom(values);
+                Fuzziness fuzziness = randomFrom(Fuzziness.ONE, Fuzziness.TWO, Fuzziness.AUTO);
+                int prefixLength = between(0, Math.min(2, text.length()));
+                boolean transpositions = randomBoolean();
+                assertSameHits(
+                    searcher,
+                    kw.fuzzyQuery(text, fuzziness, prefixLength, 50, transpositions, MOCK_CONTEXT),
+                    wc.fuzzyQuery(text, fuzziness, prefixLength, 50, transpositions, MOCK_CONTEXT)
+                );
+            }
+        });
+    }
+
     /** Pairs of keyword and wildcard field queries, of each case-insensitive query type, built from the given text. */
     private List<Query[]> caseInsensitiveQueries(MappedFieldType wc, String text) {
         int[] codePoints = text.codePoints().toArray();
@@ -1331,6 +1368,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         String pattern;
         int prefixLength;
         Fuzziness fuzziness;
+        boolean transpositions;
         String expectedPrefixQuery;
         int expectedMinShouldMatch;
         String ngrams;
@@ -1339,6 +1377,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             String pattern,
             int prefixLength,
             Fuzziness fuzziness,
+            boolean transpositions,
             String expectedPrefixQuery,
             int expectedMinShouldMatch,
             String ngrams
@@ -1347,13 +1386,14 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             this.pattern = pattern;
             this.prefixLength = prefixLength;
             this.fuzziness = fuzziness;
+            this.transpositions = transpositions;
             this.expectedPrefixQuery = expectedPrefixQuery;
             this.expectedMinShouldMatch = expectedMinShouldMatch;
             this.ngrams = ngrams;
         }
 
         Query getFuzzyQuery() {
-            return wildcardFieldType.fieldType().fuzzyQuery(pattern, fuzziness, prefixLength, 50, true, MOCK_CONTEXT);
+            return wildcardFieldType.fieldType().fuzzyQuery(pattern, fuzziness, prefixLength, 50, transpositions, MOCK_CONTEXT);
         }
 
         Query getExpectedApproxQuery() throws ParseException {
@@ -1394,17 +1434,25 @@ public class WildcardFieldMapperTests extends MapperTestCase {
                 nq.setMinimumNumberShouldMatch(expectedMinShouldMatch);
                 bq.add(nq.build(), Occur.MUST);
             }
+            if (expectedPrefixQuery == null && ngrams == null) {
+                return Queries.ALL_DOCS_INSTANCE;
+            }
             return bq.build();
         }
     }
 
     public void testFuzzyAcceleration() throws IOException, ParseException {
 
+        // With transpositions the ngrams are every 4th, not every 3rd, as a transposition could change two ngrams that follow each other
         FuzzyTest[] tests = {
-            new FuzzyTest("123456", 0, Fuzziness.ONE, null, 1, "113 355"),
-            new FuzzyTest("1234567890", 2, Fuzziness.ONE, "_11", 1, "335 577"),
-            new FuzzyTest("12345678901", 2, Fuzziness.ONE, "_11", 2, "335 577 901"),
-            new FuzzyTest("12345678", 4, Fuzziness.ONE, "_11 113 133", 0, null) };
+            new FuzzyTest("123456", 0, Fuzziness.ONE, false, null, 1, "113 355"),
+            new FuzzyTest("123456", 0, Fuzziness.ONE, true, null, 0, null),
+            new FuzzyTest("1234567890", 2, Fuzziness.ONE, false, "_11", 1, "335 577"),
+            new FuzzyTest("1234567890", 2, Fuzziness.ONE, true, "_11", 1, "335 779"),
+            new FuzzyTest("12345678901", 2, Fuzziness.ONE, false, "_11", 2, "335 577 901"),
+            new FuzzyTest("12345678901", 2, Fuzziness.ONE, true, "_11", 1, "335 779"),
+            new FuzzyTest("12345678", 4, Fuzziness.ONE, false, "_11 113 133", 0, null),
+            new FuzzyTest("12345678", 4, Fuzziness.ONE, true, "_11 113 133", 0, null) };
         for (FuzzyTest test : tests) {
             Query wildcardFieldQuery = test.getFuzzyQuery();
             testExpectedAccelerationQuery(test.pattern, wildcardFieldQuery, getSimplifiedApproximationQuery(test.getExpectedApproxQuery()));

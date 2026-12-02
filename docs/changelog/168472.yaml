@@ -1,0 +1,5 @@
+area: Vector Search
+issues: []
+pr: 168472
+summary: Merge multiple float query embeddings
+type: bug

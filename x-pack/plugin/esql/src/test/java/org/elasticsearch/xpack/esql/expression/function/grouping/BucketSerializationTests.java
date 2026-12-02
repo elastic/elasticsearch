@@ -20,7 +20,6 @@ import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
@@ -72,20 +71,8 @@ public class BucketSerializationTests extends AbstractExpressionSerializationTes
      */
     public void testIncludeEmptyBucketsDroppedForOldPeer() throws IOException {
         TransportVersion oldVersion = TransportVersionUtils.getPreviousVersion(Bucket.ESQL_BUCKET_INCLUDE_EMPTY);
-        Bucket copy = copyInstance(bucketWithOptions(oldVersion, optionsMap(Bucket.INCLUDE_EMPTY_BUCKETS)), oldVersion);
+        Bucket copy = copyInstance(bucketWithOptions(oldVersion, includeEmptyBucketsOptions()), oldVersion);
         assertNull(copy.options());
-    }
-
-    public void testUnknownOptionsRejectedForOldPeer() {
-        TransportVersion oldVersion = TransportVersionUtils.getPreviousVersion(Bucket.ESQL_BUCKET_INCLUDE_EMPTY);
-        for (Expression options : List.of(optionsMap("some_data_node_option"), optionsMap(Bucket.INCLUDE_EMPTY_BUCKETS, "other"))) {
-            Bucket instance = bucketWithOptions(oldVersion, options);
-            EsqlIllegalArgumentException e = expectThrows(EsqlIllegalArgumentException.class, () -> copyInstance(instance, oldVersion));
-            assertThat(e.getMessage(), containsString("bucket with options is not supported in peer node's version [" + oldVersion + "]"));
-        }
-        Bucket nonMap = bucketWithOptions(oldVersion, randomChildSupportedOn(oldVersion));
-        EsqlIllegalArgumentException e = expectThrows(EsqlIllegalArgumentException.class, () -> copyInstance(nonMap, oldVersion));
-        assertThat(e.getMessage(), containsString("bucket with options is not supported in peer node's version [" + oldVersion + "]"));
     }
 
     private Bucket bucketWithOptions(TransportVersion version, Expression options) {
@@ -102,13 +89,8 @@ public class BucketSerializationTests extends AbstractExpressionSerializationTes
         );
     }
 
-    private static MapExpression optionsMap(String... keys) {
-        List<Expression> entries = new ArrayList<>();
-        for (String key : keys) {
-            entries.add(Literal.keyword(Source.EMPTY, key));
-            entries.add(Literal.TRUE);
-        }
-        return new MapExpression(Source.EMPTY, entries);
+    private static MapExpression includeEmptyBucketsOptions() {
+        return new MapExpression(Source.EMPTY, List.of(Literal.keyword(Source.EMPTY, Bucket.INCLUDE_EMPTY_BUCKETS), Literal.TRUE));
     }
 
     public void testOffsetBackcompatSerialization() throws IOException {

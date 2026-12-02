@@ -45,6 +45,7 @@ public class Metrics {
     }
 
     protected static final String QUERIES_PREFIX = "queries.";
+    protected static final String REST_ORIGINS_PREFIX = "rest_origins.";
     protected static final String FEATURES_PREFIX = "features.";
     protected static final String SETTINGS_PREFIX = "settings.";
     protected static final String RESOLVED_SETTINGS_PREFIX = "resolved_settings.";
@@ -55,6 +56,7 @@ public class Metrics {
 
     // map that holds total/failed counters for each client type (rest, kibana)
     private final Map<QueryMetric, Map<OperationType, CounterMetric>> opsByTypeMetrics;
+    private final Map<RestOrigin, Map<OperationType, CounterMetric>> restOriginMetrics;
     // map that holds one counter per esql query "feature" (eval, sort, limit, where....)
     private final Map<FeatureMetric, CounterMetric> featuresMetrics;
     // map that holds one counter per esql query setting (unmapped_fields, time_zone, etc.)
@@ -92,16 +94,8 @@ public class Metrics {
     public Metrics(EsqlFunctionRegistry functionRegistry, boolean isSnapshot, boolean isServerless) {
         this.functionRegistry = functionRegistry.snapshotRegistry();
         this.classToFunctionName = initClassToFunctionType();
-        Map<QueryMetric, Map<OperationType, CounterMetric>> qMap = new LinkedHashMap<>();
-        for (QueryMetric metric : QueryMetric.values()) {
-            Map<OperationType, CounterMetric> metricsMap = Maps.newLinkedHashMapWithExpectedSize(OperationType.values().length);
-            for (OperationType type : OperationType.values()) {
-                metricsMap.put(type, new CounterMetric());
-            }
-
-            qMap.put(metric, Collections.unmodifiableMap(metricsMap));
-        }
-        opsByTypeMetrics = Collections.unmodifiableMap(qMap);
+        opsByTypeMetrics = initOperationMetrics(QueryMetric.values());
+        restOriginMetrics = initOperationMetrics(RestOrigin.values());
 
         Map<FeatureMetric, CounterMetric> fMap = Maps.newLinkedHashMapWithExpectedSize(FeatureMetric.values().length);
         for (FeatureMetric featureMetric : FeatureMetric.values()) {
@@ -118,6 +112,18 @@ public class Metrics {
         viewResolvedSettingsMetrics = initResolvedSettingsMetrics(applicableViewSettings);
 
         functionMetrics = initFunctionMetrics();
+    }
+
+    private static <K> Map<K, Map<OperationType, CounterMetric>> initOperationMetrics(K[] keys) {
+        Map<K, Map<OperationType, CounterMetric>> map = Maps.newLinkedHashMapWithExpectedSize(keys.length);
+        for (K key : keys) {
+            Map<OperationType, CounterMetric> metricsMap = Maps.newLinkedHashMapWithExpectedSize(OperationType.values().length);
+            for (OperationType type : OperationType.values()) {
+                metricsMap.put(type, new CounterMetric());
+            }
+            map.put(key, Collections.unmodifiableMap(metricsMap));
+        }
+        return Collections.unmodifiableMap(map);
     }
 
     private static Map<String, CounterMetric> initSettingsMetrics(List<QuerySettingDef<?>> settings) {
@@ -159,22 +165,23 @@ public class Metrics {
     }
 
     /**
-     * Increments the "total" counter for a metric
+     * Counts a query in both {@code queries.rest.total} and the {@code rest_origins} total of its {@code origin}.
      * This method should be called only once per query.
      */
-    public void total(QueryMetric metric) {
-        inc(metric, OperationType.TOTAL);
+    public void total(RestOrigin origin) {
+        inc(origin, OperationType.TOTAL);
     }
 
     /**
-     * Increments the "failed" counter for a metric
+     * Counts a failed query in both {@code queries.rest.failed} and the {@code rest_origins} failures of its {@code origin}.
      */
-    public void failed(QueryMetric metric) {
-        inc(metric, OperationType.FAILED);
+    public void failed(RestOrigin origin) {
+        inc(origin, OperationType.FAILED);
     }
 
-    private void inc(QueryMetric metric, OperationType op) {
-        this.opsByTypeMetrics.get(metric).get(op).inc();
+    private void inc(RestOrigin origin, OperationType op) {
+        this.opsByTypeMetrics.get(QueryMetric.REST).get(op).inc();
+        this.restOriginMetrics.get(origin).get(op).inc();
     }
 
     public void inc(FeatureMetric metric) {
@@ -244,6 +251,12 @@ public class Metrics {
 
                 counters.inc(QUERIES_PREFIX + metricName + "." + operationTypeName, metricCounter);
                 counters.inc(QUERIES_PREFIX + "_all." + operationTypeName, metricCounter);
+            }
+        }
+
+        for (Entry<RestOrigin, Map<OperationType, CounterMetric>> entry : restOriginMetrics.entrySet()) {
+            for (OperationType type : OperationType.values()) {
+                counters.inc(REST_ORIGINS_PREFIX + entry.getKey() + "." + type, entry.getValue().get(type).count());
             }
         }
 

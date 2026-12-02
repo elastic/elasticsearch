@@ -103,7 +103,7 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
         boolean caseInsensitive,
         boolean arrayOrder,
         @Nullable CircuitBreaker breaker,
-        @Nullable WildcardAutomatonCache cache
+        WildcardAutomatonCache cache
     ) {
         return new BinaryDvConfirmedAutomatonQuery(
             approximation,
@@ -131,7 +131,7 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
         int maxDeterminizedStates,
         boolean arrayOrder,
         @Nullable CircuitBreaker breaker,
-        @Nullable WildcardAutomatonCache cache
+        WildcardAutomatonCache cache
     ) {
         return new BinaryDvConfirmedAutomatonQuery(
             approximation,
@@ -157,7 +157,7 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
         FuzzyQuery fuzzyQuery,
         boolean arrayOrder,
         @Nullable CircuitBreaker breaker,
-        @Nullable WildcardAutomatonCache cache
+        WildcardAutomatonCache cache
     ) {
         return new BinaryDvConfirmedAutomatonQuery(
             approximation,
@@ -338,14 +338,14 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
             AutomatonProvider automatonProvider,
             boolean arrayOrder,
             @Nullable CircuitBreaker breaker,
-            @Nullable WildcardAutomatonCache cache
+            WildcardAutomatonCache cache
         ) {
             // without a breaker the automaton skips the construction limits of a search, so it must not enter or come from the cache
             this(
                 approximation,
                 field,
                 automatonProvider,
-                automatonProvider.getAutomaton(field, breaker, breaker == null ? null : cache),
+                automatonProvider.getAutomaton(field, breaker, breaker == null ? WildcardAutomatonCache.NOOP : cache),
                 arrayOrder
             );
         }
@@ -470,24 +470,22 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
     }
 
     private interface AutomatonProvider {
-        /** Builds the automaton under {@code breaker}, or takes it from {@code cache} (null: no cache) if it was built before. */
-        ByteRunAutomaton getAutomaton(String field, @Nullable CircuitBreaker breaker, @Nullable WildcardAutomatonCache cache);
+        /** Builds the automaton under {@code breaker}, or takes it from {@code cache} if it was built before. */
+        ByteRunAutomaton getAutomaton(String field, @Nullable CircuitBreaker breaker, WildcardAutomatonCache cache);
     }
 
     private record PatternAutomatonProvider(String matchPattern, boolean caseInsensitive) implements AutomatonProvider {
         @Override
-        public ByteRunAutomaton getAutomaton(String field, @Nullable CircuitBreaker breaker, @Nullable WildcardAutomatonCache cache) {
+        public ByteRunAutomaton getAutomaton(String field, @Nullable CircuitBreaker breaker, WildcardAutomatonCache cache) {
             // the automaton does not depend on the field, so this record is the complete cache key
-            ByteRunAutomaton cached = WildcardAutomatonCache.get(cache, this);
-            if (cached != null) {
-                return cached;
-            }
-            try {
-                Term term = new Term(field, matchPattern);
-                return WildcardAutomatonCache.put(cache, this, AutomatonQueries.toWildcardByteRunAutomaton(term, caseInsensitive, breaker));
-            } catch (TooComplexToDeterminizeException e) {
-                throw new IllegalArgumentException("Pattern was too complex to determinize", e);
-            }
+            return cache.computeIfAbsent(this, () -> {
+                try {
+                    Term term = new Term(field, matchPattern);
+                    return AutomatonQueries.toWildcardByteRunAutomaton(term, caseInsensitive, breaker);
+                } catch (TooComplexToDeterminizeException e) {
+                    throw new IllegalArgumentException("Pattern was too complex to determinize", e);
+                }
+            });
         }
     }
 
@@ -495,20 +493,14 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
         implements
             AutomatonProvider {
         @Override
-        public ByteRunAutomaton getAutomaton(String field, @Nullable CircuitBreaker breaker, @Nullable WildcardAutomatonCache cache) {
-            ByteRunAutomaton cached = WildcardAutomatonCache.get(cache, this);
-            if (cached != null) {
-                return cached;
-            }
-            try {
-                return WildcardAutomatonCache.put(
-                    cache,
-                    this,
-                    AutomatonQueries.toRegexpByteRunAutomaton(field, value, syntaxFlags, matchFlags, maxDeterminizedStates, breaker)
-                );
-            } catch (TooComplexToDeterminizeException e) {
-                throw new IllegalArgumentException("Pattern was too complex to determinize", e);
-            }
+        public ByteRunAutomaton getAutomaton(String field, @Nullable CircuitBreaker breaker, WildcardAutomatonCache cache) {
+            return cache.computeIfAbsent(this, () -> {
+                try {
+                    return AutomatonQueries.toRegexpByteRunAutomaton(field, value, syntaxFlags, matchFlags, maxDeterminizedStates, breaker);
+                } catch (TooComplexToDeterminizeException e) {
+                    throw new IllegalArgumentException("Pattern was too complex to determinize", e);
+                }
+            });
         }
     }
 
@@ -516,7 +508,7 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
         implements
             AutomatonProvider {
         @Override
-        public ByteRunAutomaton getAutomaton(String field, @Nullable CircuitBreaker breaker, @Nullable WildcardAutomatonCache cache) {
+        public ByteRunAutomaton getAutomaton(String field, @Nullable CircuitBreaker breaker, WildcardAutomatonCache cache) {
             return AutomatonQueries.toByteRunAutomaton(
                 TermRangeQuery.toAutomaton(lower, upper, includeLower, includeUpper),
                 breaker,
@@ -527,19 +519,15 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
 
     private record FuzzyQueryAutomatonProvider(String searchTerm, FuzzyQuery fuzzyQuery) implements AutomatonProvider {
         @Override
-        public ByteRunAutomaton getAutomaton(String field, @Nullable CircuitBreaker breaker, @Nullable WildcardAutomatonCache cache) {
-            if (cache == null) {
-                return fuzzyQuery.getAutomata().runAutomaton;
-            }
+        public ByteRunAutomaton getAutomaton(String field, @Nullable CircuitBreaker breaker, WildcardAutomatonCache cache) {
             var key = new WildcardAutomatonCache.Fuzzy(
                 fuzzyQuery.getTerm().text(),
                 fuzzyQuery.getMaxEdits(),
                 fuzzyQuery.getPrefixLength(),
                 fuzzyQuery.getTranspositions()
             );
-            ByteRunAutomaton cached = WildcardAutomatonCache.get(cache, key);
             // cache Lucene's own run automaton as is: wrapping it in another ByteRunAutomaton would convert it to UTF-8 twice
-            return cached != null ? cached : WildcardAutomatonCache.put(cache, key, fuzzyQuery.getAutomata().runAutomaton);
+            return cache.computeIfAbsent(key, () -> fuzzyQuery.getAutomata().runAutomaton);
         }
     }
 
@@ -558,7 +546,7 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
         }
 
         @Override
-        public ByteRunAutomaton getAutomaton(String field, @Nullable CircuitBreaker breaker, @Nullable WildcardAutomatonCache cache) {
+        public ByteRunAutomaton getAutomaton(String field, @Nullable CircuitBreaker breaker, WildcardAutomatonCache cache) {
             return AutomatonQueries.toByteRunAutomaton(supplier.get(), breaker, ChildMemoryCircuitBreaker.CATEGORY_QUERY);
         }
 

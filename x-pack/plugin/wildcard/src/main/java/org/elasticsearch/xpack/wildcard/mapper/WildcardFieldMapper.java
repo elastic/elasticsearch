@@ -336,7 +336,7 @@ public class WildcardFieldMapper extends FieldMapper {
         }
     }
 
-    /** The type parser; {@code automatonCache} supplies the node's automaton cache (null when it is off). */
+    /** The type parser; {@code automatonCache} supplies the node's automaton cache (a no-op cache when it is off). */
     public static TypeParser parser(Supplier<WildcardAutomatonCache> automatonCache) {
         return createTypeParserWithLegacySupport((name, context) -> new Builder(name, context, automatonCache));
     }
@@ -465,19 +465,11 @@ public class WildcardFieldMapper extends FieldMapper {
 
         private boolean regexpMatchesAll(String value, int syntaxFlags, int matchFlags, int maxDeterminizedStates, CircuitBreaker breaker) {
             // without a breaker the check skips the construction limits of a search, so it must not enter or come from the cache
-            WildcardAutomatonCache cache = breaker == null ? null : cache();
-            if (cache == null) {
-                return computeRegexpMatchesAll(value, syntaxFlags, matchFlags, maxDeterminizedStates, breaker);
-            }
+            WildcardAutomatonCache cache = breaker == null ? WildcardAutomatonCache.NOOP : cache();
             Object key = new WildcardAutomatonCache.RegexpMatchesAll(value, syntaxFlags, matchFlags, maxDeterminizedStates);
-            Boolean cached = WildcardAutomatonCache.get(cache, key);
-            if (cached != null) {
-                return cached;
-            }
-            return WildcardAutomatonCache.put(
-                cache,
+            return cache.computeIfAbsent(
                 key,
-                computeRegexpMatchesAll(value, syntaxFlags, matchFlags, maxDeterminizedStates, breaker)
+                () -> computeRegexpMatchesAll(value, syntaxFlags, matchFlags, maxDeterminizedStates, breaker)
             );
         }
 

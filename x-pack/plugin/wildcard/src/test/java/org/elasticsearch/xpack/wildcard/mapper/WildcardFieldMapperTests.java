@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.wildcard.mapper;
 
+import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
+
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.core.KeywordAnalyzer;
@@ -138,7 +140,24 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+/**
+ * Runs every test, including the randomized wildcard-field versus keyword-field equivalence tests, without an automaton cache,
+ * with one that is large enough for everything, and with one that is small enough to fill up and to skip entries as too large
+ * while the tests run.
+ */
 public class WildcardFieldMapperTests extends MapperTestCase {
+
+    @ParametersFactory(argumentFormatting = "cache=%s")
+    public static List<Object[]> parameters() {
+        return List.of(new Object[] { "off" }, new Object[] { "large" }, new Object[] { "small" });
+    }
+
+    private final String cacheSize;
+    private WildcardAutomatonCache automatonCache;
+
+    public WildcardFieldMapperTests(String cacheSize) {
+        this.cacheSize = cacheSize;
+    }
 
     @SuppressWarnings("unchecked")
     static SearchExecutionContext createMockSearchExecutionContext(boolean allowExpensiveQueries, IndexVersion version) {
@@ -174,18 +193,18 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         return false;
     }
 
-    /** The automaton cache of the field types these tests build; a subclass overrides it to run the tests with a cache. */
-    protected Supplier<WildcardAutomatonCache> automatonCache() {
-        return () -> null;
-    }
-
     @Before
     public void initWildcardFieldTypes() throws Exception {
-        Builder builder = new WildcardFieldMapper.Builder(WILDCARD_FIELD_NAME, IndexVersion.current(), automatonCache());
+        automatonCache = switch (cacheSize) {
+            case "large" -> new WildcardAutomatonCache(64 << 20, 2 << 20);
+            case "small" -> new WildcardAutomatonCache(between(16 << 10, 256 << 10), 2 << 20);
+            default -> WildcardAutomatonCache.NOOP;
+        };
+        Builder builder = new WildcardFieldMapper.Builder(WILDCARD_FIELD_NAME, IndexVersion.current(), () -> automatonCache);
         builder.ignoreAbove(MAX_FIELD_LENGTH);
         wildcardFieldType = builder.build(MapperBuilderContext.root(false, false));
 
-        Builder builder79 = new WildcardFieldMapper.Builder(WILDCARD_FIELD_NAME, IndexVersions.V_7_9_0, automatonCache());
+        Builder builder79 = new WildcardFieldMapper.Builder(WILDCARD_FIELD_NAME, IndexVersions.V_7_9_0, () -> automatonCache);
         wildcardFieldType79 = builder79.build(MapperBuilderContext.root(false, false));
 
         org.elasticsearch.index.mapper.KeywordFieldMapper.Builder kwBuilder = new KeywordFieldMapper.Builder(
@@ -1243,7 +1262,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             false,
             false,
             NoopCircuitBreaker.INSTANCE,
-            null
+            WildcardAutomatonCache.NOOP
         );
         Query ciQ = BinaryDvConfirmedQuery.fromWildcardQuery(
             Queries.ALL_DOCS_INSTANCE,
@@ -1252,7 +1271,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             true,
             false,
             NoopCircuitBreaker.INSTANCE,
-            null
+            WildcardAutomatonCache.NOOP
         );
         assertNotEquals(csQ, ciQ);
         assertNotEquals(csQ.hashCode(), ciQ.hashCode());
@@ -1265,7 +1284,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             false,
             false,
             NoopCircuitBreaker.INSTANCE,
-            null
+            WildcardAutomatonCache.NOOP
         );
         assertEquals(csQ, csQ2);
         assertEquals(csQ.hashCode(), csQ2.hashCode());
@@ -1278,7 +1297,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             false,
             true,
             NoopCircuitBreaker.INSTANCE,
-            null
+            WildcardAutomatonCache.NOOP
         );
         assertNotEquals(csQ, arrayOrderQ);
         assertNotEquals(csQ.hashCode(), arrayOrderQ.hashCode());

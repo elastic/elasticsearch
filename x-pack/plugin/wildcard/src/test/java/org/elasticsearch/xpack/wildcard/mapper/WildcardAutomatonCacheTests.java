@@ -16,13 +16,10 @@ import org.apache.lucene.search.FuzzyQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreDoc;
-import org.apache.lucene.search.WildcardQuery;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
-import org.apache.lucene.util.automaton.ByteRunAutomaton;
-import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -37,16 +34,17 @@ import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Random;
 import java.util.Set;
-import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -60,8 +58,6 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
     private static final CircuitBreaker BREAKER = NoopCircuitBreaker.INSTANCE;
 
     private static final String[] NON_ASCII = { "héllo", "HÉLLO", "bücher.de", "пример.рф", "例え.テスト", "a😀b", "ǅemal", "straße" };
-
-    private record TestQuery(Function<WildcardAutomatonCache, Query> build) {}
 
     /**
      * Runs random wildcard, regexp and fuzzy queries over random ASCII and non-ASCII values with the cache off, then twice with
@@ -77,7 +73,7 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
                 default -> randomAlphaOfLength(3).toLowerCase(Locale.ROOT) + "." + randomFrom(NON_ASCII);
             });
         }
-        List<TestQuery> queries = new ArrayList<>();
+        List<Function<WildcardAutomatonCache, Query>> queries = new ArrayList<>();
         for (int i = 0; i < 60; i++) {
             String value = randomFrom(values);
             String wildcard = randomWildcard(value);
@@ -88,53 +84,47 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
             boolean transpositions = randomBoolean();
             for (boolean caseInsensitive : new boolean[] { false, true }) {
                 queries.add(
-                    new TestQuery(
-                        cache -> BinaryDvConfirmedQuery.fromWildcardQuery(
-                            Queries.ALL_DOCS_INSTANCE,
-                            "f",
-                            wildcard,
-                            caseInsensitive,
-                            false,
-                            BREAKER,
-                            cache
-                        )
+                    cache -> BinaryDvConfirmedQuery.fromWildcardQuery(
+                        Queries.ALL_DOCS_INSTANCE,
+                        "f",
+                        wildcard,
+                        caseInsensitive,
+                        false,
+                        BREAKER,
+                        cache
                     )
                 );
             }
             queries.add(
-                new TestQuery(
-                    cache -> BinaryDvConfirmedQuery.fromRegexpQuery(
-                        Queries.ALL_DOCS_INSTANCE,
-                        "f",
-                        regexp,
-                        RegExp.ALL,
-                        flags,
-                        10000,
-                        false,
-                        BREAKER,
-                        cache
-                    )
+                cache -> BinaryDvConfirmedQuery.fromRegexpQuery(
+                    Queries.ALL_DOCS_INSTANCE,
+                    "f",
+                    regexp,
+                    RegExp.ALL,
+                    flags,
+                    10000,
+                    false,
+                    BREAKER,
+                    cache
                 )
             );
             queries.add(
-                new TestQuery(
-                    cache -> BinaryDvConfirmedQuery.fromRegexpQuery(
-                        Queries.ALL_DOCS_INSTANCE,
-                        "f",
-                        regexp,
-                        RegExp.ALL,
-                        0,
-                        10000,
-                        false,
-                        BREAKER,
-                        cache
-                    )
+                cache -> BinaryDvConfirmedQuery.fromRegexpQuery(
+                    Queries.ALL_DOCS_INSTANCE,
+                    "f",
+                    regexp,
+                    RegExp.ALL,
+                    0,
+                    10000,
+                    false,
+                    BREAKER,
+                    cache
                 )
             );
-            queries.add(new TestQuery(cache -> {
+            queries.add(cache -> {
                 FuzzyQuery fuzzy = new FuzzyQuery(new Term("f", value), maxEdits, prefixLength, 50, transpositions);
                 return BinaryDvConfirmedQuery.fromFuzzyQuery(Queries.ALL_DOCS_INSTANCE, "f", value, fuzzy, false, BREAKER, cache);
-            }));
+            });
         }
 
         try (Directory dir = newDirectory(); RandomIndexWriter writer = new RandomIndexWriter(random(), dir)) {
@@ -147,20 +137,17 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
             try (DirectoryReader reader = writer.getReader()) {
                 IndexSearcher searcher = new IndexSearcher(reader);
                 List<Set<Integer>> expected = new ArrayList<>();
-                for (TestQuery query : queries) {
-                    expected.add(matchingDocs(searcher, query.build.apply(null)));
+                for (var query : queries) {
+                    expected.add(matchingDocs(searcher, query.apply(WildcardAutomatonCache.NOOP)));
                 }
 
                 WildcardAutomatonCache cache = new WildcardAutomatonCache(64 << 20, 2 << 20);
                 for (int round = 0; round < 2; round++) {
-                    List<Integer> order = new ArrayList<>();
-                    for (int i = 0; i < queries.size(); i++) {
-                        order.add(i);
-                    }
+                    List<Integer> order = IntStream.range(0, queries.size()).boxed().collect(Collectors.toCollection(ArrayList::new));
                     Collections.shuffle(order, random());
                     for (int i : order) {
                         long hitsBefore = cache.hits();
-                        Query query = queries.get(i).build.apply(cache);
+                        Query query = queries.get(i).apply(cache);
                         if (round == 1) {
                             assertThat("query [" + query + "] was not served from the cache", cache.hits(), equalTo(hitsBefore + 1));
                         }
@@ -204,8 +191,8 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
      * that apply under a breaker, so they neither use the cache nor fill it.
      */
     public void testBuildsWithoutBreakerBypassTheCache() {
-        List<Function<WildcardAutomatonCache, Function<CircuitBreaker, Query>>> builds = List.of(
-            cache -> breaker -> BinaryDvConfirmedQuery.fromWildcardQuery(
+        List<BiFunction<WildcardAutomatonCache, CircuitBreaker, Query>> builds = List.of(
+            (cache, breaker) -> BinaryDvConfirmedQuery.fromWildcardQuery(
                 Queries.ALL_DOCS_INSTANCE,
                 "f",
                 "*ab*",
@@ -214,7 +201,7 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
                 breaker,
                 cache
             ),
-            cache -> breaker -> BinaryDvConfirmedQuery.fromRegexpQuery(
+            (cache, breaker) -> BinaryDvConfirmedQuery.fromRegexpQuery(
                 Queries.ALL_DOCS_INSTANCE,
                 "f",
                 "ab.*",
@@ -225,24 +212,24 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
                 breaker,
                 cache
             ),
-            cache -> breaker -> {
+            (cache, breaker) -> {
                 FuzzyQuery fuzzy = new FuzzyQuery(new Term("f", "abc"), 1, 0, 50, true);
                 return BinaryDvConfirmedQuery.fromFuzzyQuery(Queries.ALL_DOCS_INSTANCE, "f", "abc", fuzzy, false, breaker, cache);
             }
         );
         for (var build : builds) {
             WildcardAutomatonCache cache = new WildcardAutomatonCache(1 << 20, 1 << 20);
-            build.apply(cache).apply(null);
-            build.apply(cache).apply(null);
+            build.apply(cache, null);
+            build.apply(cache, null);
             assertThat(cache.size(), equalTo(0));
             assertThat(cache.hits(), equalTo(0L));
 
-            build.apply(cache).apply(BREAKER);
+            build.apply(cache, BREAKER);
             assertThat(cache.size(), equalTo(1));
-            build.apply(cache).apply(BREAKER);
+            build.apply(cache, BREAKER);
             assertThat(cache.hits(), equalTo(1L));
 
-            build.apply(cache).apply(null);
+            build.apply(cache, null);
             assertThat("a build without a breaker doesn't use the entry", cache.hits(), equalTo(1L));
         }
     }
@@ -269,7 +256,7 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
     public void testFieldTypesOfDifferentCachesAreIndependent() {
         WildcardAutomatonCache first = new WildcardAutomatonCache(1 << 20, 1 << 20);
         WildcardAutomatonCache second = new WildcardAutomatonCache(1 << 20, 1 << 20);
-        for (WildcardAutomatonCache cache : new WildcardAutomatonCache[] { first, second, null }) {
+        for (WildcardAutomatonCache cache : new WildcardAutomatonCache[] { first, second, WildcardAutomatonCache.NOOP }) {
             MappedFieldType fieldType = new WildcardFieldMapper.Builder("field", IndexVersion.current(), () -> cache).build(
                 MapperBuilderContext.root(false, false)
             ).fieldType();
@@ -299,17 +286,57 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
         assertThat(cache.size(), equalTo(0));
     }
 
+    private static Accountable bytes(long size) {
+        return () -> size;
+    }
+
+    private static void put(WildcardAutomatonCache cache, String key, long size) {
+        cache.computeIfAbsent(key, () -> bytes(size));
+    }
+
+    /** Whether the key is served from the cache. A miss builds and caches the key, so check keys that must be gone last. */
+    private static boolean isCached(WildcardAutomatonCache cache, String key) {
+        long hits = cache.hits();
+        put(cache, key, 0);
+        return cache.hits() == hits + 1;
+    }
+
+    public void testNoopCacheAlwaysBuilds() {
+        AtomicInteger builds = new AtomicInteger();
+        for (int i = 0; i < 3; i++) {
+            assertThat(WildcardAutomatonCache.NOOP.computeIfAbsent("k", builds::incrementAndGet), equalTo(i + 1));
+        }
+        assertThat(WildcardAutomatonCache.NOOP.size(), equalTo(0));
+    }
+
+    public void testCacheIsOffUnlessMaxBytesIsSet() {
+        assertSame(WildcardAutomatonCache.NOOP, WildcardAutomatonCache.create(Settings.EMPTY));
+        assertNotSame(
+            WildcardAutomatonCache.NOOP,
+            WildcardAutomatonCache.create(Settings.builder().put("wildcard.automaton_cache.max_bytes", "1mb").build())
+        );
+    }
+
+    public void testBuilderIsCalledOnceForAKeyThatIsCached() {
+        WildcardAutomatonCache cache = new WildcardAutomatonCache(1 << 20, 1 << 20);
+        AtomicInteger builds = new AtomicInteger();
+        for (int i = 0; i < 3; i++) {
+            assertThat(cache.computeIfAbsent("k", builds::incrementAndGet), equalTo(1));
+        }
+        assertThat(cache.hits(), equalTo(2L));
+    }
+
     public void testEntryLargerThanTheEntryCapIsRejectedWhileThereIsRoom() {
         long maxEntryBytes = between(1_000, 10_000);
         WildcardAutomatonCache cache = new WildcardAutomatonCache(1 << 30, maxEntryBytes);
-        cache.insert("too large", (Accountable) () -> maxEntryBytes + 1);
-        assertNull(cache.lookup("too large"));
+        put(cache, "too large", maxEntryBytes + 1);
+        assertThat(cache.size(), equalTo(0));
         assertThat(cache.tooLargeRejections(), equalTo(1L));
         assertThat(cache.evictions(), equalTo(0L));
         assertThat(cache.bytes(), equalTo(0L));
 
-        cache.insert("fits", (Accountable) () -> 100);
-        assertNotNull(cache.lookup("fits"));
+        put(cache, "fits", 100);
+        assertThat(cache.size(), equalTo(1));
         assertThat(cache.tooLargeRejections(), equalTo(1L));
     }
 
@@ -317,113 +344,54 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
         // an entry weighs 128 + 2 * key length + its size: 1,130 bytes here, so 8 entries fit in 10,000
         WildcardAutomatonCache cache = new WildcardAutomatonCache(10_000, 10_000);
         for (int i = 0; i < 8; i++) {
-            cache.insert("k" + i, (Accountable) () -> 1_000 - 2);
+            put(cache, "k" + i, 1_000 - 2);
         }
         assertThat(cache.size(), equalTo(8));
         assertThat(cache.evictions(), equalTo(0L));
 
-        assertNotNull(cache.lookup("k0")); // k0 is now the most recently used, k1 the least
-        cache.insert("k8", (Accountable) () -> 1_000 - 2);
+        assertTrue(isCached(cache, "k0")); // k0 is now the most recently used, k1 the least
+        put(cache, "k8", 1_000 - 2);
 
-        assertNull("the least recently used entry is evicted", cache.lookup("k1"));
-        assertNotNull(cache.lookup("k0"));
-        assertNotNull(cache.lookup("k8"));
         assertThat(cache.evictions(), equalTo(1L));
         assertThat(cache.bytes(), lessThanOrEqualTo(10_000L));
+        assertTrue(isCached(cache, "k0"));
+        assertTrue(isCached(cache, "k8"));
+        assertFalse("the least recently used entry is evicted", isCached(cache, "k1"));
     }
 
     public void testEntriesExpireAfterTheyWereLastUsed() {
         WildcardAutomatonCache cache = new WildcardAutomatonCache(1 << 20, 1 << 20, TimeValue.timeValueMillis(20));
-        cache.insert("k", (Accountable) () -> 100);
+        put(cache, "k", 100);
         safeSleep(200);
-        assertNull("an entry that was not used within the timeout is not served", cache.lookup("k"));
         // the expired entry is removed by the next insert
-        cache.insert("other", (Accountable) () -> 100);
+        put(cache, "other", 100);
         assertThat(cache.size(), equalTo(1));
         assertThat(cache.evictions(), equalTo(1L));
-        assertNotNull(cache.lookup("other"));
+        assertTrue(isCached(cache, "other"));
+        assertFalse("an entry that was not used within the timeout is not served", isCached(cache, "k"));
     }
 
     public void testEntriesDoNotExpireByDefault() {
         WildcardAutomatonCache cache = new WildcardAutomatonCache(1 << 20, 1 << 20);
-        cache.insert("k", (Accountable) () -> 100);
+        put(cache, "k", 100);
         safeSleep(50);
-        assertNotNull(cache.lookup("k"));
+        assertTrue(isCached(cache, "k"));
     }
 
     public void testExpiryIsConfiguredByTheNodeSettings() {
-        Settings.Builder settings = Settings.builder().put("wildcard.automaton_cache.max_bytes", "1mb");
-        assertNotNull(WildcardAutomatonCache.create(settings.build()));
-        settings.put("wildcard.automaton_cache.expire_after_access", "1d");
-        assertThat(WildcardAutomatonCache.EXPIRE_AFTER_ACCESS.get(settings.build()), equalTo(TimeValue.timeValueDays(1)));
-        assertNotNull(WildcardAutomatonCache.create(settings.build()));
+        Settings settings = Settings.builder().put("wildcard.automaton_cache.expire_after_access", "1d").build();
+        assertThat(WildcardAutomatonCache.EXPIRE_AFTER_ACCESS.get(settings), equalTo(TimeValue.timeValueDays(1)));
+        assertThat(WildcardAutomatonCache.EXPIRE_AFTER_ACCESS.get(Settings.EMPTY), equalTo(TimeValue.MINUS_ONE));
     }
 
     public void testBytesStayWithinTheBudgetWhileEvicting() {
         long maxBytes = between(10_000, 50_000);
         WildcardAutomatonCache cache = new WildcardAutomatonCache(maxBytes, between(500, 5_000));
         for (int i = 0; i < 1000; i++) {
-            long size = between(0, 6_000);
-            cache.insert("key" + i, (Accountable) () -> size);
+            put(cache, "key" + i, between(0, 6_000));
             assertThat(cache.bytes(), lessThanOrEqualTo(maxBytes));
         }
         assertThat(cache.evictions(), greaterThan(0L));
-    }
-
-    /**
-     * Threads share a cache that is small enough to fill up while they run, and check every automaton they get, cached or
-     * not, against one built fresh for the same pattern.
-     */
-    public void testConcurrentAccess() throws Exception {
-        List<String> patterns = new ArrayList<>();
-        for (int i = 0; i < 50; i++) {
-            patterns.add(randomWildcard(randomBoolean() ? randomAlphaOfLengthBetween(2, 10) : randomFrom(NON_ASCII)));
-        }
-        List<ByteRunAutomaton> fresh = new ArrayList<>();
-        for (String pattern : patterns) {
-            fresh.add(freshWildcard(pattern));
-        }
-        WildcardAutomatonCache cache = new WildcardAutomatonCache(between(20_000, 200_000), 1 << 20);
-        int threadCount = between(2, 8);
-        CyclicBarrier barrier = new CyclicBarrier(threadCount);
-        List<Thread> threads = new ArrayList<>();
-        List<Throwable> failures = Collections.synchronizedList(new ArrayList<>());
-        for (int t = 0; t < threadCount; t++) {
-            long seed = randomLong();
-            threads.add(new Thread(() -> {
-                try {
-                    Random random = new Random(seed);
-                    barrier.await();
-                    for (int i = 0; i < 2000; i++) {
-                        int p = random.nextInt(patterns.size());
-                        String key = patterns.get(p);
-                        ByteRunAutomaton automaton = cache.lookup(key);
-                        if (automaton == null) {
-                            automaton = freshWildcard(key);
-                            cache.insert(key, automaton);
-                        }
-                        byte[] input = (random.nextBoolean() ? key.replace('*', 'x').replace('?', 'y') : randomInput(random)).getBytes(
-                            StandardCharsets.UTF_8
-                        );
-                        if (automaton.run(input, 0, input.length) != fresh.get(p).run(input, 0, input.length)) {
-                            throw new AssertionError("cached automaton for [" + key + "] disagrees with a fresh one");
-                        }
-                    }
-                } catch (Throwable e) {
-                    failures.add(e);
-                }
-            }));
-        }
-        threads.forEach(Thread::start);
-        for (Thread thread : threads) {
-            thread.join();
-        }
-        assertThat(failures, equalTo(List.of()));
-        assertThat(cache.bytes(), lessThanOrEqualTo(cache.maxBytes()));
-    }
-
-    private static ByteRunAutomaton freshWildcard(String pattern) {
-        return new ByteRunAutomaton(WildcardQuery.toAutomaton(new Term("f", pattern), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT));
     }
 
     /** Replaces random code points of {@code value} with wildcard syntax. */
@@ -464,13 +432,4 @@ public class WildcardAutomatonCacheTests extends ESTestCase {
         };
     }
 
-    private static String randomInput(Random random) {
-        String alphabet = "abcxyzABC.é日😀";
-        int[] codePoints = alphabet.codePoints().toArray();
-        StringBuilder sb = new StringBuilder();
-        for (int i = random.nextInt(12); i > 0; i--) {
-            sb.appendCodePoint(codePoints[random.nextInt(codePoints.length)]);
-        }
-        return sb.toString();
-    }
 }

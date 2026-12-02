@@ -23,6 +23,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 
 import java.util.List;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Supplier;
 
 /**
  * Cache for the automata that wildcard-field queries build from their source parameters. The percolator builds
@@ -37,9 +38,10 @@ import java.util.concurrent.atomic.LongAdder;
  * successful build, so exceptions such as a pattern too complex to determinize are never cached.
  * <p>
  * The cache is bounded by {@code max_bytes} and evicts the least recently used entries when an insert would exceed it. It is
- * a {@link Cache}, which promotes an entry in its LRU list under one lock on every hit. Optionally, entries that were not
- * used for {@code expire_after_access} are not served and are removed by the next insert, so that automata of deleted or edited queries do not linger. Values above
- * {@code max_entry_bytes} are not cached, so that a few huge automata cannot push out many small ones.
+ * a {@link Cache}, which promotes an entry in its LRU list under one lock on every hit. Optionally, entries that were not used
+ * for {@code expire_after_access} are not served and are removed by the next insert, so that automata of deleted or edited
+ * queries do not linger. Values above {@code max_entry_bytes} are not cached, so that a few huge automata cannot push out many
+ * small ones.
  * <p>
  * Cached bytes are not charged to a circuit breaker, because request-scoped charges must balance when the request ends
  * while these bytes outlive it. They are bounded by {@code max_bytes} and count as ordinary heap for the real-memory parent
@@ -64,6 +66,9 @@ public final class WildcardAutomatonCache {
         Property.NodeScope
     );
 
+    /** A cache that stores nothing: callers always build. It is what a node gets while the cache is off. */
+    public static final WildcardAutomatonCache NOOP = new WildcardAutomatonCache();
+
     private static final Logger logger = LogManager.getLogger(WildcardAutomatonCache.class);
     private static final TimeValue STATS_LOG_INTERVAL = TimeValue.timeValueSeconds(60);
     /** Rough cost of a map node and a key record, on top of the key's strings. */
@@ -77,6 +82,7 @@ public final class WildcardAutomatonCache {
 
     private record Entry(Object value, long bytes) {}
 
+    @Nullable // only for the no-op cache
     private final Cache<Object, Entry> entries;
     private final long maxBytes;
     private final long maxEntryBytes;
@@ -84,6 +90,12 @@ public final class WildcardAutomatonCache {
     private final LongAdder misses = new LongAdder();
     private final LongAdder tooLarge = new LongAdder();
     private final LongAdder evictions = new LongAdder();
+
+    private WildcardAutomatonCache() {
+        this.maxBytes = 0;
+        this.maxEntryBytes = 0;
+        this.entries = null;
+    }
 
     WildcardAutomatonCache(long maxBytes, long maxEntryBytes) {
         this(maxBytes, maxEntryBytes, TimeValue.MINUS_ONE);
@@ -113,11 +125,11 @@ public final class WildcardAutomatonCache {
         return List.of(MAX_BYTES, MAX_ENTRY_BYTES, EXPIRE_AFTER_ACCESS);
     }
 
-    /** Returns a new cache configured by the node settings, or null if {@code max_bytes} is not positive (the default). */
+    /** Returns a cache configured by the node settings, or {@link #NOOP} if {@code max_bytes} is not positive (the default). */
     public static WildcardAutomatonCache create(Settings settings) {
         long max = MAX_BYTES.get(settings).getBytes();
         if (max <= 0) {
-            return null;
+            return NOOP;
         }
         TimeValue expire = EXPIRE_AFTER_ACCESS.get(settings);
         WildcardAutomatonCache cache = new WildcardAutomatonCache(max, MAX_ENTRY_BYTES.get(settings).getBytes(), expire);
@@ -132,34 +144,33 @@ public final class WildcardAutomatonCache {
 
     /** Logs the cache's stats at DEBUG level periodically. */
     public void scheduleStatsLogging(ThreadPool threadPool) {
+        if (entries == null) {
+            return;
+        }
         threadPool.scheduleWithFixedDelay(this::logStats, STATS_LOG_INTERVAL, threadPool.generic());
     }
 
-    /** Returns the value cached for {@code key}, or null on a miss or when {@code cache} is null (the cache is off). */
-    static <V> V get(@Nullable WildcardAutomatonCache cache, Object key) {
-        return cache == null ? null : cache.lookup(key);
-    }
-
-    /** Offers a successfully built {@code value} to {@code cache} (if it is not null); returns {@code value}. */
-    static <V> V put(@Nullable WildcardAutomatonCache cache, Object key, V value) {
-        if (cache != null && value != null) {
-            cache.insert(key, value);
+    /**
+     * Returns the value cached for {@code key}. If there is none, it takes the value from {@code builder} and caches it unless it
+     * is too large. The value is not cached if {@code builder} throws.
+     */
+    @SuppressWarnings("unchecked")
+    <V> V computeIfAbsent(Object key, Supplier<V> builder) {
+        if (entries == null) {
+            return builder.get();
         }
+        Entry entry = entries.get(key);
+        if (entry != null) {
+            hits.increment();
+            return (V) entry.value;
+        }
+        misses.increment();
+        V value = builder.get();
+        insert(key, value);
         return value;
     }
 
-    @SuppressWarnings("unchecked")
-    <V> V lookup(Object key) {
-        Entry entry = entries.get(key);
-        if (entry == null) {
-            misses.increment();
-            return null;
-        }
-        hits.increment();
-        return (V) entry.value;
-    }
-
-    void insert(Object key, Object value) {
+    private void insert(Object key, Object value) {
         long size = ENTRY_OVERHEAD_BYTES + 2L * key.toString().length() + (value instanceof Accountable a ? a.ramBytesUsed() : 0);
         if (size > maxEntryBytes || size > maxBytes) {
             tooLarge.increment();
@@ -169,11 +180,11 @@ public final class WildcardAutomatonCache {
     }
 
     long bytes() {
-        return entries.weight();
+        return entries == null ? 0 : entries.weight();
     }
 
     int size() {
-        return entries.count();
+        return entries == null ? 0 : entries.count();
     }
 
     long hits() {
@@ -193,7 +204,7 @@ public final class WildcardAutomatonCache {
     }
 
     void logStats() {
-        if (logger.isDebugEnabled() == false) {
+        if (entries == null || logger.isDebugEnabled() == false) {
             return;
         }
         logger.debug(

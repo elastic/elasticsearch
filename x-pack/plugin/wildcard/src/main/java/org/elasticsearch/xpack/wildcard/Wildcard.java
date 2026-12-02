@@ -23,7 +23,7 @@ import java.util.Map;
 public class Wildcard extends Plugin implements MapperPlugin {
 
     /** Each node has its own cache; it is created from the node settings in {@link #createComponents}. */
-    private volatile WildcardAutomatonCache automatonCache;
+    private volatile WildcardAutomatonCache automatonCache = WildcardAutomatonCache.NOOP;
 
     @Override
     public Map<String, Mapper.TypeParser> getMappers() {
@@ -39,11 +39,8 @@ public class Wildcard extends Plugin implements MapperPlugin {
 
     @Override
     public Collection<?> createComponents(PluginServices services) {
-        WildcardAutomatonCache cache = WildcardAutomatonCache.create(services.environment().settings());
-        if (cache != null) {
-            cache.scheduleStatsLogging(services.threadPool());
-        }
-        automatonCache = cache;
+        automatonCache = WildcardAutomatonCache.create(services.environment().settings());
+        automatonCache.scheduleStatsLogging(services.threadPool());
         return List.of();
     }
 }

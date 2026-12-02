@@ -11,8 +11,18 @@ package org.elasticsearch.benchmark.index.codec.columnar;
 
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.ConstantScoreScorerSupplier;
+import org.apache.lucene.search.ConstantScoreWeight;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.QueryVisitor;
+import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.ScorerSupplier;
+import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.MMapDirectory;
 import org.apache.lucene.util.BytesRef;
@@ -43,6 +53,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.Objects;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
@@ -74,8 +85,8 @@ import java.util.stream.Stream;
 @State(Scope.Benchmark)
 @Fork(value = 1, jvmArgsPrepend = { "--add-modules=jdk.incubator.vector" })
 @Threads(1)
-@Warmup(iterations = 2, time = 1)
-@Measurement(iterations = 3, time = 2)
+@Warmup(iterations = 3, time = 1)
+@Measurement(iterations = 5, time = 2)
 public class ColumnarBlockPredicateCacheBenchmark {
 
     static {
@@ -96,7 +107,21 @@ public class ColumnarBlockPredicateCacheBenchmark {
         CONTAINS
     }
 
+    /**
+     * What leads the query. A filter on its own reads the whole segment, but one behind a selective filter, such as a
+     * time range, is only asked about the documents that filter lets through, and the cache has to fill from those alone.
+     */
+    public enum Leader {
+        /** Nothing: the query is the only filter. */
+        NONE,
+        /** One run of about 1% of the documents, over the middle of the fifth cluster, as a time range would be. */
+        WINDOW,
+        /** One document in 64 across the segment, so the query is advanced over almost every block it could read. */
+        SPARSE
+    }
+
     private static final int CLUSTERS = 10;
+    private static final int SPARSE_STEP = 64;
     private static final String HOT = "hot-00000000000000000000";
 
     @Param({ "1000000" })
@@ -109,11 +134,14 @@ public class ColumnarBlockPredicateCacheBenchmark {
     @Param({ "0.001", "0.1" })
     double selectivity;
 
-    @Param({ "TERM", "CONTAINS" })
+    @Param({ "TERM" })
     QueryKind queryKind;
 
+    @Param({ "NONE", "WINDOW", "SPARSE" })
+    Leader leader;
+
     /** The cache's block is {@code 2^blockShift} documents; 0 turns the cache off. */
-    @Param({ "0", "10", "12", "13" })
+    @Param({ "0", "7", "8", "9", "10", "12", "13" })
     int blockShift;
 
     private Path path;
@@ -129,10 +157,12 @@ public class ColumnarBlockPredicateCacheBenchmark {
         final boolean[] hot = hotRows();
         final BytesRef[] values = new BytesRef[numDocs];
         final BytesRef target = new BytesRef(HOT);
+        long hotRows = 0;
         long expected = 0;
         for (int i = 0; i < numDocs; i++) {
             values[i] = hot[i] ? target : new BytesRef(row(i));
-            expected += hot[i] ? 1 : 0;
+            hotRows += hot[i] ? 1 : 0;
+            expected += hot[i] && led(i) ? 1 : 0;
         }
 
         path = Files.createTempDirectory("columnar-block-predicate-cache");
@@ -141,18 +171,28 @@ public class ColumnarBlockPredicateCacheBenchmark {
         reader = DirectoryReader.open(directory);
         searcher = new IndexSearcher(reader);
         searcher.setQueryCache(null);
-        query = switch (queryKind) {
+        final Query filter = switch (queryKind) {
             case TERM -> ColumnarStringTermQuery.term(StringFormat.FIELD, target, false, ScanBudget.UNLIMITED);
             case CONTAINS -> ColumnarStringTermQuery.contains(StringFormat.FIELD, new BytesRef("hot-"), false, ScanBudget.UNLIMITED);
         };
+        query = leader == Leader.NONE
+            ? filter
+            : new BooleanQuery.Builder().add(new LeaderQuery(from(), to(), step()), BooleanClause.Occur.MUST)
+                .add(filter, BooleanClause.Occur.FILTER)
+                .build();
         final LeafReader leaf = reader.leaves().get(0).reader();
         cache = ((StringColumnSource) leaf.getBinaryDocValues(StringFormat.FIELD)).predicateCache();
 
         // The answer must not depend on the cache, so the first (cold) run and a warm one are both checked.
         check(expected, searcher.count(query));
         check(expected, searcher.count(query));
+        // What a warm run starts from is a cache the filter alone has filled, as an earlier query of it would have, so
+        // that a leader asks about blocks the cache already knows.
+        check(hotRows, searcher.count(filter));
+        check(hotRows, searcher.count(filter));
+        check(expected, searcher.count(query));
         if (cache != null) {
-            final int[] histogram = cache.states(query).histogram();
+            final int[] histogram = cache.states(filter).histogram();
             System.out.printf(
                 "cache: shift=%d blocks[unknown=%d none=%d all=%d mixed=%d] bytes=%d%n",
                 blockShift,
@@ -169,6 +209,30 @@ public class ColumnarBlockPredicateCacheBenchmark {
         if (expected != found) {
             throw new IllegalStateException("expected " + expected + " matches but found " + found);
         }
+    }
+
+    private int from() {
+        return switch (leader) {
+            case NONE -> 0;
+            case WINDOW -> (int) (numDocs * 0.445);
+            case SPARSE -> 0;
+        };
+    }
+
+    private int to() {
+        return switch (leader) {
+            case NONE -> numDocs;
+            case WINDOW -> (int) (numDocs * 0.455);
+            case SPARSE -> numDocs;
+        };
+    }
+
+    private int step() {
+        return leader == Leader.SPARSE ? SPARSE_STEP : 1;
+    }
+
+    private boolean led(int doc) {
+        return doc >= from() && doc < to() && (doc - from()) % step() == 0;
     }
 
     /** A row that is not the target; fixed width and distinct, so the column stays plain and no two rows repeat. */
@@ -205,6 +269,87 @@ public class ColumnarBlockPredicateCacheBenchmark {
         return hot;
     }
 
+    /**
+     * Documents in {@code [from, to)} that are a whole number of {@code step}s from {@code from}, found for nothing, so
+     * that what leads the query costs next to nothing and the filter behind it is what is measured.
+     */
+    private static final class LeaderQuery extends Query {
+        private final int from;
+        private final int to;
+        private final int step;
+
+        LeaderQuery(int from, int to, int step) {
+            this.from = from;
+            this.to = to;
+            this.step = step;
+        }
+
+        @Override
+        public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) {
+            return new ConstantScoreWeight(this, boost) {
+                @Override
+                public ScorerSupplier scorerSupplier(LeafReaderContext context) {
+                    final int end = Math.min(to, context.reader().maxDoc());
+                    final DocIdSetIterator iterator = new DocIdSetIterator() {
+                        private int doc = -1;
+
+                        @Override
+                        public int docID() {
+                            return doc;
+                        }
+
+                        @Override
+                        public int nextDoc() {
+                            return advance(doc + 1);
+                        }
+
+                        @Override
+                        public int advance(int target) {
+                            // In long, since asked to advance to NO_MORE_DOCS a step count times the step overflows an int.
+                            final long at = Math.max(target, from);
+                            final long next = from + ((at - from + step - 1) / step) * step;
+                            return doc = next >= end ? NO_MORE_DOCS : (int) next;
+                        }
+
+                        @Override
+                        public long cost() {
+                            return Math.max(0, (end - from) / step);
+                        }
+                    };
+                    return ConstantScoreScorerSupplier.fromIterator(iterator, score(), scoreMode, context.reader().maxDoc());
+                }
+
+                @Override
+                public boolean isCacheable(LeafReaderContext ctx) {
+                    return false;
+                }
+            };
+        }
+
+        @Override
+        public void visit(QueryVisitor visitor) {
+            visitor.visitLeaf(this);
+        }
+
+        @Override
+        public String toString(String field) {
+            return "leader[" + from + "," + to + ")/" + step;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return sameClassAs(other)
+                && from == ((LeaderQuery) other).from
+                && to == ((LeaderQuery) other).to
+                && step == ((LeaderQuery) other).step;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(classHash(), from, to, step);
+        }
+    }
+
     /** A query that has never been run against this segment: the cache is emptied first, and the query fills it. */
     @Benchmark
     public void cold(Blackhole bh) throws IOException {
@@ -214,7 +359,7 @@ public class ColumnarBlockPredicateCacheBenchmark {
         bh.consume(searcher.count(query));
     }
 
-    /** The query again, with whatever the first run left in the cache. */
+    /** The query once the cache holds what an earlier query of the same filter found, so every block it knows is skipped or emitted. */
     @Benchmark
     public void warm(Blackhole bh) throws IOException {
         bh.consume(searcher.count(query));

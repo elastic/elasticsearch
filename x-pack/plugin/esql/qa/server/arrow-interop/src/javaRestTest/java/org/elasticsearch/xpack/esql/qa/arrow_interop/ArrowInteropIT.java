@@ -16,6 +16,7 @@ import org.elasticsearch.client.Response;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.network.NetworkAddress;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.TestClustersThreadFilter;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.cluster.local.distribution.DistributionType;
@@ -47,8 +48,9 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.stream.IntStream;
 
-import static java.util.stream.Collectors.toSet;
+import static java.util.stream.Collectors.joining;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
  * Checks that the official Arrow libraries of other languages ({@code pyarrow} and {@code apache-arrow} for Node.js)
@@ -78,6 +80,27 @@ public class ArrowInteropIT extends ESRestTestCase {
      * metadata, and {@code rawValues} are the exact integers of timestamps that are finer than milliseconds.
      */
     private static final List<String> OPTIONAL_DETAILS = List.of("children", "rawValues");
+
+    /** The scenarios whose columns are all in the result of {@link #allTypesQuery}, in that order. */
+    private static final List<String> ALL_TYPES_SCENARIOS = List.of(
+        "basic_types",
+        "ip",
+        "version",
+        "tdigest",
+        "aggregate_metric_double",
+        "geo",
+        "numeric_and_text",
+        "dense_vector",
+        "histogram",
+        "exponential_histogram",
+        "json",
+        "ranges",
+        "geo_grids",
+        "null_and_unsupported"
+    );
+
+    /** Number of documents of {@link #testMultipleBatches} that are multivalued, the last ones. */
+    private static final int MULTIVALUED_TAIL = 5;
 
     /**
      * The relay that Testcontainers sets up to expose the node to the containers has an unnamed thread, that is
@@ -255,7 +278,10 @@ public class ArrowInteropIT extends ESRestTestCase {
         assertBulkSuccess(client().performRequest(request));
 
         // The _tsid is a hash that is an implementation detail: only check that every series has a distinct, non-empty one
-        assertColumns("TS arrow-interop-ts METADATA _tsid | SORT host | KEEP ci, cl, cd, _tsid", "time_series", Set.of("_tsid"));
+        String query = "TS arrow-interop-ts METADATA _tsid | SORT host | KEEP ci, cl, cd, _tsid";
+        assertColumns(query, "time_series", Set.of("_tsid"));
+        // The same, with a series per batch
+        assertColumns(query, expectedColumns("time_series"), Set.of("_tsid"), pageSize(1), List.of(1, 1));
     }
 
     /**
@@ -286,31 +312,116 @@ public class ArrowInteropIT extends ESRestTestCase {
     }
 
     /**
-     * A result that is larger than one ES|QL page is streamed as several Arrow record batches, that the clients
-     * must read to the end. A small page size makes the result span several pages without needing a lot of documents.
+     * A query for all the columns of the scenarios above (but the time series), in the same order, with the data of the {@value #INDEX}
+     * index. Its expectations are those of the scenarios.
+     */
+    private static String allTypesQuery(List<?> columns) {
+        String names = columns.stream().map(c -> (String) ((Map<?, ?>) c).get("name")).collect(joining(", "));
+        return "FROM arrow-interop METADATA _source | SORT i"
+            + " | EVAL gh = ST_GEOHASH(gp, 4), gx = ST_GEOHEX(gp, 3), gt = ST_GEOTILE(gp, 3), n = null | KEEP "
+            + names;
+    }
+
+    private static List<?> allTypesColumns() throws IOException {
+        List<Object> columns = new ArrayList<>();
+        for (String scenario : ALL_TYPES_SCENARIOS) {
+            columns.addAll(expectedColumns(scenario));
+        }
+        return columns;
+    }
+
+    /** All the types in the same result, in a single batch. */
+    public void testAllTypesInOneBatch() throws IOException {
+        List<?> expected = allTypesColumns();
+        assertColumns(allTypesQuery(expected), expected, Set.of(), Map.of(), List.of(3));
+    }
+
+    /**
+     * Rows are in a batch each, and the types then see all the layouts that a column can have: in the first and last batches, no
+     * column has a null (but the ones that are always null), and in the middle one every column is entirely null. This is when
+     * Arrow libraries have to deal with the validity buffer being absent (no nulls), or all unset (all nulls), and with
+     * lists, structs and strings that have no values.
+     */
+    public void testAllTypesInBatchesOfOneRow() throws IOException {
+        List<?> expected = allTypesColumns();
+        assertColumns(allTypesQuery(expected), expected, Set.of(), pageSize(1), List.of(1, 1, 1));
+    }
+
+    /** Batches of two rows, the first one with a null and the last one with a single row. */
+    public void testAllTypesInBatchesOfTwoRows() throws IOException {
+        List<?> expected = allTypesColumns();
+        assertColumns(allTypesQuery(expected), expected, Set.of(), pageSize(2), List.of(2, 1));
+    }
+
+    private static String generatedKeyword(int n) {
+        return n % 3 == 2 ? null : "k" + n;
+    }
+
+    private static Boolean generatedBoolean(int n) {
+        return n % 3 == 1 ? null : n % 2 == 0;
+    }
+
+    /** Single-valued, but for the last documents. */
+    private static List<String> generatedMultivalue(int n, int docCount) {
+        if (n >= docCount - MULTIVALUED_TAIL) {
+            return List.of("a" + n, "b" + n);
+        }
+        return n % 5 == 0 ? null : List.of("s" + n);
+    }
+
+    /**
+     * A result that is larger than one ES|QL page is streamed as several Arrow record batches, that the clients must read to
+     * the end. A small page size makes the result span several pages without needing a lot of documents.
+     * <p>
+     * The numbers are chosen to be awkward for the Arrow encoding. Batches have 777 rows, and the last one is shorter, so that the
+     * validity bitmaps, which pack rows by 8, never end on a byte boundary. Strings and booleans are null every 3 rows, and the
+     * variable-sized strings have offsets that keep growing. The multivalued column is only multivalued in the last documents,
+     * so in the last batch. As the schema is sent before the first batch, and can't change, the column must still be a list
+     * in all batches.
      */
     public void testMultipleBatches() throws IOException {
-        int docCount = 5_000;
-        int pageSize = 1_000;
-        indexNumbers("arrow-interop-big", docCount);
+        int docCount = 4_999;
+        int pageSize = 777;
+        indexGeneratedDocuments("arrow-interop-big", docCount);
+
+        List<Integer> numbers = IntStream.range(0, docCount).boxed().toList();
+        List<String> keywords = numbers.stream().map(ArrowInteropIT::generatedKeyword).toList();
+        List<Boolean> booleans = numbers.stream().map(ArrowInteropIT::generatedBoolean).toList();
+        List<List<String>> multivalues = numbers.stream().map(n -> generatedMultivalue(n, docCount)).toList();
 
         for (ArrowInteropContainer client : clients()) {
             String language = client.language().toString();
             Map<String, Object> result = fetch(
                 client,
-                "FROM arrow-interop-big | KEEP n | LIMIT " + docCount,
-                Map.of("pragma", Map.of("page_size", pageSize), "accept_pragma_risks", true)
+                "FROM arrow-interop-big | SORT n | KEEP n, k, b, mv | LIMIT " + docCount,
+                pageSize(pageSize)
             );
             List<?> batches = (List<?>) result.get("batches");
-            assertThat("Batches decoded by " + language, batches.size(), greaterThanOrEqualTo(docCount / pageSize));
-            assertEquals("Rows in batches decoded by " + language, docCount, batches.stream().mapToInt(b -> (Integer) b).sum());
+            assertThat("Batches decoded by " + language, batches.size(), greaterThanOrEqualTo(Math.ceilDiv(docCount, pageSize)));
+            for (Object batch : batches) {
+                assertThat("Batch decoded by " + language, (Integer) batch, lessThanOrEqualTo(pageSize));
+            }
 
-            // Rows are not sorted, check that every value is there exactly once
             List<?> columns = decodedColumns(result, List.of(), Set.of(), client);
-            List<?> values = (List<?>) ((Map<?, ?>) columns.get(0)).get("values");
-            assertEquals("Values decoded by " + language, IntStream.range(0, docCount).boxed().collect(toSet()), Set.copyOf(values));
-            assertEquals("Values decoded by " + language, docCount, values.size());
+            assertEquals(
+                "Types decoded by " + language,
+                List.of("int32", "string", "bool", "list<string>"),
+                columns.stream().map(c -> ((Map<?, ?>) c).get("type")).toList()
+            );
+            assertEquals("Numbers decoded by " + language, numbers, values(columns, 0));
+            assertEquals("Keywords decoded by " + language, keywords, values(columns, 1));
+            assertEquals("Booleans decoded by " + language, booleans, values(columns, 2));
+            assertEquals("Multivalues decoded by " + language, multivalues, values(columns, 3));
         }
+    }
+
+    private static List<?> values(List<?> columns, int column) {
+        return (List<?>) ((Map<?, ?>) columns.get(column)).get("values");
+    }
+
+    /** The {@code pragma} that sets the number of rows of ES|QL pages, and so of Arrow batches. */
+    private static Map<String, Object> pageSize(int rows) {
+        return Map.of("pragma", Map.of("page_size", rows), "accept_pragma_risks", true);
     }
 
     /** A bulk request that has failing items still returns HTTP 200, which would silently drop test documents. */
@@ -320,16 +431,35 @@ public class ArrowInteropIT extends ESRestTestCase {
         assertEquals(body.toString(), false, body.get("errors"));
     }
 
-    /** Creates an index with an integer field {@code n} that has the values {@code 0..count-1}. */
-    private void indexNumbers(String index, int count) throws IOException {
+    /**
+     * Creates an index with documents {@code 0..count-1}, that have an integer {@code n}, and a keyword {@code k}, a boolean {@code b}
+     * and a keyword with possibly many values {@code mv} that are absent for some documents.
+     */
+    private void indexGeneratedDocuments(String index, int count) throws IOException {
         Request request = new Request("PUT", "/" + index);
         request.setJsonEntity("""
-            { "mappings": { "properties": { "n": { "type": "integer" } } } }""");
+            { "mappings": { "properties": {
+              "n": { "type": "integer" },
+              "k": { "type": "keyword" },
+              "b": { "type": "boolean" },
+              "mv": { "type": "keyword" }
+            } } }""");
         assertOK(client().performRequest(request));
 
         StringBuilder bulk = new StringBuilder();
         for (int n = 0; n < count; n++) {
-            bulk.append("{\"index\": {}}\n{\"n\": ").append(n).append("}\n");
+            bulk.append("{\"index\": {}}\n{\"n\": ").append(n);
+            if (generatedKeyword(n) != null) {
+                bulk.append(", \"k\": \"").append(generatedKeyword(n)).append('"');
+            }
+            if (generatedBoolean(n) != null) {
+                bulk.append(", \"b\": ").append(generatedBoolean(n));
+            }
+            List<String> multivalue = generatedMultivalue(n, count);
+            if (multivalue != null) {
+                bulk.append(", \"mv\": [").append(multivalue.stream().map(v -> '"' + v + '"').collect(joining(", "))).append(']');
+            }
+            bulk.append("}\n");
         }
         request = new Request("POST", "/_bulk?index=" + index + "&refresh=true");
         request.setJsonEntity(bulk.toString());
@@ -352,13 +482,26 @@ public class ArrowInteropIT extends ESRestTestCase {
      * by {@code "not distinct"} if some values are equal.
      */
     private void assertColumns(String query, String expectedColumns, Set<String> opaque) throws IOException {
-        List<?> expected = expectedColumns(expectedColumns);
+        assertColumns(query, expectedColumns(expectedColumns), opaque, Map.of(), null);
+    }
+
+    /**
+     * Same, with additional fields in the request body, and the number of rows that each batch is expected to have
+     * ({@code null} to ignore that).
+     */
+    private void assertColumns(
+        String query,
+        List<?> expected,
+        Set<String> opaque,
+        Map<String, Object> extraBody,
+        @Nullable List<Integer> expectedBatches
+    ) throws IOException {
         for (ArrowInteropContainer client : clients()) {
-            assertEquals(
-                "Columns decoded by " + client.language(),
-                expected,
-                decodedColumns(fetch(client, query), expected, opaque, client)
-            );
+            Map<String, Object> result = fetch(client, query, extraBody);
+            if (expectedBatches != null) {
+                assertEquals("Rows in the batches decoded by " + client.language(), expectedBatches, result.get("batches"));
+            }
+            assertEquals("Columns decoded by " + client.language(), expected, decodedColumns(result, expected, opaque, client));
         }
     }
 

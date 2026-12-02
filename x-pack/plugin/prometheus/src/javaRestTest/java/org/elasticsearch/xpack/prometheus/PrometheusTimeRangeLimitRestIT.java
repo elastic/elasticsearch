@@ -173,7 +173,8 @@ public class PrometheusTimeRangeLimitRestIT extends AbstractPrometheusRestIT {
     }
 
     private Request metricNamesRequest(NameValuePair start, NameValuePair end) {
-        return prometheusReadRequest("/_prometheus/api/v1/label/__name__/values", start, end);
+        // The label values endpoint only takes GET, unlike the series and label names ones
+        return prometheusGetRequest("/_prometheus/api/v1/label/__name__/values", readApiKey, start, end);
     }
 
     private static List<String> metricNames(ObjectPath series) throws IOException {

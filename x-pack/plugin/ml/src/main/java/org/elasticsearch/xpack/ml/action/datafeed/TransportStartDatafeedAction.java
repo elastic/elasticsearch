@@ -521,7 +521,8 @@ public class TransportStartDatafeedAction extends TransportMasterNodeAction<Star
         return state.blocks().globalBlockedException(projectResolver.getProjectId(), ClusterBlockLevel.METADATA_WRITE);
     }
 
-    private void waitForDatafeedStarted(
+    // visible for testing
+    void waitForDatafeedStarted(
         String taskId,
         StartDatafeedAction.DatafeedParams params,
         ActionListener<NodeAcknowledgedResponse> listener

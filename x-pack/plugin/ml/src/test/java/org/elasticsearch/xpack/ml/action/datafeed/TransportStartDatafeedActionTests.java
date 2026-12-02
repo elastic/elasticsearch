@@ -62,6 +62,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 import static org.elasticsearch.persistent.PersistentTasksCustomMetadata.INITIAL_ASSIGNMENT;
 import static org.elasticsearch.xpack.ml.job.task.OpenJobPersistentTasksExecutorTests.addJobTask;
@@ -478,6 +479,49 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
             1L,
             assignment
         );
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testWaitForDatafeedStartedGivenTaskRemovedShouldFailWithConflictAndNotCancel() {
+        PersistentTasksService persistentTasksService = mock(PersistentTasksService.class);
+        doAnswer(invocation -> {
+            Predicate<PersistentTasksCustomMetadata.PersistentTask<?>> predicate = invocation.getArgument(1);
+            PersistentTasksService.WaitForPersistentTaskListener<StartDatafeedAction.DatafeedParams> listener = invocation.getArgument(3);
+            // the cluster state shows the task, then the ML node fails it and the master removes it
+            assertThat(predicate.test(datafeedPersistentTask(INITIAL_ASSIGNMENT)), is(false));
+            assertThat(predicate.test(null), is(true));
+            listener.onResponse(null);
+            return null;
+        }).when(persistentTasksService).waitForPersistentTaskCondition(eq("datafeed-df1"), any(Predicate.class), any(), any());
+        ThreadPool threadPool = mock(ThreadPool.class);
+        when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+        TransportStartDatafeedAction action = new TransportStartDatafeedAction(
+            Settings.EMPTY,
+            mock(TransportService.class),
+            threadPool,
+            mock(ClusterService.class),
+            mock(MockLicenseState.class),
+            persistentTasksService,
+            mock(ActionFilters.class),
+            mock(Client.class),
+            mock(JobConfigProvider.class),
+            mock(DatafeedConfigProvider.class),
+            mock(AnomalyDetectionAuditor.class),
+            xContentRegistry(),
+            mock(ProjectResolver.class),
+            mock(EsqlDatafeedQueryValidator.class)
+        );
+
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        action.waitForDatafeedStarted(
+            "datafeed-df1",
+            new StartDatafeedAction.DatafeedParams("df1", 0L),
+            ActionTestUtils.assertNoSuccessListener(failure::set)
+        );
+
+        assertThat(failure.get(), instanceOf(ElasticsearchStatusException.class));
+        assertThat(((ElasticsearchStatusException) failure.get()).status(), equalTo(RestStatus.CONFLICT));
+        verify(persistentTasksService, never()).sendRemoveRequest(any(), any(), any());
     }
 
     public void testPredicateGivenTaskNeverSeenShouldKeepWaiting() {

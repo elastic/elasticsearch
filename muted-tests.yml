@@ -816,3 +816,8 @@ tests:
   - :x-pack:plugin:esql:test
   method: testEvaluateBlockWithNulls {TestCase=<long, 20 fixed-interval longs> null in 12}
   issue: https://github.com/elastic/elasticsearch/issues/168339
+- class: org.elasticsearch.xpack.esql.expression.function.scalar.math.RoundToTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testEvaluateInManyThreads {TestCase=<double, 12 doubles> null in 7}
+  issue: https://github.com/elastic/elasticsearch/issues/168341

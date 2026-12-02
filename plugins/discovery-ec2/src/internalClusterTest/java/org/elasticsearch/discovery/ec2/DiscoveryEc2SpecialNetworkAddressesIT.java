@@ -16,6 +16,9 @@ import fixture.aws.imds.Ec2ImdsVersion;
 import com.carrotsearch.randomizedtesting.annotations.Name;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.http.HttpTransportSettings;
+
 import java.util.Map;
 
 /**
@@ -53,6 +56,16 @@ public class DiscoveryEc2SpecialNetworkAddressesIT extends DiscoveryEc2NetworkAd
             "_ec2_",
             "local-ipv4"
         ).entrySet().stream().map(addresses -> new Object[] { addresses.getValue(), addresses.getKey() }).toList();
+    }
+
+    @Override
+    protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
+        return Settings.builder()
+            .put(super.nodeSettings(nodeOrdinal, otherSettings))
+            // the publish address is not a bound address, so the publish port cannot be inferred if the IPv4 and IPv6 loopback
+            // addresses end up bound to different ports
+            .put(HttpTransportSettings.SETTING_HTTP_PUBLISH_PORT.getKey(), 9200)
+            .build();
     }
 
     public void testSpecialNetworkAddresses() {

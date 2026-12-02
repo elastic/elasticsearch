@@ -9,8 +9,13 @@
 
 package org.elasticsearch.columnar;
 
+import org.apache.lucene.document.Document;
+import org.apache.lucene.document.Field;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.LogDocMergePolicy;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
@@ -19,6 +24,7 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.Automata;
 import org.elasticsearch.columnar.predicatecache.BlockPredicateCache;
+import org.elasticsearch.columnar.predicatecache.BlockStates;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
 import org.elasticsearch.test.ESTestCase;
 
@@ -78,64 +84,73 @@ public class BlockPredicateCacheCorrectnessTests extends ESTestCase {
     }
 
     private static List<Case> cases() {
+        return cases(false);
+    }
+
+    /** @param singleValued whether the column holds raw value bytes, rather than the payload that carries a count of slots */
+    private static List<Case> cases(boolean singleValued) {
         final List<Case> cases = new ArrayList<>();
         // The same bytes asked three ways, which only the key tells apart when the answers happen to agree.
         cases.add(
             new Case(
                 "term hot",
-                () -> ColumnarStringTermQuery.term(FIELD, bytes("hot"), false, ScanBudget.UNLIMITED),
+                () -> ColumnarStringTermQuery.term(FIELD, bytes("hot"), singleValued, ScanBudget.UNLIMITED),
                 s -> s.utf8ToString().equals("hot")
             )
         );
         cases.add(
             new Case(
                 "prefix hot",
-                () -> ColumnarStringTermQuery.prefix(FIELD, bytes("hot"), false, ScanBudget.UNLIMITED),
+                () -> ColumnarStringTermQuery.prefix(FIELD, bytes("hot"), singleValued, ScanBudget.UNLIMITED),
                 s -> s.utf8ToString().startsWith("hot")
             )
         );
         cases.add(
             new Case(
                 "contains hot",
-                () -> ColumnarStringTermQuery.contains(FIELD, bytes("hot"), false, ScanBudget.UNLIMITED),
+                () -> ColumnarStringTermQuery.contains(FIELD, bytes("hot"), singleValued, ScanBudget.UNLIMITED),
                 s -> s.utf8ToString().contains("hot")
             )
         );
         cases.add(
             new Case(
                 "term warm",
-                () -> ColumnarStringTermQuery.term(FIELD, bytes("warm"), false, ScanBudget.UNLIMITED),
+                () -> ColumnarStringTermQuery.term(FIELD, bytes("warm"), singleValued, ScanBudget.UNLIMITED),
                 s -> s.utf8ToString().equals("warm")
             )
         );
         cases.add(
             new Case(
                 "prefix al",
-                () -> ColumnarStringTermQuery.prefix(FIELD, bytes("al"), false, ScanBudget.UNLIMITED),
+                () -> ColumnarStringTermQuery.prefix(FIELD, bytes("al"), singleValued, ScanBudget.UNLIMITED),
                 s -> s.utf8ToString().startsWith("al")
             )
         );
         cases.add(
             new Case(
                 "contains ar",
-                () -> ColumnarStringTermQuery.contains(FIELD, bytes("ar"), false, ScanBudget.UNLIMITED),
+                () -> ColumnarStringTermQuery.contains(FIELD, bytes("ar"), singleValued, ScanBudget.UNLIMITED),
                 s -> s.utf8ToString().contains("ar")
             )
         );
         cases.add(
-            new Case("empty term", () -> ColumnarStringTermQuery.term(FIELD, bytes(""), false, ScanBudget.UNLIMITED), s -> s.length == 0)
+            new Case(
+                "empty term",
+                () -> ColumnarStringTermQuery.term(FIELD, bytes(""), singleValued, ScanBudget.UNLIMITED),
+                s -> s.length == 0
+            )
         );
         cases.add(
             new Case(
                 "any of hot, warm",
-                () -> new ColumnarStringAnyOfQuery(FIELD, List.of(bytes("hot"), bytes("warm")), false, ScanBudget.UNLIMITED),
+                () -> new ColumnarStringAnyOfQuery(FIELD, List.of(bytes("hot"), bytes("warm")), singleValued, ScanBudget.UNLIMITED),
                 s -> s.utf8ToString().equals("hot") || s.utf8ToString().equals("warm")
             )
         );
         cases.add(
             new Case(
                 "any of hot",
-                () -> new ColumnarStringAnyOfQuery(FIELD, List.of(bytes("hot")), false, ScanBudget.UNLIMITED),
+                () -> new ColumnarStringAnyOfQuery(FIELD, List.of(bytes("hot")), singleValued, ScanBudget.UNLIMITED),
                 s -> s.utf8ToString().equals("hot")
             )
         );
@@ -145,7 +160,15 @@ public class BlockPredicateCacheCorrectnessTests extends ESTestCase {
                 cases.add(
                     new Case(
                         "range [alpine, hot] " + lower + upper,
-                        () -> new ColumnarStringRangeQuery(FIELD, bytes("alpine"), lower, bytes("hot"), upper, false, ScanBudget.UNLIMITED),
+                        () -> new ColumnarStringRangeQuery(
+                            FIELD,
+                            bytes("alpine"),
+                            lower,
+                            bytes("hot"),
+                            upper,
+                            singleValued,
+                            ScanBudget.UNLIMITED
+                        ),
                         s -> {
                             final int low = s.compareTo(bytes("alpine"));
                             final int high = s.compareTo(bytes("hot"));
@@ -158,14 +181,14 @@ public class BlockPredicateCacheCorrectnessTests extends ESTestCase {
         cases.add(
             new Case(
                 "automaton hot",
-                () -> new ColumnarStringAutomatonQuery(FIELD, Automata.makeString("hot"), "hot", false, ScanBudget.UNLIMITED),
+                () -> new ColumnarStringAutomatonQuery(FIELD, Automata.makeString("hot"), "hot", singleValued, ScanBudget.UNLIMITED),
                 s -> s.utf8ToString().equals("hot")
             )
         );
         cases.add(
             new Case(
                 "automaton warm",
-                () -> new ColumnarStringAutomatonQuery(FIELD, Automata.makeString("warm"), "warm", false, ScanBudget.UNLIMITED),
+                () -> new ColumnarStringAutomatonQuery(FIELD, Automata.makeString("warm"), "warm", singleValued, ScanBudget.UNLIMITED),
                 s -> s.utf8ToString().equals("warm")
             )
         );
@@ -362,6 +385,74 @@ public class BlockPredicateCacheCorrectnessTests extends ESTestCase {
             }
         } finally {
             BlockPredicateCache.setDefaultBlockShift(BlockPredicateCache.DEFAULT_BLOCK_SHIFT);
+        }
+    }
+
+    /**
+     * A column written as raw value bytes, which is how a field of one value is framed. It is the same reader behind the
+     * same wrapper, but the queries ask for it differently, and nothing else here writes it.
+     */
+    public void testRawValueFraming() throws IOException {
+        final int count = between(9000, 20000);
+        final List<String> values = new ArrayList<>();
+        while (values.size() < count) {
+            final int length = between(50, 3000);
+            final int kind = between(0, 4);
+            final String run = TERMS[between(0, TERMS.length - 1)];
+            for (int i = 0; i < length && values.size() < count; i++) {
+                final int d = values.size();
+                values.add(switch (kind) {
+                    case 0 -> run;
+                    case 1 -> TERMS[d % TERMS.length];
+                    case 2 -> null;
+                    case 3 -> d % 7 == 0 ? "" : "cold-" + d;
+                    case 4 -> randomBoolean() ? run : null;
+                    default -> throw new AssertionError();
+                });
+            }
+        }
+        final BytesRef[][] docs = new BytesRef[count][];
+        try (Directory dir = newDirectory()) {
+            final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(ColumnarTestUtils.singleValuedStringCodec())
+                .setMergePolicy(new LogDocMergePolicy());
+            try (IndexWriter writer = new IndexWriter(dir, iwc)) {
+                for (int d = 0; d < count; d++) {
+                    final Document doc = new Document();
+                    if (values.get(d) != null) {
+                        docs[d] = new BytesRef[] { bytes(values.get(d)) };
+                        doc.add(new Field(FIELD, bytes(values.get(d)), ColumnarTestUtils.columnarBinaryFieldType()));
+                    }
+                    writer.addDocument(doc);
+                }
+                writer.forceMerge(1);
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                final BlockPredicateCache cache = cacheOf(reader);
+                assertNotNull("the cache is on for this framing too", cache);
+                final List<Case> cases = cases(true);
+                final IndexSearcher searcher = new IndexSearcher(reader);
+                searcher.setQueryCache(null);
+                for (int run = 0; run < 3; run++) {
+                    for (Case c : cases) {
+                        assertDocs(c.name() + " run " + run, expected(docs, c.slot()), found(searcher, c.query().get()));
+                    }
+                }
+                assertEquals("one entry for each distinct query", cases.size(), cache.size());
+                int decided = 0;
+                for (Case c : cases) {
+                    final int[] histogram = cache.states(c.query().get()).histogram();
+                    decided += histogram[BlockStates.NONE] + histogram[BlockStates.ALL] + histogram[BlockStates.MIXED];
+                }
+                assertTrue("the queries recorded what they found", decided > 0);
+
+                // A field read as an overlay of layers is no column, so it takes no entry and is scanned a document at a time.
+                final IndexSearcher overlay = new IndexSearcher(ColumnarTestUtils.hideTheColumn(reader));
+                overlay.setQueryCache(null);
+                for (Case c : cases) {
+                    assertDocs(c.name() + " through an overlay", expected(docs, c.slot()), found(overlay, c.query().get()));
+                }
+                assertEquals("an overlay leaves the cache as it was", cases.size(), cache.size());
+            }
         }
     }
 }

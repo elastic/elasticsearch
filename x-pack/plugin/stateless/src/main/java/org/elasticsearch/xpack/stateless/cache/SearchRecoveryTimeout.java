@@ -52,6 +52,28 @@ public record SearchRecoveryTimeout(TimeValue timeout, TimeoutContext timeoutCon
             MayFollow.PLAN_OF_ANOTHER_PHASE,
             false
         ),
+        RELOCATION_SOURCE_NOT_SHUTTING_DOWN_SHUTDOWN_SLOTS_AVAILABLE(
+            "relocation source not shutting down, cluster shutdown metadata present, no relocation slot contention",
+            true,
+            Phase.OTHER,
+            MayFollow.ANY_PLAN,
+            false
+        ),
+        RELOCATION_SOURCE_NOT_SHUTTING_DOWN_SHUTDOWN_EQUAL_SHARE(
+            "relocation source not shutting down, cluster shutdown metadata present (equal share of remaining time to the tightest capped "
+                + "grace deadline)",
+            true,
+            Phase.OTHER,
+            MayFollow.ANY_PLAN,
+            true
+        ),
+        RELOCATION_SOURCE_NOT_SHUTTING_DOWN_SHUTDOWN_GRACE_ELAPSED(
+            "relocation source not shutting down, cluster shutdown metadata present (grace period of the tightest deadline elapsed)",
+            false,
+            Phase.OTHER,
+            MayFollow.NO_PLAN,
+            false
+        ),
         RELOCATION_SOURCE_SHUTTING_DOWN_GRACE_ELAPSED(
             "relocation source shutting down (grace period elapsed)",
             false,
@@ -59,11 +81,18 @@ public record SearchRecoveryTimeout(TimeValue timeout, TimeoutContext timeoutCon
             MayFollow.NO_PLAN,
             false
         ),
-        // A full data-volume share is only handed out as the first plan once the source started shutting down. Within the shutdown
-        // phase only the time saved by shards that finished earlier than planned is handed out; the calculation service never
-        // produces a data-volume plan then, so this is a safeguard.
+        // A full data-volume or warm-amount share is only handed out as the first plan once the source started shutting down. Within the
+        // shutdown phase only the time saved by shards that finished earlier than planned is handed out; the calculation service never
+        // produces a data-volume or warm-amount plan then, so this is a safeguard.
         RELOCATION_SOURCE_SHUTTING_DOWN_DATA_VOLUME(
             "relocation source shutting down (data volume proportional share of remaining time to capped grace deadline)",
+            false,
+            Phase.SOURCE_SHUTTING_DOWN,
+            MayFollow.PLAN_OF_ANOTHER_PHASE,
+            false
+        ),
+        RELOCATION_SOURCE_SHUTTING_DOWN_WARM_AMOUNT(
+            "relocation source shutting down (warm amount share of remaining time to capped grace deadline)",
             false,
             Phase.SOURCE_SHUTTING_DOWN,
             MayFollow.PLAN_OF_ANOTHER_PHASE,
@@ -131,6 +160,7 @@ public record SearchRecoveryTimeout(TimeValue timeout, TimeoutContext timeoutCon
         };
     }
 
+    /// Whether this is an equal-share plan, which carries a per-shard share, see [#perShardShareMs].
     public boolean isEqualSharePlan() {
         return timeoutContext.equalShare;
     }

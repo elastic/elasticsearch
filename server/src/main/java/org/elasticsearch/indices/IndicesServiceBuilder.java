@@ -28,11 +28,13 @@ import org.elasticsearch.index.ActionLoggingFieldsProvider;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.engine.EngineFactory;
+import org.elasticsearch.index.engine.FlushMetrics;
 import org.elasticsearch.index.engine.MergeMetrics;
 import org.elasticsearch.index.mapper.MapperMetrics;
 import org.elasticsearch.index.mapper.MapperRegistry;
 import org.elasticsearch.index.shard.SearchOperationListener;
 import org.elasticsearch.index.store.PluggableDirectoryMetricsHolder;
+import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreMetrics;
 import org.elasticsearch.index.store.ThreadLocalDirectoryMetricHolder;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
@@ -89,6 +91,7 @@ public class IndicesServiceBuilder {
     CheckedBiConsumer<ShardSearchRequest, StreamOutput, IOException> requestCacheKeyDifferentiator;
     MapperMetrics mapperMetrics;
     MergeMetrics mergeMetrics;
+    FlushMetrics flushMetrics;
     List<SearchOperationListener> searchOperationListener = List.of();
     QueryRewriteInterceptor queryRewriteInterceptor = null;
     ActionLoggingFieldsProvider loggingFieldsProvider = (context) -> new ActionLoggingFields(context) {};
@@ -208,6 +211,11 @@ public class IndicesServiceBuilder {
         return this;
     }
 
+    public IndicesServiceBuilder flushMetrics(FlushMetrics flushMetrics) {
+        this.flushMetrics = flushMetrics;
+        return this;
+    }
+
     public List<SearchOperationListener> searchOperationListeners() {
         return searchOperationListener;
     }
@@ -253,6 +261,7 @@ public class IndicesServiceBuilder {
         Objects.requireNonNull(snapshotCommitSuppliers);
         Objects.requireNonNull(mapperMetrics);
         Objects.requireNonNull(mergeMetrics);
+        Objects.requireNonNull(flushMetrics);
         Objects.requireNonNull(searchOperationListener);
         Objects.requireNonNull(loggingFieldsProvider);
         Objects.requireNonNull(throttlingRecoveryService);
@@ -270,7 +279,9 @@ public class IndicesServiceBuilder {
             }
         };
         storeMetricsHolder = new ThreadLocalDirectoryMetricHolder<>(StoreMetrics::new);
-        directoryMetricHolderMap.put("store", storeMetricsHolder);
+        if (Store.STORE_METRICS_ENABLED_SETTING.get(settings)) {
+            directoryMetricHolderMap.put(StoreMetrics.NAME, storeMetricsHolder);
+        }
 
         pluginsService.filterPlugins(EnginePlugin.class).forEach(plugin -> plugin.registerDirectoryMetrics(directoryMetricsRegistrator));
         directoryFactories = pluginsService.filterPlugins(IndexStorePlugin.class)

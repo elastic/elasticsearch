@@ -19,16 +19,29 @@
  */
 package org.elasticsearch.index.codec.vectors.es816;
 
+import com.carrotsearch.randomizedtesting.annotations.Listeners;
+
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.util.VectorUtil;
+import org.elasticsearch.common.logging.LogConfigurator;
 import org.elasticsearch.index.codec.vectors.BQVectorUtils;
+import org.elasticsearch.test.junit.listener.ReproduceInfoPrinter;
+import org.elasticsearch.test.junit.runner.ESRandomizedRunner;
+import org.junit.runner.RunWith;
 
 import java.util.Random;
 
 import static org.elasticsearch.index.codec.vectors.VectorTestUtils.randomFloatVector;
 
+@Listeners(ReproduceInfoPrinter.class)
+@LuceneTestCase.SuppressReproduceLine
+@RunWith(ESRandomizedRunner.class)
 public class BinaryQuantizationTests extends LuceneTestCase {
+
+    static {
+        LogConfigurator.configureESLogging();
+    }
 
     public void testQuantizeForIndex() {
         int dimensions = random().nextInt(1, 4097);

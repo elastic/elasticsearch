@@ -10,8 +10,16 @@ package org.elasticsearch.xpack.esql.qa.rest.generative;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.generator.Column;
+import org.elasticsearch.xpack.esql.generator.GenerativeFeature;
+import org.elasticsearch.xpack.esql.generator.QueryExecuted;
+import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.FillNullGenerator;
+import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * Tests the predicates that classify known generative-test failures as allowed failures,
@@ -262,6 +270,50 @@ public class GenerativeRestTestTests extends ESTestCase {
     public void testFillNullPatternThatDoesNotCoverUnmappedFieldsIsNotAllowed() {
         String query = "SET unmapped_fields=\"load_all\";from colors | fillnull DEFAULT ON _unmapped_other*";
         assertFalse(GenerativeRestTest.isFillNullUnmappedFieldsPatternBug(noMatches(query, "_unmapped_other*"), query));
+    }
+
+    /**
+     * {@code FILLNULL ON *} fills every column except the ones whose name starts with an underscore, turning the filled
+     * ones into reference attributes. {@code updateIndexMapped} must therefore clear the {@code indexMapped} flag of an
+     * ordinary column while leaving an underscore column's previous flag alone - not take the flag from the response
+     * schema, where every column is marked mapped. Otherwise a derived {@code _foo} would be classed as mapped and the
+     * generator could emit {@code MATCH} options that are invalid for it.
+     */
+    public void testFillNullAllFieldsUpdatesIndexMappedForUnderscoreColumns() {
+        GenerativeRestTest harness = new GenerativeRestTest() {
+            @Override
+            protected boolean supportsSourceFieldMapping() {
+                return false;
+            }
+        };
+        List<Column> previousSchema = List.of(
+            new Column("name", "keyword", List.of(), true),              // ordinary mapped column
+            new Column("_mapped_keyword", "keyword", List.of(), true),   // mapped underscore column, not a metadata name
+            new Column("_index", "keyword", List.of(), true),            // already-mapped underscore column (metadata)
+            new Column("_foo", "keyword", List.of(), false)              // derived underscore column (e.g. a rename), unmapped
+        );
+        // The schema rebuilt from a query response marks every column mapped, so the flags must come from previousSchema.
+        List<Column> responseSchema = List.of(
+            new Column("name", "keyword", List.of(), true),
+            new Column("_mapped_keyword", "keyword", List.of(), true),
+            new Column("_index", "keyword", List.of(), true),
+            new Column("_foo", "keyword", List.of(), true)
+        );
+        CommandGenerator.CommandDescription fillNullAllFields = new CommandGenerator.CommandDescription(
+            FillNullGenerator.FILL_NULL,
+            FillNullGenerator.INSTANCE,
+            "| FILLNULL DEFAULT ON *",
+            Map.of(FillNullGenerator.ALL_FIELDS, Boolean.TRUE)
+        );
+
+        Map<String, Boolean> mapped = harness.updateIndexMapped(responseSchema, previousSchema, fillNullAllFields)
+            .stream()
+            .collect(Collectors.toMap(Column::name, Column::indexMapped));
+
+        assertFalse("ordinary filled column is cleared", mapped.get("name"));
+        assertTrue("mapped non-metadata underscore column stays mapped", mapped.get("_mapped_keyword"));
+        assertTrue("already-mapped underscore metadata column stays mapped", mapped.get("_index"));
+        assertFalse("derived underscore column stays non-mapped", mapped.get("_foo"));
     }
 
     public void testFillNullCoveringPatternWithoutLoadAllIsNotAllowed() {
@@ -539,5 +591,38 @@ public class GenerativeRestTestTests extends ESTestCase {
 
     private static String unknownColumn(String query, String mention, String column) {
         return "line 1:" + (query.lastIndexOf(mention) + 1) + ": Unknown column [" + column + "]";
+    }
+
+    public void testEqlUnconvertibleFieldTypeIsAllowedUnderTheEqlFeature() {
+        assertTrue(allowsEqlFieldTypeError(Set.of(GenerativeFeature.EQL), "cartesian_point"));
+        assertTrue(allowsEqlFieldTypeError(Set.of(GenerativeFeature.EQL), "date_nanos"));
+        assertTrue(allowsEqlFieldTypeError(Set.of(GenerativeFeature.EQL), "double_range"));
+    }
+
+    public void testEqlConvertibleFieldTypeIsNotAllowed() {
+        for (DataType type : EqlRelation.CONVERTIBLE_TYPES) {
+            assertFalse(type.typeName(), allowsEqlFieldTypeError(Set.of(GenerativeFeature.EQL), type.typeName()));
+        }
+    }
+
+    public void testEqlUnconvertibleFieldTypeIsNotAllowedWithoutTheEqlFeature() {
+        assertFalse(allowsEqlFieldTypeError(Set.of(), "cartesian_point"));
+    }
+
+    private static boolean allowsEqlFieldTypeError(Set<GenerativeFeature> features, String type) {
+        GenerativeRestTest runner = new GenerativeRestTest() {
+            @Override
+            protected boolean supportsSourceFieldMapping() {
+                throw new AssertionError("no cluster is started for these tests");
+            }
+
+            @Override
+            protected Set<GenerativeFeature> enabledFeatures() {
+                return features;
+            }
+        };
+        String query = "EQL k8s \"any where true\" | KEEP event_location";
+        String error = "Found 1 problem\nline 1:33: EQL command does not yet support [" + type + "] fields";
+        return runner.isAllowedFailure(new QueryExecuted(query, 0, null, null, new RuntimeException(error)), List.of(), List.of());
     }
 }

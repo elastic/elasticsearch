@@ -1751,9 +1751,9 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                         // created
                         Set.of()
                     );
-                    internalFiles.forEach((key, value) -> {
-                        var previous = blobLocations.put(key, new CommitAndBlobLocation(nonRecoveredBlobReference, value));
-                        assert previous == null : key + ':' + previous;
+                    internalFiles.forEach((fileName, blobLocation) -> {
+                        var previous = blobLocations.put(fileName, new CommitAndBlobLocation(nonRecoveredBlobReference, blobLocation));
+                        assert previous == null : fileName + ':' + previous;
                     });
                     primaryTermAndGenToBlobReference.put(nonRecoveredTermGen, nonRecoveredBlobReference);
                     previousBCCBlobs.add(nonRecoveredBlobReference);
@@ -2265,7 +2265,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
 
             // create a compound commit blob instance for the new BCC
             var blobReference = new BlobReference(
-                virtualBcc.toBccBlob(),
+                virtualBcc.blob(),
                 additionalFiles,
                 referencedBCCs,
                 virtualBcc.getPendingCompoundCommitGenerations(),

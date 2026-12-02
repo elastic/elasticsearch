@@ -892,10 +892,6 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         return primaryTermAndGeneration;
     }
 
-    public BccBlob toBccBlob() {
-        return new BccBlob(primaryTermAndGeneration);
-    }
-
     @Override
     public PrimaryTermAndGeneration primaryTermAndGeneration() {
         return getPrimaryTermAndGeneration();

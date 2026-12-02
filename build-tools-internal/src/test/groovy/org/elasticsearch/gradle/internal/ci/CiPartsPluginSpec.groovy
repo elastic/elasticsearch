@@ -287,9 +287,13 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         registerBwcTasks("9.1.0")
         project.gradle.startParameter.taskNames = ["v9.1.0#bwcTestPart2"]
         applyPluginUnderTest(project)
+        projectsEvaluated()
         bwcNames("9.1.0", 2)
+        def bwcService = project.gradle.sharedServices.registrations.getByName("ciParts-bwcTestPart").service.get() as CiPartsBuildService
 
         expect:
+        // the run-first keys are recorded as the requested version's task paths, so the ordering below has something to skip
+        bwcService.runFirstTasks() == runFirst.collect { it.replace("{V}", "9.1.0") } as Set
         // bwcTest depends on yamlBwcTest, so ordering yamlBwcTest after it would contradict that dependency
         added("v9.1.0#yamlBwcTest") == [] as Set
 

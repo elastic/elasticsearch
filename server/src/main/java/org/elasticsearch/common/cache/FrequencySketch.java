@@ -14,8 +14,8 @@ package org.elasticsearch.common.cache;
  * recently in bounded memory. The four counters of a key sit in one 16-counter block (one per row, each row picking one of four
  * cells), so counting and estimating a key touches a single 64-byte neighbourhood and costs one 64-bit mix. A counter is shared
  * with another key with probability 1/width, as in the classic layout. Counters need no saturation check: the sketch halves after
- * {@code sampleSize} increments (10 * width by default), so a counter cannot overflow while that is below 2^31. Not thread-safe;
- * guarded by the cache's LRU lock.
+ * {@code sampleSize} increments (or earlier, see {@link #halve()}), so a counter cannot overflow while that is below 2^31. Not
+ * thread-safe; guarded by the cache's LRU lock.
  */
 final class FrequencySketch {
     private final int[] table;
@@ -23,11 +23,6 @@ final class FrequencySketch {
     private final long sampleSize;
     private long additions;
     private boolean halved;
-
-    /** @param width counters per row; a power of two, at least 4 */
-    FrequencySketch(int width) {
-        this(width, 10L * width);
-    }
 
     /**
      * @param width      counters per row; a power of two, at least 4
@@ -76,10 +71,7 @@ final class FrequencySketch {
         t[i3]++;
         halved = false;
         if (++additions >= sampleSize) {
-            for (int i = 0; i < t.length; i++) {
-                t[i] >>>= 1;
-            }
-            additions /= 2;
+            halve();
             halved = true;
         }
         return Math.min(Math.min(t[i0], t[i1]), Math.min(t[i2], t[i3]));
@@ -89,9 +81,11 @@ final class FrequencySketch {
         return halved;
     }
 
-    /** Counts one occurrence; returns true if the sketch was halved as a result. */
-    boolean increment(long fingerprint) {
-        incrementAndEstimate(fingerprint);
-        return halved;
+    /** Halves every counter, forgetting half of the history: periodically, and early when the history has gone stale. */
+    void halve() {
+        for (int i = 0; i < table.length; i++) {
+            table[i] >>>= 1;
+        }
+        additions /= 2;
     }
 }

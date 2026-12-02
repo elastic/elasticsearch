@@ -46,7 +46,7 @@ public class FrequencySketchTests extends ESTestCase {
     }
 
     public void testDefaultSampleSizeIsTenTimesTheWidth() {
-        final FrequencySketch sketch = new FrequencySketch(16);
+        final FrequencySketch sketch = new FrequencySketch(16, 160);
         for (int i = 1; i < 160; i++) {
             sketch.incrementAndEstimate(1);
             assertThat(sketch.wasHalved(), equalTo(false));

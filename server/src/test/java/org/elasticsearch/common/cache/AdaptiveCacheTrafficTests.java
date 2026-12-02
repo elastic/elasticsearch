@@ -86,34 +86,10 @@ public class AdaptiveCacheTrafficTests extends ESTestCase {
             assertThat("scenario " + i, adaptive[i], greaterThanOrEqualTo(lru[i] - 0.01));
         }
         assertThat(adaptive[0], greaterThan(lru[0] + 0.05));   // stationary zipf
-        assertThat(adaptive[2], greaterThan(lru[2] + 0.04));   // abrupt re-rank: needs the short default LFU memory
+        assertThat(adaptive[1], greaterThan(lru[1] + 0.095));  // slow drift: needs the short default LFU memory (655k: +0.092)
+        assertThat(adaptive[2], greaterThan(lru[2] + 0.07));   // abrupt re-rank: needs the early aging of a stale LFU history
         assertThat(adaptive[3], greaterThan(lru[3] + 0.05));   // zipf + scans
-        assertThat(adaptive[5], greaterThan(lru[5] + 0.02));   // phase mix
-    }
-
-    private static double hitRatio(CacheTraffic traffic, long capacity, AdaptiveEviction<Integer> config) throws Exception {
-        Cache<Integer, Boolean> cache = CacheBuilder.<Integer, Boolean>builder()
-            .setMaximumWeight(capacity)
-            .setAdaptiveEviction(config)
-            .build();
-        return replay(traffic, cache);
-    }
-
-    /**
-     * After the popularity ranking is re-drawn the LFU shadow cache must forget the old ranking in time: the default memory (100k
-     * accesses) recovers clearly better than the 655k accesses of the first version, at capacities of 0.1% to 4% of the popular keys.
-     */
-    public void testDefaultSketchMemoryRecoversFromReRanking() throws Exception {
-        final CacheTraffic traffic = CacheTraffic.shift(REQUESTS, 2);
-        for (long capacity : new long[] { 500, CAPACITY }) {
-            final double shortMemory = hitRatio(traffic, capacity, AdaptiveEviction.<Integer>builder().seed(1).build());
-            final double longMemory = hitRatio(
-                traffic,
-                capacity,
-                AdaptiveEviction.<Integer>builder().seed(1).sketchSample(10L * AdaptiveEviction.DEFAULT_SKETCH_WIDTH).build()
-            );
-            assertThat("capacity " + capacity, shortMemory, greaterThan(longMemory + 0.02));
-        }
+        assertThat(adaptive[5], greaterThan(lru[5] + 0.043));  // phase mix
     }
 
     private static Cache<Integer, Boolean> newCache(long capacity, boolean adaptive) {

@@ -196,10 +196,11 @@ final class AdaptiveEvictionController<K, V> {
     /**
      * LFU with history: frequencies come from a count-min sketch, so a key that was popular before it was evicted is remembered. Held
      * keys are kept in one LRU list per frequency level, so the victim (the least frequent key, the least recently used among those)
-     * and every update are O(1) array operations. Levels are exact below 16 and powers of two above, where telling a key seen 40 times
-     * from one seen 50 times does not matter. A held key's level is the sketch's estimate at its last access, refreshed for all held
-     * keys whenever the sketch halves; it is deliberately not re-read at eviction time, which would cost a sketch lookup per victim for
-     * counts that only differ because other keys share the key's counters.
+     * and every update are O(1) array operations. As in TinyLFU, a new key seen less often than that victim is not admitted. Levels
+     * are exact below 16 and powers of two above, where telling a key seen 40 times from one seen 50 times does not matter. A held
+     * key's level is the sketch's estimate at its last access, refreshed for all held keys whenever the sketch halves; it is
+     * deliberately not re-read at eviction time, which would cost a sketch lookup per victim for counts that only differ because other
+     * keys share the key's counters.
      */
     static final class GhostLfu extends Ghost {
         private static final int NONE = -1;
@@ -264,6 +265,9 @@ final class AdaptiveEvictionController<K, V> {
             if (weight > maxWeight) {
                 return REJECTED;
             }
+            if (held > 0 && total + weight > maxWeight && levelOf(estimate) < Long.numberOfTrailingZeros(nonEmpty)) {
+                return REJECTED;
+            }
             while (total + weight > maxWeight && held > 0) {
                 evictLeastFrequent(listener);
             }
@@ -289,10 +293,16 @@ final class AdaptiveEvictionController<K, V> {
             directory.drop(id);
         }
 
+        /** Halves the sketch now instead of at its next periodic halving, because its history has gone stale. */
+        void age() {
+            sketch.halve();
+            rebuild();
+        }
+
         /** After the sketch was halved every level is stale: put every held key on the level of its new estimate, keeping the order. */
         private void rebuild() {
             int count = 0;
-            final int[] order = new int[held];   // transient: a rebuild happens once per ten sketch-widths of accesses
+            final int[] order = new int[held];   // transient: a rebuild only follows a halving of the sketch
             long bits = nonEmpty;
             while (bits != 0) {
                 final int l = Long.numberOfTrailingZeros(bits);
@@ -392,15 +402,23 @@ final class AdaptiveEvictionController<K, V> {
      */
     private static final int UPDATE_BLOCK = 4;
 
-    private final double eta;
+    /**
+     * The LFU ghost's history goes stale when the popular keys change: it then keeps missing keys the LRU ghost hits until the next
+     * periodic halving of its sketch. A one-sided CUSUM of (LFU miss - LRU miss - AGING_SLACK) per access detects that, and the sketch is
+     * halved as soon as it exceeds AGING_THRESHOLD. The slack keeps chance streaks from triggering it when both ghosts are about as good.
+     */
+    private static final int AGING_THRESHOLD = 10;
+    private static final double AGING_SLACK = 0.03;
+
     private final KeyDirectory directory = new KeyDirectory();
-    private final Ghost[] experts;
+    private final GhostLfu lfu;
+    private final Ghost[] experts;   // {lru, lfu}
     private final String[] names;
     private final double[] weights;
     private final double[] previousWeights;
-    private final double[] lossScratch;
-    private final double[] pendingLoss;
+    private final int[] pendingLoss;
     private final double[] missPowers;
+    private double staleness;   // the CUSUM above
     private int pending;
     private final double blockAlpha;
     private final SplittableRandom rng;
@@ -438,15 +456,12 @@ final class AdaptiveEvictionController<K, V> {
     private final long[] expertHits;
 
     AdaptiveEvictionController(AdaptiveEviction<K> config, long maximumWeight) {
-        this.eta = config.eta();
-        this.experts = new Ghost[] {
-            new GhostLru(maximumWeight, directory),
-            new GhostLfu(maximumWeight, config.sketchWidth(), config.sketchSample(), directory) };
+        this.lfu = new GhostLfu(maximumWeight, config.sketchWidth(), config.sketchSample(), directory);
+        this.experts = new Ghost[] { new GhostLru(maximumWeight, directory), lfu };
         this.names = new String[] { "lru", "lfu" };
         this.weights = new double[] { 0.5, 0.5 };
         this.previousWeights = new double[experts.length];
-        this.lossScratch = new double[experts.length];
-        this.pendingLoss = new double[experts.length];
+        this.pendingLoss = new int[experts.length];
         this.followSteps = new long[experts.length];
         this.expertHits = new long[experts.length];
         this.missPowers = new double[UPDATE_BLOCK + 1];
@@ -481,16 +496,17 @@ final class AdaptiveEvictionController<K, V> {
         followSteps[followed]++;
         final int n = experts.length;
         int followedStatus = Ghost.REJECTED;
+        int lfuExtraMisses = 0;
         for (int i = 0; i < n; i++) {
             final int status = experts[i].access(fp, id, weight, i == followed ? membership : null);
             if (i == followed) {
                 followedStatus = status;
             }
             if (status == Ghost.HIT) {
-                lossScratch[i] = 0;
                 expertHits[i]++;
             } else {
-                lossScratch[i] = 1.0;
+                pendingLoss[i]++;
+                lfuExtraMisses += experts[i] == lfu ? 1 : -1;
             }
         }
         // An entry is outside exactly when the followed ghost does not hold its key. That is kept up to date by the ghost's
@@ -503,8 +519,10 @@ final class AdaptiveEvictionController<K, V> {
         if (directory.lastCreated()) {
             directory.releaseIfUnheld(id);
         }
-        for (int i = 0; i < n; i++) {
-            pendingLoss[i] += lossScratch[i];
+        staleness = Math.max(0, staleness + lfuExtraMisses - AGING_SLACK);
+        if (staleness > AGING_THRESHOLD) {
+            staleness = 0;
+            lfu.age();
         }
         if (++pending == UPDATE_BLOCK) {
             pending = 0;
@@ -517,10 +535,8 @@ final class AdaptiveEvictionController<K, V> {
         System.arraycopy(weights, 0, old, 0, n);
         double sum = 0;
         for (int i = 0; i < n; i++) {
-            final double loss = pendingLoss[i];
+            weights[i] *= missPowers[pendingLoss[i]];
             pendingLoss[i] = 0;
-            final int misses = (int) loss;
-            weights[i] *= misses == loss ? missPowers[misses] : Math.exp(-eta * loss);
             sum += weights[i];
         }
         final double scale = (1 - blockAlpha) / sum;

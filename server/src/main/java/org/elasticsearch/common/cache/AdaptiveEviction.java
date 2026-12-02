@@ -17,6 +17,8 @@ package org.elasticsearch.common.cache;
  * rule with fixed share, and lazily follows the policy that is currently trusted: entries the followed policy does not hold
  * are evicted first, and a new entry the followed policy would not admit is the first to go. When the traffic changes
  * character the trust moves to the other policy. Shadow caches keep only 32-bit hash codes of keys, never the keys or values.
+ * The LFU policy admits a new key only if it was seen at least as often as the key it would evict (as in TinyLFU), and its
+ * frequency history is aged early as soon as it keeps missing keys that LRU hits, the sign that the popular keys changed.
  * <p>
  * The cache must have a maximum weight. All adaptive state is guarded by the cache's LRU lock.
  * <p>
@@ -41,10 +43,14 @@ package org.elasticsearch.common.cache;
  * <li>Age-discounted regret losses (LeCaR style: a shadow policy is penalised only when it misses a key it evicted recently,
  * by d^(age/capacity)) instead of the plain miss indicator, with d from 0.5 to 0.005 and eta 0.2 or 1.0. Within 0.001 of plain
  * Hedge everywhere except abrupt re-rank (+0.005). Updating the weights only on such regrettable misses is the same experiment.</li>
+ * <li>Strict TinyLFU admission (also rejecting keys seen as often as the victim), evicting the most recently used of the least
+ * frequent keys (the churn resistance of CACHEUS), conservative counter updates in the sketch, other Hedge rates (eta 0.1 to 1,
+ * fixed share 1e-3), and aging the LFU history only while it is followed or only when the cache stops following it. Each was
+ * worse than the current code on at least one traffic shape, or within 0.001 of it.</li>
  * </ul>
  * <p>
  * Evaluated and kept as is: caches of 0.1% to 1% of the popular keys (capacity 50 to 500). The adaptive cache is never below LRU
- * there and roughly doubles its hit ratio on skewed and scan traffic (capacity 50, stationary zipf 0.263 against 0.129).
+ * there and roughly doubles its hit ratio on skewed and scan traffic (capacity 50, stationary zipf 0.264 against 0.130).
  * <p>
  * Not evaluated: probabilistic choice between the LRU and LFU victim at each eviction (it needs an outside list per shadow policy
  * instead of one) and hoarding-rate telemetry.
@@ -58,8 +64,9 @@ public final class AdaptiveEviction<K> {
     public static final int DEFAULT_SKETCH_WIDTH = 1 << 16;
     /**
      * How many counted accesses the LFU shadow cache remembers by default (capped at ten times the sketch width for small sketches).
-     * A window of 100k instead of the ten sketch-widths of the first version (655k) recovers from a change of the popularity ranking
-     * much faster (abrupt re-rank, capacity 2000: 0.531 against 0.493) and costs at most 0.005 on stationary traffic.
+     * A window of 100k instead of the ten sketch-widths of the first version (655k) follows slowly drifting popularity better (slow
+     * drift: +0.009 at capacity 2000, +0.012 at 500) and costs at most 0.005 on stationary traffic. Abrupt changes of the popular keys
+     * are handled separately, by aging the history early.
      */
     public static final long DEFAULT_SKETCH_SAMPLE = 100_000;
 

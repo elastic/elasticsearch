@@ -20,12 +20,12 @@ import java.io.IOException;
  * Raised when a search-style request targets a slice-enabled index without selecting its slices. It has its own type so that a
  * caller can recognize it after it has crossed the wire, and not report it as a partial result.
  */
-public final class SearchSliceRequiredException extends ElasticsearchException {
+public final class SearchSliceMissingException extends ElasticsearchException {
 
     /**
      * @param requestDescription the kind of request that was rejected, for example {@code search request}
      */
-    public SearchSliceRequiredException(String requestDescription) {
+    public SearchSliceMissingException(String requestDescription) {
         super(
             "["
                 + SliceIndexing.FIELD_NAME
@@ -35,7 +35,7 @@ public final class SearchSliceRequiredException extends ElasticsearchException {
         );
     }
 
-    public SearchSliceRequiredException(StreamInput in) throws IOException {
+    public SearchSliceMissingException(StreamInput in) throws IOException {
         super(in);
     }
 

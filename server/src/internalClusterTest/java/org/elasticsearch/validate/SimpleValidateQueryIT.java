@@ -12,7 +12,7 @@ import org.elasticsearch.action.admin.indices.alias.Alias;
 import org.elasticsearch.action.admin.indices.close.CloseIndexRequest;
 import org.elasticsearch.action.admin.indices.validate.query.ValidateQueryRequest;
 import org.elasticsearch.action.admin.indices.validate.query.ValidateQueryResponse;
-import org.elasticsearch.action.search.SearchSliceRequiredException;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.bytes.BytesArray;
@@ -439,8 +439,8 @@ public class SimpleValidateQueryIT extends ESIntegTestCase {
         );
         ensureGreen("slice-enabled");
 
-        SearchSliceRequiredException e = expectThrows(
-            SearchSliceRequiredException.class,
+        SearchSliceMissingException e = expectThrows(
+            SearchSliceMissingException.class,
             () -> indicesAdmin().validateQuery(new ValidateQueryRequest("slice-enabled")).actionGet()
         );
         assertThat(e.getMessage(), containsString("[_slice] is required when [index.slice.enabled] is true"));

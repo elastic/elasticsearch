@@ -11,7 +11,7 @@ import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
-import org.elasticsearch.action.search.SearchSliceRequiredException;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.support.IndexComponentSelector;
 import org.elasticsearch.action.support.IndicesOptions;
@@ -568,7 +568,7 @@ public class EsqlCCSUtils {
         if (unwrapped instanceof IndexNotFoundException
             || unwrapped instanceof ElasticsearchSecurityException
             || unwrapped instanceof TaskCancelledException
-            || unwrapped instanceof SearchSliceRequiredException) {
+            || unwrapped instanceof SearchSliceMissingException) {
             return false;
         }
         return true;

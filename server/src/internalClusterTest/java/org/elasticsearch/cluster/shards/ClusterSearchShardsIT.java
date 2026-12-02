@@ -13,7 +13,7 @@ import org.elasticsearch.action.admin.cluster.shards.ClusterSearchShardsRequest;
 import org.elasticsearch.action.admin.cluster.shards.ClusterSearchShardsResponse;
 import org.elasticsearch.action.admin.cluster.shards.TransportClusterSearchShardsAction;
 import org.elasticsearch.action.admin.indices.alias.IndicesAliasesRequest.AliasActions;
-import org.elasticsearch.action.search.SearchSliceRequiredException;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.cluster.block.ClusterBlockException;
 import org.elasticsearch.common.Priority;
 import org.elasticsearch.common.settings.Settings;
@@ -172,8 +172,8 @@ public class ClusterSearchShardsIT extends ESIntegTestCase {
             .get();
         ensureGreen("slice-enabled");
 
-        SearchSliceRequiredException e = safeAwaitAndUnwrapFailure(
-            SearchSliceRequiredException.class,
+        SearchSliceMissingException e = safeAwaitAndUnwrapFailure(
+            SearchSliceMissingException.class,
             ClusterSearchShardsResponse.class,
             listener -> client().execute(
                 TransportClusterSearchShardsAction.TYPE,

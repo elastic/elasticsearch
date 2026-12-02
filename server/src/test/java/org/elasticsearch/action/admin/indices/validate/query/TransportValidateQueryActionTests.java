@@ -10,7 +10,7 @@
 package org.elasticsearch.action.admin.indices.validate.query;
 
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.search.SearchSliceRequiredException;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
@@ -44,8 +44,8 @@ public class TransportValidateQueryActionTests extends ESSingleNodeTestCase {
         assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         createIndex("slice-enabled", Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), true).build());
 
-        SearchSliceRequiredException failure = safeAwaitFailure(
-            SearchSliceRequiredException.class,
+        SearchSliceMissingException failure = safeAwaitFailure(
+            SearchSliceMissingException.class,
             ValidateQueryResponse.class,
             listener -> client().admin().indices().validateQuery(new ValidateQueryRequest("slice-enabled"), listener)
         );

@@ -2633,8 +2633,8 @@ public class TransportSearchActionTests extends ESTestCase {
                     .put("index.slice.enabled", true)
             )
             .build();
-        SearchSliceRequiredException e = expectThrows(
-            SearchSliceRequiredException.class,
+        SearchSliceMissingException e = expectThrows(
+            SearchSliceMissingException.class,
             () -> TransportSearchAction.validateAndResolveSearchSliceRouting(
                 request,
                 Map.of(metadata.getIndex(), metadata),
@@ -2742,8 +2742,8 @@ public class TransportSearchActionTests extends ESTestCase {
                     .put("index.slice.enabled", true)
             )
             .build();
-        SearchSliceRequiredException e = expectThrows(
-            SearchSliceRequiredException.class,
+        SearchSliceMissingException e = expectThrows(
+            SearchSliceMissingException.class,
             () -> TransportSearchAction.validateAndResolveSearchSliceRouting(
                 request,
                 Map.of(enabled.getIndex(), enabled),

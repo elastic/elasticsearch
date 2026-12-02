@@ -17,9 +17,8 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * The task of a stream query, {@code POST /_query/stream}. It is the one task of the query, as before: what it adds is that it knows which
- * stream it runs and who started it, the way the task of an async query knows its execution id and its origin headers
- * ({@code StoredAsyncTask}).
+ * The task of a stream query, {@code POST /_query/stream}. It is the one task of the query. It also knows which stream it runs and who
+ * started it, the way the task of an async query knows its execution id and its origin headers ({@code StoredAsyncTask}).
  * <p>
  * A delete or cancel of a stream needs both. It finds the task from the {@link TaskId} in the stream id, and that names a node and a task
  * number only: task numbers start again when a node restarts, so the task with that number may run another stream. The {@link #streamId()}

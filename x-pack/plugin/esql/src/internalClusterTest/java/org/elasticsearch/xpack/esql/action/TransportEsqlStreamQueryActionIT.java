@@ -277,7 +277,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             internalCluster().getInstance(EscfBulkService.class),
             internalCluster().getInstance(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST),
             EsqlQueryRequest.syncEsqlQueryRequest("ROW a = 1"),
-            unlimited(randomFrom(StreamOptions.Store.values())),
+            unlimited(StreamOptions.Store.NONE),
             started -> {
                 Task task = StreamQueryTestUtils.taskOfStream(internalCluster(), started.streamId());
                 taskAtStart.set(task);

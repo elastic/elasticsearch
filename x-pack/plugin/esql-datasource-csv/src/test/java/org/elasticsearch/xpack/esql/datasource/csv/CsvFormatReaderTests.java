@@ -6416,6 +6416,62 @@ public class CsvFormatReaderTests extends ESTestCase {
         assertEquals(CsvFormatReader.FAST_PATH_MISS, CsvFormatReader.tryParseSpaceSeparatedDatetimeMillis("-999-05-12 14:30:45"));
     }
 
+    // tryParseIsoDate is the direct path's allocation-free date parse; a cell it declines takes the String path, so
+    // these pin which cells it takes, and CsvDirectBlockParityTests that both paths agree on them.
+
+    public void testIsoDateFastPathAccepts() {
+        Map<String, String> cells = Map.of(
+            "2024-05-12",
+            "2024-05-12T00:00:00Z",
+            "2024-05-12T14:30:45",
+            "2024-05-12T14:30:45Z",
+            "2024-05-12T14:30:45Z",
+            "2024-05-12T14:30:45Z",
+            "2024-05-12T14:30:45.1Z",
+            "2024-05-12T14:30:45.100Z",
+            "2024-05-12T14:30:45,123456-05:30",
+            "2024-05-12T20:00:45.123456Z",
+            "2024-05-12T14:30:45.123456789+02:00",
+            "2024-05-12T12:30:45.123456789Z"
+        );
+        cells.forEach((cell, iso) -> {
+            Instant expected = Instant.parse(iso);
+            assertEquals(cell, expected.toEpochMilli(), tryParseIsoDate(cell, false));
+            assertEquals(cell, expected.getEpochSecond() * 1_000_000_000L + expected.getNano(), tryParseIsoDate(cell, true));
+        });
+        // Datetime only: before the epoch, and the space-separated shapes.
+        assertEquals(-500L, tryParseIsoDate("1969-12-31T23:59:59.5Z", false));
+        assertEquals(Instant.parse("2024-05-12T14:30:45Z").toEpochMilli(), tryParseIsoDate("2024-05-12 14:30:45", false));
+        assertEquals(Instant.parse("2024-05-12T14:30:45.123Z").toEpochMilli(), tryParseIsoDate("2024-05-12 14:30:45.123", false));
+    }
+
+    public void testIsoDateFastPathDeclines() {
+        for (String cell : List.of(
+            "1715524245000",
+            // Space-separated cells outside the two shapes of tryParseSpaceSeparatedDatetimeMillis.
+            "2024-05-12 14:30:45Z",
+            "2024-05-12 14:30:45.12Z",
+            "2024-05-12 14:30:45,123",
+            "2024-05-12 14:30:45.123456",
+            // A full-width digit.
+            "\uFF12024-05-12T14:30:45Z",
+            "not-a-date",
+            ""
+        )) {
+            assertEquals(cell, DateFormatter.DECLINED, tryParseIsoDate(cell, false));
+            assertEquals(cell, DateFormatter.DECLINED, tryParseIsoDate(cell, true));
+        }
+        // date_nanos only: outside its range, and the space-separated shapes its String path refuses.
+        for (String cell : List.of("1969-12-31T23:59:59.5Z", "2262-04-12T00:00:00Z", "2024-05-12 14:30:45", "2024-05-12 14:30:45.123")) {
+            assertEquals(cell, DateFormatter.DECLINED, tryParseIsoDate(cell, true));
+        }
+    }
+
+    private static long tryParseIsoDate(String cell, boolean nanos) {
+        byte[] utf8 = cell.getBytes(StandardCharsets.UTF_8);
+        return CsvFormatReader.tryParseIsoDate(utf8, utf8.length, nanos);
+    }
+
     public void testDatetimeImpossibleDayUnderFailFastFailsNamingTheValue() throws IOException {
         // Regression for the Stage 1 catch path: an ISO-shaped but calendar-invalid input like
         // 2021-02-30T10:00:00 succeeds in Iso8601Parser's lexical parse but fails inside

@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.inference.external.http;
 
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeUnit;
@@ -18,8 +19,6 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-
-import static org.elasticsearch.common.Strings.format;
 
 public class HttpSettings {
     // These settings are default scope for testing
@@ -86,111 +85,49 @@ public class HttpSettings {
         return settings;
     }
 
-    public static class ProxySettings {
+    /**
+     * The forward proxy that outbound inference requests are sent through, or tunneled through using {@code CONNECT} when the inference
+     * provider is reached over HTTPS.
+     *
+     * @param host the address of the proxy
+     * @param port the port the proxy listens on
+     */
+    public record ProxySettings(String host, int port) {
+        /**
+         * The scheme used to connect to the proxy. This is deliberately not configurable: an {@code https} proxy would require layering
+         * the provider's TLS session on top of the TLS connection to the proxy, which the Apache HTTP client does not support (a
+         * connection only supports a single TLS session, see {@code InternalDataChannel#startTls} in httpcore5 and
+         * <a href="https://issues.apache.org/jira/browse/HTTPCLIENT-2369">HTTPCLIENT-2369</a>).
+         */
+        public static final String SCHEME = "http";
+
         public static final String INFERENCE_PROXY_HOST_KEY = "xpack.inference.http.proxy.host";
         public static final String INFERENCE_PROXY_PORT_KEY = "xpack.inference.http.proxy.port";
-        public static final String INFERENCE_PROXY_SCHEME_KEY = "xpack.inference.http.proxy.scheme";
 
         // These settings are default scope for testing
         static final Setting<String> INFERENCE_PROXY_HOST = Setting.simpleString(INFERENCE_PROXY_HOST_KEY, Setting.Property.NodeScope);
 
-        static final Setting<String> INFERENCE_PROXY_SCHEME = Setting.simpleString(
-            INFERENCE_PROXY_SCHEME_KEY,
-            new ProxySettings.ProxySchemeValidator(),
-            Setting.Property.NodeScope
-        );
-
         static final Setting<Integer> INFERENCE_PROXY_PORT = Setting.intSetting(
             INFERENCE_PROXY_PORT_KEY,
-            0,
-            0,
+            80,
+            1,
             0xFFFF,
             Setting.Property.NodeScope
         );
 
-        private final String host;
-        private final Scheme scheme;
-        private final Integer port;
-
+        /**
+         * @return the proxy settings, or {@code null} if no proxy host is configured
+         */
         public static ProxySettings fromSettings(Settings settings) {
-            if (settings.hasValue(INFERENCE_PROXY_HOST_KEY) == false) {
+            var host = INFERENCE_PROXY_HOST.get(settings);
+            if (Strings.hasText(host) == false) {
                 return null;
             }
-            return new ProxySettings(settings);
-        }
-
-        public ProxySettings(Settings settings) {
-            var schemeValue = settings.get(INFERENCE_PROXY_SCHEME_KEY);
-            this.scheme = schemeValue == null ? Scheme.HTTP : Scheme.parse(schemeValue);
-            this.host = settings.get(INFERENCE_PROXY_HOST_KEY);
-            this.port = settings.getAsInt(INFERENCE_PROXY_PORT_KEY, scheme.defaultPort());
-        }
-
-        public String host() {
-            return host;
-        }
-
-        public Scheme scheme() {
-            return scheme;
-        }
-
-        public Integer port() {
-            return port;
+            return new ProxySettings(host, INFERENCE_PROXY_PORT.get(settings));
         }
 
         public static List<Setting<?>> getSettingsDefinitions() {
-            return List.of(INFERENCE_PROXY_HOST, INFERENCE_PROXY_PORT, INFERENCE_PROXY_SCHEME);
-        }
-
-        /**
-         * The schemes supported for connecting to the proxy. Only {@code http} is supported: the proxy is asked to tunnel the HTTPS
-         * connection to the inference provider via {@code CONNECT}. An {@code https} proxy would require layering the provider's TLS
-         * session on top of the TLS connection to the proxy, which the Apache async client cannot do (a connection only supports a
-         * single TLS session, see {@code InternalDataChannel#startTls} in httpcore5), so it is rejected instead of failing every request.
-         */
-        public enum Scheme {
-            HTTP("http", 80);
-
-            private final String scheme;
-            private final int defaultPort;
-
-            Scheme(String scheme, int defaultPort) {
-                this.scheme = scheme;
-                this.defaultPort = defaultPort;
-            }
-
-            public String scheme() {
-                return this.scheme;
-            }
-
-            public int defaultPort() {
-                return defaultPort;
-            }
-
-            public static Scheme parse(String value) {
-                return switch (value) {
-                    case "http" -> HTTP;
-                    default -> throw new IllegalArgumentException(unsupportedSchemeMessage(value));
-                };
-            }
-        }
-
-        static String unsupportedSchemeMessage(String value) {
-            return format(
-                "%s only supports [http] but was [%s]. The proxy is used to tunnel HTTPS connections to inference providers using CONNECT, "
-                    + "[https] proxies are not supported",
-                INFERENCE_PROXY_SCHEME_KEY,
-                value
-            );
-        }
-
-        // visible for testing
-        static class ProxySchemeValidator implements Setting.Validator<String> {
-
-            @Override
-            public void validate(String value) {
-                Scheme.parse(Objects.requireNonNull(value, () -> format("%s cannot be [null]", INFERENCE_PROXY_SCHEME_KEY)));
-            }
+            return List.of(INFERENCE_PROXY_HOST, INFERENCE_PROXY_PORT);
         }
     }
 }

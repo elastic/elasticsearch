@@ -198,7 +198,7 @@ public class SageMakerClient implements Closeable {
                 : ProxyConfiguration.builder()
                     .host(proxySettings.host())
                     .port(proxySettings.port())
-                    .scheme(proxySettings.scheme().scheme())
+                    .scheme(HttpSettings.ProxySettings.SCHEME)
                     .build();
             var clientConfig = NettyNioAsyncHttpClient.builder()
                 .proxyConfiguration(proxyConfig)

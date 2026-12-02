@@ -23,7 +23,6 @@ import java.util.Map;
 import static org.elasticsearch.xpack.inference.external.http.Utils.entityAsMap;
 import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.is;
-import static org.mockito.Mockito.mock;
 
 public class IbmWatsonxChatCompletionRequestTests extends ESTestCase {
     private static final String AUTH_HEADER_VALUE = "foo";
@@ -80,7 +79,7 @@ public class IbmWatsonxChatCompletionRequestTests extends ESTestCase {
         return new IbmWatsonxChatCompletionRequest(
             new UnifiedChatInput(List.of(input), "user", stream),
             chatCompletionModel,
-            mock(HttpSettings.ProxySettings.class)
+            new HttpSettings.ProxySettings("localhost", 3128)
         );
     }
 

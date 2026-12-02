@@ -69,13 +69,10 @@ When a third-party service returns a transient failure code (for example, 429), 
 All {{infer}} API requests to external services go through the proxy, if configured.
 
 `xpack.inference.http.proxy.host`
-:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Specifies the address of the proxy server to use to connect to inference services.
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Specifies the address of the proxy server to use to connect to inference services. The proxy is always connected to over plain HTTP, and HTTPS connections to inference services are tunneled through it using `CONNECT`. Proxies that must be connected to over TLS (HTTPS proxies) are not supported.
 
 `xpack.inference.http.proxy.port`
-:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Specifies the port number to use to connect to the proxy server to use to connect to inference services.
-
-`xpack.inference.http.proxy.scheme`
-:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Protocol used to communicate with the proxy server. The only supported value is `http`, which is also the default. HTTPS connections to inference services are tunneled through the proxy using `CONNECT`. Proxies that must be connected to over TLS (`https`) are not supported.
+:   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting)) Specifies the port number to use to connect to the proxy server to use to connect to inference services. Defaults to `80`.
 
 ## {{infer-cap}} API Input text [xpack-inference-input-text]
 

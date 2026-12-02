@@ -98,8 +98,8 @@ public final class Utils {
         return mock(HttpSettings.class);
     }
 
-    public static HttpSettings.ProxySettings mockProxySettings() {
-        return mock(HttpSettings.ProxySettings.class);
+    public static HttpSettings.ProxySettings createProxySettings() {
+        return new HttpSettings.ProxySettings("localhost", 3128);
     }
 
     public static ClusterService mockClusterService(Settings settings) {

@@ -52,7 +52,7 @@ public final class IbmWatsonxRequestUtils {
 
         var clientBuilder = HttpClients.custom();
         if (proxySettings != null) {
-            clientBuilder.setProxy(new HttpHost(proxySettings.scheme().scheme(), proxySettings.host(), proxySettings.port()));
+            clientBuilder.setProxy(new HttpHost(HttpSettings.ProxySettings.SCHEME, proxySettings.host(), proxySettings.port()));
         }
 
         // This synchronous IAM token fetch moved from the 4.x classic client to the 5.x classic client, using

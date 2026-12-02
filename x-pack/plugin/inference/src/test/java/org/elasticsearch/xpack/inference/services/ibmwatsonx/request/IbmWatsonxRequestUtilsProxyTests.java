@@ -45,7 +45,6 @@ public class IbmWatsonxRequestUtilsProxyTests extends ESTestCase {
         var settings = Settings.builder()
             .put(HttpSettings.ProxySettings.INFERENCE_PROXY_HOST_KEY, proxyServer.getHost())
             .put(HttpSettings.ProxySettings.INFERENCE_PROXY_PORT_KEY, proxyServer.getPort())
-            .put(HttpSettings.ProxySettings.INFERENCE_PROXY_SCHEME_KEY, "http")
             .build();
         var proxySettings = HttpSettings.ProxySettings.fromSettings(settings);
 

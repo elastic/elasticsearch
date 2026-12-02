@@ -28,8 +28,8 @@ public abstract class IbmWatsonxModel extends RateLimitGroupingModel {
 
     /**
      * This field defines the behaviour used to apply authorization headers to a {@link SimpleHttpRequest}. By default, this is
-     * {@link IbmWatsonxRequestUtils#decorateWithBearerToken(SimpleHttpRequest, DefaultSecretSettings, String, HttpSettings.ProxySettings)}. Unit tests may provide
-     * different behaviour to allow requests to be created without needing to retrieve credentials.
+     * {@link IbmWatsonxRequestUtils#decorateWithBearerToken(SimpleHttpRequest, DefaultSecretSettings, String, HttpSettings.ProxySettings)}.
+     * Unit tests may provide different behaviour to allow requests to be created without needing to retrieve credentials.
      */
     private final TriConsumer<SimpleHttpRequest, IbmWatsonxModel, HttpSettings.ProxySettings> authHeaderDecorator;
 

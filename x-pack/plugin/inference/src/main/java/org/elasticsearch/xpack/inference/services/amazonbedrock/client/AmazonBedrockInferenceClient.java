@@ -165,7 +165,7 @@ public class AmazonBedrockInferenceClient extends AmazonBedrockBaseClient {
                 ? null
                 : ProxyConfiguration.builder()
                     .host(proxySettings.host())
-                    .scheme(proxySettings.scheme().scheme())
+                    .scheme(HttpSettings.ProxySettings.SCHEME)
                     .port(proxySettings.port())
                     .build();
             var connectionTimeout = timeout == null ? DEFAULT_CLIENT_TIMEOUT_MS : Duration.ofMillis(timeout.millis());

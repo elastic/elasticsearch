@@ -126,7 +126,7 @@ public class HttpClient implements Closeable {
     private static void maybeDecorateWithProxy(HttpSettings settings, HttpAsyncClientBuilder clientBuilder) {
         var proxySettings = settings.proxy();
         if (proxySettings != null) {
-            clientBuilder.setProxy(new HttpHost(proxySettings.scheme().scheme(), proxySettings.host(), proxySettings.port()));
+            clientBuilder.setProxy(new HttpHost(HttpSettings.ProxySettings.SCHEME, proxySettings.host(), proxySettings.port()));
         }
     }
 

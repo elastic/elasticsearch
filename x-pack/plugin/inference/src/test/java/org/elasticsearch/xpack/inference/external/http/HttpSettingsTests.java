@@ -13,11 +13,11 @@ import org.elasticsearch.test.ESTestCase;
 import static org.elasticsearch.xpack.inference.Utils.mockClusterService;
 import static org.elasticsearch.xpack.inference.external.http.HttpSettings.ProxySettings.INFERENCE_PROXY_HOST_KEY;
 import static org.elasticsearch.xpack.inference.external.http.HttpSettings.ProxySettings.INFERENCE_PROXY_PORT_KEY;
-import static org.elasticsearch.xpack.inference.external.http.HttpSettings.ProxySettings.INFERENCE_PROXY_SCHEME_KEY;
 import static org.hamcrest.Matchers.containsString;
-import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 
 public class HttpSettingsTests extends ESTestCase {
@@ -26,66 +26,54 @@ public class HttpSettingsTests extends ESTestCase {
         assertThat(createHttpSettings(Settings.EMPTY).proxy(), nullValue());
     }
 
-    public void testProxy_DefaultsToHttpSchemeAndItsDefaultPort() {
+    public void testProxy_IsNull_WhenHostIsEmpty() {
+        var settings = Settings.builder().put(INFERENCE_PROXY_HOST_KEY, "").put(INFERENCE_PROXY_PORT_KEY, 3128).build();
+
+        assertThat(createHttpSettings(settings).proxy(), nullValue());
+    }
+
+    public void testProxy_IsNull_WhenOnlyPortIsConfigured() {
+        var settings = Settings.builder().put(INFERENCE_PROXY_PORT_KEY, 3128).build();
+
+        assertThat(createHttpSettings(settings).proxy(), nullValue());
+    }
+
+    public void testProxy_DefaultsToPort80() {
         var proxy = createHttpSettings(Settings.builder().put(INFERENCE_PROXY_HOST_KEY, "proxy.example.com").build()).proxy();
 
         assertThat(proxy.host(), is("proxy.example.com"));
-        assertThat(proxy.scheme(), is(HttpSettings.ProxySettings.Scheme.HTTP));
         assertThat(proxy.port(), is(80));
     }
 
-    public void testProxy_UsesConfiguredPortAndScheme() {
+    public void testProxy_UsesConfiguredPort() {
         var port = randomIntBetween(1, 0xFFFF);
-        var settings = Settings.builder()
-            .put(INFERENCE_PROXY_HOST_KEY, "proxy.example.com")
-            .put(INFERENCE_PROXY_PORT_KEY, port)
-            .put(INFERENCE_PROXY_SCHEME_KEY, "http")
-            .build();
+        var settings = Settings.builder().put(INFERENCE_PROXY_HOST_KEY, "proxy.example.com").put(INFERENCE_PROXY_PORT_KEY, port).build();
 
         var proxy = createHttpSettings(settings).proxy();
 
+        assertThat(proxy.host(), is("proxy.example.com"));
         assertThat(proxy.port(), is(port));
-        assertThat(proxy.scheme().scheme(), is("http"));
     }
 
-    public void testProxySchemeSetting_RejectsHttps() {
-        var settings = Settings.builder().put(INFERENCE_PROXY_SCHEME_KEY, "https").build();
-
-        var exception = expectThrows(IllegalArgumentException.class, () -> HttpSettings.ProxySettings.INFERENCE_PROXY_SCHEME.get(settings));
-
-        assertThat(exception.getMessage(), containsString("only supports [http] but was [https]"));
-        assertThat(exception.getMessage(), containsString("[https] proxies are not supported"));
+    public void testProxyPortSetting_ReportsTheEffectiveDefault() {
+        assertThat(HttpSettings.ProxySettings.INFERENCE_PROXY_PORT.get(Settings.EMPTY), is(80));
     }
 
-    public void testProxySchemeSetting_RejectsUnknownScheme() {
-        var settings = Settings.builder().put(INFERENCE_PROXY_SCHEME_KEY, "socks").build();
-
-        var exception = expectThrows(IllegalArgumentException.class, () -> HttpSettings.ProxySettings.INFERENCE_PROXY_SCHEME.get(settings));
-
-        assertThat(exception.getMessage(), containsString("only supports [http] but was [socks]"));
-    }
-
-    public void testConstructor_RejectsHttpsProxyScheme() {
-        var settings = Settings.builder()
-            .put(INFERENCE_PROXY_HOST_KEY, "proxy.example.com")
-            .put(INFERENCE_PROXY_SCHEME_KEY, "https")
-            .build();
+    public void testConstructor_RejectsOutOfRangeProxyPort() {
+        var port = randomFrom(0, -1, 0xFFFF + 1);
+        var settings = Settings.builder().put(INFERENCE_PROXY_HOST_KEY, "proxy.example.com").put(INFERENCE_PROXY_PORT_KEY, port).build();
 
         var exception = expectThrows(IllegalArgumentException.class, () -> createHttpSettings(settings));
 
-        assertThat(exception.getMessage(), containsString("only supports [http] but was [https]"));
-    }
-
-    public void testProxySchemeSetting_AcceptsHttp() {
-        var settings = Settings.builder().put(INFERENCE_PROXY_SCHEME_KEY, "http").build();
-
-        assertThat(HttpSettings.ProxySettings.INFERENCE_PROXY_SCHEME.get(settings), equalTo("http"));
+        assertThat(exception.getMessage(), containsString(INFERENCE_PROXY_PORT_KEY));
     }
 
     public void testGetSettingsDefinitions_IncludesProxySettings() {
         var keys = HttpSettings.getSettingsDefinitions().stream().map(setting -> setting.getKey()).toList();
 
-        assertThat(keys, hasItems(INFERENCE_PROXY_HOST_KEY, INFERENCE_PROXY_PORT_KEY, INFERENCE_PROXY_SCHEME_KEY));
+        assertThat(keys, hasItems(INFERENCE_PROXY_HOST_KEY, INFERENCE_PROXY_PORT_KEY));
+        // the proxy scheme is not configurable, only http proxies are supported
+        assertThat(keys, not(hasItem("xpack.inference.http.proxy.scheme")));
     }
 
     private static HttpSettings createHttpSettings(Settings settings) {

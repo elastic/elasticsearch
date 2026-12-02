@@ -17,7 +17,6 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 
 import java.util.List;
-import java.util.concurrent.atomic.LongAdder;
 
 /**
  * Shared, null-safe concatenation of the per-run/per-bucket {@link Block} chunks produced by the
@@ -47,14 +46,7 @@ import java.util.concurrent.atomic.LongAdder;
  */
 final class BlockChunks {
 
-    /** Counts concats that stayed ordinal over a shared dictionary; tests use it to prove the sparse path ran. */
-    private static final LongAdder SHARED_DICTIONARY_CONCATS = new LongAdder();
-
     private BlockChunks() {}
-
-    static long sharedDictionaryConcats() {
-        return SHARED_DICTIONARY_CONCATS.sum();
-    }
 
     /**
      * Concatenates {@code chunks} (all belonging to one column) into a single block whose position
@@ -104,7 +96,6 @@ final class BlockChunks {
             // be sparse over it: copy values below.
             Block merged = concatSharedDictionary(chunks, blockFactory);
             if (merged != null) {
-                SHARED_DICTIONARY_CONCATS.increment();
                 closeChunks(chunks);
                 return merged;
             }
@@ -140,6 +131,8 @@ final class BlockChunks {
         int estimatedValues = 0;
         long nonNullValues = 0;
         for (Block chunk : chunks) {
+            // An all-null chunk holds no values; an ordinal chunk's count is read once, as it may scan nulls.
+            int chunkValues = 0;
             if (chunk instanceof OrdinalBytesRefBlock ordinal) {
                 BytesRefVector chunkDictionary = ordinal.getDictionaryVector();
                 if (dictionary == null) {
@@ -150,12 +143,13 @@ final class BlockChunks {
                 } else if (mvOrdering != ordinal.mvOrdering()) {
                     mvOrdering = Block.MvOrdering.UNORDERED;
                 }
-                nonNullValues += ordinal.getOrdinalsBlock().getTotalValueCount();
+                chunkValues = ordinal.getOrdinalsBlock().getTotalValueCount();
+                nonNullValues += chunkValues;
             } else if (chunk.elementType() != ElementType.NULL) {
                 return null;
             }
             // A null position still takes a slot in the builder, a multivalued one takes one per value.
-            estimatedValues += Math.max(chunk.getPositionCount(), chunk.getTotalValueCount());
+            estimatedValues += Math.max(chunk.getPositionCount(), chunkValues);
         }
         if (dictionary == null || OrdinalBytesRefBlock.isDense(nonNullValues, dictionary.getPositionCount()) == false) {
             return null;

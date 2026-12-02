@@ -446,8 +446,9 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
      * {@link BlockChunks#concat}. Runs of two distinct values (no constant run) that are dense over
      * the dictionary must join into one {@link OrdinalBytesRefBlock} over the shared dictionary.
      * Two-phase needs storage that {@link StorageObject#supportsNativeAsync() supports native async}
-     * reads; {@link BlockChunks#sharedDictionaryConcats} proves the sparse path ran, since the sync path
-     * filters whole batches instead and never concatenates runs.
+     * reads. The file is one row group, so every page must reference that one dictionary instance:
+     * a concat that copied the runs would leave the page without ordinals. This checks the end-to-end
+     * result; {@link BlockChunksTests} pins the concat rules themselves.
      */
     public void testLateMaterializedSparseProjectionKeepsSharedDictionary() throws IOException {
         // Small enough for one row group, so every batch is a full 1000 rows over one dictionary.
@@ -467,7 +468,6 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
 
         ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
         Expression filter = new Equals(Source.EMPTY, keepAttr, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
-        long concatsBefore = BlockChunks.sharedDictionaryConcats();
         SharedDictionaryCounts counts = readCheckingSharedDictionary(
             data,
             true,
@@ -475,12 +475,13 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
             List.of("id", "keep", "name"),
             (id, name) -> assertEquals(new BytesRef("v_" + (id % dictSize)), name)
         );
-        assertTrue(
-            "the sparse projection must join its runs over the shared dictionary through BlockChunks.concat",
-            BlockChunks.sharedDictionaryConcats() > concatsBefore
-        );
         assertEquals(numRows / 5, counts.rows);
-        assertTrue("batches of one column chunk must share its dictionary vector", counts.pagesSharingPreviousDictionary > 0);
+        assertTrue("the projection must span several pages", counts.pages > 1);
+        assertEquals(
+            "every page must reference the previous page's dictionary instance",
+            counts.pages - 1,
+            counts.pagesSharingPreviousDictionary
+        );
     }
 
     /**
@@ -619,11 +620,12 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
     public void testFilterWithMultivaluedSurvivorIsNotConstant() {
         CountingBreaker breaker = new CountingBreaker();
         BlockFactory counting = countingFactory(breaker);
-        // Position 8 holds two values; every other position holds one, all ordinal 1.
+        // Position 8 holds two values; every other position holds one, all ordinal 1. Nine survivors
+        // hold ten values, dense over four entries only when the multivalue counts twice.
         int[] positionOrdinalCounts = new int[20];
         Arrays.fill(positionOrdinalCounts, 1);
         positionOrdinalCounts[8] = 2;
-        int[] positions = { 0, 2, 4, 6, 8, 10, 12, 14, 16, 18 };
+        int[] positions = { 0, 2, 4, 6, 8, 10, 12, 14, 16 };
         Block source;
         try (IntBlock.Builder ordinals = counting.newIntBlockBuilder(21)) {
             for (int count : positionOrdinalCounts) {
@@ -643,7 +645,7 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
         try {
             BytesRefBlock block = (BytesRefBlock) filtered;
             assertNull("a multivalued survivor rules out a constant", block.asVector());
-            assertNotNull("eleven values over four entries are dense, so the ordinals are kept", block.asOrdinals());
+            assertNotNull("ten values over four entries are dense, so the ordinals are kept", block.asOrdinals());
             assertEquals(positions.length, block.getPositionCount());
             assertEquals(2, block.getValueCount(4));
             assertEquals(1, block.getValueCount(0));
@@ -707,7 +709,7 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
         return new OrdinalBytesRefBlock(ordinals, dictionary(factory));
     }
 
-    private record SharedDictionaryCounts(int rows, int pagesSharingPreviousDictionary) {}
+    private record SharedDictionaryCounts(int rows, int pages, int pagesSharingPreviousDictionary) {}
 
     /**
      * Reads {@code columns} under the pushed {@code filter} and checks that every non-empty page's
@@ -723,6 +725,7 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
     ) throws IOException {
         ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(filter));
         int rows = 0;
+        int pages = 0;
         int pagesSharingPreviousDictionary = 0;
         BytesRefVector previousDictionary = null;
         try (
@@ -748,12 +751,13 @@ public class ParquetOrdinalBytesRefTests extends ESTestCase {
                     }
                     previousDictionary = ordinal.getDictionaryVector();
                     rows += page.getPositionCount();
+                    pages++;
                 } finally {
                     page.releaseBlocks();
                 }
             }
         }
-        return new SharedDictionaryCounts(rows, pagesSharingPreviousDictionary);
+        return new SharedDictionaryCounts(rows, pages, pagesSharingPreviousDictionary);
     }
 
     public void testUniqueStringsRemainCorrectAcrossPages() throws IOException {

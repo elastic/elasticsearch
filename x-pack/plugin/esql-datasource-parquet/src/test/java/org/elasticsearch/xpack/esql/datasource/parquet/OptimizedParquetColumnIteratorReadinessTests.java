@@ -63,6 +63,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
 import org.junit.After;
 import org.junit.Before;
 
@@ -90,6 +91,7 @@ import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.xpack.esql.datasource.parquet.OptimizedParquetColumnIterator.ReadinessPhase;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
 
 /**
@@ -1021,6 +1023,60 @@ public class OptimizedParquetColumnIteratorReadinessTests extends ESTestCase {
             iter.close();
         } finally {
             allowPhase2.countDown();
+        }
+        assertLedgerClear(watermark);
+    }
+
+    /**
+     * Once LIMIT is filled, a prefetch of the next row group cannot add rows: {@code waitForReady()}
+     * must report ready (so {@code tryAdvance()} returns EOF and the prefetch is cancelled) instead
+     * of parking on a GET that is still in flight.
+     */
+    public void testExhaustedLimitIsReadyWithoutWaitingForNextGroupIo() throws Exception {
+        byte[] parquet = twoColumnSparseGroupsFile();
+        long group1Start = phaseSizes(parquet, 1).startingPos();
+        long group2Start = phaseSizes(parquet, 2).startingPos();
+        assertThat(
+            "group 1 must sit outside the footer tail so the gated GET is a real miss",
+            group1Start,
+            lessThan((long) parquet.length - ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES)
+        );
+        CountDownLatch allowGroup1 = new CountDownLatch(1);
+        AtomicInteger gatedGroup1Reads = new AtomicInteger();
+        ParquetIoWatermark watermark = new ParquetIoWatermark(1 << 20);
+        GatedOnDemandStorage storage = new GatedOnDemandStorage(parquet, asyncIo, new AtomicBoolean(true), allowGroup1, pos -> {
+            boolean gated = pos >= group1Start && pos < group2Start;
+            if (gated) {
+                gatedGroup1Reads.incrementAndGet();
+            }
+            return gated;
+        });
+        ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+        // id != 10 keeps group 0 off the trivially-passing path and does not prune group 1.
+        Expression filter = new NotEquals(Source.EMPTY, idAttr, new Literal(Source.EMPTY, 10L, DataType.LONG), null);
+        ParquetFormatReader reader = optimizedReader().withIoWatermark(watermark)
+            .withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
+        try (CloseableIterator<Page> iter = reader.read(storage, FormatReadContext.builder().batchSize(64).rowLimit(1).build())) {
+            Page[] first = new Page[1];
+            assertBusy(() -> {
+                if (first[0] == null && iter.waitForReady().isDone()) {
+                    first[0] = iter.tryAdvance();
+                }
+                assertNotNull(first[0]);
+            }, 5, TimeUnit.SECONDS);
+            Page page = first[0];
+            try {
+                assertEquals(1, page.getPositionCount());
+            } finally {
+                page.releaseBlocks();
+            }
+            assertBusy(() -> assertThat("group 1 GET must be in flight behind the gate", gatedGroup1Reads.get(), greaterThan(0)));
+            assertEquals("the gate must still be closed", 1, allowGroup1.getCount());
+            assertTrue("LIMIT is filled: ready without the gated group-1 GET", iter.waitForReady().isDone());
+            assertNull(iter.tryAdvance());
+            assertTrue(iter.isExhausted());
+        } finally {
+            allowGroup1.countDown();
         }
         assertLedgerClear(watermark);
     }

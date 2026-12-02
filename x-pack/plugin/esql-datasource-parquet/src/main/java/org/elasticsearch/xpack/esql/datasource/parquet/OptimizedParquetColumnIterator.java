@@ -1122,7 +1122,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     private boolean isReadyNow() {
-        if (pendingFailure != null || closed.get() || exhausted) {
+        // An exhausted LIMIT is ready: no further row group can add rows, so a caller must not park
+        // on an in-flight prefetch; tryAdvance() then returns EOF and releases it.
+        if (pendingFailure != null || closed.get() || exhausted || budgetExhausted()) {
             return true;
         }
         if (hasBufferedRows()) {
@@ -1247,6 +1249,14 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         throwIfFailed();
         if (closed.get() || exhausted) {
             consumeGrantedIo();
+            return null;
+        }
+        if (budgetExhausted()) {
+            // LIMIT is filled: end the scan now rather than opening a group no row can come from.
+            exhausted = true;
+            setPhase(ReadinessPhase.DONE);
+            consumeGrantedIo();
+            releaseHeldIo();
             return null;
         }
         consumeGrantedIo();

@@ -1,5 +1,6 @@
 area: ES|QL
-issues: []
+issues:
+ - 141731
 pr: 165453
 summary: Move the `DECAY` function to GA
 type: feature

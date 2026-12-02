@@ -40,9 +40,11 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 import static org.elasticsearch.action.ValidateActions.addValidationError;
 import static org.elasticsearch.search.SearchService.DEFAULT_ALLOW_PARTIAL_SEARCH_RESULTS;
@@ -422,7 +424,12 @@ public class SearchRequest extends UntypedActionRequest implements IndicesReques
             if (pointInTimeSlice != null) {
                 try {
                     final String slice = SliceIndexing.parsePitSearchSlice(pointInTimeSlice).routing();
-                    if (routing != null && routingFromSlice && routing.equals(slice) == false) {
+                    // The same slices in another order, or with a repeated name, are the same selection. Equal strings, the
+                    // common case, are checked first so that the sets are built only when they differ.
+                    if (routing != null
+                        && routingFromSlice
+                        && routing.equals(slice) == false
+                        && sliceNames(routing).equals(sliceNames(slice)) == false) {
                         validationException = addValidationError(
                             "["
                                 + SliceIndexing.FIELD_NAME
@@ -574,6 +581,10 @@ public class SearchRequest extends UntypedActionRequest implements IndicesReques
      */
     public String routing() {
         return routing != null ? routing : pointInTimeSlice();
+    }
+
+    private static Set<String> sliceNames(String slices) {
+        return new HashSet<>(Arrays.asList(Strings.splitStringByCommaToArray(slices)));
     }
 
     /**
@@ -952,8 +963,8 @@ public class SearchRequest extends UntypedActionRequest implements IndicesReques
         SearchRequest that = (SearchRequest) o;
         return searchType == that.searchType
             && Arrays.equals(indices, that.indices)
-            && Objects.equals(routing, that.routing)
-            && routingFromSlice == that.routingFromSlice
+            && Objects.equals(routing(), that.routing())
+            && isRoutingFromSlice() == that.isRoutingFromSlice()
             && Objects.equals(preference, that.preference)
             && Objects.equals(source, that.source)
             && Objects.equals(requestCache, that.requestCache)
@@ -974,8 +985,8 @@ public class SearchRequest extends UntypedActionRequest implements IndicesReques
         return Objects.hash(
             searchType,
             Arrays.hashCode(indices),
-            routing,
-            routingFromSlice,
+            routing(),
+            isRoutingFromSlice(),
             preference,
             source,
             requestCache,

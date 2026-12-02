@@ -696,6 +696,39 @@ public class SearchRequestTests extends AbstractSearchTestCase {
         assertThat(invalidSlice.validate().getMessage(), containsString("invalid [_slice] value [_all]"));
     }
 
+    public void testPointInTimeSliceOrderAndRepeatsAreNotConflicts() {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        SearchRequest reordered = pointInTimeSearch("tenant-b,tenant-a");
+        reordered.searchSlice("tenant-a,tenant-b");
+        assertNull(reordered.validate());
+
+        SearchRequest repeated = pointInTimeSearch("tenant-a");
+        repeated.searchSlice("tenant-a,tenant-a");
+        assertNull(repeated.validate());
+
+        SearchRequest differentSet = pointInTimeSearch("tenant-a,tenant-b");
+        differentSet.searchSlice("tenant-a,tenant-c");
+        assertNotNull(differentSet.validate());
+    }
+
+    public void testPointInTimeSliceIsPartOfEquality() throws IOException {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        SearchRequest sliceA = pointInTimeSearch("tenant-a");
+        SearchRequest sliceB = pointInTimeSearch("tenant-b");
+        assertNotEquals(sliceA, sliceB);
+
+        // the slice of the pit object and the same slice on the request select the same thing
+        SearchRequest onRequest = pointInTimeSearch(null);
+        onRequest.searchSlice("tenant-a");
+        assertEquals(sliceA, onRequest);
+        assertEquals(sliceA.hashCode(), onRequest.hashCode());
+
+        // the slice is not sent with the pit object, so the request sends it as its own and it still compares equal
+        SearchRequest received = copyWriteable(sliceA, namedWriteableRegistry, SearchRequest::new);
+        assertEquals(sliceA, received);
+        assertEquals(sliceA.hashCode(), received.hashCode());
+    }
+
     private static SearchRequest pointInTimeSearch(String pitSlice) {
         PointInTimeBuilder pit = new PointInTimeBuilder(new BytesArray("pit-id")).setSearchSlice(pitSlice);
         return new SearchRequest().source(new SearchSourceBuilder().pointInTimeBuilder(pit));

@@ -704,12 +704,11 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
     }
 
     /**
-     * Reads the {@code @timestamp} field value range for the additional segments in the given commit.
+     * Reads the {@code @timestamp} field value range and the merged segments infos for the additional segments in the given commit.
      * Package protected so that tests can override this to simulate legacy compound commits that lack a timestamp range.
      */
-    @Nullable
-    TimestampFieldValueRange readTimestampFieldValueRange(ShardCommitState commitState, StatelessCommitRef reference) {
-        return commitState.readSegmentsExtraInfos(reference).timestampFieldValueRange();
+    SegmentsExtraInfos readSegmentsExtraInfos(ShardCommitState commitState, StatelessCommitRef reference) {
+        return commitState.readSegmentsExtraInfos(reference);
     }
 
     public void onCommitCreation(StatelessCommitRef reference) {
@@ -740,7 +739,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             final VirtualBatchedCompoundCommit virtualBcc;
             final Optional<IndexShardRoutingTable> shardRoutingTable = shardRoutingFinder.apply(shardId);
             // reads the timestamp field value range outside the commit state synchronized block (because this does blocking IO)
-            var timestampFieldValueRange = commitState.readSegmentsExtraInfos(reference).timestampFieldValueRange();
+            var timestampFieldValueRange = readSegmentsExtraInfos(commitState, reference).timestampFieldValueRange();
             synchronized (commitState) {
                 // Have to check under lock before creating vbcc to ensure that the shard has not closed.
                 if (commitState.isClosed()) {

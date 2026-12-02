@@ -140,6 +140,25 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
     }
 
     /**
+     * What can be read of the request filter counts, rather than nothing of it and a cap that ends now. Both filters here
+     * select a moment in the past, so capping them as if they ended now would leave nothing.
+     */
+    public void testRequestFilterIsReadAsFarAsItCanBe() {
+        LogicalPlan plan = analyze(k8s(), "TS k8s | METRICS_INFO");
+        // The start is after the end, but only within the same millisecond, which is the one that a date field matches
+        QueryBuilder sameMillisecond = QueryBuilders.rangeQuery("@timestamp")
+            .gte("2024-05-10T00:00:00.000900Z")
+            .lte("2024-05-10T00:00:00.000100Z");
+        assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, sameMillisecond, TimeRange.UNBOUNDED, NOW));
+
+        // A clause in a format that only the mapping of the field knows cannot be read, the other one can
+        QueryBuilder withUnreadableClause = QueryBuilders.boolQuery()
+            .filter(range(Instant.parse("2024-05-10T00:00:00Z"), Instant.parse("2024-05-10T00:30:00Z")))
+            .filter(QueryBuilders.rangeQuery("@timestamp").lte("10/05/2024").timeZone("+01:00"));
+        assertSame(plan, MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, withUnreadableClause, TimeRange.UNBOUNDED, NOW));
+    }
+
+    /**
      * An upper end with a time zone is rounded up too. Read as the start of the day, it is before the start of the
      * {@code WHERE}, and a range that looks empty is not capped although the query reads most of a day.
      */

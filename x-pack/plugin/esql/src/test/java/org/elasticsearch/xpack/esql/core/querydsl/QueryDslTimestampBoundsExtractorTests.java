@@ -273,9 +273,33 @@ public class QueryDslTimestampBoundsExtractorTests extends ESTestCase {
         assertThat(QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(noTimestamp, now, BoundSemantics.RANGE_QUERY), nullValue());
         var unparseable = new RangeQueryBuilder("@timestamp").format("strict_date_optional_time").gte("not-a-date");
         assertThat(QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(unparseable, now, BoundSemantics.RANGE_QUERY), nullValue());
+
+        // A clause that cannot be read is left out, the others still count
+        assertThat(
+            QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(
+                new BoolQueryBuilder().filter(from).filter(to).filter(unparseable),
+                now,
+                BoundSemantics.RANGE_QUERY
+            ),
+            equalTo(new OpenTimestampBounds(start, end))
+        );
+        assertThat(
+            QueryDslTimestampBoundsExtractor.extractTimestampBounds(
+                new BoolQueryBuilder().filter(from).filter(to).filter(unparseable),
+                now,
+                BoundSemantics.RANGE_QUERY
+            ),
+            nullValue()
+        );
+
+        // A start after the end is returned as it is, for the caller to compare at the resolution of the field
         var inverted = new BoolQueryBuilder().filter(new RangeQueryBuilder("@timestamp").gte(end.toEpochMilli()))
             .filter(new RangeQueryBuilder("@timestamp").lte(start.toEpochMilli()));
-        assertThat(QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(inverted, now, BoundSemantics.RANGE_QUERY), nullValue());
+        assertThat(
+            QueryDslTimestampBoundsExtractor.extractOpenTimestampBounds(inverted, now, BoundSemantics.RANGE_QUERY),
+            equalTo(new OpenTimestampBounds(end, start))
+        );
+        assertThat(QueryDslTimestampBoundsExtractor.extractTimestampBounds(inverted, now, BoundSemantics.RANGE_QUERY), nullValue());
     }
 
     /**

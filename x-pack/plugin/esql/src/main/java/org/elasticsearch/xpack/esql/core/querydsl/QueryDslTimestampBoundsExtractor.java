@@ -70,6 +70,11 @@ public final class QueryDslTimestampBoundsExtractor {
      * Like {@link #extractTimestampBounds(QueryBuilder, LongSupplier, BoundSemantics)}, for a filter that may bound only one
      * end of {@code @timestamp}. A caller that combines the filter with another range needs the end that the filter does
      * set, rather than no bounds at all.
+     * <p>
+     * For the same reason this keeps what it can read. A clause whose dates cannot be parsed, such as dates in a format that
+     * only the mapping of the field knows, is left out, and the other clauses still count. The bounds are also returned when
+     * the start is after the end: the two may still be the same value at the resolution of the field, and if they are not,
+     * the filter matches nothing whatever the caller makes of them.
      */
     @Nullable
     public static OpenTimestampBounds extractOpenTimestampBounds(
@@ -243,10 +248,8 @@ public final class QueryDslTimestampBoundsExtractor {
 
         @Nullable
         OpenTimestampBounds buildOpen() {
-            if (invalid || foundTimestampRange == false || (start == null && end == null)) {
-                return null;
-            }
-            if (start != null && end != null && start.isAfter(end)) {
+            // Unlike build(), neither a clause that could not be read nor a start after the end discards the bounds
+            if (start == null && end == null) {
                 return null;
             }
             return new OpenTimestampBounds(start, end);

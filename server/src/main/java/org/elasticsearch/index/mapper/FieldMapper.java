@@ -1352,6 +1352,10 @@ public abstract class FieldMapper extends Mapper {
             return this;
         }
 
+        List<NodeFeature> requiredFeatures() {
+            return requiredFeatures;
+        }
+
         /**
          * Adds validation to a parameter, called after parsing and merging. Multiple
          * validators can be added and all of them will be executed.

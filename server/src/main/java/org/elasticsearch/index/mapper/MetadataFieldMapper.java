@@ -13,6 +13,7 @@ import org.elasticsearch.common.Explicit;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.xcontent.support.XContentMapValues;
+import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
@@ -199,6 +200,17 @@ public abstract class MetadataFieldMapper extends FieldMapper {
                         continue;
                     }
                     throw new MapperParsingException("unknown parameter [" + propName + "] on metadata field [" + name + "]");
+                }
+                for (NodeFeature feature : parameter.requiredFeatures()) {
+                    if (parserContext.clusterHasFeature(feature) == false) {
+                        throw new MapperParsingException(
+                            "parameter ["
+                                + propName
+                                + "] on metadata field ["
+                                + name
+                                + "] is not supported until all nodes in the cluster support it"
+                        );
+                    }
                 }
                 parameter.parse(name, parserContext, propNode);
                 iterator.remove();

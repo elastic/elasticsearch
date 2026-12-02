@@ -22,10 +22,10 @@ import org.apache.lucene.index.IndexableFieldType;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.common.Explicit;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.xcontent.support.XContentMapValues;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.fielddata.FieldData;
@@ -77,9 +77,16 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
     public static class Builder extends MetadataFieldMapper.Builder {
 
         private final Parameter<Mode> mode;
-        // Only an explicit value is used and serialized. If not set, the codec selects the default.
-        private final Parameter<Explicit<Boolean>> bloomFilter = Parameter.explicitBoolParam("bloom_filter", false, false)
-            .setSerializerCheck((includeDefaults, isConfigured, value) -> value.explicit());
+        // Null if not set. The codec then selects the default.
+        private final Parameter<Boolean> bloomFilter = new Parameter<Boolean>(
+            "bloom_filter",
+            false,
+            () -> null,
+            (n, c, o) -> XContentMapValues.nodeBooleanValue(o),
+            (b, n, v) -> b.field(n, v),
+            v -> v == null ? "unset" : v.toString()
+        ).setSerializerCheck((includeDefaults, isConfigured, value) -> value != null)
+            .requiresFeatures(MapperFeatures.ID_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE);
 
         Builder(boolean columnarIdByDefault) {
             super(NAME);
@@ -97,11 +104,24 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
         }
 
         @Override
+        protected void mergeFromBuilder(FieldMapper.Builder incoming, Conflicts conflicts, MapperMergeContext mergeContext) {
+            // A mapping update keeps the current value of each parameter that it omits.
+            Builder incomingId = (Builder) incoming;
+            if (incomingId.mode.isSet() == false) {
+                incomingId.mode.setValue(mode.getValue());
+            }
+            if (incomingId.bloomFilter.isSet() == false) {
+                incomingId.bloomFilter.setValue(bloomFilter.getValue());
+            }
+            super.mergeFromBuilder(incoming, conflicts, mergeContext);
+        }
+
+        @Override
         public MetadataFieldMapper build() {
             var mode = this.mode.getValue();
             var bloomFilter = this.bloomFilter.getValue();
-            if (bloomFilter.explicit()) {
-                return new ProvidedIdFieldMapper(mode, bloomFilter.value());
+            if (bloomFilter != null) {
+                return new ProvidedIdFieldMapper(mode, bloomFilter);
             }
             switch (mode) {
                 case COLUMNAR:

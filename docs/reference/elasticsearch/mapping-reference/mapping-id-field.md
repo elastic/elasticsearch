@@ -51,7 +51,7 @@ stack: preview 9.5
 serverless: preview
 ```
 
-The `_id` field accepts the following mapping parameter:
+The `_id` field accepts the following mapping parameters:
 
 `mode`
 :   Controls how the `_id` value is stored and retrieved. Accepted values are:
@@ -65,6 +65,32 @@ The `_id` field accepts the following mapping parameter:
       "mappings": {
         "_id": {
           "mode": "columnar"
+        }
+      }
+    }
+    ```
+
+`bloom_filter` {applies_to}`stack: ga 9.7` {applies_to}`serverless: ga`
+:   Controls whether {{es}} builds a bloom filter for the `_id` field. An indexing request that provides an explicit `_id` must look up that `_id` in the segments of the shard, and the bloom filter makes this lookup faster. The bloom filter uses additional disk space. Accepted values are `true` and `false`.
+
+    If the parameter is not set, the default depends on the index:
+
+    - Indices that are not part of a data stream: enabled.
+    - Backing indices of time series data streams: enabled. The `_id` field is not configurable in the `time_series` index mode, so these indices reject this parameter.
+    - Backing indices of other data streams: disabled in {{stack}}, enabled in {{serverless-short}}.
+
+    You can't change this parameter on an existing index. To change it for an existing data stream, update the index template and then roll over the data stream. Only the new backing indices use the new value.
+
+    ```console
+    PUT _index_template/my-template
+    {
+      "index_patterns": ["my-data-stream*"],
+      "data_stream": {},
+      "template": {
+        "mappings": {
+          "_id": {
+            "bloom_filter": true
+          }
         }
       }
     }

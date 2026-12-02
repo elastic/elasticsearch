@@ -44,6 +44,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 
+import static org.elasticsearch.index.mapper.MapperService.MergeReason.MAPPING_RECOVERY;
+import static org.elasticsearch.index.mapper.MapperService.MergeReason.MAPPING_UPDATE;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
@@ -265,7 +267,79 @@ public class ProvidedIdFieldMapperTests extends MapperServiceTestCase {
             IllegalArgumentException.class,
             () -> merge(mapperService, topMapping(b -> b.startObject("_id").field("bloom_filter", true).endObject()))
         );
-        assertThat(e.getMessage(), containsString("Cannot update parameter [bloom_filter]"));
+        assertThat(e.getMessage(), containsString("Cannot update parameter [bloom_filter] from [unset] to [true]"));
+    }
+
+    public void testBloomFilterCannotChangeOrBeRemoved() throws IOException {
+        boolean bloomFilter = randomBoolean();
+        MapperService mapperService = createMapperService(
+            topMapping(b -> b.startObject("_id").field("bloom_filter", bloomFilter).endObject())
+        );
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> merge(mapperService, topMapping(b -> b.startObject("_id").field("bloom_filter", bloomFilter == false).endObject()))
+        );
+        assertThat(
+            e.getMessage(),
+            containsString("Cannot update parameter [bloom_filter] from [" + bloomFilter + "] to [" + (bloomFilter == false) + "]")
+        );
+    }
+
+    public void testUpdateThatOmitsBloomFilterKeepsIt() throws IOException {
+        boolean bloomFilter = randomBoolean();
+        MapperService mapperService = createMapperService(
+            topMapping(b -> b.startObject("_id").field("mode", "columnar").field("bloom_filter", bloomFilter).endObject())
+        );
+        String expected = "\"_id\":{\"mode\":\"columnar\",\"bloom_filter\":" + bloomFilter + "}";
+
+        merge(mapperService, topMapping(b -> b.startObject("_id").field("mode", "columnar").endObject()));
+        assertThat(mapperService.documentMapper().mappingSource().string(), containsString(expected));
+
+        merge(mapperService, mapping(b -> b.startObject("foo").field("type", "keyword").endObject()));
+        assertThat(mapperService.documentMapper().mappingSource().string(), containsString(expected));
+        IdFieldMapper idMapper = mapperService.mappingLookup().getMapping().getMetadataMapperByClass(ProvidedIdFieldMapper.class);
+        assertThat(idMapper.bloomFilter(), equalTo(bloomFilter));
+    }
+
+    public void testUpdateThatOmitsModeKeepsIt() throws IOException {
+        MapperService mapperService = createMapperService(
+            topMapping(b -> b.startObject("_id").field("mode", "columnar").field("bloom_filter", true).endObject())
+        );
+        merge(mapperService, topMapping(b -> b.startObject("_id").field("bloom_filter", true).endObject()));
+        assertThat(
+            mapperService.documentMapper().mappingSource().string(),
+            containsString("\"_id\":{\"mode\":\"columnar\",\"bloom_filter\":true}")
+        );
+        IdFieldMapper idMapper = mapperService.mappingLookup().getMapping().getMetadataMapperByClass(ProvidedIdFieldMapper.class);
+        assertTrue(idMapper.isColumnarMode());
+    }
+
+    public void testBloomFilterRequiresClusterFeature() throws IOException {
+        MapperService mapperService = new TestMapperServiceBuilder().clusterSupportsFeature(
+            f -> f.equals(MapperFeatures.ID_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE) == false
+        ).build();
+        String mapping = """
+            {"_doc":{"_id":{"bloom_filter":true}}}""";
+
+        MapperParsingException e = expectThrows(MapperParsingException.class, () -> merge(mapperService, MAPPING_UPDATE, mapping));
+        assertThat(
+            e.getMessage(),
+            containsString("parameter [bloom_filter] on metadata field [_id] is not supported until all nodes in the cluster support it")
+        );
+
+        // An index that has the parameter must always recover.
+        merge(mapperService, MAPPING_RECOVERY, mapping);
+        IdFieldMapper idMapper = mapperService.mappingLookup().getMapping().getMetadataMapperByClass(ProvidedIdFieldMapper.class);
+        assertThat(idMapper.bloomFilter(), equalTo(true));
+    }
+
+    public void testModeDoesNotRequireBloomFilterClusterFeature() throws IOException {
+        MapperService mapperService = new TestMapperServiceBuilder().clusterSupportsFeature(
+            f -> f.equals(MapperFeatures.ID_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE) == false
+        ).build();
+        merge(mapperService, MAPPING_UPDATE, """
+            {"_doc":{"_id":{"mode":"columnar"}}}""");
+        assertTrue(mapperService.mappingLookup().isColumnarId());
     }
 
     public void testBloomFilterRejectedInTimeSeriesIndexMode() {

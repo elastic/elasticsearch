@@ -245,7 +245,7 @@ public class EsqlQueryMetricsCollectorIT extends AbstractExternalDataSourceIT {
     }
 
     /**
-     * The query log carries the values metering received for the same query, and the CPU it is billed for.
+     * The query log carries the values metering received for the same query.
      */
     public void testQueryLogCarriesMeteredValues() throws Exception {
         assumeFalse("Windows has bad timer resolution, metrics are not accurate", Constants.WINDOWS);
@@ -275,10 +275,6 @@ public class EsqlQueryMetricsCollectorIT extends AbstractExternalDataSourceIT {
             assertLoggedMatchesBilled(logged, QueryMetricsListener.DRIVER_NANOS);
             assertLoggedMatchesBilled(logged, QueryMetricsListener.READ_NANOS);
             assertLoggedMatchesBilled(logged, QueryMetricsListener.BYTES_READ);
-            long billedCpu = lastMetrics.get(QueryMetricsListener.PLANNING_CPU_NANOS) + lastMetrics.get(
-                QueryMetricsListener.SPLIT_DISCOVERY_CPU_NANOS
-            ) + lastMetrics.get(QueryMetricsListener.CPU_NANOS) + lastMetrics.get(QueryMetricsListener.READ_CPU_NANOS);
-            assertThat(logged.get(EsqlLogProducer.PROFILE_PREFIX + "fqs_nanos"), equalTo(Long.toString(billedCpu)));
         } finally {
             ActivityLoggingUtils.disableLoggers();
             Loggers.removeAppender(queryLog, appender);

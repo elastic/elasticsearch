@@ -385,8 +385,6 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
                 String fullKey = EsqlLogProducer.PROFILE_PREFIX + key;
                 assertTrue("Expected rollup field present: " + fullKey, message.containsKey(fullKey));
             }
-            // an index-only query is not metered
-            assertNull(message.get(EsqlLogProducer.PROFILE_PREFIX + "fqs_nanos"));
             if (hits > 0) {
                 // the drivers that read the shards charged them
                 assertThat(Long.parseLong(message.get(EsqlLogProducer.PROFILE_PREFIX + "search_load_nanos")), greaterThan(0L));

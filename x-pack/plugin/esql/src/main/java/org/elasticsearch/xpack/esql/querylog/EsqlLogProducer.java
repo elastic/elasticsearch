@@ -114,16 +114,6 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
             msg.field(PROFILE_PREFIX + "search_load_nanos", rollup.searchLoad().loadNanos());
             msg.field(PROFILE_PREFIX + "search_cpu_nanos", rollup.searchLoad().cpuNanos());
             msg.field(PROFILE_PREFIX + "search_waiting_nanos", rollup.searchLoad().waitingNanos());
-            // The CPU metering bills a query over external sources for: planning, split discovery, execution and reading.
-            if (context.isExternalSource()) {
-                context.getQueryProfile()
-                    .ifPresent(
-                        profile -> msg.field(
-                            PROFILE_PREFIX + "fqs_nanos",
-                            profile.planningCpuNanos() + profile.splitDiscoveryCpuNanos() + rollup.cpuNanos() + rollup.readCpuNanos()
-                        )
-                    );
-            }
         });
         var clusters = context.getClusters();
         var remotes = context.getRemoteClusterAliases(clusters);

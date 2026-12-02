@@ -97,11 +97,6 @@ class EsqlStreamCaptureContext extends EsqlCaptureContext {
     }
 
     @Override
-    boolean isExternalSource() {
-        return executionInfo.externalSource();
-    }
-
-    @Override
     Optional<RollupCounters> getRollupCounters() {
         var ci = result.completionInfo();
         return Optional.of(

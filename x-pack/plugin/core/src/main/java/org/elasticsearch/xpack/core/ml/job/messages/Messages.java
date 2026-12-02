@@ -137,7 +137,7 @@ public final class Messages {
             + "To avoid this in later windows, recreate the datafeed with a different query. "
             + "Add a WHERE filter to reduce the rows per chunk. "
             + "If the query groups by fields other than the time bucket, reduce the number of BY fields. "
-            + "If the query returns raw rows, aggregate it with STATS ... BY <time field> = BUCKET(<time field>, <interval>).";
+            + "If the query returns raw rows, aggregate them with STATS.";
     public static final String DATAFEED_ESQL_CHUNKING_MUST_NOT_BE_DISABLED =
         "ES|QL datafeeds require chunking to remain enabled. Time bucket alignment and truncation detection "
             + "depend on it, so do not set chunking_config.mode to off.";

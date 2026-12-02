@@ -990,7 +990,7 @@ public class EsqlSession {
                     if (plan.anyMatch(ExternalRelation.class::isInstance)) {
                         executionInfo.markExternalSource();
                         recordExternalRelations(plan, planTelemetry);
-                        recordDatasets(plan, projectMetadata, executionInfo);
+                        recordDatasetNames(plan, projectMetadata, executionInfo);
                     }
 
                     var logicalPlanPreOptimizer = new LogicalPlanPreOptimizer(
@@ -1503,15 +1503,13 @@ public class EsqlSession {
     }
 
     /**
-     * Records the datasets the plan reads, and their data sources, for the query log. The datasets were resolved from the same
-     * project metadata, so each is found in it.
+     * Records the names of the datasets the plan reads, and of their data sources, for the query log. Every external relation of
+     * an analyzed plan was resolved from a dataset in the same project metadata.
      */
-    static void recordDatasets(LogicalPlan plan, ProjectMetadata projectMetadata, EsqlExecutionInfo executionInfo) {
+    static void recordDatasetNames(LogicalPlan plan, ProjectMetadata projectMetadata, EsqlExecutionInfo executionInfo) {
         plan.forEachDown(ExternalRelation.class, relation -> {
             String name = relation.datasetName();
-            if (name != null) {
-                executionInfo.addDataset(name, DatasetMetadata.get(projectMetadata).get(name).dataSource().getName());
-            }
+            executionInfo.addDataset(name, DatasetMetadata.get(projectMetadata).get(name).dataSource().getName());
         });
     }
 

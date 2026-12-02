@@ -3315,8 +3315,8 @@ required_capability: promql_binary_independent_join
 required_capability: promql_timeseries_metadata_functions
 PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((last_over_time(network.eth0.tx[5m]) or last_over_time(network.eth0.rx[5m])) / ((last_over_time(network.eth0.tx[5m]) or last_over_time(network.eth0.rx[5m])) + (last_over_time(network.eth0.rx[5m]) or last_over_time(network.eth0.tx[5m]))))
 | WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL result = ROUND(result, 6)
 | KEEP result, _timeseries
-| EVAL result = ROUND(result, 6), _timeseries = _timeseries
 | SORT _timeseries;
 
 result:double | _timeseries:keyword

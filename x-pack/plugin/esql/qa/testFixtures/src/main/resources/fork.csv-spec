@@ -1578,6 +1578,7 @@ FROM books METADATA _score
 | KEEP book_no, _score, _fork
 | SORT book_no
 ;
+warningRegex:Column name \[_score\] starts with \[_\], which is reserved for internal columns
 
 book_no:keyword | _score:double | _fork:keyword
 2776            | 2.4850850105285645 | fork2

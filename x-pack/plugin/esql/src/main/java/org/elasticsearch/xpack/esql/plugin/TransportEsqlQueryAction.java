@@ -36,6 +36,7 @@ import org.elasticsearch.compute.data.BlockFactoryProvider;
 import org.elasticsearch.compute.operator.ComputeExecutor;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
+import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
@@ -402,23 +403,37 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
     }
 
     private void innerExecuteWithLogging(Task task, EsqlQueryRequest request, ActionListener<EsqlQueryResponse> listener) {
-        // async-query uses EsqlQueryTask, so pull the EsqlExecutionInfo out of the task
-        // sync query uses CancellableTask which does not have EsqlExecutionInfo, so create one
-        EsqlExecutionInfo executionInfo = getOrCreateExecutionInfo(task, request);
+        if (request.allowPartialResults() == null) {
+            request.defaultAllowPartialResults(defaultAllowPartialResults);
+        }
+        EsqlExecutionInfo executionInfo;
+        try {
+            // async-query uses EsqlQueryTask, so pull the EsqlExecutionInfo out of the task
+            // sync query uses CancellableTask which does not have EsqlExecutionInfo, so create one
+            executionInfo = getOrCreateExecutionInfo(task, request);
+        } catch (VerificationException e) {
+            // an invalid request fails in the query, and so is logged
+            runWithLogging(task, request, null, listener, bounded -> { throw e; });
+            return;
+        }
+        runWithLogging(task, request, executionInfo, listener, bounded -> innerExecute(task, request, executionInfo, bounded));
+    }
+
+    private void runWithLogging(
+        Task task,
+        EsqlQueryRequest request,
+        @Nullable EsqlExecutionInfo executionInfo,
+        ActionListener<EsqlQueryResponse> listener,
+        CheckedConsumer<ActionListener<EsqlQueryResponse>, Exception> query
+    ) {
         if (request.analyzeOnly()) {
-            ActionListener.run(
-                EsqlFailureBounds.wrap(listener, request.query()),
-                bounded -> innerExecute(task, request, executionInfo, bounded)
-            );
+            ActionListener.run(EsqlFailureBounds.wrap(listener, request.query()), query);
             return;
         }
         queryInterceptor.wrapAndRun(
             listener,
             new EsqlCaptureContextBuilder(task, request, executionInfo),
-            (l) -> ActionListener.run(
-                EsqlFailureBounds.wrap(l, request.query()),
-                bounded -> innerExecute(task, request, executionInfo, bounded)
-            )
+            (l) -> ActionListener.run(EsqlFailureBounds.wrap(l, request.query()), query)
         );
     }
 
@@ -431,9 +446,6 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
         // The coordination part lives until the query completes, so planning charges the query's breaker too.
         QueryScheduler.QueryPart coordination = computeService.coordinate(task);
         ActionListener<EsqlQueryResponse> listener = ActionListener.releaseAfter(queryListener, coordination);
-        if (request.allowPartialResults() == null) {
-            request.defaultAllowPartialResults(defaultAllowPartialResults);
-        }
         TransportVersion localMinimumVersion = clusterService.state().getMinTransportVersion();
         EsqlFlags flags = computeService.createFlags();
         String sessionId = getOrCreateSessionID(task);

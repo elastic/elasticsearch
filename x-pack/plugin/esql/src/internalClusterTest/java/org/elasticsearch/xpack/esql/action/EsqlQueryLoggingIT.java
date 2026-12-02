@@ -140,6 +140,16 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         assertNull(appender.getLastEventAndReset());
     }
 
+    /** A request refused before its query has an execution info is logged with just the error. */
+    public void testLoggingRefusedRequest() {
+        String query = "FROM test | LIMIT 1";
+        EsqlQueryRequest request = syncEsqlQueryRequest(query).includeCCSMetadata(true).includeExecutionMetadata(true);
+        expectThrows(VerificationException.class, () -> run(request));
+        var message = getMessageData(appender.getLastEventAndReset());
+        assertMessageFailure(message, EsqlCaptureContext.TYPE, query, VerificationException.class, "include_ccs_metadata");
+        assertThat(message, not(hasKey(EsqlLogProducer.DATASETS_FIELD)));
+    }
+
     public void testLoggingParseFailure() {
         String query = SET_SETTINGS + "FROM";
         expectThrows(ParsingException.class, () -> run(query));

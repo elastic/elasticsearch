@@ -65,4 +65,22 @@ public class EsqlCaptureContextBuilderTests extends ESTestCase {
         assertThat(context.getDataSources(), arrayContaining("s3_main"));
         assertThat(context.getRollupCounters().orElseThrow().cpuNanos(), equalTo(70L));
     }
+
+    /** A request refused before its query had an execution info is logged with just the error. */
+    public void testBuildWithExceptionWithoutExecutionInfo() {
+        EsqlCaptureContextBuilder builder = new EsqlCaptureContextBuilder(
+            new Task(1, "transport", EsqlQueryAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of()),
+            syncEsqlQueryRequest("FROM orders | LIMIT 1"),
+            null
+        );
+
+        EsqlCaptureContext context = builder.build(new RuntimeException("refused"));
+
+        assertFalse(context.isSuccess());
+        assertNull(context.getIndices());
+        assertNull(context.getDatasets());
+        assertNull(context.getViews());
+        assertTrue(context.getQueryProfile().isEmpty());
+        assertTrue(context.getRollupCounters().isEmpty());
+    }
 }

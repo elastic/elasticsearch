@@ -58,7 +58,7 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         EsqlQueryRequest request,
         long tookInNanos,
         Exception error,
-        EsqlExecutionInfo executionInfo,
+        @Nullable EsqlExecutionInfo executionInfo,
         DriverCompletionInfo workBeforeFailure
     ) {
         super(task, queryType(request), tookInNanos, error);

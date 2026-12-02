@@ -40,6 +40,7 @@ import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 
+import static org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam.ParamClassification.IDENTIFIER;
 import static org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam.ParamClassification.VALUE;
 
 /**
@@ -54,6 +55,10 @@ public class EsqlDatafeedQueryValidator {
      * Must match the {@code "renamed"} origin that ES|QL's {@code ColumnDescription} emits.
      */
     private static final String RENAMED_ORIGIN = "renamed";
+
+    /** The {@code DESCRIBE} origin of a column that no source field backs, such as a {@code BUCKET} alias or a PROMQL step. */
+    private static final String COMPUTED_ORIGIN = "computed";
+    private static final String SOURCE_PROBE_PIPE = "\n| KEEP ??timeField\n| LIMIT 0";
 
     private final EsqlQueryRunner queryRunner;
 
@@ -231,7 +236,13 @@ public class EsqlDatafeedQueryValidator {
                 listener.onFailure(e);
                 return;
             }
-            listener.onResponse(List.copyOf(remote));
+            List<String> remoteSources = List.copyOf(remote);
+            String probeQuery = sourceProbeQuery(response, timeField, datafeedId);
+            if (probeQuery == null) {
+                listener.onResponse(remoteSources);
+                return;
+            }
+            probeTimeFieldInSource(probeQuery, client, headers, projectRouting, timeField, datafeedId, remoteSources, listener);
         }, e -> {
             Throwable cause = ExceptionsHelper.unwrapCause(e);
             // A source that does not exist yet or an unreachable remote does not fail PUT, same as a DSL datafeed. Start checks remotes.
@@ -244,6 +255,81 @@ public class EsqlDatafeedQueryValidator {
             }
         });
         describeRequiredColumns(queryRunner, client, headers, esqlQuery, projectRouting, timeField, summaryCountField, responseListener);
+    }
+
+    /**
+     * The probe query for a computed time column, or {@code null} when no probe is needed or possible. The datafeed filters the source
+     * on the time column name, so a computed column that is not a field of the source extracts no rows. {@code DESCRIBE} cannot tell
+     * that case from a computed column named like a source field, so the probe asks ES|QL to keep the name from the sources
+     * {@code DESCRIBE} resolved. Without an index expression for every cluster the probe would guess the sources, so it is skipped.
+     */
+    @Nullable
+    private static String sourceProbeQuery(EsqlQueryResponse response, String timeField, @Nullable String datafeedId) {
+        String origin = EsqlQueryDescription.from(response.response()).columnOrigins().get(timeField);
+        if (COMPUTED_ORIGIN.equals(origin) == false) {
+            return null;
+        }
+        List<String> sources = new ArrayList<>();
+        for (EsqlClusterInfo cluster : response.response().clusters()) {
+            String expression = cluster.indexExpression();
+            if (Strings.hasText(expression) == false) {
+                logger.debug(() -> "[" + datafeedId + "] ES|QL source probe skipped. No index expression for cluster [" + cluster + "].");
+                return null;
+            }
+            if (cluster.status() == EsqlClusterInfo.Status.SUCCESSFUL || cluster.status() == EsqlClusterInfo.Status.PARTIAL) {
+                String alias = cluster.clusterAlias();
+                sources.add(
+                    alias.equals(EsqlClusterInfo.LOCAL_CLUSTER_ALIAS)
+                        ? expression
+                        : alias + RemoteClusterAware.REMOTE_CLUSTER_INDEX_SEPARATOR + expression
+                );
+            }
+        }
+        return sources.isEmpty() ? null : "FROM " + String.join(",", sources) + SOURCE_PROBE_PIPE;
+    }
+
+    /**
+     * Runs the source probe. Only an ES|QL error that names the time column as unknown rejects the datafeed. Any other failure, such as
+     * an unavailable remote or missing authorization, accepts it, because start validates availability.
+     */
+    private void probeTimeFieldInSource(
+        String probeQuery,
+        Client client,
+        Map<String, String> headers,
+        @Nullable String projectRouting,
+        String timeField,
+        @Nullable String datafeedId,
+        List<String> remoteSources,
+        ActionListener<List<String>> listener
+    ) {
+        queryRunner.executeAsync(
+            client,
+            probeQuery,
+            null,
+            headers,
+            projectRouting,
+            List.of(new EsqlQueryParam("timeField", timeField, IDENTIFIER)),
+            ExecutionMetadata.CCS_ONLY,
+            ActionListener.wrap(probeResponse -> listener.onResponse(remoteSources), e -> {
+                Throwable cause = ExceptionsHelper.unwrapCause(e);
+                if (cause instanceof ElasticsearchException esException
+                    && esException.status() == RestStatus.BAD_REQUEST
+                    && esException.getDetailedMessage().contains("Unknown column [" + timeField + "]")) {
+                    listener.onFailure(
+                        ExceptionsHelper.badRequestException(
+                            Messages.getMessage(
+                                Messages.DATAFEED_ESQL_TIME_COLUMN_NOT_SOURCE_FIELD,
+                                esqlDatafeedSubject(datafeedId),
+                                timeField
+                            )
+                        )
+                    );
+                } else {
+                    logger.debug(() -> "[" + datafeedId + "] ES|QL source probe failed with [" + cause + "]. Accepting the datafeed.", e);
+                    listener.onResponse(remoteSources);
+                }
+            })
+        );
     }
 
     /**

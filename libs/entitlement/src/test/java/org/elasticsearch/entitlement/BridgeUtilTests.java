@@ -9,14 +9,17 @@
 
 package org.elasticsearch.entitlement;
 
+import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.entitlement.bridge.SystemPropertiesView;
 import org.elasticsearch.entitlement.bridge.Util;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.io.OutputStream;
 import java.io.StringReader;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -62,7 +65,7 @@ public class BridgeUtilTests extends ESTestCase {
      * A method that is not overridden would use the empty state of the view, not the real properties.
      * This fails when a new JDK adds a method, which is the reminder to override it.
      */
-    public void testSystemPropertiesViewOverridesEveryMethod() {
+    public void testSystemPropertiesViewOverridesEveryMethod() throws NoSuchMethodException {
         Set<String> objectMethodsToOverride = Set.of("equals", "hashCode", "toString");
         List<String> missing = new ArrayList<>();
         for (Method method : Properties.class.getMethods()) {
@@ -73,9 +76,9 @@ public class BridgeUtilTests extends ESTestCase {
             if (method.getDeclaringClass() == Object.class && objectMethodsToOverride.contains(method.getName()) == false) {
                 continue;
             }
-            try {
-                SystemPropertiesView.class.getDeclaredMethod(method.getName(), method.getParameterTypes());
-            } catch (NoSuchMethodException e) {
+            // the lookup on the view finds the view's own method only if the view overrides it
+            Method onView = SystemPropertiesView.class.getMethod(method.getName(), method.getParameterTypes());
+            if (onView.getDeclaringClass() != SystemPropertiesView.class) {
                 missing.add(method.toString());
             }
         }
@@ -122,35 +125,45 @@ public class BridgeUtilTests extends ESTestCase {
      * Serializing the view must not show the supplier of the real properties to the stream,
      * and what is read back must be a plain copy.
      */
+    @SuppressForbidden(reason = "tests what Java serialization does with the view")
     public void testSystemPropertiesViewSerializesAsCopy() throws Exception {
         Properties real = new Properties();
         real.setProperty("existing", "value");
         Properties view = new SystemPropertiesView(() -> real);
 
-        List<Object> suppliersSeen = new ArrayList<>();
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        try (ObjectOutputStream out = new ObjectOutputStream(bytes) {
-            {
-                enableReplaceObject(true);
-            }
-
-            @Override
-            protected Object replaceObject(Object obj) {
-                if (obj instanceof Supplier<?>) {
-                    suppliersSeen.add(obj);
-                }
-                return obj;
-            }
-        }) {
+        try (SupplierRecordingStream out = new SupplierRecordingStream(bytes)) {
             out.writeObject(view);
+            assertEquals(List.of(), out.suppliersSeen);
         }
-        assertEquals(List.of(), suppliersSeen);
 
         try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
             Object copy = in.readObject();
             assertEquals(Properties.class, copy.getClass());
             assertEquals(real, copy);
             assertNotSame(real, copy);
+        }
+    }
+
+    /**
+     * An object stream that records every {@link Supplier} it is asked to write.
+     * Code can use a stream like this to get hold of objects inside the object being written.
+     */
+    @SuppressForbidden(reason = "tests what Java serialization does with the view")
+    private static class SupplierRecordingStream extends ObjectOutputStream {
+        final List<Object> suppliersSeen = new ArrayList<>();
+
+        SupplierRecordingStream(OutputStream out) throws IOException {
+            super(out);
+            enableReplaceObject(true);
+        }
+
+        @Override
+        protected Object replaceObject(Object obj) {
+            if (obj instanceof Supplier<?>) {
+                suppliersSeen.add(obj);
+            }
+            return obj;
         }
     }
 

@@ -71,6 +71,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 import static org.elasticsearch.common.Rounding.RoundingConvention.DOWN;
 import static org.elasticsearch.common.Rounding.RoundingConvention.UP;
@@ -123,6 +124,11 @@ public class Bucket extends GroupingFunction.EvaluatableGroupingFunction
     public static final String INCLUDE_EMPTY_BUCKETS = "include_empty_buckets";
 
     private static final Map<String, DataType> ALLOWED_OPTIONS = Map.of(INCLUDE_EMPTY_BUCKETS, DataType.BOOLEAN);
+
+    /**
+     * Options that only the coordinator reads; see {@link #hasOnlyCoordinatorOptions()}.
+     */
+    private static final Set<String> COORDINATOR_ONLY_OPTIONS = Set.of(INCLUDE_EMPTY_BUCKETS);
 
     private static final String OPTIONS_APPLIES_TO = """
         {"serverless": "ga", "stack": "ga 9.6.0"}""";
@@ -640,7 +646,7 @@ public class Bucket extends GroupingFunction.EvaluatableGroupingFunction
         TransportVersion transportVersion = out.getTransportVersion();
         if (transportVersion.supports(ESQL_BUCKET_INCLUDE_EMPTY)) {
             out.writeOptionalNamedWriteable(options);
-        } else if (options != null) {
+        } else if (options != null && hasOnlyCoordinatorOptions() == false) {
             throw new EsqlIllegalArgumentException(
                 "bucket with options is not supported in peer node's version [{}]. Upgrade to version [{}] or newer.",
                 transportVersion,
@@ -1101,6 +1107,18 @@ public class Bucket extends GroupingFunction.EvaluatableGroupingFunction
         Map<String, Object> map = new HashMap<>();
         Options.populateMap((MapExpression) options, map, source(), FIFTH, ALLOWED_OPTIONS);
         return Boolean.TRUE.equals(map.get(INCLUDE_EMPTY_BUCKETS));
+    }
+
+    /**
+     * Whether every option is read only on the coordinator, so a peer that predates the options can be sent the plan without them.
+     * <p>
+     * {@code include_empty_buckets} is read by the {@code Verifier} and by {@code InsertEmptyBucketsAfterAggregate}, which adds an
+     * {@code InsertEmptyBuckets} node that runs on the coordinator and is never serialized. Data nodes compute the same bucket keys
+     * with or without the option. Refusing to serialize here would instead make a {@code skip_unavailable} remote drop out of the
+     * query silently, leaving every bucket empty. Any option not listed in {@link #COORDINATOR_ONLY_OPTIONS} still fails loudly.
+     */
+    private boolean hasOnlyCoordinatorOptions() {
+        return options instanceof MapExpression map && COORDINATOR_ONLY_OPTIONS.containsAll(map.keyFoldedMap().keySet());
     }
 
     public long offset() {

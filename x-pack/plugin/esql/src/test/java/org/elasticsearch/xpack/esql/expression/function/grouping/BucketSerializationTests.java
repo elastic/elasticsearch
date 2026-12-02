@@ -12,12 +12,16 @@ import org.elasticsearch.common.Rounding;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.expression.AbstractExpressionSerializationTests;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -60,6 +64,51 @@ public class BucketSerializationTests extends AbstractExpressionSerializationTes
             case 5 -> to = randomValueOtherThan(options, AbstractExpressionSerializationTests::randomChild);
         }
         return new Bucket(source, field, buckets, from, to, options, configuration(), offset, Rounding.RoundingConvention.UP);
+    }
+
+    /**
+     * {@code include_empty_buckets} is read only on the coordinator, so it is dropped for a peer that predates it
+     * rather than failing the plan fragment (which silently drops a {@code skip_unavailable} remote).
+     */
+    public void testIncludeEmptyBucketsDroppedForOldPeer() throws IOException {
+        TransportVersion oldVersion = TransportVersionUtils.getPreviousVersion(Bucket.ESQL_BUCKET_INCLUDE_EMPTY);
+        Bucket copy = copyInstance(bucketWithOptions(oldVersion, optionsMap(Bucket.INCLUDE_EMPTY_BUCKETS)), oldVersion);
+        assertNull(copy.options());
+    }
+
+    public void testUnknownOptionsRejectedForOldPeer() {
+        TransportVersion oldVersion = TransportVersionUtils.getPreviousVersion(Bucket.ESQL_BUCKET_INCLUDE_EMPTY);
+        for (Expression options : List.of(optionsMap("some_data_node_option"), optionsMap(Bucket.INCLUDE_EMPTY_BUCKETS, "other"))) {
+            Bucket instance = bucketWithOptions(oldVersion, options);
+            EsqlIllegalArgumentException e = expectThrows(EsqlIllegalArgumentException.class, () -> copyInstance(instance, oldVersion));
+            assertThat(e.getMessage(), containsString("bucket with options is not supported in peer node's version [" + oldVersion + "]"));
+        }
+        Bucket nonMap = bucketWithOptions(oldVersion, randomChildSupportedOn(oldVersion));
+        EsqlIllegalArgumentException e = expectThrows(EsqlIllegalArgumentException.class, () -> copyInstance(nonMap, oldVersion));
+        assertThat(e.getMessage(), containsString("bucket with options is not supported in peer node's version [" + oldVersion + "]"));
+    }
+
+    private Bucket bucketWithOptions(TransportVersion version, Expression options) {
+        return new Bucket(
+            randomSource(),
+            randomChildSupportedOn(version),
+            randomChildSupportedOn(version),
+            randomChildSupportedOn(version),
+            randomChildSupportedOn(version),
+            options,
+            configuration(),
+            0L,
+            Rounding.RoundingConvention.DOWN
+        );
+    }
+
+    private static MapExpression optionsMap(String... keys) {
+        List<Expression> entries = new ArrayList<>();
+        for (String key : keys) {
+            entries.add(Literal.keyword(Source.EMPTY, key));
+            entries.add(Literal.TRUE);
+        }
+        return new MapExpression(Source.EMPTY, entries);
     }
 
     public void testOffsetBackcompatSerialization() throws IOException {

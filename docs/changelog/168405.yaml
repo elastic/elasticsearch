@@ -1,5 +1,5 @@
 area: ES|QL
 issues: []
-pr: 168300
+pr: 168405
 summary: Send BUCKET's `include_empty_buckets` option only to peers that understand it
 type: bug

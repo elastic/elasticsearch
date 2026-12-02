@@ -727,6 +727,20 @@ public class ExternalHivePartitionPruningIT extends AbstractExternalDataSourceIT
     }
 
     /**
+     * A glob of bare {@code *} levels names no partition key, but the folders do. The listing must drop the files a
+     * partition filter excludes before they count: with {@code max_discovered_files} at two, counting all eight fails.
+     */
+    public void testBareStarGlobFiltersTheListingBeforeTheCap() throws Exception {
+        String dataset = registerTree("csv_bare_star", "csv", "/*/*/*/*.csv");
+        updateClusterSettings(Settings.builder().put("esql.external.max_discovered_files", 2));
+        try {
+            assertPrune(dataset, "WHERE year == 2025 AND month == 6", TOTAL_FILES, 2, idsWhere((y, m, d) -> y == 2025 && m == 6));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull("esql.external.max_discovered_files"));
+        }
+    }
+
+    /**
      * Two hours of one day, asked for as a {@code FORK} and as an {@code OR}, on a day that is not first in key order.
      * Resolution lists once for the dataset with the hints every branch shares, which stop at the day, and it only
      * wants a {@code partition_sample_size} sample. The day holds twelve files against a {@code max_discovered_files}
@@ -750,12 +764,12 @@ public class ExternalHivePartitionPruningIT extends AbstractExternalDataSourceIT
             glob,
             Map.of("partition_detection", "hive", "schema_resolution", "first_file_wins", "partition_sample_size", 2)
         );
-        // The same tree behind a glob with no key= segment and no globstar: no walk and no value filter in the
-        // drain, so a closed range is applied by the folder post-filter. The day before must not fill the
-        // sample, and the folders outside the range must not count toward the cap in split discovery either.
+        // The same tree behind a glob with no key= segment, no bare * level and no globstar: no walk and no value
+        // filter in the drain, so a closed range is applied by the folder post-filter. The day before must not fill
+        // the sample, and the folders outside the range must not count toward the cap in split discovery either.
         String flatDataset = registerDataset(
             "csv_hourly_flat",
-            StoragePath.fileUri(root) + "/*/*/*/*/*.csv",
+            StoragePath.fileUri(root) + "/y*/m*/d*/h*/*.csv",
             Map.of("partition_detection", "hive", "schema_resolution", "first_file_wins", "partition_sample_size", 2)
         );
         String day = "year == 2026 AND month == 11 AND day == 18";
@@ -1274,12 +1288,19 @@ public class ExternalHivePartitionPruningIT extends AbstractExternalDataSourceIT
         return registerDataset(name, glob, settings);
     }
 
+    /** {@link #registerTree(String, String, String)} behind a recursive glob. */
+    private String registerTree(String name, String format) throws IOException {
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String globSuffix = "/**/*." + format;
+        return registerTree(name, format, globSuffix);
+    }
+
     /**
      * Registers the 8-file {@code year/month/day} Hive tree for the given format ({@code csv} or {@code parquet}),
-     * one single-row file per {@code (year, month, day)} triple, each row's {@code id} = {@link #idFor}. Returns the
-     * registered dataset name.
+     * one single-row file per {@code (year, month, day)} triple, each row's {@code id} = {@link #idFor}, behind
+     * {@code globSuffix} appended to the directory URI. Returns the registered dataset name.
      */
-    private String registerTree(String name, String format) throws IOException {
+    private String registerTree(String name, String format, String globSuffix) throws IOException {
         Path root = createTempDir().resolve(name);
         for (int year : YEARS) {
             for (int month : MONTHS) {
@@ -1288,9 +1309,7 @@ public class ExternalHivePartitionPruningIT extends AbstractExternalDataSourceIT
                 }
             }
         }
-        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
-        String glob = StoragePath.fileUri(root) + "/**/*." + format;
-        return registerDataset(name, glob, Map.of("partition_detection", "hive"));
+        return registerDataset(name, StoragePath.fileUri(root) + globSuffix, Map.of("partition_detection", "hive"));
     }
 
     /**

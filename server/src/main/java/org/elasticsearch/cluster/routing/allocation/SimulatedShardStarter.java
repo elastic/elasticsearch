@@ -27,6 +27,11 @@ public interface SimulatedShardStarter {
         }
 
         @Override
+        public boolean startsShardsInline() {
+            return false;
+        }
+
+        @Override
         public boolean shouldContinue() {
             return true;
         }
@@ -47,11 +52,23 @@ public interface SimulatedShardStarter {
             }
 
             @Override
+            public boolean startsShardsInline() {
+                return false;
+            }
+
+            @Override
             public boolean shouldContinue() {
                 return changed == false;
             }
         };
     }
+
+    /**
+     * Whether {@link #shardMoved} starts every shard it is told of, so that nothing is left in flight and the allocator can decide its next
+     * change against the simulated result of the last. The allocator then ends each pass at its first change, so that the next pass starts
+     * again with that change in place.
+     */
+    boolean startsShardsInline();
 
     /**
      * Called for each shard the allocator has just initialized, as a new copy or as the target of a relocation. An implementation may start

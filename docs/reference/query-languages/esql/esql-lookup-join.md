@@ -90,7 +90,7 @@ If the lookup index is missing from one or more linked projects, use [coordinato
 ### Run `LOOKUP JOIN` on coordinating node [coordinator-mode]
 
 ```{applies_to}
-stack: preview 9.6+
+stack: ga 9.6+
 serverless: ga
 ```
 

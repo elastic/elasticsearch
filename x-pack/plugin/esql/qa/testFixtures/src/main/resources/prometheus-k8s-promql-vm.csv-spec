@@ -1574,8 +1574,8 @@ required_capability: promql_timeseries_metadata_functions
 required_capability: promql_label_functions_anywhere
 PROMQL index=prometheus-k8s step=10m result=(label_replace(network.eth0.tx / on (cluster) group_left (region) sum by (cluster, region) (network.eth0.rx{cluster="staging"}), "dst", "$1", "pod", "(.+)"))
 | WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL result = ROUND(result, 6)
 | KEEP result, dst, cluster, region, _timeseries
-| EVAL result = ROUND(result, 6), dst = dst, cluster = cluster, region = region, _timeseries = _timeseries
 | SORT dst;
 
 result:double | dst:keyword | cluster:keyword | region:keyword | _timeseries:keyword

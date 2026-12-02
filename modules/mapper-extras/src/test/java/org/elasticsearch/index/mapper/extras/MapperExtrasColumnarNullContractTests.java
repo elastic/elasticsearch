@@ -10,7 +10,7 @@
 package org.elasticsearch.index.mapper.extras;
 
 import org.apache.lucene.tests.util.LuceneTestCase;
-import org.elasticsearch.index.mapper.AbstractColumnarNullContractTestCase;
+import org.elasticsearch.index.mapper.AbstractColumnarContractTestCase;
 import org.elasticsearch.index.mapper.IndexingStrategy;
 import org.elasticsearch.plugins.Plugin;
 
@@ -20,7 +20,7 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 
-public class MapperExtrasColumnarNullContractTests extends AbstractColumnarNullContractTestCase {
+public class MapperExtrasColumnarNullContractTests extends AbstractColumnarContractTestCase {
 
     private static final String NULL_ELEMENTS_KEPT = "https://github.com/elastic/elasticsearch/issues/165909";
     private static final String NULL_ONLY_MATCHES_EXISTS = "https://github.com/elastic/elasticsearch/issues/165909";

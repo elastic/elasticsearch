@@ -15,7 +15,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
-public class ColumnarOrderContractTests extends AbstractColumnarOrderContractTestCase {
+public class ColumnarOrderContractTests extends AbstractColumnarContractTestCase {
 
     // The reconstructed _source returns the values of the field sorted, not in the order of the input, or without a repeated value.
     private static final String GEO_POINT_NOT_PRESERVED = "https://github.com/elastic/elasticsearch/issues/168074";

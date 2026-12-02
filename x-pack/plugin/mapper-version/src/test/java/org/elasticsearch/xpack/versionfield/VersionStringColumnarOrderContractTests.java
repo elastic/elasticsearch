@@ -9,7 +9,7 @@ package org.elasticsearch.xpack.versionfield;
 
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.index.mapper.AbstractColumnarOrderContractTestCase;
+import org.elasticsearch.index.mapper.AbstractColumnarContractTestCase;
 import org.elasticsearch.index.mapper.IndexingStrategy;
 import org.elasticsearch.plugins.Plugin;
 
@@ -17,7 +17,7 @@ import java.io.IOException;
 import java.util.Collection;
 import java.util.List;
 
-public class VersionStringColumnarOrderContractTests extends AbstractColumnarOrderContractTestCase {
+public class VersionStringColumnarOrderContractTests extends AbstractColumnarContractTestCase {
 
     // The reconstructed _source returns the values of a version field sorted and without a repeated value.
     private static final String NOT_PRESERVED = "https://github.com/elastic/elasticsearch/issues/168071";

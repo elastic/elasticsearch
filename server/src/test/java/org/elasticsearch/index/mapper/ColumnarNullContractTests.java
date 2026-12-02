@@ -34,7 +34,7 @@ import java.util.stream.Stream;
 
 import static org.hamcrest.Matchers.containsString;
 
-public class ColumnarNullContractTests extends AbstractColumnarNullContractTestCase {
+public class ColumnarNullContractTests extends AbstractColumnarContractTestCase {
 
     // The synthetic _source keeps the null elements of an array: [null] is reconstructed as [null].
     private static final String NULL_ELEMENTS_KEPT = "https://github.com/elastic/elasticsearch/issues/165909";

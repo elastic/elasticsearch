@@ -7,7 +7,7 @@
 
 package org.elasticsearch.xpack.wildcard.mapper;
 
-import org.elasticsearch.index.mapper.AbstractColumnarOrderContractTestCase;
+import org.elasticsearch.index.mapper.AbstractColumnarContractTestCase;
 import org.elasticsearch.index.mapper.IndexingStrategy;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.xpack.wildcard.Wildcard;
@@ -16,7 +16,7 @@ import java.io.IOException;
 import java.util.Collection;
 import java.util.List;
 
-public class WildcardColumnarOrderContractTests extends AbstractColumnarOrderContractTestCase {
+public class WildcardColumnarOrderContractTests extends AbstractColumnarContractTestCase {
 
     @Override
     protected Collection<? extends Plugin> getPlugins() {

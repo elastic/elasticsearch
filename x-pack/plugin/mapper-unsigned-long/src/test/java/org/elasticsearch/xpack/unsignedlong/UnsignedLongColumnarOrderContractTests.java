@@ -7,7 +7,7 @@
 
 package org.elasticsearch.xpack.unsignedlong;
 
-import org.elasticsearch.index.mapper.AbstractColumnarOrderContractTestCase;
+import org.elasticsearch.index.mapper.AbstractColumnarContractTestCase;
 import org.elasticsearch.index.mapper.IndexingStrategy;
 import org.elasticsearch.plugins.Plugin;
 
@@ -17,7 +17,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
-public class UnsignedLongColumnarOrderContractTests extends AbstractColumnarOrderContractTestCase {
+public class UnsignedLongColumnarOrderContractTests extends AbstractColumnarContractTestCase {
 
     private static final BigInteger MAX_UNSIGNED_LONG = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
     private static final BigInteger MIN_UPPER_HALF = BigInteger.ONE.shiftLeft(63);

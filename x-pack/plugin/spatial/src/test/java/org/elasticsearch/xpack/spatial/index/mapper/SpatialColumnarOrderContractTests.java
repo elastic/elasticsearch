@@ -8,7 +8,7 @@
 package org.elasticsearch.xpack.spatial.index.mapper;
 
 import org.apache.lucene.tests.util.LuceneTestCase;
-import org.elasticsearch.index.mapper.AbstractColumnarOrderContractTestCase;
+import org.elasticsearch.index.mapper.AbstractColumnarContractTestCase;
 import org.elasticsearch.index.mapper.IndexingStrategy;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.xpack.spatial.LocalStateSpatialPlugin;
@@ -17,7 +17,7 @@ import java.io.IOException;
 import java.util.Collection;
 import java.util.List;
 
-public class SpatialColumnarOrderContractTests extends AbstractColumnarOrderContractTestCase {
+public class SpatialColumnarOrderContractTests extends AbstractColumnarContractTestCase {
 
     // The reconstructed _source returns the values of a point field sorted.
     private static final String NOT_PRESERVED = "https://github.com/elastic/elasticsearch/issues/168073";

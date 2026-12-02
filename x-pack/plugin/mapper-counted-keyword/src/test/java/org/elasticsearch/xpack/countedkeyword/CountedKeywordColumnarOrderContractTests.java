@@ -7,7 +7,7 @@
 
 package org.elasticsearch.xpack.countedkeyword;
 
-import org.elasticsearch.index.mapper.AbstractColumnarOrderContractTestCase;
+import org.elasticsearch.index.mapper.AbstractColumnarContractTestCase;
 import org.elasticsearch.index.mapper.IndexingStrategy;
 import org.elasticsearch.plugins.Plugin;
 
@@ -15,7 +15,7 @@ import java.io.IOException;
 import java.util.Collection;
 import java.util.List;
 
-public class CountedKeywordColumnarOrderContractTests extends AbstractColumnarOrderContractTestCase {
+public class CountedKeywordColumnarOrderContractTests extends AbstractColumnarContractTestCase {
 
     // NOTE: counted_keyword keeps the count of each value and not their order, so its values come back sorted with the duplicates kept.
     // These tests assert that behavior, and the order contract of the other types does not apply to it.

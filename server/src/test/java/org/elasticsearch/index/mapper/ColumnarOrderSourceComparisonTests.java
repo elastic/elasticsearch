@@ -13,7 +13,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 
-public class ColumnarOrderSourceComparisonTests extends AbstractColumnarOrderContractTestCase {
+public class ColumnarOrderSourceComparisonTests extends AbstractColumnarContractTestCase {
 
     private static final Scenario KEYWORD = scenario("keyword", () -> "unused");
 

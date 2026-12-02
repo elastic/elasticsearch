@@ -9,7 +9,7 @@
 
 package org.elasticsearch.index.mapper.annotatedtext;
 
-import org.elasticsearch.index.mapper.AbstractColumnarOrderContractTestCase;
+import org.elasticsearch.index.mapper.AbstractColumnarContractTestCase;
 import org.elasticsearch.index.mapper.IndexingStrategy;
 import org.elasticsearch.plugins.Plugin;
 
@@ -17,7 +17,7 @@ import java.io.IOException;
 import java.util.Collection;
 import java.util.List;
 
-public class AnnotatedTextColumnarOrderContractTests extends AbstractColumnarOrderContractTestCase {
+public class AnnotatedTextColumnarOrderContractTests extends AbstractColumnarContractTestCase {
 
     @Override
     protected Collection<? extends Plugin> getPlugins() {

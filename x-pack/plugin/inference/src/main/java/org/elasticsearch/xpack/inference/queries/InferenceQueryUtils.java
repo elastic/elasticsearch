@@ -301,9 +301,26 @@ public final class InferenceQueryUtils {
 
         try {
             EmbeddingFloatResults.Embedding merged = embeddings.stream().reduce(EmbeddingFloatResults.Embedding::merge).orElseThrow();
+            float[] values = merged.values();
+            float squaredMagnitude = VectorUtil.dotProduct(values, values);
+            if (squaredMagnitude == 0f) {
+                return new ErrorInferenceResults(
+                    new IllegalArgumentException(
+                        "The "
+                            + embeddings.size()
+                            + " embeddings returned by inference ID ["
+                            + inferenceId
+                            + "] for a single query input cancel out to a zero vector and cannot be combined into a query vector"
+                    )
+                );
+            }
+
             if (similarity == SimilarityMeasure.DOT_PRODUCT) {
-                // Normalizes in place (merge() returns a fresh array); a zero vector is left as is
-                VectorUtil.l2normalize(merged.values(), false);
+                // Normalizes in place (merge() returns a fresh array)
+                float magnitude = (float) Math.sqrt(squaredMagnitude);
+                for (int i = 0; i < values.length; i++) {
+                    values[i] /= magnitude;
+                }
             }
             return new GenericDenseEmbeddingFloatResults(List.of(merged)).transformToCoordinationFormat().getFirst();
         } catch (Exception e) {

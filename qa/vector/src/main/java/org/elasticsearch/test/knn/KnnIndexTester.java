@@ -547,10 +547,10 @@ public class KnnIndexTester {
             // check this here so IVF/GPUHNSW can guarantee quantizeBits is set properly
             checkQuantizeBits(testConfiguration);
             DirectoryTypeConfig dirConfig = getDirectoryTypeConfig(testConfiguration.directoryType());
-            if (testConfiguration.onDiskRescore() && "default".equals(testConfiguration.directoryType())) {
-                // the directory decides, from the mapping, to rescore from disk
+            if (testConfiguration.onDiskRescore() == false && "default".equals(testConfiguration.directoryType())) {
+                // the read advice follows the mapping
                 dirConfig = new DirectoryTypeConfig(
-                    indexPath -> KnnIndexer.getDirectory(indexPath, true),
+                    indexPath -> KnnIndexer.getDirectory(indexPath, false),
                     dirConfig.shared(),
                     dirConfig.preWarm(),
                     dirConfig.diagnosticLogger(),

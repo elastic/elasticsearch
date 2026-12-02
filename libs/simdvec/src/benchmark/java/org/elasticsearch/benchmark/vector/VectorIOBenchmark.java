@@ -20,7 +20,6 @@ import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.ReaderUtil;
 import org.apache.lucene.index.VectorSimilarityFunction;
-import org.apache.lucene.misc.store.DirectIODirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.MMapDirectory;
@@ -107,10 +106,6 @@ public class VectorIOBenchmark {
     public void setUp() throws IOException {
         Logger log = LogManager.getLogger(VectorIOBenchmark.class);
         switch (readMethod) {
-            case "DIRECT_IO":
-                var delegate = new MMapDirectory(Path.of(TEST_DIR));
-                dir = new FsDirectoryFactory.AlwaysDirectIODirectory(delegate, 8192, DirectIODirectory.DEFAULT_MIN_BYTES_DIRECT, 64);
-                break;
             case "MMAP":
                 var mmapDir = new MMapDirectory(Path.of(TEST_DIR));
                 mmapDir.setReadAdvice(FsDirectoryFactory.getReadAdviceFunc());

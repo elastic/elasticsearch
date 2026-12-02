@@ -3381,6 +3381,40 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
         new DenseVectorMappingBuilder().dims(64).index(true).indexOptions(indexOptions).build(b);
     }
 
+    /** {@code on_disk_rescore} defaults to true and is only serialized when false. */
+    public void testOnDiskRescoreIndexOptions() throws IOException {
+        for (String type : onDiskMergeIndexTypes()) {
+            MapperService mapperService = createMapperService(fieldMapping(b -> onDiskMergeMapping(b, type, null)));
+            assertTrue(type, onDiskRescoreOf(mapperService));
+        }
+        for (String type : List.of("int8_hnsw", "int4_hnsw", "bbq_hnsw", "bbq_disk")) {
+            MapperService mapperService = createMapperService(fieldMapping(b -> onDiskRescoreMapping(b, type, false)));
+            assertFalse(type, onDiskRescoreOf(mapperService));
+            assertThat(type, mapperService.documentMapper().mappingSource().toString(), containsString("\"on_disk_rescore\":false"));
+
+            merge(mapperService, fieldMapping(b -> onDiskRescoreMapping(b, type, true)));
+            assertTrue(type, onDiskRescoreOf(mapperService));
+            assertThat(type, mapperService.documentMapper().mappingSource().toString(), not(containsString("on_disk_rescore")));
+        }
+    }
+
+    /** Default index options also have {@code on_disk_rescore} on. */
+    public void testOnDiskRescoreOfDefaultIndexOptions() throws IOException {
+        for (int dims : new int[] { 64, 384 }) {
+            MapperService mapperService = createMapperService(fieldMapping(b -> b.field("type", "dense_vector").field("dims", dims)));
+            assertTrue("dims=" + dims, onDiskRescoreOf(mapperService));
+        }
+    }
+
+    private static void onDiskRescoreMapping(XContentBuilder b, String type, boolean onDiskRescore) throws IOException {
+        Map<String, Object> indexOptions = new HashMap<>(Map.of("type", type, "on_disk_rescore", onDiskRescore));
+        new DenseVectorMappingBuilder().dims(64).index(true).indexOptions(indexOptions).build(b);
+    }
+
+    private static boolean onDiskRescoreOf(MapperService mapperService) {
+        return getIndexOptions(mapperService, "field", DenseVectorFieldMapper.DenseVectorIndexOptions.class).isOnDiskRescore();
+    }
+
     private static boolean onDiskMergeOf(MapperService mapperService) {
         return getIndexOptions(mapperService, "field", DenseVectorFieldMapper.DenseVectorIndexOptions.class).isOnDiskMerge();
     }

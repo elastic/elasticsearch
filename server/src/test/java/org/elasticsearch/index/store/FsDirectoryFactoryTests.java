@@ -82,6 +82,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiPredicate;
+import java.util.function.Supplier;
 import java.util.zip.CRC32;
 
 import static org.hamcrest.Matchers.containsString;
@@ -141,8 +142,12 @@ public class FsDirectoryFactoryTests extends ESTestCase {
         List<IOContext> tempIndexOpens = new CopyOnWriteArrayList<>();
         FsDirectoryFactory recordingFactory = new FsDirectoryFactory() {
             @Override
-            public MMapDirectory setMMapFunctions(MMapDirectory mMapDirectory, Set<String> preLoadExtensions) {
-                super.setMMapFunctions(mMapDirectory, preLoadExtensions);
+            public MMapDirectory setMMapFunctions(
+                MMapDirectory mMapDirectory,
+                Set<String> preLoadExtensions,
+                Supplier<MappingLookup> mappingLookup
+            ) {
+                super.setMMapFunctions(mMapDirectory, preLoadExtensions, mappingLookup);
                 var readAdvice = FsDirectoryFactory.getReadAdviceFunc();
                 // the read advice function sees every mmap open with its context, which is all the test needs to record
                 mMapDirectory.setReadAdvice((name, context) -> {
@@ -193,7 +198,11 @@ public class FsDirectoryFactoryTests extends ESTestCase {
         final Map<MMapDirectory, BiPredicate<String, IOContext>> preLoadFuncMap = new HashMap<>();
 
         @Override
-        public MMapDirectory setMMapFunctions(MMapDirectory mMapDirectory, Set<String> preLoadExtensions) {
+        public MMapDirectory setMMapFunctions(
+            MMapDirectory mMapDirectory,
+            Set<String> preLoadExtensions,
+            Supplier<MappingLookup> mappingLookup
+        ) {
             var preLoadFunc = FsDirectoryFactory.getPreloadFunc(preLoadExtensions);
             mMapDirectory.setPreload(preLoadFunc);
             preLoadFuncMap.put(mMapDirectory, preLoadFunc);
@@ -278,6 +287,18 @@ public class FsDirectoryFactoryTests extends ESTestCase {
                 default:
                     fail();
             }
+        }
+    }
+
+    /** The JDK's direct open option, or null if it has none. */
+    private static final OpenOption DIRECT = directOpenOption();
+
+    private static OpenOption directOpenOption() {
+        try {
+            Class<? extends OpenOption> options = Class.forName("com.sun.nio.file.ExtendedOpenOption").asSubclass(OpenOption.class);
+            return Arrays.stream(options.getEnumConstants()).filter(o -> o.toString().equals("DIRECT")).findFirst().orElse(null);
+        } catch (ClassNotFoundException e) {
+            return null;
         }
     }
 
@@ -392,6 +413,192 @@ public class FsDirectoryFactoryTests extends ESTestCase {
         );
     }
 
+    /** With {@code on_disk_rescore} off, raw vectors get the default advice, except in merges. */
+    public void testReadAdviceFollowsOnDiskRescore() {
+        Optional<ReadAdvice> unadvised = Optional.of(Constants.DEFAULT_READADVICE);
+        VectorFieldHint field = new VectorFieldHint("vector");
+        IOContext rescore = randomAccess().union(NoReuseHint.INSTANCE, field);
+        IOContext bruteForce = sequentialAccess().union(NoReuseHint.INSTANCE, field);
+        IOContext mergeStream = IOContext.merge(new MergeInfo(1, 1L, false, 1))
+            .withHints(DataAccessHint.SEQUENTIAL, NoReuseHint.INSTANCE, field);
+
+        AtomicReference<MappingLookup> mapping = new AtomicReference<>(vectorField(true, randomBoolean()));
+        var advice = FsDirectoryFactory.getReadAdviceFunc(mapping::get);
+        // the context says the field, whatever the file name
+        String name = randomFrom("_0.vec", "_0.cfs");
+        assertEquals(Optional.of(ReadAdvice.RANDOM), advice.apply(name, rescore));
+        assertEquals(Optional.of(ReadAdvice.SEQUENTIAL), advice.apply(name, bruteForce));
+        assertEquals(Optional.of(ReadAdvice.SEQUENTIAL), advice.apply(name, mergeStream));
+
+        mapping.set(vectorField(false, randomBoolean()));
+        assertEquals(unadvised, advice.apply(name, rescore));
+        assertEquals(unadvised, advice.apply(name, bruteForce));
+        assertEquals("merges don't follow it", Optional.of(ReadAdvice.SEQUENTIAL), advice.apply(name, mergeStream));
+        assertEquals(
+            "another field",
+            Optional.of(ReadAdvice.RANDOM),
+            advice.apply(name, randomAccess().union(NoReuseHint.INSTANCE, new VectorFieldHint("other")))
+        );
+        assertEquals(
+            "no field to ask about",
+            Optional.of(ReadAdvice.RANDOM),
+            advice.apply(name, randomAccess().union(NoReuseHint.INSTANCE))
+        );
+    }
+
+    /** With {@code on_disk_rescore} off, brute-force reads share the rescoring input but merges do not. */
+    public void testMergesOpenTheirOwnInputWithoutOnDiskRescore() throws IOException {
+        assertMergesOpenTheirOwnInput(false);
+    }
+
+    /** With {@code on_disk_rescore} on, neither brute-force reads nor merges share the rescoring input. */
+    public void testMergesOpenTheirOwnInputWithOnDiskRescore() throws IOException {
+        assertMergesOpenTheirOwnInput(true);
+    }
+
+    private void assertMergesOpenTheirOwnInput(boolean onDiskRescore) throws IOException {
+        assumeTrue("an input is shared only for contexts its mapping is advised the same way", MMapDirectory.supportsMadvise());
+        VectorFieldHint field = new VectorFieldHint("vector");
+        // without on_disk_merge, so that only the advice keeps merges from sharing the input
+        MappingLookup mapping = vectorField(onDiskRescore, false);
+        MMapDirectory mmap = new MMapDirectory(createTempDir("ownMergeInput"));
+        mmap.setReadAdvice(FsDirectoryFactory.getReadAdviceFunc(() -> mapping));
+        try (var dir = new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmap, () -> mapping)) {
+            // larger than a page, so its mapping is advised
+            try (IndexOutput out = dir.createOutput("_0.vec", IOContext.DEFAULT)) {
+                out.writeBytes(new byte[1 << 16], 1 << 16);
+            }
+            try (IndexInput in = dir.openInput("_0.vec", randomAccess().union(NoReuseHint.INSTANCE, field))) {
+                assertEquals("only wrapped if needed", onDiskRescore == false, in instanceof ContextSpecificIndexInput);
+                assertEquals(onDiskRescore == false, in.isEfficientFor(sequentialAccess().union(NoReuseHint.INSTANCE, field)));
+                assertFalse(
+                    in.isEfficientFor(
+                        IOContext.merge(new MergeInfo(1, 1L, false, 1)).withHints(DataAccessHint.SEQUENTIAL, NoReuseHint.INSTANCE, field)
+                    )
+                );
+            }
+        }
+    }
+
+    /** Merges open their own input even if {@code on_disk_rescore} is turned on while the rescoring input is being opened. */
+    public void testMergesOpenTheirOwnInputWhenMappingChangesDuringOpen() throws IOException {
+        assumeTrue("an input is shared only for contexts its mapping is advised the same way", MMapDirectory.supportsMadvise());
+        VectorFieldHint field = new VectorFieldHint("vector");
+        AtomicReference<MappingLookup> mapping = new AtomicReference<>(vectorField(false, false));
+        var readAdvice = FsDirectoryFactory.getReadAdviceFunc(mapping::get);
+        MMapDirectory mmap = new MMapDirectory(createTempDir("mappingChange"));
+        mmap.setReadAdvice((name, context) -> {
+            var advice = readAdvice.apply(name, context);
+            mapping.set(vectorField(true, false));
+            return advice;
+        });
+        try (var dir = new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmap, mapping::get)) {
+            try (IndexOutput out = dir.createOutput("_0.vec", IOContext.DEFAULT)) {
+                out.writeBytes(new byte[1 << 16], 1 << 16);
+            }
+            mapping.set(vectorField(false, false));
+            try (IndexInput in = dir.openInput("_0.vec", randomAccess().union(NoReuseHint.INSTANCE, field))) {
+                assertTrue("changed while opening", dir.vectorIndexOptions("vector").isOnDiskRescore());
+                assertFalse(
+                    in.isEfficientFor(
+                        IOContext.merge(new MergeInfo(1, 1L, false, 1)).withHints(DataAccessHint.SEQUENTIAL, NoReuseHint.INSTANCE, field)
+                    )
+                );
+            }
+        }
+    }
+
+    /** Merges share preloaded inputs rather than loading the file again. */
+    public void testMergesShareAPreloadedInput() throws IOException {
+        VectorFieldHint field = new VectorFieldHint("vector");
+        MappingLookup mapping = vectorField(randomBoolean(), false);
+        Settings settings = Settings.builder()
+            .put(IndexModule.INDEX_STORE_TYPE_SETTING.getKey(), "hybridfs")
+            .putList(IndexModule.INDEX_STORE_PRE_LOAD_SETTING.getKey(), randomFrom("vec", "*"))
+            .build();
+        IndexSettings indexSettings = IndexSettingsModule.newIndexSettings("foo", settings);
+        Path path = createTempDir("preloaded");
+        try (Directory dir = new FsDirectoryFactory().newFSDirectory(path, NativeFSLockFactory.INSTANCE, indexSettings, () -> mapping)) {
+            assumeTrue("hybridfs", FsDirectoryFactory.isHybridFs(dir));
+            try (IndexOutput out = dir.createOutput("_0.vec", IOContext.DEFAULT)) {
+                out.writeBytes(new byte[1 << 16], 1 << 16);
+            }
+            try (IndexInput in = dir.openInput("_0.vec", randomAccess().union(NoReuseHint.INSTANCE, field))) {
+                assertTrue(
+                    in.isEfficientFor(
+                        IOContext.merge(new MergeInfo(1, 1L, false, 1)).withHints(DataAccessHint.SEQUENTIAL, NoReuseHint.INSTANCE, field)
+                    )
+                );
+            }
+        }
+    }
+
+    /** {@code on_disk_merge} applies to inputs opened after it changes: open ones are shared with merges, or not, as before. */
+    public void testOnDiskMergeAppliesToInputsOpenedAfterwards() throws IOException {
+        VectorFieldHint field = new VectorFieldHint("vector");
+        // vectors kept to rescore, preloaded
+        assertOnDiskMergeAppliesToInputsOpenedAfterwards(
+            true,
+            randomAccess().union(NoReuseHint.INSTANCE, field),
+            new IOContext.FileOpenHint[] { DataAccessHint.SEQUENTIAL, NoReuseHint.INSTANCE, field }
+        );
+        // vectors walked by a graph
+        assertOnDiskMergeAppliesToInputsOpenedAfterwards(
+            false,
+            randomAccess().union(field),
+            new IOContext.FileOpenHint[] { DataAccessHint.SEQUENTIAL, field }
+        );
+    }
+
+    /** Whether a hybrid directory on {@code path} can use direct I/O, rather than fall back to the page cache. */
+    private static boolean supportsDirectIO(Path path) throws IOException {
+        try (MMapDirectory mmap = new MMapDirectory(path)) {
+            new FsDirectoryFactory.AlwaysDirectIODirectory(mmap);
+            return true;
+        } catch (IOException | UnsupportedOperationException e) {
+            return false;
+        }
+    }
+
+    private void assertOnDiskMergeAppliesToInputsOpenedAfterwards(boolean preload, IOContext search, IOContext.FileOpenHint[] mergeHints)
+        throws IOException {
+        boolean onDiskRescore = randomBoolean();
+        AtomicReference<MappingLookup> mapping = new AtomicReference<>(vectorField(onDiskRescore, false));
+        IOContext merge = IOContext.merge(new MergeInfo(1, 1L, false, 1)).withHints(mergeHints);
+        Settings settings = Settings.builder()
+            .put(IndexModule.INDEX_STORE_TYPE_SETTING.getKey(), "hybridfs")
+            .putList(IndexModule.INDEX_STORE_PRE_LOAD_SETTING.getKey(), preload ? List.of("vec") : List.of())
+            .build();
+        IndexSettings indexSettings = IndexSettingsModule.newIndexSettings("foo", settings);
+        Path path = createTempDir("openInput");
+        assumeTrue("direct I/O", supportsDirectIO(path));
+        try (Directory dir = new FsDirectoryFactory().newFSDirectory(path, NativeFSLockFactory.INSTANCE, indexSettings, mapping::get)) {
+            assumeTrue("hybridfs", FsDirectoryFactory.isHybridFs(dir));
+            try (IndexOutput out = dir.createOutput("_0.vec", IOContext.DEFAULT)) {
+                out.writeBytes(new byte[1 << 16], 1 << 16);
+            }
+            try (IndexInput in = dir.openInput("_0.vec", search)) {
+                assertTrue("merges share the input", in.isEfficientFor(merge));
+                mapping.set(vectorField(onDiskRescore, true));
+                assertTrue("merges still share the open input", in.isEfficientFor(merge));
+                try (IndexInput reopened = dir.openInput("_0.vec", search); IndexInput merged = dir.openInput("_0.vec", merge)) {
+                    assertFalse("merges open their own input", reopened.isEfficientFor(merge));
+                    assertTrue("searches share theirs", reopened.isEfficientFor(search));
+                    assertTrue(merged.isEfficientFor(merge));
+                    // opening falls back to mmap where the file system doesn't support direct I/O
+                    if (FilterIndexInput.unwrap(merged).getClass().getSimpleName().contains("DirectIOIndexInput")) {
+                        assertFalse("searches don't use direct I/O", merged.isEfficientFor(search));
+                    }
+                    mapping.set(vectorField(onDiskRescore, false));
+                    assertFalse("merges still open their own input", reopened.isEfficientFor(merge));
+                    try (IndexInput mergedAfter = dir.openInput("_0.vec", merge)) {
+                        assertFalse("without direct I/O", mergedAfter instanceof ContextSpecificIndexInput);
+                    }
+                }
+            }
+        }
+    }
+
     private static IOContext randomAccess() {
         return IOContext.DEFAULT.withHints(DataAccessHint.RANDOM);
     }
@@ -420,12 +627,11 @@ public class FsDirectoryFactoryTests extends ESTestCase {
     }
 
     /**
-     * Which opens go to direct I/O: only raw vectors that say they are not reused, of a field whose mapping asks for it. A
-     * merge only streams them with it ({@code on_disk_merge}) and refuses it at random; a search reads them at random with it
-     * ({@code on_disk_rescore}); a flush never uses it.
+     * Only merges that stream the raw vectors of a field with {@code on_disk_merge} use direct I/O. Random reads, searches
+     * and flushes never do.
      */
     public void testHybridDirectoryDirectIOReadsFollowTheMappingAndTheAccess() throws IOException {
-        assumeTrue("needs the direct open option to intercept", AsyncDirectIOIndexInput.ExtendedOpenOption_DIRECT != null);
+        assumeTrue("needs the direct open option to intercept", DIRECT != null);
         VectorFieldHint field = new VectorFieldHint("vector");
         IOContext merge = IOContext.merge(new MergeInfo(1, 1L, false, -1));
         MappingLookup rescore = vectorField(true, false);
@@ -433,8 +639,9 @@ public class FsDirectoryFactoryTests extends ESTestCase {
         MappingLookup both = vectorField(true, true);
 
         IOContext searchRead = IOContext.DEFAULT.withHints(DataAccessHint.RANDOM, NoReuseHint.INSTANCE, field);
-        assertTrue("a rescore read", opensDirect(rescore, "_0.vec", searchRead));
-        assertFalse("the field did not ask for it", opensDirect(merges, "_0.vec", searchRead));
+        for (MappingLookup mapping : List.of(rescore, merges, both)) {
+            assertFalse("a rescore read", opensDirect(mapping, "_0.vec", searchRead));
+        }
 
         IOContext mergeStream = merge.withHints(DataAccessHint.SEQUENTIAL, NoReuseHint.INSTANCE, field);
         assertTrue("a merge stream", opensDirect(merges, "_0.vec", mergeStream));
@@ -487,16 +694,16 @@ public class FsDirectoryFactoryTests extends ESTestCase {
      * vectors, while an input already open keeps reading the way it was opened.
      */
     public void testHybridDirectoryDirectIOFollowsTheMappingAsFilesAreOpened() throws IOException {
-        assumeTrue("needs the direct open option to intercept", AsyncDirectIOIndexInput.ExtendedOpenOption_DIRECT != null);
+        assumeTrue("needs the direct open option to intercept", DIRECT != null);
         Path path = createTempDir("directIOMappingUpdate");
         AtomicInteger directOpens = new AtomicInteger();
         FilterFileSystemProvider counting = new FilterFileSystemProvider("countdirect://", path.getFileSystem()) {
             @Override
             public FileChannel newFileChannel(Path p, Set<? extends OpenOption> openOptions, FileAttribute<?>... attrs) throws IOException {
-                if (openOptions.contains(AsyncDirectIOIndexInput.ExtendedOpenOption_DIRECT)) {
+                if (openOptions.contains(DIRECT)) {
                     directOpens.incrementAndGet();
                     Set<OpenOption> plain = new HashSet<>(openOptions);
-                    plain.remove(AsyncDirectIOIndexInput.ExtendedOpenOption_DIRECT);
+                    plain.remove(DIRECT);
                     return super.newFileChannel(p, plain, attrs);
                 }
                 return super.newFileChannel(p, openOptions, attrs);
@@ -511,7 +718,6 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(counting.wrapPath(path)),
-                0,
                 mapping::get
             )
         ) {
@@ -525,7 +731,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
 
                 mapping.set(vectorField(true, true));
                 try (IndexInput rescore = dir.openInput("_0.vec", searchRead); IndexInput merge = dir.openInput("_0.vec", mergeStream)) {
-                    assertEquals("on: the next search and merge read with direct I/O", 2, directOpens.get());
+                    assertEquals("on: only the next merge reads with direct I/O", 1, directOpens.get());
                     // each input reads the file, whichever way it was opened
                     assertEquals(data[0], rescore.readByte());
                     assertEquals(data[0], merge.readByte());
@@ -534,7 +740,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
 
                 mapping.set(vectorField(false, false));
                 try (IndexInput rescore = dir.openInput("_0.vec", searchRead); IndexInput merge = dir.openInput("_0.vec", mergeStream)) {
-                    assertEquals("off again: no new direct open", 2, directOpens.get());
+                    assertEquals("off again: no new direct open", 1, directOpens.get());
                     assertEquals(data[0], rescore.readByte());
                     assertEquals(data[0], merge.readByte());
                 }
@@ -544,7 +750,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
 
     /** A merge's temp copy of the raw vectors is written with direct I/O like the field's own file, and reads back. */
     public void testHybridDirectoryDirectIOTempOutput() throws IOException {
-        assumeTrue("needs the direct open option to intercept", AsyncDirectIOIndexInput.ExtendedOpenOption_DIRECT != null);
+        assumeTrue("needs the direct open option to intercept", DIRECT != null);
         VectorFieldHint field = new VectorFieldHint("vector");
         IOContext stream = IOContext.merge(new MergeInfo(1, 1L, false, -1))
             .withHints(FileDataHint.KNN_VECTORS, DataAccessHint.SEQUENTIAL, NoReuseHint.INSTANCE, field);
@@ -567,10 +773,10 @@ public class FsDirectoryFactoryTests extends ESTestCase {
         FilterFileSystemProvider counting = new FilterFileSystemProvider("countdirect://", path.getFileSystem()) {
             @Override
             public FileChannel newFileChannel(Path p, Set<? extends OpenOption> openOptions, FileAttribute<?>... attrs) throws IOException {
-                if (openOptions.contains(AsyncDirectIOIndexInput.ExtendedOpenOption_DIRECT)) {
+                if (openOptions.contains(DIRECT)) {
                     directOpens.incrementAndGet();
                     Set<OpenOption> plain = new HashSet<>(openOptions);
-                    plain.remove(AsyncDirectIOIndexInput.ExtendedOpenOption_DIRECT);
+                    plain.remove(DIRECT);
                     return super.newFileChannel(p, plain, attrs);
                 }
                 return super.newFileChannel(p, openOptions, attrs);
@@ -580,7 +786,6 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(counting.wrapPath(path)),
-                0,
                 () -> mapping
             )
         ) {
@@ -608,10 +813,10 @@ public class FsDirectoryFactoryTests extends ESTestCase {
         FilterFileSystemProvider counting = new FilterFileSystemProvider("countdirect://", path.getFileSystem()) {
             @Override
             public FileChannel newFileChannel(Path p, Set<? extends OpenOption> openOptions, FileAttribute<?>... attrs) throws IOException {
-                if (openOptions.contains(AsyncDirectIOIndexInput.ExtendedOpenOption_DIRECT)) {
+                if (openOptions.contains(DIRECT)) {
                     directOpens.incrementAndGet();
                     Set<OpenOption> plain = new HashSet<>(openOptions);
-                    plain.remove(AsyncDirectIOIndexInput.ExtendedOpenOption_DIRECT);
+                    plain.remove(DIRECT);
                     return super.newFileChannel(p, plain, attrs);
                 }
                 return super.newFileChannel(p, openOptions, attrs);
@@ -621,7 +826,6 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(counting.wrapPath(path)),
-                0,
                 () -> mapping
             )
         ) {
@@ -640,10 +844,10 @@ public class FsDirectoryFactoryTests extends ESTestCase {
         FilterFileSystemProvider counting = new FilterFileSystemProvider("countdirect://", path.getFileSystem()) {
             @Override
             public FileChannel newFileChannel(Path p, Set<? extends OpenOption> openOptions, FileAttribute<?>... attrs) throws IOException {
-                if (openOptions.contains(AsyncDirectIOIndexInput.ExtendedOpenOption_DIRECT)) {
+                if (openOptions.contains(DIRECT)) {
                     directOpens.incrementAndGet();
                     Set<OpenOption> plain = new HashSet<>(openOptions);
-                    plain.remove(AsyncDirectIOIndexInput.ExtendedOpenOption_DIRECT);
+                    plain.remove(DIRECT);
                     return super.newFileChannel(p, plain, attrs);
                 }
                 return super.newFileChannel(p, openOptions, attrs);
@@ -653,7 +857,6 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(counting.wrapPath(path)),
-                0,
                 () -> mapping
             )
         ) {
@@ -671,11 +874,9 @@ public class FsDirectoryFactoryTests extends ESTestCase {
     public void testHybridDirectoryDirectIOWriteRoundTrip() throws IOException {
         Path path = createTempDir("directIOWriteRoundTrip");
         try (
-            // a prefetch limit, so that the rescore delegate's inputs differ in class from the merge delegate's
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(path),
-                64,
                 () -> ON_DISK_VECTOR_FIELD
             )
         ) {
@@ -704,7 +905,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
                 }
                 try (IndexInput ctrl = dir.openInput("_0_ctrl.vec", directIOMergeContext())) {
                     assertEquals(
-                        "a merge-hinted raw vector open takes the merge delegate, not the prefetching rescore one",
+                        "a merge-hinted raw vector open takes the merge delegate",
                         "DirectIOIndexInput",
                         FilterIndexInput.unwrap(ctrl).getClass().getSimpleName()
                     );
@@ -763,7 +964,6 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(path),
-                0,
                 () -> ON_DISK_VECTOR_FIELD
             )
         ) {
@@ -790,7 +990,7 @@ public class FsDirectoryFactoryTests extends ESTestCase {
      * descriptor, so the directory probes with a file of its own before it creates a merge file.
      */
     public void testHybridDirectoryDirectIOWriteFallsBackWhenTheProbeFails() throws IOException {
-        assumeTrue("needs the direct open option to intercept", AsyncDirectIOIndexInput.ExtendedOpenOption_DIRECT != null);
+        assumeTrue("needs the direct open option to intercept", DIRECT != null);
         Path path = createTempDir("directIOWriteFallback");
         List<String> directAttempts = new CopyOnWriteArrayList<>();
         // the JDK reports a failed descriptor setup as UnsupportedOperationException; a file system that rejects
@@ -799,11 +999,11 @@ public class FsDirectoryFactoryTests extends ESTestCase {
         FilterFileSystemProvider failing = new FilterFileSystemProvider("faildirect://", path.getFileSystem()) {
             @Override
             public FileChannel newFileChannel(Path p, Set<? extends OpenOption> options, FileAttribute<?>... attrs) throws IOException {
-                if (options.contains(AsyncDirectIOIndexInput.ExtendedOpenOption_DIRECT)) {
+                if (options.contains(DIRECT)) {
                     directAttempts.add(p.getFileName().toString());
                     // what FileChannelImpl does: the open, and with it the create, succeed; the direct setup fails after
                     Set<OpenOption> plain = new HashSet<>(options);
-                    plain.remove(AsyncDirectIOIndexInput.ExtendedOpenOption_DIRECT);
+                    plain.remove(DIRECT);
                     super.newFileChannel(p, plain, attrs).close();
                     if (rejectedByTheFileSystem) {
                         throw new FileSystemException(p.toString(), null, "Invalid argument");
@@ -818,7 +1018,6 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(root),
-                0,
                 () -> ON_DISK_VECTOR_FIELD
             )
         ) {
@@ -847,16 +1046,16 @@ public class FsDirectoryFactoryTests extends ESTestCase {
         }
     }
 
-    /** A read that fails to open with direct I/O gets a plain mmap input, which searches can share like any other. */
+    /** A merge falls back to mmap when direct I/O fails. */
     public void testHybridDirectoryDirectIOReadFallsBackToMmap() throws IOException {
-        assumeTrue("needs the direct open option to intercept", AsyncDirectIOIndexInput.ExtendedOpenOption_DIRECT != null);
+        assumeTrue("needs the direct open option to intercept", DIRECT != null);
         assumeTrue("an input is shared only for contexts its mapping is advised the same way", MMapDirectory.supportsMadvise());
         Path path = createTempDir("directIOReadFallback");
         AtomicInteger directOpens = new AtomicInteger();
         FilterFileSystemProvider failing = new FilterFileSystemProvider("faildirect://", path.getFileSystem()) {
             @Override
             public FileChannel newFileChannel(Path p, Set<? extends OpenOption> options, FileAttribute<?>... attrs) throws IOException {
-                if (options.contains(AsyncDirectIOIndexInput.ExtendedOpenOption_DIRECT)) {
+                if (options.contains(DIRECT)) {
                     directOpens.incrementAndGet();
                     throw new FileSystemException(p.toString(), null, "Invalid argument");
                 }
@@ -868,7 +1067,6 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(failing.wrapPath(path)),
-                0,
                 () -> ON_DISK_VECTOR_FIELD
             )
         ) {
@@ -878,31 +1076,30 @@ public class FsDirectoryFactoryTests extends ESTestCase {
                     out.writeInt(i);
                 }
             }
-            try (IndexInput in = dir.openInput("_0.vec", IOContext.DEFAULT.withHints(DataAccessHint.RANDOM, NoReuseHint.INSTANCE, field))) {
-                assertEquals("the rescore read tried direct I/O", 1, directOpens.get());
+            IOContext mergeStream = IOContext.merge(new MergeInfo(1, 1L, false, -1))
+                .withHints(DataAccessHint.SEQUENTIAL, NoReuseHint.INSTANCE, field);
+            try (IndexInput in = dir.openInput("_0.vec", mergeStream)) {
+                assertEquals("the merge tried direct I/O", 1, directOpens.get());
                 in.seek(4L * 42);
                 assertEquals(42, in.readInt());
-                assertTrue(
-                    "a search that reuses the vectors reads them the same way",
-                    in.isEfficientFor(IOContext.DEFAULT.withHints(DataAccessHint.RANDOM, field))
-                );
+                assertTrue("the merge keeps reading through it", in.isEfficientFor(mergeStream));
             }
         }
     }
 
     /** One successful probe settles direct I/O support for the directory. */
     public void testHybridDirectoryDirectIOWriteProbesOnce() throws IOException {
-        assumeTrue("needs the direct open option to intercept", AsyncDirectIOIndexInput.ExtendedOpenOption_DIRECT != null);
+        assumeTrue("needs the direct open option to intercept", DIRECT != null);
         Path path = createTempDir("directIOWriteProbe");
         AtomicInteger directOpens = new AtomicInteger();
         // counts the direct opens and strips the option, so that a direct create "works" on any file system
         FilterFileSystemProvider counting = new FilterFileSystemProvider("countdirect://", path.getFileSystem()) {
             @Override
             public FileChannel newFileChannel(Path p, Set<? extends OpenOption> options, FileAttribute<?>... attrs) throws IOException {
-                if (options.contains(AsyncDirectIOIndexInput.ExtendedOpenOption_DIRECT)) {
+                if (options.contains(DIRECT)) {
                     directOpens.incrementAndGet();
                     Set<OpenOption> plain = new HashSet<>(options);
-                    plain.remove(AsyncDirectIOIndexInput.ExtendedOpenOption_DIRECT);
+                    plain.remove(DIRECT);
                     return super.newFileChannel(p, plain, attrs);
                 }
                 return super.newFileChannel(p, options, attrs);
@@ -913,7 +1110,6 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(root),
-                0,
                 () -> ON_DISK_VECTOR_FIELD
             )
         ) {
@@ -954,7 +1150,6 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             FsDirectoryFactory.HybridDirectory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,
                 new MMapDirectory(root),
-                0,
                 () -> ON_DISK_VECTOR_FIELD
             )
         ) {

@@ -19,7 +19,6 @@ import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.VectorSimilarityFunction;
-import org.apache.lucene.misc.store.DirectIODirectory;
 import org.apache.lucene.store.DataAccessHint;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterDirectory;
@@ -29,11 +28,15 @@ import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.store.MMapDirectory;
 import org.apache.lucene.store.NativeFSLockFactory;
+import org.apache.lucene.store.NoReuseHint;
+import org.apache.lucene.store.ReadAdvice;
 import org.apache.lucene.tests.util.TestUtil;
+import org.apache.lucene.util.Constants;
 import org.elasticsearch.index.codec.vectors.ES813FlatRWVectorFormat;
 import org.elasticsearch.index.codec.vectors.FieldKnnVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.es95.ES950DiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.es93.ES93FlatVectorFormat;
+import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.ElementType;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.BeforeClass;
@@ -42,6 +45,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -64,12 +68,7 @@ public class HybridDirectoryVectorMergeTests extends ESTestCase {
     public static void probeDirectIOSupport() throws IOException {
         Path path = createTempDir("directIOProbe");
         try (
-            Directory dir = new FsDirectoryFactory.AlwaysDirectIODirectory(
-                new MMapDirectory(path),
-                DirectIODirectory.DEFAULT_MERGE_BUFFER_SIZE,
-                DirectIODirectory.DEFAULT_MIN_BYTES_DIRECT,
-                0
-            );
+            Directory dir = new FsDirectoryFactory.AlwaysDirectIODirectory(new MMapDirectory(path));
             IndexOutput out = dir.createOutput("out", IOContext.DEFAULT)
         ) {
             out.writeString("test");
@@ -96,8 +95,8 @@ public class HybridDirectoryVectorMergeTests extends ESTestCase {
         assertVectorsSurviveADirectIOMerge(new ES813FlatRWVectorFormat(), false);
     }
 
-    /** Rescores use direct I/O with on_disk_rescore, merges with on_disk_merge, and brute-force reads never. */
-    public void testOnlyRescoresAndMergesUseDirectIO() throws IOException {
+    /** Merges use direct I/O with {@code on_disk_merge}, searches never do. */
+    public void testOnlyMergesUseDirectIO() throws IOException {
         assumeTrue("direct I/O", directIOSupported);
         assumeTrue("the vectors are opened again only when their mapping is advised", MMapDirectory.supportsMadvise());
         boolean onDiskRescore = randomBoolean();
@@ -107,7 +106,6 @@ public class HybridDirectoryVectorMergeTests extends ESTestCase {
                 new FsDirectoryFactory.HybridDirectory(
                     NativeFSLockFactory.INSTANCE,
                     shardMmap(createTempDir("directIO")),
-                    64,
                     () -> FsDirectoryFactoryTests.vectorField(onDiskRescore, onDiskMerge)
                 )
             );
@@ -124,8 +122,7 @@ public class HybridDirectoryVectorMergeTests extends ESTestCase {
             addSegment(writer, 64);
             addSegment(writer, 64);
             try (DirectoryReader reader = DirectoryReader.open(writer)) {
-                assertEquals("searches rescore with direct I/O: " + dir.directOpens, onDiskRescore, hasVecFile(dir.directOpens));
-                dir.directOpens.clear();
+                assertFalse("rescores do not use direct I/O: " + dir.directOpens, hasVecFile(dir.directOpens));
                 for (LeafReaderContext leaf : reader.leaves()) {
                     assertNotNull(leaf.reader().getFloatVectorValues(FIELD, DataAccessHint.SEQUENTIAL));
                 }
@@ -134,6 +131,39 @@ public class HybridDirectoryVectorMergeTests extends ESTestCase {
                 assertEquals("merges read with direct I/O: " + dir.directOpens, onDiskMerge, hasVecFile(dir.directOpens));
             }
         }
+    }
+
+    /** {@code on_disk_rescore} also applies within compound files. */
+    public void testOnDiskRescoreAppliesWithinCompoundFiles() throws IOException {
+        boolean onDiskRescore = randomBoolean();
+        MappingLookup mapping = FsDirectoryFactoryTests.vectorField(onDiskRescore, false);
+        Set<ReadAdvice> rescoreAdvice = ConcurrentHashMap.newKeySet();
+        var readAdvice = FsDirectoryFactory.getReadAdviceFunc(() -> mapping);
+        MMapDirectory mmap = new MMapDirectory(createTempDir("compound"));
+        mmap.setReadAdvice((name, context) -> {
+            Optional<ReadAdvice> advice = readAdvice.apply(name, context);
+            if (name.endsWith(".cfs")
+                && context.context() != IOContext.Context.MERGE
+                && context.hints().contains(new VectorFieldHint(FIELD))
+                && context.hints().contains(NoReuseHint.INSTANCE)
+                && context.hints().contains(DataAccessHint.RANDOM)) {
+                rescoreAdvice.add(advice.orElseThrow());
+            }
+            return advice;
+        });
+        KnnVectorsFormat format = new ES950DiskBBQVectorsFormat(64, ES950DiskBBQVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER);
+        IndexWriterConfig config = newConfig(new FieldKnnVectorsFormat(FIELD, format)).setUseCompoundFile(true);
+        config.getMergePolicy().setNoCFSRatio(1.0);
+        try (
+            Directory dir = new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmap, () -> mapping);
+            IndexWriter writer = new IndexWriter(dir, config)
+        ) {
+            addSegment(writer, 64);
+            try (DirectoryReader reader = DirectoryReader.open(writer)) {
+                assertNotNull(getOnlyLeafReader(reader).getFloatVectorValues(FIELD));
+            }
+        }
+        assertEquals(Set.of(onDiskRescore ? ReadAdvice.RANDOM : Constants.DEFAULT_READADVICE), rescoreAdvice);
     }
 
     private void assertVectorsSurviveADirectIOMerge(KnnVectorsFormat format) throws IOException {
@@ -147,7 +177,6 @@ public class HybridDirectoryVectorMergeTests extends ESTestCase {
                 new FsDirectoryFactory.HybridDirectory(
                     NativeFSLockFactory.INSTANCE,
                     shardMmap(createTempDir("directIOMerge")),
-                    64,
                     () -> FsDirectoryFactoryTests.vectorField(false, true)
                 )
             );

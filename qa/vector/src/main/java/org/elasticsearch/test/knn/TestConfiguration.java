@@ -22,6 +22,7 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfAutoCalibrationProfile;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskBBQVectorsFormat;
 import org.elasticsearch.index.mapper.vectors.DenseVectorAutoCalibrate;
+import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.test.knn.data.DatasetConfig;
 import org.elasticsearch.xcontent.ObjectParser;
@@ -303,7 +304,7 @@ public record TestConfiguration(
             new ParameterHelp("merge_workers", "int", "Number of merge worker threads for vector formats."),
             new ParameterHelp("writer_buffer_mb", "double", "Index writer RAM buffer size in MB."),
             new ParameterHelp("writer_buffer_docs", "int", "Max buffered docs before flush; -1 disables auto flush by docs."),
-            new ParameterHelp("on_disk_rescore", "boolean", "Search: enable on-disk rescore for search."),
+            new ParameterHelp("on_disk_rescore", "boolean", "Search: read raw vectors with random or sequential advice (default true)."),
             new ParameterHelp("on_disk_merge", "boolean", "GPU HNSW bbq: read the source raw vectors with direct I/O on merge."),
             new ParameterHelp("precondition", "boolean", "IVF: apply preconditioning prior to indexing."),
             new ParameterHelp("preconditioning_block_dims", "int", "IVF: block dimensions used for preconditioning."),
@@ -483,7 +484,7 @@ public record TestConfiguration(
         private List<Long> seed = List.of(1751900822751L);
         private KnnIndexTester.MergePolicyType mergePolicy = null;
         private double writerBufferSizeInMb = DEFAULT_WRITER_BUFFER_MB;
-        private boolean onDiskRescore = false;
+        private boolean onDiskRescore = DenseVectorFieldMapper.DEFAULT_ON_DISK_RESCORE;
         private boolean onDiskMerge = false;
         private boolean doPrecondition = false;
         private int preconditioningBlockDims = 64;

@@ -135,7 +135,7 @@ public class DenseVectorFieldMapperTestUtils {
                 ES940DiskBBQVectorsFormat.DEFAULT_VECTORS_PER_CLUSTER,
                 -1,
                 0d,
-                false,
+                DenseVectorFieldMapper.DEFAULT_ON_DISK_RESCORE,
                 new DenseVectorFieldMapper.RescoreVector(DEFAULT_OVERSAMPLE),
                 indexVersionCreated,
                 false,
@@ -151,7 +151,7 @@ public class DenseVectorFieldMapperTestUtils {
             return new DenseVectorFieldMapper.BBQHnswIndexOptions(
                 Lucene99HnswVectorsFormat.DEFAULT_MAX_CONN,
                 Lucene99HnswVectorsFormat.DEFAULT_BEAM_WIDTH,
-                false,
+                DenseVectorFieldMapper.DEFAULT_ON_DISK_RESCORE,
                 new DenseVectorFieldMapper.RescoreVector(DEFAULT_OVERSAMPLE),
                 -1,
                 false
@@ -161,7 +161,7 @@ public class DenseVectorFieldMapperTestUtils {
             return new DenseVectorFieldMapper.Int8HnswIndexOptions(
                 Lucene99HnswVectorsFormat.DEFAULT_MAX_CONN,
                 Lucene99HnswVectorsFormat.DEFAULT_BEAM_WIDTH,
-                false,
+                DenseVectorFieldMapper.DEFAULT_ON_DISK_RESCORE,
                 null,
                 -1,
                 false

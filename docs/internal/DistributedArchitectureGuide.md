@@ -1569,8 +1569,8 @@ selectable via the
   to a [MMapDirectory](https://lucene.apache.org/core/10_3_2/core/org/apache/lucene/store/MMapDirectory.html) for
   performance-sensitive file types (postings, term vectors index, norms, vectors, etc.)
   and [NIOFSDirectory](https://lucene.apache.org/core/10_3_2/core/org/apache/lucene/store/NIOFSDirectory.html) for files
-  where sequential access is preferred (e.g. stored fields). Direct I/O is also enabled for vector index files when
-  supported by the OS. The `HybridDirectory` selects between mmap and NIO on a per-file basis
+  where sequential access is preferred (e.g. stored fields). Merges can also use direct I/O for raw
+  vectors when `on_disk_merge` is set. The `HybridDirectory` selects between mmap and NIO on a per-file basis
   by [checking](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/index/store/FsDirectoryFactory.java#L252)
   the file's Lucene extension and I/O context.
 - `mmapfs`: uses `MMapDirectory` for all files.

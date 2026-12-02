@@ -1502,21 +1502,17 @@ public class EsqlSession {
     }
 
     /**
-     * Records the names of the datasets a query reads, and of their data sources, for the query log. Called once the datasets are
-     * resolved, and so before analysis, so that a query that fails later in planning still has what it named.
+     * Records the names of the datasets a query resolved, and of their data sources, for the query log. Called once the datasets are
+     * resolved, and so before analysis, so that a query that fails later in planning still has them.
      */
     static void recordDatasetNames(LogicalPlan plan, ProjectMetadata projectMetadata, EsqlExecutionInfo executionInfo) {
         plan.forEachDown(UnresolvedExternalRelation.class, relation -> {
             String name = relation.datasetName();
             // null for a relation that was not resolved from a dataset
             if (name != null) {
-                recordDatasetName(name, projectMetadata, executionInfo);
+                executionInfo.addDataset(name, DatasetMetadata.get(projectMetadata).get(name).dataSource().getName());
             }
         });
-    }
-
-    private static void recordDatasetName(String name, ProjectMetadata projectMetadata, EsqlExecutionInfo executionInfo) {
-        executionInfo.addDataset(name, DatasetMetadata.get(projectMetadata).get(name).dataSource().getName());
     }
 
     static void collectPinnedReads(ExternalRelation relation, boolean dropRowCount, Map<String, PinnedColumns> into) {
@@ -2254,7 +2250,7 @@ public class EsqlSession {
             configuration.pragmas(),
             flags,
             planningCpu.meteredCpu(
-                recordClosedRefusal(logicalPlanListener, projectMetadata, executionInfo).delegateFailureAndWrap((delegate, rewritten) -> {
+                markExternalSourceOnClosedRefusal(logicalPlanListener, executionInfo).delegateFailureAndWrap((delegate, rewritten) -> {
                     datasetResolutionProfile.stop();
                     recordDatasetNames(rewritten, projectMetadata, executionInfo);
                     // Once per query: index resolution may be retried without the filter, but the destination does not change.
@@ -2288,22 +2284,14 @@ public class EsqlSession {
 
     /**
      * A query refused because the dataset it names is closed fails in dataset resolution, before the analyzed plan could flag it as
-     * an external-source query. Flag it here, or its failure would be recorded nowhere, not even under the {@code closed} category,
-     * and record the dataset for the query log.
+     * an external-source query. Flag it here, or its failure would be recorded nowhere, not even under the {@code closed} category.
      */
-    static <T> ActionListener<T> recordClosedRefusal(
-        ActionListener<T> listener,
-        ProjectMetadata projectMetadata,
-        EsqlExecutionInfo executionInfo
-    ) {
+    static <T> ActionListener<T> markExternalSourceOnClosedRefusal(ActionListener<T> listener, EsqlExecutionInfo executionInfo) {
         // delegateResponse only intercepts failures. ActionListener.wrap would also catch an exception thrown by the response
         // handler, which here is the whole analysis pipeline, and complete the listener a second time with it.
         return listener.delegateResponse((l, e) -> {
             if (DatasetClosedException.isClosedRefusal(e)) {
                 executionInfo.markExternalSource();
-            }
-            if (e instanceof DatasetClosedException closed) {
-                recordDatasetName(closed.dataset(), projectMetadata, executionInfo);
             }
             l.onFailure(e);
         });

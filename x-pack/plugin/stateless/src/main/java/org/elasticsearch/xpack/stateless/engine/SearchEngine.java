@@ -138,6 +138,11 @@ public class SearchEngine extends Engine {
     private volatile PrimaryTermAndGeneration currentPrimaryTermGeneration;
     private volatile long maxSequenceNumber = SequenceNumbers.NO_OPS_PERFORMED;
     private volatile long processedLocalCheckpoint = SequenceNumbers.NO_OPS_PERFORMED;
+    /**
+     * Time of the last search on this node's relative clock ({@link ThreadPool#relativeTimeInMillis()}), which is what the search idle
+     * time is measured against, or {@link #NO_SEARCHER_ACQUIRED}. It is meaningless on other nodes, see
+     * {@link #getLastSearcherAcquiredTime()} for the form that is shared with them.
+     */
     private volatile long lastSearcherAcquiredTime = NO_SEARCHER_ACQUIRED;
 
     // Guarded by the openReaders monitor
@@ -1188,6 +1193,15 @@ public class SearchEngine extends Engine {
             : engineConfig.getThreadPool().relativeTimeInMillis() - acquired;
     }
 
+    /**
+     * Returns the time of the last search on this shard copy as an absolute timestamp in milliseconds since the epoch, or 0 if no search
+     * has happened yet.
+     * <p>
+     * This is deliberately not what is stored in {@link #lastSearcherAcquiredTime}, which is a time on this node's relative clock that no
+     * other node can interpret. The wall-clock time is the only form in which the time of the last search can be shared with the other
+     * copies of the shard. It is never negative, because negative values are reserved for the markers in
+     * {@code TransportFetchSearchShardInformationAction.Response}.
+     */
     public long getLastSearcherAcquiredTime() {
         final long acquired = lastSearcherAcquiredTime;
         if (acquired == NO_SEARCHER_ACQUIRED) {
@@ -1199,6 +1213,12 @@ public class SearchEngine extends Engine {
         return Math.max(0L, threadPool.absoluteTimeInMillis() - ageMillis);
     }
 
+    /**
+     * Records that a search happened at {@code epochMillis}, an absolute timestamp in milliseconds since the epoch as returned by
+     * {@link #getLastSearcherAcquiredTime()}, typically on another copy of this shard, unless a more recent search is already known. It
+     * is converted to this node's relative clock. Values {@code <= 0} mean that no search has happened and are ignored, and a time in the
+     * future, e.g. due to clock skew between nodes, counts as a search that has just happened.
+     */
     public void setLastSearcherAcquiredTime(long epochMillis) {
         if (epochMillis <= 0) {
             return;

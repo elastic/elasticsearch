@@ -36,7 +36,10 @@ import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher;
+import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSettings;
+import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.engine.SearchEngine;
+import org.elasticsearch.xpack.stateless.engine.SearchEngineTestUtils;
 import org.hamcrest.Matcher;
 
 import java.util.ArrayList;
@@ -151,6 +154,52 @@ public class SearchShardInformationIndexListenerIT extends AbstractStatelessPlug
         assertBusy(() -> { assertPrefetchedBytesOnNode(secondNode, shardId, greaterThan(0L)); }, 10, TimeUnit.SECONDS);
     }
 
+    public void testSearchIdleSourceDoesNotRestartPrefetchingWhenAddingReplica() throws Exception {
+        startMasterAndIndexNode();
+        startSearchNode();
+        String indexName = "my-index";
+
+        // a dynamic setting, so that the other tests of this class are not affected
+        final TimeValue searchIdleTime = TimeValue.timeValueSeconds(2);
+        updateClusterSettings(
+            Settings.builder().put(SearchCommitPrefetcherDynamicSettings.PREFETCH_SEARCH_IDLE_TIME_SETTING.getKey(), searchIdleTime)
+        );
+
+        indexRandomDocs(indexName, 100);
+
+        IndexShard searchShard = findSearchShard(indexName);
+        final long lastAcquiredTime = searchShard.tryWithEngineOrNull(e -> ((SearchEngine) e).getLastSearcherAcquiredTime());
+        // let the source become search idle, with some margin for the cached clocks
+        final long idleMarginMillis = TimeValue.timeValueSeconds(1).millis();
+        assertBusy(
+            () -> assertThat(System.currentTimeMillis() - lastAcquiredTime, greaterThan(searchIdleTime.millis() + idleMarginMillis))
+        );
+
+        String secondNode = startSearchNode();
+        setReplicaCount(2, indexName);
+        waitForRelocation(ClusterHealthStatus.GREEN);
+        ShardId shardId = new ShardId(resolveIndex(indexName), 0);
+
+        // the destination took over the time of the last search of the source, rather than the time of the recovery ...
+        assertBusy(() -> assertSearchShardOnNode(secondNode, shardId, lastAcquiredTime));
+        SearchEngine destination = getSearchEngineOnNode(secondNode, shardId);
+        assertThat(System.currentTimeMillis() - destination.getLastSearcherAcquiredTime(), greaterThan(searchIdleTime.millis()));
+
+        // adding more docs, still search idle and does not prefetch new commits
+        indexDocs(indexName, 2_000);
+        refresh(indexName);
+        flush(indexName);
+        final PrimaryTermAndGeneration latestCommit = getIndexingShardTermAndGeneration(indexName, 0);
+
+        assertBusy(
+            () -> assertThat(
+                SearchEngineTestUtils.getCurrentPrimaryTermAndGeneration(destination).compareTo(latestCommit),
+                greaterThanOrEqualTo(0)
+            )
+        );
+        assertThat(destination.getTotalPrefetchedBytes(), equalTo(0L));
+    }
+
     public void testLastSearcherSetForLatestDatastream() throws ExecutionException, InterruptedException {
         long testStartTime = System.currentTimeMillis();
         startMasterAndIndexNode();
@@ -209,6 +258,15 @@ public class SearchShardInformationIndexListenerIT extends AbstractStatelessPlug
 
         long prefetchedBytes = shard.tryWithEngineOrNull(e -> ((SearchEngine) e).getTotalPrefetchedBytes());
         assertThat(prefetchedBytes, matcher);
+    }
+
+    private SearchEngine getSearchEngineOnNode(String nodeId, ShardId shardId) {
+        IndicesService indicesService = internalCluster().getInstance(IndicesService.class, nodeId);
+        IndexService indexService = indicesService.indexService(shardId.getIndex());
+        assertThat(indexService, notNullValue());
+        IndexShard shard = indexService.getShardOrNull(shardId.id());
+        assertThat(shard, notNullValue());
+        return getShardEngine(shard, SearchEngine.class);
     }
 
     private void assertSearchShardOnNode(String nodeId, ShardId shardId, long expectedLastAcquiredTime) {

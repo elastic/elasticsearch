@@ -120,6 +120,8 @@ class StatelessIndexNodeLifecycleListener implements IndexEventListener {
             // This cannot race with a concurrent shard close trying to unregister and leaking the registration. Every
             // IndexShard#preRecovery caller holds its own store ref until recovery completes, so onStoreClosed, which
             // unregisters the shard, cannot run before this registration.
+            // It cannot race with the store close of a prior copy of the shard on this node either. That copy's
+            // onStoreClosed unregisters before its store releases the shard lock, which this copy needed to be created.
             assert indexShard.store().hasReferences() : indexShard.shardId();
             localTranslogReplicator.register(
                 indexShard.shardId(),

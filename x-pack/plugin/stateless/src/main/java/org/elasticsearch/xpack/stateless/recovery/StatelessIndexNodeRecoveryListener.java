@@ -368,7 +368,6 @@ public class StatelessIndexNodeRecoveryListener extends AbstractStatelessRecover
                     snapshotsCommitService.getExtraReferenceConsumers(indexShard.shardId())
                 );
             }
-
             statelessCommitService.addConsumerForNewUploadedBcc(indexShard.shardId(), info -> {
                 Set<String> uploadedFiles = info.uploadedBcc()
                     .compoundCommits()

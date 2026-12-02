@@ -52,6 +52,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
 import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
@@ -74,6 +75,7 @@ import java.util.OptionalLong;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.alias;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.equalsOf;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.greaterThanOf;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.lessThanOrEqualOf;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.of;
@@ -715,49 +717,41 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
     }
 
     /**
-     * Request-filter shape: {@code FilterExec(mv_in_range)} stays as a RECHECK remainder while the
-     * same expression is in {@code pushedExpressions}. Covering splits with
-     * {@code valueCount == rowCount} fold COUNT/MIN/MAX. Without {@code value_count} the classifier
-     * stays AMBIGUOUS — today's Parquet footer — and the aggregate is not replaced.
+     * Stage 1 refuses hybrid fold: a MATCH interior plus an AMBIGUOUS edge must keep
+     * {@code AggregateExec}. Hybrid (fold MATCH from metadata, scan the rest) would
+     * replace this with {@code LocalSourceExec}. These fixtures are the follow-up gate.
      */
-    public void testMinMaxCountFoldsThroughRecheckPushedMvInRange() {
-        SplitStats split1 = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
-        SplitStats split2 = buildSplitStatsWithMinMax("age", 60, 80, 500L, 0L);
-        Expression filter = new MvInRange(Source.EMPTY, AGE, of(20), of(90));
-        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), split1, split2).withPushedFilterAndExpressions(
-            "opaque-recheck-range",
-            List.of(filter)
-        );
-        var agg = aggregateExec(
-            new FilterExec(Source.EMPTY, ext, filter),
-            alias("mn", new Min(Source.EMPTY, AGE)),
-            alias("mx", new Max(Source.EMPTY, AGE)),
-            countStarAlias()
-        );
-
-        LocalSourceExec local = as(applyRule(agg), LocalSourceExec.class);
-        Page page = local.supplier().get();
-        assertEquals(30, as(page.getBlock(0), IntBlock.class).getInt(0));
-        assertEquals(80, as(page.getBlock(1), IntBlock.class).getInt(0));
-        assertEquals(1000L, as(page.getBlock(2), LongBlock.class).getLong(0));
+    public void testDoesNotHybridFoldMatchPlusAmbiguousRange() {
+        SplitStats match = buildSplitStatsWithMinMax("age", 30, 50, 500L, 0L);
+        SplitStats ambiguous = buildSplitStatsWithMinMax("age", 10, 80, 500L, 0L);
+        assertDoesNotHybridFold(greaterThanOf(AGE, of(20)), match, ambiguous);
+        assertDoesNotHybridFold(new MvInRange(Source.EMPTY, AGE, of(20), of(90)), match, ambiguous);
     }
 
-    public void testMinMaxCountDoesNotFoldMvInRangeWithoutValueCount() {
-        SplitStats split1 = buildSplitStatsWithMinMaxNoValueCount("age", 30, 50, 500L, 0L);
-        SplitStats split2 = buildSplitStatsWithMinMaxNoValueCount("age", 60, 80, 500L, 0L);
-        Expression filter = new MvInRange(Source.EMPTY, AGE, of(20), of(90));
-        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), split1, split2).withPushedFilterAndExpressions(
-            "opaque-recheck-range",
-            List.of(filter)
-        );
-        var agg = aggregateExec(
-            new FilterExec(Source.EMPTY, ext, filter),
-            alias("mn", new Min(Source.EMPTY, AGE)),
-            alias("mx", new Max(Source.EMPTY, AGE)),
-            countStarAlias()
-        );
+    public void testDoesNotHybridFoldMatchPlusAmbiguousEquals() {
+        SplitStats match = buildSplitStatsWithMinMax("age", 42, 42, 100L, 0L);
+        SplitStats ambiguous = buildSplitStatsWithMinMax("age", 1, 100, 100L, 0L);
+        assertDoesNotHybridFold(equalsOf(AGE, of(42)), match, ambiguous);
+        assertDoesNotHybridFold(new In(Source.EMPTY, AGE, List.of(of(42), of(99))), match, ambiguous);
+    }
 
-        as(applyRule(agg), AggregateExec.class);
+    public void testDoesNotHybridFoldMatchPlusAmbiguousIsNotNull() {
+        SplitStats match = buildSplitStatsWithMinMax("age", 30, 50, 100L, 0L);
+        SplitStats ambiguous = buildSplitStatsWithMinMax("age", 30, 50, 100L, 10L);
+        assertDoesNotHybridFold(new IsNotNull(Source.EMPTY, AGE), match, ambiguous);
+    }
+
+    public void testEqualsAndInFoldWhenEverySplitIsConstantMatch() {
+        SplitStats a = buildSplitStatsWithMinMax("age", 42, 42, 100L, 0L);
+        SplitStats b = buildSplitStatsWithMinMax("age", 42, 42, 50L, 0L);
+        assertMinMaxCountFolded(equalsOf(AGE, of(42)), a, b, 42, 42, 150L);
+        assertMinMaxCountFolded(new In(Source.EMPTY, AGE, List.of(of(42), of(99))), a, b, 42, 42, 150L);
+    }
+
+    public void testIsNotNullFoldsWhenEverySplitHasZeroNulls() {
+        SplitStats a = buildSplitStatsWithMinMax("age", 30, 50, 100L, 0L);
+        SplitStats b = buildSplitStatsWithMinMax("age", 60, 80, 50L, 0L);
+        assertMinMaxCountFolded(new IsNotNull(Source.EMPTY, AGE), a, b, 30, 80, 150L);
     }
 
     public void testCountFoldsThroughMixedRecheckWithRewrittenPushedBound() {
@@ -879,6 +873,39 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
 
     // --- helpers ---
 
+    private static void assertDoesNotHybridFold(Expression filter, SplitStats match, SplitStats ambiguous) {
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), match, ambiguous);
+        var agg = aggregateExec(
+            new FilterExec(Source.EMPTY, ext, filter),
+            alias("mn", new Min(Source.EMPTY, AGE)),
+            alias("mx", new Max(Source.EMPTY, AGE)),
+            countStarAlias()
+        );
+        as(applyRule(agg), AggregateExec.class);
+    }
+
+    private static void assertMinMaxCountFolded(
+        Expression filter,
+        SplitStats first,
+        SplitStats second,
+        int expectedMin,
+        int expectedMax,
+        long expectedCount
+    ) {
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), first, second);
+        var agg = aggregateExec(
+            new FilterExec(Source.EMPTY, ext, filter),
+            alias("mn", new Min(Source.EMPTY, AGE)),
+            alias("mx", new Max(Source.EMPTY, AGE)),
+            countStarAlias()
+        );
+        LocalSourceExec local = as(applyRule(agg), LocalSourceExec.class);
+        Page page = local.supplier().get();
+        assertEquals(expectedMin, as(page.getBlock(0), IntBlock.class).getInt(0));
+        assertEquals(expectedMax, as(page.getBlock(1), IntBlock.class).getInt(0));
+        assertEquals(expectedCount, as(page.getBlock(2), LongBlock.class).getLong(0));
+    }
+
     @SafeVarargs
     @SuppressWarnings("varargs")
     private static ExternalSourceExec externalSourceWithSplits(Map<String, Object> sourceMetadata, SplitStats... perSplitStats) {
@@ -976,17 +1003,6 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         return builder.build();
     }
 
-    /** Same as {@link #buildSplitStatsWithMinMax} but omits {@code value_count} — today's Parquet footer. */
-    private static SplitStats buildSplitStatsWithMinMaxNoValueCount(String colName, Object min, Object max, long rowCount, long nullCount) {
-        SplitStats.Builder builder = new SplitStats.Builder();
-        builder.rowCount(rowCount);
-        int col = builder.addColumn(colName);
-        builder.nullCount(col, nullCount);
-        builder.min(col, min);
-        builder.max(col, max);
-        return builder.build();
-    }
-
     private static SplitStats buildSplitStats(Long rowCount, String colName, Long nullCount, Long sizeBytes) {
         SplitStats.Builder builder = new SplitStats.Builder();
         if (rowCount != null) {
@@ -1064,6 +1080,9 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
                 }
                 // Request-filter ranges become mv_in_range; real Parquet RECHECKs that too.
                 if (expr instanceof MvInRange) {
+                    return Pushability.RECHECK;
+                }
+                if (expr instanceof In || expr instanceof IsNull || expr instanceof IsNotNull) {
                     return Pushability.RECHECK;
                 }
                 return Pushability.NO;

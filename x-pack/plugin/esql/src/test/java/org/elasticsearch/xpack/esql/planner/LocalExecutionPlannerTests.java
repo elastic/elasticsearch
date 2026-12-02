@@ -885,6 +885,30 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(LocalExecutionPlanner.externalReaderRowBytes(sampled.withSplits(List.of(coalesced))), equalTo(5_000L));
     }
 
+    /** An unmeasured sibling's sample fallback never lowers the width a measured leaf shows. */
+    public void testExternalReaderRowBytesUnmeasuredLeafFallbackDoesNotLowerMeasuredWidth() {
+        List<Attribute> output = List.of(new ReferenceAttribute(Source.EMPTY, null, "message", DataType.KEYWORD));
+        ExternalSplit wide = fileSplitWithColumnBytes("s3://b/wide.parquet", 100, 80_000);
+        ExternalSplit unmeasured = new FileSplit("file", StoragePath.of("s3://b/unknown.parquet"), 0, 100, ".parquet", Map.of(), Map.of());
+        // A 100-byte sample row, below the measured 800 bytes per row.
+        Map<String, Object> sample = Map.of(SourceMetadata.SAMPLE_BYTES_KEY, 1_000L, SourceMetadata.SAMPLE_ROWS_KEY, 10);
+        ExternalSourceExec exec = new ExternalSourceExec(Source.EMPTY, "s3://b/*.parquet", "file", output, Map.of(), sample, null);
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(exec.withSplits(List.of(wide, unmeasured))), equalTo(800L));
+    }
+
+    /** A mix of measured and unmeasured leaves with no sample leaves the width unknown, and a wider sample raises it. */
+    public void testExternalReaderRowBytesMixedLeavesWithoutSampleOrWithWiderSample() {
+        List<Attribute> output = List.of(new ReferenceAttribute(Source.EMPTY, null, "message", DataType.KEYWORD));
+        ExternalSplit measured = fileSplitWithColumnBytes("s3://b/known.parquet", 100, 8_000);
+        ExternalSplit unmeasured = new FileSplit("file", StoragePath.of("s3://b/unknown.parquet"), 0, 100, ".parquet", Map.of(), Map.of());
+        ExternalSourceExec none = new ExternalSourceExec(Source.EMPTY, "s3://b/*.parquet", "file", output, Map.of(), Map.of(), null);
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(none.withSplits(List.of(measured, unmeasured))), nullValue());
+
+        Map<String, Object> sample = Map.of(SourceMetadata.SAMPLE_BYTES_KEY, 20_000L, SourceMetadata.SAMPLE_ROWS_KEY, 10);
+        ExternalSourceExec wider = new ExternalSourceExec(Source.EMPTY, "s3://b/*.parquet", "file", output, Map.of(), sample, null);
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(wider.withSplits(List.of(measured, unmeasured))), equalTo(2_000L));
+    }
+
     private static ExternalSplit fileSplitWithColumnBytes(String path, long rows, long columnBytes) {
         SplitStats.Builder builder = new SplitStats.Builder().rowCount(rows);
         builder.addColumn("message", 0, null, null, columnBytes);

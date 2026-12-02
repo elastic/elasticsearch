@@ -5432,8 +5432,18 @@ public class CsvFormatReader implements SegmentableFormatReader {
             if (batchScratchUsed > batchScratchBytes) {
                 // Reserve in chunks so a narrow row does not reach the breaker (and its parent check) on its own, while a
                 // batch that outgrows the breaker still fails within one chunk of the limit.
-                long reserve = Math.max(SCRATCH_RESERVE_CHUNK_BYTES, batchScratchUsed - batchScratchBytes);
-                blockFactory.breaker().addEstimateBytesAndMaybeBreak(reserve, "csv_batch_rows");
+                long needed = batchScratchUsed - batchScratchBytes;
+                long reserve = Math.max(SCRATCH_RESERVE_CHUNK_BYTES, needed);
+                try {
+                    blockFactory.breaker().addEstimateBytesAndMaybeBreak(reserve, "csv_batch_rows");
+                } catch (CircuitBreakingException e) {
+                    if (reserve == needed) {
+                        throw e;
+                    }
+                    // Near the limit the chunk's slack must not reject a batch whose rows fit: reserve just what they need.
+                    reserve = needed;
+                    blockFactory.breaker().addEstimateBytesAndMaybeBreak(reserve, "csv_batch_rows");
+                }
                 batchScratchBytes += reserve;
             }
         }

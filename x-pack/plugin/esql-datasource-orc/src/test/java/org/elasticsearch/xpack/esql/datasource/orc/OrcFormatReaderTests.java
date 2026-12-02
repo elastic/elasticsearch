@@ -99,7 +99,6 @@ import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
-import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
@@ -272,7 +271,6 @@ public class OrcFormatReaderTests extends ESTestCase {
             children += OrcFormatReader.estimateRowBatchBytesPerRow(child);
         }
         assertEquals(9L + 10L + 34L, children);
-        assertEquals(4L + 9L + 10L + 34L - 4L, children);
     }
 
     /**
@@ -295,12 +293,14 @@ public class OrcFormatReaderTests extends ESTestCase {
         long expected = batchSize * 39L;
 
         long[] used = new long[1];
-        long[] peak = new long[1];
+        long[] rowBatchCharge = new long[1];
         NoopCircuitBreaker tracking = new NoopCircuitBreaker(CircuitBreaker.REQUEST) {
             @Override
             public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
                 used[0] += bytes;
-                peak[0] = Math.max(peak[0], used[0]);
+                if ("orc_row_batch".equals(label)) {
+                    rowBatchCharge[0] += bytes;
+                }
             }
 
             @Override
@@ -314,7 +314,7 @@ public class OrcFormatReaderTests extends ESTestCase {
                 iterator.next().releaseBlocks();
             }
         }
-        assertThat(peak[0], greaterThanOrEqualTo(expected));
+        assertEquals(expected, rowBatchCharge[0]);
         assertEquals(0L, used[0]);
 
         NoopCircuitBreaker limited = new NoopCircuitBreaker(CircuitBreaker.REQUEST) {

@@ -958,6 +958,33 @@ public class CsvFormatReaderTests extends ESTestCase {
         assertEquals(0, breaker.getUsed());
     }
 
+    /** A chunk reservation the breaker rejects falls back to the bytes the rows need, so a batch that fits is not rejected. */
+    public void testBatchScratchReservationFallsBackToExactBytesNearLimit() throws Exception {
+        LabelTrackingBreaker breaker = new LabelTrackingBreaker() {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (bytes > 20_000) {
+                    throw new CircuitBreakingException("over limit", bytes, 20_000, CircuitBreaker.Durability.TRANSIENT);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        CsvFormatReader reader = new CsvFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build())
+            .withDirectBlockEnabled(false);
+        FormatReadContext ctx = FormatReadContext.builder().firstSplit(true).lastSplit(true).recordAligned(true).batchSize(100).build();
+        int read = 0;
+        try (CloseableIterator<Page> it = reader.read(createStorageObject(paddedCsv(100, -1)), ctx)) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                read += page.getPositionCount();
+                page.releaseBlocks();
+            }
+        }
+        assertEquals(100, read);
+        assertThat(breaker.labels, Matchers.hasItem("csv_batch_rows"));
+        assertEquals(0, breaker.getUsed());
+    }
+
     /**
      * The direct path's reused keyword buffers are charged as they grow, and released when the iterator closes.
      */

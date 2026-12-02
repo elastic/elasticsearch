@@ -3029,14 +3029,14 @@ public class LocalExecutionPlanner {
     static Long externalReaderRowBytes(ExternalSourceExec exec) {
         List<SplitStats> stats = new ArrayList<>();
         boolean allLeavesMeasured = collectLeafSplitStats(exec.splits(), stats);
-        SplitStats listing = exec.sourceMetadataStats();
-        if (allLeavesMeasured == false) {
-            // Some leaf has no statistics, so the measured ones must not stand for it: fall back to the listing's, or, with
-            // none, to the sample width, rather than let one narrow measured leaf size a wide unmeasured sibling.
-            stats.clear();
-        }
-        if (stats.isEmpty() && listing != null) {
-            stats.add(listing);
+        // Only a mix matters: with no measured leaf at all there is nothing for the fallback to lower.
+        boolean mixedLeaves = allLeavesMeasured == false && stats.isEmpty() == false;
+        if (allLeavesMeasured == false || stats.isEmpty()) {
+            // The listing's statistics stand in for leaves that have none (or for all of them when there are no splits).
+            SplitStats listing = exec.sourceMetadataStats();
+            if (listing != null) {
+                stats.add(listing);
+            }
         }
         Set<String> constantColumns = new HashSet<>(exec.partitionColumnNames());
         constantColumns.addAll(ExternalMetadataColumns.metadataNames(exec.output()));
@@ -3054,7 +3054,7 @@ public class LocalExecutionPlanner {
         long sampleBytes = declared ? 0 : longValue(sourceMetadata, SourceMetadata.SAMPLE_BYTES_KEY);
         long sampleRows = declared ? 0 : longValue(sourceMetadata, SourceMetadata.SAMPLE_ROWS_KEY);
         ExternalSchema schema = exec.unifiedSchema();
-        return externalReaderRowBytes(columns, stats, renames, sampleBytes, sampleRows, schema == null ? 0 : schema.size());
+        return externalReaderRowBytes(columns, stats, renames, sampleBytes, sampleRows, schema == null ? 0 : schema.size(), mixedLeaves);
     }
 
     static Long externalReaderRowBytes(
@@ -3065,6 +3065,45 @@ public class LocalExecutionPlanner {
         long sampleRows
     ) {
         return externalReaderRowBytes(columns, stats, renames, sampleBytes, sampleRows, 0);
+    }
+
+    static Long externalReaderRowBytes(
+        List<Attribute> columns,
+        List<? extends SplitStats> stats,
+        Map<String, String> renames,
+        long sampleBytes,
+        long sampleRows,
+        int schemaColumns
+    ) {
+        return externalReaderRowBytes(columns, stats, renames, sampleBytes, sampleRows, schemaColumns, false);
+    }
+
+    /**
+     * As {@link #measuredRowBytes} with {@code unmeasuredLeaves} set when some leaf split has no statistics. Those leaves
+     * are covered by the sample's whole-row width, and that fallback never lowers what the measured leaves show, so an
+     * unmeasured sibling cannot make a known wide split look narrow. With no sample the width stays unknown.
+     */
+    @Nullable
+    static Long externalReaderRowBytes(
+        List<Attribute> columns,
+        List<? extends SplitStats> stats,
+        Map<String, String> renames,
+        long sampleBytes,
+        long sampleRows,
+        int schemaColumns,
+        boolean unmeasuredLeaves
+    ) {
+        Long measured = measuredRowBytes(columns, stats, renames, sampleBytes, sampleRows, schemaColumns);
+        if (unmeasuredLeaves == false) {
+            return measured;
+        }
+        if (sampleBytes <= 0 || sampleRows <= 0) {
+            // Nothing measures the unmeasured leaves, so a measured width cannot stand for them: unknown, which sizes
+            // pages conservatively.
+            return null;
+        }
+        long fallback = Math.ceilDiv(sampleBytes, sampleRows);
+        return measured == null ? fallback : Math.max(measured, fallback);
     }
 
     /**
@@ -3106,7 +3145,7 @@ public class LocalExecutionPlanner {
      * </ol>
      */
     @Nullable
-    static Long externalReaderRowBytes(
+    private static Long measuredRowBytes(
         List<Attribute> columns,
         List<? extends SplitStats> stats,
         Map<String, String> renames,

@@ -163,6 +163,7 @@ u1         | d
 
 // Rule 1 and 5: the key of one index and the keyword field of another are one child, without a rename too
 keysFromFromAreAUnionWithMappedFields
+skip_flattened_rewrite: keyword_also_a_flattened_key
 required_capability: map_value_reads
 
 FROM flattened_paths_mapped, flattened_paths_keyword
@@ -179,6 +180,7 @@ k1         | k
 
 // A union is one FROM: a sibling has the column [attributes.host], and the subquery has the map, so it answers with the child
 keysOfAMapThatASubqueryKeptWithoutItsChildren
+skip_flattened_rewrite: keyword_also_a_flattened_key
 required_capability: map_value_reads
 required_capability: subquery_in_from_command
 
@@ -197,6 +199,7 @@ k1         | k
 // A union asks every branch for a column that one of its branches has: the main index has attributes.host, and the subquery, whose
 // wildcard lets the name through, answers with its key
 keysOfAMapThatASubqueryKeptOpen
+skip_flattened_rewrite: keyword_also_a_flattened_key
 required_capability: map_value_reads
 required_capability: subquery_in_from_command
 

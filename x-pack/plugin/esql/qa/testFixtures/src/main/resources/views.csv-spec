@@ -4228,6 +4228,7 @@ f2         | c
 // Rule 1 and 5: in a union every branch provides the child. The index maps [attributes.host] as a keyword; the view only outputs
 // the map, and provides the child by reading the key at its boundary.
 keysOfAMapInAUnionOfAViewAndAnIndex
+skip_flattened_rewrite: keyword_also_a_flattened_key
 required_capability: map_value_reads
 required_capability: views_with_branching
 required_capability: views_crud_as_index_actions
@@ -4262,6 +4263,7 @@ c:long
 // The index answers [attributes.host] with what the shard has, the view with the key of the map it outputs. The rename of the map
 // does not change that.
 childOfAViewAndAnIndexAfterARename
+skip_flattened_rewrite: keyword_also_a_flattened_key
 required_capability: flattened_keys
 required_capability: map_value_reads
 required_capability: views_with_branching

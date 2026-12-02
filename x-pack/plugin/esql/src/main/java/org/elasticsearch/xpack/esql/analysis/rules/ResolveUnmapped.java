@@ -532,6 +532,18 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             }
             return map != null;
         });
+        if (plan instanceof Eval eval) {
+            // In EVAL a = attrs, h = a.host the second field reads from the [a] of the first: the fields of one EVAL work like a
+            // chain of EVALs. ResolveMapValueReads splits the EVAL, and then the name has its map in scope.
+            List<Attribute> withOwnFields = new ArrayList<>(scope);
+            for (Alias field : eval.fields()) {
+                if (field.resolved()) {
+                    withOwnFields.removeIf(a -> a.name().equals(field.name()));
+                    withOwnFields.add(field.toAttribute());
+                }
+            }
+            unresolved.removeIf(ua -> ResolveMapValueReads.mapColumn(ua, withOwnFields) != null);
+        }
         LogicalPlan transformed = plan;
         for (Map.Entry<UnresolvedAttribute, Attribute> entry : maps.entrySet()) {
             transformed = answerAtSource(transformed, entry.getKey(), entry.getValue(), load, onViewNullFill, context);

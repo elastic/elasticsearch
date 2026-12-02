@@ -64,7 +64,6 @@ public record EsqlDataExtractorFactory(
                     response,
                     timeField,
                     summaryCountField,
-                    EsqlDatafeedQueryValidator.summaryCountMustBeNumeric(datafeed),
                     job.getAnalysisConfig().getBucketSpan(),
                     datafeed.getFrequency(),
                     datafeed.getId()
@@ -89,7 +88,6 @@ public record EsqlDataExtractorFactory(
             end,
             datafeed.getHeaders(),
             EsqlDatafeedQueryValidator.requiredSummaryCountField(job),
-            EsqlDatafeedQueryValidator.summaryCountMustBeNumeric(datafeed),
             datafeed.getProjectRouting()
         );
         return new EsqlDataExtractor(client, ctx, timingStatsReporter);

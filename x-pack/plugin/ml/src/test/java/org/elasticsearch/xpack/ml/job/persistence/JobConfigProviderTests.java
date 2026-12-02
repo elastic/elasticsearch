@@ -25,7 +25,6 @@ import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
-import org.elasticsearch.xpack.core.ml.datafeed.DelayedDataCheckConfig;
 import org.elasticsearch.xpack.core.ml.job.config.AnalysisConfig;
 import org.elasticsearch.xpack.core.ml.job.config.DataDescription;
 import org.elasticsearch.xpack.core.ml.job.config.Detector;
@@ -48,7 +47,6 @@ import static org.elasticsearch.xpack.core.security.cloud.CloudCredentialTestUti
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
@@ -122,10 +120,9 @@ public class JobConfigProviderTests extends ESTestCase {
     /** Completes the {@code validateQuery} probe with {@code failure}, or successfully when it is null. */
     private void stubProbe(Exception failure) {
         doAnswer(invocation -> {
-            complete(invocation.getArgument(9), failure);
+            complete(invocation.getArgument(8), failure);
             return null;
-        }).when(queryValidator)
-            .validateQuery(any(), any(), anyString(), any(), anyString(), any(), anyBoolean(), any(), any(), any(), any());
+        }).when(queryValidator).validateQuery(any(), any(), anyString(), any(), anyString(), any(), any(), any(), any(), any());
     }
 
     private static void complete(ActionListener<Boolean> listener, Exception failure) {
@@ -194,7 +191,6 @@ public class JobConfigProviderTests extends ESTestCase {
             eq(null),
             eq("time"),
             eq("c"),
-            eq(true),
             eq(TimeValue.timeValueHours(1)),
             isNull(),
             any(),
@@ -221,20 +217,6 @@ public class JobConfigProviderTests extends ESTestCase {
         verifyNoInteractions(queryValidator);
     }
 
-    public void testValidateDatafeedUpdateWhenOnlySummaryCountRequirementChangesShouldProbe() {
-        stubProbe(null);
-        stubWrapClientWithoutCredential(client);
-        DatafeedConfig current = newEsqlDatafeed().setDelayedDataCheckConfig(DelayedDataCheckConfig.disabledDelayedDataCheckConfig())
-            .build();
-        DatafeedConfig updated = new DatafeedConfig.Builder(current).setDelayedDataCheckConfig(
-            DelayedDataCheckConfig.enabledDelayedDataCheckConfig(TimeValue.timeValueHours(1))
-        ).build();
-
-        validateUpdateExpectingSuccess(newProvider(false), current, updated);
-
-        verifyProbe(client, null);
-    }
-
     public void testValidateDatafeedUpdateWhenCredentialIsClearedShouldProbe() {
         stubProbe(null);
         stubWrapClientWithoutCredential(client);
@@ -254,7 +236,6 @@ public class JobConfigProviderTests extends ESTestCase {
             eq(projectRouting),
             eq("time"),
             eq("c"),
-            eq(true),
             eq(TimeValue.timeValueHours(1)),
             isNull(),
             any(),

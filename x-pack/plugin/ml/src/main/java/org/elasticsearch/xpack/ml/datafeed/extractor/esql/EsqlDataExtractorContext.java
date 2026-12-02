@@ -23,6 +23,5 @@ record EsqlDataExtractorContext(
     long end,
     Map<String, String> headers,
     @Nullable String requiredSummaryCountField,
-    boolean summaryCountMustBeNumeric,
     @Nullable String projectRouting
 ) {}

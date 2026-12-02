@@ -259,6 +259,10 @@ final class ColumNARDocValuesProducer extends DocValuesProducer {
             return;
         }
         closed = true;
+        if (predicateCache != null) {
+            // What it holds was charged to the node, and goes back with the segment.
+            predicateCache.close();
+        }
         IOUtils.close(data, addressing, lengths, navigation, skipIndex);
     }
 }

@@ -27,6 +27,7 @@ import org.elasticsearch.columnar.predicatecache.BlockStates;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
 import org.elasticsearch.columnar.string.StringColumnReader;
 import org.elasticsearch.test.ESTestCase;
+import org.junit.After;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -46,6 +47,22 @@ import static org.elasticsearch.columnar.ColumnarTestUtils.columnarCodec;
 public class BlockPredicateCacheTests extends ESTestCase {
 
     private static final String FIELD = "kw";
+
+    /** Caches a test made, closed after it, since what one holds is charged to the node until it is. */
+    private final List<BlockPredicateCache> caches = new ArrayList<>();
+
+    private BlockPredicateCache newCache(int maxDoc, int blockShift, int maxEntries) {
+        final BlockPredicateCache cache = new BlockPredicateCache(maxDoc, blockShift, maxEntries);
+        caches.add(cache);
+        return cache;
+    }
+
+    @After
+    public void closeCaches() {
+        caches.forEach(BlockPredicateCache::close);
+        caches.clear();
+    }
+
     private static final String HOT = "hot";
     private static final String WARM = "warm";
 
@@ -131,7 +148,7 @@ public class BlockPredicateCacheTests extends ESTestCase {
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 final LeafReader leaf = reader.leaves().get(0).reader();
                 final StringColumnReader column = ((ColumnarStringBinaryDocValues) leaf.getBinaryDocValues(FIELD)).reader();
-                final BlockPredicateCache cache = new BlockPredicateCache(leaf.maxDoc(), between(7, 10), 8);
+                final BlockPredicateCache cache = newCache(leaf.maxDoc(), between(7, 10), 8);
                 final TwoPhaseIterator twoPhase = TwoPhaseIterator.unwrap(
                     BlockCachingTwoPhase.wrap(cache, HOT, column.matchTerm(new BytesRef(HOT)))
                 );
@@ -204,7 +221,7 @@ public class BlockPredicateCacheTests extends ESTestCase {
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 final LeafReader leaf = reader.leaves().get(0).reader();
                 final StringColumnReader column = ((ColumnarStringBinaryDocValues) leaf.getBinaryDocValues(FIELD)).reader();
-                final BlockPredicateCache cache = new BlockPredicateCache(leaf.maxDoc(), between(7, 10), 8);
+                final BlockPredicateCache cache = newCache(leaf.maxDoc(), between(7, 10), 8);
                 final String[] terms = { HOT, WARM, "absent" };
                 final boolean[][] expected = new boolean[terms.length][];
                 for (int t = 0; t < terms.length; t++) {
@@ -262,7 +279,7 @@ public class BlockPredicateCacheTests extends ESTestCase {
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 final LeafReader leaf = reader.leaves().get(0).reader();
                 final StringColumnReader column = ((ColumnarStringBinaryDocValues) leaf.getBinaryDocValues(FIELD)).reader();
-                final BlockPredicateCache cache = new BlockPredicateCache(leaf.maxDoc(), between(7, 12), 8);
+                final BlockPredicateCache cache = newCache(leaf.maxDoc(), between(7, 12), 8);
                 final boolean[] hot = expected(values, HOT);
                 for (int round = 0; round < 6; round++) {
                     final int step = between(1, 200);
@@ -332,7 +349,7 @@ public class BlockPredicateCacheTests extends ESTestCase {
                 try (DirectoryReader reader = DirectoryReader.open(dir)) {
                     final LeafReader leaf = reader.leaves().get(0).reader();
                     final StringColumnReader column = ((ColumnarStringBinaryDocValues) leaf.getBinaryDocValues(FIELD)).reader();
-                    final BlockPredicateCache cache = new BlockPredicateCache(leaf.maxDoc(), 7, 8);
+                    final BlockPredicateCache cache = newCache(leaf.maxDoc(), 7, 8);
                     final boolean[] expected = expected(values, HOT);
                     // The first scan sees the whole segment, so it decides every block.
                     driveNextDoc(BlockCachingTwoPhase.wrap(cache, HOT, column.matchTerm(new BytesRef(HOT))), expected);

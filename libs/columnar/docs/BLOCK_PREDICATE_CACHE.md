@@ -125,3 +125,21 @@ the block state for every candidate and running the general recording code for e
 of the block being read and counting a single document directly brought it to 11%. Where the cache cannot help
 (every block mixed) an entry is left unwrapped once a quarter of the segment is decided and fewer than one block in
 twenty is useful, which removes the warm cost there.
+
+## Memory bounds
+
+The circuit breaker is out of reach: a segment's doc values are opened by name and are handed nothing from the shard.
+So the cache bounds itself, three ways, and gives back what it takes:
+
+- entries: 128 a segment;
+- bytes for a segment: 1 MB by default, an entry being the states plus an estimate of 256 bytes for the key and the
+  map entry, which varies with the query;
+- bytes for every segment of the node: 32 MB by default, taken as entries are made and given back as they are evicted
+  and when the segment is closed. A cache at the ceiling gives up its own least recently used entries for room, and
+  refuses only when it has none; a refused query runs as if there were no cache.
+
+`-Des.columnar.predicate_cache.max_total_bytes` sets the node ceiling, and `-Des.columnar.predicate_cache.block_shift`
+the block size, where 0 turns the cache off. Both stand in for settings.
+
+Real circuit-breaker accounting would need the segment to be given a breaker, which means plumbing from the shard
+layer that the codec has no seam for today.

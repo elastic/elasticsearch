@@ -23,6 +23,12 @@ tasks.named('javadoc').configure {
   javadocTool = javaToolchains.javadocToolFor { languageVersion = processorJavaVersion }
 }
 
+// Pin Java version for tests equal to ForeignLibraryPlugin processor
+tasks.withType(Test).configureEach {
+  javaLauncher = javaToolchains.launcherFor { languageVersion = processorJavaVersion }
+  executable = javaLauncher.get().executablePath.asFile.absolutePath
+}
+
 dependencies {
   implementation project(':libs:foreign-library')
   testImplementation project(":test:vintage-randomized-runner")

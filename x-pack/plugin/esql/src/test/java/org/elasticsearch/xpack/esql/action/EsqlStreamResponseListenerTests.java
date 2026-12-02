@@ -52,6 +52,8 @@ import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.streaming.StreamId;
+import org.elasticsearch.xpack.esql.streaming.StreamIdTests;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 import org.junit.After;
 import org.junit.Before;
@@ -93,7 +95,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
     private RecordingMeterRegistry meterRegistry;
     private StreamMetrics streamMetrics;
 
-    private static final String STORED_STREAM_ID = "the-stored-stream";
+    private final StreamId storedStreamId = StreamIdTests.randomStreamId();
 
     @Before
     public void newBlockFactory() {
@@ -2044,8 +2046,32 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
     public void testStoredStreamHeaderCarriesTheStreamId() throws IOException {
         Subscribed s = subscribeStored(StreamOptions.NONE, 0, () -> true, null);
         Drained drained = drainStream(s, List.of(buildSimplePage(1, "a")), 5L, List.of());
-        assertThat(drained.columns().get("stream_id"), equalTo(STORED_STREAM_ID));
+        assertThat(drained.columns().get("stream_id"), equalTo(storedStreamId.encoded()));
         assertThat(drained.columns(), hasKey("columns"));
+    }
+
+    public void testRunningQueryThatIsNotStoredHasNoStreamId() throws IOException {
+        PageStreamPublisher publisher = new PageStreamPublisher();
+        PageStreamPublisher.Producer producer = publisher.registerProducer();
+        FakeRestChannel channel = new FakeRestChannel(new FakeRestRequest(), true);
+        EsqlStreamResponseListener listener = newResponseListener(channel);
+        // the task of a query always holds a stream id, whether the result is stored or not
+        listener.resultStreamListener()
+            .onResponse(
+                new EsqlStreamQueryAction.ResultStream(
+                    simpleColumns(),
+                    publisher,
+                    null,
+                    ZoneOffset.UTC,
+                    storedStreamId,
+                    () -> false,
+                    Set::of,
+                    Map.of()
+                )
+            );
+        Subscribed s = new Subscribed(publisher, producer, channel, listener);
+        Drained drained = drainStream(s, List.of(buildSimplePage(1, "a")), 5L, List.of());
+        assertFalse("only a stored stream has an id to show", drained.columns().containsKey("stream_id"));
     }
 
     public void testStoredStreamNextOffsetCountsFromTheFirstRow() throws IOException {
@@ -2113,7 +2139,6 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
                 () -> false,
                 Set::of,
                 Map.of(),
-                null,
                 0L,
                 null,
                 null
@@ -2176,11 +2201,10 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
                     publisher,
                     null,
                     ZoneOffset.UTC,
-                    null,
+                    storedStreamId,
                     () -> false,
                     Set::of,
                     Map.of(),
-                    STORED_STREAM_ID,
                     firstRow,
                     complete,
                     limitFooter

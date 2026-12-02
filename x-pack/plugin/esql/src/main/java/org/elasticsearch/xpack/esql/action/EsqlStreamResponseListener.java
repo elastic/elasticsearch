@@ -189,6 +189,12 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private final AtomicReference<Page> inFlightPage = new AtomicReference<>();
     private final AtomicLong rowsWritten = new AtomicLong();
     private final AtomicLong bytesWritten = new AtomicLong();
+    /**
+     * Whether this is the read of a stored stream, as {@code GET /_query/stream/{id}} does, and not the response of a running query,
+     * as {@code POST /_query/stream} is. Only the first line depends on it: a stored read always shows the id of the stream it reads,
+     * while a running query shows an id only when it stores its result.
+     */
+    private volatile boolean storedRead;
     /** See {@link EsqlStreamQueryAction.ResultStream#firstRow()}. */
     private volatile long firstRow;
     /** See {@link EsqlStreamQueryAction.ResultStream#complete()}. Not read when a limit or an error ends the response. */
@@ -217,6 +223,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     EsqlStreamResponseListener(RestChannel channel, ThreadContext threadContext, StreamOptions options, long firstRow) {
         this(channel, threadContext, null, null, null, null, options, null, StreamMetrics.NOOP);
         this.firstRow = firstRow;
+        this.storedRead = true;
     }
 
     EsqlStreamResponseListener(
@@ -464,8 +471,11 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         this.firstRow = resultStream.firstRow();
         this.complete = resultStream.complete();
         this.limitFooter = resultStream.limitFooter();
-        // null for a running query: one that stores its result gets its id from the writer below
-        this.streamId = resultStream.streamId();
+        if (storedRead) {
+            assert resultStream.streamId() != null : "the read of a stored stream needs the id of the stream";
+            // a running query writes its id only when it stores its result, and gets it from the writer below
+            this.streamId = resultStream.streamId().encoded();
+        }
         assert zoneId != null : "ResultStream must carry the resolved query time zone";
         this.contextRestorer = threadContext.newRestorableContext(false);
         if (client != null && options.store() != StreamOptions.Store.NONE) {
@@ -477,7 +487,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
                 this::onStoreFailure
             );
             streamId = writer.createStarted(
-                resultStream.taskId(),
+                resultStream.streamId(),
                 Instant.ofEpochMilli(client.threadPool().absoluteTimeInMillis() + keepAlive.millis()),
                 zoneId,
                 List.copyOf(columns),

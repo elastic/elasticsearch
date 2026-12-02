@@ -40,6 +40,7 @@ import org.elasticsearch.transport.NoSuchRemoteClusterException;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xpack.core.ml.MachineLearningField;
+import org.elasticsearch.xpack.core.ml.MlTasks;
 import org.elasticsearch.xpack.core.ml.action.StartDatafeedAction;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
 import org.elasticsearch.xpack.core.ml.datafeed.DelayedDataCheckConfig;
@@ -66,6 +67,7 @@ import static org.elasticsearch.persistent.PersistentTasksCustomMetadata.INITIAL
 import static org.elasticsearch.xpack.ml.job.task.OpenJobPersistentTasksExecutorTests.addJobTask;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
@@ -464,6 +466,53 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
 
         verify(params).setIndicesOptions(org.elasticsearch.action.support.IndicesOptions.STRICT_EXPAND_OPEN);
         assertThat(params.getIndicesOptions(), sameInstance(org.elasticsearch.action.support.IndicesOptions.STRICT_EXPAND_OPEN));
+    }
+
+    private static PersistentTasksCustomMetadata.PersistentTask<StartDatafeedAction.DatafeedParams> datafeedPersistentTask(
+        PersistentTasksCustomMetadata.Assignment assignment
+    ) {
+        return new PersistentTasksCustomMetadata.PersistentTask<>(
+            "datafeed-df1",
+            MlTasks.DATAFEED_TASK_NAME,
+            new StartDatafeedAction.DatafeedParams("df1", 0L),
+            1L,
+            assignment
+        );
+    }
+
+    public void testPredicateGivenTaskNeverSeenShouldKeepWaiting() {
+        var predicate = new TransportStartDatafeedAction.DatafeedPredicate("df1");
+
+        assertThat(predicate.test(null), is(false));
+        assertThat(predicate.getException(), nullValue());
+    }
+
+    public void testPredicateGivenTaskRemovedAfterBeingSeenShouldFailWithConflict() {
+        var predicate = new TransportStartDatafeedAction.DatafeedPredicate("df1");
+
+        assertThat(predicate.test(datafeedPersistentTask(INITIAL_ASSIGNMENT)), is(false));
+        assertThat(predicate.test(datafeedPersistentTask(new PersistentTasksCustomMetadata.Assignment("node-1", ""))), is(false));
+        assertThat(predicate.test(null), is(true));
+
+        assertThat(predicate.getException(), instanceOf(ElasticsearchStatusException.class));
+        var e = (ElasticsearchStatusException) predicate.getException();
+        assertThat(e.status(), equalTo(RestStatus.CONFLICT));
+        assertThat(
+            e.getMessage(),
+            equalTo(
+                "Could not start datafeed [df1]. Its persistent task was removed before the datafeed started. "
+                    + "Check the job audit messages and the ML node logs for the cause."
+            )
+        );
+    }
+
+    public void testPredicateGivenTaskReassignedDuringNodeChurnShouldKeepWaiting() {
+        var predicate = new TransportStartDatafeedAction.DatafeedPredicate("df1");
+
+        assertThat(predicate.test(datafeedPersistentTask(new PersistentTasksCustomMetadata.Assignment("node-1", ""))), is(false));
+        // a drained ML node leaves the task in cluster state with an INITIAL_ASSIGNMENT, never null
+        assertThat(predicate.test(datafeedPersistentTask(INITIAL_ASSIGNMENT)), is(false));
+        assertThat(predicate.getException(), nullValue());
     }
 
     public static TransportStartDatafeedAction.DatafeedTask createDatafeedTask(

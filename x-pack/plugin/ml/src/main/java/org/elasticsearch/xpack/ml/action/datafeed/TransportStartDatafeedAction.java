@@ -526,7 +526,7 @@ public class TransportStartDatafeedAction extends TransportMasterNodeAction<Star
         StartDatafeedAction.DatafeedParams params,
         ActionListener<NodeAcknowledgedResponse> listener
     ) {
-        DatafeedPredicate predicate = new DatafeedPredicate();
+        DatafeedPredicate predicate = new DatafeedPredicate(params.getDatafeedId());
         persistentTasksService.waitForPersistentTaskCondition(
             taskId,
             predicate,
@@ -534,7 +534,10 @@ public class TransportStartDatafeedAction extends TransportMasterNodeAction<Star
             new PersistentTasksService.WaitForPersistentTaskListener<StartDatafeedAction.DatafeedParams>() {
                 @Override
                 public void onResponse(PersistentTasksCustomMetadata.PersistentTask<StartDatafeedAction.DatafeedParams> persistentTask) {
-                    if (predicate.exception != null) {
+                    if (persistentTask == null) {
+                        // Removed already, so there is no task left to cancel
+                        listener.onFailure(predicate.exception);
+                    } else if (predicate.exception != null) {
                         // We want to return to the caller without leaving an unassigned persistent task, to match
                         // what would have happened if the error had been detected in the "fast fail" validation
                         cancelDatafeedStart(persistentTask, predicate.exception, listener);
@@ -913,16 +916,43 @@ public class TransportStartDatafeedAction extends TransportMasterNodeAction<Star
      * Important: the methods of this class must NOT throw exceptions.  If they did then the callers
      * of endpoints waiting for a condition tested by this predicate would never get a response.
      */
-    private static class DatafeedPredicate implements Predicate<PersistentTasksCustomMetadata.PersistentTask<?>> {
+    static class DatafeedPredicate implements Predicate<PersistentTasksCustomMetadata.PersistentTask<?>> {
 
+        private final String datafeedId;
+        // A coordinating node may apply cluster state late, so null only means "removed" once the task has been seen.
+        private volatile boolean taskSeen;
         private volatile Exception exception;
         private volatile String node = "";
+
+        DatafeedPredicate(String datafeedId) {
+            this.datafeedId = datafeedId;
+        }
+
+        Exception getException() {
+            return exception;
+        }
+
+        String getNode() {
+            return node;
+        }
 
         @Override
         public boolean test(PersistentTasksCustomMetadata.PersistentTask<?> persistentTask) {
             if (persistentTask == null) {
+                if (taskSeen) {
+                    // The task was removed before the datafeed started: it failed on the node (for example a preflight check)
+                    // or a concurrent stop removed it. The cause is not known here, so point the user at the audit messages.
+                    exception = new ElasticsearchStatusException(
+                        "Could not start datafeed [{}]. Its persistent task was removed before the datafeed started. "
+                            + "Check the job audit messages and the ML node logs for the cause.",
+                        RestStatus.CONFLICT,
+                        datafeedId
+                    );
+                    return true;
+                }
                 return false;
             }
+            taskSeen = true;
             PersistentTasksCustomMetadata.Assignment assignment = persistentTask.getAssignment();
             if (assignment != null) {
                 // This means we are awaiting the datafeed's job to be assigned to a node

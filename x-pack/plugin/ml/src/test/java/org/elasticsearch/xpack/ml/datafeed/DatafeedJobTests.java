@@ -99,6 +99,7 @@ import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.atLeastOnce;
@@ -950,7 +951,8 @@ public class DatafeedJobTests extends ESTestCase {
         runRealtimeCycleAt(datafeedJob, 7000L);
         runRealtimeCycleAt(datafeedJob, 9000L);
         verify(auditor, times(2)).warning(any(), any());
-        verify(dataExtractor, times(4)).getIncompleteSearchInterval();
+        // One extra read per cycle that posts: the snapshot of truncation that was already posted.
+        verify(dataExtractor, times(5)).getIncompleteSearchInterval();
     }
 
     public void testEsqlIncompleteChunkShouldNotAuditAgainWithinOneDay() throws Exception {
@@ -974,6 +976,84 @@ public class DatafeedJobTests extends ESTestCase {
         runRealtimeCycleAt(datafeedJob, start + TimeValue.timeValueHours(25).millis());
 
         verify(auditor, times(2)).warning(any(), any());
+    }
+
+    public void testEsqlTruncatedChunkPostedThenLaterChunkExtractionFailsShouldAuditOnce() throws Exception {
+        currentTime = 20 * HOUR_MS;
+        when(dataExtractor.getIncompleteSearchInterval()).thenReturn(Optional.of(new SearchInterval(100L, 200L)));
+
+        createDatafeedJobFailingAfterBatchWithRecord(500L);
+
+        verify(auditor, times(1)).warning(eq(jobId), contains("reached its row limit"));
+    }
+
+    public void testEsqlTruncatedChunkAuditedOnExtractionFailureShouldNotAuditAgainOnRetryWithinOneDay() throws Exception {
+        currentTime = 20 * HOUR_MS;
+        when(dataExtractor.getIncompleteSearchInterval()).thenReturn(Optional.of(new SearchInterval(100L, 200L)));
+        when(dataExtractor.getEndTime()).thenReturn(4000L);
+
+        DatafeedJob datafeedJob = createDatafeedJobFailingAfterBatchWithRecord(500L);
+        when(dataExtractor.hasNext()).thenReturn(false);
+        runRealtimeCycleAt(datafeedJob, 20 * HOUR_MS + TimeValue.timeValueHours(1).millis());
+
+        verify(auditor, times(1)).warning(any(), any());
+    }
+
+    public void testEsqlTruncatedChunkPostedThenLaterChunkExtractionFailsShouldAuditAgainAfterOneDay() throws Exception {
+        when(dataExtractor.getIncompleteSearchInterval()).thenReturn(Optional.of(new SearchInterval(100L, 200L)));
+        when(postDataFuture.actionGet()).thenReturn(new PostDataAction.Response(countsWithLatestRecord(500L)));
+        when(dataExtractor.hasNext()).thenReturn(true);
+        when(dataExtractor.next()).thenReturn(chunkResult())
+            .thenThrow(new RuntimeException("extraction failed"))
+            .thenReturn(chunkResult())
+            .thenThrow(new RuntimeException("extraction failed"))
+            .thenReturn(chunkResult())
+            .thenThrow(new RuntimeException("extraction failed"));
+
+        DatafeedJob datafeedJob = createDatafeedJob(1000, 500, -1, -1, true);
+        currentTime = 20 * HOUR_MS;
+        expectThrows(DatafeedJob.ExtractionProblemException.class, datafeedJob::runRealtime);
+        currentTime += TimeValue.timeValueHours(1).millis();
+        expectThrows(DatafeedJob.ExtractionProblemException.class, datafeedJob::runRealtime);
+        verify(auditor, times(1)).warning(any(), any());
+
+        currentTime += TimeValue.timeValueHours(25).millis();
+        expectThrows(DatafeedJob.ExtractionProblemException.class, datafeedJob::runRealtime);
+        verify(auditor, times(2)).warning(any(), any());
+    }
+
+    public void testEsqlExtractionFailureWithoutPostedTruncationShouldNotAudit() throws Exception {
+        currentTime = 20 * HOUR_MS;
+        when(dataExtractor.getIncompleteSearchInterval()).thenReturn(Optional.empty());
+
+        createDatafeedJobFailingAfterBatchWithRecord(500L);
+
+        verify(auditor, never()).warning(any(), any());
+    }
+
+    public void testEsqlExtractionFailureOnlyTruncatingTheFailedChunkShouldNotAudit() throws Exception {
+        currentTime = 20 * HOUR_MS;
+        // The extractor reports a truncation only after the failed chunk, which was not posted and is retried.
+        when(dataExtractor.getIncompleteSearchInterval()).thenReturn(Optional.empty())
+            .thenReturn(Optional.of(new SearchInterval(100L, 200L)));
+
+        createDatafeedJobFailingAfterBatchWithRecord(500L);
+
+        verify(auditor, never()).warning(any(), any());
+    }
+
+    public void testEsqlTruncatedChunkPostedThenLaterChunkPostFailsShouldAuditOnce() throws Exception {
+        currentTime = 20 * HOUR_MS;
+        when(dataExtractor.getIncompleteSearchInterval()).thenReturn(Optional.of(new SearchInterval(100L, 200L)));
+        when(dataExtractor.hasNext()).thenReturn(true);
+        when(dataExtractor.next()).thenReturn(chunkResult()).thenReturn(chunkResult());
+        when(postDataFuture.actionGet()).thenReturn(new PostDataAction.Response(countsWithLatestRecord(500L)))
+            .thenThrow(new RuntimeException("post failed"));
+
+        DatafeedJob datafeedJob = createDatafeedJob(1000, 500, -1, -1, false);
+        expectThrows(DatafeedJob.AnalysisProblemException.class, datafeedJob::runRealtime);
+
+        verify(auditor, times(1)).warning(eq(jobId), contains("reached its row limit"));
     }
 
     public void testEsqlTruncatedChunkWithIsolateDuringExtractionShouldNotAudit() throws Exception {
@@ -2057,6 +2137,14 @@ public class DatafeedJobTests extends ESTestCase {
     }
 
     /** Runs a realtime cycle that posts one batch whose latest record is {@code latestRecordMs}, then fails extracting the next. */
+    private static DataExtractor.Result chunkResult() {
+        return new DataExtractor.Result(
+            new SearchInterval(1000L, 2000L),
+            Optional.of(new ByteArrayInputStream("content".getBytes(StandardCharsets.UTF_8))),
+            List.of()
+        );
+    }
+
     private DatafeedJob createDatafeedJobFailingAfterBatchWithRecord(long latestRecordMs) throws Exception {
         when(postDataFuture.actionGet()).thenReturn(new PostDataAction.Response(countsWithLatestRecord(latestRecordMs)));
         when(dataExtractor.hasNext()).thenReturn(true);

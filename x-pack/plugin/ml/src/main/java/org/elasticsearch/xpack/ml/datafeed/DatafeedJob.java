@@ -535,6 +535,8 @@ class DatafeedJob {
 
         long recordCount = 0;
         List<LinkedClusterState> linkedClusterStates = List.of();
+        // Truncation of chunks that were already posted. A later failure must still report it, because the retry starts after them.
+        Optional<SearchInterval> postedIncomplete = Optional.empty();
         DataExtractor dataExtractor = dataExtractorFactory.newExtractor(start, end);
         activeDataExtractor = dataExtractor;
         try {
@@ -573,6 +575,7 @@ class DatafeedJob {
                         return;
                     }
                     LOGGER.warn(() -> "[" + jobId + "] error while extracting data", e);
+                    auditPostedIncompleteChunk(dataExtractor, postedIncomplete);
                     // When extraction problems are encountered, we do not want to advance time.
                     // Instead, it is preferable to retry the given interval next time an extraction
                     // is triggered.
@@ -651,9 +654,11 @@ class DatafeedJob {
                         // happened to the c++ process. We sent a batch of data to the c++ process
                         // yet we do not know how many of those were processed. It is better to
                         // advance time in order to avoid importing duplicate data.
+                        auditPostedIncompleteChunk(dataExtractor, postedIncomplete);
                         error = new AnalysisProblemException(nextRealtimeTimestamp(), shouldStop, e);
                         break;
                     }
+                    postedIncomplete = dataExtractor.getIncompleteSearchInterval();
                     recordCount += counts.getProcessedRecordCount();
                     haveEverSeenData |= (recordCount > 0);
                     if (counts.getLatestRecordTimeStamp() != null) {
@@ -710,17 +715,7 @@ class DatafeedJob {
                 // Stop, cancel, or isolate before this block neither audits nor resets the episode flag, so the next
                 // truncated cycle may WARN again. Resetting on a non-claim cycle would duplicate WARNs.
                 if (dataExtractor.isCancelled() == false) {
-                    if (incompleteSearchInterval.isPresent() == false) {
-                        lastIncompleteChunkAuditMs = NO_INCOMPLETE_CHUNK_AUDIT;
-                    } else {
-                        long now = currentTimeSupplier.get();
-                        if (lastIncompleteChunkAuditMs < 0 || now - lastIncompleteChunkAuditMs >= INCOMPLETE_CHUNK_AUDIT_INTERVAL_MS) {
-                            lastIncompleteChunkAuditMs = now;
-                            notifyIncompleteEsqlChunk(incompleteSearchInterval.get());
-                        } else {
-                            LOGGER.debug("[{}] ES|QL chunk still incomplete for {}", jobId, incompleteSearchInterval.get());
-                        }
-                    }
+                    auditIncompleteChunk(incompleteSearchInterval);
                 }
             }
 
@@ -731,6 +726,31 @@ class DatafeedJob {
             // Ensure the extractor is always destroyed to clean up scroll contexts
             dataExtractor.destroy();
             activeDataExtractor = null;
+        }
+    }
+
+    /**
+     * Audits truncation of chunks that were posted before a later chunk failed. The failed chunk itself is retried, so it is
+     * not reported. A cancelled run makes no claim about skipped intervals.
+     */
+    private void auditPostedIncompleteChunk(DataExtractor dataExtractor, Optional<SearchInterval> postedIncomplete) {
+        if (postedIncomplete.isPresent() && dataExtractor.isCancelled() == false) {
+            auditIncompleteChunk(postedIncomplete);
+        }
+    }
+
+    /** Audits at most once per {@link #INCOMPLETE_CHUNK_AUDIT_INTERVAL_MS}, and resets the episode when nothing is incomplete. */
+    private void auditIncompleteChunk(Optional<SearchInterval> incompleteSearchInterval) {
+        if (incompleteSearchInterval.isPresent() == false) {
+            lastIncompleteChunkAuditMs = NO_INCOMPLETE_CHUNK_AUDIT;
+            return;
+        }
+        long now = currentTimeSupplier.get();
+        if (lastIncompleteChunkAuditMs < 0 || now - lastIncompleteChunkAuditMs >= INCOMPLETE_CHUNK_AUDIT_INTERVAL_MS) {
+            lastIncompleteChunkAuditMs = now;
+            notifyIncompleteEsqlChunk(incompleteSearchInterval.get());
+        } else {
+            LOGGER.debug("[{}] ES|QL chunk still incomplete for {}", jobId, incompleteSearchInterval.get());
         }
     }
 

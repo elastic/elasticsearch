@@ -152,6 +152,9 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
 
     private final UploadStreamHook uploadStreamHook;
 
+    // Decides which generational files stored in previous blobs are copied into this BCC when its first compound commit is appended
+    private final GenerationalFilesCopyPolicy generationalFilesCopyPolicy;
+
     public VirtualBatchedCompoundCommit(
         ShardId shardId,
         String nodeEphemeralId,
@@ -171,7 +174,8 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
             timeInMillisSupplier,
             cacheRegionSize,
             estimatedMaxHeaderSizeInBytes,
-            UploadStreamHook.NOOP
+            UploadStreamHook.NOOP,
+            GenerationalFilesCopyPolicy.COPY_ALL
         );
     }
 
@@ -184,7 +188,8 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         LongSupplier timeInMillisSupplier,
         int cacheRegionSize,
         int estimatedMaxHeaderSizeInBytes,
-        UploadStreamHook uploadStreamHook
+        UploadStreamHook uploadStreamHook,
+        GenerationalFilesCopyPolicy generationalFilesCopyPolicy
     ) {
         this.shardId = shardId;
         this.nodeEphemeralId = nodeEphemeralId;
@@ -202,6 +207,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         }
         this.estimatedMaxHeaderSizeInBytes = estimatedMaxHeaderSizeInBytes;
         this.uploadStreamHook = uploadStreamHook;
+        this.generationalFilesCopyPolicy = generationalFilesCopyPolicy;
     }
 
     /**
@@ -319,35 +325,50 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         // Ordered set of compound commit (CC) internal files
         var internalFiles = new TreeSet<InternalFile>();
 
-        // Map of compound commit (CC) referenced files
+        // Map of compound commit (CC) referenced files, i.e. files that are stored in previously uploaded blobs or in this VBCC
         var referencedFiles = new HashMap<String, BlobLocation>();
+        for (String commitFile : reference.getCommitFiles()) {
+            if (reference.getAdditionalFiles().contains(commitFile)) {
+                continue;
+            }
+            var blobLocation = internalLocations.get(commitFile);
+            if (blobLocation == null) {
+                blobLocation = uploadedBlobLocationsSupplier.apply(commitFile);
+                assert blobLocation != null : commitFile;
+                assert (blobLocation.blob() instanceof BccBlob bcc && bcc.termAndGeneration().before(primaryTermAndGeneration))
+                    || (blobLocation.blob() instanceof MergeBlob merge && merge.primaryTerm() <= primaryTermAndGeneration.primaryTerm())
+                    : "expected a MergeBlob or a BccBlob with a term/gen less than " + primaryTermAndGeneration;
+            }
+            referencedFiles.put(commitFile, blobLocation);
+        }
+
+        // Generational files stored in previous blobs may be copied into this BCC, in which case the first CC stores them and later CCs
+        // reference the copies. Generational files that are not copied are referenced from the blobs storing them, like any other file.
+        final Set<String> copiedGenerationalFiles = isFirstCommit
+            ? generationalFilesCopyPolicy.filesToCopy(Collections.unmodifiableMap(referencedFiles))
+            : Set.of();
+        assert copiedGenerationalFiles.stream().allMatch(file -> isGenerationalFile(file) && referencedFiles.containsKey(file))
+            : "files to copy "
+                + copiedGenerationalFiles
+                + " must be generational files referenced by the commit "
+                + referencedFiles.keySet();
 
         var internalFilesSize = 0L;
         var copiedGenerationalFilesSize = 0L;
         for (String commitFile : reference.getCommitFiles()) {
             boolean isAdditionalFile = reference.getAdditionalFiles().contains(commitFile);
-            boolean shouldCopyGenerationalFile = isFirstCommit && isGenerationalFile(commitFile);
-            if (isAdditionalFile || shouldCopyGenerationalFile) {
+            boolean isCopiedGenerationalFile = copiedGenerationalFiles.contains(commitFile);
+            if (isAdditionalFile || isCopiedGenerationalFile) {
                 assert internalLocations.containsKey(commitFile) == false : commitFile;
                 var fileLength = reference.getDirectory().fileLength(commitFile);
                 internalFiles.add(new InternalFile(commitFile, fileLength));
                 internalFilesSize += fileLength;
 
-                if (isAdditionalFile == false && shouldCopyGenerationalFile) {
+                if (isCopiedGenerationalFile) {
                     // We are only interested in copies of generational files.
                     copiedGenerationalFilesSize += fileLength;
+                    referencedFiles.remove(commitFile);
                 }
-            } else {
-                var blobLocation = internalLocations.get(commitFile);
-                assert blobLocation != null || isGenerationalFile(commitFile) == false : commitFile;
-                if (blobLocation == null) {
-                    blobLocation = uploadedBlobLocationsSupplier.apply(commitFile);
-                    assert blobLocation != null : commitFile;
-                    assert (blobLocation.blob() instanceof BccBlob bcc && bcc.termAndGeneration().before(primaryTermAndGeneration))
-                        || (blobLocation.blob() instanceof MergeBlob merge && merge.primaryTerm() <= primaryTermAndGeneration.primaryTerm())
-                        : "expected a MergeBlob or a BccBlob with a term/gen less than " + primaryTermAndGeneration;
-                }
-                referencedFiles.put(commitFile, blobLocation);
             }
         }
         copiedGenerationalFilesSizeBytes.addAndGet(copiedGenerationalFilesSize);
@@ -541,15 +562,6 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
             assert it.hasNext() || pendingCompoundCommit.padding == 0 : "last pending compound commit should not have padding";
 
             for (var commitFile : cc.commitFiles().entrySet()) {
-                // assert that all generational files are contained in the same BCC (no reference to a previous BCC or a merge blob)
-                assert isGenerationalFile(commitFile.getKey()) == false
-                    || commitFile.getValue().blob() instanceof BccBlob bcc && bcc.termAndGeneration().equals(primaryTermAndGeneration)
-                    : "generational file "
-                        + commitFile.getValue()
-                        + " should be located in BCC "
-                        + primaryTermAndGeneration
-                        + " but got "
-                        + commitFile.getValue().blob();
                 // a blob cannot have a term greater than the one from the commit that references the blob
                 assert commitFile.getValue().primaryTerm() <= primaryTermAndGeneration.primaryTerm()
                     : "file "

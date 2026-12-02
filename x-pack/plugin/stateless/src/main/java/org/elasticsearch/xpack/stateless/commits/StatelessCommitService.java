@@ -1304,6 +1304,13 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
         return VirtualBatchedCompoundCommit.UploadStreamHook.NOOP;
     }
 
+    /**
+     * Returns the policy deciding which generational files the VBCCs created by this service copy forward from previous blobs.
+     */
+    protected GenerationalFilesCopyPolicy generationalFilesCopyPolicy() {
+        return GenerationalFilesCopyPolicy.COPY_ALL;
+    }
+
     public void markIndexDeleting(List<ShardId> shardIds) {
         shardIds.forEach(shardId -> {
             ShardCommitState commitState = getSafe(shardsCommitsStates, shardId);
@@ -2045,7 +2052,8 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     threadPool::relativeTimeInMillis,
                     cacheRegionSizeInBytes,
                     estimatedMaxHeaderSizeInBytes,
-                    uploadStreamHook()
+                    uploadStreamHook(),
+                    generationalFilesCopyPolicy()
                 );
                 final boolean appended = newVirtualBcc.appendCommit(reference, useInternalFilesReplicatedContent, timestampFieldValueRange);
                 assert appended : "append must be successful since the VBCC is new and empty";

@@ -8,7 +8,9 @@
 import org.elasticsearch.action.search.OnlinePrewarmingServiceProvider;
 import org.elasticsearch.cluster.EstimatedHeapUsageCollector;
 import org.elasticsearch.cluster.metadata.TemplateDecoratorProvider;
+import org.elasticsearch.features.FeatureSpecification;
 import org.elasticsearch.repositories.SnapshotShardContextFactory;
+import org.elasticsearch.xpack.stateless.StatelessFeatures;
 import org.elasticsearch.xpack.stateless.memory.StatelessHeapUsageReader;
 import org.elasticsearch.xpack.stateless.snapshots.StatelessSnapshotShardContextFactory;
 import org.elasticsearch.xpack.stateless.templates.StatelessTemplateSettingsDecoratorProvider;
@@ -54,4 +56,5 @@ module org.elasticsearch.xpack.stateless {
     provides SnapshotShardContextFactory with StatelessSnapshotShardContextFactory;
     provides TemplateDecoratorProvider with StatelessTemplateSettingsDecoratorProvider;
     provides EstimatedHeapUsageCollector with StatelessHeapUsageReader;
+    provides FeatureSpecification with StatelessFeatures;
 }

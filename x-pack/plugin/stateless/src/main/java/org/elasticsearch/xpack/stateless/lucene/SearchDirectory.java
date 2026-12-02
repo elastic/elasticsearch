@@ -797,22 +797,21 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
             //
             // Distinct BCC term/generations referenced by the generational files in this incoming metadata.
             //
-            // A fresh commit notification always references a single BCC since generation files are carried-over between BCC. But PIT
-            // relocation metadata (see mergePITReaderMetadata) carries generational files accumulated across many BCCs over the PIT's
-            // lifetime. We pin every one of them so that opening the relocated commit (which re-opens these files and acquires each file's
-            // BCC term/generation, see acquireGenerationalFileTermAndGeneration) always finds them present in generationalFilesTermAndGens.
-            // Re-pinning BCCs that happen to be already held is intentional: it keeps them alive even if the only reader referencing them
-            // is closed concurrently while we open the relocated commit.
-            assert pitContextRelocationTransfer || assertGenerationalFilesShareSingleBcc(incomingFileRanges);
+            // A commit notification may reference generational files from several BCCs, since the indexing node only copies generational
+            // files forward when its copy policy decides to. PIT relocation metadata (see mergePITReaderMetadata) also carries generational
+            // files accumulated across many BCCs over the PIT's lifetime. We pin every one of them so that opening the commit (which
+            // re-opens these files and acquires each file's BCC term/generation, see acquireGenerationalFileTermAndGeneration) always
+            // finds them present in generationalFilesTermAndGens. Re-pinning BCCs that happen to be already held is intentional: it keeps
+            // them alive even if the only reader referencing them is closed concurrently while we open the relocated commit.
             final Set<PrimaryTermAndGeneration> incomingGenerationalFilesTermAndGens = new HashSet<>();
             long commitSize = 0L;
             for (var entry : incomingFileRanges.entrySet()) {
                 final String fileName = entry.getKey();
                 final var reconciledRanges = reconcileBlobFileRanges(fileName, reconciledMetadata.get(fileName), entry.getValue());
                 if (isGenerationalFile(fileName)) {
-                    // Generational files are carried over into every subsequent BCC, so a fresh commit notification
-                    // references all the generational files it needs from a single (latest) BCC. Their blob locations are
-                    // not updated here: we keep the first location we see for each file (putIfAbsent below) and pin its BCC.
+                    // Generational files may be copied forward into a subsequent BCC, in which case a commit notification
+                    // references the copy rather than the original. Their blob locations are not updated here: we keep the
+                    // first location we see for each file (putIfAbsent below) and pin its BCC.
                     // On the normal refresh path this is the location the reader opens as soon as the file is first picked
                     // up, and it never reopens it afterwards (segment core readers are handed over between refreshed reader
                     // instances), so the first-seen BCC is exactly the one kept alive by the reader.
@@ -889,23 +888,6 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
                 assert assertCompareAndSetUpdatingCommitThread(Thread.currentThread(), null);
             }
         }
-    }
-
-    /**
-     * Asserts that all generational files in a new commit notification reference a single BCC. Generational files are carried over into
-     * the latest BCC, so a normal commit notification never spans several BCCs, unlike relocated PIT metadata (see
-     * {@link #mergePITReaderMetadata}) which accumulates generational files across many BCCs over the PIT's lifetime.
-     */
-    private static boolean assertGenerationalFilesShareSingleBcc(Map<String, BlobFileRanges> incomingFileRanges) {
-        final var bccs = new HashSet<PrimaryTermAndGeneration>();
-        for (var entry : incomingFileRanges.entrySet()) {
-            if (isGenerationalFile(entry.getKey())) {
-                bccs.add(generationalFileBcc(entry.getValue().blobLocation()));
-            }
-        }
-        final boolean result = bccs.size() <= 1;
-        assert result : "a new commit notification must reference a single BCC for its generational files but referenced " + bccs;
-        return result;
     }
 
     private static BlobFileRanges reconcileBlobFileRanges(String fileName, BlobFileRanges existingRanges, BlobFileRanges incomingRanges) {

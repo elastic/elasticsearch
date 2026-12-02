@@ -877,7 +877,7 @@ public class SearchDirectoryTests extends ESTestCase {
      * {@code IllegalStateException: Cannot acquire [term=..., gen=...] for generational file [...]}.
      * <p>
      * The search shard applies commit notifications one batch at a time via {@link SearchDirectory#updateCommit}. Each notification
-     * only ever references a single BCC (generational files are carried over into the latest BCC), so no assertion is tripped. However,
+     * here references a single BCC (generational files are carried over into the latest BCC). However,
      * {@code mergeMetadata} pins every generational file to its <em>first-seen</em> BCC ({@code putIfAbsent}), so once soft-deletes are
      * introduced in two different flushes the live commit references generational files across two distinct BCCs, while the reader that
      * would open them may lag behind (the {@link StatelessReaderHeapBreaker#LIMIT_SETTING stateless.search.reader_heap_breaker.limit}
@@ -920,7 +920,7 @@ public class SearchDirectoryTests extends ESTestCase {
 
             // Notification for the commit in BCC (1,2): introduces segment _1 and its soft-delete gen file (first seen in BCC (1,2)),
             // and carries the earlier _0 gen file over into BCC (1,2). This notification still references a single BCC (1,2), matching
-            // production carry-over, so the pre-fix single-BCC pinning path is exercised without tripping any assertion.
+            // the carry-over of generational files, so the pre-fix single-BCC pinning path is exercised.
             searchDirectory.updateCommit(
                 createCommitWithTimestamp(
                     node.shardId,

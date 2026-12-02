@@ -41,6 +41,7 @@ import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.blobstore.BlobContainer;
 import org.elasticsearch.common.blobstore.BlobPath;
 import org.elasticsearch.common.blobstore.BlobStore;
@@ -645,6 +646,60 @@ public class FakeStatelessNode implements Closeable {
         Function<Integer, Iterable<LuceneDocument>> newDocForCommitFunction,
         IndexWriterConfig indexWriterConfig
     ) throws IOException {
+        return generateIndexCommits(commitsNumber, (indexWriter, i) -> {
+            for (LuceneDocument document : newDocForCommitFunction.apply(i)) {
+                indexWriter.addDocument(document.getFields());
+            }
+            if (idGeneratorForDeletes != null && ESTestCase.randomBoolean()) {
+                String deleteId = idGeneratorForDeletes.apply(i);
+                if (deleteId != null) {
+                    final ParsedDocument tombstone = ParsedDocument.deleteTombstone(indexSettings.seqNoIndexOptions(), deleteId);
+                    LuceneDocument delete = tombstone.docs().get(0);
+                    NumericDocValuesField field = Lucene.newSoftDeletesField();
+                    delete.add(field);
+                    indexWriter.softUpdateDocument(
+                        new Term(IdFieldMapper.NAME, Uid.encodeId(deleteId)),
+                        delete.getFields(),
+                        Lucene.newSoftDeletesField()
+                    );
+                }
+            }
+            if (merge) {
+                indexWriter.forceMerge(1, true);
+            }
+        }, onCommitClosed, indexWriterConfig);
+    }
+
+    /// Generates `count` commits that alternate between adding two documents in a new segment and hard-deleting one of the documents
+    /// added by the previous commit. Segments are never merged. A deleting commit therefore adds a live docs generational file of the
+    /// previous segment and nothing else, and every later commit references that file without adding it.
+    public List<StatelessCommitRef> generateCommitsAlternatingAddsAndDeletes(int count) throws IOException {
+        var indexWriterConfig = new IndexWriterConfig(new KeywordAnalyzer());
+        indexWriterConfig.setIndexDeletionPolicy(NoDeletionPolicy.INSTANCE);
+        indexWriterConfig.setMergePolicy(NoMergePolicy.INSTANCE);
+        indexWriterConfig.setUseCompoundFile(false);
+        return generateIndexCommits(count, (indexWriter, i) -> {
+            if (i % 2 == 0) {
+                for (String id : List.of("doc-" + i + "-a", "doc-" + i + "-b")) {
+                    LuceneDocument document = new LuceneDocument();
+                    document.add(new KeywordField("field0", "term", Field.Store.YES));
+                    document.add(new StringField(IdFieldMapper.NAME, Uid.encodeId(id), Field.Store.NO));
+                    indexWriter.addDocument(document.getFields());
+                }
+            } else {
+                indexWriter.deleteDocuments(new Term(IdFieldMapper.NAME, Uid.encodeId("doc-" + (i - 1) + "-a")));
+            }
+        }, generation -> {}, indexWriterConfig);
+    }
+
+    /// Generates `commitsNumber` commits using the provided `indexWriterConfig`, applying `prepareCommit` to the index writer before
+    /// each commit with the number of the commit.
+    private List<StatelessCommitRef> generateIndexCommits(
+        int commitsNumber,
+        CheckedBiConsumer<IndexWriter, Integer, IOException> prepareCommit,
+        LongConsumer onCommitClosed,
+        IndexWriterConfig indexWriterConfig
+    ) throws IOException {
         List<StatelessCommitRef> commits = new ArrayList<>(commitsNumber);
         IndexCommit previousCommit;
         try (var indexWriter = new IndexWriter(indexingStore.directory(), indexWriterConfig)) {
@@ -652,26 +707,7 @@ public class FakeStatelessNode implements Closeable {
                 previousCommit = indexReader.getIndexCommit();
             }
             for (int i = 0; i < commitsNumber; i++) {
-                for (LuceneDocument document : newDocForCommitFunction.apply(i)) {
-                    indexWriter.addDocument(document.getFields());
-                }
-                if (idGeneratorForDeletes != null && ESTestCase.randomBoolean()) {
-                    String deleteId = idGeneratorForDeletes.apply(i);
-                    if (deleteId != null) {
-                        final ParsedDocument tombstone = ParsedDocument.deleteTombstone(indexSettings.seqNoIndexOptions(), deleteId);
-                        LuceneDocument delete = tombstone.docs().get(0);
-                        NumericDocValuesField field = Lucene.newSoftDeletesField();
-                        delete.add(field);
-                        indexWriter.softUpdateDocument(
-                            new Term(IdFieldMapper.NAME, Uid.encodeId(deleteId)),
-                            delete.getFields(),
-                            Lucene.newSoftDeletesField()
-                        );
-                    }
-                }
-                if (merge) {
-                    indexWriter.forceMerge(1, true);
-                }
+                prepareCommit.accept(indexWriter, i);
                 indexWriter.setLiveCommitData(Map.of(SequenceNumbers.MAX_SEQ_NO, Integer.toString(i)).entrySet());
                 indexWriter.commit();
                 try (var indexReader = DirectoryReader.open(indexingStore.directory())) {

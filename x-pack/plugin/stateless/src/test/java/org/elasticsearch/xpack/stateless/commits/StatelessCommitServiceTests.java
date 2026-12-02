@@ -125,6 +125,7 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasItems;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
@@ -1953,6 +1954,150 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 )
             );
             assertThat(commitService.getBlobLocation(shardId, "_0_1.liv"), nullValue());
+        }
+    }
+
+    /**
+     * When the copy policy does not copy a generational file forward, the commits that still use the file reference it from the blob
+     * storing it, so the blobs storing those commits must keep that blob alive, like they do for any other referenced file. This matters
+     * once the blob storing the file is no longer kept alive by its own commits, its readers or the file itself: the file location must
+     * remain known for as long as a local commit references the file.
+     */
+    public void testBlobsStoringGenerationalFilesNotCopiedForwardAreReferencedByLaterBlobs() throws Exception {
+        Set<StaleCompoundCommit> deletedCommits = ConcurrentCollections.newConcurrentSet();
+        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)) {
+            @Override
+            protected void deleteCommit(StaleCompoundCommit staleCompoundCommit) {
+                deletedCommits.add(staleCompoundCommit);
+            }
+        };
+        try (var testHarness = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm) {
+            @Override
+            protected StatelessCommitCleaner createCommitCleaner(
+                StatelessClusterConsistencyService consistencyService,
+                ThreadPool threadPool,
+                ObjectStoreService objectStoreService
+            ) {
+                return commitCleaner;
+            }
+
+            @Override
+            protected StatelessCommitService createCommitService() {
+                return new StatelessCommitService(
+                    nodeSettings,
+                    clusterService,
+                    objectStoreService,
+                    indicesService,
+                    () -> clusterService.localNode().getEphemeralId(),
+                    this::getShardRoutingTable,
+                    clusterService.threadPool(),
+                    client,
+                    commitCleaner,
+                    sharedCacheService,
+                    warmingService,
+                    telemetryProvider
+                ) {
+                    @Override
+                    protected GenerationalFilesCopyPolicy generationalFilesCopyPolicy() {
+                        // never copy generational files forward
+                        return referencedFiles -> Set.of();
+                    }
+                };
+            }
+        }) {
+            var shardId = testHarness.shardId;
+            var commitService = testHarness.commitService;
+
+            // Commit 0 adds segment _0, commit 1 deletes a document of it and adds its live docs file, commit 2 adds segment _1, commit 3
+            // deletes a document of it and adds its live docs file, and commit 4 adds segment _2. Each commit is uploaded in its own BCC.
+            var commits = testHarness.generateCommitsAlternatingAddsAndDeletes(5);
+            var bccs = new ArrayList<PrimaryTermAndGeneration>();
+            for (var commit : commits) {
+                commitService.onCommitCreation(commit);
+                commitService.ensureMaxGenerationToUploadForFlush(shardId, commit.getGeneration());
+                waitUntilBCCIsUploaded(commitService, shardId, commit.getGeneration());
+                bccs.add(new PrimaryTermAndGeneration(primaryTerm, commit.getGeneration()));
+            }
+            // No search shard is assigned: let the notification of a newer generation release the external readers of all blobs
+            flushThreadPoolExecutor(testHarness.threadPool, StatelessThreadPools.SHARD_WRITE_THREAD_POOL);
+            commitService.getSafe(shardId).updateUnpromotableShardAssignedNodes(Set.of(), bccs.getLast().generation() + 1L, Set.of());
+
+            var liveDocsFileOfSegment0 = commits.get(1)
+                .getAdditionalFiles()
+                .stream()
+                .filter(StatelessCompoundCommit::isGenerationalFile)
+                .collect(Collectors.toSet());
+            var liveDocsFileOfSegment1 = commits.get(3)
+                .getAdditionalFiles()
+                .stream()
+                .filter(StatelessCompoundCommit::isGenerationalFile)
+                .collect(Collectors.toSet());
+            assertThat(liveDocsFileOfSegment0, hasSize(1));
+            assertThat(liveDocsFileOfSegment1, hasSize(1));
+            var segment0LiveDocs = liveDocsFileOfSegment0.iterator().next();
+
+            // The live docs file of segment _0 is stored in BCC 1 only and referenced from there by the later commits
+            assertThat(
+                commitService.getBlobLocation(shardId, segment0LiveDocs).getBatchedCompoundCommitTermAndGeneration(),
+                equalTo(bccs.get(1))
+            );
+            assertThat(
+                returnInternalFiles(testHarness, List.of(blobNameFromGeneration(bccs.get(1).generation()))),
+                hasItem(segment0LiveDocs)
+            );
+            for (int i = 2; i < bccs.size(); i++) {
+                assertThat(commits.get(i).getCommitFiles(), hasItem(segment0LiveDocs));
+                assertThat(
+                    returnInternalFiles(testHarness, List.of(blobNameFromGeneration(bccs.get(i).generation()))),
+                    not(hasItem(segment0LiveDocs))
+                );
+            }
+
+            // Close all local readers and delete commits 0 to 2 locally. BCC 1 is now kept alive by the live docs file it stores and by
+            // the blobs of commits 3 and 4 that reference the file. Every other blob is referenced by commit 3 or 4 too.
+            markLocalUnused(List.of(), commits, commitService, shardId);
+            for (int i = 0; i < 3; i++) {
+                commitService.markCommitDeleted(shardId, commits.get(i).getGeneration());
+            }
+            flushThreadPoolExecutor(testHarness.threadPool, StatelessThreadPools.SHARD_WRITE_THREAD_POOL);
+            assertThat(deletedCommits, empty());
+
+            // Lucene would not delete the live docs file while commits 3 and 4 reference it: the deletion is simulated to verify that
+            // the blobs of commits 3 and 4 alone keep BCC 1 and the file location alive.
+            commitService.onGenerationalFileDeletion(shardId, segment0LiveDocs);
+            flushThreadPoolExecutor(testHarness.threadPool, StatelessThreadPools.SHARD_WRITE_THREAD_POOL);
+            assertThat(deletedCommits, empty());
+            assertThat(
+                commitService.getBlobLocation(shardId, segment0LiveDocs).getBatchedCompoundCommitTermAndGeneration(),
+                equalTo(bccs.get(1))
+            );
+
+            // Deleting commit 3 locally releases the blobs it references, but commit 4 references them all
+            commitService.markCommitDeleted(shardId, commits.get(3).getGeneration());
+            flushThreadPoolExecutor(testHarness.threadPool, StatelessThreadPools.SHARD_WRITE_THREAD_POOL);
+            assertThat(deletedCommits, empty());
+
+            // Deleting commit 4 locally releases every blob, except BCC 3 which stores the still open live docs file of segment _1
+            commitService.markCommitDeleted(shardId, commits.get(4).getGeneration());
+            assertBusy(
+                () -> assertThat(
+                    deletedCommits,
+                    equalTo(
+                        Set.of(
+                            staleCommit(shardId, bccs.get(0)),
+                            staleCommit(shardId, bccs.get(1)),
+                            staleCommit(shardId, bccs.get(2)),
+                            staleCommit(shardId, bccs.get(4))
+                        )
+                    )
+                )
+            );
+            assertThat(commitService.getBlobLocation(shardId, segment0LiveDocs), nullValue());
+
+            commitService.onGenerationalFileDeletion(shardId, liveDocsFileOfSegment1.iterator().next());
+            assertBusy(
+                () -> assertThat(deletedCommits, equalTo(bccs.stream().map(bcc -> staleCommit(shardId, bcc)).collect(Collectors.toSet())))
+            );
         }
     }
 

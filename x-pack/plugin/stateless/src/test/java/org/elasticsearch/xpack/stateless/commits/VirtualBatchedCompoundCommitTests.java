@@ -32,11 +32,13 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 
@@ -828,6 +830,114 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                 vbccWithCopiedGenerationalFiles.getTotalSizeInBytes() - generationalFilesSize,
                 vbccWithCopiedGenerationalFiles.sizeInBytesExcludingCopiedGenerationalFiles()
             );
+        }
+    }
+
+    /**
+     * The copy policy is consulted once per VBCC, when its first commit is appended, with the files of that commit that are stored in
+     * previous blobs. The generational files it selects are copied into the first compound commit and referenced from there by the
+     * following compound commits, while the other generational files are referenced from the blobs storing them.
+     */
+    public void testGenerationalFilesCopyPolicySelectsTheFilesToCopy() throws Exception {
+        var primaryTerm = 1;
+        try (var fakeNode = createFakeNode(primaryTerm)) {
+            var commits = fakeNode.generateCommitsAlternatingAddsAndDeletes(randomIntBetween(4, 8));
+
+            // The first BCC stores the first two commits, the second one adding a generational file of the first segment
+            int intoFirstVbcc = 2;
+            var firstVbcc = new VirtualBatchedCompoundCommit(
+                fakeNode.shardId,
+                "node-id",
+                primaryTerm,
+                commits.getFirst().getGeneration(),
+                (fileName) -> {
+                    throw new AssertionError("Unexpected call");
+                },
+                ESTestCase::randomNonNegativeLong,
+                fakeNode.sharedCacheService.getRegionSize(),
+                randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
+            );
+            for (int i = 0; i < intoFirstVbcc; i++) {
+                assertTrue(firstVbcc.appendCommit(commits.get(i), randomBoolean(), null));
+            }
+            firstVbcc.freeze();
+
+            var firstCommit = commits.get(intoFirstVbcc);
+            var offeredFiles = new AtomicReference<Map<String, BlobLocation>>();
+            var filesToCopy = new HashSet<String>();
+            GenerationalFilesCopyPolicy policy = referencedFiles -> {
+                assertTrue("the policy must be consulted once", offeredFiles.compareAndSet(null, Map.copyOf(referencedFiles)));
+                var generationalFiles = referencedFiles.keySet().stream().filter(StatelessCompoundCommit::isGenerationalFile).toList();
+                assertThat(generationalFiles, not(empty()));
+                filesToCopy.addAll(randomSubsetOf(generationalFiles));
+                return Set.copyOf(filesToCopy);
+            };
+            var secondVbcc = new VirtualBatchedCompoundCommit(
+                fakeNode.shardId,
+                "node-id",
+                primaryTerm,
+                firstCommit.getGeneration(),
+                firstVbcc::getBlobLocation,
+                ESTestCase::randomNonNegativeLong,
+                fakeNode.sharedCacheService.getRegionSize(),
+                randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize()),
+                VirtualBatchedCompoundCommit.UploadStreamHook.NOOP,
+                policy
+            );
+            for (int i = intoFirstVbcc; i < commits.size(); i++) {
+                assertTrue(secondVbcc.appendCommit(commits.get(i), randomBoolean(), null));
+            }
+            secondVbcc.freeze();
+
+            // The policy was offered the files of the first commit that are stored in the first BCC
+            var expectedOfferedFiles = firstCommit.getCommitFiles()
+                .stream()
+                .filter(fileName -> firstCommit.getAdditionalFiles().contains(fileName) == false)
+                .collect(Collectors.toSet());
+            assertThat(offeredFiles.get().keySet(), equalTo(expectedOfferedFiles));
+            offeredFiles.get().forEach((fileName, location) -> assertThat(location, equalTo(firstVbcc.getBlobLocation(fileName))));
+
+            long copiedSize = 0L;
+            for (String fileName : filesToCopy) {
+                copiedSize += firstCommit.getDirectory().fileLength(fileName);
+            }
+            assertThat(secondVbcc.copiedGenerationalFilesSizeInBytes(), equalTo(copiedSize));
+            assertThat(secondVbcc.sizeInBytesExcludingCopiedGenerationalFiles(), equalTo(secondVbcc.getTotalSizeInBytes() - copiedSize));
+
+            var batchedCompoundCommit = secondVbcc.getFrozenBatchedCompoundCommit();
+            var firstBccInternalLocations = firstVbcc.getInternalLocations();
+            var compoundCommits = batchedCompoundCommit.compoundCommits();
+            for (int i = 0; i < compoundCommits.size(); i++) {
+                var compoundCommit = compoundCommits.get(i);
+                for (var entry : compoundCommit.commitFiles().entrySet()) {
+                    var fileName = entry.getKey();
+                    var locationInFirstBcc = firstBccInternalLocations.get(fileName);
+                    if (StatelessCompoundCommit.isGenerationalFile(fileName) == false || locationInFirstBcc == null) {
+                        continue;
+                    }
+                    if (filesToCopy.contains(fileName)) {
+                        // copied into the first compound commit of the second BCC and referenced from there by the following ones
+                        assertThat(fileName, entry.getValue().blobName(), equalTo(secondVbcc.getBlobName()));
+                        assertThat(fileName, compoundCommit.internalFiles().contains(fileName), equalTo(i == 0));
+                    } else {
+                        // not copied: referenced from the first BCC
+                        assertThat(fileName, entry.getValue(), equalTo(locationInFirstBcc));
+                        assertThat(fileName, compoundCommit.internalFiles(), not(hasItem(fileName)));
+                    }
+                }
+            }
+            assertTrue(compoundCommits.getFirst().internalFiles().containsAll(filesToCopy));
+
+            // The written BCC is consistent with the frozen one
+            try (BytesStreamOutput output = new BytesStreamOutput()) {
+                try (var frozenInputStream = secondVbcc.getFrozenInputStreamForUpload()) {
+                    Streams.copy(frozenInputStream, output, false);
+                }
+                assertEquals(batchedCompoundCommit, deserializeBatchedCompoundCommit(secondVbcc.getBlobName(), output));
+                assertEquals(output.size(), batchedCompoundCommit.calculateBccBlobLength());
+            }
+            secondVbcc.close();
+            firstVbcc.close();
         }
     }
 

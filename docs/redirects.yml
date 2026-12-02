@@ -865,3 +865,8 @@ redirects:
       'promql-limitations-unsupported-constructs': 'prometheus-compatibility-basics'
       'promql-limitations-unsupported-query-params': 'prometheus-compatibility-expression-queries'
       'promql-limitations-time-buckets': 'prometheus-compatibility-staleness'
+
+  # CJK stop-word list removed from the stop token filter page
+  'reference/text-analysis/analysis-stop-tokenfilter.md':
+    anchors:
+      'cjk-stop-words':

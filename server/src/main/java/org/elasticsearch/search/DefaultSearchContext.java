@@ -25,6 +25,7 @@ import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.NumericUtils;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.search.SearchType;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
@@ -41,6 +42,7 @@ import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.IndexNumericFieldData;
 import org.elasticsearch.index.fielddata.IndexOrdinalsFieldData;
 import org.elasticsearch.index.fielddata.fieldcomparator.LongValuesComparatorSource;
+import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.IdLoader;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperService;
@@ -872,8 +874,29 @@ final class DefaultSearchContext extends SearchContext {
         if (indexService.getIndexSettings().getIndexSortConfig().containsDescendingTimestampSort() == false) {
             return;
         }
+        // The tail skips documents before the first hit. That is wrong if the collector filters or counts hits, or if a scroll
+        // page only accepts documents after the last one it returned.
+        if (parsedPostFilter() != null
+            || minimumScore() != null
+            || terminateAfter() != DEFAULT_TERMINATE_AFTER
+            || scrollContext() != null) {
+            return;
+        }
+        // The data stream timestamp mapper makes sure that new documents have exactly one @timestamp value
+        if (indexService.mapperService().mappingLookup().isDataStreamTimestampFieldEnabled() == false) {
+            return;
+        }
+        // A runtime field can shadow @timestamp. Its values are not in index sort order, so the sort must read the indexed field.
+        if (searchExecutionContext.getFieldType(DataStream.TIMESTAMP_FIELD_NAME) instanceof DateFieldMapper.DateFieldType == false) {
+            return;
+        }
         SortAndFormats sort = sort();
         if (sort == null) {
+            return;
+        }
+        // Documents with the same timestamp come in any order, so a second sort key can prefer documents before the tail. A point
+        // in time search adds one, _shard_doc.
+        if (sort.sort.getSort().length != 1) {
             return;
         }
         SortField primarySort = sort.sort.getSort()[0];

@@ -20,11 +20,9 @@ import org.elasticsearch.test.ESIntegTestCase;
 import java.util.Collection;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 import static org.elasticsearch.rest.RestStatus.CONFLICT;
-import static org.elasticsearch.test.ESTestCase.safeAwait;
 
 /** Verifies that a scripted delete cannot remove a document changed after the search snapshot. */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 1)
@@ -53,7 +51,7 @@ public class UpdateByQueryScriptedDeleteIT extends ReindexTestCase {
             allowDelete.countDown();
         }
 
-        var response = future.get(30, TimeUnit.SECONDS);
+        var response = safeGet(future);
         assertEquals(0L, response.getDeleted());
         assertEquals(1L, response.getVersionConflicts());
         assertEquals(1, response.getBulkFailures().size());

@@ -69,10 +69,8 @@ public class SearchCaptureContext extends QueryCaptureContext {
     }
 
     /**
-     * The search source being captured: the source after coordinator rewrite, including inference results held by semantic query
-     * builders, or the request's own source when the search failed before rewriting or rewriting left it unchanged. This is absent
-     * when the request has no source. Consumers must treat the source and its query builders as read-only; inference results need not
-     * appear in their JSON output.
+     * The captured search source.
+     * Consumers must treat the source and its query builders as read-only.
      */
     @Nullable
     public SearchSourceBuilder getSource() {

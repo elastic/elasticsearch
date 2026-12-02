@@ -157,7 +157,7 @@ public class CountByDateTruncMultiValueIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * The last bucket starts at the largest date of the index, so its range has the same inclusive bounds and is a single point.
+     * The last bucket starts at the inclusive upper bound of the filter, so once merged with it, its range is a single point.
      * The date field has a custom format, which the bounds of the range, in ISO format, must not be parsed with.
      */
     public void testInclusiveUpperBoundOnLastBucketWithCustomFormat() {
@@ -175,7 +175,9 @@ public class CountByDateTruncMultiValueIT extends AbstractEsqlIntegTestCase {
         bulk.add(client().prepareIndex(customFormat).setSource("d", "2013-07-31"));
         assertFalse(bulk.get().hasFailures());
 
+        // The inclusive upper bound is what makes the range of the last bucket a single point, once it is merged with the bucket's range
         String query = "FROM " + customFormat + """
+             | WHERE d >= "2013-07-29" AND d <= "2013-07-31"
              | STATS c = COUNT(*) BY bucket = DATE_TRUNC(1 day, d)
              | SORT bucket
             """;

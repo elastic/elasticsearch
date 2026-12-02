@@ -157,8 +157,8 @@ public final class ExchangeBuffer {
 
     public void finish(boolean drainingPages) {
         if (drainingPages) {
-            // Set before noMoreInputs: addPage reads them in the other order, so once it sees noMoreInputs it also sees
-            // discardingPages.
+            // Set before noMoreInputs, so that an addPage that sees noMoreInputs from this call also sees discardingPages. An
+            // addPage that still reads discardingPages as false queued its page before this, so discardPages below releases it.
             discardingPages = true;
         }
         noMoreInputs = true;

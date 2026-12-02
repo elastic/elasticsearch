@@ -91,12 +91,18 @@ public class ExchangeBufferTests extends ESTestCase {
     public void testBatchPageOutlivesFinish() {
         ExchangeBuffer buffer = new ExchangeBuffer(randomIntBetween(1, 1000));
         var blockFactory = blockFactory();
+        Page page = randomPage(blockFactory);
+        buffer.addPage(page);
         buffer.finish(false);
         Page batchPage = randomBatchPage(blockFactory);
         buffer.addPage(batchPage);
-        assertThat(buffer.size(), equalTo(1));
+        assertThat(buffer.size(), equalTo(2));
+        assertSame(page, buffer.pollPage());
+        page.releaseBlocks();
         assertSame(batchPage, buffer.pollPage());
         batchPage.releaseBlocks();
+        assertFalse(buffer.isFinished());
+        assertNull(buffer.pollPage());
         assertTrue(buffer.isFinished());
         blockFactory.ensureAllBlocksAreReleased();
     }

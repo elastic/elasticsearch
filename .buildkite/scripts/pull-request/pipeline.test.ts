@@ -1,3 +1,5 @@
+import { readdirSync, readFileSync } from "fs";
+import { parse } from "yaml";
 import { beforeEach, describe, expect, test } from "vitest";
 
 import { generatePipelines } from "./pipeline.ts";
@@ -56,11 +58,17 @@ describe("generatePipelines", () => {
     expect(generatePipelines(`${import.meta.dirname}/mocks/pipelines`, ["build.gradle"])).toEqual([]);
   });
 
-  test("should generate no real pipelines when the PR has the no-ci label", () => {
-    process.env["GITHUB_PR_LABELS"] = "no-ci";
-    process.env["GITHUB_PR_TARGET_BRANCH"] = "main";
+  test("should skip every real pipeline when the PR has the no-ci label", () => {
+    const directory = `${import.meta.dirname}/../../pipelines/pull-request`;
+    const defaults = parse(readFileSync(`${directory}/.defaults.yml`, "utf-8"));
 
-    expect(generatePipelines(undefined, ["build.gradle"])).toEqual([]);
+    const files = readdirSync(directory).filter((file) => file.endsWith(".yml") && !file.endsWith(".defaults.yml"));
+    expect(files.length).toBeGreaterThan(0);
+
+    for (const file of files) {
+      const config = { ...defaults.config, ...parse(readFileSync(`${directory}/${file}`, "utf-8"))?.config };
+      expect([config["skip-labels"] ?? []].flat(), file).toContain("no-ci");
+    }
   });
 
   test("should still generate a pipeline requested by trigger comment when the PR has the no-ci label", () => {

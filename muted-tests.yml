@@ -800,3 +800,8 @@ tests:
   - :server:test
   method: testCancellingAListingReleasesBothPassesWhileASecondPassReplyIsHeld
   issue: https://github.com/elastic/elasticsearch/issues/168345
+- class: org.elasticsearch.xpack.esql.heap_attack.HeapAttackUnmappedLoadAllIT
+  tasks:
+  - :test:external-modules:test-esql-heap-attack:javaRestTest
+  method: testConcurrentWideQueriesCircuitBreakAndEveryNodeStillAnswers
+  issue: https://github.com/elastic/elasticsearch/issues/168351

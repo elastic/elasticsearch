@@ -286,6 +286,11 @@ public class RestEntitlementsCheckAction extends BaseRestHandler {
                 response = new RestResponse(channel, statusCode, e);
                 response.addHeader("actualException", e.getClass().getName());
                 response.addHeader("expectedException", checkAction.expectedExceptionIfDenied.getName());
+                // an action that is denied quietly must return, so the test must not accept an exception from it
+                boolean deniedQuietly = checkAction.isExpectedNoOp()
+                    || checkAction.isExpectedDefaultNull()
+                    || checkAction.expectedDefaultIfDenied().length == 1;
+                response.addHeader("deniedQuietly", String.valueOf(deniedQuietly));
                 if (statusCode == RestStatus.FORBIDDEN && e.getCause() != null) {
                     response.addHeader("notEntitledCause", String.valueOf(hasCause(e, NOT_ENTITLED_EXCEPTION_NAME)));
                 }

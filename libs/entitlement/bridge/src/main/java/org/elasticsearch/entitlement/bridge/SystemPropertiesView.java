@@ -15,6 +15,7 @@ import java.io.OutputStream;
 import java.io.PrintStream;
 import java.io.PrintWriter;
 import java.io.Reader;
+import java.io.Serial;
 import java.io.Writer;
 import java.nio.charset.Charset;
 import java.util.AbstractCollection;
@@ -44,7 +45,8 @@ import java.util.function.UnaryOperator;
 @SuppressWarnings("serial")
 public final class SystemPropertiesView extends Properties {
 
-    private final Supplier<Properties> properties;
+    // transient so that serializing this object cannot hand the supplier to other code
+    private final transient Supplier<Properties> properties;
 
     /**
      * @param properties returns the real system properties, asked on every call because they can be replaced
@@ -79,9 +81,12 @@ public final class SystemPropertiesView extends Properties {
         return false;
     }
 
+    /**
+     * Returns the current value, as the real method does for a key that is already set. Never writes.
+     */
     @Override
     public Object putIfAbsent(Object key, Object value) {
-        return null;
+        return properties().get(key);
     }
 
     @Override
@@ -94,9 +99,12 @@ public final class SystemPropertiesView extends Properties {
         return null;
     }
 
+    /**
+     * Returns the current value, as the real method does for a key that is already set. Never writes.
+     */
     @Override
     public Object computeIfAbsent(Object key, Function<? super Object, ?> mappingFunction) {
-        return null;
+        return properties().get(key);
     }
 
     @Override
@@ -391,6 +399,14 @@ public final class SystemPropertiesView extends Properties {
     @Override
     public Object clone() {
         return properties().clone();
+    }
+
+    /**
+     * Serializes a plain copy in place of this object, so the copy is what gets read back.
+     */
+    @Serial
+    private Object writeReplace() {
+        return clone();
     }
 
     // output

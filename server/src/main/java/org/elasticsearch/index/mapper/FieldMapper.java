@@ -305,9 +305,9 @@ public abstract class FieldMapper extends Mapper {
             }
             // Outside strict-columnar modes (which reject the setting), the row path copies every value of a field under
             // synthetic_source_keep: all, scalars included, into _ignored_source, as it does for a field with no synthetic source of its
-            // own (SYNTHETIC_FALLBACK). The batch path writes neither, so such a field must stay on the row path. No mapper that gets
-            // this far reports FALLBACK today (copy_to, scripts and normalizers are refused above or by the mapper), so that half of the
-            // check guards mappers added later.
+            // own (SYNTHETIC_FALLBACK). The batch path writes neither, so such a field must stay on the row path. A keyword field whose
+            // normalizer keeps the original value reports FALLBACK, and this is the check that refuses it; copy_to and scripts are
+            // refused above.
             if (indexSettings.getMode().isStrictColumnar() == false
                 && FallbackPostMapper.capturesScalarValues(
                     syntheticSourceMode() == SyntheticSourceMode.FALLBACK,
@@ -349,7 +349,7 @@ public abstract class FieldMapper extends Mapper {
 
     /**
      * Whether {@link #mapColumnBatch} takes a source column of this {@link EscfColumnKind}. A batch with a column the mapper does
-     * not take falls back to the row path before any column is mapped.
+     * not take falls back to the row path before any column is mapped. Not asked for a column without values, which is not mapped.
      */
     public boolean supportsColumnKind(byte kind) {
         return true;
@@ -438,6 +438,15 @@ public abstract class FieldMapper extends Mapper {
                     }
                 }
             }
+        }
+        // No document of this chunk has the field, so there is nothing to map, as on the row path. The column still has the kind that
+        // other chunks of the batch gave it, which this mapper possibly does not take.
+        if (source.hasPresentDoc() == false) {
+            // A multi-field has no other caller, and can be nullability=false when this field is not.
+            for (FieldMapper subMapper : builderParams.multiFields) {
+                subMapper.mapColumnBatch(ctx, source);
+            }
+            return;
         }
         // Outside strict-columnar modes (which reject the setting), a non-default synthetic_source_keep makes the row path keep array
         // source as-is, either as positional offsets or in _ignored_source, neither of which the batch path writes.

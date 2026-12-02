@@ -989,6 +989,7 @@ public class EsqlSession {
                     if (plan.anyMatch(ExternalRelation.class::isInstance)) {
                         executionInfo.markExternalSource();
                         recordExternalRelations(plan, planTelemetry);
+                        recordDatasets(plan, projectMetadata, executionInfo);
                     }
 
                     var logicalPlanPreOptimizer = new LogicalPlanPreOptimizer(
@@ -1498,6 +1499,21 @@ public class EsqlSession {
                 ExternalSourceMetrics.canonicalFormat(relation.sourceType())
             )
         );
+    }
+
+    /**
+     * Records the datasets the plan reads, and their data sources, for the query log. A dataset deleted since it was resolved
+     * is recorded without its data source.
+     */
+    static void recordDatasets(LogicalPlan plan, @Nullable ProjectMetadata projectMetadata, EsqlExecutionInfo executionInfo) {
+        plan.forEachDown(ExternalRelation.class, relation -> {
+            String name = relation.datasetName();
+            if (name == null) {
+                return;
+            }
+            Dataset dataset = projectMetadata == null ? null : DatasetMetadata.get(projectMetadata).get(name);
+            executionInfo.addDataset(name, dataset == null ? null : dataset.dataSource().getName());
+        });
     }
 
     static void collectPinnedReads(ExternalRelation relation, boolean dropRowCount, Map<String, PinnedColumns> into) {

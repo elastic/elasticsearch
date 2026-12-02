@@ -36,6 +36,7 @@ import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
+import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.ScoreDoc;
@@ -131,6 +132,7 @@ import java.util.function.Supplier;
 import static java.util.Collections.emptyMap;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.mockito.Mockito.mock;
@@ -861,6 +863,87 @@ public class WildcardFieldMapperTests extends MapperTestCase {
                 }
             }
         });
+    }
+
+    /**
+     * A fragment of supplementary non-letters is shorter than an ngram but folds to the length of one, and is only the start of
+     * the ngrams indexed at its position, so it must still constrain the query without being looked up as a whole ngram.
+     */
+    public void testSupplementaryNonLetterFragmentsSearchResultsVersusKeywordField() throws IOException {
+        String grin = new String(Character.toChars(0x1F600));
+        String rocket = new String(Character.toChars(0x1F680));
+        List<String> values = List.of(
+            "a" + grin + rocket + "b",
+            grin + rocket,
+            grin + rocket + "a",
+            rocket + grin + "a",
+            grin + "a",
+            "a" + grin,
+            "ab",
+            "a b",
+            "b"
+        );
+        withIndex(values, false, (searcher, wc) -> {
+            MappedFieldType kw = keywordFieldType.fieldType();
+            for (boolean caseInsensitive : new boolean[] { false, true }) {
+                String wildcard = "*" + grin + rocket + "*";
+                assertSameHits(
+                    searcher,
+                    kw.wildcardQuery(wildcard, null, caseInsensitive, MOCK_CONTEXT),
+                    wc.wildcardQuery(wildcard, null, caseInsensitive, MOCK_CONTEXT)
+                );
+                assertSameHits(
+                    searcher,
+                    kw.prefixQuery(grin + rocket, null, caseInsensitive, MOCK_CONTEXT),
+                    wc.prefixQuery(grin + rocket, null, caseInsensitive, MOCK_CONTEXT)
+                );
+                int flags = caseInsensitive ? RegExp.CASE_INSENSITIVE : 0;
+                String regexp = ".*\"" + grin + rocket + "\".*";
+                assertSameHits(
+                    searcher,
+                    kw.regexpQuery(regexp, RegExp.ALL, flags, 20000, null, MOCK_CONTEXT),
+                    wc.regexpQuery(regexp, RegExp.ALL, flags, 20000, null, MOCK_CONTEXT)
+                );
+            }
+            for (int prefixLength = 0; prefixLength <= 3; prefixLength++) {
+                String fuzzy = grin + rocket + "a";
+                assertSameHits(
+                    searcher,
+                    kw.fuzzyQuery(fuzzy, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT),
+                    wc.fuzzyQuery(fuzzy, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT)
+                );
+            }
+        });
+    }
+
+    /** Folding makes an ngram with a supplementary non-letter longer than an ngram, but it is still looked up as a whole term. */
+    public void testNgramWithSupplementaryNonLetterIsLookedUpAsTerm() {
+        String grin = new String(Character.toChars(0x1F600));
+        String folded = WildcardFieldMapper.PunctuationFoldingFilter.normalize("ab" + grin);
+        assertThat(folded.codePointCount(0, folded.length()), equalTo(4));
+        MappedFieldType wc = wildcardFieldType.fieldType();
+        List<Query> queries = List.of(
+            wc.wildcardQuery("*ab" + grin + "*", null, false, MOCK_CONTEXT),
+            wc.wildcardQuery("*ab" + grin + "*", null, true, MOCK_CONTEXT),
+            wc.regexpQuery(".*\"ab" + grin + "\".*", RegExp.ALL, 0, 20000, null, MOCK_CONTEXT),
+            wc.regexpQuery(".*\"ab" + grin + "\".*", RegExp.ALL, RegExp.CASE_INSENSITIVE, 20000, null, MOCK_CONTEXT)
+        );
+        for (Query query : queries) {
+            List<Query> leaves = new ArrayList<>();
+            collectLeaves(((BinaryDvConfirmedQuery) query).getApproximationQuery(), leaves);
+            assertThat(query.toString(), leaves, hasItem(new TermQuery(new Term(WILDCARD_FIELD_NAME, folded))));
+            assertThat(query.toString(), leaves.stream().anyMatch(leaf -> leaf instanceof PrefixQuery), equalTo(false));
+        }
+    }
+
+    private static void collectLeaves(Query query, List<Query> leaves) {
+        if (query instanceof BooleanQuery booleanQuery) {
+            booleanQuery.clauses().forEach(clause -> collectLeaves(clause.query(), leaves));
+        } else if (query instanceof ConstantScoreQuery constantScoreQuery) {
+            collectLeaves(constantScoreQuery.getQuery(), leaves);
+        } else {
+            leaves.add(query);
+        }
     }
 
     /** Pairs of keyword and wildcard field queries, of each case-insensitive query type, built from the given text. */

@@ -52,7 +52,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.elasticsearch.test.NodeRoles.onlyRoles;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 
 /**
  * Proves that the ES|QL datafeed node-failure retry (see {@code EsqlQueryRunner#isRetryableNodeFailure})
@@ -302,7 +304,9 @@ public class EsqlDatafeedNodeChurnIT extends BaseMlIntegTestCase {
             GetJobsStatsAction.INSTANCE,
             new GetJobsStatsAction.Request(jobId)
         ).actionGet();
-        assertThat(response.getResponse().results().size(), equalTo(1));
+        // A node failure means the stats fell back to persisted data counts instead of the job's live counts.
+        assertThat(response.getNodeFailures(), empty());
+        assertThat(response.getResponse().results(), hasSize(1));
         return response.getResponse().results().get(0).getDataCounts().getProcessedRecordCount();
     }
 

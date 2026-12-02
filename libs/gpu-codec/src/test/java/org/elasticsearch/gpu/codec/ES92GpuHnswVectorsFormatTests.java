@@ -25,6 +25,7 @@ import static org.elasticsearch.gpu.codec.ES92GpuHnswVectorsFormat.DEFAULT_BEAM_
 import static org.elasticsearch.gpu.codec.ES92GpuHnswVectorsFormat.DEFAULT_MAX_CONN;
 
 @RunWith(ESRandomizedRunner.class)
+@LuceneTestCase.SuppressReproduceLine
 // CuVS prints tons of logs to stdout
 @LuceneTestCase.SuppressSysoutChecks(bugUrl = "https://github.com/rapidsai/cuvs/issues/1310")
 public class ES92GpuHnswVectorsFormatTests extends BaseKnnVectorsFormatTestCase {

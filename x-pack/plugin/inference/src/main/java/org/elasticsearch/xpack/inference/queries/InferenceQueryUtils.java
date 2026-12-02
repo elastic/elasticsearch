@@ -310,7 +310,9 @@ public final class InferenceQueryUtils {
             EmbeddingFloatResults.Embedding merged = embeddings.stream().reduce(EmbeddingFloatResults.Embedding::merge).orElseThrow();
             float[] values = merged.values();
             float squaredMagnitude = VectorUtil.dotProduct(values, values);
-            if (squaredMagnitude == 0f) {
+
+            // l2_norm fields accept a zero query vector; the other similarities reject it, so explain why it happened
+            if (squaredMagnitude == 0f && similarity != SimilarityMeasure.L2_NORM) {
                 return new ErrorInferenceResults(
                     new IllegalArgumentException(
                         "The "

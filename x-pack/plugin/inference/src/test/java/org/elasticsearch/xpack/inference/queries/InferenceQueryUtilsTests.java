@@ -24,6 +24,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
@@ -123,16 +124,20 @@ public class InferenceQueryUtilsTests extends ESTestCase {
         assertError.accept(new GenericDenseEmbeddingBitResults(embeddings), GenericDenseEmbeddingBitResults.NAME);
     }
 
-    public void testZeroMagnitudeMean_ReturnsError() {
+    public void testZeroMagnitudeMean() {
         String inferenceId = randomAlphaOfLength(8);
-
-        InferenceResults result = InferenceQueryUtils.combineQueryEmbeddings(
+        Function<SimilarityMeasure, InferenceResults> combineToZero = similarity -> InferenceQueryUtils.combineQueryEmbeddings(
             floatResults(new float[] { 1.0f, 0.0f }, new float[] { -1.0f, 0.0f }),
-            randomSimilarity(),
+            similarity,
             inferenceId
         );
 
-        Exception error = getError(result);
+        // l2_norm fields accept a zero query vector
+        InferenceResults l2NormResult = combineToZero.apply(SimilarityMeasure.L2_NORM);
+        assertThat(l2NormResult, instanceOf(MlDenseEmbeddingResults.class));
+        assertArrayEquals(new double[] { 0.0, 0.0 }, ((MlDenseEmbeddingResults) l2NormResult).getInference(), DELTA);
+
+        Exception error = getError(combineToZero.apply(randomSimilarity(Set.of(SimilarityMeasure.L2_NORM))));
         assertThat(error, instanceOf(IllegalArgumentException.class));
         assertThat(
             error.getMessage(),

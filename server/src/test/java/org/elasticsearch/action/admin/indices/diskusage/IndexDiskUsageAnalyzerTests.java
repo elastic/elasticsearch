@@ -94,6 +94,7 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -518,12 +519,58 @@ public class IndexDiskUsageAnalyzerTests extends ESTestCase {
         }
     }
 
+    private record ColumnarUsage(long fileBytes, long docValuesBytes) {}
+
     /**
      * A ColumNAR column reports its size from its metadata, so the analyzed sizes of its fields must add up to the format's
      * files, apart from the headers and footers that belong to no field. Its skip index is not a Lucene skipper, so its bytes
      * are doc values bytes of the field and no skipper bytes are reported. A field of another format shares the segment.
+     *
+     * <p>The same documents are written twice, the second time without the vocabulary summary of {@code columnar_string}. The
+     * summary is stored apart from the values, so the files must be larger with it, which shows that it is written, and the
+     * analyzed size must grow by exactly as much, which shows that it is counted.
      */
     public void testColumnarDocValuesSizesComeFromMetadata() throws Exception {
+        final int numDocs = between(3000, 4000);
+        final long[][] longValues = new long[numDocs][];
+        final List<List<BytesRef>> terms = new ArrayList<>(numDocs);
+        for (int i = 0; i < numDocs; i++) {
+            longValues[i] = new long[] { randomLong(), randomLong() };
+            terms.add(List.of(new BytesRef(randomFrom("a", "b", "c")), new BytesRef(randomAlphaOfLength(20))));
+        }
+        final long[] luceneValues = randomLongs(numDocs);
+
+        final StringColumnOptions withSummary = StringColumnOptions.DEFAULT;
+        final StringColumnOptions withoutSummary = withSummary.withPolicies(StringColumnOptions.DEFAULT_DICTIONARY, SummaryPolicy.NONE);
+        final ColumnarUsage with = indexAndAnalyzeColumnar(withSummary, longValues, terms, luceneValues);
+        final ColumnarUsage without = indexAndAnalyzeColumnar(withoutSummary, longValues, terms, luceneValues);
+
+        assertThat("the summary of columnar_string is written", with.fileBytes(), greaterThan(without.fileBytes()));
+        assertThat(
+            "and counted, to the byte",
+            with.docValuesBytes() - without.docValuesBytes(),
+            equalTo(with.fileBytes() - without.fileBytes())
+        );
+    }
+
+    private static long[] randomLongs(int count) {
+        final long[] values = new long[count];
+        for (int i = 0; i < count; i++) {
+            values[i] = randomLong();
+        }
+        return values;
+    }
+
+    /**
+     * Writes {@code columnar_long}, {@code columnar_string} with {@code termsOptions}, a sorted plain {@code columnar_string_sorted}
+     * and a Lucene field, checks what the analyzer reports for them, and answers what the ColumNAR files and fields come to.
+     */
+    private ColumnarUsage indexAndAnalyzeColumnar(
+        StringColumnOptions termsOptions,
+        long[][] longValues,
+        List<List<BytesRef>> terms,
+        long[] luceneValues
+    ) throws Exception {
         final StringColumnOptions.Sizes defaultSizes = StringColumnOptions.DEFAULT.sizes();
         // Small chunks, so that the skip index over the sorted values has far more bytes than the tolerance of the check below.
         final StringColumnOptions.Sizes smallChunks = new StringColumnOptions.Sizes(
@@ -543,8 +590,7 @@ public class IndexDiskUsageAnalyzerTests extends ESTestCase {
             (fieldName, type) -> NumericPipeline::defaultPipeline,
             field -> field.name.startsWith("columnar_string") ? ColumnarFieldType.STRING : ColumnarFieldType.LONG,
             ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
-            // The other string field keeps the default options, so its dictionary or vocabulary summary stays covered.
-            (fieldName, type) -> fieldName.equals("columnar_string_sorted") ? plainWithSkipper : StringColumnOptions.DEFAULT,
+            (fieldName, type) -> fieldName.equals("columnar_string_sorted") ? plainWithSkipper : termsOptions,
             FormatVersion.CURRENT
         );
         final DocValuesFormat luceneFormat = new Lucene90DocValuesFormat();
@@ -560,22 +606,23 @@ public class IndexDiskUsageAnalyzerTests extends ESTestCase {
         binary.freeze();
         final BytesRefBuilder numericBuilder = new BytesRefBuilder();
         final StringBinaryPayload.Builder stringBuilder = new StringBinaryPayload.Builder();
-        final int numDocs = between(3000, 4000);
         final String padding = "x".repeat(80);
         try (Directory dir = createNewDirectory()) {
             final IndexWriterConfig config = new IndexWriterConfig().setCommitOnClose(true).setUseCompoundFile(false).setCodec(codec);
             try (IndexWriter writer = new IndexWriter(dir, config)) {
-                for (int i = 0; i < numDocs; i++) {
+                for (int i = 0; i < longValues.length; i++) {
                     final Document doc = new Document();
-                    final long[] values = { randomLong(), randomLong() };
                     doc.add(
-                        new Field("columnar_long", BytesRef.deepCopyOf(NumericBinaryPayload.encode(values, 2, numericBuilder)), binary)
+                        new Field(
+                            "columnar_long",
+                            BytesRef.deepCopyOf(NumericBinaryPayload.encode(longValues[i], 2, numericBuilder)),
+                            binary
+                        )
                     );
-                    final List<BytesRef> terms = List.of(new BytesRef(randomFrom("a", "b", "c")), new BytesRef(randomAlphaOfLength(20)));
-                    doc.add(new Field("columnar_string", BytesRef.deepCopyOf(stringBuilder.encode(terms)), binary));
+                    doc.add(new Field("columnar_string", BytesRef.deepCopyOf(stringBuilder.encode(terms.get(i))), binary));
                     final BytesRef sorted = new BytesRef(String.format(Locale.ROOT, "value-%08d-%s", i, padding));
                     doc.add(new Field("columnar_string_sorted", BytesRef.deepCopyOf(stringBuilder.encode(List.of(sorted))), binary));
-                    doc.add(new NumericDocValuesField(luceneField, randomLong()));
+                    doc.add(new NumericDocValuesField(luceneField, luceneValues[i]));
                     writer.addDocument(doc);
                 }
             }
@@ -598,7 +645,9 @@ public class IndexDiskUsageAnalyzerTests extends ESTestCase {
                 formatFileBytes(dir, columnarFormat, "cns"),
                 greaterThan(2048L)
             );
-            assertUnattributedBytes(formatFileBytes(dir, columnarFormat, "cnd", "cnm", "cns", "cna", "cnl", "cnn"), columnarBytes, 1024);
+            final long columnarFileBytes = formatFileBytes(dir, columnarFormat, "cnd", "cnm", "cns", "cna", "cnl", "cnn");
+            assertUnattributedBytes(columnarFileBytes, columnarBytes, 1024);
+            return new ColumnarUsage(columnarFileBytes, columnarBytes);
         }
     }
 

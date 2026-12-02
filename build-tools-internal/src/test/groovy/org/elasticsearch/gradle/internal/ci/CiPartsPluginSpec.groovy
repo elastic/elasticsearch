@@ -140,6 +140,56 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         kept.every { it.size() > 50 }
     }
 
+    def "every test task runs in exactly the parts the assignment gives it"() {
+        given:
+        // not in the assignment, so placed by the stable hash of its path
+        project.tasks.register("javaRestTest", Test)
+        project.tasks.named("check") { dependsOn "javaRestTest" }
+        applyPluginUnderTest(project)
+        def assignment = service().assignment()
+        def partsOf = { String path -> (1..3).findAll { names(it).contains(path) } }
+
+        expect:
+        partsOf(":lib:test") == [1]
+        partsOf(":lib:internalClusterTest") == [2]
+        // split tasks run in every part that holds one of their shards
+        partsOf(":lib:yamlRestTest") == [2, 3]
+        partsOf(":lib:javaRestTest") == [assignment.partOfTest(":lib:javaRestTest")]
+    }
+
+    def "test tasks missing from the assignment are reported once with the part they run in"() {
+        given:
+        project.tasks.register("javaRestTest", Test)
+        project.tasks.named("check") { dependsOn "javaRestTest" }
+        applyPluginUnderTest(project)
+        (1..3).each { names(it) }
+        // resolving a part's dependencies again does not report the task again
+        names(1)
+
+        expect:
+        service().unassignedTestTasks() == [(":lib:javaRestTest"): service().assignment().partOfTest(":lib:javaRestTest")]
+    }
+
+    def "tasks of other projects are added as a whole to the home part without looking into them"() {
+        given:
+        def other = buildProject("other", rootProject)
+        def otherTest = other.tasks.register("test", Test)
+        def otherWork = other.tasks.register("work") { doLast {} }
+        def otherLifecycle = other.tasks.register("verify") { dependsOn otherTest, otherWork }
+        project.tasks.named("check") { dependsOn otherLifecycle }
+        applyPluginUnderTest(project)
+
+        expect:
+        // inspecting another project's tasks would break isolated projects; Gradle still runs what the lifecycle task depends on
+        names(3).contains(":other:verify")
+        (names(1) + names(2) + names(3)).intersect([":other:test", ":other:work"]).isEmpty()
+        (names(1) + names(2)).contains(":other:verify") == false
+    }
+
+    private CiPartsBuildService service() {
+        return project.gradle.sharedServices.registrations.getByName("ciParts").service.get() as CiPartsBuildService
+    }
+
     private Set<String> names(int part) {
         def task = project.tasks.getByName("checkPart$part")
         return task.taskDependencies.getDependencies(task).collect { it.path } as Set

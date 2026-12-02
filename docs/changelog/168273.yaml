@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168273
+summary: Skip a redundant lookup in the LOAD_ALL walk
+type: enhancement

@@ -799,3 +799,7 @@ tests:
   tasks:
   - :x-pack:qa:multi-cluster-search-security:yamlRestTest
   issue: https://github.com/elastic/elasticsearch/issues/168418
+- class: org.elasticsearch.discovery.ec2.DiscoveryEc2SpecialNetworkAddressesIT
+  tasks:
+  - :plugins:discovery-ec2:internalClusterTest
+  issue: https://github.com/elastic/elasticsearch/issues/168431

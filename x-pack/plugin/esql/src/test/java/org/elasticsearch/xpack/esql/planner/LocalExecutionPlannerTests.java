@@ -881,6 +881,11 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             new ReferenceAttribute(Source.EMPTY, null, "event.message", DataType.KEYWORD)
         );
         assertThat(LocalExecutionPlanner.externalReaderRowBytes(nested, List.of(withoutColumn.build()), Map.of(), 0, 0), nullValue());
+        // The same holds for a top-level logical name declared as a rename of a nested physical path.
+        assertThat(
+            LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(withoutColumn.build()), Map.of("message", "event.message"), 0, 0),
+            nullValue()
+        );
         // Two requested columns without sizes: the split is not otherwise fully measured, so neither is believed absent.
         List<Attribute> twoMissing = List.of(
             new ReferenceAttribute(Source.EMPTY, null, "id", DataType.KEYWORD),

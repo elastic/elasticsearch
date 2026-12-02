@@ -3272,9 +3272,9 @@ public class LocalExecutionPlanner {
      * column they hold, so a split that is otherwise fully measured and lacks only this column does not have it.
      */
     private static boolean knownAbsent(SplitStats splitStats, String name, String physical, int requestedColumns, int sizelessColumns) {
-        if (requestedColumns < 2 || sizelessColumns != 1 || name.indexOf('.') >= 0) {
-            // A nested leaf (dotted name) is never believed absent: a split's statistics may be keyed by top-level
-            // column only, which would make a present leaf look absent.
+        if (requestedColumns < 2 || sizelessColumns != 1 || name.indexOf('.') >= 0 || physical.indexOf('.') >= 0) {
+            // A nested leaf (dotted logical or renamed physical name) is never believed absent: a split's statistics
+            // may be keyed by top-level column only, which would make a present leaf look absent.
             return false;
         }
         long rowCount = splitStats.rowCount();

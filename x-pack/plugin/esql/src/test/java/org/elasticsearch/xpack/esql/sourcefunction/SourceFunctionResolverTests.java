@@ -19,6 +19,7 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
@@ -30,6 +31,7 @@ import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedSourceFunctionRelation;
@@ -700,7 +702,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
             IllegalStateException.class,
             () -> resolve(new Caching(), new UnionAll(Source.EMPTY, List.of(named("caching"), named("caching")), List.of()))
         );
-        assertThat(e.getMessage(), containsString("source function [caching] answered more than one place with one relation"));
+        assertThat(e.getMessage(), containsString("source function [caching] answered more than one place with the same relation"));
     }
 
     /**
@@ -781,7 +783,48 @@ public class SourceFunctionResolverTests extends ESTestCase {
             )
         );
         assertThat(e.getMessage(), containsString("source function [sharing_column_ids] answered more than one place"));
-        assertThat(e.getMessage(), containsString("same column, by its id,"));
+        assertThat(e.getMessage(), containsString("same column id"));
+    }
+
+    /**
+     * The id check is not a page check: a relation of a kind that carries no page, built fresh per call over one
+     * column, still puts that column's id under both parents.
+     */
+    public void testTwoPlacesAnsweredWithOneColumnIdInARowIsRefused() {
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> resolve(
+                new SharingRowColumn(),
+                new UnionAll(Source.EMPTY, List.of(named("sharing_row_column"), named("sharing_row_column")), List.of())
+            )
+        );
+        assertThat(e.getMessage(), containsString("source function [sharing_row_column] answered more than one place"));
+        assertThat(e.getMessage(), containsString("same column id"));
+    }
+
+    /** A new {@link Row} per call, around one held field, so only the column's id is shared. */
+    private static class SharingRowColumn implements SourceFunction {
+        private final Alias field = new Alias(Source.EMPTY, "n", Literal.integer(Source.EMPTY, 1));
+
+        @Override
+        public String name() {
+            return "sharing_row_column";
+        }
+
+        @Override
+        public SourceFunctionSignature signature() {
+            return SourceFunctionSignature.of(SourceFunctionSignature.string("x"));
+        }
+
+        @Override
+        public void toRelation(
+            SourceFunctionInvocation call,
+            List<NamedExpression> metadataFields,
+            ProjectMetadata projectMetadata,
+            ActionListener<LeafPlan> listener
+        ) {
+            listener.onResponse(new Row(call.source(), List.of(field)));
+        }
     }
 
     /** One page held across calls, with columns minted fresh each time, so only the page is shared. */

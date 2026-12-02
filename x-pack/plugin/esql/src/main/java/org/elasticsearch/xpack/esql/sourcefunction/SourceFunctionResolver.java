@@ -44,9 +44,10 @@ import java.util.concurrent.Executor;
  * function, not here. Nothing here reads a function's arguments, holds a collaborator, or itself checks a
  * privilege.
  * <p>
- * What it never does is change what a function handed back. A returned leaf is installed as it came, so nothing
- * here needs to know which kind of relation it is: this checks what it was given and stops there. The checks are
- * the facility's, the relation is the function's.
+ * What it never does is change what a function handed back. A returned leaf is installed as it came. Two checks
+ * look at its kind, each only because the thing it checks exists on one kind alone: a page is checked where a
+ * relation carries one, and a view name where a relation names a pattern. The checks are the facility's, the
+ * relation is the function's.
  * <p>
  * Resolution of the <i>name</i> happens before any of it, so a misspelled function is answered by its own
  * diagnostic at its own position rather than by whatever the next stage would have made of it.
@@ -233,19 +234,15 @@ public class SourceFunctionResolver {
         Map<LeafPlan, UnresolvedSourceFunctionRelation> installed = new IdentityHashMap<>(leaves.size());
         for (int i = 0; i < leaves.size(); i++) {
             if (installed.put(relations[i], leaves.get(i)) != null) {
-                throw new IllegalStateException(
-                    "source function ["
-                        + functions.get(i).name()
-                        + "] answered more than one place with one relation, which cannot stand in both. A call under"
-                        + " several FORK branches or LET references is asked once per place, and each place needs its own"
-                );
+                throw sharedBetweenPlaces(functions.get(i).name(), "relation");
             }
         }
         // Object identity is not the whole of the obligation, and on its own it enforces neither thing the
         // paragraph above promises. Two DISTINCT relations can still carry the one page and the one set of
         // attribute ids: a function holding a static column list and a cached Page, handing back a new
         // LocalRelation around them per call, passes the check above and breaks both. So a relation built with
-        // rows is checked for what it actually shares. peek() is the right reader for that -- its contract
+        // rows is checked for its page, and every relation for its ids, since every kind carries attributes and only
+        // one carries a page. peek() is the right reader for that -- its contract
         // forbids copying, where get() may -- and an empty supplier mints a fresh page per call, so an empty
         // relation at two places is not mistaken for a shared one.
         Map<Page, UnresolvedSourceFunctionRelation> pages = new IdentityHashMap<>(leaves.size());
@@ -256,10 +253,10 @@ public class SourceFunctionResolver {
                 if (page != null && pages.put(page, leaves.get(i)) != null) {
                     throw sharedBetweenPlaces(functions.get(i).name(), "page");
                 }
-                for (Attribute attribute : local.output()) {
-                    if (ids.put(attribute.id(), leaves.get(i)) != null) {
-                        throw sharedBetweenPlaces(functions.get(i).name(), "column, by its id,");
-                    }
+            }
+            for (Attribute attribute : relations[i].output()) {
+                if (ids.put(attribute.id(), leaves.get(i)) != null) {
+                    throw sharedBetweenPlaces(functions.get(i).name(), "column id");
                 }
             }
         }
@@ -351,7 +348,7 @@ public class SourceFunctionResolver {
                 + function
                 + "] answered more than one place with the same "
                 + what
-                + " which cannot stand in both. A call under several FORK branches or LET references is asked"
+                + ", which cannot stand in both. A call under several FORK branches or LET references is asked"
                 + " once per place, and each place needs its own"
         );
     }

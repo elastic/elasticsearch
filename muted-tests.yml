@@ -659,10 +659,6 @@ tests:
   - :x-pack:plugin:ml:internalClusterTest
   method: testNodeChurnDuringRealtimeShouldRecoverAndKeepDatafeedStarted
   issue: https://github.com/elastic/elasticsearch/issues/166780
-- class: org.elasticsearch.xpack.esql.expression.function.aggregate.TopTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  issue: https://github.com/elastic/elasticsearch/issues/167247
 - class: org.elasticsearch.repositories.gcs.GoogleCloudStorageBlobContainerStatsTests
   tasks:
   - :modules:repository-gcs:test
@@ -749,11 +745,6 @@ tests:
   - :x-pack:plugin:security:internalClusterTest
   method: testThatPluginIsLoaded
   issue: https://github.com/elastic/elasticsearch/issues/167800
-- class: org.elasticsearch.xpack.esql.datasource.parquet.GzipPageInflaterTests
-  tasks:
-  - :x-pack:plugin:esql-datasource-parquet:test
-  method: testHeaderOnlySuffixAfterCompleteMemberIsEos
-  issue: https://github.com/elastic/elasticsearch/issues/167805
 - class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderTests
   tasks:
   - :x-pack:plugin:esql:test
@@ -794,3 +785,13 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: test {csv-spec:exponential_histogram.timeseriesAvgOverTimeWithInlineFilterGroupByAll}
   issue: https://github.com/elastic/elasticsearch/issues/168201
+- class: org.elasticsearch.xpack.esql.qa.multi_node.EsqlSpecSubqueryWithTsSourceIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:multi-node:csvSpecTests
+  method: test {csv-spec:subquery_with_ts_source.subqueryInFromWithTsSubqueryAndInlineStatsInSubquery}
+  issue: https://github.com/elastic/elasticsearch/issues/168280
+- class: org.elasticsearch.xpack.security.transport.CrossClusterSigningConfigReloaderIntegTests
+  tasks:
+  - :x-pack:plugin:security:internalClusterTest
+  method: testAddSecureSettingsConfigRuntime
+  issue: https://github.com/elastic/elasticsearch/issues/168282

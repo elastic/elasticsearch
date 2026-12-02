@@ -169,14 +169,14 @@ public class UriParts {
     /**
      * A default implementation of {@link UriPartsCollector} that writes to a {@link Map}.
      */
-    public static final class UriPartsMapCollector implements UriPartsCollector {
+    private static final class UriPartsMapCollector implements UriPartsCollector {
 
         private final Map<String, Object> map;
 
         /**
          * @param map the map to put the collected values into; the caller keeps the reference and reads the results from it
          */
-        public UriPartsMapCollector(Map<String, Object> map) {
+        UriPartsMapCollector(Map<String, Object> map) {
             this.map = map;
         }
 

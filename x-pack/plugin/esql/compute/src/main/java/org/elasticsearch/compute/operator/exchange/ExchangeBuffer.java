@@ -34,7 +34,7 @@ public final class ExchangeBuffer {
     private final SubscribableListener<Void> completionFuture = new SubscribableListener<>();
 
     private volatile boolean noMoreInputs = false;
-    private volatile boolean drained = false;
+    private volatile boolean discardingPages = false;
 
     public ExchangeBuffer(int maxSize) {
         this(maxSize, page -> {});
@@ -59,9 +59,9 @@ public final class ExchangeBuffer {
         }
         if (noMoreInputs) {
             // O(N) but acceptable because it only occurs with the stop API, and the queue size should be very small.
-            // A batch page outlives a finish that keeps the pages, as its reader still needs every page of the batch. A drained
-            // buffer has no reader left, so it releases batch pages too.
-            if (page.batchMetadata() == null || drained) {
+            // A batch page outlives a finish that keeps the pages, as its reader still needs every page of the batch. A buffer
+            // that discards its pages has no reader left, so it releases batch pages too.
+            if (page.batchMetadata() == null || discardingPages) {
                 if (queue.removeIf(p -> p == page)) {
                     discard(page);
                     final int size = queueSize.decrementAndGet();
@@ -157,8 +157,9 @@ public final class ExchangeBuffer {
 
     public void finish(boolean drainingPages) {
         if (drainingPages) {
-            // Set before noMoreInputs: addPage reads them in the other order, so once it sees noMoreInputs it also sees drained.
-            drained = true;
+            // Set before noMoreInputs: addPage reads them in the other order, so once it sees noMoreInputs it also sees
+            // discardingPages.
+            discardingPages = true;
         }
         noMoreInputs = true;
         if (drainingPages) {

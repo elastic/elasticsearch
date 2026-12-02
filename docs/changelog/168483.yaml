@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168483
+summary: Read NDJSON as one record per line
+type: bug

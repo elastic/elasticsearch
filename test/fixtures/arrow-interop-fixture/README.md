@@ -188,6 +188,18 @@ Types are named like pyarrow's string representation, for the types that Elastic
 Extension types (such as `geoarrow.wkb`) are not interpreted: libraries that don't know them read the storage
 type (e.g. `binary`), and the extension is visible in the field's `metadata`.
 
+## Data libraries: tried, not kept
+
+Loading the response in the libraries that people analyze Arrow data with (`pandas`, `polars`, `DuckDB`) was tried, and is not
+part of the fixture. It was a third image, with a script that loaded the stream in each library (`polars` has its own Arrow reader,
+`pandas` and `DuckDB` go through `pyarrow`) and printed their values, normalized for their conventions for nulls, timestamps and lists.
+Their values were the ones expected, for a result in one batch and in several, so it found nothing.
+
+It was not kept because of its size: the image was about 950 MB, against about 540 MB for the Python client and 370 MB for the Node.js
+one, which CI would have to cache for a check that adds little. Two of the three libraries read the stream with `pyarrow`, which the
+Python client already checks, and what they add is their conversions of the values, such as `pandas` having integers with nulls as
+floats. If those conversions become a concern, a third image like this one is where they would go.
+
 ## Adding a language
 
 1. Add `docker/<language>/` with a `Dockerfile` and a script that follows the contract above.

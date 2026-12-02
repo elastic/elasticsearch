@@ -240,6 +240,7 @@ public final class ShardBatchIndexer {
                         }
                         location = TransportWriteAction.locationToSync(location, result.getTranslogLocation(), true);
                     }
+                    logger.trace("batch indexed [{}] operations on replica shard [{}]", results.size(), replica.shardId());
                 }
             }
 

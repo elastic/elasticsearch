@@ -71,6 +71,7 @@ public final class StreamQueryTestUtils {
             bulks,
             breaker,
             options,
+            EsqlQueryRequest.DEFAULT_KEEP_ALIVE,
             StreamMetrics.NOOP
         );
         queryClient.execute(

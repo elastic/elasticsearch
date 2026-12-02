@@ -23,6 +23,7 @@ import org.elasticsearch.index.mapper.MapperParsingException;
 import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.MappingParserContext;
 import org.elasticsearch.index.mapper.MetadataFieldMapper;
+import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.index.mapper.UnsearchableFieldType;
 
 import java.io.IOException;
@@ -150,8 +151,8 @@ public final class UnmappedSinkFieldMapper extends MetadataFieldMapper {
      * back to the sequential parser, which rejects it, instead of being silently written into the sink.
      */
     @Override
-    public void mapColumnGroupBatch(BatchMappingContext ctx, EscfColumn[] columns, String[] relativeKeys) {
-        delegate.mapColumnGroupBatch(ctx, columns, relativeKeys);
+    public void mapColumnGroupBatch(BatchMappingContext ctx, EscfColumn[] columns, SubFieldPath[] relativePaths) {
+        delegate.mapColumnGroupBatch(ctx, columns, relativePaths);
     }
 
     /**

@@ -80,10 +80,7 @@ public class PrometheusSeriesRestAction extends BaseRestHandler {
 
         String index = request.param(INDEX_PARAM, DEFAULT_PROMQL_INDEX_PATTERN);
         var esqlRequest = new PromqlQueryRequest(
-            () -> new EsqlStatement(
-                PrometheusSeriesPlanBuilder.buildPlan(index, matchSelectors, start, end, limit),
-                List.of()
-            ),
+            () -> new EsqlStatement(PrometheusSeriesPlanBuilder.buildPlan(index, matchSelectors, start, end, limit), List.of()),
             "prometheus_series"
         );
 

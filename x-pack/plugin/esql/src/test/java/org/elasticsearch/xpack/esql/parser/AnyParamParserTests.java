@@ -301,16 +301,18 @@ public class AnyParamParserTests extends ESTestCase {
         );
     }
 
-    public void testLeftOuterJoinOnSubqueryConditionIsRejected() {
+    public void testJoinOnSubqueryConditionIsRejected() {
         QueryParams params = params(paramAsConstant("x", ANY), paramAsIdentifier("i", ANY));
-        assertThat(
-            parsingError("FROM t | LEFT OUTER JOIN (FROM l) ON ??x", params),
-            containsString(anyError("??x", "in a LEFT OUTER JOIN condition"))
-        );
-        assertThat(
-            parsingError("FROM t | LEFT OUTER JOIN (FROM l) ON a, ?i", params),
-            containsString(anyError("?i", "in a LEFT OUTER JOIN condition"))
-        );
+        for (String join : List.of("LEFT OUTER JOIN", "INNER JOIN")) {
+            assertThat(
+                parsingError("FROM t | " + join + " (FROM l) ON ??x", params),
+                containsString(anyError("??x", "in a subquery JOIN condition"))
+            );
+            assertThat(
+                parsingError("FROM t | " + join + " (FROM l) ON a, ?i", params),
+                containsString(anyError("?i", "in a subquery JOIN condition"))
+            );
+        }
     }
 
     public void testPromqlParametersAreRejected() {

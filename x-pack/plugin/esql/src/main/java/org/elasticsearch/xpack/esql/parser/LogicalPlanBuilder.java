@@ -1555,7 +1555,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
             );
         }
         var expressions = visitList(this, condition.booleanExpression(), Expression.class);
-        rejectAnyParams(expressions, "in a LEFT OUTER JOIN condition");
+        rejectAnyParams(expressions, "in a subquery JOIN condition");
         for (Expression expression : expressions) {
             if (expression instanceof UnresolvedAttribute == false) {
                 throw new ParsingException(

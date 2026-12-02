@@ -15,8 +15,13 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
@@ -56,6 +61,62 @@ public class HeapAttackFillNullIT extends HeapAttackFillNullTestCase {
         initWideIndex(fields, docs, Shape.MIXED_NULL);
         allowFillNullOnAll(fields);
         assertFilled(fields, docs, Shape.MIXED_NULL);
+    }
+
+    /**
+     * Index: 500 {@code long} columns, each null in half of the documents.
+     * Query: several {@code FILLNULL 0 ON *} run at once over every row.
+     * Expected: every query either returns all columns filled or is rejected with a 429, never OOMing the node, and the
+     * request breaker returns to empty afterwards. The {@code COALESCE} block-array copies are not tracked by any
+     * breaker, so running wide fills in parallel is where an untracked leak or an out-of-memory would show up; the
+     * {@code @After} {@link #assertRequestBreakerEmpty()} probe confirms every copied block was released.
+     */
+    public void testFillNullConcurrentWideQueries() throws Exception {
+        int fields = 500;
+        int docs = 100;
+        initWideIndex(fields, docs, Shape.MIXED_NULL);
+        allowFillNullOnAll(fields);
+
+        int concurrency = 8;
+        ExecutorService executor = Executors.newFixedThreadPool(concurrency);
+        try {
+            List<Future<Integer>> futures = new ArrayList<>();
+            for (int i = 0; i < concurrency; i++) {
+                futures.add(executor.submit(() -> runOneWideFillNull(fields, docs)));
+            }
+            int completed = 0;
+            for (Future<Integer> future : futures) {
+                if (future.get() >= 0) {
+                    completed++;
+                }
+            }
+            // At least one of the concurrent fills must complete; any others may be shed with a 429 under load.
+            assertThat(completed, greaterThanOrEqualTo(1));
+        } finally {
+            executor.shutdown();
+            assertTrue("concurrent fills did not finish", executor.awaitTermination(10, TimeUnit.MINUTES));
+        }
+    }
+
+    /**
+     * Runs one {@code FILLNULL 0 ON *} over the wide index, returning its column count ({@code fields + 1}) when it
+     * completes, or {@code -1} when the coordinator sheds it with a 429 rather than running out of memory - the safety
+     * property this exercises. A node that instead crashed would fail the test through the OOM backstop in
+     * {@link HeapAttackRestHelpers#runQuery}.
+     */
+    @SuppressWarnings("unchecked")
+    private int runOneWideFillNull(int fields, int docs) throws IOException {
+        try {
+            Map<String, Object> response = responseAsMap(query(wideQuery(true, docs, false), "columns,values"));
+            List<Map<String, Object>> columns = (List<Map<String, Object>>) response.get("columns");
+            assertThat(columns, hasSize(fields + 1));
+            List<List<Object>> values = (List<List<Object>>) response.get("values");
+            assertThat(values, hasSize(docs));
+            return columns.size();
+        } catch (ResponseException e) {
+            assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(429));
+            return -1;
+        }
     }
 
     @SuppressWarnings("unchecked")

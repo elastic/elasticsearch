@@ -13,6 +13,9 @@ setup:
             settings:
               index:
                 mode: logsdb_columnar
+            # otel@mappings sets dynamic: false, which columnar ignores with a warning; overriding it here keeps the warning out
+            mappings:
+              dynamic: true
 ---
 teardown:
   - do:

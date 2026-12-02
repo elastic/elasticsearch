@@ -7,24 +7,10 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
-package org.elasticsearch.cluster.routing.allocation.allocator;
+package org.elasticsearch.cluster;
 
-import org.elasticsearch.cluster.BoostedAndUnboostedCacheRequirements;
-import org.elasticsearch.cluster.ClusterInfo;
 import org.elasticsearch.cluster.ClusterInfo.NodeAndPath;
 import org.elasticsearch.cluster.ClusterInfo.ReservedSpace;
-import org.elasticsearch.cluster.ClusterInfoSimulator;
-import org.elasticsearch.cluster.ClusterName;
-import org.elasticsearch.cluster.ClusterState;
-import org.elasticsearch.cluster.DiskUsage;
-import org.elasticsearch.cluster.ESAllocationTestCase;
-import org.elasticsearch.cluster.NodeCacheSizeAndCommitments;
-import org.elasticsearch.cluster.NodeHeapEstimates;
-import org.elasticsearch.cluster.NodeHeapMetrics;
-import org.elasticsearch.cluster.NodeSearchCapacity;
-import org.elasticsearch.cluster.SearchCopyDemand;
-import org.elasticsearch.cluster.ShardAndIndexHeapUsage;
-import org.elasticsearch.cluster.TestShardRoutingRoleStrategies;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;

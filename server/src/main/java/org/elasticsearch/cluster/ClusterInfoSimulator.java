@@ -132,7 +132,7 @@ public class ClusterInfoSimulator {
      * Simulates a shard start for the metrics that can only be moved by deltas. The {@link RoutingDerivedMetric}s are not updated, so
      * this is for shard starts that the routing table already reflected when this simulator was created.
      */
-    public void simulateShardStartedDeltas(ShardRouting shard) {
+    void simulateShardStartedDeltas(ShardRouting shard) {
         var project = allocation.metadata().projectFor(shard.index());
         var size = getExpectedShardSize(
             shard,

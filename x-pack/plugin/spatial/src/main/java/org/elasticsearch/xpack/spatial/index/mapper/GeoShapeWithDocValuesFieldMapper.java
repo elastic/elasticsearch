@@ -530,8 +530,8 @@ public class GeoShapeWithDocValuesFieldMapper extends AbstractShapeGeometryField
                 docValuesField = new BinaryShapeDocValuesField(name, CoordinateEncoder.GEO, fieldType().docValueFormat());
                 context.doc().addWithKey(name, docValuesField);
             }
-            // we pass the original geometry for both precise centroid calculation, and persisted geometry topology
-            docValuesField.add(fields, geometry);
+            // the original geometry gives the precise centroid, and the normalized geometry is persisted for reconstruction
+            docValuesField.add(fields, geometry, normalizedGeometry);
 
             if (fieldType().isColumnar() && context.mappingLookup().isMultiField(name) == false) {
                 // Columnar rebuilds _source from doc values, so keep the original geometries verbatim in this field-owned

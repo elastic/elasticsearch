@@ -755,7 +755,7 @@ public class BooleanFieldMapper extends FieldMapper {
     }
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         // ignore_malformed is not enforced by mapColumnBatch — it falls back per document at parse time.
         return docValuesParameters.enabled() && dimensionAllowsColumnarParse(fieldType(), writeDimensionRouting);
     }

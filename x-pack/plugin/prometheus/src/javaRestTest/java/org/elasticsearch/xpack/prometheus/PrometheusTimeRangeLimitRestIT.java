@@ -41,6 +41,7 @@ public class PrometheusTimeRangeLimitRestIT extends AbstractPrometheusRestIT {
     private static final String LIMIT_SETTING = "esql.query.metrics_info_max_time_range";
     private static final String OLDER_METRIC = "limit_older_metric";
     private static final String RECENT_METRIC = "limit_recent_metric";
+    private static final String HISTORICAL_METRIC = "limit_historical_metric";
     private static final String HEADER_WARNING = "METRICS_INFO and TS_INFO are limited to the most recent [1h]";
     private static final String BODY_WARNING = "time range limited to the most recent [1h]";
 
@@ -83,6 +84,38 @@ public class PrometheusTimeRangeLimitRestIT extends AbstractPrometheusRestIT {
         List<String> values = names.evaluate("data");
         assertThat(values, hasItem(OLDER_METRIC));
         assertThat(values, not(hasItem(RECENT_METRIC)));
+        assertThat(names.evaluate("warnings"), nullValue());
+    }
+
+    /**
+     * The limit is on how wide the time range is, not on how old it is: with a limit of a day, a short time range that is
+     * days old is read in full. These requests fail on any warning.
+     */
+    public void testRangeOlderThanADayIsReadInFull() throws Exception {
+        updateClusterSettings(Settings.builder().put(LIMIT_SETTING, "1d").build());
+        Instant threeDaysAgo = now.minus(3, ChronoUnit.DAYS);
+        // A new backing index again, whose time range includes a sample that old
+        wipeDefaultStream();
+        ingestTestData(
+            RemoteWrite.WriteRequest.newBuilder().addTimeseries(singleSampleSeries(HISTORICAL_METRIC, threeDaysAgo)).build(),
+            threeDaysAgo
+        );
+        NameValuePair start = time("start", threeDaysAgo.minus(5, ChronoUnit.MINUTES));
+        NameValuePair end = time("end", threeDaysAgo.plus(5, ChronoUnit.MINUTES));
+
+        Request seriesRequest = prometheusReadRequest(
+            "/_prometheus/api/v1/series",
+            new BasicNameValuePair("match[]", HISTORICAL_METRIC),
+            start,
+            end
+        );
+        ObjectPath series = ObjectPath.createFromResponse(client().performRequest(seriesRequest));
+        assertThat(metricNames(series), contains(HISTORICAL_METRIC));
+        assertThat(series.evaluate("warnings"), nullValue());
+
+        ObjectPath names = ObjectPath.createFromResponse(client().performRequest(metricNamesRequest(start, end)));
+        List<String> values = names.evaluate("data");
+        assertThat(values, hasItem(HISTORICAL_METRIC));
         assertThat(names.evaluate("warnings"), nullValue());
     }
 

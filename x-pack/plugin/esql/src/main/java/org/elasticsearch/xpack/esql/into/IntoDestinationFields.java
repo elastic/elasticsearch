@@ -38,27 +38,23 @@ final class IntoDestinationFields {
      * a value that needs a mapped field fails instead of being written to a field that dynamic mapping may add.
      * <p>
      * That is the case for a data stream that is due to roll over on its next write: the write creates a new backing index first, and
-     * the current write index says nothing about the mapping of the new one.
+     * the current write index says nothing about the mapping of the new one. Only a write that names the data stream triggers that
+     * lazy rollover. One through an alias does not, so it goes to the current write index.
      */
     static IntoDestinationFields of(ProjectMetadata project, String target) {
         IndexAbstraction abstraction = project.getIndicesLookup().get(target);
         Index writeIndex = abstraction == null ? null : abstraction.getWriteIndex();
-        if (writeIndex == null || rollsOverOnWrite(project, writeIndex)) {
+        if (writeIndex == null || (abstraction instanceof DataStream dataStream && dataStream.rolloverOnWrite())) {
             return UNKNOWN;
         }
         MappingMetadata mapping = project.index(writeIndex).mapping();
         return mapping == null ? UNKNOWN : new IntoDestinationFields(mapping.sourceAsMap());
     }
 
-    private static boolean rollsOverOnWrite(ProjectMetadata project, Index writeIndex) {
-        IndexAbstraction backingIndex = project.getIndicesLookup().get(writeIndex.getName());
-        DataStream dataStream = backingIndex == null ? null : backingIndex.getParentDataStream();
-        return dataStream != null && dataStream.rolloverOnWrite();
-    }
-
     /** Whether {@code column} is mapped explicitly. A field that dynamic mapping would add, by default or by a template, is not. */
     boolean isMappedExplicitly(String column) {
-        return isMapped(mapping, column.split("\\."), 0);
+        // A negative limit keeps the trailing empty segment, so that "f." is not taken for "f"
+        return isMapped(mapping, column.split("\\.", -1), 0);
     }
 
     /**

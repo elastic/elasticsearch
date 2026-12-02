@@ -38,13 +38,18 @@ public class IntoDestinationFieldsTests extends ESTestCase {
     }
 
     private static IntoDestinationFields dataStreamFields(boolean rolloverOnWrite) {
+        return dataStreamFields(rolloverOnWrite, "logs");
+    }
+
+    private static IntoDestinationFields dataStreamFields(boolean rolloverOnWrite, String target) {
         IndexMetadata backingIndex = index(DataStream.getDefaultBackingIndexName("logs", 1));
         DataStream dataStream = DataStream.builder(
             "logs",
             DataStream.DataStreamIndices.backingIndicesBuilder(List.of(backingIndex.getIndex())).setRolloverOnWrite(rolloverOnWrite).build()
         ).build();
-        ProjectMetadata project = ProjectMetadata.builder(randomProjectIdOrDefault()).put(backingIndex, false).put(dataStream).build();
-        return IntoDestinationFields.of(project, "logs");
+        ProjectMetadata.Builder project = ProjectMetadata.builder(randomProjectIdOrDefault()).put(backingIndex, false).put(dataStream);
+        project.put("logs-alias", "logs", true, null);
+        return IntoDestinationFields.of(project.build(), target);
     }
 
     public void testMappedField() {
@@ -57,6 +62,10 @@ public class IntoDestinationFieldsTests extends ESTestCase {
 
     public void testFieldOfAnObjectWithoutSubobjectsIsFoundByItsDottedName() {
         assertTrue(fields().isMappedExplicitly("flat.metrics.count"));
+    }
+
+    public void testColumnWithATrailingDotIsNotTheMappedField() {
+        assertFalse(fields().isMappedExplicitly("n."));
     }
 
     public void testFieldThatDynamicMappingWouldAddIsNotMapped() {
@@ -75,6 +84,11 @@ public class IntoDestinationFieldsTests extends ESTestCase {
 
     public void testDataStreamIsReadThroughItsWriteIndex() {
         assertTrue(dataStreamFields(false).isMappedExplicitly("n"));
+    }
+
+    // A write through an alias does not trigger the lazy rollover of the stream, so it goes to the current write index
+    public void testDataStreamAliasIsReadThroughTheWriteIndexEvenWhenTheStreamRollsOverOnWrite() {
+        assertTrue(dataStreamFields(true, "logs-alias").isMappedExplicitly("n"));
     }
 
     // The write creates a new backing index first, so the current write index says nothing about the mapping of the one written to

@@ -58,7 +58,6 @@ public class SearchHitUtilsTests extends ESTestCase {
         assertEquals("linked", failures.getFirst().shard().getClusterAlias());
     }
 
-    /** A skipped project can report the same real shard failure in both response metadata lists. */
     public void testReportedShardFailureIsNotReplacedOrDuplicated() {
         ShardSearchFailure reported = new ShardSearchFailure(
             new IllegalStateException("shard failed"),
@@ -78,7 +77,6 @@ public class SearchHitUtilsTests extends ESTestCase {
         }
     }
 
-    /** Deduplication of one project's shard failure must not hide a different project's connection failure. */
     public void testOnlyUnrepresentedSkippedProjectsAreAdded() {
         ShardSearchFailure reported = new ShardSearchFailure(
             new IllegalStateException("shard failed"),
@@ -119,7 +117,7 @@ public class SearchHitUtilsTests extends ESTestCase {
     public void testTimeoutSurvivesEventPayloadAndResults() {
         SearchResponse response = SearchResponseUtils.response().timedOut(true).build();
         try {
-            assertTrue(Results.fromPayload(new EventPayload(response)).timedOut());
+            assertTrue(Results.fromPayload(new EventPayload(response, response.getShardFailures())).timedOut());
         } finally {
             response.decRef();
         }

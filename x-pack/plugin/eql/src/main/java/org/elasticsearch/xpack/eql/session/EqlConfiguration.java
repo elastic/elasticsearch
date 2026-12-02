@@ -153,7 +153,6 @@ public class EqlConfiguration extends org.elasticsearch.xpack.ql.session.Configu
         return crossProjectEnabled;
     }
 
-    /** Records the outer request's authorized scope for comparison with independently authorized child requests. */
     public void targetProjects(TargetProjects targetProjects) {
         this.targetProjects = targetProjects;
     }

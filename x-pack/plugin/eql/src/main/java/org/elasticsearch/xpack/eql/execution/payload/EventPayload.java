@@ -20,11 +20,6 @@ public class EventPayload extends AbstractPayload {
 
     private final List<Event> values;
 
-    public EventPayload(SearchResponse response) {
-        this(response, response.getShardFailures());
-    }
-
-    /** Keeps the failure policy in the query client, which knows whether the request uses CPS or CCS. */
     public EventPayload(SearchResponse response, List<ShardSearchFailure> failures) {
         super(response.isTimedOut(), response.getTook(), failures);
 

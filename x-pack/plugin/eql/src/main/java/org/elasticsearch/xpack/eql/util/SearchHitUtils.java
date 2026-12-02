@@ -29,14 +29,12 @@ public final class SearchHitUtils {
         return buildRemoteIndexName(hit.getClusterAlias(), hit.getIndex());
     }
 
-    /** Deduplicates failures after the query client applies the appropriate CPS or CCS policy. */
     public static void addShardFailures(Map<String, ShardSearchFailure> shardFailures, List<ShardSearchFailure> failures) {
         for (ShardSearchFailure failure : failures) {
             shardFailures.put(failure.toString(), failure);
         }
     }
 
-    /** Includes skipped projects that are not already represented by top-level shard failures. */
     public static List<ShardSearchFailure> shardFailures(SearchResponse response) {
         List<ShardSearchFailure> skipped = skippedClusterFailures(response.getClusters(), response.getShardFailures());
         if (skipped.isEmpty()) {
@@ -47,7 +45,6 @@ public final class SearchHitUtils {
         return failures;
     }
 
-    /** Retains the project alias even when the failure occurred before any shard was selected. */
     public static List<ShardSearchFailure> skippedClusterFailures(SearchResponse.Clusters clusters) {
         return skippedClusterFailures(clusters, List.of());
     }

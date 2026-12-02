@@ -29,7 +29,6 @@ public interface QueryClient {
 
     default void multiQuery(List<SearchRequest> searches, ActionListener<MultiSearchResponse> listener) {}
 
-    /** Applies the query's failure policy, including failures from a PIT that subsequent searches cannot revisit. */
     default List<ShardSearchFailure> searchFailures(SearchResponse response) {
         return response.getShardFailures();
     }

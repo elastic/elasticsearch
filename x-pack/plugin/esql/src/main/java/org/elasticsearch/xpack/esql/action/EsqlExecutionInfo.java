@@ -232,7 +232,6 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         this.hasLinkedProjects = hasLinkedProjects;
     }
 
-    /** Captures the schema resolution's scope for coordinator-local EQL execution, without seeding authorization. */
     public void setResolvedTargetProjects(TargetProjects targetProjects) {
         this.resolvedTargetProjects = targetProjects;
     }

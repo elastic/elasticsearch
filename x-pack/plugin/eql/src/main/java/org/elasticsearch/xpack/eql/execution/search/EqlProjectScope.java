@@ -7,28 +7,31 @@
 
 package org.elasticsearch.xpack.eql.execution.search;
 
+import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.crossproject.ProjectRoutingInfo;
 import org.elasticsearch.search.crossproject.TargetProjects;
-import org.elasticsearch.xpack.eql.EqlIllegalArgumentException;
 
+import java.util.Map;
 import java.util.stream.Collectors;
 
-/** Rejects routing changes without replacing the projects independently resolved by authorization. */
 public final class EqlProjectScope {
     private EqlProjectScope() {}
 
-    /** A null expected scope denotes execution without a cross-project authorization filter. */
     public static void ensureSame(TargetProjects expected, TargetProjects actual) {
         if (expected == null) {
             return;
         }
-        if (actual == null
-            || expected.allProjects()
-                .collect(Collectors.toMap(ProjectRoutingInfo::projectAlias, ProjectRoutingInfo::projectId))
-                .equals(
-                    actual.allProjects().collect(Collectors.toMap(ProjectRoutingInfo::projectAlias, ProjectRoutingInfo::projectId))
-                ) == false) {
-            throw new EqlIllegalArgumentException("project routing changed during EQL execution; retry the query");
+        if (actual == null || projectsByAlias(expected).equals(projectsByAlias(actual)) == false) {
+            throw new ElasticsearchStatusException(
+                "the projects targeted by project routing changed while the query was running; retry the query",
+                RestStatus.SERVICE_UNAVAILABLE
+            );
         }
+    }
+
+    private static Map<String, ProjectId> projectsByAlias(TargetProjects projects) {
+        return projects.allProjects().collect(Collectors.toMap(ProjectRoutingInfo::projectAlias, ProjectRoutingInfo::projectId));
     }
 }

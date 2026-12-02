@@ -113,7 +113,6 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
     // queries with full cluster (no missing shards)
     // ------------------------------------------------------------------------
 
-    /** Optional remotes must neither fail strict EQL queries nor suppress healthy local sequences and samples. */
     public void testSkippedRemoteKeepsLocalMatches() throws Exception {
         assertAcked(
             localClient().admin()

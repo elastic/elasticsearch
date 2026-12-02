@@ -7,11 +7,12 @@
 
 package org.elasticsearch.xpack.esql.session;
 
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.crossproject.ProjectRoutingInfo;
 import org.elasticsearch.search.crossproject.TargetProjects;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.eql.EqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.analysis.PreAnalyzer;
@@ -28,13 +29,19 @@ public class EqlProjectScopeCaptureTests extends ESTestCase {
         var capture = EsqlSession.getRoutingInfoCapture(executionInfo, preAnalysis);
         TargetProjects first = scope("a");
         capture.accept(first);
-        expectThrows(EqlIllegalArgumentException.class, () -> capture.accept(scope("b")));
+        assertRetryable(expectThrows(ElasticsearchStatusException.class, () -> capture.accept(scope("b"))));
         assertSame(first, executionInfo.getResolvedTargetProjects());
         EsqlSession.getRoutingInfoCapture(executionInfo, preAnalysis).accept(first);
-        expectThrows(
-            EqlIllegalArgumentException.class,
-            () -> EsqlSession.getRoutingInfoCapture(executionInfo, preAnalysis).accept(scope("b"))
+        assertRetryable(
+            expectThrows(
+                ElasticsearchStatusException.class,
+                () -> EsqlSession.getRoutingInfoCapture(executionInfo, preAnalysis).accept(scope("b"))
+            )
         );
+    }
+
+    private static void assertRetryable(ElasticsearchStatusException e) {
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, e.status());
     }
 
     private static TargetProjects scope(String alias) {

@@ -303,8 +303,8 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
         ElasticsearchException failure = null;
         for (String alias : aliases) {
             Exception remoteFailure = remoteExceptions.get(alias);
-            // Keep the alias in this message and the remote status on this exception. A wrapper or a cause is
-            // unwrapped before REST reads the message, which drops the alias and the other projects.
+            // Keep the alias in this message and the remote status on this exception. A wrapper or a cause is unwrapped before REST reads
+            // the message, which drops the alias and the other projects.
             Throwable reported = ExceptionsHelper.unwrapCause(remoteFailure);
             String raw = reported.getMessage();
             String detail = raw == null ? reported.toString() : raw;

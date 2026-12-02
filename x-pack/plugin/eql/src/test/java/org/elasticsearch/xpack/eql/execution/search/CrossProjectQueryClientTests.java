@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.eql.execution.search;
 
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
@@ -26,6 +27,7 @@ import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchResponseUtils;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.crossproject.TargetProjects;
@@ -118,7 +120,7 @@ public class CrossProjectQueryClientTests extends ESTestCase {
             try {
                 PlainActionFuture<SearchResponse> future = new PlainActionFuture<>();
                 new BasicQueryClient(session).query(() -> SearchSourceBuilder.searchSource().query(matchAllQuery()), future);
-                expectThrows(EqlIllegalArgumentException.class, future::actionGet);
+                assertEquals(RestStatus.SERVICE_UNAVAILABLE, expectThrows(ElasticsearchStatusException.class, future::actionGet).status());
                 assertSame(client.resolvedTargets, client.eventSearch.get().getResolvedTargetProjects());
             } finally {
                 client.response.decRef();
@@ -135,7 +137,7 @@ public class CrossProjectQueryClientTests extends ESTestCase {
             client.pitResponse = new OpenPointInTimeResponse(new BytesArray("pit"), 1, 1, 0, 0, SearchResponse.Clusters.EMPTY);
             PlainActionFuture<SearchResponse> future = new PlainActionFuture<>();
             new PITAwareQueryClient(session).query(() -> SearchSourceBuilder.searchSource().query(matchAllQuery()), future);
-            expectThrows(EqlIllegalArgumentException.class, future::actionGet);
+            assertEquals(RestStatus.SERVICE_UNAVAILABLE, expectThrows(ElasticsearchStatusException.class, future::actionGet).status());
             assertEquals(1, client.closedPits);
             assertNull(client.eventSearch.get());
         }
@@ -291,7 +293,7 @@ public class CrossProjectQueryClientTests extends ESTestCase {
         }
 
         @Override
-        @SuppressWarnings("unchecked") // Each response below matches the captured request's action type.
+        @SuppressWarnings("unchecked")
         protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
             ActionType<Response> action,
             Request request,

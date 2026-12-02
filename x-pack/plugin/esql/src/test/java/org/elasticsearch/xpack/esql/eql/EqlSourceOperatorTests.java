@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.eql;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
@@ -41,7 +42,6 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.xpack.eql.EqlClientException;
-import org.elasticsearch.xpack.eql.EqlIllegalArgumentException;
 import org.elasticsearch.xpack.eql.action.EqlSearchAction;
 import org.elasticsearch.xpack.eql.action.EqlSearchRequest;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse;
@@ -797,8 +797,9 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
                 )
             );
             client.capturedListener.onResponse(response);
-            EqlIllegalArgumentException failure = expectThrows(EqlIllegalArgumentException.class, operator::getOutput);
-            assertThat(failure.getMessage(), containsString("project routing changed"));
+            ElasticsearchStatusException failure = expectThrows(ElasticsearchStatusException.class, operator::getOutput);
+            assertEquals(RestStatus.SERVICE_UNAVAILABLE, failure.status());
+            assertThat(failure.getMessage(), containsString("retry the query"));
         } finally {
             operator.close();
             response.decRef();

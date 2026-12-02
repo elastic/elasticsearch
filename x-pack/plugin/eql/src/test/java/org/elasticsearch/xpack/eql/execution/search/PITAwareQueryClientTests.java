@@ -90,28 +90,38 @@ public class PITAwareQueryClientTests extends ESTestCase {
         termQuery("tier", "hot"),
         idsQuery().addIds("1", "2", "3") };
     private static final String[] INDICES = new String[] { "test1", "test2", "test3" };
+    private static final SearchShardTarget LOST_SECONDARY_SHARD = new SearchShardTarget("node", new ShardId(INDICES[1], "_na_", 1), null);
 
     public void testQueryFilterUsedInPitAndSearches() {
-        executeSequence(false, false, false);
+        executeSequence(false, false, false, false);
     }
 
     public void testSkippedProjectDuringSecondaryStageSuppressesIncompleteSequence() {
-        executeSequence(true, false, true);
-        executeSequence(true, true, true);
+        executeSequence(true, false, true, false);
+        executeSequence(true, true, true, false);
     }
 
-    /** An optional CCS remote must not suppress a sequence that completed on the reachable cluster. */
     public void testSkippedCcsClusterDuringSecondaryStageKeepsCompleteSequence() {
-        executeSequence(true, true, false);
+        executeSequence(true, true, false, false);
     }
 
-    private void executeSequence(boolean boundedWindow, boolean skipDuringSecondaryStage, boolean crossProjectEnabled) {
+    public void testShardFailureDuringSecondaryStageSuppressesIncompleteSequence() {
+        executeSequence(true, false, randomBoolean(), true);
+    }
+
+    private void executeSequence(
+        boolean boundedWindow,
+        boolean skipDuringSecondaryStage,
+        boolean crossProjectEnabled,
+        boolean shardFailureDuringSecondaryStage
+    ) {
         try (var threadPool = createThreadPool()) {
             final var filter = boundedWindow == false && frequently() ? randomFrom(FILTERS) : null;
             int stages = boundedWindow ? 2 : randomIntBetween(2, 5);
             final var esClient = new ESMockClient(threadPool, filter, stages);
             esClient.boundedWindow = boundedWindow;
             esClient.skipDuringSecondaryStage = skipDuringSecondaryStage;
+            esClient.shardFailureDuringSecondaryStage = shardFailureDuringSecondaryStage;
 
             EqlConfiguration eqlConfiguration = new EqlConfiguration(
                 INDICES,
@@ -227,10 +237,12 @@ public class PITAwareQueryClientTests extends ESTestCase {
             );
             try {
                 if (boundedWindow) {
-                    boolean suppressed = crossProjectEnabled && skipDuringSecondaryStage;
+                    boolean suppressed = (crossProjectEnabled && skipDuringSecondaryStage) || shardFailureDuringSecondaryStage;
                     assertEquals(suppressed ? 0 : 1, response.hits().sequences().size());
                     assertEquals(suppressed ? 1 : 0, response.shardFailures().size());
-                    if (suppressed) {
+                    if (shardFailureDuringSecondaryStage) {
+                        assertEquals(LOST_SECONDARY_SHARD, response.shardFailures().getFirst().shard());
+                    } else if (suppressed) {
                         assertEquals("linked", response.shardFailures().getFirst().shard().getClusterAlias());
                     } else {
                         assertEquals(
@@ -257,6 +269,7 @@ public class PITAwareQueryClientTests extends ESTestCase {
         private boolean openedPIT = false;
         private int searchRequestsRemainingCount;
         private boolean skipDuringSecondaryStage;
+        private boolean shardFailureDuringSecondaryStage;
         private boolean boundedWindow;
 
         ESMockClient(ThreadPool threadPool, QueryBuilder filter, int stages) {
@@ -331,6 +344,9 @@ public class PITAwareQueryClientTests extends ESTestCase {
                     .build();
                 clusters = new SearchResponse.Clusters(Map.of("linked", skipped), false);
             }
+            List<ShardSearchFailure> shardFailures = shardFailureDuringSecondaryStage && ordinal == 1
+                ? List.of(new ShardSearchFailure(new IllegalStateException("secondary shard lost"), LOST_SECONDARY_SHARD))
+                : List.of();
             SearchResponse response = new SearchResponse(
                 searchHits,
                 null,
@@ -344,7 +360,7 @@ public class PITAwareQueryClientTests extends ESTestCase {
                 0,
                 0,
                 0,
-                List.of(),
+                shardFailures,
                 List.of(),
                 clusters,
                 searchRequest.pointInTimeBuilder().getEncodedId(),

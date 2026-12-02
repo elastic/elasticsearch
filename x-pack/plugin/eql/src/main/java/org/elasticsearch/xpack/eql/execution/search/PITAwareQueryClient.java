@@ -143,8 +143,8 @@ public class PITAwareQueryClient extends BasicQueryClient {
     }
 
     private <Response> void openPIT(ActionListener<Response> listener, Runnable runnable, boolean allowPartialSearchResults) {
-        // Fan-out clears resolveCrossProjectIndexExpression(), and already-rewritten indices fail a second resolution.
-        // Send the original pattern with the caller's options; the open-PIT transport fans out after it resolves.
+        // Fan-out clears resolveCrossProjectIndexExpression(), and already-rewritten indices fail a second resolution. Send the original
+        // pattern with the caller's options; the open-PIT transport fans out after it resolves.
         IndicesOptions requestOptions = cfg.indicesOptions();
         boolean crossProject = requestOptions != null && requestOptions.resolveCrossProjectIndexExpression();
         IndicesOptions indicesOptions = crossProject ? requestOptions : IndexResolver.FIELD_CAPS_INDICES_OPTIONS;

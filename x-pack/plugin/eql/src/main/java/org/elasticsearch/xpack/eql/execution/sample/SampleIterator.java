@@ -346,7 +346,7 @@ public class SampleIterator implements Executable {
      */
     static List<List<SearchHit>> matchSamples(List<List<SearchHit>> hits, int hitsCount, int maxSamplesPerKey) {
         if (hits.size() < hitsCount) {
-            return null;
+            return List.of();
         }
         List<List<SearchHit>> result = new ArrayList<>(maxSamplesPerKey);
         match(0, hits, result, new ArrayList<>(hitsCount), hitsCount, maxSamplesPerKey);

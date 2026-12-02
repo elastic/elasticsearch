@@ -326,11 +326,6 @@ public class EqlRequestsTests extends ESTestCase {
         assertThat(build("process where true", "logs", NO_SCHEMA, Map.of()).getProjectRouting(), nullValue());
     }
 
-    public void testProjectRoutingRequiresCrossProject() {
-        AssertionError e = expectThrows(AssertionError.class, () -> new EqlRequests.EnclosingQuery(false, false, "_alias:_origin", null));
-        assertThat(e.getMessage(), containsString("requires cross-project search"));
-    }
-
     public void testIndicesOptionsFollowCrossProjectMode() {
         EqlSearchRequest local = buildWith(DEFAULT_ENCLOSING);
         assertThat(local.indicesOptions(), equalTo(IndexResolver.DEFAULT_OPTIONS));

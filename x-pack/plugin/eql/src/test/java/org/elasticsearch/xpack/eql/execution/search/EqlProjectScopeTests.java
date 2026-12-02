@@ -7,21 +7,24 @@
 
 package org.elasticsearch.xpack.eql.execution.search;
 
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.crossproject.ProjectRoutingInfo;
 import org.elasticsearch.search.crossproject.TargetProjects;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.eql.EqlIllegalArgumentException;
 
 import java.util.List;
+
+import static org.hamcrest.Matchers.containsString;
 
 public class EqlProjectScopeTests extends ESTestCase {
     public void testRejectsChangedProjectsAndAliasRetargeting() {
         TargetProjects expected = scope("a", "id-a");
-        expectThrows(EqlIllegalArgumentException.class, () -> EqlProjectScope.ensureSame(expected, scope("b", "id-b")));
-        expectThrows(EqlIllegalArgumentException.class, () -> EqlProjectScope.ensureSame(expected, scope("a", "id-b")));
-        expectThrows(EqlIllegalArgumentException.class, () -> EqlProjectScope.ensureSame(expected, TargetProjects.EMPTY));
-        expectThrows(EqlIllegalArgumentException.class, () -> EqlProjectScope.ensureSame(expected, null));
+        assertRetryable(expected, scope("b", "id-b"));
+        assertRetryable(expected, scope("a", "id-b"));
+        assertRetryable(expected, TargetProjects.EMPTY);
+        assertRetryable(expected, null);
     }
 
     public void testAcceptsSameScopeDespiteMetadataChanges() {
@@ -29,6 +32,15 @@ public class EqlProjectScopeTests extends ESTestCase {
         TargetProjects actual = new TargetProjects(null, expected.linkedProjects(), null, true);
         EqlProjectScope.ensureSame(expected, actual);
         EqlProjectScope.ensureSame(null, null);
+    }
+
+    private static void assertRetryable(TargetProjects expected, TargetProjects actual) {
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> EqlProjectScope.ensureSame(expected, actual)
+        );
+        assertEquals(RestStatus.SERVICE_UNAVAILABLE, e.status());
+        assertThat(e.getMessage(), containsString("retry the query"));
     }
 
     static TargetProjects scope(String alias, String id) {

@@ -170,6 +170,7 @@ public class UriParts {
      * A default implementation of {@link UriPartsCollector} that writes to a {@link Map}.
      */
     public static final class UriPartsMapCollector implements UriPartsCollector {
+
         private final Map<String, Object> map;
 
         public UriPartsMapCollector(Map<String, Object> map) {

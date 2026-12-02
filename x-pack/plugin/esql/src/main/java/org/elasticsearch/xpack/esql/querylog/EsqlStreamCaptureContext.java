@@ -103,19 +103,6 @@ class EsqlStreamCaptureContext extends EsqlCaptureContext {
 
     @Override
     Optional<RollupCounters> getRollupCounters() {
-        var ci = result.completionInfo();
-        return Optional.of(
-            new RollupCounters(
-                ci.documentsFound(),
-                ci.valuesLoaded(),
-                ci.rowsEmitted(),
-                ci.bytesRead(),
-                ci.readNanos(),
-                ci.readCpuNanos(),
-                ci.cpuNanos(),
-                ci.driverNanos(),
-                ci.searchLoad()
-            )
-        );
+        return Optional.of(RollupCounters.of(result.completionInfo()));
     }
 }

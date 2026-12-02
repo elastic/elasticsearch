@@ -27,6 +27,6 @@ public class EsqlCaptureContextBuilder extends QueryCaptureContextBuilder<EsqlCa
 
     @Override
     public EsqlCaptureContext build(Exception e) {
-        return new EsqlCaptureContext(task, request, elapsed(), e);
+        return new EsqlCaptureContext(task, request, elapsed(), e, request.executionInfo());
     }
 }

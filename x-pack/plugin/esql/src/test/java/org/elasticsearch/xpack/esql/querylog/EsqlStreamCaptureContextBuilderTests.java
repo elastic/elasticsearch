@@ -23,10 +23,12 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
 
@@ -79,11 +81,13 @@ public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
     public void testBuildWithExceptionProducesFailureContext() {
         EsqlQueryRequest request = syncEsqlQueryRequest("FROM test | LIMIT 1");
         PageStreamPublisher publisher = new PageStreamPublisher();
+        EsqlExecutionInfo executionInfo = makeExecutionInfoWithTook();
+        executionInfo.addDataset("ds", "src");
 
         EsqlStreamCaptureContextBuilder builder = new EsqlStreamCaptureContextBuilder(
             task(),
             request,
-            makeExecutionInfoWithTook(),
+            executionInfo,
             publisher,
             () -> null
         );
@@ -94,6 +98,11 @@ public class EsqlStreamCaptureContextBuilderTests extends ESTestCase {
         assertFalse(context instanceof EsqlStreamCaptureContext);
         assertFalse("failure context must report isSuccess() == false", context.isSuccess());
         assertThat(context.getTookInNanos(), greaterThanOrEqualTo(0L));
+        // what the query did before it failed
+        assertThat(context.getQueryProfile().orElseThrow(), sameInstance(executionInfo.queryProfile()));
+        assertThat(context.getDatasets(), arrayContaining("ds"));
+        assertThat(context.getDataSources(), arrayContaining("src"));
+        assertTrue(context.getRollupCounters().isPresent());
     }
 
     public void testBuildSuccessProducesStreamingContext() {

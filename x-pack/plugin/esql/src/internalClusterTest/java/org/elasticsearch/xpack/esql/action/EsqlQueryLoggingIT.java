@@ -433,6 +433,10 @@ public class EsqlQueryLoggingIT extends AbstractEsqlIntegTestCase {
         var message = getMessageData(appender.getLastEventAndReset());
         assertMessageFailure(message, EsqlCaptureContext.TYPE, query, expectedException, expectedMessage);
         assertSettingsLogged(message, query);
+        // what the query did before it failed
+        assertThat(message, hasKey(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.PLANNING_CPU));
+        assertThat(message, hasKey(EsqlLogProducer.PROFILE_PREFIX + "cpu_nanos"));
+        assertThat(message, hasKey(EsqlLogProducer.DATASETS_FIELD));
     }
 
     private int setupIndex(String name, String prefix) {

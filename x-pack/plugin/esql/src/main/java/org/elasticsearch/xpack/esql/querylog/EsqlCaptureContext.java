@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.querylog;
 
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.logging.activity.QueryCaptureContext;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
@@ -37,6 +38,8 @@ public class EsqlCaptureContext extends QueryCaptureContext {
     public static final String TYPE = "esql";
     private final EsqlQueryRequest request;
     private final @Nullable EsqlQueryResponse response;
+    // What a query that failed did before it failed, or null if it never started executing
+    private final @Nullable EsqlExecutionInfo failedExecutionInfo;
     // Cached index names
     private String[] indexNames = null;
 
@@ -44,12 +47,14 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         super(task, queryType(request), response.getExecutionInfo().overallTook().nanos());
         this.request = request;
         this.response = response;
+        this.failedExecutionInfo = null;
     }
 
-    EsqlCaptureContext(Task task, EsqlQueryRequest request, long tookInNanos, Exception error) {
+    EsqlCaptureContext(Task task, EsqlQueryRequest request, long tookInNanos, Exception error, @Nullable EsqlExecutionInfo executionInfo) {
         super(task, queryType(request), tookInNanos, error);
         this.request = request;
         this.response = null;
+        this.failedExecutionInfo = executionInfo;
     }
 
     /**
@@ -61,6 +66,7 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         super(task, queryType(request), tookInNanos);
         this.request = request;
         this.response = null;
+        this.failedExecutionInfo = null;
     }
 
     private static String queryType(EsqlQueryRequest request) {
@@ -114,23 +120,28 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         return request.viewSettings();
     }
 
+    /** The execution info of the query, which a query that failed has too once it started executing. */
+    private Optional<EsqlExecutionInfo> executionInfo() {
+        return response != null ? Optional.of(response.getExecutionInfo()) : Optional.ofNullable(failedExecutionInfo);
+    }
+
     Optional<EsqlQueryProfile> getQueryProfile() {
-        return Optional.ofNullable(response).map(it -> it.getExecutionInfo().queryProfile());
+        return executionInfo().map(EsqlExecutionInfo::queryProfile);
     }
 
-    /** The datasets the query read, sorted; null without a response, as {@link #getIndices()} is. */
+    /** The datasets the query read, sorted; null if it never started executing. */
     String[] getDatasets() {
-        return response == null ? null : sorted(response.getExecutionInfo().datasets());
+        return executionInfo().map(info -> sorted(info.datasets())).orElse(null);
     }
 
-    /** The data sources of the datasets the query read, sorted; null without a response, as {@link #getIndices()} is. */
+    /** The data sources of the datasets the query read, sorted; null if it never started executing. */
     String[] getDataSources() {
-        return response == null ? null : sorted(response.getExecutionInfo().dataSources());
+        return executionInfo().map(info -> sorted(info.dataSources())).orElse(null);
     }
 
-    /** The views the query read, at any depth, sorted; null without a response, as {@link #getIndices()} is. */
+    /** The views the query read, at any depth, sorted; null if it never started executing. */
     String[] getViews() {
-        return response == null ? null : sorted(getViewSettings().keySet());
+        return executionInfo().map(info -> sorted(getViewSettings().keySet())).orElse(null);
     }
 
     static String[] sorted(Set<String> names) {
@@ -138,14 +149,14 @@ public class EsqlCaptureContext extends QueryCaptureContext {
     }
 
     /**
-     * Returns the response-root rollup counters for the slow-log walk, or {@link Optional#empty()}
-     * when no response is available (failure paths). These values mirror what appears under
+     * Returns the response-root rollup counters for the slow-log walk; for a query that failed, what its drivers did before it
+     * failed, or {@link Optional#empty()} if it never started executing. These values mirror what appears under
      * {@code profile.*} when {@code profile=true}, but are surfaced unconditionally so the slow log
      * carries the same per-query cost signal regardless of whether the caller asked for a profile.
      */
     Optional<RollupCounters> getRollupCounters() {
         if (response == null) {
-            return Optional.empty();
+            return Optional.ofNullable(failedExecutionInfo).map(info -> RollupCounters.of(info.failedWork()));
         }
         return Optional.of(
             new RollupCounters(
@@ -173,7 +184,21 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         long cpuNanos,
         long driverNanos,
         SearchLoadMetrics searchLoad
-    ) {}
+    ) {
+        static RollupCounters of(DriverCompletionInfo ci) {
+            return new RollupCounters(
+                ci.documentsFound(),
+                ci.valuesLoaded(),
+                ci.rowsEmitted(),
+                ci.bytesRead(),
+                ci.readNanos(),
+                ci.readCpuNanos(),
+                ci.cpuNanos(),
+                ci.driverNanos(),
+                ci.searchLoad()
+            );
+        }
+    }
 
     @Override
     public String[] getIndices() {

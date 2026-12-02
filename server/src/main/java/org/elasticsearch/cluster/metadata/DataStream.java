@@ -502,6 +502,43 @@ public final class DataStream implements SimpleDiffable<DataStream>, ToXContentO
     }
 
     /**
+     * Returns the template the next backing index of {@code dataStream} is created from on rollover.
+     * <p>
+     * {@code index.slice.enabled} is final per index, and a data stream mixing indices with and without slices breaks slice writes
+     * and searches. So when the template disagrees with the write index, the next backing index keeps the write index's value and
+     * its routing requirement, which slices tie to {@code allow_custom_routing}.
+     */
+    public static ComposableIndexTemplate templateForNextBackingIndex(
+        ProjectMetadata projectMetadata,
+        DataStream dataStream,
+        ComposableIndexTemplate template
+    ) {
+        if (dataStream.isSystem() || dataStream.getIndices().isEmpty() || template.getDataStreamTemplate() == null) {
+            return template;
+        }
+        final IndexMetadata writeIndexMetadata = projectMetadata.index(dataStream.getWriteIndex());
+        if (writeIndexMetadata == null) {
+            return template;
+        }
+        // raw read: the setting rejects true when the slice feature flag is off
+        final String key = IndexSettings.SLICE_ENABLED.getKey();
+        final boolean writeIndexSliceEnabled = writeIndexMetadata.getSettings().getAsBoolean(key, false);
+        final boolean templateSliceEnabled = MetadataIndexTemplateService.resolveSettings(template, projectMetadata.componentTemplates())
+            .getAsBoolean(key, false);
+        if (writeIndexSliceEnabled == templateSliceEnabled) {
+            return template;
+        }
+        // slice-enabled indices always require routing
+        final boolean writeIndexRequiresRouting = writeIndexSliceEnabled
+            || (writeIndexMetadata.mapping() != null && writeIndexMetadata.mapping().routingRequired());
+        final ComposableIndexTemplate.DataStreamTemplate dataStreamTemplate = template.getDataStreamTemplate();
+        return template.mergeSettings(Settings.builder().put(key, writeIndexSliceEnabled).build())
+            .toBuilder()
+            .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate(dataStreamTemplate.isHidden(), writeIndexRequiresRouting))
+            .build();
+    }
+
+    /**
      * Returns the mappings that would be used to create the write index if a data stream with composableTemplate and mappingsOverrides were
      * rolled over right now. This includes the mapping overrides, the mapping from the composable template, and the mappings from all
      * component templates in the composable template.
@@ -527,7 +564,10 @@ public final class DataStream implements SimpleDiffable<DataStream>, ToXContentO
         IndexSettingProviders indexSettingProviders
     ) throws IOException {
         Index writeIndex = dataStream.getWriteIndex();
-        ComposableIndexTemplate mergedTemplate = composableTemplate.mergeMappings(mappingsOverrides);
+        // validate against what rollover will create
+        ComposableIndexTemplate mergedTemplate = templateForNextBackingIndex(projectMetadata, dataStream, composableTemplate).mergeMappings(
+            mappingsOverrides
+        );
         final String requestMappings = null; // We are not using any request mappings
         final NamedXContentRegistry xContentRegistry = null; // This is only used to parse requestMappings if they are not null
         final List<CompressedXContent> mappings = collectV2Mappings(

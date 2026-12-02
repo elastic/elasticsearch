@@ -12,6 +12,7 @@ package org.elasticsearch.datastreams;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.DocWriteResponse;
+import org.elasticsearch.action.admin.indices.alias.Alias;
 import org.elasticsearch.action.admin.indices.rollover.RolloverRequest;
 import org.elasticsearch.action.admin.indices.rollover.RolloverResponse;
 import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction;
@@ -19,6 +20,8 @@ import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.datastreams.CreateDataStreamAction;
+import org.elasticsearch.action.datastreams.MigrateToDataStreamAction;
+import org.elasticsearch.action.datastreams.UpdateDataStreamMappingsAction;
 import org.elasticsearch.action.datastreams.UpdateDataStreamSettingsAction;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.search.SearchRequestBuilder;
@@ -249,9 +252,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
     }
 
     /**
-     * {@code index.slice.enabled} is final per index, so a rollover keeps the value of the write index even when the template
-     * changed in between. The new backing index still takes slice writes after the template disables slices, whether or not it
-     * also disables custom routing, and a slice search sees both generations.
+     * Rollover keeps slices on after the template turns them off, and a slice search sees both generations.
      */
     public void testRolloverKeepsSliceEnabledWhenTemplateTurnsItOff() throws Exception {
         putTemplate("slice-ds*", true, true);
@@ -266,17 +267,12 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         List<String> backingIndices = getDataStreamBackingIndexNames("slice-ds");
         assertThat(gen2.getIndex(), equalTo(backingIndices.get(1)));
         assertThat(sliceEnabled(backingIndices.get(1)), equalTo("true"));
-        assertThat(
-            "the new backing index keeps the routing requirement of the previous write index",
-            routingRequired(backingIndices.get(1)),
-            equalTo(routingRequired(backingIndices.get(0)))
-        );
+        assertThat("inherits routing requirement", routingRequired(backingIndices.get(1)), equalTo(routingRequired(backingIndices.get(0))));
         assertResponse(searchSlice("slice-ds", "a"), r -> assertThat(values(r), equalTo(Set.of("gen1-a", "gen2-a"))));
     }
 
     /**
-     * An existing plain stream keeps accepting writes without routing after its template enables slices and custom routing.
-     * A new stream matching the same template accepts slice writes.
+     * Rollover keeps a plain stream plain after the template turns slices on; a new stream gets slices.
      */
     public void testRolloverKeepsSliceDisabledWhenTemplateTurnsItOn() throws Exception {
         putTemplate("slice-ds*", false, false);
@@ -291,15 +287,61 @@ public class DataStreamSliceIT extends ESIntegTestCase {
         List<String> backingIndices = getDataStreamBackingIndexNames("slice-ds");
         assertThat(gen2.getIndex(), equalTo(backingIndices.get(1)));
         assertThat(sliceEnabled(backingIndices.get(1)), equalTo("false"));
-        assertThat(
-            "the new backing index keeps the routing requirement of the previous write index",
-            routingRequired(backingIndices.get(1)),
-            equalTo(routingRequired(backingIndices.get(0)))
-        );
+        assertThat("inherits routing requirement", routingRequired(backingIndices.get(1)), equalTo(routingRequired(backingIndices.get(0))));
 
         createDataStream("slice-ds-new");
         client().index(createRequest("slice-ds-new", "a", null, "gen1-a")).actionGet();
         assertThat(sliceEnabled(getDataStreamBackingIndexNames("slice-ds-new").get(0)), equalTo("true"));
+    }
+
+    /**
+     * Rollover takes the routing requirement from a migrated write index, not from the stream's template.
+     */
+    public void testRolloverAfterMigrationKeepsRoutingOfWriteIndex() throws Exception {
+        putTemplate("migrate-ds*", true, true);
+        assertAcked(
+            prepareCreate("plain-migrate-idx").setMapping("@timestamp", "type=date", "value", "type=keyword")
+                .addAlias(new Alias("migrate-ds").writeIndex(true))
+        );
+        client().index(unroutedRequest("migrate-ds", "before")).actionGet();
+
+        client().execute(
+            MigrateToDataStreamAction.INSTANCE,
+            new MigrateToDataStreamAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, "migrate-ds")
+        ).get();
+        rollover("migrate-ds");
+
+        List<String> backingIndices = getDataStreamBackingIndexNames("migrate-ds");
+        assertThat(sliceEnabled(backingIndices.get(1)), equalTo("false"));
+        assertThat("inherits routing requirement", routingRequired(backingIndices.get(1)), equalTo(routingRequired(backingIndices.get(0))));
+        DocWriteResponse after = client().index(unroutedRequest("migrate-ds", "after")).actionGet();
+        assertThat(after.getIndex(), equalTo(backingIndices.get(1)));
+    }
+
+    /**
+     * Mapping overrides are validated against the slice setting rollover inherits, not the template's.
+     */
+    public void testDataStreamMappingsAreValidatedAgainstInheritedSliceSetting() throws Exception {
+        putTemplate("slice-ds*", true, true);
+        createDataStream("slice-ds");
+        putTemplate("slice-ds*", false, false);
+
+        var response = client().execute(
+            UpdateDataStreamMappingsAction.INSTANCE,
+            new UpdateDataStreamMappingsAction.Request(CompressedXContent.fromJSON("""
+                { "_routing": { "required": false } }"""), false, TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT).indices("slice-ds")
+        ).actionGet();
+        var result = response.getDataStreamMappingsResponses().get(0);
+        assertThat(result.dataStreamSucceeded(), equalTo(false));
+        assertThat(result.dataStreamErrorMessage(), containsString("_routing"));
+
+        rollover("slice-ds");
+        assertThat(sliceEnabled(getDataStreamBackingIndexNames("slice-ds").get(1)), equalTo("true"));
+    }
+
+    private static IndexRequest unroutedRequest(String target, String value) {
+        return new IndexRequest(target).opType(DocWriteRequest.OpType.CREATE)
+            .source("{\"@timestamp\": \"2020-12-12\", \"value\": \"" + value + "\"}", XContentType.JSON);
     }
 
     private static String sliceEnabled(String index) {

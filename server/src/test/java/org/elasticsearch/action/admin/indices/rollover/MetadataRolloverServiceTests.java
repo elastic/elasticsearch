@@ -609,8 +609,7 @@ public class MetadataRolloverServiceTests extends ESTestCase {
     }
 
     /**
-     * {@code index.slice.enabled} is final per index, so a rollover keeps the value of the write index whatever the template now
-     * resolves to. Otherwise the data stream would mix indices with and without slices.
+     * Rollover keeps the write index's {@code index.slice.enabled}, whatever the template resolves to.
      */
     public void testRolloverDataStreamKeepsSliceEnabledOfWriteIndex() throws Exception {
         assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());

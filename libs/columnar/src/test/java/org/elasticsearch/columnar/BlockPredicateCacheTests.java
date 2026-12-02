@@ -11,17 +11,13 @@ package org.elasticsearch.columnar;
 
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.LeafReader;
-import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.ConjunctionUtils;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.ScoreMode;
-import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.TwoPhaseIterator;
-import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
@@ -118,40 +114,47 @@ public class BlockPredicateCacheTests extends ESTestCase {
         }
     }
 
-    /** A query that stops early decides only the blocks it reached, and a later one fills in the rest. */
+    /**
+     * A query that stops early decides only the blocks it reached, and a later one fills in the rest. The wrapper is driven
+     * directly, since a searcher may collect a cheap two-phase iterator into a bit set whole, and then nothing stops early.
+     */
     public void testPartialScanLeavesTheRestUnknown() throws IOException {
         final int maxDoc = 20000;
+        // Every document is the target, so every document is a candidate and a match whatever the layout of the column or
+        // what its dictionary or skip index could rule out, and a scan that stops has decided exactly what it read.
         final List<String> values = new ArrayList<>();
         for (int d = 0; d < maxDoc; d++) {
-            values.add("cold-" + d);
+            values.add(HOT);
         }
         try (Directory dir = newDirectory()) {
             indexOneSegment(dir, columnarCodec(ColumnarFieldType.STRING), FIELD, oneSlotEach(values));
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                final IndexSearcher searcher = new IndexSearcher(reader);
-                final Query query = ColumnarStringTermQuery.term(FIELD, new BytesRef(HOT), false, ScanBudget.UNLIMITED);
-                final Weight weight = searcher.createWeight(searcher.rewrite(query), ScoreMode.COMPLETE_NO_SCORES, 1f);
-                final LeafReaderContext leaf = reader.leaves().get(0);
-                final Scorer scorer = weight.scorer(leaf);
-                // Nothing matches, so this reads on to the end; a leader that stops at 9000 is modelled by stopping there.
-                final TwoPhaseIterator twoPhase = scorer == null ? null : scorer.twoPhaseIterator();
-                if (scorer != null) {
-                    final DocIdSetIterator it = twoPhase != null ? twoPhase.approximation() : scorer.iterator();
-                    for (int doc = it.nextDoc(); doc < 9000; doc = it.nextDoc()) {
-                        if (twoPhase != null) {
-                            assertFalse(twoPhase.matches());
-                        }
-                    }
+                final LeafReader leaf = reader.leaves().get(0).reader();
+                final StringColumnReader column = ((ColumnarStringBinaryDocValues) leaf.getBinaryDocValues(FIELD)).reader();
+                final BlockPredicateCache cache = new BlockPredicateCache(leaf.maxDoc(), between(7, 10), 8);
+                final TwoPhaseIterator twoPhase = TwoPhaseIterator.unwrap(
+                    BlockCachingTwoPhase.wrap(cache, HOT, column.matchTerm(new BytesRef(HOT)))
+                );
+                assertNotNull(twoPhase);
+                // A leader that stops at 9000 is modelled by stopping there.
+                final DocIdSetIterator approximation = twoPhase.approximation();
+                for (int doc = approximation.nextDoc(); doc < 9000; doc = approximation.nextDoc()) {
+                    assertTrue(twoPhase.matches());
                 }
-                final int[] histogram = states(reader, query).histogram();
+                final BlockStates states = cache.states(HOT);
+                final int[] histogram = states.histogram();
+                // Every document before 9000 was read, so the blocks that end by then are decided, and no other is.
+                final int decidedBlocks = 9000 >> states.shift();
+                assertTrue("some blocks are decided", decidedBlocks >= 1);
+                assertEquals("blocks it read match everything", decidedBlocks, histogram[BlockStates.ALL]);
                 assertEquals(
                     "blocks past where the scan stopped are not decided",
-                    20000 / 4096 + 1 - histogram[BlockStates.NONE],
+                    states.blockCount() - decidedBlocks,
                     histogram[BlockStates.UNKNOWN]
                 );
-                assertTrue("blocks before it are", histogram[BlockStates.NONE] >= 1);
-                assertEquals("nothing matches", List.of(), found(searcher, query));
-                assertEquals("a full run decides the rest", 0, states(reader, query).histogram()[BlockStates.UNKNOWN]);
+                // A later query is answered in full, and decides the rest.
+                driveNextDoc(BlockCachingTwoPhase.wrap(cache, HOT, column.matchTerm(new BytesRef(HOT))), expected(values, HOT));
+                assertEquals(0, cache.states(HOT).histogram()[BlockStates.UNKNOWN]);
             }
         }
     }

@@ -23,8 +23,12 @@ import java.util.Map;
  */
 public final class BlockPredicateCache {
 
-    /** 4096 documents a block. */
-    public static final int DEFAULT_BLOCK_SHIFT = 12;
+    /**
+     * 256 documents a block. Smaller blocks found more to skip in every benchmarked shape, and blocks of 128 to 512 gave
+     * the same gain where the matches are in runs; 256 costs half the memory of 128 for a little less of the gain where
+     * they are spread thin.
+     */
+    public static final int DEFAULT_BLOCK_SHIFT = 8;
     public static final int DEFAULT_MAX_ENTRIES = 128;
     private static final int MIN_BLOCK_SHIFT = 7;
     private static final int MAX_BLOCK_SHIFT = 20;

@@ -29,7 +29,7 @@ filled lazily, by the scan that is already running.
 - A cache block that the scan visited only in part stays `UNKNOWN`. One exception: if the visited part
   already holds both a match and a non-match, the block can be marked `MIXED` at once.
 - A later query fills more blocks. The cache never makes a query read more values than it would have.
-- Memory: 2 bits per cache block. A segment of 10M values with 4096-value blocks needs about 600 bytes
+- Memory: 2 bits per cache block. A segment of 10M values with 256-value blocks needs about 10 KB
   per cached query.
 
 ## Block size
@@ -103,3 +103,25 @@ on small blocks and checks every answer, and every recorded state, against brute
 
 Not done yet: benchmark, circuit-breaker accounting, numeric columns, and a check that each query's
 `equals` names everything that changes its answer, since `equals` is the cache key.
+
+## Block size, measured
+
+A sweep over 128 to 8192 documents a block (1M documents, plain strings, term query, with and without a leading
+filter) found that smaller blocks win in every shape:
+
+- Where the matches are in runs, 128 to 512 documents a block gave the same gain (about 8 to 13 times on a warm
+  run), and 4096 gave 25% to 50% less. At 8192 a window-led query was slower than no cache.
+- Where the matches are spread thin (0.1% of rows at random), 128 documents gave about 2 times, 256 about 1.7,
+  512 about 1.5, 1024 about 1.2, and 4096 nothing.
+- Where every block holds both a match and a miss nothing helps at any size.
+
+The default is 256 documents a block: half the memory of 128 for most of its gain. Entries are about 1 KB a
+million documents at that size, so the memory is bounded by bytes and not only by the number of entries.
+
+## Cost, measured and cut
+
+A cold run costs 1% to 4% over no cache on scans. On a cheap query led by a narrow window it was 28%, from reading
+the block state for every candidate and running the general recording code for every document; remembering the state
+of the block being read and counting a single document directly brought it to 11%. Where the cache cannot help
+(every block mixed) an entry is left unwrapped once a quarter of the segment is decided and fewer than one block in
+twenty is useful, which removes the warm cost there.

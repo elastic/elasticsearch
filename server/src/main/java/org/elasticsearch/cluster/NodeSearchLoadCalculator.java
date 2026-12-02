@@ -37,7 +37,7 @@ public final class NodeSearchLoadCalculator {
 
     /**
      * @param searchCopyDemands measured demand keyed by the node the copy was measured on
-     * @param nodeSearchCapacities per-node {@code node_compute} and {@code thread_budget}; a missing node has unknown capacity
+     * @param nodeSearchCapacities per-node {@code node_compute} and {@code thread_budget}. A missing node has unknown capacity
      * @param metadata index metadata supplying {@code index.number_of_replicas}
      */
     public NodeSearchLoadCalculator(
@@ -54,8 +54,7 @@ public final class NodeSearchLoadCalculator {
      * Search load of the copies that are active on {@code routingNodes}.
      * <p>
      * A node with no active search copy is absent. {@code utilCpu} and {@code utilThreads} are both absent when that node has no
-     * {@link NodeSearchCapacity}. This is the seed a simulator keeps; later simulated starts are applied to that object and are not
-     * visible to a new {@code calculate} call.
+     * {@link NodeSearchCapacity}
      */
     public NodeSearchLoads calculate(RoutingNodes routingNodes) {
         return new IncrementalRoutingNodeSearchLoadCalculation(routingNodes, searchCopyDemands, nodeSearchCapacities, metadata)
@@ -66,9 +65,9 @@ public final class NodeSearchLoadCalculator {
      * The result of {@link #calculate(RoutingNodes)}, kept up to date as simulated shard starts are reported instead of being
      * recomputed from every shard each time it is read.
      * <p>
-     * It is seeded from the routing table once. After that the caller reports each simulated start, and reading the result costs a
-     * pass over the nodes rather than over the shards. A relocation drops the charge attributed to the source and charges the target
-     * the per-replica share. The demand measured on the source is left on that node id.
+     * For optimisation purposes, it is seeded from the routing table once. After that the caller reports each simulated start,
+     * and the delta is computed. The cost of reading the result is proportional to the number of nodes rather than over the shards.
+     * A relocation drops the search load attributed to the source and charges the target the per-replica average
      */
     static final class IncrementalRoutingNodeSearchLoadCalculation {
 

@@ -99,12 +99,12 @@ public class NdJsonPageDecoder implements Closeable {
 
     private InputStream input;
     /**
-     * Non-null when the decoder is reading from a fully buffered byte array (no {@link InputStream}
-     * indirection); in that case {@link #input} is {@code null} and recovery uses the byte-array
-     * fast path. Streaming-parallel parsing uses this path because every chunk is already a
-     * bounded {@code byte[]} region — going straight to Jackson's {@code createParser(byte[])}
-     * skips the per-call dispatch through {@link InputStream#read} and lets Jackson 2.16+ pick
-     * its small-input fast paths.
+     * The bytes the parser reads: the whole input on the byte-array fast path (then {@link #input} is {@code null}),
+     * or the rolling line-aligned chunk on the streaming path (then {@link #chunked} is set and the array is
+     * replaced as the stream is consumed). Either way recovery rescans inside this array. Streaming-parallel
+     * parsing uses the byte-array path because every chunk is already a bounded {@code byte[]} region — going
+     * straight to Jackson's {@code createParser(byte[])} skips the per-call dispatch through
+     * {@link InputStream#read} and lets Jackson 2.16+ pick its small-input fast paths.
      */
     private byte[] sourceBytes;
     /** Factory used to create (and recreate after recovery) the underlying {@link JsonParser}. */
@@ -132,6 +132,8 @@ public class NdJsonPageDecoder implements Closeable {
     private long chunkBase;
     /** Set when a line outgrew {@code external_max_record_size} before its terminator arrived. */
     private boolean oversizedLinePending;
+    /** Bytes of the streaming chunk buffer charged to the circuit breaker, returned by {@link #close()}. */
+    private long chunkBytesCharged;
     /**
      * Index in {@link #sourceBytes} of the first byte of the record being decoded, or {@code -1} when the failure is
      * at a token that is not yet part of a record. Recovery rescans for the line terminator from here, because the
@@ -322,7 +324,7 @@ public class NdJsonPageDecoder implements Closeable {
 
     /**
      * Backing array of the byte[] fast path, including any pooled prefix before
-     * {@link #initialSliceStart}, or {@code null} on the streaming path. Visible for tests.
+     * {@link #initialSliceStart}. On the streaming path this is the current chunk buffer. Visible for tests.
      */
     @Nullable
     byte[] sourceBytes() {
@@ -528,10 +530,9 @@ public class NdJsonPageDecoder implements Closeable {
 
     /**
      * Buffered-bytes constructor for the streaming-parallel path: {@code data[offset .. offset+length)}
-     * is the entire input. Recovery from a whole-line parse failure stays inside the byte array
-     * (no buffered-bytes shuttling through {@link NdJsonUtils#moveToNextLine}) by scanning for the
-     * next {@code '\n'} anchored to the failing token's start byte (via
-     * {@link NdJsonPageDecoder#nextLineStartByteAfter} / {@code getTokenLocation()}).
+     * is the entire input. Recovery from a whole-line parse failure stays inside the byte array by scanning for
+     * the next line terminator anchored to the failing record's start byte (via
+     * {@link NdJsonPageDecoder#nextLineStartByteAfter}).
      */
     /** Test-only: back-compat overload for callers that don't need sink-routed warnings. */
     NdJsonPageDecoder(
@@ -800,6 +801,7 @@ public class NdJsonPageDecoder implements Closeable {
             return false;
         }
         if (sourceBytes.length == 0) {
+            chargeChunkBuffer(chunkSize);
             sourceBytes = new byte[chunkSize];
         }
         chunkBase += sourceEnd;
@@ -838,7 +840,9 @@ public class NdJsonPageDecoder implements Closeable {
                     sourceEnd = 0;
                     return false;
                 }
-                sourceBytes = Arrays.copyOf(sourceBytes, (int) Math.min(limit, (long) sourceBytes.length * 2));
+                int grown = (int) Math.min(limit, (long) sourceBytes.length * 2);
+                chargeChunkBuffer(grown - sourceBytes.length);
+                sourceBytes = Arrays.copyOf(sourceBytes, grown);
             }
         }
         chunkFilled = len;
@@ -854,15 +858,15 @@ public class NdJsonPageDecoder implements Closeable {
         if (errorPolicy.isStrict()) {
             throw recordTooLarge();
         }
-        skipWarnings.add(
-            "NDJSON read truncated at byte ["
-                + recordOffset
-                + "]: a record exceeded external_max_record_size ["
-                + maxRecordBytes
-                + "]; results are partial"
-        );
+        skipWarnings.add("record exceeds [" + ByteSizeValue.ofBytes(maxRecordBytes) + "]; results are partial");
         truncated = true;
         truncatedAtByte = recordOffset;
+    }
+
+    /** Charges {@code bytes} of chunk buffer to the circuit breaker; released in {@link #close()}. */
+    private void chargeChunkBuffer(int bytes) {
+        blockFactory.breaker().addEstimateBytesAndMaybeBreak(bytes, "esql_ndjson_chunk");
+        chunkBytesCharged += bytes;
     }
 
     /** Test-only: sets the chunk size before the first {@link #decodePage()}. */
@@ -1644,6 +1648,10 @@ public class NdJsonPageDecoder implements Closeable {
         IOUtils.close(parser, input);
         input = null;
         parser = null;
+        if (chunkBytesCharged > 0) {
+            blockFactory.breaker().addWithoutBreaking(-chunkBytesCharged);
+            chunkBytesCharged = 0;
+        }
     }
 
     /**

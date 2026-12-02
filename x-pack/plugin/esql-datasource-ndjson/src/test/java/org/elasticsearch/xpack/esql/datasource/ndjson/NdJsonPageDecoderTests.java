@@ -2293,8 +2293,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     }
 
     /**
-     * The streaming path recovers through {@code NdJsonUtils.moveToNextLine} rather than by re-anchoring in a
-     * byte array. Two good lines follow the bad one so the assertion fails if recovery lands anywhere but the
+     * The streaming path recovers by rescanning its line-aligned chunk from the failed record's first byte. Two good lines follow the bad one so the assertion fails if recovery lands anywhere but the
      * very next record.
      */
     public void testConstraintViolationRecoversOnStreamingPath() throws IOException {
@@ -2871,8 +2870,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     /**
      * An invalid bare token (not a JSON object; one whose tokenizer advances past the line terminator without
      * bumping Jackson's line counter) must drop only itself, not the following record. Exercises the streaming
-     * path, which uses {@link NdJsonUtils#moveToNextLine} with the {@link NdJsonUtils.LineTerminatorTrackingStream}
-     * guard for tokenizer line-terminator handling.
+     * path, whose chunk rescan restarts at the line after the failed record's first byte, wherever the tokenizer stopped.
      * <p>
      * Tokens covered: every identifier-like token whose rejection path in Jackson consumes the newline as the
      * first non-{@link Character#isJavaIdentifierPart} byte, plus the lone {@code -} case that goes through
@@ -2917,8 +2915,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * Same as {@link #testInvalidBareTokenDropsSelf} but exercises the byte-array path, which recovers through
-     * {@link NdJsonPageDecoder#nextLineStartByteAfter} (already anchored to the token location) rather than
-     * {@link NdJsonUtils#moveToNextLine}.
+     * {@link NdJsonPageDecoder#nextLineStartByteAfter}, which the streaming path now shares.
      */
     public void testInvalidBareTokenDropsSelfByteArray() throws IOException {
         //
@@ -2965,8 +2962,7 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * Two consecutive invalid bare tokens between valid records. Each recovery creates a fresh
-     * {@link NdJsonUtils.LineTerminatorTrackingStream}, so the ring must not carry stale state
-     * from the first recovery into the second. Pins the "consecutive bad lines" invariant noted
+     * parser, so no state may carry from the first recovery into the second. Pins the "consecutive bad lines" invariant noted
      * in the spec.
      */
     public void testConsecutiveInvalidBareTokensDropThemselves() throws IOException {
@@ -3084,8 +3080,8 @@ public class NdJsonPageDecoderTests extends ESTestCase {
 
     /**
      * An invalid bare token at EOF (no trailing newline) must drop only itself and leave the last committed
-     * record intact. The forward scan in {@link NdJsonUtils#moveToNextLine} runs (the last consumed byte is
-     * not a terminator), hits EOF, and exits cleanly.
+     * record intact. The rescan finds no terminator after the record's start, reaches EOF
+     * and exits cleanly.
      */
     public void testInvalidBareTokenAtEofDropsSelf() throws IOException {
         //
@@ -3297,9 +3293,10 @@ public class NdJsonPageDecoderTests extends ESTestCase {
     /**
      * Batch size for the scratch-sizing tests. Large enough that one page-sized builder reservation
      * ({@code batchSize * Long.BYTES}) is unmistakable next to the tens of bytes a record-sized scratch
-     * builder reserves.
+     * builder reserves, and larger than the streaming chunk buffer ({@link NdJsonPageDecoder#DEFAULT_CHUNK_SIZE}), which
+     * is charged to the same breaker.
      */
-    private static final int LENIENT_BATCH_SIZE = 32 * 1024;
+    private static final int LENIENT_BATCH_SIZE = 64 * 1024;
 
     /** What a LONG builder charges for a page-sized backing array. */
     private static final long PAGE_SIZED_BYTES = (long) LENIENT_BATCH_SIZE * Long.BYTES;

@@ -827,20 +827,32 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
      * (values, or offsets and lengths), not the data that ORC grows lazily while decoding. Returns the bytes charged.
      */
     private static long chargeRowBatch(BlockFactory blockFactory, TypeDescription schema, int batchSize) {
-        long bytes = Math.multiplyExact((long) batchSize, estimateRowBatchBytesPerRow(schema));
+        // The root struct has no vector of its own: its children are the batch's columns, next to a 4-byte selection index.
+        long perRow = Integer.BYTES;
+        if (schema.getCategory() == TypeDescription.Category.STRUCT) {
+            for (TypeDescription child : schema.getChildren()) {
+                perRow += estimateRowBatchBytesPerRow(child);
+            }
+        } else {
+            perRow += estimateRowBatchBytesPerRow(schema);
+        }
+        long bytes = Math.multiplyExact((long) batchSize, perRow);
         blockFactory.breaker().addEstimateBytesAndMaybeBreak(bytes, "orc_row_batch");
         return bytes;
     }
 
     /**
      * Vector bytes one row occupies across {@code type} and its children: the value slot (8 bytes, 16 for references,
-     * list offsets and lengths, and timestamps, 48 for decimals' per-row objects) plus the null flag.
+     * list offsets and lengths, and timestamps, 48 for decimals' per-row objects, none for a nested struct, whose vector
+     * only has children) plus the null flag.
      */
     static long estimateRowBatchBytesPerRow(TypeDescription type) {
         long bytes = switch (type.getCategory()) {
             case DECIMAL -> 48L;
             case STRING, VARCHAR, CHAR, BINARY, TIMESTAMP, TIMESTAMP_INSTANT, Geometry, Geography, LIST, MAP -> 16L;
-            case BOOLEAN, BYTE, SHORT, INT, LONG, FLOAT, DOUBLE, DATE, STRUCT, UNION -> 8L;
+            case BOOLEAN, BYTE, SHORT, INT, LONG, FLOAT, DOUBLE, DATE -> 8L;
+            case UNION -> 4L;
+            case STRUCT -> 0L;
         } + 1L;
         for (TypeDescription child : type.getChildren() == null ? List.<TypeDescription>of() : type.getChildren()) {
             bytes += estimateRowBatchBytesPerRow(child);

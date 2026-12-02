@@ -2536,7 +2536,8 @@ public class LocalExecutionPlanner {
         int pageSize = externalSourcePageSize(
             context.queryPragmas().pageSize(),
             externalSource.estimatedRowSize(),
-            externalReaderRowBytes(externalSource)
+            // An explicit page_size ignores the width, so skip the statistics scan it would cost.
+            context.queryPragmas().pageSize() > 0 ? null : externalReaderRowBytes(externalSource)
         );
 
         if (operatorFactoryRegistry == null) {
@@ -3027,12 +3028,15 @@ public class LocalExecutionPlanner {
     @Nullable
     static Long externalReaderRowBytes(ExternalSourceExec exec) {
         List<SplitStats> stats = new ArrayList<>();
-        collectLeafSplitStats(exec.splits(), stats);
-        if (stats.isEmpty()) {
-            SplitStats listing = exec.sourceMetadataStats();
-            if (listing != null) {
-                stats.add(listing);
-            }
+        boolean allLeavesMeasured = collectLeafSplitStats(exec.splits(), stats);
+        SplitStats listing = exec.sourceMetadataStats();
+        if (allLeavesMeasured == false) {
+            // Some leaf has no statistics, so the measured ones must not stand for it: fall back to the listing's, or, with
+            // none, to the sample width, rather than let one narrow measured leaf size a wide unmeasured sibling.
+            stats.clear();
+        }
+        if (stats.isEmpty() && listing != null) {
+            stats.add(listing);
         }
         Set<String> constantColumns = new HashSet<>(exec.partitionColumnNames());
         constantColumns.addAll(ExternalMetadataColumns.metadataNames(exec.output()));
@@ -3065,19 +3069,24 @@ public class LocalExecutionPlanner {
 
     /**
      * Collects statistics per leaf split. A {@link CoalescedSplit} reports its children's statistics merged, which would
-     * average a wide file with narrow ones although the reader decodes each file on its own.
+     * average a wide file with narrow ones although the reader decodes each file on its own. Returns whether every leaf
+     * had statistics.
      */
-    private static void collectLeafSplitStats(List<ExternalSplit> splits, List<SplitStats> into) {
+    private static boolean collectLeafSplitStats(List<ExternalSplit> splits, List<SplitStats> into) {
+        boolean allMeasured = true;
         for (ExternalSplit split : splits) {
             if (split instanceof CoalescedSplit coalesced) {
-                collectLeafSplitStats(coalesced.children(), into);
+                allMeasured &= collectLeafSplitStats(coalesced.children(), into);
                 continue;
             }
             SplitStats splitStats = split.splitStats();
             if (splitStats != null) {
                 into.add(splitStats);
+            } else {
+                allMeasured = false;
             }
         }
+        return allMeasured;
     }
 
     /**

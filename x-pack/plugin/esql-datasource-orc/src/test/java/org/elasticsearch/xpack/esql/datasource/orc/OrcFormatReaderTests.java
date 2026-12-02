@@ -260,6 +260,21 @@ public class OrcFormatReaderTests extends ESTestCase {
         assertEquals(List.of(batchSize, batchSize, totalRows - 2 * batchSize), pageSizes);
     }
 
+    /** Nested types count their own vector and their children's: a struct has no value slot, a list has offsets and lengths. */
+    public void testRowBatchEstimateForNestedTypes() {
+        TypeDescription nested = TypeDescription.createStruct()
+            .addField("id", TypeDescription.createLong())
+            .addField("point", TypeDescription.createStruct().addField("x", TypeDescription.createDouble()))
+            .addField("tags", TypeDescription.createList(TypeDescription.createString()));
+        // id: 8 + 1; point: 0 + 1, x: 8 + 1; tags: 16 + 1, element: 16 + 1.
+        long children = 0;
+        for (TypeDescription child : nested.getChildren()) {
+            children += OrcFormatReader.estimateRowBatchBytesPerRow(child);
+        }
+        assertEquals(9L + 10L + 34L, children);
+        assertEquals(4L + 9L + 10L + 34L - 4L, children);
+    }
+
     /**
      * The row batch ORC allocates for the file's whole schema is charged to the breaker before it is allocated, so an
      * over-limit batch is rejected on open, and the charge is released on close.
@@ -275,8 +290,9 @@ public class OrcFormatReaderTests extends ESTestCase {
             ((BytesColumnVector) batch.cols[1]).setVal(slot, "t".getBytes(StandardCharsets.UTF_8));
             ((DoubleColumnVector) batch.cols[2]).vector[slot] = row;
         });
-        // Per row, with a null flag each: struct 8 + long 8 + string 16 + double 8.
-        long expected = batchSize * 44L;
+        // Per row: the 4-byte selection index, then long 8 + string 16 + double 8, with a null flag each (the root struct has
+        // no vector of its own).
+        long expected = batchSize * 39L;
 
         long[] used = new long[1];
         long[] peak = new long[1];

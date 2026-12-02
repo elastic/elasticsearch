@@ -608,6 +608,21 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(smallPages.context().maxBufferSize(), equalTo(10));
     }
 
+    /**
+     * Drivers of an unfiltered pushed LIMIT split it, so with a page as large as the whole limit each of two readers is
+     * handed its half as the batch size, rather than both decoding the full limit.
+     */
+    public void testExternalSourceReaderBatchIsPerDriverShareOfPushedLimit() throws IOException {
+        int limit = 6_000;
+        Settings pragmas = Settings.builder()
+            .put(QueryPragmas.TASK_CONCURRENCY.getKey(), 2)
+            .put(QueryPragmas.PAGE_SIZE.getKey(), limit)
+            .build();
+        PlannedExternalSource planned = planExternalSourceWithSplits(Settings.EMPTY, new QueryPragmas(pragmas), 2, limit, null);
+        assertThat(planned.plan().driverFactories.get(0).driverParallelism().instanceCount(), equalTo(2));
+        assertThat(planned.context().batchSize(), equalTo(limit / 2));
+    }
+
     public void testExternalSourcePageSizePragmaWins() {
         int pragma = randomIntBetween(1, LocalExecutionPlanner.MAX_EXTERNAL_SOURCE_PAGE_SIZE_ROWS);
         Integer estimatedRowSize = randomBoolean() ? null : randomIntBetween(0, 10_000);
@@ -853,6 +868,21 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         ExternalSplit coalesced = new CoalescedSplit("file", List.of(narrow, wide));
 
         assertThat(LocalExecutionPlanner.externalReaderRowBytes(exec.withSplits(List.of(coalesced))), equalTo(800L));
+    }
+
+    /** One measured narrow child does not stand for an unmeasured sibling: the width stays unknown, or the sample's. */
+    public void testExternalReaderRowBytesWithUnmeasuredLeafIgnoresMeasuredSibling() {
+        List<Attribute> output = List.of(new ReferenceAttribute(Source.EMPTY, null, "message", DataType.KEYWORD));
+        ExternalSplit narrow = fileSplitWithColumnBytes("s3://b/narrow.parquet", 100, 1_000);
+        ExternalSplit unmeasured = new FileSplit("file", StoragePath.of("s3://b/unknown.parquet"), 0, 100, ".parquet", Map.of(), Map.of());
+        ExternalSplit coalesced = new CoalescedSplit("file", List.of(narrow, unmeasured));
+
+        ExternalSourceExec noSample = new ExternalSourceExec(Source.EMPTY, "s3://b/*.parquet", "file", output, Map.of(), Map.of(), null);
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(noSample.withSplits(List.of(coalesced))), nullValue());
+
+        Map<String, Object> sample = Map.of(SourceMetadata.SAMPLE_BYTES_KEY, 50_000L, SourceMetadata.SAMPLE_ROWS_KEY, 10);
+        ExternalSourceExec sampled = new ExternalSourceExec(Source.EMPTY, "s3://b/*.parquet", "file", output, Map.of(), sample, null);
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(sampled.withSplits(List.of(coalesced))), equalTo(5_000L));
     }
 
     private static ExternalSplit fileSplitWithColumnBytes(String path, long rows, long columnBytes) {

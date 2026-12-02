@@ -928,11 +928,11 @@ public class CsvFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * The batch is charged as its rows are read, so a limit far below the batch's size rejects it after a handful of
-     * rows rather than after the whole batch is on the heap.
+     * The batch is reserved in chunks as its rows are read, so a limit far below the batch's size rejects it after a few
+     * reservations rather than after the whole batch is on the heap.
      */
     public void testBatchRowsAreChargedWhileReading() throws Exception {
-        long limit = 20_000;
+        long limit = 200_000;
         LabelTrackingBreaker breaker = new LabelTrackingBreaker() {
             @Override
             public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
@@ -952,8 +952,9 @@ public class CsvFormatReaderTests extends ESTestCase {
                 }
             });
         }
-        // Each row is charged on its own: the breaker rejected the batch after a few dozen of its 10,000 rows.
-        assertThat(breaker.charges("csv_batch_rows"), Matchers.lessThan(100L));
+        // The batch (about 4 MB) is reserved in chunks as its rows are read: several reservations succeed before the
+        // breaker rejects one, far fewer than one per row, so the rejection came with most of the input unread.
+        assertThat(breaker.charges("csv_batch_rows"), Matchers.allOf(Matchers.greaterThanOrEqualTo(2L), Matchers.lessThan(100L)));
         assertEquals(0, breaker.getUsed());
     }
 

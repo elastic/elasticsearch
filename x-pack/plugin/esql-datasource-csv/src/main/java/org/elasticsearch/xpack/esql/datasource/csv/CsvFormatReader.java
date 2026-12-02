@@ -4566,6 +4566,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
         private long prefetchedRowsBytes;
         /** Breaker bytes charged for the rows or lines of the batch being read; see {@link #chargeScratch}. */
         private long batchScratchBytes;
+        /** Estimated bytes of the batch's rows or lines read so far; the part of {@link #batchScratchBytes} in use. */
+        private long batchScratchUsed;
+        private static final long SCRATCH_RESERVE_CHUNK_BYTES = 32 * 1024;
         /** Breaker bytes charged for the reused direct-path keyword buffers; released on close. */
         private long retainChargedBytes;
         // Inner close flag: gates hasNext() short-circuit after close and the one-shot teardown below. The base
@@ -5326,6 +5329,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                             prefetchedRowStartBytes = null;
                             // The replayed rows stay on the heap until the batch is converted: hand their charge to the batch.
                             batchScratchBytes += prefetchedRowsBytes;
+                            batchScratchUsed += prefetchedRowsBytes;
                             prefetchedRowsBytes = 0;
                         }
                         if (bracketAware) {
@@ -5424,24 +5428,39 @@ public class CsvFormatReader implements SegmentableFormatReader {
          * {@code finally}.
          */
         private void chargeScratch(long bytes) {
-            blockFactory.breaker().addEstimateBytesAndMaybeBreak(bytes, "csv_batch_rows");
-            batchScratchBytes += bytes;
+            batchScratchUsed += bytes;
+            if (batchScratchUsed > batchScratchBytes) {
+                // Reserve in chunks so a narrow row does not reach the breaker (and its parent check) on its own, while a
+                // batch that outgrows the breaker still fails within one chunk of the limit.
+                long reserve = Math.max(SCRATCH_RESERVE_CHUNK_BYTES, batchScratchUsed - batchScratchBytes);
+                blockFactory.breaker().addEstimateBytesAndMaybeBreak(reserve, "csv_batch_rows");
+                batchScratchBytes += reserve;
+            }
         }
 
         private void releaseScratch() {
             if (batchScratchBytes > 0) {
                 blockFactory.breaker().addWithoutBreaking(-batchScratchBytes);
-                batchScratchBytes = 0;
             }
+            batchScratchBytes = 0;
+            batchScratchUsed = 0;
         }
 
         /**
-         * Charges growth of the direct path's retained keyword buffers. The buffers are reused across pages, so the charge
-         * stays until {@link #closeInternal}. Called before the buffer is allocated so the breaker can reject the growth.
+         * Charges a replacement of the direct path's retained keyword buffer in full, before it is allocated, because the old
+         * array is still live while it is copied. The charge for the new array stays until {@link #closeInternal}; the
+         * old array's charge is returned by {@link #releaseRetained} once the copy has succeeded.
          */
         private void chargeRetainGrowth(long bytes) {
             blockFactory.breaker().addEstimateBytesAndMaybeBreak(bytes, "csv_retained_values");
             retainChargedBytes += bytes;
+        }
+
+        private void releaseRetained(long bytes) {
+            if (bytes > 0) {
+                blockFactory.breaker().addWithoutBreaking(-bytes);
+                retainChargedBytes -= bytes;
+            }
         }
 
         /** Charges the direct path's per-batch stripe-offset arrays up front; returns the bytes to release. */
@@ -6447,8 +6466,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
                 int[] valueLen = kwRetainValueLen[slot];
                 if (valueLen == null || row >= valueLen.length) {
                     int newLen = valueLen == null ? Math.max(16, row + 1) : Math.max(row + 1, valueLen.length * 2);
-                    chargeRetainGrowth((long) (newLen - (valueLen == null ? 0 : valueLen.length)) * Integer.BYTES);
+                    long oldLenBytes = valueLen == null ? 0L : (long) valueLen.length * Integer.BYTES;
+                    chargeRetainGrowth((long) newLen * Integer.BYTES);
                     valueLen = valueLen == null ? new int[newLen] : Arrays.copyOf(valueLen, newLen);
+                    releaseRetained(oldLenBytes);
                     kwRetainValueLen[slot] = valueLen;
                 }
                 if (stageNull[i]) {
@@ -6463,8 +6484,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     int need = used + v.length;
                     if (data == null || need > data.length) {
                         int newCap = data == null ? Math.max(64, need) : Math.max(need, data.length * 2);
-                        chargeRetainGrowth(newCap - (data == null ? 0 : data.length));
+                        long oldDataBytes = data == null ? 0L : data.length;
+                        chargeRetainGrowth(newCap);
                         data = data == null ? new byte[newCap] : Arrays.copyOf(data, newCap);
+                        releaseRetained(oldDataBytes);
                         kwRetainData[slot] = data;
                     }
                     System.arraycopy(v.bytes, v.offset, data, used, v.length);

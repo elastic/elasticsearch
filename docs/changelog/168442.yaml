@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168442
+summary: "ESQL:DS: Report bytes actually read in profile `bytes_scanned`"
+type: enhancement

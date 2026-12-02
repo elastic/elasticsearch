@@ -7,7 +7,7 @@
 
 package org.elasticsearch.xpack.aggregatemetric.mapper;
 
-import org.elasticsearch.index.mapper.AbstractColumnarNullContractTestCase;
+import org.elasticsearch.index.mapper.AbstractColumnarContractTestCase;
 import org.elasticsearch.index.mapper.IndexingStrategy;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.xpack.aggregatemetric.AggregateMetricMapperPlugin;
@@ -18,7 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
-public class AggregateMetricDoubleColumnarNullContractTests extends AbstractColumnarNullContractTestCase {
+public class AggregateMetricDoubleColumnarNullContractTests extends AbstractColumnarContractTestCase {
 
     @Override
     protected Collection<? extends Plugin> getPlugins() {

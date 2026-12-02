@@ -33,8 +33,10 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.SettingsException;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.PrioritizedThrottledAsyncTaskRunner;
+import org.elasticsearch.common.util.concurrent.PrioritizedThrottledTaskRunner;
 import org.elasticsearch.common.util.concurrent.ThrottledTaskRunner;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -86,10 +88,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.PriorityBlockingQueue;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -401,12 +401,13 @@ public class SharedBlobCacheWarmingService {
         Setting.Property.Dynamic
     );
 
-    /// Whether the warming tasks of a search shard recovery are ordered, within a priority, by their offset in their blob, so that tasks
-    /// at the start of a blob go before the ones deeper in it. The offline warming of a blob is then split in one task per cache region.
-    /// When disabled, tasks of the same priority run in creation order.
-    ///
-    /// Tasks of other warmings, like [Type#HOLLOWING] and [Type#UNHOLLOWING], have offset 0, so they go before the search tasks past the
-    /// first cache region. Applies to the tasks created after a change of the setting; queued tasks are not reordered.
+    /// Whether the fetches of the offline warming of a search shard recovery are ordered, within a priority, by the offset of their region
+    /// in their blob in a runner that the byte range warming tasks share, so that the early regions of every blob go before the later
+    /// regions of the others. When disabled, fetches run in the order they were submitted, and at most
+    /// [#WARM_BYTE_RANGE_PER_FILE_CONCURRENCY_SETTING] fetches of a blob wait in the central runner at a time. When enabled that limit is
+    /// not applied, as the order of the fetches already keeps a blob from delaying the early regions of the others. Applies to the
+    /// fetches submitted after a change of the setting; queued fetches are not reordered, and they do not share the concurrency limit of
+    /// the fetches of the other mode.
     public static final Setting<Boolean> ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING = Setting.boolSetting(
         "stateless.blob_cache_warming.order_tasks_by_blob_offset",
         false,
@@ -439,13 +440,6 @@ public class SharedBlobCacheWarmingService {
      * {@link #warmByteRangeThrottledTaskRunner}. Keeping this at 1 ensures that later-starting files get their
      * early pages cached before the warming timeout, because no single file can monopolise the central queue.
      * Raise this value if the per-file serialisation becomes a throughput bottleneck.
-     *
-     * <p>
-     * When {@link #ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING} is enabled, the offline warming of a blob is done by one task for each
-     * cache region, and this is the number of these tasks that a blob has at a time, so the number of its regions that are warmed at the
-     * same time. The limit then applies to the tasks of the blob, and the per-file limit has nothing more to limit as a task warms a
-     * single region.
-     * </p>
      */
     public static final Setting<Integer> WARM_BYTE_RANGE_PER_FILE_CONCURRENCY_SETTING = Setting.intSetting(
         "stateless.blob_cache_warming.warm_byte_range_per_file_concurrency",
@@ -464,6 +458,8 @@ public class SharedBlobCacheWarmingService {
     private final Executor readCommitsForSearchWarmingExecutor;
     private final ThrottledTaskRunner cfeThrottledTaskRunner;
     private final ThrottledTaskRunner warmByteRangeThrottledTaskRunner;
+    private final PrioritizedThrottledTaskRunner<WarmByteRangeFetch> orderedWarmByteRangeThrottledTaskRunner;
+    private final AtomicLong warmByteRangeFetchNumber = new AtomicLong();
     private final LongCounter cacheWarmingPageAlignedBytesTotalMetric;
     private final LongCounter idLookupPrewarmReqsTotalMetric;
     private final DoubleHistogram searchRecoveryWarmDurationMetric;
@@ -542,6 +538,11 @@ public class SharedBlobCacheWarmingService {
         );
         this.warmByteRangeThrottledTaskRunner = new ThrottledTaskRunner(
             "warm-byte-range-prewarming-cache",
+            warmByteRangeThrottleLimit,
+            fetchExecutor
+        );
+        this.orderedWarmByteRangeThrottledTaskRunner = new PrioritizedThrottledTaskRunner<>(
+            "warm-byte-range-ordered-prewarming-cache",
             warmByteRangeThrottleLimit,
             fetchExecutor
         );
@@ -1745,36 +1746,6 @@ public class SharedBlobCacheWarmingService {
         }
     }
 
-    /// The warming of a blob in the BCC blob metrics, counted once whether the blob is warmed by one task or by a task per cache region:
-    /// it is enqueued from its creation, running from when its first task starts, and done when its warming is [#finished].
-    private final class BlobWarmingMetrics {
-        private final Map<String, Object> attributes;
-        private final AtomicBoolean started = new AtomicBoolean();
-
-        BlobWarmingMetrics(long blobSize) {
-            this.attributes = Map.of(BCC_SIZE_ATTRIBUTE_KEY, bccSizeBucket(blobSize));
-            enqueuedBccBlobsMetric.add(1, attributes);
-        }
-
-        /// A task of the blob starts. Only the first one counts.
-        void started() {
-            if (started.compareAndSet(false, true)) {
-                runningBccBlobsMetric.add(1, attributes);
-                enqueuedBccBlobsMetric.add(-1, attributes);
-            }
-        }
-
-        /// The tasks of the blob are done, warmed, cancelled or failed. A blob that failed before any of its tasks started is not done.
-        void finished() {
-            if (started.get()) {
-                runningBccBlobsMetric.add(-1, attributes);
-                doneBccBlobsMetric.incrementBy(1, attributes);
-            } else {
-                enqueuedBccBlobsMetric.add(-1, attributes);
-            }
-        }
-    }
-
     /**
      * Warms an arbitrary byte range from the blob file.
      * The caller must ensure that the {@link ByteRange} is inside the limits of the blob file.
@@ -1807,119 +1778,9 @@ public class SharedBlobCacheWarmingService {
         }
 
         void run() {
-            if (orderTasksByBlobOffset() == false) {
-                final var metrics = new BlobWarmingMetrics(blobSize);
-                scheduleWarmingTask(
-                    new WarmBlobByteRangeTask(
-                        warmingRun.type,
-                        bccBlob,
-                        byteRangeToWarm,
-                        metrics,
-                        false,
-                        timestampMillis,
-                        ActionListener.runBefore(listeners.acquire(), metrics::finished)
-                    )
-                );
-            } else {
-                // A whole-range task holds its warmingTaskRunner slot until done and is ordered by its start, so split by region:
-                // each task has its own offset and frees its slot after one region, letting other warmings' blob starts go first.
-                new RegionWarmingTasks(warmByteRangePerFileConcurrency).start();
-            }
-        }
-
-        /// Warms the blob range with one task per cache region, created lazily when a previous one is done so that the memory used and the
-        /// tasks queued do not grow with the blob size. Stops at the first failure or cancellation, and completes after the tasks already
-        /// created.
-        private final class RegionWarmingTasks {
-            private final int concurrency;
-            private final long regionSize = cacheService.getRegionSize();
-            private final ActionListener<Void> blobWarmed = listeners.acquire();
-            private final BlobWarmingMetrics metrics = new BlobWarmingMetrics(blobSize);
-            private final AtomicLong nextStart = new AtomicLong(byteRangeToWarm.start());
-            private final AtomicInteger tasksInFlight = new AtomicInteger();
-            private final AtomicReference<Exception> failure = new AtomicReference<>();
-
-            RegionWarmingTasks(int concurrency) {
-                this.concurrency = concurrency;
-            }
-
-            void start() {
-                // the tasks are counted before they are scheduled, so that the warming does not complete while others are created
-                tasksInFlight.incrementAndGet();
-                try {
-                    for (int i = 0; i < concurrency; i++) {
-                        scheduleNextTask();
-                    }
-                } finally {
-                    taskDone();
-                }
-            }
-
-            /// Schedules the task of the next region, if there is one and no task has failed: the warming of the blob does not wait for
-            /// more tasks than the ones that are already scheduled once it has failed. The tasks of the blob can be done, and so call
-            /// this, concurrently, so the region is claimed atomically. A task that cannot be scheduled fails the warming of the blob as a
-            /// task that fails does, otherwise the warming of the blob would never complete.
-            private void scheduleNextTask() {
-                if (failure.get() != null) {
-                    return;
-                }
-                final long rangeEnd = byteRangeToWarm.end();
-                final long start = nextStart.getAndUpdate(next -> next >= rangeEnd ? next : endOfTaskStartingAt(next));
-                if (start >= rangeEnd) {
-                    return;
-                }
-                tasksInFlight.incrementAndGet();
-                final var taskListener = new ActionListener<Void>() {
-                    @Override
-                    public void onResponse(Void ignored) {
-                        try {
-                            if (isCancelled() == false) {
-                                scheduleNextTask();
-                            }
-                        } finally {
-                            taskDone();
-                        }
-                    }
-
-                    @Override
-                    public void onFailure(Exception e) {
-                        failure.compareAndSet(null, e);
-                        taskDone();
-                    }
-                };
-                try {
-                    scheduleWarmingTask(
-                        new WarmBlobByteRangeTask(
-                            warmingRun.type,
-                            bccBlob,
-                            ByteRange.of(start, endOfTaskStartingAt(start)),
-                            metrics,
-                            true,
-                            timestampMillis,
-                            taskListener
-                        )
-                    );
-                } catch (Exception e) {
-                    taskListener.onFailure(e);
-                }
-            }
-
-            /// The end of the task that starts at {@code start}: the end of its cache region, or of the range to warm if that is first.
-            private long endOfTaskStartingAt(long start) {
-                return Math.min(byteRangeToWarm.end(), (start / regionSize + 1) * regionSize);
-            }
-
-            private void taskDone() {
-                if (tasksInFlight.decrementAndGet() == 0) {
-                    metrics.finished();
-                    final var e = failure.get();
-                    if (e == null) {
-                        blobWarmed.onResponse(null);
-                    } else {
-                        blobWarmed.onFailure(e);
-                    }
-                }
-            }
+            scheduleWarmingTask(
+                new WarmBlobByteRangeTask(warmingRun.type, bccBlob, byteRangeToWarm, blobSize, timestampMillis, listeners.acquire())
+            );
         }
 
         @Override
@@ -2021,12 +1882,6 @@ public class SharedBlobCacheWarmingService {
             this.isStoreClosing = isStoreClosing;
             this.directory = directory;
             this.listeners = new RefCountingListener(metering(logging(listener)));
-        }
-
-        /// Whether the tasks of this warming are ordered by their offset in their blob, see
-        /// [#ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING]. Only the warming of a search shard recovery is.
-        protected boolean orderTasksByBlobOffset() {
-            return warmingRun.type == Type.SEARCH && orderWarmingTasksByBlobOffsetEnabled;
         }
 
         private ActionListener<Void> logging(ActionListener<Void> target) {
@@ -2163,19 +2018,12 @@ public class SharedBlobCacheWarmingService {
 
             private final BlobRangesQueue queue;
             private final BlobRegion blobRegion;
-            // pinned when the task is created: the key of a task in the queue must not change
-            private final boolean orderWarmingTasksByBlobOffset = orderTasksByBlobOffset();
 
             WarmingTask(Type type, BlobRangesQueue queue) {
                 super(type, warmingTaskNumber.getAndIncrement());
                 this.queue = Objects.requireNonNull(queue);
                 this.blobRegion = queue.blobRegion;
                 logger.trace("{} {}: scheduled {}", warmingRun.shardId(), warmingRun.type(), blobRegion);
-            }
-
-            @Override
-            long orderingBlobOffset() {
-                return orderWarmingTasksByBlobOffset ? (long) blobRegion.region * cacheService.getRegionSize() : 0L;
             }
 
             @Override
@@ -2314,20 +2162,13 @@ public class SharedBlobCacheWarmingService {
             protected final ByteRange byteRangeToWarm;
             private final long timestampMillis;
             private final ActionListener<Void> listener;
-            private final BlobWarmingMetrics metrics;
-            private final boolean orderWarmingTasksByBlobOffset;
+            private final Map<String, Object> bccSizeAttributes;
 
-            /// @param metrics the metrics of the warming of the blob, that the task tells when it starts. Whoever creates the tasks
-            /// of a blob tells them that the warming of the blob is [BlobWarmingMetrics#finished] when the tasks are done.
-            /// @param orderWarmingTasksByBlobOffset whether the task is ordered by its offset in the blob, see [#orderingBlobOffset].
-            /// It is decided when the tasks of the blob are created, as the key of a task
-            /// in the queue must not change.
             WarmBlobByteRangeTask(
                 Type type,
                 BccBlob bccBlob,
                 ByteRange byteRangeToWarm,
-                BlobWarmingMetrics metrics,
-                boolean orderWarmingTasksByBlobOffset,
+                long blobSize,
                 long timestampMillis,
                 ActionListener<Void> listener
             ) {
@@ -2335,21 +2176,20 @@ public class SharedBlobCacheWarmingService {
                 this.bccBlob = Objects.requireNonNull(bccBlob);
                 this.byteRangeToWarm = byteRangeToWarm;
                 this.timestampMillis = timestampMillis;
-                this.metrics = metrics;
-                this.orderWarmingTasksByBlobOffset = orderWarmingTasksByBlobOffset;
+                this.bccSizeAttributes = Map.of(BCC_SIZE_ATTRIBUTE_KEY, bccSizeBucket(blobSize));
+                enqueuedBccBlobsMetric.add(1, bccSizeAttributes);
                 this.listener = listener;
                 logger.trace("{} {}: scheduled {} {}", warmingRun.shardId(), warmingRun.type(), bccBlob, byteRangeToWarm);
             }
 
             @Override
-            long orderingBlobOffset() {
-                return orderWarmingTasksByBlobOffset ? byteRangeToWarm.start() : 0L;
-            }
-
-            @Override
             public void onResponse(Releasable releasable) {
-                metrics.started();
-                var releasedListener = ActionListener.releaseAfter(listener, releasable);
+                runningBccBlobsMetric.add(1, bccSizeAttributes);
+                enqueuedBccBlobsMetric.add(-1, bccSizeAttributes);
+                var releasedListener = ActionListener.releaseAfter(ActionListener.runBefore(listener, () -> {
+                    runningBccBlobsMetric.add(-1, bccSizeAttributes);
+                    doneBccBlobsMetric.incrementBy(1, bccSizeAttributes);
+                }), releasable);
                 if (isCancelled()) {
                     releasedListener.onResponse(null);
                     return;
@@ -2370,13 +2210,18 @@ public class SharedBlobCacheWarmingService {
             }
 
             private void fetchRange(FileCacheKey cacheKey, CacheBlobReader cacheBlobReader, ActionListener<Void> l) {
-                // A per-file runner ensures at most warmByteRangePerFileConcurrency pages from this file queue in the
-                // central runner at a time, so that files warmed later still get early pages into cache before the timeout expires.
-                var perFileRunner = new ThrottledTaskRunner(
-                    "warm-byte-range-per-file",
-                    warmByteRangePerFileConcurrency,
-                    warmByteRangeThrottledTaskRunner.asExecutor()
-                );
+                final Executor fetchExecutor;
+                if (orderWarmingTasksByBlobOffsetEnabled) {
+                    fetchExecutor = new BlobOffsetOrderedFetchExecutor(type);
+                } else {
+                    // A per-file runner ensures at most warmByteRangePerFileConcurrency pages from this file queue in the
+                    // central runner at a time, so that files warmed later still get early pages into cache before the timeout expires.
+                    fetchExecutor = new ThrottledTaskRunner(
+                        "warm-byte-range-per-file",
+                        warmByteRangePerFileConcurrency,
+                        warmByteRangeThrottledTaskRunner.asExecutor()
+                    ).asExecutor();
+                }
                 cacheService.fetchRange(
                     cacheKey,
                     byteRangeToWarm,
@@ -2384,7 +2229,7 @@ public class SharedBlobCacheWarmingService {
                     WarmBlobByteRangeTask.this,
                     writeBuffer::get,
                     totalBytesCopied::addAndGet,
-                    perFileRunner.asExecutor(),
+                    fetchExecutor,
                     true,
                     timestampMillis,
                     awaitPendingFills,
@@ -2394,6 +2239,7 @@ public class SharedBlobCacheWarmingService {
 
             @Override
             public void onFailure(Exception e) {
+                enqueuedBccBlobsMetric.add(-1, bccSizeAttributes);
                 logger.warn(
                     () -> format("%s %s failed to warm blob %s %s", warmingRun.shardId(), warmingRun.type(), bccBlob, byteRangeToWarm),
                     e
@@ -2407,6 +2253,86 @@ public class SharedBlobCacheWarmingService {
         }
     }
 
+    /// The executor of the fetches of a blob when [#ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING] is enabled. Every fetch goes to the
+    /// ordered runner, ordered by the offset in the blob of its region, so the early regions of every file go before the later regions of
+    /// the others. This keeps a file from delaying the early regions of the others, so no per-file limit is needed.
+    private final class BlobOffsetOrderedFetchExecutor implements Executor {
+        private final Type type;
+
+        BlobOffsetOrderedFetchExecutor(Type type) {
+            this.type = type;
+        }
+
+        @Override
+        public void execute(Runnable fetch) {
+            final long blobOffset = fetch instanceof StatelessSharedBlobCacheService.RegionFetchTask regionFetch
+                ? regionFetch.blobOffset()
+                : 0L;
+            orderedWarmByteRangeThrottledTaskRunner.enqueueTask(
+                new WarmByteRangeFetch(type, blobOffset, warmByteRangeFetchNumber.getAndIncrement(), fetch)
+            );
+        }
+    }
+
+    /// A fetch in the ordered byte range warming runner, ordered by type priority, then blob offset of its region, then FIFO.
+    // package-private for tests
+    static final class WarmByteRangeFetch extends AbstractRunnable implements Comparable<WarmByteRangeFetch> {
+        private final Type type;
+        private final long blobOffset;
+        private final long number;
+        private final Runnable fetch;
+
+        WarmByteRangeFetch(Type type, long blobOffset, long number, Runnable fetch) {
+            this.type = type;
+            this.blobOffset = blobOffset;
+            this.number = number;
+            this.fetch = fetch;
+        }
+
+        @Override
+        protected void doRun() {
+            fetch.run();
+        }
+
+        @Override
+        public void onRejection(Exception e) {
+            logger.warn(() -> format("failed to execute task %s: rejected by the executor", this), e);
+        }
+
+        @Override
+        public void onFailure(Exception e) {
+            // the fetches do not throw, they report failures to their listeners
+            assert false : e;
+        }
+
+        @Override
+        public int compareTo(WarmByteRangeFetch that) {
+            if (type.priority.isHigherThan(that.type.priority)) {
+                return -1;
+            }
+            if (that.type.priority.isHigherThan(type.priority)) {
+                return 1;
+            }
+            final int byBlobOffset = Long.compare(blobOffset, that.blobOffset);
+            return byBlobOffset != 0 ? byBlobOffset : Long.compare(number, that.number);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof WarmByteRangeFetch that && number == that.number;
+        }
+
+        @Override
+        public int hashCode() {
+            return Long.hashCode(number);
+        }
+
+        @Override
+        public String toString() {
+            return "WarmByteRangeFetch{type=" + type + ", blobOffset=" + blobOffset + ", number=" + number + "}";
+        }
+    }
+
     /// Base class for warming tasks that establishes priority of warming tasks.
     abstract static class AbstractWarmingTask implements ActionListener<Releasable>, Comparable<AbstractWarmingTask> {
         protected final Type type;
@@ -2415,12 +2341,6 @@ public class SharedBlobCacheWarmingService {
         AbstractWarmingTask(Type warmingType, long position) {
             this.type = warmingType;
             this.position = position;
-        }
-
-        /// The key to order this task by among the tasks of the same priority: the offset in its blob of the first byte it warms when
-        /// ordered by it, see [SharedBlobCacheWarmingService#ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING], otherwise 0.
-        long orderingBlobOffset() {
-            return 0;
         }
 
         /// For two tasks x and y, x.compareTo(y) < 0 means that we need to warm x before y.
@@ -2433,13 +2353,7 @@ public class SharedBlobCacheWarmingService {
                 return 1;
             }
 
-            // Then the tasks that warm the start of a blob go before the ones deeper in a blob.
-            final int byBlobOffset = Long.compare(orderingBlobOffset(), that.orderingBlobOffset());
-            if (byBlobOffset != 0) {
-                return byBlobOffset;
-            }
-
-            // Tasks with the same priority and blob offset will be executed in FIFO order using provided task position.
+            // Tasks with the same priority will be executed in FIFO order using provided task position.
             // `position` can technically overflow but that would only result in a small amount of tasks having
             // wrong priorities for a short time period.
             // So we don't have any special logic for that.

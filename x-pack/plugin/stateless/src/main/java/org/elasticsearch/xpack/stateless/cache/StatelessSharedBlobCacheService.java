@@ -300,6 +300,7 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
                     Math.toIntExact(regionRangeEnd - regionRangeStart),
                     byteRange.end() - regionRangeStart
                 );
+                final long regionBlobOffset = regionRangeStart;
                 fetchRange(
                     cacheKey,
                     region,
@@ -317,13 +318,41 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
                             threadPools
                         )
                     ),
-                    fetchExecutor,
+                    task -> fetchExecutor.execute(new RegionFetchTask(regionBlobOffset, task)),
                     force,
                     timestampMillis,
                     awaitPendingFill,
                     listeners.acquire().map(populated -> null)
                 );
             }
+        }
+    }
+
+    /// A task that fetches a part of a cache region, that tells the offset in its blob of the region it is for. The executors that are
+    /// given to [#fetchRange] can use it to order the fetches of different blobs, see
+    /// [SharedBlobCacheWarmingService.ORDER_WARMING_TASKS_BY_BLOB_OFFSET_SETTING]. Executors that do not need it just run it.
+    static final class RegionFetchTask implements Runnable {
+        private final long blobOffset;
+        private final Runnable delegate;
+
+        RegionFetchTask(long blobOffset, Runnable delegate) {
+            this.blobOffset = blobOffset;
+            this.delegate = delegate;
+        }
+
+        /// The offset in its blob of the first byte of the range, of the region, that the task is for.
+        long blobOffset() {
+            return blobOffset;
+        }
+
+        @Override
+        public void run() {
+            delegate.run();
+        }
+
+        @Override
+        public String toString() {
+            return "RegionFetchTask{blobOffset=" + blobOffset + ", " + delegate + "}";
         }
     }
 

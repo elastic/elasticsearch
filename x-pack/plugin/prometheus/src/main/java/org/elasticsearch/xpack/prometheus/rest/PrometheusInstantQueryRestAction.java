@@ -13,10 +13,8 @@ import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.rest.Scope;
 import org.elasticsearch.rest.ServerlessScope;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
-import org.elasticsearch.xpack.esql.action.PreparedEsqlQueryRequest;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.parser.promql.PromqlParserUtils;
-import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
@@ -84,8 +82,7 @@ public class PrometheusInstantQueryRestAction extends BaseRestHandler {
         String start = DateTimeFormatter.ISO_INSTANT.format(startInstant);
         String end = DateTimeFormatter.ISO_INSTANT.format(endInstant);
 
-        EsqlStatement statement = PromqlQueryPlanBuilder.buildStatement(query, index, start, end, STEP);
-        var esqlRequest = PreparedEsqlQueryRequest.sync(statement, query);
+        var esqlRequest = new PromqlQueryRequest(() -> PromqlQueryPlanBuilder.buildStatement(query, index, start, end, STEP), query);
 
         return channel -> client.execute(
             EsqlQueryAction.INSTANCE,

@@ -258,6 +258,10 @@ public final class InferenceQueryUtils {
         @Nullable SimilarityMeasure similarity,
         String inferenceId
     ) {
+        if (inferenceServiceResults instanceof EmbeddingFloatResults floatResults && floatResults.embeddings().size() > 1) {
+            return combineFloatEmbeddings(floatResults.embeddings(), similarity, inferenceId);
+        }
+
         List<? extends InferenceResults> resultsList = inferenceServiceResults.transformToCoordinationFormat();
         if (resultsList.isEmpty()) {
             return new ErrorInferenceResults(
@@ -267,20 +271,23 @@ public final class InferenceQueryUtils {
             return resultsList.getFirst();
         }
 
-        if (inferenceServiceResults instanceof EmbeddingFloatResults == false) {
-            return new ErrorInferenceResults(
-                new IllegalArgumentException(
-                    resultsList.size()
-                        + " embeddings of type ["
-                        + inferenceServiceResults.getWriteableName()
-                        + "] were returned for a single query input by inference ID ["
-                        + inferenceId
-                        + "]. Combining multiple embeddings is only supported for dense float embeddings."
-                )
-            );
-        }
+        return new ErrorInferenceResults(
+            new IllegalArgumentException(
+                resultsList.size()
+                    + " embeddings of type ["
+                    + inferenceServiceResults.getWriteableName()
+                    + "] were returned for a single query input by inference ID ["
+                    + inferenceId
+                    + "]. Combining multiple embeddings is only supported for dense float embeddings."
+            )
+        );
+    }
 
-        List<EmbeddingFloatResults.Embedding> embeddings = ((EmbeddingFloatResults) inferenceServiceResults).embeddings();
+    private static InferenceResults combineFloatEmbeddings(
+        List<EmbeddingFloatResults.Embedding> embeddings,
+        @Nullable SimilarityMeasure similarity,
+        String inferenceId
+    ) {
         int dimensions = embeddings.getFirst().values().length;
         for (EmbeddingFloatResults.Embedding embedding : embeddings) {
             // merge() sizes its result from the first operand and does not validate the other

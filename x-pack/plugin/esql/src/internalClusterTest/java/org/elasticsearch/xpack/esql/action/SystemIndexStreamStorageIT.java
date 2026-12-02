@@ -194,6 +194,11 @@ public class SystemIndexStreamStorageIT extends AbstractEsqlIntegTestCase {
         return new TaskId(clusterService().localNode().getId(), randomNonNegativeLong());
     }
 
+    /** Starts a stream that does not expire during the test. */
+    private String startStream(SystemIndexStreamWriter writer) {
+        return startStream(writer, Instant.now().plusSeconds(3600));
+    }
+
     private String startStream(SystemIndexStreamWriter writer, Instant expiration) {
         List<ColumnInfo> columns = List.of(new ColumnInfoImpl("n", "long", null));
         return writer.createStarted(newTaskId(), expiration, ZoneOffset.UTC, columns, Map.of(), List.of("a warning"));
@@ -257,7 +262,7 @@ public class SystemIndexStreamStorageIT extends AbstractEsqlIntegTestCase {
 
     public void testOffsetsAreCheckedAgainstTheStoredRowCount() throws Exception {
         SystemIndexStreamWriter writer = writer(randomNode());
-        String id = startStream(writer, null);
+        String id = startStream(writer);
         writer.markComplete(false, 5, 1, 10);
         awaitMetadataStatus(id, "COMPLETE");
         String node = randomNode();
@@ -287,7 +292,7 @@ public class SystemIndexStreamStorageIT extends AbstractEsqlIntegTestCase {
 
     public void testAStreamThatIsStillRunning() throws Exception {
         SystemIndexStreamWriter writer = writer(randomNode());
-        String id = startStream(writer, null);
+        String id = startStream(writer);
         awaitMetadataStatus(id, "RUNNING");
 
         Read read = get(randomNode(), id, "offset", "5");
@@ -303,7 +308,7 @@ public class SystemIndexStreamStorageIT extends AbstractEsqlIntegTestCase {
 
     public void testAFailedStreamReportsTheStoredFailure() throws Exception {
         SystemIndexStreamWriter writer = writer(randomNode());
-        String id = startStream(writer, null);
+        String id = startStream(writer);
         writer.markFailed(true, 7, new IllegalStateException("boom"));
         awaitMetadataStatus(id, "FAILED");
 
@@ -324,7 +329,7 @@ public class SystemIndexStreamStorageIT extends AbstractEsqlIntegTestCase {
 
     public void testACanceledStreamReportsTheCancellation() throws Exception {
         SystemIndexStreamWriter writer = writer(randomNode());
-        String id = startStream(writer, null);
+        String id = startStream(writer);
         writer.markCanceled();
         awaitMetadataStatus(id, "CANCELED");
 
@@ -344,7 +349,7 @@ public class SystemIndexStreamStorageIT extends AbstractEsqlIntegTestCase {
         String expired = startStream(expiredWriter, Instant.now().minusSeconds(60));
         expiredWriter.markComplete(false, 1, 0, 0);
         awaitMetadataStatus(expired, "COMPLETE");
-        String alive = startStream(writer(randomNode()), null);
+        String alive = startStream(writer(randomNode()));
         awaitMetadataStatus(alive, "RUNNING");
 
         // the index exists now, and has other streams
@@ -362,7 +367,7 @@ public class SystemIndexStreamStorageIT extends AbstractEsqlIntegTestCase {
      */
     public void testTheIdOfAPageDocumentIsNotFound() throws Exception {
         SystemIndexStreamWriter writer = writer(randomNode());
-        String id = startStream(writer, null);
+        String id = startStream(writer);
         BlockFactory blockFactory = BlockFactory.builder(
             new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofGb(1)).withCircuitBreaking()
         ).build();

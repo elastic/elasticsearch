@@ -12,7 +12,6 @@ import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.client.internal.Client;
-import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -32,8 +31,6 @@ import org.elasticsearch.xpack.esql.streaming.StoredStreamPageProducer;
 import org.elasticsearch.xpack.esql.streaming.StreamSearchSecurity;
 import org.elasticsearch.xpack.esql.streaming.StreamStorage;
 import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamStorage;
-
-import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
 
 /**
  * Reads a stored stream result on the node that receives the request, the counterpart of {@code TransportEsqlAsyncGetResultsAction}.
@@ -77,7 +74,7 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
      */
     protected StreamStorage streamStorage(ProjectId projectId) {
         if (EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled()) {
-            return new SystemIndexStreamStorage(new OriginSettingClient(client.projectClient(projectId), ESQL_ORIGIN));
+            return new SystemIndexStreamStorage(EsqlStreamResultsIndexDescriptor.createSystemIndexClient(client, projectId));
         }
         return NoopStreamStore.INSTANCE;
     }

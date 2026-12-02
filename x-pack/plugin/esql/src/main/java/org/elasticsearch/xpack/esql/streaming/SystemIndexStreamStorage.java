@@ -7,12 +7,9 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
-import org.elasticsearch.ExceptionsHelper;
-import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 
@@ -20,55 +17,32 @@ import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
 
-import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
-import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_STATUS;
-
 /**
  * The read side of the stored streams: a {@link StreamStorage} over {@code .esql-stream-results}.
  * <p>
- * Only the metadata is read from the index for now. It is the document whose id and routing are both the stream id, read with a realtime
- * get, so a status written a moment ago is seen without waiting for a refresh. The pages are not read yet: {@link #getPages} returns
- * none, so a stream read from this storage has a header and a last line but no rows.
+ * Only the metadata is read from the index for now, by a {@link SystemIndexMetadataReader}. The pages are not read yet:
+ * {@link #getPages} returns none, so a stream read from this storage has a header and a last line but no rows.
  * <p>
  * Nothing is written through this class. A stream is written by {@link SystemIndexStreamWriter} while the query runs, and deleted by the
  * delete of a stream.
  */
 public class SystemIndexStreamStorage implements StreamStorage {
 
-    private final Client client;
+    private final SystemIndexMetadataReader metadataReader;
 
     /**
-     * @param client a client that sets the origin of the ES|QL plugin, so the system index is read as an internal call. This class does not
-     *               check who owns a stream: that is the job of {@link StreamSearchSecurity}, so nothing else may expose this storage.
+     * @param client a client for the system index, from {@link EsqlStreamResultsIndexDescriptor#createSystemIndexClient}, so the index
+     *               is read as an internal call. This class does not check who owns a stream: that is the job of
+     *               {@link StreamSearchSecurity}, so nothing else may expose this storage.
      */
     public SystemIndexStreamStorage(Client client) {
-        this.client = client;
+        this.metadataReader = new SystemIndexMetadataReader(client);
     }
 
-    /** Reads the metadata of the stream, or fails with a {@link ResourceNotFoundException} if the stream or the index does not exist. */
+    /** Reads the metadata of the stream, or fails as not found if the stream or the index does not exist. */
     @Override
     public void getMetadata(String streamId, ActionListener<StreamMetadata> listener) {
-        // an index that does not exist is mapped to a stream that is not found
-        ActionListener<StreamMetadata> mapped = listener.delegateResponse((l, e) -> {
-            if (ExceptionsHelper.unwrapCause(e) instanceof IndexNotFoundException) {
-                // nothing was ever stored, so the stream is not there either
-                l.onFailure(new ResourceNotFoundException(streamId));
-            } else {
-                l.onFailure(e);
-            }
-        });
-        client.prepareGet(INDEX, streamId).setRouting(streamId).execute(mapped.delegateFailureAndWrap((l, get) -> {
-            if (get.isExists() == false) {
-                throw new ResourceNotFoundException(streamId);
-            }
-            Map<String, Object> source = get.getSourceAsMap();
-            if (source.containsKey(STREAM_STATUS) == false) {
-                // The pages of a stream are documents of the same index, with the id <stream id>_<seq>. An id like that can find a
-                // page, which is not a stream: only the metadata document has a status.
-                throw new ResourceNotFoundException(streamId);
-            }
-            l.onResponse(StreamMetadataDocument.fromSource(source));
-        }));
+        metadataReader.getStreamMetadata(streamId, listener);
     }
 
     /**

@@ -218,7 +218,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
      *                 ends the response before the stream starts still says where the client was: {@code next_offset} is this row, not 0
      */
     EsqlStreamResponseListener(RestChannel channel, ThreadContext threadContext, StreamOptions options, long firstRow) {
-        this(channel, threadContext, null, null, null, null, options, StreamMetrics.NOOP);
+        this(channel, threadContext, null, null, null, null, options, null, StreamMetrics.NOOP);
         this.firstRow = firstRow;
     }
 
